@@ -3,9 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { Readable } from 'node:stream';
-import v8 from 'node:v8';
-import vm from 'node:vm';
+import { spawn } from 'node:child_process';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   legacySessionFile, openStoredSession, readStoredSession, saveSession, saveSessionContent, SessionExportInvalid, SessionTooLarge,
@@ -52,46 +50,25 @@ async function plain(stored: NonNullable<ReturnType<typeof storedSession>>): Pro
   return Buffer.concat(chunks);
 }
 
-/** An export like pramana#231's, generated as it streams: `bytes` of JSON, never held whole. */
-function largeExport(session: string, bytes: number): { stream: () => AsyncIterable<Buffer>; sha256: Promise<string>; size: Promise<number> } {
-  let resolveSha!: (value: string) => void, resolveSize!: (value: number) => void;
-  const sha256 = new Promise<string>((resolve) => { resolveSha = resolve; });
-  const size = new Promise<number>((resolve) => { resolveSize = resolve; });
-  return {
-    sha256, size,
-    stream: () => (async function* () {
-      const hash = crypto.createHash('sha256');
-      let total = 0;
-      const emit = (text: string) => { const chunk = Buffer.from(text); hash.update(chunk); total += chunk.length; return chunk; };
-      yield emit(`{"info":{"id":"${session}","title":"Bayesian chronology"},"messages":[`);
-      // Each message: a patch-like text and a base64 attachment-like blob, ~1 MiB.
-      const blob = crypto.randomBytes(384 * 1024).toString('base64');
-      for (let i = 0; total < bytes; i++) {
-        const message = { info: { id: `msg_${String(i).padStart(6, '0')}`, role: i % 10 ? 'assistant' : 'user', summary: { diffs: [{ file: 'x.json', patch: `@@ -1 +1 @@\n-${'a'.repeat(200_000)}\n+${'b'.repeat(200_000)}` }] } },
-          parts: [{ id: `prt_${i}`, type: 'tool', tool: 'read', state: { attachments: [{ url: `data:image/png;base64,${blob}` }] } }] };
-        yield emit(`${i ? ',' : ''}${JSON.stringify(message)}`);
-      }
-      yield emit(']}');
-      resolveSha(hash.digest('hex'));
-      resolveSize(total);
-    })(),
-  };
-}
-
-// A full collection on demand: what is measured is memory still held, not
-// garbage a busy test process has not collected yet (CI shares one process
-// across files and let 100 MB of spent stream buffers wait).
-v8.setFlagsFromString('--expose-gc');
-const collect = vm.runInNewContext('gc') as () => void;
-
-/** The most memory this process still held, above where it started, sampled while `work` ran. */
-async function peakGrowth<T>(work: () => Promise<T>): Promise<{ value: T; growth: number }> {
-  const live = () => { collect(); const now = process.memoryUsage(); return now.heapUsed + now.arrayBuffers; };
-  const base = live();
-  let peak = 0;
-  const sample = () => { peak = Math.max(peak, live() - base); };
-  const timer = setInterval(sample, 50);
-  try { const value = await work(); sample(); return { value, growth: peak }; } finally { clearInterval(timer); }
+/** A save or a legacy hash of a ~300 MB session, measured in a process of its own
+ * (helpers/session-memory-probe.ts): there a full collection before each sample
+ * is cheap, so the figure is memory still held. In this process, which CI
+ * shares with every other file, forced collections were slow enough to time
+ * the shard out, and uncollected garbage counted as held. */
+function probe(mode: 'save' | 'legacy', bytes: number): Promise<{ growth: number; sha256: string; bytes: number; lastPoint?: string;
+  made: { sha256: string; bytes: number } }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--expose-gc', '--import', 'tsx', path.join(import.meta.dirname, 'helpers', 'session-memory-probe.ts'),
+      mode, SESSION, String(bytes)], { env: { ...process.env, KARMAX_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (data) => { stdout += data; });
+    child.stderr.on('data', (data) => { stderr += data; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`the memory probe exited ${code}: ${stderr.slice(-2000)}`));
+      try { resolve(JSON.parse(stdout.trim().split('\n').pop()!)); } catch (error) { reject(error); }
+    });
+  });
 }
 
 describe('a session copy', () => {
@@ -200,14 +177,14 @@ describe('a session of pramana#231\'s size (~300 MB)', () => {
   const BOUND = 64 * MiB;
 
   it('is saved, from a gzip stream, with memory bounded far below its size; turn start and turn end never read it', async () => {
-    const generated = largeExport(SESSION, BYTES);
-    const compressed = Readable.from(generated.stream()).pipe(zlib.createGzip({ level: 1 }));
-    const { value: stored, growth } = await peakGrowth(() => saveSession('opencode', SESSION, compressed, { compressed: true }));
-    expect(stored.bytes).toBe(await generated.size);
-    expect(stored.bytes).toBeGreaterThan(BYTES);
-    expect(stored.sha256).toBe(await generated.sha256);
-    expect(stored.lastPoint).toMatch(/^msg_\d{6}$/);
-    expect(growth).toBeLessThan(BOUND);
+    const measured = await probe('save', BYTES);
+    expect(measured.bytes).toBe(measured.made.bytes);
+    expect(measured.bytes).toBeGreaterThan(BYTES);
+    expect(measured.sha256).toBe(measured.made.sha256);
+    expect(measured.lastPoint).toMatch(/^msg_\d{6}$/);
+    expect(measured.growth).toBeLessThan(BOUND);
+    const stored = storedSession('opencode', SESSION)!;
+    expect(stored).toMatchObject({ sha256: measured.sha256, bytes: measured.bytes, lastPoint: measured.lastPoint });
 
     // What a turn's start (its digest against the sandbox's) and end (where
     // it ended, for a fork) read: the meta and a stat, never the object.
@@ -230,19 +207,17 @@ describe('a session of pramana#231\'s size (~300 MB)', () => {
   }, 300_000);
 
   it('from before this format is compared by streaming its hash: never parsed, never held', async () => {
-    const generated = largeExport(SESSION, BYTES);
-    fs.mkdirSync(dir(), { recursive: true });
-    await new Promise<void>((resolve, reject) => Readable.from(generated.stream())
-      .pipe(fs.createWriteStream(legacySessionFile('opencode', SESSION))).on('finish', resolve).on('error', reject));
+    const measured = await probe('legacy', BYTES);
+    expect(measured.sha256).toBe(measured.made.sha256);
+    expect(measured.growth).toBeLessThan(BOUND);
+    // In this process: hashing it parses nothing of its size, and where a turn
+    // ended is not asked of it (that would read it whole).
     const parse = vi.spyOn(JSON, 'parse');
     try {
-      const { value: digest, growth } = await peakGrowth(async () => storedSessionDigest(storedSession('opencode', SESSION)!));
-      expect(digest).toBe(await generated.sha256);
-      expect(growth).toBeLessThan(BOUND);
-      expect((parse.mock.calls as unknown[][]).every(([text]) => String(text).length < 1024 * 1024)).toBe(true);
-      // Where a turn ended is not asked of it (that would read it whole).
+      expect(await storedSessionDigest(storedSession('opencode', SESSION)!)).toBe(measured.sha256);
       expect(currentSessionPoint('opencode', SESSION, undefined, 'msg_000001')).toBeUndefined();
     } finally { parse.mockRestore(); }
+    expect((parse.mock.calls as unknown[][]).every(([text]) => String(text).length < 1024 * 1024)).toBe(true);
   }, 300_000);
 });
 
