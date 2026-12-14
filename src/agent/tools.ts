@@ -5,7 +5,7 @@ import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
-import { World } from '../world/types.js';
+import { World, worldWorkingDirectory } from '../world/types.js';
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
@@ -1462,6 +1462,14 @@ export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((tool
 
 /** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
  * runs, reads or writes in a world can be called, whatever the model names. */
+/** A file of the world to upload, relative to the agent's directory: as given, or an absolute path inside the world. */
+export function uploadPath(world: World, file: string): string {
+  if (!file.startsWith('/')) return file;
+  const base = worldWorkingDirectory(world.handle).replace(/\/+$/, '');
+  if (base && file.startsWith(`${base}/`)) return file.slice(base.length + 1);
+  throw new Error(`upload.path ${file} is outside your world (${base || 'its folder'}): give a path inside it, relative or absolute`);
+}
+
 export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): Record<string, (args: any) => Promise<string>> {
   const all = platformToolHandlers(world, ctx);
   return Object.fromEntries(COMPUTERLESS_TOOL_SCHEMAS.flatMap((tool) => all[tool.name] ? [[tool.name, all[tool.name]!]] : []));
@@ -2364,7 +2372,7 @@ export function platformToolHandlers(
         // POST /repos/:owner/:name/releases/:id/assets?name=…, streamed from the world.
         const asset = /^\/repos\/([^/]+)\/([^/]+)\/releases\/(\d+)\/assets(?:\?(.*))?$/.exec(requestPath);
         if (method !== 'POST' || !asset) throw new Error('upload goes with POST /repos/:owner/:name/releases/:release_id/assets?name=<file name>');
-        const file = String(args.upload.path ?? '');
+        const file = uploadPath(world, String(args.upload.path ?? ''));
         if (!world.readFileStream || !world.fileSize) throw new Error('this world cannot stream a file; upload with curl -T from a shell');
         const size = await world.fileSize(file);
         const query = new URLSearchParams(asset[4] ?? '');

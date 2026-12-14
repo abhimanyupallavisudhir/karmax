@@ -9,7 +9,8 @@ import type { AddressInfo } from 'node:net';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { Store } from '../src/store/db.js';
 import { GithubGitAccess, recordRepositoryCreator, repositoryCreatorTask } from '../src/platform/github-git-access.js';
-import { GithubRest, GithubToolError, type GithubRestApp } from '../src/platform/github-rest.js';
+import { GithubRest, GithubToolError, withoutCredentials, type GithubRestApp } from '../src/platform/github-rest.js';
+import { uploadPath } from '../src/agent/tools.js';
 import { GitHubAppService } from '../src/integrations/github-app.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
@@ -49,6 +50,12 @@ async function firm(caps: string[] = ['project:read', 'task:git:publish', 'repos
       }
       if (requestPath.endsWith('/releases/4')) return { status: 200, body: { id: 4, tag_name: 'v4' } };
       if (requestPath.endsWith('/pulls/7')) return { status: 200, body: { base: { ref: 'feature' } } };
+      if (requestPath === '/repos/acme/app' && method === 'GET') return { status: 200, body: { full_name: 'acme/app', private: true,
+        temp_clone_token: 'AABCDEFTEMPCLONETOKEN', parent: { full_name: 'acme/base', temp_clone_token: 'AAPARENT' } } };
+      if (requestPath === '/repos/acme/app/contents/notes.txt') return { status: 200, body: { name: 'notes.txt',
+        download_url: 'https://raw.githubusercontent.com/acme/app/main/notes.txt?token=AAAARAWTOKEN',
+        content: `see ghs_${'x'.repeat(36)} and github_pat_${'y'.repeat(40)}` } };
+      if (requestPath === '/repos/acme/app/pulls?state=all') return { status: 200, body: [{ head: { repo: { temp_clone_token: 'AAHEAD' } } }] };
       if (requestPath === '/repos/acme/trunked') return { status: 200, body: { default_branch: 'trunk' } };
       return { status: method === 'POST' ? 201 : 200, body: { ok: true, items: method === 'GET' ? [1, 2] : undefined } };
     },
@@ -107,6 +114,40 @@ describe('the github tool', () => {
     expect(await refused({ method: 'GET', path: '/repos/acme/outside/issues' }, token)).toContain('acme/outside is not reachable through tavya');
     expect(await refused({ method: 'POST', path: '/repos/acme/app/hooks', body: {} }, token)).toContain('POST /repos/acme/app/hooks is not one of the github tool\'s routes');
     expect(await refused({ method: 'GET', path: '/user/emails' }, token)).toContain('is not one of the github tool\'s routes');
+  });
+
+  it('never hands the task a GitHub credential from GitHub\'s answers', async () => {
+    const { rest, token } = await firm();
+    const repository = await rest.call(token, { method: 'GET', path: '/repos/acme/app' });
+    expect(repository.body).toEqual({ full_name: 'acme/app', private: true, parent: { full_name: 'acme/base' } });
+    const file = await rest.call(token, { method: 'GET', path: '/repos/acme/app/contents/notes.txt' });
+    expect(file.body).toEqual({ name: 'notes.txt', download_url: 'https://raw.githubusercontent.com/acme/app/main/notes.txt',
+      content: 'see withheld-by-tavya and withheld-by-tavya' });
+    expect((await rest.call(token, { method: 'GET', path: '/repos/acme/app/pulls?state=all' })).body).toEqual([{ head: { repo: {} } }]);
+    expect(withoutCredentials('https://example.com/x?a=1&token=abc&b=2')).toBe('https://example.com/x?a=1&b=2');
+    expect(withoutCredentials('a ?token= in prose stays')).toBe('a ?token= in prose stays');
+  });
+
+  it('records every refused call as the task\'s github.api event, and a refused write in the audit', async () => {
+    const { refused, token, store, task } = await firm();
+    await refused({ method: 'DELETE', path: '/repos/acme/app' }, token);
+    await refused({ method: 'GET', path: '/repos/acme/outside/issues' }, token);
+    await refused({ method: 'PUT', path: '/repos/acme/app/pulls/5//merge' }, token);
+    const events = (await store.eventsSince(task.id, 0)).filter((event) => event.type === 'github.api').map((event) => event.payload);
+    expect(events).toEqual([
+      expect.objectContaining({ repository: 'acme/app', method: 'DELETE', status: 403, refused: expect.stringContaining('needs github:admin') }),
+      expect.objectContaining({ repository: 'acme/outside', method: 'GET', status: 404, refused: expect.stringContaining('not reachable') }),
+      expect.objectContaining({ repository: 'acme/app', method: 'PUT', path: '/repos/acme/app/pulls/5//merge', status: 400 }),
+    ]);
+    const audit = await store.auditRecentByActionPrefix('github.api', 10);
+    expect(audit.map((row) => row.action).sort()).toEqual(['github.api-refused', 'github.api-refused']);
+  });
+
+  it('takes an upload\'s file as a path in the world, relative or absolute, and names the world when it is outside', () => {
+    const world = { handle: { id: 'w', root: '/home/user/acme', workdir: '/home/user/acme' } } as never;
+    expect(uploadPath(world, 'out/a.bin')).toBe('out/a.bin');
+    expect(uploadPath(world, '/home/user/acme/out/a.bin')).toBe('out/a.bin');
+    expect(() => uploadPath(world, '/tmp/a.bin')).toThrow('upload.path /tmp/a.bin is outside your world (/home/user/acme)');
   });
 
   it('never merges into, commits to or moves a default branch of another repository; the task\'s own takes everything but github:admin\'s', async () => {
