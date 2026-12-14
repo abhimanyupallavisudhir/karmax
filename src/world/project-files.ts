@@ -121,6 +121,8 @@ export interface FileNode {
   size?: number;
   /** A symlink's target, as written; a submodule's commit. */
   target?: string;
+  /** A file's last change (epoch ms), where known cheaply: data, its tree node's mtime; Git, the last commit touching it (the folder's dates, cached by tree). */
+  modified?: number;
   /** Changes whenever the content does (an ETag). */
   version?: string;
   view?: FileViewInfo;
@@ -1067,7 +1069,12 @@ export class ProjectFiles {
         const target = await git(mirror, ['cat-file', 'blob', entry.object]);
         return { path: display, kind: 'symlink', source, target: target.stdout, version: entry.object };
       }
-      return { path: display, kind: 'file', source, size: entry.size ?? 0, version: entry.object };
+      // Its date, as its folder's listing has it (one walk per folder tree, cached): a WebDAV client asks for one file's.
+      const parentRel = inside.slice(0, -1).join('/');
+      const parentTree = parentRel ? (await treeEntry(mirror, commit, parentRel))?.object : await revParse(mirror, `${commit}^{tree}`);
+      const dated: FileEntry[] = [{ name: inside.at(-1)!, kind: 'file' }];
+      if (parentTree && !checkout.overlay) await this.dateGitEntries(checkout.sshUrl, mirror, commit, parentRel, parentTree, dated);
+      return { path: display, kind: 'file', source, size: entry.size ?? 0, version: entry.object, ...(dated[0]!.modified !== undefined ? { modified: dated[0]!.modified } : {}) };
     });
   }
 
@@ -1252,7 +1259,8 @@ export class ProjectFiles {
     }
     if (entry.type === 'dir') return directory(inside.join('/'));
     if (entry.type === 'symlink') return { path: display, kind: 'symlink', source, target: entry.linkTarget ?? '' };
-    return { path: display, kind: 'file', source, size: entry.size ?? 0, version: entry.identity ?? tag(snapshot, inside.join('/')) };
+    return { path: display, kind: 'file', source, size: entry.size ?? 0, version: entry.identity ?? tag(snapshot, inside.join('/')),
+      ...(entry.modifiedAt !== undefined && Number.isFinite(entry.modifiedAt) ? { modified: entry.modifiedAt } : {}) };
   }
 
   private async dataOpen<T>(mount: Mount, inside: string[], display: string, consume: (file: OpenedFile) => Promise<T>): Promise<T> {

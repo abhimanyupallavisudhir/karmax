@@ -140,6 +140,8 @@ import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updat
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
 import { filesOnlyRoute } from '../platform/files-only.js';
+import { WebDav } from './webdav.js';
+import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -719,6 +721,11 @@ function linkExpiry(value: unknown): number {
 
 /** Files routes someone holding only shares in a project may use (each decides per path). */
 const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
+
+/** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
+export const BODY_IDLE_MS = 2 * 60_000;
+const requestHasBody = (req: http.IncomingMessage): boolean =>
+  req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
 
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
@@ -2002,8 +2009,16 @@ export class Gateway {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed); one that keeps arriving may take as long as it needs.
+      if (requestHasBody(req)) {
+        req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+        req.once('end', () => req.setTimeout(0));
+      }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
     });
+    // No cap on a whole request's time (Node's default ends any request at 5 minutes): a WebDAV PUT of a large file over a home
+    // connection, or a resumable part, takes as long as it takes. A stalled body still ends (above), and headers keep their 60 s.
+    server.requestTimeout = 0;
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2516,6 +2531,8 @@ export class Gateway {
     if (sharedUploadPart && (req.method === 'HEAD' || req.method === 'PATCH' || req.method === 'DELETE'))
       return this.linkUploads().request(req, res, req.method, sharedUploadPart[1]!, sharedUploadPart[2]!);
     if (sharedUploadPart) { req.resume(); return this.json(res, 404, { error: 'Nothing there' }); }
+    // WebDAV over Files (wiki features/project-files § WebDAV): mounts in Finder, Explorer, rclone and Linux file managers.
+    if (p === DAV_PREFIX || p.startsWith(`${DAV_PREFIX}/`)) return this.webdav().handle(req, res, url);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -5696,7 +5713,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
+        const inOrganization = url.searchParams.get('organization');
+        const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -15889,6 +15908,26 @@ export class Gateway {
     const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
+  }
+
+  private webdavService?: WebDav;
+  /** WebDAV: a protocol adapter over Files' own routes, called as the caller through this gateway's front door (src/gateway/webdav.ts). */
+  private webdav(): WebDav {
+    return this.webdavService ??= new WebDav({ db: this.deps.store.db, clientAddress: (req) => this.clientAddress(req),
+      authenticate: async (token, req) => {
+        // Only the token: never a cookie, so no web page can make a mounted drive act.
+        const bare = { headers: { authorization: `Bearer ${token}`, 'user-agent': req.headers['user-agent'] }, url: req.url, method: req.method, socket: req.socket } as unknown as http.IncomingMessage;
+        const session = await this.auth(bare).catch(() => undefined);
+        const record = session && await this.deps.tokens.verify(session.apiToken);
+        return record ? { principal: session!.userId ? `user:${session!.userId}` : record.principal } : undefined;
+      },
+      call: async (token, method, target, init = {}) => {
+        if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
+        const streamed = !!init.body && typeof init.body !== 'string';
+        return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', ...(init.signal ? { signal: init.signal } : {}),
+          headers: { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret },
+          ...(init.body !== undefined ? { body: init.body as RequestInit["body"] } : {}), ...(streamed ? { duplex: 'half' } : {}) } as RequestInit);
+      } });
   }
 
   /** Make `method path` as the caller of `req` (its session cookie or bearer),

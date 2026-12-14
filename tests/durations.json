@@ -1026,6 +1026,7 @@
   "tests/web-syntax.test.ts": 0.1,
   "tests/web-timing.test.ts": 0.1,
   "tests/web-waiting-labels.test.ts": 0,
+  "tests/webdav.test.ts": 140,
   "tests/widgets.test.ts": 0,
   "tests/wiki-github-access.test.ts": 4.4,
   "tests/wiki-nav.browser.test.ts": 2,
