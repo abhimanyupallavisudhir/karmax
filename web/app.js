@@ -25885,22 +25885,22 @@ const fileReadable = (file) => file.slice(0, 1).arrayBuffer().then(() => true, (
 // uses it too). A page that went away remembers what it started
 // (localStorage), so choosing the same file for the same place again resumes
 // it (wiki features/project-files § Resumable uploads). Small files keep the
-// one request: faster below RESUMABLE_MIN.
-const RESUMABLE = globalThis.KarmaxResumable;
-const RESUMABLE_MIN = RESUMABLE.MIN;
+// one request: faster below its MIN (16 MiB).
+// Read when used, never while this file loads: a page or test that loads app.js alone still gets the rest of it.
+const resumableEngine = () => globalThis.KarmaxResumable;
 const RESUMABLE_STORE = 'tavya.resumableUploads.v1';
 function resumableWanted(item, view) {
-  if (String(view || '').startsWith('task:') || item.file.size < RESUMABLE_MIN) return false;
+  if (String(view || '').startsWith('task:') || item.file.size < resumableEngine().MIN) return false;
   return item.keep === 'data' || (!!item.plan?.fixed && item.plan.keep === 'data');
 }
-const resumableRecords = () => RESUMABLE.records(RESUMABLE_STORE).all();
-const rememberResumable = (record) => RESUMABLE.records(RESUMABLE_STORE).remember(record);
-const forgetResumable = (key) => RESUMABLE.records(RESUMABLE_STORE).forget(key);
+const resumableRecords = () => resumableEngine().records(RESUMABLE_STORE).all();
+const rememberResumable = (record) => resumableEngine().records(RESUMABLE_STORE).remember(record);
+const forgetResumable = (key) => resumableEngine().records(RESUMABLE_STORE).forget(key);
 // The same file (name, size, modified) for the same place.
 function resumableKey(pid, view, where, file) { return [pid, view || '', where, file.size, file.lastModified, file.name].join('\n'); }
 // One tus request, signed in.
 function tusRequest(method, url, options = {}) {
-  return RESUMABLE.request(method, url, { ...options, headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
+  return resumableEngine().request(method, url, { ...options, headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
     ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...options.headers } });
 }
 // Uploads a page left unfinished (a reload, a closed tab), offered once per page
@@ -25977,19 +25977,19 @@ async function resumeUploads(pid, pairs) {
   else tray.end(`Uploaded ${done.length === 1 ? done[0].record.name : `${done.length} files`}`);
 }
 // Send `item` to `where` (its path in Files) as a resumable upload; the upload's
-// id once the server has every byte (RESUMABLE.send: pause, retries, progress).
+// id once the server has every byte (resumableEngine().send: pause, retries, progress).
 async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress, onState, control, retryMs } = {}) {
   const file = item.file;
   const key = resumableKey(pid, view, where, file);
-  return RESUMABLE.send({ file, request, signal, onProgress, onState, control, retryMs, isReadable: fileReadable,
+  return resumableEngine().send({ file, request, signal, onProgress, onState, control, retryMs, isReadable: fileReadable,
     location: resumableRecords().find((record) => record.key === key)?.location || null,
     gone: () => forgetResumable(key),
     create: async (abort) => {
       const fields = { path: where, filename: file.name, lastModified: file.lastModified,
         ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
       const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
-        { headers: { 'upload-length': String(file.size), 'upload-metadata': RESUMABLE.metadataHeader(fields) }, signal: abort });
-      if (made.status !== 201) throw RESUMABLE.refused(made);
+        { headers: { 'upload-length': String(file.size), 'upload-metadata': resumableEngine().metadataHeader(fields) }, signal: abort });
+      if (made.status !== 201) throw resumableEngine().refused(made);
       const location = made.header('location');
       // Remembered until a change writes it (the caller forgets it then): a failed write resumes as a finished upload.
       rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size: file.size, lastModified: file.lastModified,
