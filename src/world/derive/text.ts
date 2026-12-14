@@ -70,7 +70,7 @@ function hosted(spec: typeof PDF_TEXT_DERIVER, op: (name: string) => ConversionO
 /** What the host may tell of an extraction: counts, and whether it was cut. */
 function facts(meta: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of ['chars', 'pages', 'ocrPages'] as const) if (typeof meta[key] === 'number' && Number.isFinite(meta[key])) out[key] = meta[key];
+  for (const key of ['chars', 'pages', 'ocrPages', 'skipped'] as const) if (typeof meta[key] === 'number' && Number.isFinite(meta[key])) out[key] = meta[key];
   if (meta.truncated === true) out.truncated = true;
   if (meta.converted === 'docx' || meta.converted === 'xlsx' || meta.converted === 'pptx') out.converted = meta.converted;
   return out;

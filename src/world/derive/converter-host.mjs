@@ -280,18 +280,29 @@ async function ocr(dir, input, started = Date.now()) {
   const layer = await pdfLayer(dir, input);
   const scanned = layer.pages.flatMap((count, index) => (count < SCANNED_PAGE_CHARS ? [index + 1] : []));
   const texts = [];
-  let read = 0, truncated = false;
+  let read = 0, skipped = 0, truncated = false, failure;
   for (const page of scanned) {
     // The first page always: a budget spent copying the file still reads something.
-    if (read >= OCR_PAGES_MAX || (read > 0 && Date.now() - started > OCR_BUDGET_MS)) { truncated = true; break; }
-    await run('pdftoppm', ['-f', String(page), '-l', String(page), '-r', String(OCR_DPI), '-gray', '-singlefile', '-png', input, 'page'], { cwd: dir, limits: LIMITS.pdf });
-    await run('tesseract', ocrArgs('page.png', 'page'), { cwd: dir, limits: LIMITS.ocr, env: ocrEnv });
-    texts.push(readHead(path.join(dir, 'page.txt'), TEXT_CHARS_MAX * 4));
-    fs.rmSync(path.join(dir, 'page.png'), { force: true });
-    read++;
-    if (texts.reduce((sum, text) => sum + text.length, 0) > TEXT_CHARS_MAX) { truncated = read < scanned.length; break; }
+    if (read + skipped >= OCR_PAGES_MAX || (read + skipped > 0 && Date.now() - started > OCR_BUDGET_MS)) { truncated = true; break; }
+    try {
+      await run('pdftoppm', ['-f', String(page), '-l', String(page), '-r', String(OCR_DPI), '-gray', '-singlefile', '-png', input, 'page'], { cwd: dir, limits: LIMITS.pdf });
+      await run('tesseract', ocrArgs('page.png', 'page'), { cwd: dir, limits: LIMITS.ocr, env: ocrEnv });
+      texts.push(readHead(path.join(dir, 'page.txt'), TEXT_CHARS_MAX * 4));
+      read++;
+    } catch (error) {
+      // A page that cannot be rendered or read is skipped, the pages read before and after it kept — unless the job's own time ran out.
+      if (!(error instanceof Refusal) || active.get(dir)?.expired) throw error;
+      skipped++;
+      failure = error;
+    } finally {
+      fs.rmSync(path.join(dir, 'page.png'), { force: true });
+      fs.rmSync(path.join(dir, 'page.txt'), { force: true });
+    }
+    if (texts.reduce((sum, text) => sum + text.length, 0) > TEXT_CHARS_MAX) { truncated = read + skipped < scanned.length; break; }
   }
-  return keepText(dir, texts.join('\n\n'), { pages: layer.pages.length, ocrPages: read, ...(truncated ? { truncated: true } : {}) });
+  // Nothing read and something failed: the file's fault, as before.
+  if (!read && failure) throw failure;
+  return keepText(dir, texts.join('\n\n'), { pages: layer.pages.length, ocrPages: read, ...(skipped ? { skipped } : {}), ...(truncated ? { truncated: true } : {}) });
 }
 
 /** The binary Office formats LibreOffice first makes OOXML, by extension. */

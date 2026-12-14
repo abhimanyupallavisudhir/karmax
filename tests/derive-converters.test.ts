@@ -66,6 +66,11 @@ function standIns(bin: string): void {
 for arg in "$@"; do case "$arg" in in.*) case "$(head -c 5 "$arg" 2>/dev/null)" in HANG*) exec sleep ${hang} ;; CRASH) kill -SEGV $$ ;; esac ;; esac; done
 exec /usr/bin/${tool} "$@"
 `, { mode: 0o755 });
+  // tesseract: with fail-second-page in the folder, a job's second page fails (as a page that cannot be read).
+  fs.writeFileSync(path.join(bin, 'tesseract'), `#!/bin/sh
+if [ -e "${bin}/fail-second-page" ]; then n=$(cat .tesseract-calls 2>/dev/null || echo 0); n=$((n + 1)); echo $n > .tesseract-calls; [ "$n" = 2 ] && exit 1; fi
+exec /usr/bin/tesseract "$@"
+`, { mode: 0o755 });
 }
 
 /**
@@ -287,6 +292,16 @@ describe.skipIf(!extractors)('converter host: text for search', () => {
       expect(result.meta).toMatchObject({ pages: 3, ocrPages: 1, truncated: true });
       expect(result.outputs.text!.toString()).toMatch(/Zebra crossing/);
     } finally { budget.close(); }
+  }, 120_000);
+
+  it('keeps the pages OCR read when one page cannot be read, skipping it (review of be45d230)', async () => {
+    const flag = path.join(dir, 'bin', 'fail-second-page');
+    fs.writeFileSync(flag, '');
+    try {
+      const result = await text('ocr', fixtures.scannedMany!, 'many.pdf');
+      expect(result.meta).toMatchObject({ pages: 3, ocrPages: 2, skipped: 1 });
+      expect(result.text.match(/Zebra crossing invoice number 4711/g)).toHaveLength(2);
+    } finally { fs.rmSync(flag, { force: true }); }
   }, 120_000);
 
   it('ends a job\'s tools when the app hangs up (it stopped): the job is unavailable, not the file\'s fault, and the next job runs', async () => {
