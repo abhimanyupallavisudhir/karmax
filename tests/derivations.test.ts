@@ -10,7 +10,7 @@ import { Derivations } from '../src/platform/derivations.js';
 import type { FilesActivity } from '../src/platform/files-activity.js';
 import { Converters } from '../src/world/derive/converters.js';
 import type { ProjectFiles } from '../src/world/project-files.js';
-import { DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, deriveBackoffMs, parseDerivedObjectKey } from '../src/domain/derivatives.js';
+import { DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, MEDIA_DERIVER, deriveBackoffMs, parseDerivedObjectKey } from '../src/domain/derivatives.js';
 import { deriveQueueStats } from '../src/store/derivatives.js';
 
 /**
@@ -64,7 +64,7 @@ case "$out" in *.webp) cat "${bin}/webp" > "$out" ;; *) printf '\\377\\330\\377s
 `, { mode: 0o755 });
 }
 
-async function fixture(postgres: boolean, options: { converters?: 'host' | 'none' | 'down' } = {}) {
+async function fixture(postgres: boolean, options: { converters?: 'host' | 'none' | 'down'; extract?: boolean } = {}) {
   const f = await projectFilesFixture(cleanups, postgres ? { store: await postgresStore() } : {});
   const organizationId = f.project.organizationId!;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derivations-'));
@@ -78,8 +78,9 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'none
   if (converters) cleanups.push(() => converters.close());
   const gateway = f.gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
   const logs: string[] = [];
+  // Thumbnails alone unless the test is about text for search (C5b): a picture is OCR's too.
   const derivations = new Derivations({ store: f.store, objects: f.objects, files: gateway.projectFiles(), activity: gateway.filesActivity(), converters,
-    now: () => Date.now() + ahead, log: (line) => logs.push(line) });
+    now: () => Date.now() + ahead, log: (line) => logs.push(line), ...(options.extract ? {} : { registry: [MEDIA_DERIVER] }) });
   gateway.derivationsService = derivations;
   f.resources.derivedFiles = derivations;
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
@@ -108,7 +109,8 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'none
     call('GET', route(`/files/raw?path=${encodeURIComponent(filePath)}&derived=${variant}`), token);
   /** Run the queue until nothing is due. */
   const drain = async () => { let ran = 0; while (await derivations.runOnce()) ran++; return ran; };
-  const jobs = async () => (await f.store.db.prepare('SELECT source, deriver, priority, state, attempts, refusals FROM derive_jobs ORDER BY source').all()) as Array<Record<string, unknown>>;
+  const jobs = async (deriver = 'media') => (await f.store.db.prepare('SELECT source, deriver, priority, state, attempts, refusals FROM derive_jobs WHERE deriver = ? ORDER BY source')
+    .all(deriver)) as Array<Record<string, unknown>>;
   return { ...f, organizationId, maintainer, derivations, converters, call, route, write, listing, derived, drain, jobs, logs,
     advance: (ms: number) => { ahead += ms; } };
 }
@@ -264,7 +266,7 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect(down.logs.join('\n')).toMatch(/converter host is not reachable/);
     expect(down.derivations.runnable()).toEqual([]);
     expect((await down.listing('site/data/raw/photos')).body.entries[0].derived).toEqual({ pending: true });
-    expect(await deriveQueueStats(down.store.db)).toMatchObject({ queued: 2, running: 0, failed: 0 });
+    expect(await deriveQueueStats(down.store.db, undefined, 'media')).toMatchObject({ queued: 2, running: 0, failed: 0 });
   }, 60_000);
 
   it('a resource deleted takes its derived objects with it; the same bytes in another place keep theirs', async () => {

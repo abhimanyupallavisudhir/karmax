@@ -657,7 +657,7 @@ export async function noteFeeds(db: SqlDatabase, signature: string, now = Date.n
   await db.prepare(`UPDATE file_text_feeds SET signature = ?, modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = ? WHERE signature <> ?`)
     .run(signature, now, signature);
   await db.prepare(`INSERT INTO file_text_feeds (projectId, signature, modified, entry, done, fed, read, updatedAt)
-    SELECT DISTINCT projectId, ?, -1, '', 0, 0, 0, ? FROM file_index_places p WHERE NOT EXISTS (SELECT 1 FROM file_text_feeds f WHERE f.projectId = p.projectId)`)
+    SELECT DISTINCT projectId, ?, -1, '', 0, 0, 0, CAST(? AS BIGINT) FROM file_index_places p WHERE NOT EXISTS (SELECT 1 FROM file_text_feeds f WHERE f.projectId = p.projectId)`)
     .run(signature, now);
   return Number((await db.prepare('SELECT COUNT(*) AS n FROM file_text_feeds WHERE done = 0').get() as Row | undefined)?.n ?? 0);
 }

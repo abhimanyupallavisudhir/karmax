@@ -210,6 +210,8 @@ export class Derivations {
    * none. A stop between two files of a batch leaves the rest queued.
    */
   async runOnce(): Promise<boolean> {
+    // Stopped: nothing more is claimed here (a drain in hand ends).
+    if (this.stopping.signal.aborted) return false;
     const runnable = this.runnable();
     if (!runnable.length) return false;
     const job = await claimDeriveJob(this.deps.store.db, this.now(), DERIVE_LEASE_MS, runnable);
@@ -234,7 +236,7 @@ export class Derivations {
 
   /** One job: its file opened by `open`, derived, its objects stored and its record (and text) written; or why not. */
   private async runJob(job: DeriveJob, implementation: Deriver | undefined, open: <T>(consume: (file: OpenedFile) => Promise<T>) => Promise<T | undefined>,
-    contents = new Map<string, Promise<boolean>>()): Promise<void> {
+    contents = new Map<string, Promise<boolean>>(), failures?: string[]): Promise<void> {
     const started = performance.now();
     let outcome: { kind: string; bytesRead?: number; bytes: number; ok: boolean } = { kind: job.name.split('.').pop()?.toLowerCase() ?? '', bytes: 0, ok: false };
     try {
@@ -275,7 +277,10 @@ export class Derivations {
       }
       const refused = error instanceof DeriveRefusal;
       const state = await failDeriveJob(this.deps.store.db, job, message(error), refused, this.now()).catch(() => 'lost');
-      if (!refused || state === 'failed') this.deps.log?.(`derivations: ${job.name} (${job.source.slice(0, 14)}…): ${message(error)} → ${state}`);
+      const line = `${job.name} (${job.source.slice(0, 14)}…): ${message(error)} → ${state}`;
+      // A batch says what it could not read once (a repository gone fails every file of it alike), not once a file.
+      if (failures) failures.push(line);
+      else if (!refused || state === 'failed') this.deps.log?.(`derivations: ${line}`);
     } finally {
       if (this.timings.length < 100_000) this.timings.push({ ...outcome, deriver: job.deriver, ms: performance.now() - started });
     }
@@ -295,7 +300,12 @@ export class Derivations {
       if (job.source.startsWith('g-')) { const key = `${job.projectId}\0${job.place}`; git.set(key, [...git.get(key) ?? [], job]); }
       else data.push(job);
     }
-    const left = async (rest: readonly DeriveJob[]) => { for (const job of rest) await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined); };
+    const failures: string[] = [];
+    const report = () => { if (failures.length) this.deps.log?.(`derivations: ${failures.length} of ${jobs.length} ${implementation.name} jobs failed (${failures[0]}${failures.length > 1 ? ', …' : ''})`); };
+    const left = async (rest: readonly DeriveJob[]) => {
+      report();
+      for (const job of rest) await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined);
+    };
     const done = new Set<DeriveJob>();
     for (const group of git.values()) {
       for (let at = 0; at < group.length;) {
@@ -316,7 +326,6 @@ export class Derivations {
         try { blobs = wanted.length ? await this.deps.files.readBlobs(wanted[0]!.projectId, wanted[0]!.place, wanted.map((job) => job.source.slice(2))) : new Map(); }
         catch (error) { failure = error; }
         // A repository not readable now fails every file of it alike: one line, not one per file.
-        if (failure !== undefined) this.deps.log?.(`derivations: ${wanted.length} file${wanted.length === 1 ? '' : 's'} of ${wanted[0]!.place} not read: ${message(failure)}`);
         for (const job of wanted) {
           if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
           done.add(job);
@@ -324,15 +333,16 @@ export class Derivations {
             if (failure !== undefined) throw failure;
             const bytes = blobs!.get(job.source.slice(2));
             return bytes ? consume(bufferFile(bytes)) : undefined;
-          }, contents);
+          }, contents, failures);
         }
       }
     }
     for (const job of data) {
       if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
       done.add(job);
-      await this.runJob(job, implementation, (consume) => this.openJob(job, consume), contents);
+      await this.runJob(job, implementation, (consume) => this.openJob(job, consume), contents, failures);
     }
+    report();
   }
 
   /**

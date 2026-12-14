@@ -32,7 +32,7 @@ async function postgresStore(): Promise<string> {
 }
 
 async function fixture(postgres: boolean) {
-  const f = await projectFilesFixture(cleanups, postgres ? { store: await postgresStore() } : {});
+  const f = await projectFilesFixture(cleanups, { ...(postgres ? { store: await postgresStore() } : {}), derive: 'drain' });
   const organizationId = f.project.organizationId!;
   f.store.connectUserNames(() => [{ id: 'alice', name: 'Alice', email: 'alice@example.com', emailVerified: true },
     { id: 'bob', name: 'Bob', email: 'bob@example.com', emailVerified: true }]);
@@ -54,8 +54,10 @@ async function fixture(postgres: boolean) {
   const search = (token: string, q: string, extra = '') => call('GET', projectRoute(`/files/search?q=${encodeURIComponent(q)}${extra}`), token);
   const change = (token: string, changes: unknown[]) => call('POST', projectRoute('/files/changes'), token, { changes });
   const indexer = (f.gateway as any).filesSearch().indexer as { runUntilIdle(): Promise<number> };
+  /** The index, then the texts (C5b: read on the derivation queue), until both are idle. */
+  const settle = async () => { await indexer.runUntilIdle(); while (await f.derivations!.runOnce()); await indexer.runUntilIdle(); while (await f.derivations!.runOnce()); };
   const paths = (answer: { body: { results: Array<{ path: string }> } }) => answer.body.results.map((result) => result.path);
-  return { ...f, organizationId, developer, maintainer, repositoryOnly, organization, bob, call, projectRoute, search, change, indexer, paths };
+  return { ...f, organizationId, developer, maintainer, repositoryOnly, organization, bob, call, projectRoute, search, change, indexer, settle, paths };
 }
 
 describe.each(backends)('search in Files ($name)', ({ postgres }) => {
@@ -65,7 +67,7 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const first = await f.search(f.maintainer, 'guide');
     expect(first.status).toBe(200);
     expect(first.body.indexing?.length).toBeGreaterThan(0);
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const guide = await f.search(f.maintainer, 'guide');
     expect(guide.body.indexing).toBeUndefined();
     expect(guide.body.results[0]).toMatchObject({ path: 'site/docs/guide.md', name: 'guide.md', folder: 'site/docs', kind: 'file', match: 'prefix', size: 9 });
@@ -91,14 +93,14 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const item = trash.body.items.find((entry: any) => entry.path === 'site/data/raw/archive');
     expect((await f.call('POST', f.projectRoute('/files/trash/restore'), f.maintainer, { ids: [item.id] })).status).toBe(200);
     // A restore grafts the folder whole (one row, no bytes read): its files are read from the tree, by the indexer, at once after.
-    await f.indexer.runUntilIdle();
+    await f.settle();
     expect(f.paths(await f.search(f.maintainer, 'b.csv'))).toEqual(['site/data/raw/archive/b.csv']);
     // A Git rename.
     expect((await f.change(f.developer, [{ op: 'move', from: 'site/docs/guide.md', to: 'site/docs/handbook.md' }])).status).toBe(200);
     expect((await f.search(f.maintainer, 'guide.md')).body.results.map((r: any) => [r.match, r.path])).toEqual([['content', 'site/README.md']]);
     expect(f.paths(await f.search(f.maintainer, 'handbook'))).toEqual(['site/docs/handbook.md']);
     // Nothing above needed another walk: every place is still the one walk's, current.
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const places = (await f.call('GET', f.projectRoute('/files/search/settings'), f.maintainer)).body.places;
     expect(places.map((place: any) => place.state)).toEqual(places.map(() => 'ready'));
     expect(new Set(places.map((place: any) => place.startedAt)).size).toBeGreaterThan(0);
@@ -107,7 +109,7 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
   it('cuts results to a folder, pages them, and searches every project of the organization the caller may read', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
-    await f.indexer.runUntilIdle();
+    await f.settle();
     expect(f.paths(await f.search(f.maintainer, 'a', '&path=site/src'))).toEqual(expect.arrayContaining(['site/src/app.ts']));
     expect(f.paths(await f.search(f.maintainer, 'a', '&path=site/src')).every((p) => p.startsWith('site/src/'))).toBe(true);
     // Every result once across pages.
@@ -131,7 +133,7 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
   it('never answers about data without project:settings:read, nor outside a share, and its refusals say nothing', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
-    await f.indexer.runUntilIdle();
+    await f.settle();
     // Repository reading alone: the repositories, no data.
     const repository = await f.search(f.repositoryOnly, 'a');
     expect(f.paths(repository).some((p) => p.startsWith('site/data/'))).toBe(false);
@@ -156,49 +158,50 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect((await f.call('GET', `/api/organizations/${f.organizationId}/files/search?q=guide`, f.bob)).status).toBe(403);
   }, 180_000);
 
-  it('stops at once with texts still queued, and says once per batch what it could not read', async () => {
+  it('reads texts on the derivation queue: stops at once with texts still queued, and says once per batch what it could not read', async () => {
     // CI #4298: a fixture uploaded thousands of text files, then removed its
-    // repositories; the indexer read (and logged) every queued text before the
-    // gateway could close, past the test's 180 s hook.
+    // repositories; the reader read (and logged) every queued text before the
+    // gateway could close, past the test's 180 s hook. C5b: the same holds of
+    // the derivation worker that reads them now.
     const f = await fixture(postgres);
-    await f.indexer.runUntilIdle();
-    const indexer = (f.gateway as any).filesSearch().indexer;
+    await f.settle();
+    const derivations = f.derivations as any;
     const writes = Array.from({ length: 60 }, (_, i) => ({ op: 'write', path: `site/data/raw/notes/n-${i}.txt`, text: `note ${i}\n`, expect: null }));
     expect((await f.change(f.maintainer, writes)).status).toBe(200);
     let reads = 0;
-    indexer.deps.files = { versionBytes: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); throw new Error('Couldn’t read site'); } };
-    const warnings: string[] = [];
-    const warn = console.warn;
-    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
-    try {
-      const running = indexer.wake();
-      while (reads < 3) await new Promise((resolve) => setTimeout(resolve, 20));
-      const started = Date.now();
-      await indexer.stop();
-      expect(Date.now() - started).toBeLessThan(1_000);
-      await running;
-      expect(reads).toBeLessThan(20);
-      expect(warnings.filter((line) => line.includes('[file search] text')).length).toBeLessThanOrEqual(1);
-    } finally { console.warn = warn; }
+    const logs: string[] = [];
+    derivations.deps.log = (line: string) => logs.push(line);
+    derivations.deps.files = { ...derivations.deps.files, open: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); throw new Error('Couldn’t read site'); } };
+    derivations.start();
+    while (reads < 3) await new Promise((resolve) => setTimeout(resolve, 20));
+    const started = Date.now();
+    await derivations.stop();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(reads).toBeLessThan(20);
+    expect(logs.length).toBeLessThanOrEqual(1);
+    // What was not read stays queued, nothing counted against it, for the next start.
+    const left = await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'text' AND state = 'queued' AND attempts = 0").get() as { n: unknown };
+    expect(Number(left.n)).toBeGreaterThan(40);
   }, 180_000);
 
-  it('reads a batch of a repository\'s texts through one Git process, not one read per file, and a direct run stops between steps too', async () => {
+  it('reads a batch of a repository\'s texts through one Git process, not one read per file, and a direct run stops between files too', async () => {
     // Lead's review of f3ab0abb: 2,100 files committed at once cost ~35 ms each
     // (a layout, a mirror and three Git processes per file), and a run awaited by
-    // close() went on through the whole queue.
+    // close() went on through the whole queue. C5b keeps both on C4's queue.
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
-    await f.indexer.runUntilIdle();
-    const indexer = (f.gateway as any).filesSearch().indexer;
-    const original = indexer.deps.files;
-    let perFile = 0;
-    indexer.deps.files = { versionBytes: (...args: unknown[]) => { perFile++; return original.versionBytes(...args); } };
+    await f.settle();
+    const derivations = f.derivations as any;
+    const original = derivations.deps.files;
+    let perFile = 0, batches = 0;
+    derivations.deps.files = { open: (...args: unknown[]) => { perFile++; return original.open(...args); },
+      readBlobs: (...args: unknown[]) => { batches++; return original.readBlobs(...args); } };
     const notes = Array.from({ length: 45 }, (_, i) => ({ op: 'write', path: `site/docs/notes/note-${i}.md`, text: `quokka${i} lives here\n`, expect: null }));
     expect((await f.change(f.developer, notes)).status).toBe(200);
     const started = Date.now();
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const elapsed = Date.now() - started;
-    expect(perFile).toBe(0);
+    expect([perFile, batches]).toEqual([0, 1]);
     expect(f.paths(await f.search(f.maintainer, 'quokka7'))).toEqual(['site/docs/notes/note-7.md']);
     expect(f.paths(await f.search(f.maintainer, 'quokka44'))).toEqual(['site/docs/notes/note-44.md']);
     console.log(`[file search] ${notes.length} Git texts read in ${elapsed} ms (${(elapsed / notes.length).toFixed(1)} ms a file)`);
@@ -206,29 +209,30 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     const texts = Array.from({ length: 45 }, (_, i) => ({ op: 'write', path: `site/data/raw/texts/t-${i}.txt`, text: `wombat${i}\n`, expect: null }));
     expect((await f.change(f.maintainer, texts)).status).toBe(200);
     const dataStarted = Date.now();
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const dataElapsed = Date.now() - dataStarted;
     expect(f.paths(await f.search(f.maintainer, 'wombat9'))).toEqual(['site/data/raw/texts/t-9.txt']);
     console.log(`[file search] ${texts.length} data texts read in ${dataElapsed} ms (${(dataElapsed / texts.length).toFixed(1)} ms a file)`);
 
-    // A direct run (tests, the benchmark) ends after the step in hand once stopped.
+    // A direct run (tests, the benchmark) ends after the file in hand once stopped; the rest stays queued.
     const writes = Array.from({ length: 60 }, (_, i) => ({ op: 'write', path: `site/data/raw/notes/n-${i}.txt`, text: `note ${i}\n`, expect: null }));
     expect((await f.change(f.maintainer, writes)).status).toBe(200);
     let reads = 0;
-    indexer.deps.files = { versionBytes: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); return undefined; } };
-    const running = indexer.runUntilIdle();
+    derivations.deps.files = { ...original, open: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); return undefined; } };
+    const running = derivations.runOnce();
     while (reads < 2) await new Promise((resolve) => setTimeout(resolve, 20));
     const stopping = Date.now();
-    await indexer.stop();
+    await derivations.stop();
     await running;
     expect(Date.now() - stopping).toBeLessThan(1_000);
     expect(reads).toBeLessThan(20);
+    expect(await derivations.runOnce()).toBe(false);
   }, 180_000);
 
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const answer = await f.search(f.maintainer, 'answer');
     expect(answer.body.contents).toBe(true);
     expect(answer.body.results).toEqual([expect.objectContaining({ path: 'site/src/app.ts', match: 'content' })]);
@@ -239,7 +243,7 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(f.paths(await f.search(f.maintainer, 'alph'))).toEqual(['site/data/raw/pages/a.txt']);
     // A text written now is searchable once its text is read.
     await f.change(f.maintainer, [{ op: 'write', path: 'site/data/raw/notes.txt', text: 'zebra crossing\n', expect: null }]);
-    await f.indexer.runUntilIdle();
+    await f.settle();
     expect(f.paths(await f.search(f.maintainer, 'zebra'))).toEqual(['site/data/raw/notes.txt']);
     // The setting: a project setting (project:settings:write), names only stops contents at once.
     expect((await f.call('PUT', f.projectRoute('/files/search/settings'), f.developer, { contents: 'off' })).status).toBe(403);
@@ -250,7 +254,7 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect((await f.search(f.maintainer, 'answer')).body.contents).toBe(false);
     // Automatic again: a data resource past the threshold is names only; repositories still have contents.
     await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
-    await f.indexer.runUntilIdle();
+    await f.settle();
     const revision = (await f.store.getResourceAttachment(f.data.id))!.currentRevisionId!;
     await f.store.db.prepare('UPDATE resource_revisions SET bytes = ? WHERE id = ?').run(11 * 1024 ** 3, revision);
     expect(await contentIndexing(f.store, f.project.id, f.data.id)).toBe(false);
