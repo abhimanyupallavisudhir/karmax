@@ -699,7 +699,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     expect(await interactiveOnly.json()).toMatchObject({ error: 'a signed-in user account is required' });
 
     const audit = (await h.store.auditSince(0, 2000)).find((event) =>
-      event.action === 'http.post.repository:write' && event.detail.path.endsWith('/repositories/create')
+      event.action === 'http.post.repository:create' && event.detail.path.endsWith('/repositories/create')
       && event.principalId === 'task-agent:task-delegated:do');
     expect(audit).toMatchObject({
       detail: { actor: { kind: 'task-agent', taskId: 'task-delegated' },
@@ -896,7 +896,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     const audits = (await h.store.auditSince(0, 5000)).filter((event) =>
       event.principalId === 'task-agent:task-create-repository:do');
     expect(audits).toEqual(expect.arrayContaining([
-      expect.objectContaining({ action: 'http.post.repository:write', scopeKey: `organization:${organization.id}`,
+      expect.objectContaining({ action: 'http.post.repository:create', scopeKey: `organization:${organization.id}`,
         detail: expect.objectContaining({ path: `/api/organizations/${organization.id}/repositories/create`,
           actor: expect.objectContaining({ kind: 'task-agent', taskId: 'task-create-repository' }),
           humanSubject: { kind: 'user', userId: 'delegator', presence: 'delegated' } }) }),

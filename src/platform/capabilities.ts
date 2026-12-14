@@ -27,7 +27,7 @@ export const CAPABILITIES = [
   'project:resource:shared-write', 'project:files:share',
   'organization:read', 'organization:create', 'organization:edit', 'organization:delete', 'organization:wiki:write',
   'organization:member:read', 'organization:member:write',
-  'team:read', 'team:write', 'repository:read', 'repository:write',
+  'team:read', 'team:write', 'repository:read', 'repository:create', 'repository:write',
   'github:actions:read', 'github:actions:write',
   'github:issues:write', 'github:pulls:write', 'github:releases:write', 'github:settings:write', 'github:admin',
   'inbox:read', 'inbox:write',
@@ -60,6 +60,8 @@ export const DEVELOPER_WORKSPACE_CAPABILITIES: Capability[] = [
   'diagnostic:read', 'process:read',
   'queue:read', 'workflow:read', 'profile:read',
   'organization:read', 'organization:member:read', 'team:read', 'repository:read',
+  // A private repository of its own, without asking (wiki features/github-tool § Creating a repository).
+  'repository:create',
   'github:actions:read', 'github:issues:write', 'github:pulls:write', 'github:releases:write',
   'credential:read', 'connection:use', 'vault:store', 'skill:write', 'use-card:*', 'inbox:*',
 ];
@@ -184,7 +186,8 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['team:read', 'View teams', 'View organization and project teams.'],
       ['team:write', 'Manage teams', 'Create teams and change their membership.'],
       ['repository:read', 'View repositories', 'View repositories imported into an organization.'],
-      ['repository:write', 'Manage repositories', 'Connect GitHub installations and attach repositories to projects.'],
+      ['repository:create', 'Create private repositories', 'Create a private GitHub repository in a connected account; a task may then push anything to it. Up to 5 a day per task. Nothing on other repositories; making one public needs github:admin.'],
+      ['repository:write', 'Manage repositories', 'Connect GitHub installations, attach repositories to projects, and create repositories (without a daily limit).'],
       ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to projects this grant covers.'],
       ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to projects this grant covers.'],
       ['github:issues:write', 'Write GitHub issues', 'Open, comment on, label and close issues of GitHub repositories the task can read (the github tool).'],
@@ -312,6 +315,9 @@ export function capMatches(pattern: Capability, cap: Capability): boolean {
   cap = normalizeCapability(cap);
   if (pattern === '*') return true;
   if (pattern === cap) return true;
+  // Managing repositories always included creating them: `repository:create`
+  // is its narrow part, so no grant of `repository:write` loses it.
+  if (pattern === 'repository:write' && cap === 'repository:create') return true;
   // Vault read access is newer than `credential:*`, which Administrators,
   // their tasks and customized profiles have long held. Only an explicit grant
   // (or `*`) confers it, so no stored authorization gains it silently.

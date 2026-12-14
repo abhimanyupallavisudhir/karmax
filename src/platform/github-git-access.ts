@@ -34,10 +34,10 @@ const createdKey = (repositoryId: string) => `repository:created-by:${repository
 
 /** Remember that `taskId` created `repository` through tavya: it is the task's own. */
 export async function recordRepositoryCreator(store: Pick<Store, 'kvSet' | 'appendAudit'>, repository: Pick<Repository, 'id' | 'owner' | 'name'>,
-  taskId: string, principalId: string): Promise<void> {
+  taskId: string, principalId: string, detail: Record<string, unknown> = {}): Promise<void> {
   await store.kvSet(createdKey(repository.id), taskId);
   await store.appendAudit({ principalId, action: 'repository.created', scopeKey: `repository:${repository.id}`,
-    detail: { taskId, repository: `${repository.owner}/${repository.name}` } });
+    detail: { taskId, repository: `${repository.owner}/${repository.name}`, ...detail } });
 }
 
 export async function repositoryCreatorTask(store: Pick<Store, 'kvGet'>, repositoryId: string): Promise<string | undefined> {

@@ -1806,13 +1806,15 @@ export class GitHubAppService {
    * GitHub could put it in the wrong account.
    */
   async createRepository(connectionId: string, userId: string, input: {
-    name: string; description?: string; private?: boolean; defaultBranch?: string; autoInit?: boolean;
+    name: string; description?: string; private?: boolean; visibility?: 'private' | 'public' | 'internal'; defaultBranch?: string; autoInit?: boolean;
   }, options: { accountId?: string } = {}): Promise<Repository> {
     const connection = (await this.store.getGitConnection(connectionId));
     if (!connection) throw new Error('GitHub connection not found');
     const name = this.repositoryName(input.name);
+    // Private unless asked otherwise; `visibility` (internal: an enterprise's organizations) wins over `private`, as on GitHub.
+    const visibility = input.visibility ?? (input.private === false ? 'public' : 'private');
     const body = JSON.stringify({ name, description: input.description?.trim().slice(0, 350) || undefined,
-      private: input.private !== false, auto_init: input.autoInit !== false });
+      private: visibility === 'private', ...(visibility === 'internal' ? { visibility } : {}), auto_init: input.autoInit !== false });
     if (options.accountId) await this.assertUserAccount(userId, options.accountId);
     const created = await this.makeRepository(connection, userId, name, body, options.accountId);
     return this.enrollRepository(connection, userId, created, input.defaultBranch, options.accountId);

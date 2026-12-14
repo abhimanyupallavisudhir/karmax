@@ -293,6 +293,12 @@ async function main() {
     const github = await (await import('./platform/github-capability-migration.js')).upgradeStoredGithubGrants(store);
     if (github) console.log(`  • GitHub capabilities: ${github.upgraded.length} stored grant(s) upgraded${github.failures.length ? `; ${github.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • GitHub capabilities migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // repository:create joined the Developer defaults: customized Developer/Maintainer levels and stored grants of those
+  // levels (Authorizers, running tasks) get it, once; an admin who removes it afterwards keeps it removed (wiki features/github-tool).
+  try {
+    const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
+    if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
   // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
   // and open decide tasks, untouched, take the new word (once).
   try {
