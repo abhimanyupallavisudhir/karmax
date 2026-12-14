@@ -1,4 +1,5 @@
 import { reviewedBy } from '../domain/sub-task-responses.js';
+import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
@@ -63,6 +64,7 @@ import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, valid
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
+import { FILE_EVENT_SOURCE } from '../domain/file-events.js';
 import { newId } from '../util/id.js';
 import { IncomingWebhooks, WebhookConfigError, webhookDeliveryKey, type IncomingWebhook, type LinkedPerson, type WebhookPatch } from '../integrations/incoming-webhooks.js';
 import { isChatPlatform, type ChatPlatform } from '../integrations/chat-platforms.js';
@@ -272,6 +274,8 @@ export interface TriggerArmer {
   projectEventRecorded?(event: ProjectEvent): void;
   /** Listen for a started task's follow-up triggers (none: stop listening). */
   armFollowUps?(task: TaskRecord): unknown;
+  /** The armed tasks waiting on files landing in a project, with the folder each watches (src/domain/file-events.ts). */
+  fileAutomations?(projectId: string): Array<{ task: TaskRecord; folder: string; pattern?: string }>;
 }
 
 /** A permanent co-ordinator's actions: no Cancel, which its workflow still
@@ -2238,6 +2242,8 @@ export class KarmaxApi {
       files?: FileRef[];
       /** Wiki context to inline, as `[[proj:…]]`/`[[org:…]]` references (see TaskParams.wikiContext). */
       wikiContext?: string[];
+      /** Files and folders of Files the task is about (TaskParams.projectFiles); the gateway resolves them for the caller first. */
+      projectFiles?: ProjectFileRef[];
       workflow?: string;
       base?: string;
       target?: string;
@@ -2448,6 +2454,9 @@ export class KarmaxApi {
     // Wiki context (which pages to inline) isn't a manifest param either; a
     // top-level arg (MCP/API) is folded in like the form sends it via `params`.
     if (args.wikiContext && taskOverrides.wikiContext === undefined) taskOverrides.wikiContext = args.wikiContext;
+    // Files the task is about (wiki features/project-files § Ask and tasks on files): one shape, checked here; who may read them, by the gateway.
+    if (args.projectFiles !== undefined && taskOverrides.projectFiles === undefined) taskOverrides.projectFiles = args.projectFiles as unknown as ValueMap[string];
+    checkedProjectFiles(taskOverrides);
     // A fork acting for an authorized agent spends from the authorized agent's cards and budget,
     // which its whole family of forks shares (the authorized agent is their budget
     // parent: Store.paymentBudgetFamily); by default it may use all of it.
@@ -3831,6 +3840,31 @@ export class KarmaxApi {
     const organizationId = project.organizationId ?? 'org_personal';
     if (!(await this.deps.store.organizationMembership(organizationId, userId))) return [];
     return this.deps.authorization.capabilitiesAsync(`user:${userId}`, project.id, organizationId);
+  }
+
+  /**
+   * May an armed task hear a `file.added` event (src/domain/file-events.ts)?
+   * Its runs act as whoever set it up, so both its stored grant and that
+   * person, now, must read the file's place as Files decides it: a repository
+   * with repository:read, data with project:settings:read too. A file added
+   * where they cannot look never reaches their run (nor names itself to it).
+   */
+  async fileEventReadable(task: TaskRecord, event: ProjectEvent): Promise<boolean> {
+    if (event.source !== FILE_EVENT_SOURCE) return true;
+    if (task.projectId !== event.projectId) return false;
+    const place = typeof event.payload.place === 'string' ? event.payload.place : undefined;
+    if (!place) return false;
+    const attachment = (await this.deps.store.getResourceAttachment(place));
+    const data = !!attachment && attachment.projectId === event.projectId;
+    const needed: Capability[] = data ? ['repository:read', 'project:settings:read'] : ['repository:read'];
+    const granted = (task.params?._authorization as { capabilities?: unknown } | undefined)?.capabilities;
+    if (Array.isArray(granted) && !needed.every((capability) => allows(granted as Capability[], capability))) return false;
+    if (task.createdBy?.kind === 'user') {
+      const project = (await this.deps.store.getProject(task.projectId));
+      const person = project ? (await this.personCapabilities(task.createdBy.userId, project)) : [];
+      if (!needed.every((capability) => allows(person, capability))) return false;
+    }
+    return true;
   }
 
   /** The person a run the dispatcher starts for an event acts as: the stored
@@ -5550,15 +5584,48 @@ export class KarmaxApi {
   async listProjectEvents(token: string, projectId: string, options: { limit?: number; before?: number; type?: string; source?: string } = {}):
     Promise<Array<ProjectEvent & { claims: ProjectEventClaim[] }>> {
     (await this.require(token, 'list_events', { projectId }));
-    const events = (await this.deps.store.listProjectEvents(projectId, options));
+    const hidden = this.fileEventsHidden(token, projectId);
+    const events = [];
+    for (const event of (await this.deps.store.listProjectEvents(projectId, options))) if (!(await hidden(event))) events.push(event);
     return Promise.all(events.map(async (event) => ({ ...event, claims: (await this.deps.store.listProjectEventClaims(event.id)) })));
   }
 
   async getProjectEvent(token: string, eventId: string): Promise<ProjectEvent & { claims: ProjectEventClaim[] }> {
     const event = (await this.deps.store.getProjectEvent(eventId));
     (await this.require(token, 'list_events', { projectId: event?.projectId ?? '__missing__' }));
-    if (!event) throw new NotFoundError(`no event ${eventId}`);
+    if (!event || (await this.fileEventsHidden(token, event.projectId)(event))) throw new NotFoundError(`no event ${eventId}`);
     return { ...event, claims: (await this.deps.store.listProjectEventClaims(eventId)) };
+  }
+
+  /**
+   * Which `file.added` events (src/domain/file-events.ts) a reader of the
+   * project's events may not see: those naming a file in data when they may
+   * not read data (project:settings:read), as Files hides it. Asked once per call.
+   */
+  private fileEventsHidden(token: string, projectId: string): (event: ProjectEvent) => Promise<boolean> {
+    let dataReadable: Promise<boolean> | undefined;
+    const places = new Map<string, Promise<boolean>>();
+    return async (event) => {
+      if (event.source !== FILE_EVENT_SOURCE) return false;
+      dataReadable ??= this.authz.check(token, 'project:settings:read', { projectId }).then((answer) => answer.ok);
+      if (await dataReadable) return false;
+      const place = String(event.payload.place ?? '');
+      if (!places.has(place)) places.set(place, this.deps.store.getResourceAttachment(place).then((attachment) => !!attachment, () => true));
+      return places.get(place)!;
+    };
+  }
+
+  /**
+   * The automations watching a project's folders (armed tasks and repeatable
+   * ones waiting on `file.added`), for Files' marks on those folders: each
+   * one's task and the folder (a Files path) and name pattern it watches.
+   * Whoever may read the project's tasks sees them; the gateway leaves out
+   * folders the caller may not read.
+   */
+  async fileAutomations(token: string, projectId: string): Promise<Array<{ taskId: string; num?: number; title: string; folder: string; pattern?: string }>> {
+    (await this.require(token, 'task:read', { projectId }));
+    return (this.armer?.fileAutomations?.(projectId) ?? []).map(({ task, folder, pattern }) => ({ taskId: task.id, ...(task.num != null ? { num: task.num } : {}),
+      title: task.title, folder, ...(pattern ? { pattern } : {}) })).sort((a, b) => a.folder.localeCompare(b.folder) || a.title.localeCompare(b.title));
   }
 
   private incomingWebhooks(): IncomingWebhooks {
@@ -5843,6 +5910,8 @@ export class KarmaxApi {
       if (!forkOf) (await this.require(token, 'manage_payments', { projectId: task.projectId, taskId }));
       (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', params.paymentPolicy));
     }
+    params = { ...params };
+    checkedProjectFiles(params);
     this.assertBranchParams(params);
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
@@ -11847,6 +11916,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // arriving here was sent before the task started (#805).
     if (options.replace) throw new TaskStartedError('This task has already started');
     patch = stripPlatformMetadata({ ...patch });
+    checkedProjectFiles(patch);
     // Cards and budget are the task's, not the workflow's. A policy equal to the
     // one in force (a form sends it back whole) is no edit; a change needs
     // payment authority, checked before anything else is applied.
@@ -13645,4 +13715,13 @@ async function uncommittedFiles(world: import('../world/types.js').World): Promi
 function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
   const approved = (task.params?._authorization as { approvedProjectIds?: unknown } | undefined)?.approvedProjectIds;
   return Array.isArray(approved) ? approved.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** `projectFiles` in task params: the one shape, written the one way (src/domain/project-file-ref.ts); an empty list is none. */
+function checkedProjectFiles(params: Record<string, unknown>): void {
+  if (!Object.hasOwn(params, 'projectFiles')) return;
+  let refs: ProjectFileRef[] | undefined;
+  try { refs = parseProjectFileRefs(params.projectFiles); } catch (error) { throw new ValidationError((error as Error).message); }
+  if (refs) params.projectFiles = refs;
+  else delete params.projectFiles;
 }

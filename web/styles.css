@@ -3822,6 +3822,9 @@ html[data-theme="dark"] .github-signin-btn:active,
 .file-chip-size { flex: none; color: var(--ink-3); font-size: var(--fs-10); }
 .file-chip-x { flex: none; border: 0; padding: 2px; background: transparent; color: var(--ink-3); cursor: pointer; }
 .file-chip-x:hover { color: var(--danger); }
+/* Files picked in Files (Ask about this…, Start a task with it…): a folder or file icon and its name; the path on hover. */
+.file-ref-chips[hidden] { display: none; }
+.file-ref-chip { height: 28px; }
 /* An upload in flight: a dimmed preview under a ring that fills as it goes
    (spinning while a pasted picture is being made smaller). */
 @property --progress { syntax: '<number>'; inherits: true; initial-value: 0; }
@@ -5744,6 +5747,8 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 /* A bookmarked row in Files, and the bar's toggle. */
 .bookmark-mark { display: inline-flex; flex: none; color: var(--accent); line-height: 0; }
 .bookmark-mark svg { width: 12px; height: 12px; fill: currentColor; }
+.automation-mark { display: inline-flex; flex: none; color: var(--accent); line-height: 0; margin-left: 4px; }
+.automation-mark svg { width: 12px; height: 12px; }
 .files-bookmark[aria-pressed="true"] { color: var(--accent); }
 .files-bookmark[aria-pressed="true"] svg { fill: currentColor; }
 .gallery-tile-meta { display: flex; align-items: center; gap: 6px; min-height: 1em; margin-top: -3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;

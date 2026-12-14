@@ -1,3 +1,4 @@
+import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
@@ -4563,8 +4564,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(organization ? { organization: origin + organizationPath(organization) } : {}) };
         } catch { return undefined; }
       })();
+      // Files people attached (wiki features/project-files § Ask and tasks on files), read fresh like the wiki context.
+      const attachedFiles = (() => { try { return parseProjectFileRefs(preparationTask?.params?.projectFiles); } catch { return undefined; } })();
+      const attachedNames = attachedFiles ? Object.fromEntries(await Promise.all([...new Set(attachedFiles.map((ref) => ref.projectId))]
+        .map(async (id) => [id, (await store.getProject(id).catch(() => undefined))?.name ?? '']))) : undefined;
       const systemPrompt = assemblePrompt({
         ...reach,
+        ...(attachedFiles ? { projectFiles: attachedFiles, projectFileNames: attachedNames } : {}),
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
         profile,

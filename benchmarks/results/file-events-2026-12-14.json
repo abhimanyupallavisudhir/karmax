@@ -1,0 +1,127 @@
+{
+  "benchmark": "file-events",
+  "date": "2026-12-14",
+  "machine": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGb": 8,
+    "node": "v22.16.0"
+  },
+  "results": [
+    {
+      "database": "PostgreSQL 16.16 (Debian 16.16-1.pgdg12+1)",
+      "hotPath": {
+        "version2100": {
+          "insertFileActivityMs": 86.89,
+          "outboxRowMs": 0.32,
+          "share": "0.37 %"
+        },
+        "changes2100": {
+          "insertFileActivityMs": 91.2,
+          "outboxRowMs": 0.03,
+          "share": "0.03 %"
+        },
+        "version100k": {
+          "foldedRows": 1000,
+          "insertFileActivityMs": 39.7,
+          "outboxRowMs": 0.31,
+          "share": "0.79 %"
+        }
+      },
+      "drain": {
+        "folded100kNobody": {
+          "ms": 1.5,
+          "events": 0
+        },
+        "folded100kOneFolder": {
+          "ms": 13.69,
+          "events": 0
+        },
+        "folded100kEverything": {
+          "ms": 56.2,
+          "events": 1000,
+          "perEventMs": 0.06
+        },
+        "files2100Everything": {
+          "ms": 134.47,
+          "events": 2100,
+          "perEventMs": 0.06
+        },
+        "files2100Pdf": {
+          "ms": 20.78,
+          "events": 0
+        },
+        "files20kEverything": {
+          "ms": 1078.15,
+          "events": 20000,
+          "perEventMs": 0.05
+        }
+      },
+      "dispatch": {
+        "events": 2100,
+        "drainMs": 122.65,
+        "dispatchMs": 5063.22,
+        "runsStarted": 60,
+        "sweepWithWaitingMs": 308.79
+      },
+      "server": "16.16 (Debian 16.16-1.pgdg12+1)"
+    },
+    {
+      "database": "SQLite",
+      "hotPath": {
+        "version2100": {
+          "insertFileActivityMs": 45.31,
+          "outboxRowMs": 0.05,
+          "share": "0.12 %"
+        },
+        "changes2100": {
+          "insertFileActivityMs": 37.39,
+          "outboxRowMs": 0.02,
+          "share": "0.06 %"
+        },
+        "version100k": {
+          "foldedRows": 1000,
+          "insertFileActivityMs": 16.35,
+          "outboxRowMs": 0.06,
+          "share": "0.35 %"
+        }
+      },
+      "drain": {
+        "folded100kNobody": {
+          "ms": 0.68,
+          "events": 0
+        },
+        "folded100kOneFolder": {
+          "ms": 22.8,
+          "events": 0
+        },
+        "folded100kEverything": {
+          "ms": 28.45,
+          "events": 1000,
+          "perEventMs": 0.03
+        },
+        "files2100Everything": {
+          "ms": 74.22,
+          "events": 2100,
+          "perEventMs": 0.04
+        },
+        "files2100Pdf": {
+          "ms": 16.37,
+          "events": 0
+        },
+        "files20kEverything": {
+          "ms": 711.92,
+          "events": 20000,
+          "perEventMs": 0.04
+        }
+      },
+      "dispatch": {
+        "events": 2100,
+        "drainMs": 81.07,
+        "dispatchMs": 574.67,
+        "runsStarted": 60,
+        "sweepWithWaitingMs": 34.11
+      }
+    }
+  ]
+}

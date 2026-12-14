@@ -58,6 +58,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   reorder_queue: changes('Reorder a queue', { idempotent: true }),
   read_wiki: reads('Read a wiki'),
   search_wiki: reads('Search a wiki'),
+  read_project_files: reads('Read a project’s files'),
   read_task_file: reads('Read another task’s file'),
   list_task_files: reads('List another task’s files'),
   search_task_files: reads('Search another task’s files'),

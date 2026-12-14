@@ -28,6 +28,7 @@ import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVe
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
+import { READ_PROJECT_FILES, READ_PROJECT_FILES_PARAMETERS, readProjectFilesRoute } from '../domain/project-file-ref.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
@@ -364,6 +365,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
       required: ['task', 'path'],
     },
+  },
+  {
+    name: 'read_project_files',
+    description: READ_PROJECT_FILES,
+    parameters: READ_PROJECT_FILES_PARAMETERS as unknown as ToolSchema['parameters'],
   },
   {
     name: 'list_task_files',
@@ -1740,6 +1746,9 @@ export function platformToolHandlers(
     async list_payments() { return JSON.stringify(await platformRequest('GET', '/api/cards')); },
     async read_task_file(args) {
       return taskFileToolAnswer('read', await platformRequest('GET', taskFilesRoute(args?.task, `/read${taskFilesQuery(args, ['path', 'attempt', 'offset', 'limit'])}`)));
+    },
+    async read_project_files(args) {
+      return JSON.stringify(await platformRequest('GET', readProjectFilesRoute(args ?? {})));
     },
     async list_task_files(args) {
       return taskFileToolAnswer('list', await platformRequest('GET', taskFilesRoute(args?.task, taskFilesQuery(args, ['path', 'attempt']))));
