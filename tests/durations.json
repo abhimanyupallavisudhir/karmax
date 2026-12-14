@@ -1051,5 +1051,7 @@
   "tests/world-setup-time.test.ts": 0.4,
   "tests/world-setup-timeout.test.ts": 3,
   "tests/world-teardown.test.ts": 1.7,
-  "tests/world.test.ts": 26.7
+  "tests/world.test.ts": 26.7,
+  "tests/file-search-store.test.ts": 12.0,
+  "tests/file-search.test.ts": 40.0
 }
