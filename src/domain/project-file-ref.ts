@@ -43,25 +43,32 @@ export const FILES_READ_LIMITS = {
   walkFiles: 20_000,
 } as const;
 
-const ID = /^[A-Za-z0-9_-]{1,100}$/;
+/** A project id as a reference holds it: no space or slash (it goes into a route), at most 200 characters. */
+const PROJECT_ID = /^[^\s/\\]{1,200}$/;
+const PATH_MAX = 4096;
 
 /** A Files path written the one way: segments joined by `/`, no leading slash, no `.` or `..`; undefined when it is not one. */
 export function normalFilesPath(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length > 4096) return undefined;
+  if (typeof value !== 'string' || value.length > PATH_MAX) return undefined;
   const segments = value.replace(/\\/g, '/').split('/').filter((segment) => segment !== '' && segment !== '.');
   if (segments.some((segment) => segment === '..' || segment.includes('\0'))) return undefined;
   return segments.join('/');
 }
 
+/** A Files path a reference may hold as it is: relative, no empty, `.` or `..` segment, no NUL ('' is the project's root). */
+export function validFilesPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > PATH_MAX || value.includes('\u0000')) return false;
+  if (value === '') return true;
+  return value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/** A reference as stored (its path already written the one way: `parseProjectFileRefs` writes it so). */
 export function validProjectFileRef(value: unknown): value is ProjectFileRef {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const ref = value as Record<string, unknown>;
-  if (typeof ref.projectId !== 'string' || !ID.test(ref.projectId)) return false;
-  if (normalFilesPath(ref.path) === undefined) return false;
-  if (ref.place !== undefined && (typeof ref.place !== 'string' || !ref.place || ref.place.length > 200)) return false;
-  if (ref.version !== undefined && (typeof ref.version !== 'string' || !ref.version || ref.version.length > 200)) return false;
-  if (ref.kind !== undefined && ref.kind !== 'file' && ref.kind !== 'folder') return false;
-  return true;
+  const optionalText = (field: unknown) => field === undefined || (typeof field === 'string' && field.length > 0 && field.length <= 300);
+  return typeof ref.projectId === 'string' && PROJECT_ID.test(ref.projectId) && validFilesPath(ref.path)
+    && optionalText(ref.place) && optionalText(ref.version) && (ref.kind === undefined || ref.kind === 'file' || ref.kind === 'folder');
 }
 
 export class ProjectFileRefsError extends Error {}
@@ -78,9 +85,12 @@ export function parseProjectFileRefs(value: unknown): ProjectFileRef[] | undefin
   if (value.length > PROJECT_FILE_REFS_MAX) throw new ProjectFileRefsError(`At most ${PROJECT_FILE_REFS_MAX} files or folders at a time`);
   const seen = new Set<string>();
   const refs: ProjectFileRef[] = [];
-  for (const raw of value) {
+  for (const given of value) {
+    // A path as people write it (`/Reports/`) is written the one way first.
+    const path = given && typeof given === 'object' ? normalFilesPath((given as { path?: unknown }).path) : undefined;
+    const raw = path === undefined ? given : { ...(given as object), path };
     if (!validProjectFileRef(raw)) throw new ProjectFileRefsError('Each of projectFiles is {projectId, path, place?, version?, kind?: file | folder}');
-    const ref: ProjectFileRef = { projectId: raw.projectId, path: normalFilesPath(raw.path)!,
+    const ref: ProjectFileRef = { projectId: raw.projectId, path: raw.path,
       ...(raw.place ? { place: raw.place } : {}), ...(raw.version ? { version: raw.version } : {}), ...(raw.kind ? { kind: raw.kind } : {}) };
     const key = `${ref.projectId}\0${ref.path}`;
     if (seen.has(key)) continue;
