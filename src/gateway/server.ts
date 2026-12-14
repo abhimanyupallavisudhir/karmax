@@ -5004,7 +5004,7 @@ export class Gateway {
         // An Ask about files (Files' Ask about this…) reads them as its person may: always a task of their own, never the CEO,
         // whose wider authority could answer what the files' share does not let them see.
         let projectFiles: ProjectFileRef[] | undefined;
-        try { projectFiles = await this.resolveProjectFiles(req, b.projectFiles); }
+        try { projectFiles = await this.resolveProjectFiles(req, b.projectFiles, organizationId); }
         catch (error) {
           if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
           throw error;
@@ -7423,7 +7423,7 @@ export class Gateway {
           const given = b.projectFiles ?? b.params?.projectFiles;
           if (given !== undefined) {
             try {
-              const projectFiles = await this.resolveProjectFiles(req, given);
+              const projectFiles = await this.resolveProjectFiles(req, given, (await store.getProject(projectId))?.organizationId);
               if (b.params && typeof b.params === 'object') delete b.params.projectFiles;
               if (projectFiles) b.projectFiles = projectFiles; else delete b.projectFiles;
             } catch (error) {
@@ -14227,6 +14227,12 @@ export class Gateway {
     return answer;
   }
 
+  /** Whether a task's agent fenced away from a project reaches shares there through its task's attached files. */
+  private async attachedShares(token: string, projectId: string): Promise<boolean> {
+    const principal = await this.authz.principal(token);
+    return principal?.kind === 'task-agent' && (await fileShareRoots(this.authz, principal, projectId)).length > 0;
+  }
+
   private filesVersionsService?: FilesVersions;
   /** Files' Versions and Trash (wiki planned/files-drive D3, D4). */
   private filesVersions(): FilesVersions {
@@ -14807,8 +14813,6 @@ export class Gateway {
     });
   }
 
-  /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
-   * range when asked (media seeking), with the content's version as ETag. */
   /** `GET /api/projects/:id/files/read`: Files as JSON for agents (wiki features/project-files § Ask and tasks on files), read as `read` lets the caller. */
   private async sendFilesRead(res: http.ServerResponse, url: URL, projectId: string, relative: string, read: FileReadOptions, shared = false): Promise<void> {
     let query: FilesReadQuery;
@@ -14832,7 +14836,7 @@ export class Gateway {
    * Filled in: its kind, place and version (a data resource's id and version only
    * for members, as Files shows them).
    */
-  private async resolveProjectFiles(req: http.IncomingMessage, value: unknown): Promise<ProjectFileRef[] | undefined> {
+  private async resolveProjectFiles(req: http.IncomingMessage, value: unknown, organizationId: string | undefined): Promise<ProjectFileRef[] | undefined> {
     const refs = parseProjectFileRefs(value);
     if (!refs) return undefined;
     const resolved: ProjectFileRef[] = [];
@@ -14850,6 +14854,9 @@ export class Gateway {
         if (error instanceof FileNotFoundError || error instanceof FileAccessError || /project not found/.test(String((error as Error)?.message))) throw missing;
         throw error;
       }
+      // A task's agent is bound to its organization: it could not read another organization's files (fileShareRoots).
+      if ((await this.deps.store.projectOrganizationAsync(ref.projectId)) !== organizationId)
+        throw new ProjectFileRefsError(`“${ref.path || '/'}” is in another organization: an agent here can't read it. Ask or start the task there.`);
       const source = node.source;
       const place = source.kind === 'repository' ? { place: source.name, version: source.commit }
         : source.kind === 'data' && !access.roots ? { place: source.id, ...(source.revisionId ? { version: source.revisionId } : {}) } : {};
@@ -14858,6 +14865,8 @@ export class Gateway {
     return resolved;
   }
 
+  /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
+   * range when asked (media seeking), with the content's version as ETag. */
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
     // A read that fails to start (its source removed meanwhile) rejects `done`
     // before it is awaited below, once the stream ends: never an unhandled rejection.
@@ -15593,10 +15602,13 @@ export class Gateway {
     );
     // Someone holding only shares in this project uses the Files routes members use, each deciding per path
     // (wiki features/project-files § Sharing): the permission engine's `file-share` rule, asked only after the capability failed.
-    // Fenced away (another organization's project) is asked too: a task's agent reaches the shares of the files attached to it
-    // there (`fileShareRoots` decides with the fences of its own task).
-    const sharedAllowed = !checked.ok && required === 'repository:read' && (checked.missing ?? 'repository:read') === 'repository:read' && !!scope.projectId
-      && SHARED_FILES_ROUTE.test(p) && (await this.filesAccess(token, scope.projectId, decisionRequest)).read;
+    // A token fenced away from the project (scoped to other projects) is asked only of the shares themselves: a task's agent
+    // reaches its person's shares where its task's files are attached (`fileShareRoots`, which keeps every other fence,
+    // its organization's included) — never through the capability check, which a fence alone decides here.
+    const sharedRoute = !checked.ok && required === 'repository:read' && !!scope.projectId && SHARED_FILES_ROUTE.test(p);
+    const sharedAllowed = sharedRoute && (checked.missing === 'repository:read'
+      ? (await this.filesAccess(token, scope.projectId!, decisionRequest)).read
+      : !checked.missing && await this.attachedShares(token, scope.projectId!));
     return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed || sharedAllowed, ...(sharedAllowed ? { shared: true } : {}) };
   }
 

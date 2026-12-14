@@ -28480,9 +28480,17 @@ function filesVersionsItem(pid) {
 // selection, else the focused row, else the file or folder open — goes to Ask or
 // the task form as references ({projectId, path, kind}); the agent reads them
 // as far as the person may (a share only inside it). The default view only.
+// The organization a project of Files is in: a share's (from its entry) or one of yours.
+function filesOrganizationOf(pid) {
+  const entry = S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  return entry?.projectId === pid ? entry.organizationId : projectById(pid)?.organizationId;
+}
 function filesAgentTargets() {
   const node = S.filesNode;
   if (!node || node.trash || filesShownView() || $('#files-page')?.dataset.view === 'offline') return [];
+  // Another organization's files (shared with you): an agent of yours, bound to your organization, could not read them.
+  const where = filesOrganizationOf(filesProjectId());
+  if (where && S.organizationId && where !== S.organizationId) return [];
   const picked = node.kind === 'directory' ? filesTargets() : [];
   const targets = picked.length ? picked : node.path ? [{ path: node.path, kind: node.kind }] : [];
   return targets.filter((target) => target.kind === 'file' || target.kind === 'directory');
@@ -28491,7 +28499,8 @@ function fileRefsOf(pid, targets) {
   return targets.map((target) => ({ projectId: pid, path: target.path, kind: target.kind === 'directory' ? 'folder' : 'file' }));
 }
 function filesAgentItems(pid, targets = filesAgentTargets()) {
-  if (!targets.length) return [];
+  const where = filesOrganizationOf(pid);
+  if (!targets.length || (where && S.organizationId && where !== S.organizationId)) return [];
   const many = targets.length > 1;
   return ['-',
     { label: many ? 'Ask about these…' : 'Ask about this…', keys: commandKeys('files.ask'), title: FILE_REFS_TIP,
@@ -28503,7 +28512,7 @@ function filesAgentItems(pid, targets = filesAgentTargets()) {
 // from a project you are not in, one of yours.
 function startTaskWithFiles(pid, refs) {
   const open = (projectId) => openTaskForm(NEW_TASK_WORKFLOW, undefined, '', { projectFiles: refs }, { projectId });
-  if (projectById(pid)) return open(pid);
+  if (projectById(pid) && !S.filesShareId) return open(pid);
   return withNewTaskProject(open);
 }
 const FILE_REFS_TIP = 'The agent reads these as you can: no more than you may see';

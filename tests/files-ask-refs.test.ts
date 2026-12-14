@@ -3,7 +3,8 @@ import pg from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { PASSWORD, peopleFilesFixture } from './helpers/people-files-fixture.js';
-import { fileShareRoots, FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
+import { fileShareRoots } from '../src/platform/authz/rules/file-shares.js';
+import { projectScope } from '../src/platform/authorization.js';
 import { resolvePrincipal } from '../src/platform/authz/principal.js';
 import { putFileText } from '../src/store/file-search.js';
 import { derivedSource } from '../src/domain/derivatives.js';
@@ -132,32 +133,53 @@ describe('files handed to a task', () => {
     expect((await f.change('grace', f.shared.id, [{ op: 'mkdir', path: 'Reports' }, { op: 'mkdir', path: 'Secret' }])).status).toBe(200);
     expect((await f.change('grace', f.shared.id, [{ op: 'write', path: 'Reports/q3.md', text: 'Revenue grew 12% in Q3.\n', expect: null },
       { op: 'write', path: 'Secret/plan.md', text: 'Acquire the rival.\n', expect: null }])).status).toBe(200);
-    // Priya is of another organization; Reports is shared with her to view.
-    const user = await f.identity.createUser({ name: 'Priya', email: 'priya@elsewhere.test', password: PASSWORD });
-    await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(user.id);
-    const organization = await f.store.createOrganization({ name: 'Priya Co', ownerUserId: user.id });
-    await f.authorization.bootstrapOrganizationOwner('system:test', user.id, organization.id);
-    const own = await f.store.createProject('Priya\'s notes', {}, organization.id, { creator: user.id });
-    expect((await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'Reports', people: ['priya@elsewhere.test'], access: 'read' })).status).toBe(200);
-    const priya = { cookie: await f.signIn('priya@elsewhere.test'), user, organization, own };
-    const asPriya = async (method: string, route: string, body?: unknown) => {
-      const response = await fetch(`${f.server.url}${route}`, { method, headers: { cookie: priya.cookie, origin: f.server.url,
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-      const text = await response.text();
-      let json: any; try { json = JSON.parse(text); } catch { json = text; }
-      return { status: response.status, body: json };
+    /** Someone signed in, with a project of their own; Reports is shared with them to view. */
+    const sharedWith = async (name: string, email: string, organization: { id: string } | undefined) => {
+      const user = await f.identity.createUser({ name, email, password: PASSWORD });
+      await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(user.id);
+      let own;
+      if (organization) {
+        // A member of Acme who works only in a project of their own.
+        await f.store.setOrganizationMembership(organization.id, user.id, 'member');
+        own = await f.store.createProject(`${name}'s notes`, {}, organization.id, { creator: user.id });
+        await f.authorization.grant('system:test', { principalId: `user:${user.id}`, scopeKey: projectScope(own.id), profileId: 'developer' });
+      } else {
+        // Someone of another organization, their own.
+        const theirs = await f.store.createOrganization({ name: `${name} Co`, ownerUserId: user.id });
+        await f.authorization.bootstrapOrganizationOwner('system:test', user.id, theirs.id);
+        own = await f.store.createProject(`${name}'s notes`, {}, theirs.id, { creator: user.id });
+      }
+      expect((await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'Reports', people: [email], access: 'read' })).status).toBe(200);
+      const cookie = await f.signIn(email);
+      const call = async (method: string, route: string, body?: unknown) => {
+        const response = await fetch(`${f.server.url}${route}`, { method, headers: { cookie, origin: f.server.url,
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+        const text = await response.text();
+        let json: any; try { json = JSON.parse(text); } catch { json = text; }
+        return { status: response.status, body: json };
+      };
+      const draft = (projectFiles: unknown) => call('POST', `/api/projects/${own.id}/tasks`, { draft: true, prompt: 'About these', projectFiles });
+      return { user, own, call, draft };
     };
-    const draft = (who: 'grace' | 'priya', projectId: string, projectFiles: unknown) => (who === 'grace'
-      ? f.call('grace', 'POST', `/api/projects/${projectId}/tasks`, { draft: true, prompt: 'About these', projectFiles })
-      : asPriya('POST', `/api/projects/${projectId}/tasks`, { draft: true, prompt: 'About these', projectFiles }));
-    return { ...f, priya, asPriya, draft };
+    const sam = await sharedWith('Sam', 'sam@example.test', f.organization);
+    const priya = await sharedWith('Priya', 'priya@elsewhere.test', undefined);
+    const grace = (projectFiles: unknown) => f.call('grace', 'POST', `/api/projects/${f.shared.id}/tasks`, { draft: true, prompt: 'About these', projectFiles });
+    // A task's agent, as a turn's token names it: its own project and organization.
+    const agentToken = async (task: { id: string; projectId: string }, caps: string[] = ['*']) => (await f.tokens.mint({ taskId: task.id, profileId: 'developer',
+      principal: `task:${task.id}`, projectId: task.projectId, organizationId: (await f.store.getProject(task.projectId))!.organizationId!, ceiling: caps, grantorCaps: caps })).token;
+    const read = async (token: string, at: string) => {
+      const response = await fetch(`${f.server.url}/api/projects/${f.shared.id}/files/read?path=${encodeURIComponent(at)}`, { headers: { authorization: `Bearer ${token}` } });
+      return { status: response.status, body: await response.json() as any };
+    };
+    const roots = async (token: string) => fileShareRoots((f.gateway as any).authz, await resolvePrincipal(f.store, (await f.tokens.verify(token))!), f.shared.id);
+    return { ...f, sam, priya, grace, agentToken, read, roots };
   }
 
   it('keeps each one its creator can read, filled in; anything else is refused naming nothing more', { timeout: 120_000 }, async () => {
     const f = await fixture();
     const reports = (await f.list('grace', f.shared.id, 'Reports')).body;
     // A member: kind, place and version filled in.
-    const made = await f.draft('grace', f.shared.id, [{ projectId: f.shared.id, path: '/Reports/' }, { projectId: f.shared.id, path: 'Reports/q3.md' }]);
+    const made = await f.grace([{ projectId: f.shared.id, path: '/Reports/' }, { projectId: f.shared.id, path: 'Reports/q3.md' }]);
     expect(made.status, JSON.stringify(made.body)).toBe(200);
     expect(made.body.params.projectFiles).toEqual([
       { projectId: f.shared.id, path: 'Reports', kind: 'folder', place: reports.source.id, version: reports.source.revisionId },
@@ -165,56 +187,69 @@ describe('files handed to a task', () => {
     // Inside params too (the task form sends it there).
     const inParams = await f.call('grace', 'POST', `/api/projects/${f.shared.id}/tasks`, { draft: true, params: { prompt: 'x', projectFiles: [{ projectId: f.shared.id, path: 'Secret' }] } });
     expect(inParams.body.params.projectFiles).toEqual([expect.objectContaining({ path: 'Secret', kind: 'folder' })]);
-    // Someone holding only a share, in their own organization's project: what is inside it, without the data's id.
-    const hers = await f.draft('priya', f.priya.own.id, [{ projectId: f.shared.id, path: 'Reports/q3.md' }]);
-    expect(hers.status, JSON.stringify(hers.body)).toBe(200);
-    expect(hers.body.params.projectFiles).toEqual([{ projectId: f.shared.id, path: 'Reports/q3.md', kind: 'file' }]);
-    // Outside her share, or nothing there at all: the same answer.
-    const outside = await f.draft('priya', f.priya.own.id, [{ projectId: f.shared.id, path: 'Secret/plan.md' }]);
-    const nothing = await f.draft('priya', f.priya.own.id, [{ projectId: f.shared.id, path: 'Reports/nope.md' }]);
-    expect(outside.status).toBe(404);
-    expect(nothing.status).toBe(404);
+    // Someone holding only a share, in a project of their own: what is inside it, without the data's id.
+    const his = await f.sam.draft([{ projectId: f.shared.id, path: 'Reports/q3.md' }]);
+    expect(his.status, JSON.stringify(his.body)).toBe(200);
+    expect(his.body.params.projectFiles).toEqual([{ projectId: f.shared.id, path: 'Reports/q3.md', kind: 'file' }]);
+    // Outside the share, or nothing there at all: the same answer.
+    const outside = await f.sam.draft([{ projectId: f.shared.id, path: 'Secret/plan.md' }]);
+    const nothing = await f.sam.draft([{ projectId: f.shared.id, path: 'Reports/nope.md' }]);
+    expect([outside.status, nothing.status]).toEqual([404, 404]);
     expect(outside.body.error).toBe('Nothing you can read at “Secret/plan.md”');
     expect(JSON.stringify(outside.body)).not.toContain('Acquire');
-    expect((await f.draft('priya', f.priya.own.id, [{ projectId: 'project_nope', path: 'x' }])).status).toBe(404);
+    expect((await f.sam.draft([{ projectId: 'project_nope', path: 'x' }])).status).toBe(404);
+    // Someone of another organization reads the share, but a task of theirs could not (its agent is bound to their organization): said.
+    const elsewhere = await f.priya.draft([{ projectId: f.shared.id, path: 'Reports/q3.md' }]);
+    expect([elsewhere.status, elsewhere.body.error]).toEqual([400, '“Reports/q3.md” is in another organization: an agent here can\'t read it. Ask or start the task there.']);
+    expect((await f.priya.draft([{ projectId: f.shared.id, path: 'Secret/plan.md' }])).status).toBe(404);
     // Malformed, or too many.
-    expect((await f.draft('grace', f.shared.id, [{ projectId: f.shared.id, path: '../x' }])).status).toBe(400);
-    expect((await f.draft('grace', f.shared.id, Array.from({ length: 51 }, (_, i) => ({ projectId: f.shared.id, path: `f${i}` })))).status).toBe(400);
+    expect((await f.grace([{ projectId: f.shared.id, path: '../x' }])).status).toBe(400);
+    expect((await f.grace(Array.from({ length: 51 }, (_, i) => ({ projectId: f.shared.id, path: `f${i}` })))).status).toBe(400);
     // An edit of a draft's params keeps the shape too.
-    const patched = await f.asPriya('PATCH', `/api/tasks/${hers.body.id}/params`, { params: { projectFiles: [{ path: 'x' }] } });
+    const patched = await f.sam.call('PATCH', `/api/tasks/${his.body.id}/params`, { params: { projectFiles: [{ path: 'x' }] } });
     expect([patched.status >= 400, patched.body.error]).toEqual([true, 'Each of projectFiles is {projectId, path, place?, version?, kind?: file | folder}']);
   });
 
-  it('lets a task\'s agent reach its person\'s shares in the projects its files are in, another organization\'s too, and nowhere else', { timeout: 120_000 }, async () => {
+  it('lets a task\'s agent reach its person\'s shares in a project its files are in, and nowhere else', { timeout: 120_000 }, async () => {
     const f = await fixture();
-    const attached = await f.draft('priya', f.priya.own.id, [{ projectId: f.shared.id, path: 'Reports' }]);
-    const plain = await f.draft('priya', f.priya.own.id, undefined);
+    const attached = await f.sam.draft([{ projectId: f.shared.id, path: 'Reports' }]);
+    const plain = await f.sam.draft(undefined);
     expect([attached.status, plain.status]).toEqual([200, 200]);
-    // Each task's agent, as a turn's token names it: its own project and organization.
-    const agentToken = async (taskId: string, caps: string[] = ['*']) => (await f.tokens.mint({ taskId, profileId: 'developer', principal: `task:${taskId}`,
-      projectId: f.priya.own.id, organizationId: f.priya.organization.id, ceiling: caps, grantorCaps: caps })).token;
-    const engine = (f.gateway as any).authz;
-    const roots = async (token: string) => fileShareRoots(engine, await resolvePrincipal(f.store, (await f.tokens.verify(token))!), f.shared.id);
-    expect((await roots(await agentToken(attached.body.id))).map((root) => root.segments)).toEqual([['Reports']]);
-    expect(await roots(await agentToken(plain.body.id))).toEqual([]);
+    // Its token names its own project only: the attached files lift that fence, and only for its person's shares.
+    expect((await f.roots(await f.agentToken(attached.body))).map((root) => root.segments)).toEqual([['Reports']]);
+    expect(await f.roots(await f.agentToken(plain.body))).toEqual([]);
     // Only as far as its own capabilities: one that may not read Files reaches nothing.
-    expect(await roots(await agentToken(attached.body.id, ['task:read']))).toEqual([]);
+    expect(await f.roots(await f.agentToken(attached.body, ['task:read']))).toEqual([]);
     // Through the routes: the shared folder, never anything else of the project.
-    const read = async (token: string, at: string) => {
-      const response = await fetch(`${f.server.url}/api/projects/${f.shared.id}/files/read?path=${encodeURIComponent(at)}`, { headers: { authorization: `Bearer ${token}` } });
-      return { status: response.status, body: await response.json() as any };
-    };
-    const agent = await agentToken(attached.body.id);
-    const q3 = await read(agent, 'Reports/q3.md');
+    const agent = await f.agentToken(attached.body);
+    const q3 = await f.read(agent, 'Reports/q3.md');
     expect(q3.body, JSON.stringify(q3)).toMatchObject({ content: 'Revenue grew 12% in Q3.\n' });
-    expect((await read(agent, 'Reports')).body.entries.map((entry: any) => entry.name)).toEqual(['q3.md']);
-    expect((await read(agent, 'Reports')).body).not.toHaveProperty('place');
-    const missing = await read(agent, 'Nope/nowhere.md');
+    expect((await f.read(agent, 'Reports')).body.entries.map((entry: any) => entry.name)).toEqual(['q3.md']);
+    expect(q3.body).not.toHaveProperty('place');
+    const missing = await f.read(agent, 'Nope/nowhere.md');
     expect(missing.status).toBe(404);
-    for (const outside of ['Secret/plan.md', 'Secret', '']) expect([outside, await read(agent, outside)]).toEqual([outside, missing]);
-    expect((await read(await agentToken(plain.body.id), 'Reports/q3.md')).status).toBe(403);
-    // Its person's session reaches the share as before (FILE_SHARE_REACH), unaffected.
-    expect(FILE_SHARE_REACH).toContain('repository:read');
-    expect((await f.asPriya('GET', `/api/projects/${f.shared.id}/files/read?path=Reports/q3.md`)).body.content).toBe('Revenue grew 12% in Q3.\n');
+    for (const outside of ['Secret/plan.md', 'Secret', '']) expect([outside, await f.read(agent, outside)]).toEqual([outside, missing]);
+    expect((await f.read(await f.agentToken(plain.body), 'Reports/q3.md')).status).toBe(403);
+    // Its person's session reaches the share as before.
+    expect((await f.sam.call('GET', `/api/projects/${f.shared.id}/files/read?path=Reports/q3.md`)).body.content).toBe('Revenue grew 12% in Q3.\n');
+  });
+
+  it('never lets attached files carry an agent bound to one organization into another\'s project', { timeout: 120_000 }, async () => {
+    const f = await fixture();
+    // A task of Priya's (another organization), its files attached as the store would keep them (the API refuses to attach them).
+    const task = await f.store.createTask({ projectId: f.priya.own.id, title: 'About Q3', workflow: 'software-dev', workflowVersion: '1.0.0',
+      params: { prompt: 'About Q3', projectFiles: [{ projectId: f.shared.id, path: 'Reports', kind: 'folder' }] },
+      createdBy: { kind: 'user', userId: f.priya.user.id } });
+    // Bound to her organization (as every turn's token of a task that is not global): nothing of Acme's project, share or not.
+    const bound = await f.agentToken(task);
+    expect(await f.roots(bound)).toEqual([]);
+    expect((await f.read(bound, 'Reports/q3.md')).status).toBe(403);
+    // Not even through the organization-wide token an agent of hers can hold.
+    const wide = (await f.tokens.mint({ taskId: task.id, profileId: 'administrator', principal: `task:${task.id}`, organizationId: f.priya.own.organizationId!,
+      ceiling: ['*'], grantorCaps: ['*'] })).token;
+    expect(await f.roots(wide)).toEqual([]);
+    expect((await f.read(wide, 'Reports/q3.md')).status).toBe(403);
+    // Her own session reads her share, as always.
+    expect((await f.priya.call('GET', `/api/projects/${f.shared.id}/files/read?path=Reports/q3.md`)).body.content).toBe('Revenue grew 12% in Q3.\n');
   });
 });
