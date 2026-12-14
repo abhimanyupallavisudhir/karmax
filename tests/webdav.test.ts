@@ -351,6 +351,55 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     expect(f.dav.hrefs((await f.dav.propfind(stranger, `/dav/${f.organization.slug}/`, '1')).text)).not.toContain(`${f.root}/`);
   }, 60_000);
 
+  it('takes the write sequences Finder, Explorer and Office send (replayed: no macOS or Windows here)', async () => {
+    const f = await fixture(url);
+    const at = (name: string) => `${f.root}/site/data/raw/${encodeURIComponent(name)}`;
+    const lockBody = (owner: string) => `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>${owner}</D:href></D:owner></D:lockinfo>`;
+    const tokenOf = (answer: { headers: Headers }) => /^<(.+)>$/.exec(answer.headers.get('lock-token')!)![1]!;
+    // Finder copying report.pdf in: a look, an empty file, a lock, its AppleDouble file, the bytes chunked with the expected length, a look, unlock.
+    expect((await f.dav.propfind(f.maintainer, at('report.pdf'), '0')).status).toBe(404);
+    expect((await f.dav.request(f.maintainer, 'PUT', at('report.pdf'), { body: '' })).status).toBe(201);
+    const finder = await f.dav.request(f.maintainer, 'LOCK', at('report.pdf'), { body: lockBody('http://www.apple.com/webdav_fs/'), headers: { depth: '0', timeout: 'Second-600' } });
+    expect(finder.status).toBe(200);
+    const token = tokenOf(finder);
+    expect((await f.dav.request(f.maintainer, 'PUT', at('._report.pdf'), { body: Buffer.alloc(4096, 1) })).status).toBe(201);
+    const bytes = crypto.randomBytes(300_000);
+    const status = await new Promise<number>((resolve, reject) => {
+      const target = new URL(`${f.server.url}${at('report.pdf')}`);
+      const request = http.request({ hostname: target.hostname, port: target.port, path: target.pathname, method: 'PUT', headers: { authorization: `Bearer ${f.maintainer}`,
+        'transfer-encoding': 'chunked', 'x-expected-entity-length': String(bytes.length), if: `<${f.server.url}${at('report.pdf')}> (<${token}>)` } }, (response) => { response.resume(); resolve(response.statusCode!); });
+      request.on('error', reject);
+      request.end(bytes);
+    });
+    expect(status).toBe(204);
+    expect((await f.dav.propfind(f.maintainer, at('report.pdf'), '0')).text).toContain(`<D:getcontentlength>${bytes.length}</D:getcontentlength>`);
+    expect((await f.dav.request(f.maintainer, 'UNLOCK', at('report.pdf'), { headers: { 'lock-token': `<${token}>` } })).status).toBe(204);
+    expect(Buffer.from(await (await f.get('site/data/raw/report.pdf', f.maintainer, true)).arrayBuffer()).equals(bytes)).toBe(true);
+    // Explorer (the WebClient service): an empty file, a lock, Win32 times, the bytes, the times again, unlock.
+    const win32 = `<?xml version="1.0" encoding="utf-8" ?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop>
+      <Z:Win32CreationTime>Mon, 14 Dec 2026 09:00:00 GMT</Z:Win32CreationTime><Z:Win32LastAccessTime>Mon, 14 Dec 2026 09:00:00 GMT</Z:Win32LastAccessTime>
+      <Z:Win32LastModifiedTime>Mon, 14 Dec 2026 09:00:00 GMT</Z:Win32LastModifiedTime><Z:Win32FileAttributes>00000020</Z:Win32FileAttributes></D:prop></D:set></D:propertyupdate>`;
+    expect((await f.dav.request(f.maintainer, 'PUT', at('budget.xlsx'), { body: '' })).status).toBe(201);
+    const explorer = await f.dav.request(f.maintainer, 'LOCK', at('budget.xlsx'), { body: lockBody('DOMAIN\\grace'), headers: { timeout: 'Second-3600' } });
+    expect(explorer.status).toBe(200);
+    const winToken = tokenOf(explorer);
+    const patched = await f.dav.request(f.maintainer, 'PROPPATCH', at('budget.xlsx'), { body: win32, headers: { if: `(<${winToken}>)` } });
+    expect([patched.status, patched.text.includes('HTTP/1.1 200 OK'), patched.text.includes('403')]).toEqual([207, true, false]);
+    expect((await f.dav.request(f.maintainer, 'PUT', at('budget.xlsx'), { body: 'v1', headers: { if: `(<${winToken}>)` } })).status).toBe(204);
+    expect((await f.dav.request(f.maintainer, 'PROPPATCH', at('budget.xlsx'), { body: win32, headers: { if: `(<${winToken}>)` } })).status).toBe(207);
+    // Office saving through the drive: its owner file, a temporary file, the original renamed away, the temporary into its place, then cleanup.
+    expect((await f.dav.request(f.maintainer, 'PUT', at('~$budget.xlsx'), { body: 'owner' })).status).toBe(201);
+    expect((await f.dav.request(f.maintainer, 'PUT', at('budget.xlsx.tmp1'), { body: 'v2' })).status).toBe(201);
+    expect((await f.dav.request(f.maintainer, 'MOVE', at('budget.xlsx'), { headers: { destination: `${f.server.url}${at('budget.xlsx.old')}`, if: `(<${winToken}>)` } })).status).toBe(201);
+    expect((await f.dav.request(f.maintainer, 'MOVE', at('budget.xlsx.tmp1'), { headers: { destination: `${f.server.url}${at('budget.xlsx')}` } })).status).toBe(201);
+    expect((await f.dav.request(f.maintainer, 'DELETE', at('budget.xlsx.old'))).status).toBe(204);
+    expect((await f.dav.request(f.maintainer, 'DELETE', at('~$budget.xlsx'))).status).toBe(204);
+    expect(await f.raw('site/data/raw/budget.xlsx')).toBe('v2');
+    // Nothing of the desktops' own is in Files.
+    const names = (await (await f.get('site/data/raw', f.maintainer)).json()).entries.map((entry: any) => entry.name);
+    expect(names.filter((name: string) => name.startsWith('._') || name.startsWith('~$'))).toEqual([]);
+  }, 60_000);
+
   it('takes what desktops leave behind (.DS_Store, ._*, Thumbs.db, desktop.ini, ~$*) and keeps none of it', async () => {
     const f = await fixture(url);
     for (const name of ['.DS_Store', '._a.txt', 'Thumbs.db', 'desktop.ini', '~$report.docx']) {
