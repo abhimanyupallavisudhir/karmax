@@ -212,10 +212,13 @@ jobs:
       - name: Build for the simulator
         working-directory: mobile/ios/App
         run: |
+          # The full log is megabytes of compiler invocations: on failure, show its errors.
           xcodebuild -project App.xcodeproj -scheme App \
             -sdk iphonesimulator -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            build CODE_SIGNING_ALLOWED=NO TAVYA_HOST="$(node -p 'new URL(process.env.TAVYA_URL).hostname')"
+            build CODE_SIGNING_ALLOWED=NO TAVYA_HOST="$(node -p 'new URL(process.env.TAVYA_URL).hostname')" \
+            > "$RUNNER_TEMP/ios-build.log" 2>&1 \
+            || { grep -E ': (error|fatal error):' -A4 "$RUNNER_TEMP/ios-build.log" | head -200; tail -40 "$RUNNER_TEMP/ios-build.log"; exit 1; }
       - name: Camera backup engine's tests on an iOS simulator
         working-directory: mobile/ios/CameraBackupCore
         run: |
