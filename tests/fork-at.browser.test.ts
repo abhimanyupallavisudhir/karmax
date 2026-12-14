@@ -156,13 +156,13 @@ it('forks at a message into a draft that keeps its point', async () => {
     await page.keyboard.press('Enter');
     await expect.poll(() => menu.getByRole('menuitem').allInnerTexts()).toEqual(['New task', 'New attempt']);
     expect(await button.getAttribute('aria-expanded')).toBe('true');
-    expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('New task');
+    await expect.poll(() => menu.locator(':focus').innerText()).toBe('New task');
     await page.keyboard.press('ArrowDown');
-    expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('New attempt');
+    await expect.poll(() => menu.locator(':focus').innerText()).toBe('New attempt');
     await page.keyboard.press('Escape');
     expect(await menu.count()).toBe(0);
     expect(await button.getAttribute('aria-expanded')).toBe('false');
-    expect(await button.evaluate((element) => element === document.activeElement)).toBe(true);
+    expect(await button.evaluate((element) => element === element.ownerDocument.activeElement)).toBe(true);
     if (process.env.KARMAX_SCREENSHOTS) {
       await row('First answer.').hover();
       await button.click();
