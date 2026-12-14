@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import pg from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { PASSWORD, peopleFilesFixture } from './helpers/people-files-fixture.js';
@@ -19,6 +21,20 @@ import { FILES_READ_LIMITS, PROJECT_FILE_REFS_MAX, parseProjectFileRefs, project
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+const backends = [{ name: 'SQLite', postgres: false }, ...(postgresUrl ? [{ name: 'PostgreSQL', postgres: true }] : [])];
+
+/** A schema of its own on the test PostgreSQL server, dropped after the test. */
+async function postgresStore(): Promise<string> {
+  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = async (sql: string) => { const client = new pg.Client({ connectionString: postgresUrl }); await client.connect(); try { await client.query(sql); } finally { await client.end(); } };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.push(() => admin(`DROP SCHEMA IF EXISTS ${schema} CASCADE`));
+  const url = new URL(postgresUrl!);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  return url.toString();
+}
 
 describe('the reference shape', () => {
   it('is checked and written one way: paths normalized, duplicates dropped, unknown fields left out, at most 50', () => {
@@ -56,9 +72,10 @@ describe('the parts of on-demand data a task with files fetches', () => {
   });
 });
 
-describe('reading Files as JSON (GET …/files/read)', () => {
+describe.each(backends)('reading Files as JSON (GET …/files/read, $name)', ({ postgres }) => {
   it('lists folders a page at a time, walks them, reads text and byte ranges, and stays within its limits', { timeout: 60_000 }, async () => {
-    const f = await projectFilesFixture(cleanups, { files: Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`many/f${i}.txt`, `file ${i}\n`])) });
+    const f = await projectFilesFixture(cleanups, { files: Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`many/f${i}.txt`, `file ${i}\n`])),
+      ...(postgres ? { store: await postgresStore() } : {}) });
     const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
     const read = async (query: string, token = maintainer) => {
       const response = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/read?${query}`, { headers: { authorization: `Bearer ${token}` } });

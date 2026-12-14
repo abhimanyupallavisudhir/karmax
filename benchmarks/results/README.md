@@ -274,3 +274,19 @@ Unix socket (sockets only: inputs read through the app's per-job range socket, o
 - **Listing lookups** ([real-photos file](derive-thumbnails-real-photos-2026-12-14.json), `listingLookups`; 100k `derived_files` rows, after ANALYZE): states for 5,000 entries 50 ms
   on PostgreSQL 16 (37 ms SQLite), 20,000 242 ms, 100,000 1.06 s — why a listing looks up at most 5,000
   (`LISTING_LOOKUP_MAX`). Wiki `features/project-files` § Thumbnails and previews, `planned/files-drive` § C4 measured.
+
+## Files: agents reading without a computer (benchmarks/files-ask-read.ts)
+
+Task #1451 (D1 of planned/files-drive: Ask about this… / Start a task with it…), [files-ask-read-2026-12-14.json](files-ask-read-2026-12-14.json):
+`GET …/files/read` (the `read_project_files` tool) through a real gateway over real restic data — a folder of 100,000 files,
+a folder of 10,000 files in 100 sub-folders and a file of 1 GiB of random bytes. 8 vCPU / 8 GB E2B, local-disk store; cold =
+the first read in the process, warm = median of 5.
+- **A page of the 100,000-file folder** (200 entries): 1.0 s cold (the folder's tree read once), **106 ms warm, 14.9 KB** —
+  the whole listing the console reads is 227 ms and 7.5 MB; the last page 107 ms.
+- **Recursive**: the 10,000-file folder's first page 13 ms warm (124 ms cold); the 100,000-file folder refused (413, past
+  20,000) in 95 ms warm.
+- **256 KiB at the end of the 1 GiB file: 23 ms** (native range read, only the blobs covering it); from its start 15 ms warm.
+- **Extracted text**: a 64k-character page of a 512k-character text, 4 ms.
+- **A task made with 50 references** (each checked for its caller, filled in): 76 ms warm vs 13 ms without.
+Not at pramana's full size (1.6M files / 200 GB): a read's cost is the folder it lists (a stat, as Files' own listing) or the
+range it reads, not the resource's size; A1/C6 measured those at full size.
