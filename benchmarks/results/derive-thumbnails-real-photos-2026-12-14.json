@@ -1,0 +1,88 @@
+{
+  "at": "2026-12-14",
+  "what": "Real camera photos (Wikimedia Commons, CC) through the deriver's own thumbnail step: vipsthumbnail 512x512 WebP Q78 strip, on this 8-CPU host",
+  "photos": [
+    {
+      "file": "Bachalpsee_reflection.jpg",
+      "pixels": "2592x1944",
+      "sourceBytes": 1947172,
+      "thumbBytes": 46862,
+      "seconds": 0.12,
+      "cpuSeconds": 0.133
+    },
+    {
+      "file": "Biandintz_eta_zaldiak_-_modified2.jpg",
+      "pixels": "1850x1282",
+      "sourceBytes": 1749548,
+      "thumbBytes": 42354,
+      "seconds": 0.145,
+      "cpuSeconds": 0.161
+    },
+    {
+      "file": "Cat_November_2010-1a.jpg",
+      "pixels": "1795x2397",
+      "sourceBytes": 2833605,
+      "thumbBytes": 42902,
+      "seconds": 0.154,
+      "cpuSeconds": 0.165
+    },
+    {
+      "file": "Fronalpstock_big.jpg",
+      "pixels": "10109x4542",
+      "sourceBytes": 14679474,
+      "thumbBytes": 33142,
+      "seconds": 0.267,
+      "cpuSeconds": 0.276
+    },
+    {
+      "file": "Grosser_Panda.JPG",
+      "pixels": "4272x2848",
+      "sourceBytes": 5012179,
+      "thumbBytes": 53572,
+      "seconds": 0.158,
+      "cpuSeconds": 0.168
+    },
+    {
+      "file": "Sunflower_from_Silesia2.jpg",
+      "pixels": "2434x1697",
+      "sourceBytes": 2803917,
+      "thumbBytes": 20586,
+      "seconds": 0.138,
+      "cpuSeconds": 0.15
+    }
+  ],
+  "thumbBytesAverage": 39903,
+  "derivedMbPerGbOfPhotos": 8.4,
+  "derivedMbPerGbOfPhotosUnder6MB": 14.7,
+  "listingLookups": {
+    "note": "derivedRecords (all found) + deriveJobs (none found) for a listing, PostgreSQL 16 after ANALYZE / SQLite, 100k derived_files rows",
+    "PostgreSQL16": {
+      "5000": {
+        "recordsMs": 39,
+        "jobsMs": 11
+      },
+      "20000": {
+        "recordsMs": 185,
+        "jobsMs": 57
+      },
+      "100000": {
+        "recordsMs": 849,
+        "jobsMs": 210
+      }
+    },
+    "SQLite": {
+      "5000": {
+        "recordsMs": 32,
+        "jobsMs": 5
+      },
+      "20000": {
+        "recordsMs": 122,
+        "jobsMs": 16
+      },
+      "100000": {
+        "recordsMs": 636,
+        "jobsMs": 100
+      }
+    }
+  }
+}

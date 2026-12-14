@@ -176,7 +176,9 @@ function segmentsOf(relative: string): string[] {
  * range asked for, when the reader can seek; else the whole file), and, when
  * it can, `range` to read any other part without reading what is before it. */
 export interface OpenedSnapshotFile { stream: Readable; done: Promise<void>; stop: () => void; offset: number;
-  range?: (start: number, end: number) => Promise<OpenedSnapshotFile> }
+  range?: (start: number, end: number) => Promise<OpenedSnapshotFile>;
+  /** Read natively: the file's content blobs (derived files keep a sample, to learn after a prune whether any version still holds them). */
+  content?: readonly string[] }
 export interface Repository { attachment: ResourceAttachment; storageLocationId?: string; name: string }
 
 export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[];
@@ -721,7 +723,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       const opened = (part?: { start: number; end: number }): OpenedSnapshotFile => {
         const read = reader.stream(content, part ?? {});
         return { ...read, done: read.done.catch((error) => { throw readFailure(error); }), offset: part?.start ?? 0,
-          range: async (start, end) => opened({ start, end }) };
+          range: async (start, end) => opened({ start, end }), content };
       };
       return opened(range);
     }

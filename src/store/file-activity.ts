@@ -1,5 +1,6 @@
 import type { SqlDatabase } from './sql.js';
 import { indexFileChanges } from './file-search.js';
+import { enqueueActivityDerivations } from './derivatives.js';
 import {
   fileActivityId, pathHash, type FileActivityKind, type FileActivityOp, type FileActivityRow, type FileActivityVia,
 } from '../domain/file-activity.js';
@@ -122,6 +123,8 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
     }
     // Search's name index (and the texts it queues), in the same transaction (src/store/file-search.ts).
     await indexFileChanges(db, batch);
+    // Thumbnails, previews and what else is derived from these files: queued with the change (src/store/derivatives.ts).
+    await enqueueActivityDerivations(db, batch);
     return written;
   });
 }

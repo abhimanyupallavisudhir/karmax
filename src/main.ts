@@ -343,6 +343,19 @@ async function main() {
   const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources, handoffs), resources, checkpoints,
     gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }),
     openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; } });
+  // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
+  // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
+  const { Derivations } = await import('./platform/derivations.js');
+  const { Converters } = await import('./world/derive/converters.js');
+  const { FilesActivity } = await import('./platform/files-activity.js');
+  const deriveLog = (line: string) => console.warn(`[derive] ${line}`);
+  const converters = Converters.fromEnv(process.env, { hosted: deployment.hosted, log: deriveLog });
+  const derivations = new Derivations({ store, objects: objectStore, files: projectFiles, converters, log: deriveLog,
+    activity: new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) }),
+    concurrency: Math.max(1, Number(process.env.KARMAX_DERIVE_CONCURRENCY) || 2) });
+  resources.derivedFiles = derivations;
+  derivations.start();
+  if (!converters) console.log('  • Thumbnails: no converters here (set KARMAX_DERIVE_SOCKET for a deriver); files show their icons');
   // Web Push needs nothing configured: the VAPID key is made on first use and kept in the vault.
   const pushKeys = vaultVapidKeys(broker);
   // The phone apps' native push needs the installation's Firebase key (Installation → Phone apps; wiki features/phone-apps).
@@ -489,6 +502,7 @@ async function main() {
     hostedGit,
     histories,
     projectFiles,
+    derivations,
     subscriptions: subscriptionBilling,
     computeTopUps,
     paidLaunchSettings,
@@ -1085,6 +1099,7 @@ async function main() {
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
       triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
+      derivations.stop().finally(() => converters?.close()),
     ]);
     await step(entitlementQueues.stop());
     projectGithubAccess.stop();

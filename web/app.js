@@ -25272,11 +25272,12 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
+  // `derived=1`: each picture's, PDF's, video's and document's thumbnail state (and a photo's EXIF date) beside its entry.
   // A listing that never answers ends in its error and Try again, never a "Loading…" for ever
   // (a cold 100,000-file folder takes ~1–4 s).
   const late = new AbortController();
   const timer = setTimeout(() => late.abort(), FILES_READ_TIMEOUT_MS);
-  const node = await api(filesApi(pid, filePath, false, false, view), { signal: late.signal }).catch((error) => {
+  const node = await api(`${filesApi(pid, filePath, false, false, view)}&derived=1`, { signal: late.signal }).catch((error) => {
     throw late.signal.aborted ? new Error('This folder took too long to load. Try again.') : error;
   }).finally(() => clearTimeout(timer));
   // A running task's files change under you: never kept.
@@ -25516,7 +25517,9 @@ async function openFilesPhotos(pid, node, name) {
   const load = async (i) => {
     const entry = photos[i];
     const where = FV.join(node.path, entry.name);
-    return { name: entry.name, path: filesShownPath(pid, where), url: filesApi(pid, where, true), view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
+    // A HEIC photo opens as the JPEG made of it at write time.
+    const url = /\.(?:heic|heif|hif)$/i.test(entry.name) ? `${filesApi(pid, where, true)}&derived=preview` : filesApi(pid, where, true);
+    return { name: entry.name, path: filesShownPath(pid, where), url, view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
       links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
   };
   const first = await load(at);

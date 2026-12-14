@@ -51,6 +51,10 @@ export interface FileEntry {
   mount?: 'repository' | 'wiki' | 'data';
 }
 
+/** Each listed file's content — a data file's content identity, a Git file's blob id — kept beside its entry and out of
+ * every answer (JSON never sees it): what derived files (thumbnails, previews) are keyed by. */
+export const entryContent = new WeakMap<FileEntry, { kind: 'data' | 'git'; id: string }>();
+
 /** Where a path's content comes from. */
 export type FileSource =
   | { kind: 'project' }
@@ -127,7 +131,9 @@ export interface FileSearchResult {
 export interface OpenedFile { node: FileNode; size: number; stream: Readable; done: Promise<void>; stop: () => void;
   /** Bytes `start`..`end` (inclusive) alone, without reading what is before
    * them: data files read natively (a seek in a video, a PDF's range loading). */
-  range?: (start: number, end: number) => Promise<{ stream: Readable; done: Promise<void>; stop: () => void }> }
+  range?: (start: number, end: number) => Promise<{ stream: Readable; done: Promise<void>; stop: () => void }>;
+  /** A data file read natively: the repository holding it and its content blobs (what derived files' cleanup checks after a prune). */
+  holder?: { repository: string; content: readonly string[] } }
 
 /** Where a path stands in its repository's branch tasks start from (`repositoryPresence`). */
 export type RepositoryPresence = { state: 'present'; size?: number } | { state: 'deleted' | 'untracked' };
@@ -1176,9 +1182,13 @@ export class ProjectFiles {
       if (inside.length) throw new FileNotFoundError(`Nothing at ${display}`);
       return { path: display, kind: 'directory', source, entries: sortEntries(nested) };
     }
-    const asEntry = (entry: SnapshotEntry): FileEntry => ({ name: entry.name,
-      kind: entry.type === 'dir' ? 'directory' : entry.type === 'symlink' ? 'symlink' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}),
-      ...(entry.modifiedAt !== undefined && Number.isFinite(entry.modifiedAt) ? { modified: entry.modifiedAt } : {}) });
+    const asEntry = (entry: SnapshotEntry): FileEntry => {
+      const listed: FileEntry = { name: entry.name,
+        kind: entry.type === 'dir' ? 'directory' : entry.type === 'symlink' ? 'symlink' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}),
+        ...(entry.modifiedAt !== undefined && Number.isFinite(entry.modifiedAt) ? { modified: entry.modifiedAt } : {}) };
+      if (entry.type === 'file' && entry.identity) entryContent.set(listed, { kind: 'data', id: entry.identity });
+      return listed;
+    };
     if (!inside.length && version.parts) {
       const folders = Object.keys(version.parts).filter((name) => name !== ROOT_PART).map((name): FileEntry => ({ name, kind: 'directory' }));
       const loose = version.parts[ROOT_PART] ? (await this.listing(version.repository, version.parts[ROOT_PART].snapshot, '')).map(asEntry) : [];
@@ -1207,8 +1217,9 @@ export class ProjectFiles {
     if (!version) throw new FileNotFoundError(`Nothing at ${display}`);
     const snapshot = version.snapshotOf(mount.shape === 'file' ? [] : inside)!;
     const file = mount.shape === 'file' ? (await this.onlyFile(version.repository, snapshot))!.name : inside.join('/');
-    const { stream, done, stop, range } = await this.deps.resources!.restic.open(version.repository, snapshot, file);
-    return consume({ node, size: node.size ?? 0, stream, done, stop, ...(range ? { range } : {}) });
+    const { stream, done, stop, range, content } = await this.deps.resources!.restic.open(version.repository, snapshot, file);
+    return consume({ node, size: node.size ?? 0, stream, done, stop, ...(range ? { range } : {}),
+      ...(content ? { holder: { repository: version.repository.name, content } } : {}) });
   }
 }
 
@@ -1537,7 +1548,11 @@ function parseTree(output: string): TreeEntry[] {
 async function listTree(mirror: string, tree: string): Promise<FileEntry[]> {
   const listed = await git(mirror, ['ls-tree', '-z', '-l', tree]);
   if (listed.code !== 0) throw new Error(listed.stderr || listed.stdout || 'git ls-tree failed');
-  return parseTree(listed.stdout).map((entry) => ({ name: entry.name, kind: entry.kind, ...(entry.size !== undefined ? { size: entry.size } : {}) }));
+  return parseTree(listed.stdout).map((entry) => {
+    const listedEntry: FileEntry = { name: entry.name, kind: entry.kind, ...(entry.size !== undefined ? { size: entry.size } : {}) };
+    if (entry.kind === 'file') entryContent.set(listedEntry, { kind: 'git', id: entry.object });
+    return listedEntry;
+  });
 }
 
 /** The entry at `file` of `commit`, or none. */
