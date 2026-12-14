@@ -16,7 +16,7 @@ pub mod remote;
 
 uniffi::setup_scaffolding!();
 
-pub use engine::{Cancel, Engine, Progress};
+pub use engine::{Cancel, Engine, TransferProgress};
 pub use model::*;
 
 use std::sync::Arc;
@@ -59,7 +59,20 @@ impl SyncEngine {
         Ok(Arc::new(SyncEngine { inner: Engine::open(Box::new(remote), &state.to_string_lossy(), &config.device_name)? }))
     }
 
+    /// An engine over an in-memory sample project (data at the top level with `notes.txt` and `photos/trip.jpg`; a
+    /// repository `site` holding data at `site/data` with `report.pdf`; the wiki), for an OS layer's own tests.
+    #[uniffi::constructor]
+    pub fn open_sample(state_dir: String, device_name: String) -> Result<Arc<Self>, SyncError> {
+        std::fs::create_dir_all(&state_dir)?;
+        let remote = memory::MemoryRemote::sample();
+        let state = std::path::Path::new(&state_dir).join("state.sqlite");
+        Ok(Arc::new(SyncEngine { inner: Engine::open(Box::new(remote), &state.to_string_lossy(), &device_name)? }))
+    }
+
     pub fn item(&self, id: String) -> Result<Item, SyncError> { self.inner.item(&id) }
+
+    /// The item named `name` in folder `parent`, if known.
+    pub fn child_named(&self, parent: String, name: String) -> Result<Option<Item>, SyncError> { self.inner.child_named(&parent, &name) }
 
     /// One page of a folder (`page`: None first, then the page before's `next_page`).
     pub fn enumerate(&self, container: String, page: Option<String>) -> Result<ItemPage, SyncError> { self.inner.enumerate(&container, page.as_deref()) }
@@ -71,7 +84,7 @@ impl SyncEngine {
 
     pub fn changes_since(&self, anchor: String, limit: u32) -> Result<ChangePage, SyncError> { self.inner.changes_since(&anchor, limit) }
 
-    pub fn fetch(&self, id: String, destination: String, progress: Option<Arc<dyn Progress>>, cancel: Option<Arc<Cancel>>) -> Result<Item, SyncError> {
+    pub fn fetch(&self, id: String, destination: String, progress: Option<Arc<dyn TransferProgress>>, cancel: Option<Arc<Cancel>>) -> Result<Item, SyncError> {
         self.inner.fetch(&id, &destination, progress.as_deref(), cancel.as_deref())
     }
 
@@ -80,12 +93,12 @@ impl SyncEngine {
         self.inner.fetch_range(&id, version.as_deref(), offset, length, &destination, cancel.as_deref())
     }
 
-    pub fn create(&self, parent: String, name: String, kind: ItemKind, contents: Option<String>, progress: Option<Arc<dyn Progress>>,
+    pub fn create(&self, parent: String, name: String, kind: ItemKind, contents: Option<String>, progress: Option<Arc<dyn TransferProgress>>,
         cancel: Option<Arc<Cancel>>) -> Result<Item, SyncError> {
         self.inner.create(&parent, &name, kind, contents.as_deref(), progress.as_deref(), cancel.as_deref())
     }
 
-    pub fn modify(&self, id: String, base_version: Option<String>, changes: ItemChanges, progress: Option<Arc<dyn Progress>>,
+    pub fn modify(&self, id: String, base_version: Option<String>, changes: ItemChanges, progress: Option<Arc<dyn TransferProgress>>,
         cancel: Option<Arc<Cancel>>) -> Result<Modified, SyncError> {
         self.inner.modify(&id, base_version.as_deref(), &changes, progress.as_deref(), cancel.as_deref())
     }

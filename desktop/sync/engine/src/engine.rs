@@ -80,14 +80,14 @@ impl Cancel {
 }
 
 #[uniffi::export(with_foreign)]
-pub trait Progress: Send + Sync {
+pub trait TransferProgress: Send + Sync {
     fn update(&self, done: u64, total: u64);
 }
 
-struct Watch<'a> { progress: Option<&'a dyn Progress>, cancel: Option<&'a Cancel>, version: Option<String> }
+struct Watch<'a> { progress: Option<&'a dyn TransferProgress>, cancel: Option<&'a Cancel>, version: Option<String> }
 
 impl<'a> Watch<'a> {
-    fn new(progress: Option<&'a dyn Progress>, cancel: Option<&'a Cancel>) -> Self { Watch { progress, cancel, version: None } }
+    fn new(progress: Option<&'a dyn TransferProgress>, cancel: Option<&'a Cancel>) -> Self { Watch { progress, cancel, version: None } }
 }
 
 impl Transfer for Watch<'_> {
@@ -170,6 +170,14 @@ impl Engine {
         let conn = self.db();
         let layout = self.layout(&conn)?;
         Ok(db::by_path(&conn, path)?.map(|row| self.to_item(&conn, &layout, &row)))
+    }
+
+    /// The live item named `name` in folder `parent`, if the engine knows one (an OS re-importing what it already had).
+    pub fn child_named(&self, parent: &str, name: &str) -> Result<Option<Item>, SyncError> {
+        let conn = self.db();
+        let folder = Self::live(&conn, parent)?;
+        let layout = self.layout(&conn)?;
+        Ok(db::by_path(&conn, &paths::join(&folder.path, name))?.map(|row| self.to_item(&conn, &layout, &row)))
     }
 
     // ── items ───────────────────────────────────────────────────────────────
@@ -440,7 +448,7 @@ impl Engine {
 
     /// A file's contents into `destination` (created or truncated): resumed where a dropped connection stopped,
     /// of one version throughout. Returns the item as read.
-    pub fn fetch(&self, id: &str, destination: &str, progress: Option<&dyn Progress>, cancel: Option<&Cancel>) -> Result<Item, SyncError> {
+    pub fn fetch(&self, id: &str, destination: &str, progress: Option<&dyn TransferProgress>, cancel: Option<&Cancel>) -> Result<Item, SyncError> {
         let row = Self::live(&self.db(), id)?;
         if row.kind != ItemKind::File { return Err(SyncError::NotFound { message: format!("{} is not a file", row.path) }); }
         let mut attempts = 0;
@@ -484,11 +492,13 @@ impl Engine {
         Ok(self.to_item(&conn, &layout, &row))
     }
 
-    /// Bytes `offset`..`offset + length` of a file into `destination` (an OS that hydrates part of a file).
+    /// Bytes `offset`..`offset + length` of a file into `destination`, at the same offset (an OS that hydrates part of a file).
     pub fn fetch_range(&self, id: &str, version: Option<&str>, offset: u64, length: u64, destination: &str, cancel: Option<&Cancel>)
         -> Result<Item, SyncError> {
         let row = Self::live(&self.db(), id)?;
+        // The bytes sit where they are in the file (before them, a sparse hole): what an OS's partial hydration takes.
         let mut out = File::create(destination)?;
+        std::io::Seek::seek(&mut out, std::io::SeekFrom::Start(offset))?;
         let mut watch = Watch::new(None, cancel);
         let done = self.remote.download(&row.path, offset, Some(length), version.filter(|v| !v.is_empty()), &mut out, &mut watch)
             .map_err(|e| match e { RemoteError::Conflict(_) => SyncError::Failed { message: "That version is no longer the file’s.".into() }, other => other.into() })?;
@@ -547,7 +557,7 @@ impl Engine {
 
     /// A new file (from `contents`) or folder in `parent`. A name someone took meanwhile keeps both: the new file
     /// comes back under its conflict copy's name.
-    pub fn create(&self, parent: &str, name: &str, kind: ItemKind, contents: Option<&str>, progress: Option<&dyn Progress>, cancel: Option<&Cancel>)
+    pub fn create(&self, parent: &str, name: &str, kind: ItemKind, contents: Option<&str>, progress: Option<&dyn TransferProgress>, cancel: Option<&Cancel>)
         -> Result<Item, SyncError> {
         if !paths::valid_name(name) { return Err(SyncError::Failed { message: format!("“{name}” can’t be a name in tavya.") }); }
         let folder = Self::live(&self.db(), parent)?;
@@ -581,7 +591,7 @@ impl Engine {
     /// A rename or move and/or new contents. New contents are written over the version the edit started from
     /// (`base_version`); if tavya's changed meanwhile, both are kept: tavya's stays (the OS downloads it again) and the
     /// edit is kept beside it as a conflict copy. A file deleted on tavya meanwhile is written back.
-    pub fn modify(&self, id: &str, base_version: Option<&str>, changes: &ItemChanges, progress: Option<&dyn Progress>, cancel: Option<&Cancel>)
+    pub fn modify(&self, id: &str, base_version: Option<&str>, changes: &ItemChanges, progress: Option<&dyn TransferProgress>, cancel: Option<&Cancel>)
         -> Result<Modified, SyncError> {
         let mut row = Self::live(&self.db(), id)?;
         let capabilities = self.layout(&self.db())?.capabilities(&row);

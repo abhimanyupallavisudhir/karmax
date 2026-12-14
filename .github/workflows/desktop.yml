@@ -11,6 +11,11 @@ name: Desktop
 # notarized, since an unsigned Mac app neither opens without a fight nor updates.
 # Each signing step checks its secrets and skips with a notice naming the
 # missing ones. Secrets and where they come from: desktop/README.md.
+# tavya in Finder (desktop/macos over the sync engine desktop/sync): the linux job
+# tests the engine (cargo test) and runs it against a local gateway; the mac job
+# builds it for both architectures, runs the extension's XCTest suite, and embeds
+# the File Provider extension in the app (signed only with its profiles).
+
 
 on:
   workflow_dispatch:
@@ -26,9 +31,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/files-sync-engine.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/files-sync-engine.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -68,6 +73,10 @@ jobs:
         with:
           filters: |
             mac:
+              - 'desktop/macos/**'
+              - 'desktop/sync/**'
+              - 'desktop/scripts/finder.cjs'
+              - 'desktop/src/plugins/finder.cjs'
               - 'desktop/build/entitlements.mac.plist'
               - 'desktop/build/icon-mac.png'
               - 'desktop/electron-builder.config.cjs'
@@ -100,6 +109,19 @@ jobs:
       - name: Unit tests
         working-directory: desktop
         run: npm test
+      - name: Sync engine cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-linux-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-linux-
+      # The engine's own tests (an in-memory tavya), then its CLI for the test against a real gateway below.
+      - name: Sync engine (cargo test)
+        working-directory: desktop/sync
+        run: cargo test --locked -p tavya-sync && cargo build --locked --release -p tavya-sync-cli
       # The end-to-end test boots a real gateway from the repository's own code.
       - name: Install the server (for the end-to-end test)
         run: npm ci --no-audit --no-fund && npm rebuild node-pty
@@ -111,6 +133,10 @@ jobs:
           sudo apt-get install -y -q libfuse2t64 || sudo apt-get install -y -q libfuse2
       - name: The app, end to end (Xvfb, against a local gateway)
         run: xvfb-run -a npx vitest run tests/desktop-app.electron.test.ts tests/offline-files.electron.test.ts tests/stylesheet-heal.electron.test.ts
+      - name: The sync engine against a local gateway
+        env:
+          TAVYA_SYNC_CLI: ${{ github.workspace }}/desktop/sync/target/release/tavya-sync
+        run: npx vitest run tests/files-sync-engine.test.ts
       - name: Build AppImage and .deb (x64, arm64)
         working-directory: desktop
         run: npm run dist:linux
@@ -154,6 +180,19 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      - name: Sync engine cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-mac-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-mac-
+      # The engine for Apple silicon and Intel, its Swift bindings, the extension's XCTest suite (the File Provider
+      # layer driving the real engine over an in-memory project), the universal extension and the app's native module.
+      - name: tavya in Finder (engine, XCTest, extension)
+        run: macos/build.sh test
       # Signing and notarizing only for a release: a pull request's build needs neither.
       - name: Signing certificate
         id: sign
@@ -208,10 +247,11 @@ jobs:
           fi
       # Universal links (applinks:<console host>) are a restricted entitlement:
       # without a Developer ID provisioning profile the app is built without them.
-      - name: Provisioning profile (universal links)
+      - name: Provisioning profiles (universal links, tavya in Finder)
         if: steps.sign.outputs.signed == 'true'
         env:
           MAC_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_PROVISIONING_PROFILE_BASE64 }}
+          MAC_FINDER_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_FINDER_PROVISIONING_PROFILE_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         working-directory: .
         run: |
@@ -225,6 +265,13 @@ jobs:
           fi
           printf '%s' "$MAC_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya.provisionprofile"
           { echo "MAC_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya.provisionprofile"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
+          # tavya in Finder: the extension's own Developer ID profile (App ID io.tavya.app.finder, app group group.io.tavya.sync).
+          if [ -n "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" ]; then
+            printf '%s' "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya-finder.provisionprofile"
+            echo "MAC_FINDER_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya-finder.provisionprofile" >> "$GITHUB_ENV"
+          else
+            echo "::notice title=No Finder extension::Missing secret: MAC_FINDER_PROVISIONING_PROFILE_BASE64 (see desktop/README.md § tavya in Finder). The app is released without Add to Finder."
+          fi
       - name: Build universal DMG and zip
         run: npm run dist:mac
       # electron-builder notarizes and staples the app but not the DMG around it,
@@ -258,6 +305,14 @@ jobs:
         run: |
           app="dist/mac-universal/tavya.app"
           lipo -archs "$app/Contents/MacOS/tavya"
+          # tavya in Finder, when embedded: a universal extension the system can read, and the app's native module.
+          appex="$app/Contents/PlugIns/TavyaFinder.appex"
+          if [ -d "$appex" ]; then
+            lipo -archs "$appex/Contents/MacOS/TavyaFinder"
+            plutil -extract NSExtension.NSExtensionPointIdentifier raw "$appex/Contents/Info.plist"
+            codesign --display --entitlements - "$appex"
+            lipo -archs "$app/Contents/Resources/tavya-finder.node"
+          fi
           if [ "$SIGNED" = true ]; then
             codesign --verify --deep --strict --verbose=2 "$app"
             if [ "$NOTARIZED" = true ]; then
@@ -282,7 +337,7 @@ jobs:
       - name: Remove signing material
         if: always()
         working-directory: .
-        run: rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/tavya.provisionprofile"
+        run: rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/tavya.provisionprofile" "$RUNNER_TEMP/tavya-finder.provisionprofile"
 
   release:
     name: release (GitHub desktop-v<version>)

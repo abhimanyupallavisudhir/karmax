@@ -21,6 +21,7 @@ const { DeviceToken } = require('./device-token.cjs');
 const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
 const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
+const { finderPlugin, loadNative: loadFinder } = require('./plugins/finder.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
 
 const MAC = process.platform === 'darwin';
@@ -258,6 +259,9 @@ function start() {
     });
     updates.start();
 
+    // tavya in Finder (Mac, macOS 13+, builds that carry the extension): src/plugins/finder.cjs.
+    const finder = finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log });
+
     // ── the bridge's plugins (contract 1) ──
     bridge.register('TavyaSignIn', {
       methods: {
@@ -269,7 +273,8 @@ function start() {
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
         ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
-        clearDeviceToken: async () => { await deviceToken.clear(); },
+        // Signing out also takes every project out of Finder and revokes their tokens.
+        clearDeviceToken: async () => { await deviceToken.clear(); await finder?.methods.removeAll().catch(() => {}); },
       },
     });
     bridge.register('TavyaRelay', {
@@ -299,6 +304,7 @@ function start() {
       onListen: (eventName, contents) => { if (eventName === 'open') flushPendingOpen(contents); },
     });
     bridge.register('TavyaOfflineFiles', offlineFilesPlugin({ app, origin: ORIGIN, session: consoleSession, net, shell }));
+    bridge.register('TavyaFinder', finder ? { methods: finder.methods } : null);
 
     // ── menus ──
     function trayMenu() {

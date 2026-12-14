@@ -43,6 +43,20 @@ pub struct MemoryRemote { state: Arc<Mutex<State>> }
 impl MemoryRemote {
     pub fn new() -> MemoryRemote { MemoryRemote::default() }
 
+    /// A small project: data at the top level (`notes.txt`, `photos/trip.jpg`), a repository `site` holding data at
+    /// `site/data` (`report.pdf`), and the wiki.
+    pub fn sample() -> MemoryRemote {
+        let remote = MemoryRemote::new();
+        remote.add_place("top", "", "data", true);
+        remote.add_place("site", "site", "repository", true);
+        remote.add_place("site-data", "site/data", "data", true);
+        remote.add_place("wiki", "wiki", "wiki", true);
+        remote.put("notes.txt", b"notes");
+        remote.put("photos/trip.jpg", &[0xFF, 0xD8, 0xFF, 0xE0]);
+        remote.put("site/data/report.pdf", b"%PDF-1.7");
+        remote
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T { f(&mut self.state.lock().unwrap()) }
 
     /// A place of the project: `data` (with a folder at `path`), `repository` or `wiki`.

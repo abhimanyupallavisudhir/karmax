@@ -251,7 +251,7 @@ fn places_added_removed_or_made_read_only_reach_the_os() {
 }
 
 struct Seen(Mutex<Vec<(u64, u64)>>);
-impl Progress for Seen { fn update(&self, done: u64, total: u64) { self.0.lock().unwrap().push((done, total)); } }
+impl TransferProgress for Seen { fn update(&self, done: u64, total: u64) { self.0.lock().unwrap().push((done, total)); } }
 
 #[test]
 fn fetches_contents_with_progress_resuming_a_dropped_connection_on_the_same_version() {
@@ -268,7 +268,11 @@ fn fetches_contents_with_progress_resuming_a_dropped_connection_on_the_same_vers
     // A range: only those bytes.
     let part = f.dir.join("part.out");
     f.engine.fetch_range(&big.id, Some(&big.content_version), 10, 20, &part.to_string_lossy(), None).unwrap();
-    assert_eq!(std::fs::read(&part).unwrap().len(), 20);
+    let got = std::fs::read(&part).unwrap();
+    assert_eq!(got.len(), 30, "the range at its own offset");
+    assert_eq!(&got[10..], &f.remote.bytes("site/data/raw/big.bin").unwrap()[10..30]);
+    // Of another version than asked: refused (the OS asks again).
+    assert!(f.engine.fetch_range(&big.id, Some("old"), 0, 10, &part.to_string_lossy(), None).is_err());
     // Cancelled: stops.
     let cancel = Cancel::default();
     cancel.cancel();

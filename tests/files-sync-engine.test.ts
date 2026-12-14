@@ -62,7 +62,7 @@ describe.skipIf(!built)('the sync engine against a real server', () => {
     expect(got.version).toBe((await (await f.get('site/data/raw/big.bin', f.maintainer)).json()).version);
     const part = path.join(f.work, 'part.out');
     expect(await f.sync(['range', 'site/data/raw/big.bin', '1000', '50', part])).toMatchObject({ size: 300_000 });
-    expect(fs.readFileSync(part).equals(f.corpus.find((c) => c.path === 'big.bin')!.data.subarray(1000, 1050))).toBe(true);
+    expect(fs.readFileSync(part).subarray(1000).equals(f.corpus.find((c) => c.path === 'big.bin')!.data.subarray(1000, 1050))).toBe(true);
 
     // Someone changes things in Files: the engine learns it from the log, and a rename keeps the item's id.
     const pages = await f.sync(['ls', 'site/data/raw/pages']);
