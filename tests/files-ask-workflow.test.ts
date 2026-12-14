@@ -6,6 +6,7 @@ import { connectLiveAuthority } from '../src/platform/tokens.js';
 import { putFileGrant } from '../src/store/file-shares.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { newId } from '../src/util/id.js';
+import { FILE_ADDED, FILE_EVENT_SOURCE, fileAutomationTrigger } from '../src/domain/file-events.js';
 
 /**
  * Ask about a folder in Files, end to end (wiki features/project-files § Ask
@@ -99,6 +100,29 @@ describe('asking about files', () => {
     expect(said).toContain('"files":[{"path":"2024/q4.md","size":13},{"path":"q3.md","size":24}]');
     expect(said).toContain('Revenue grew 12% in Q3.');
     expect((await h.store.currentWorld(asked.body.id))).toMatchObject({ kind: 'none' });
+  });
+
+  it('gives a run a file landing started (file.added, D2) the file as a reference, which it reads without a computer', { timeout: 120_000 }, async () => {
+    const { project, data } = await drive();
+    const owner = await person('Ida');
+    await h.authorization.grant('system:test', { principalId: `user:${owner.user.id}`, scopeKey: organizationScope('org_personal'), profileId: 'superadmin' });
+    const ownerToken = (await h.tokens.mintPrincipal(`user:${owner.user.id}`, ['*'], undefined, undefined, 'org_personal')).token;
+    // "When a file lands in Reports/, run this": an armed series, without a computer, already about that file once (deduped by path).
+    const prompt = ['Summarize what landed.', '@instructed Files attached: the person attached these from Files',
+      `@tool read_project_files {"project_id": "${project.id}", "path": "Reports/q3.md"}`].join('\n');
+    const series = await h.api.createTask(ownerToken, { projectId: project.id, workflow: 'software-dev', prompt,
+      params: { prompt, computer: { provider: 'none' }, triggers: [fileAutomationTrigger('Reports')], repeatable: true,
+        projectFiles: [{ projectId: project.id, path: 'Reports/q3.md' }] } });
+    const landed = { projectId: project.id, path: 'Reports/q3.md', place: data.id, kind: 'file' as const };
+    // What the dispatcher hands over when the file lands (src/platform/trigger-scheduler.ts → fireTriggeredTask).
+    const system = (await h.tokens.mintPrincipal('system:triggers', ['*'], undefined, 10 * 60_000)).token;
+    const { startedTaskId } = await h.api.fireTriggeredTask(system, series.id, 'clone', { eventId: newId('ev'), source: FILE_EVENT_SOURCE, type: FILE_ADDED,
+      key: `${data.id}:Reports/q3.md`, subject: 'Reports', receivedAt: Date.now(), hops: 0, payload: { path: 'Reports/q3.md', file: landed } });
+    const run = (await h.store.getTask(startedTaskId))!;
+    expect(run.params.projectFiles).toEqual([landed]);
+    const said = await reply(startedTaskId);
+    expect(said).toContain('instructed: Files attached');
+    expect(said).toContain('Revenue grew 12% in Q3.');
   });
 
   it('lets someone holding only a share ask about it, and nothing else of the project', { timeout: 150_000 }, async () => {
