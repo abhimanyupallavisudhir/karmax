@@ -6,7 +6,7 @@ import {
   failDeriveJob, holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaims, type DeriveJob, type DerivedRecord,
 } from '../store/derivatives.js';
 import {
-  DERIVERS, DERIVE_PRIORITY, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
+  DERIVERS, DERIVE_PRIORITY, DeriveOutdated, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
 } from '../domain/derivatives.js';
 import { entryContent, FileNotFoundError, type FileEntry, type FileNode, type FileReadOptions, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
 import type { Converters } from '../world/derive/converters.js';
@@ -55,6 +55,8 @@ export interface DerivationsDeps {
 
 /** At most this many entries of one listing are looked up (a Photos view of 100,000 files says what it can). */
 export const LISTING_LOOKUP_MAX = 5_000;
+/** How long a deriver the converter host does not know yet (an outdated container) is left alone before the host is asked again. */
+export const OUTDATED_RETRY_MS = 5 * 60_000;
 /** How long a converter host that did not answer is left alone before its jobs are tried again. */
 export const CONVERTERS_DOWN_MS = 30_000;
 /** A sample of a content's blobs: enough that a prune removing any of the content is noticed. */
@@ -74,6 +76,8 @@ export class Derivations {
 
   /** Until when the converter host is taken as down (it did not answer). */
   private convertersDownUntil = 0;
+  /** Derivers the converter host does not know yet (it predates them), until when their jobs are left alone. */
+  private readonly outdatedUntil = new Map<string, number>();
 
   constructor(private readonly deps: DerivationsDeps) {}
 
@@ -89,7 +93,8 @@ export class Derivations {
     const now = this.now();
     return this.registry.map((spec) => spec.name).filter((name) => {
       const implementation = this.implementations[name];
-      return !!implementation && (!implementation.converters || (!!this.deps.converters && now >= this.convertersDownUntil));
+      return !!implementation && (!implementation.converters || (!!this.deps.converters && now >= this.convertersDownUntil))
+        && now >= (this.outdatedUntil.get(name) ?? 0);
     });
   }
 
@@ -271,6 +276,16 @@ export class Derivations {
       if (this.stopping.signal.aborted) {
         // This server is stopping: the job runs again at once wherever a worker is, nothing counted against the file.
         await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined);
+        return;
+      }
+      if (error instanceof DeriveOutdated) {
+        // The deriver container is older than this app: this deriver's jobs wait (nothing counted) and the host is asked again later.
+        const until = this.now() + OUTDATED_RETRY_MS;
+        if (this.now() >= (this.outdatedUntil.get(job.deriver) ?? 0))
+          this.deps.log?.(`derivations: the deriver does not know ${job.deriver} yet (${message(error)}); its jobs wait, asked again in ${OUTDATED_RETRY_MS / 60_000} min`);
+        this.outdatedUntil.set(job.deriver, until);
+        this.deps.converters?.forget();
+        await deferDeriveJob(this.deps.store.db, job, until, this.now()).catch(() => undefined);
         return;
       }
       if (error instanceof DeriveUnavailable) {

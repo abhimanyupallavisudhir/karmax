@@ -73,6 +73,8 @@ const PREVIEW = 4096;
 
 /** A failure the file caused (it cannot be converted): the app gives up on it sooner. */
 class Refusal extends Error {}
+/** An op this host does not know (the app is newer): the app keeps its jobs for a host that does. */
+class Unknown extends Error {}
 
 const hasPrlimit = fs.existsSync('/usr/bin/prlimit');
 
@@ -518,7 +520,7 @@ export async function handle(request, { root, scratch, timeoutMs = JOB_TIMEOUT_M
   if (request.op === 'ping') return { meta: { tools: tools() }, outputs: [], cleanup: () => {} };
   const name = String(request.source ?? '');
   if (!SOURCE.test(name)) throw new Error('no such source');
-  if (request.op !== 'video' && !Object.hasOwn(OPS, request.op)) throw new Error(`unknown op ${String(request.op).slice(0, 40)}`);
+  if (request.op !== 'video' && !Object.hasOwn(OPS, request.op)) throw new Unknown(`unknown op ${String(request.op).slice(0, 40)}`);
   const source = path.join(root, name);
   const dir = fs.mkdtempSync(path.join(scratch, 'job-'));
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
@@ -601,7 +603,7 @@ export function serve({ socket, scratch, concurrency = 2 }) {
         answer = { ok: true, meta: result.meta, outputs: result.outputs.map(({ variant, bytes }) => ({ variant, bytes })),
           ...(result.bytesRead !== undefined ? { bytesRead: result.bytesRead } : {}) };
       } catch (error) {
-        answer = { ok: false, refused: error instanceof Refusal, error: error instanceof Error ? error.message : String(error) };
+        answer = { ok: false, refused: error instanceof Refusal, ...(error instanceof Unknown ? { unknown: true } : {}), error: error instanceof Error ? error.message : String(error) };
       } finally { release(); }
       try {
         connection.write(`${JSON.stringify(answer)}\n`);

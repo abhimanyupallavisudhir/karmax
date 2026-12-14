@@ -9,7 +9,7 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { PassThrough, Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
+import { DeriveOutdated, DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
 
 /**
  * The app's side of the converter host (converter-host.mjs): where it is,
@@ -201,6 +201,9 @@ export class Converters {
     });
   }
 
+  /** Ask a host of its own (a container) for its tools again at the next start(): it may have been updated since. */
+  forget(): void { if (this.options.socket) this.ready = undefined; }
+
   close(): void {
     this.child?.stdin?.end();
     this.child?.kill('SIGTERM');
@@ -265,10 +268,12 @@ class AnswerReader {
   }
 
   private parse(line: string): AnswerReader['header'] {
-    let answer: { ok?: unknown; refused?: unknown; error?: unknown; meta?: unknown; outputs?: unknown };
+    let answer: { ok?: unknown; refused?: unknown; unknown?: unknown; error?: unknown; meta?: unknown; outputs?: unknown };
     try { answer = JSON.parse(line); } catch { throw new OutOfProtocol('not JSON'); }
     if (answer?.ok !== true) {
       const error = typeof answer?.error === 'string' ? answer.error.slice(0, 500) : 'conversion failed';
+      // A host older than this app (C4's says only "unknown op …"): its jobs wait for the host to be updated.
+      if (answer?.unknown === true || /^unknown op /.test(error)) throw this.failure = new DeriveOutdated(error);
       throw this.failure = answer?.refused === true ? new DeriveRefusal(error) : new Error(error);
     }
     if (!Array.isArray(answer.outputs)) throw new OutOfProtocol('no list of outputs');

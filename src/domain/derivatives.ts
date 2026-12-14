@@ -190,5 +190,13 @@ export function deriveBackoffMs(attempts: number): number {
 /** A converter refused the file itself (bad input, too large, too slow): retrying the same bytes will not help much. */
 export class DeriveRefusal extends Error {}
 
+/**
+ * The converter host does not know this deriver yet (the app was updated
+ * before the deriver container: its tools say nothing of it, or it answers
+ * "unknown op"). Not the file's fault, nor an outage of the host: that
+ * deriver's jobs wait, no attempt counted, and the host is asked again later.
+ */
+export class DeriveOutdated extends Error {}
+
 /** This server cannot run a deriver just now (no converter host, or it is down): its job waits, no attempt counted. */
 export class DeriveUnavailable extends Error {}

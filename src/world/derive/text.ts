@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import {
-  DeriveRefusal, OCR_DERIVER, OFFICE_TEXT_DERIVER, PDF_TEXT_DERIVER, TEXT_DERIVER, mediaKind,
+  DeriveOutdated, DeriveRefusal, OCR_DERIVER, OFFICE_TEXT_DERIVER, PDF_TEXT_DERIVER, TEXT_DERIVER, mediaKind,
 } from '../../domain/derivatives.js';
 import { TEXT_FILE_MAX, textOf } from '../../domain/file-search.js';
 import { held, type ConversionOp, type ConverterTools } from './converters.js';
@@ -52,7 +52,10 @@ function hosted(spec: typeof PDF_TEXT_DERIVER, op: (name: string) => ConversionO
       const file = held(opened);
       try {
         const tools = await converters.start();
-        if (!needs(tools, name)) throw new Error(`this server has no converter for ${spec.name} text`);
+        const has = needs(tools, name);
+        // A host whose tools say nothing of this extractor predates it: the job waits for an updated one.
+        if (has === undefined) throw new DeriveOutdated(`the deriver does not know ${spec.name} text yet`);
+        if (!has) throw new Error(`this server has no converter for ${spec.name} text`);
         if (!spec.accepts({ name, size: file.size })) throw new DeriveRefusal('too large to read');
         const result = await converters.convert(op(name), { name, size: file.size, stream: file.stream, ...(file.range ? { range: file.range } : {}) },
           signal ? { signal } : {});

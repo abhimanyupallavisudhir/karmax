@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -65,7 +66,7 @@ case "$out" in *.webp) cat "${bin}/webp" > "$out" ;; *) printf '\\377\\330\\377s
 `, { mode: 0o755 });
 }
 
-async function fixture(postgres: boolean, options: { converters?: 'host' | 'real' | 'none' | 'down'; extract?: boolean } = {}) {
+async function fixture(postgres: boolean, options: { converters?: 'host' | 'real' | 'none' | 'down'; socket?: string; extract?: boolean } = {}) {
   const f = await projectFilesFixture(cleanups, postgres ? { store: await postgresStore() } : {});
   const organizationId = f.project.organizationId!;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derivations-'));
@@ -73,7 +74,7 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'real
   standIns(path.join(dir, 'bin'));
   // The worker's clock: now, moved on by `advance` (backoffs).
   let ahead = 0;
-  const converters = options.converters === 'none' ? undefined
+  const converters = options.socket ? new Converters({ socket: options.socket, requestTimeoutMs: 5_000 }) : options.converters === 'none' ? undefined
     : options.converters === 'down' ? new Converters({ socket: path.join(dir, 'nobody.sock') })
       // The real tools (text for search: pdftotext, tesseract, LibreOffice), as the deriver container has them.
       : options.converters === 'real' ? new Converters({ home: path.join(dir, 'home') })
@@ -379,4 +380,64 @@ describe.skipIf(!extractTools).each(backends)('text for search ($name)', ({ post
     expect((await search('4711')).body.results.map((result: any) => result.path)).toEqual(['site/data/raw/scans/receipt.pdf']);
     expect((await search('revenue')).body.results.map((result: any) => result.path).sort()).toEqual(['site/data/raw/papers/later.pdf', 'site/data/raw/papers/report.pdf']);
   }, 300_000);
+});
+
+/**
+ * The app updated before the deriver container (review of be45d230): a host
+ * that does not know an extractor yet — its tools say nothing of it, or it
+ * answers "unknown op" — is outdated, not the file's fault. The jobs wait,
+ * nothing counted, the host is asked again later, and they run once it knows.
+ */
+describe.each(backends)('an outdated deriver ($name)', ({ postgres }) => {
+  it('keeps text jobs queued without a try counted while the deriver does not know them, and runs them once it does', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-outdated-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const socket = path.join(dir, 'host.sock');
+    // The deriver as C4 built it: thumbnails only. Then one that knows the ops but not yet the tools' flags, then today's.
+    let generation: 'c4' | 'protocol' | 'current' = 'c4';
+    const asked: string[] = [];
+    const server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n')));
+        const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
+        if (request.op === 'ping') {
+          answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, ...(generation === 'c4' ? {} : { text: true, ocr: true }) } }, outputs: [] });
+          return;
+        }
+        asked.push(request.op);
+        if (['image', 'heic', 'pdf', 'office', 'video'].includes(request.op)) { answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP); return; }
+        if (generation !== 'current') { answer({ ok: false, error: `unknown op ${request.op}` }); return; }
+        const text = Buffer.from(request.op === 'ocr' ? '' : 'Quarterly okapi census');
+        answer({ ok: true, meta: { pages: 1, chars: text.length }, outputs: text.length ? [{ variant: 'text', bytes: text.length }] : [] }, text);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const f = await fixture(postgres, { socket, extract: true });
+    await f.write({ 'site/data/raw/papers/census.pdf': Buffer.from('%PDF-1.4 census') });
+    const textJobs = async () => (await f.store.db.prepare("SELECT deriver, state, attempts, runAfter FROM derive_jobs WHERE deriver IN ('pdf', 'ocr') ORDER BY deriver").all()) as Array<Record<string, unknown>>;
+    await f.drain();
+    // C4's deriver: its tools say nothing of text or OCR. Waiting, nothing counted, not asked; the thumbnail is made.
+    expect((await textJobs()).map((job) => [job.deriver, job.state, Number(job.attempts)])).toEqual([['ocr', 'queued', 0], ['pdf', 'queued', 0]]);
+    expect(asked).toEqual(['pdf']);
+    expect(f.derivations.runnable()).not.toContain('pdf');
+    // Said once per deriver, not once per file.
+    expect(f.logs.filter((line) => /deriver does not know/.test(line)).map((line) => /know (\w+) yet/.exec(line)?.[1]).sort()).toEqual(['ocr', 'pdf']);
+    // Updated, but answering an op it does not know (the old protocol): still waiting, nothing counted.
+    generation = 'protocol';
+    f.advance(6 * 60_000);
+    await f.drain();
+    expect((await textJobs()).map((job) => [job.deriver, job.state, Number(job.attempts)])).toEqual([['ocr', 'queued', 0], ['pdf', 'queued', 0]]);
+    // Today's deriver: they run, the PDF is found by its words.
+    generation = 'current';
+    f.advance(6 * 60_000);
+    await f.drain();
+    expect(await textJobs()).toEqual([]);
+    expect((await f.store.db.prepare("SELECT extractor, text FROM file_texts WHERE extractor <> 'text'").all())).toEqual([{ extractor: 'pdf', text: 'Quarterly okapi census' }]);
+  }, 120_000);
 });
