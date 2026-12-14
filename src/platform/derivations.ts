@@ -76,6 +76,8 @@ export class Derivations {
 
   /** Until when the converter host is taken as down (it did not answer). */
   private convertersDownUntil = 0;
+  /** Background derivers' jobs (OCR) running in this process now, and reserved by a claim in progress. */
+  private backgroundRunning = 0;
   /** Derivers the converter host does not know yet (it predates them), until when their jobs are left alone. */
   private readonly outdatedUntil = new Map<string, number>();
 
@@ -217,10 +219,22 @@ export class Derivations {
   async runOnce(): Promise<boolean> {
     // Stopped: nothing more is claimed here (a drain in hand ends).
     if (this.stopping.signal.aborted) return false;
-    const runnable = this.runnable();
+    // A background deriver (OCR: minutes a scanned book) takes at most all slots but one: thumbnails always have one.
+    // Decided and reserved before the claim's first await, so two loops never both take the last.
+    const backgroundRoom = this.backgroundRunning < Math.max(1, (this.deps.concurrency ?? 2) - 1);
+    const runnable = this.runnable().filter((name) => backgroundRoom || !this.registry.find((spec) => spec.name === name)?.background);
     if (!runnable.length) return false;
-    const job = await claimDeriveJob(this.deps.store.db, this.now(), DERIVE_LEASE_MS, runnable);
+    if (backgroundRoom) this.backgroundRunning++;
+    let job: DeriveJob | undefined;
+    try { job = await claimDeriveJob(this.deps.store.db, this.now(), DERIVE_LEASE_MS, runnable); }
+    catch (error) { if (backgroundRoom) this.backgroundRunning--; throw error; }
+    const background = !!job && !!this.registry.find((spec) => spec.name === job!.deriver)?.background;
+    if (backgroundRoom && !background) this.backgroundRunning--;
     if (!job) return false;
+    try { return await this.runClaimed(job); } finally { if (background) this.backgroundRunning--; }
+  }
+
+  private async runClaimed(job: DeriveJob): Promise<boolean> {
     const implementation = this.implementations[job.deriver];
     const jobs = [job, ...(implementation?.batch && implementation.batch > 1 ? await claimMoreDeriveJobs(this.deps.store.db, job, implementation.batch - 1, this.now()) : [])];
     const renew = setInterval(() => { void renewDeriveClaims(this.deps.store.db, job, this.now()).catch(() => undefined); }, DERIVE_LEASE_MS / 3);

@@ -441,3 +441,60 @@ describe.each(backends)('an outdated deriver ($name)', ({ postgres }) => {
     expect((await f.store.db.prepare("SELECT extractor, text FROM file_texts WHERE extractor <> 'text'").all())).toEqual([{ extractor: 'pdf', text: 'Quarterly okapi census' }]);
   }, 120_000);
 });
+
+/**
+ * OCR never holds every slot (review of be45d230: two big scans could hold
+ * both for minutes): with 2 slots it takes one, and a photo uploaded behind
+ * the scans gets its thumbnail meanwhile.
+ */
+describe.each(backends)('OCR and the slots ($name)', ({ postgres }) => {
+  it('runs one OCR job at a time of two slots: a thumbnail is made while scans are being read', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-slots-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const socket = path.join(dir, 'host.sock');
+    let reading = 0, mostAtOnce = 0;
+    const waiting: Array<() => void> = [];
+    const server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n')));
+        const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
+        if (request.op === 'ping') { answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, text: true, ocr: true } }, outputs: [] }); return; }
+        if (request.op === 'ocr') {
+          reading++; mostAtOnce = Math.max(mostAtOnce, reading);
+          waiting.push(() => { reading--; answer({ ok: true, meta: { pages: 1, ocrPages: 1 }, outputs: [] }); });
+          return;
+        }
+        if (request.op === 'pdf-text') { answer({ ok: true, meta: { pages: 1 }, outputs: [] }); return; }
+        answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => { for (const go of waiting.splice(0)) go(); server.close(() => resolve()); }));
+    const f = await fixture(postgres, { socket, extract: true });
+    await f.write({ 'site/data/raw/scans/one.pdf': Buffer.from('%PDF-1.4 scan one'), 'site/data/raw/scans/two.pdf': Buffer.from('%PDF-1.4 scan two'),
+      'site/data/raw/scans/three.pdf': Buffer.from('%PDF-1.4 scan three') });
+    // The scans' thumbnails and text layers first (OCR runs behind them), then OCR takes one slot and hangs there.
+    f.derivations.start();
+    for (let waited = 0; reading < 1 && waited < 20_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(reading).toBe(1);
+    // A photo uploaded now gets the other slot.
+    await f.write({ 'site/data/raw/photos/beach.jpg': photo('beach-slots') });
+    const thumbnail = async () => (await f.listing('site/data/raw/photos')).body.entries.find((entry: any) => entry.name === 'beach.jpg')?.derived;
+    for (let waited = 0; !(await thumbnail())?.thumb && waited < 20_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await thumbnail()).toMatchObject({ thumb: true });
+    expect(reading).toBe(1);
+    // Each scan read in turn, never two at once.
+    for (let waited = 0; waited < 20_000 && Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver = 'ocr'").get() as any).n) < 3; waited += 50) {
+      waiting.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(mostAtOnce).toBe(1);
+    await f.derivations.stop();
+  }, 120_000);
+});
