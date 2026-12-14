@@ -38,6 +38,8 @@ export const FILE_IMPORT_TABLES = `
   );
   CREATE INDEX IF NOT EXISTS idx_file_imports_due ON file_imports(state, runAfter);
   CREATE INDEX IF NOT EXISTS idx_file_imports_project ON file_imports(projectId, createdAt);
+  CREATE INDEX IF NOT EXISTS idx_file_imports_principal ON file_imports(principal, state);
+  CREATE INDEX IF NOT EXISTS idx_file_imports_claimed ON file_imports(claimedUntil);
   CREATE TABLE IF NOT EXISTS file_import_folders (
     importId TEXT NOT NULL, seq INTEGER NOT NULL, sourceId TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL,
     page TEXT, done INTEGER NOT NULL, found INTEGER NOT NULL,
@@ -64,6 +66,8 @@ export const FILE_IMPORT_TABLES = `
 export const FILE_IMPORT_DOWN = `
   DROP INDEX IF EXISTS idx_file_imports_due;
   DROP INDEX IF EXISTS idx_file_imports_project;
+  DROP INDEX IF EXISTS idx_file_imports_principal;
+  DROP INDEX IF EXISTS idx_file_imports_claimed;
   DROP INDEX IF EXISTS idx_file_import_folders_next;
   DROP INDEX IF EXISTS idx_file_import_folders_path;
   DROP INDEX IF EXISTS idx_file_import_items_next;
@@ -202,18 +206,23 @@ export async function countActiveImports(db: SqlDatabase, principal: string): Pr
  * whose lease is free or lapsed, claimed for `leaseMs`. Claims are
  * compare-and-swap on the row, so several servers can run imports at once.
  */
-export async function claimFileImport(db: SqlDatabase, now: number, leaseMs: number, except: readonly string[] = []): Promise<FileImportRow | undefined> {
-  for (const state of ['running', 'queued', 'paused'] as const) {
-    const rows = await db.prepare(`SELECT id FROM file_imports WHERE state = ? AND runAfter <= ? AND (claimedUntil IS NULL OR claimedUntil < ?)
-      ORDER BY runAfter LIMIT 8`).all(state, now, now) as Row[];
-    for (const row of rows) {
-      const id = String(row.id);
-      if (except.includes(id)) continue;
-      const token = crypto.randomBytes(9).toString('base64url');
-      const result = await db.prepare(`UPDATE file_imports SET claimToken = ?, claimedUntil = ? WHERE id = ? AND state = ? AND (claimedUntil IS NULL OR claimedUntil < ?)`)
-        .run(token, now + leaseMs, id, state, now);
-      if (Number(result.changes ?? 0) === 1) return getFileImport(db, id);
-    }
+export async function claimFileImport(db: SqlDatabase, now: number, leaseMs: number, except: readonly string[] = [], perOrganization = Infinity)
+  : Promise<FileImportRow | undefined> {
+  // Whichever has waited longest, of an organization running fewer than `perOrganization` (on any server): a run that
+  // used its time slice comes back due now, behind those already waiting. Two servers claiming at once may let an
+  // organization run one more for a slice: tolerated (the cap is fairness, not a limit anyone is billed by).
+  const busy = Number.isFinite(perOrganization) ? `AND organizationId NOT IN (SELECT organizationId FROM file_imports
+      WHERE claimedUntil >= ? AND state IN ('queued', 'running', 'paused') GROUP BY organizationId HAVING COUNT(*) >= ?)` : '';
+  const rows = await db.prepare(`SELECT id, state FROM file_imports WHERE state IN ('queued', 'running', 'paused') AND runAfter <= ?
+      AND (claimedUntil IS NULL OR claimedUntil < ?) ${busy} ORDER BY runAfter LIMIT 16`)
+    .all(now, now, ...(busy ? [now, perOrganization] : [])) as Row[];
+  for (const row of rows) {
+    const id = String(row.id);
+    if (except.includes(id)) continue;
+    const token = crypto.randomBytes(9).toString('base64url');
+    const result = await db.prepare(`UPDATE file_imports SET claimToken = ?, claimedUntil = ? WHERE id = ? AND state = ? AND (claimedUntil IS NULL OR claimedUntil < ?)`)
+      .run(token, now + leaseMs, id, String(row.state), now);
+    if (Number(result.changes ?? 0) === 1) return getFileImport(db, id);
   }
   return undefined;
 }
@@ -398,4 +407,9 @@ export async function deleteProjectFileImports(db: SqlDatabase, projectId: strin
     await db.prepare('DELETE FROM file_import_seen WHERE attachmentId = ?').run(row.attachmentId);
   }
   await db.prepare('DELETE FROM file_imports WHERE projectId = ?').run(projectId);
+}
+
+/** A data resource deleted: what imports remember having put there goes with it (a later import brings it over again). */
+export async function deletePlaceImportRows(db: SqlDatabase, attachmentId: string): Promise<void> {
+  await db.prepare('DELETE FROM file_import_seen WHERE attachmentId = ?').run(attachmentId);
 }

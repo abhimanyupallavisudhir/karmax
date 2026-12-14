@@ -7183,7 +7183,12 @@ export class Gateway {
           if (!which && method === 'GET') {
             if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
             return this.json(res, 200, { imports: await service.list(projectId!, { active: url.searchParams.get('active') === '1',
-              limit: Math.min(100, Number(url.searchParams.get('limit') || 0) || 20) }) });
+              limit: Math.min(100, Number(url.searchParams.get('limit') || 0) || 20) }, caller.principal) });
+          }
+          if (which && which !== 'accounts' && which !== 'folders' && !verb && method === 'GET') {
+            if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
+            const found = await service.get(projectId!, which, caller.principal);
+            return found ? this.json(res, 200, found) : this.json(res, 404, { error: 'No such import in this project.' });
           }
           if (!(await may('project:settings:write'))) return this.json(res, 403, { error: 'Importing into a project’s files needs project:settings:write (who may change its data).' });
           if (!which && method === 'POST') {
@@ -7205,12 +7210,12 @@ export class Gateway {
             return this.json(res, 200, await service.folders(project.organizationId, projectId!, caller, connection,
               url.searchParams.get('folder') ?? undefined, url.searchParams.get('page') ?? undefined));
           }
-          if (which && !verb && method === 'GET') {
-            const found = await service.get(projectId!, which);
-            return found ? this.json(res, 200, found) : this.json(res, 404, { error: 'No such import in this project.' });
-          }
           if (which && verb && method === 'POST') {
-            const view = verb === 'cancel' ? await service.cancel(projectId!, which) : await service.resume(projectId!, which);
+            // Resuming reads the starter's account again: only they (or their task) may. Stopping reads nothing: anyone who may change the data may.
+            const row = await service.row(projectId!, which);
+            if (row && verb === 'resume' && row.principal !== caller.principal)
+              return this.json(res, 403, { error: 'Only whoever started an import can resume it (it reads their account). Start your own instead.' });
+            const view = verb === 'cancel' ? await service.cancel(projectId!, which, caller.principal) : await service.resume(projectId!, which, caller.principal);
             if (!view) return this.json(res, 404, { error: 'No such import in this project.' });
             await this.deps.authorization?.audit(caller.principal, `files.import.${verb}`, `project:${projectId}`, { import: which });
             return this.json(res, 200, view);
@@ -14258,6 +14263,27 @@ export class Gateway {
         if (!place.storageLocationId) return true;
         const usage = await store.storageLocationUsageForQuota(place.storageLocationId, (usage) => usage.quotaBytes != null && usage.retainedBytes >= usage.quotaBytes);
         return usage.quotaBytes == null || usage.retainedBytes < usage.quotaBytes;
+      },
+      // Judged again as it runs (wiki features/project-files § Imports): whoever started it (a task: the person it acts for) may still
+      // change the project's data, and the folder it imports into is still the data it writes.
+      recheck: async (row) => {
+        let person = row.principal;
+        const task = /^task:(.+)$/.exec(row.principal)?.[1];
+        if (task) {
+          if (!(await store.taskMetadataAsync(task))) throw new ImportRefusal('The task that started it is gone.', 403);
+          const user = await store.taskPersonUserId(task);
+          if (!user) throw new ImportRefusal('The task that started it acts for nobody now.', 403);
+          person = `user:${user}`;
+        }
+        if (this.deps.authorization) {
+          const caps = await this.deps.authorization.capabilitiesAsync(person, row.projectId, row.organizationId);
+          if (!allows(caps, 'project:settings:write')) throw new ImportRefusal('Whoever started it may no longer change this project’s data.', 403);
+        }
+        const top = (await store.listResourceAttachments(row.projectId, true)).find(topLevelResource);
+        const at = await this.fileChanges(() => row.principal).locate(row.projectId, `${row.destination}/.import`,
+          top ? { segments: [], id: top.id, name: top.name, shape: 'directory' } : undefined).catch(() => undefined);
+        if (!at || at.attachmentId !== row.attachmentId || at.inside.split('/').slice(0, -1).join('/') !== row.inside)
+          throw new ImportRefusal('The folder it imports into was removed or moved in Settings.', 404);
       },
       changed: (projectId) => this.filesChanged([projectId]),
       ...(this.deps.fileImports?.endpoints ? { endpoints: this.deps.fileImports.endpoints } : {}),

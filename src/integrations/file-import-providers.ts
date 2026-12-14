@@ -153,7 +153,8 @@ abstract class Client {
       catch (error) { throw new ProviderAuthError(error instanceof Error ? error.message : String(error)); }
       let response: Response;
       try {
-        response = await this.fetcher(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
+        // Never followed: a redirect would carry the account's token to wherever it points.
+        response = await this.fetcher(url, { ...init, redirect: 'manual', headers: { ...init.headers, authorization: `Bearer ${token}` } });
       } catch (error) {
         if (init.signal?.aborted) throw error;
         // The network, not the provider: once more after a moment, then said.
@@ -161,6 +162,10 @@ abstract class Client {
         throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} could not be reached: ${error instanceof Error ? error.message : String(error)}`, 502);
       }
       if (response.ok || (stream && response.status === 206)) return response;
+      if ((response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect') {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} sent the download elsewhere; it was not followed.`, 502);
+      }
       const body = await response.text().catch(() => '');
       if (response.status === 401 || this.unauthorized(response, body)) {
         if (!fresh && response.status === 401) { fresh = true; continue; }
@@ -313,7 +318,8 @@ class GoogleDrive extends Client implements SourceProvider {
       }
       const unimportable = googleUnimportable(mime);
       const size = file.size !== undefined ? Number(file.size) : undefined;
-      entries.push({ id, name, kind: 'file', revision: String(file.md5Checksum ?? file.headRevisionId ?? version),
+      // Its head revision, which a download is pinned to (a part never comes from another revision); else its checksum.
+      entries.push({ id, name, kind: 'file', revision: file.headRevisionId ? `head:${String(file.headRevisionId)}` : String(file.md5Checksum ?? version),
         ...(size !== undefined && Number.isSafeInteger(size) ? { size } : {}), ...(modified !== undefined ? { modified } : {}),
         ...(unimportable ? { unimportable } : {}) });
     }
@@ -351,19 +357,37 @@ class GoogleDrive extends Client implements SourceProvider {
           { exportLinks?: Record<string, string> };
         const link = links.exportLinks?.[entry.export.mime];
         if (!link) throw new ProviderError('Google Drive has no export of this file in that format.', 422);
+        if (!googleHost(link, this.options.endpoints?.google)) throw new ProviderError('Google Drive gave an export link to another site; it was not used.', 422);
         response = await this.request(link, { signal: controller.signal }, true);
       }
       const length = Number(response.headers.get('content-length'));
       return { body: this.stream(response, controller), ...(Number.isSafeInteger(length) && length >= 0 && response.headers.get('content-length') ? { size: length } : {}) };
     }
-    const response = await this.request(this.url(`files/${encodeURIComponent(entry.id)}`, { alt: 'media', supportsAllDrives: 'true', acknowledgeAbuse: 'false' }),
-      { signal: controller.signal, headers: rangeHeader(options.offset, options.length) }, true);
+    const head = /^head:(.+)$/.exec(entry.revision ?? '')?.[1];
+    let response: Response;
+    try {
+      response = await this.request(this.url(head ? `files/${encodeURIComponent(entry.id)}/revisions/${encodeURIComponent(head)}` : `files/${encodeURIComponent(entry.id)}`,
+        { alt: 'media', supportsAllDrives: 'true', acknowledgeAbuse: 'false' }), { signal: controller.signal, headers: rangeHeader(options.offset, options.length) }, true);
+    } catch (error) {
+      // The revision listed is gone: the file changed since (Google keeps a file's old revisions a while, not for ever).
+      if (head && error instanceof ProviderNotFound) throw new ProviderError('It changed while being imported: import it again.', 409);
+      throw error;
+    }
     if (options.offset && response.status !== 206) {
       await response.body?.cancel().catch(() => undefined);
       throw new ProviderError('Google Drive did not resume the download where it stopped.', 502);
     }
     return { body: this.stream(response, controller) };
   }
+}
+
+/** An export link the account's token may go to: Google's own (docs.google.com, *.googleapis.com) over HTTPS, or the configured endpoint (tests). */
+export function googleHost(link: string, endpoint?: string): boolean {
+  let url: URL;
+  try { url = new URL(link); } catch { return false; }
+  if (endpoint) { try { if (url.origin === new URL(endpoint).origin) return true; } catch { /* not a URL */ } }
+  return url.protocol === 'https:' && !url.username && !url.password && !url.port
+    && (url.hostname === 'docs.google.com' || url.hostname === 'googleapis.com' || url.hostname.endsWith('.googleapis.com'));
 }
 
 // ── Dropbox (API v2) ──

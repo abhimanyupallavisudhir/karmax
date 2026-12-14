@@ -398,6 +398,22 @@ export class ProjectFileChanges {
     return { attachmentId: made.id, name: made.name, made: true, inside: folder ? inside.slice(folder.length).join('/') : '' };
   }
 
+  /**
+   * Which data a Files path of the default view writes into now, if any, as
+   * `uploadTarget` would find it, but making nothing (`top`: the project's
+   * top-level data, if it has one). An import looks again as it runs: a data
+   * folder removed or moved in Settings stops it.
+   */
+  async locate(projectId: string, target: string, top?: DataPlace): Promise<{ attachmentId: string; inside: string } | undefined> {
+    const segments = splitPath(target);
+    let places = await this.deps.files.writePlaces(projectId, { kind: 'default' });
+    if (places.kind !== 'branch') return undefined;
+    if (top && topLevelOpen(places) && outsidePlaces(segments, places)) places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    const { mount } = placeOf(segments, places.mounts, places.checkouts);
+    if (!mount || mount.shape === 'file' || segments.length <= mount.segments.length) return undefined;
+    return { attachmentId: mount.id, inside: segments.slice(mount.segments.length).join('/') };
+  }
+
   /** Where each upload (`path` where it lands, `size`) is best kept, in a
    * branch view: in Git, as data, or as a secret (`planUpload`). */
   async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>): Promise<UploadPlan[]> {

@@ -25997,7 +25997,7 @@ async function openFilesImport(pid, folder) {
 
 // The trays of imports, by id; a project's imports are read again every few seconds while one runs.
 const filesImportTrays = new Map();
-const filesImportWatch = { timers: new Map(), seen: new Map() };
+const filesImportWatch = { timers: new Map(), seen: new Map(), fails: new Map() };
 function importProgressText(one) {
   const files = `${one.files.done.toLocaleString()} of ${one.files.found.toLocaleString()}${one.walking ? '+' : ''} files`;
   return one.bytes.found ? `${files} · ${formatBytes(one.bytes.done)} of ${formatBytes(one.bytes.found)}` : files;
@@ -26032,6 +26032,7 @@ function showFilesImport(pid, one) {
     } });
     tray.box.dataset.import = one.id;
     tray.box.querySelector('.files-tray-close').title = 'Stop or hide';
+    tray.pid = pid;
     filesImportTrays.set(one.id, tray);
   }
   tray.box.querySelector('.files-tray-action')?.remove();
@@ -26039,6 +26040,8 @@ function showFilesImport(pid, one) {
     tray.title(one.reason === 'limited' ? `Importing from ${provider}` : `Import paused`).still();
     tray.box.querySelector('.files-tray-detail').textContent = one.message || '';
     tray.box.querySelector('.files-tray-detail').title = one.message || '';
+    // Reconnect and Resume are the starter's: the account is theirs (others see no connection).
+    if (!one.connectionId) return;
     if (one.reason === 'reconnect') tray.action('Reconnect', () => openFilesImport(pid, FV.parent(one.destination)));
     else if (one.reason === 'quota') tray.action('Resume', () => api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}/resume`, { method: 'POST', body: '{}' })
       .then(() => watchFilesImports(pid, true), (error) => toast(plainError(error.message))), 'Look again for room now');
@@ -26073,9 +26076,26 @@ async function watchFilesImports(pid, soon = false) {
   const last = filesImportWatch.seen.get(pid) || 0;
   if (!soon && Date.now() - last < 30_000) return;
   filesImportWatch.seen.set(pid, Date.now());
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
   let imports = [];
-  try { imports = (await api(`/api/projects/${encodeURIComponent(pid)}/files/imports?limit=10`)).imports || []; }
-  catch { filesImportWatch.timers.delete(pid); return; }
+  try {
+    // Every import still going, however old; and each one a tray shows that has ended since (to say how it ended).
+    imports = (await api(`${base}?active=1&limit=100`)).imports || [];
+    for (const [id, tray] of filesImportTrays) {
+      if (tray.pid !== pid || imports.some((one) => one.id === id)) continue;
+      const found = await api(`${base}/${encodeURIComponent(id)}`).catch((error) => (error.status === 404 ? null : Promise.reject(error)));
+      if (found?.import) imports.push(found.import);
+      else { tray.remove(); filesImportTrays.delete(id); }
+    }
+    filesImportWatch.fails.delete(pid);
+  } catch {
+    // Not answered: asked again, less and less often; a tray says it can't tell rather than look as if it moves.
+    const fails = (filesImportWatch.fails.get(pid) || 0) + 1;
+    filesImportWatch.fails.set(pid, fails);
+    if (fails >= 3) for (const tray of filesImportTrays.values()) if (tray.pid === pid && tray.box.classList.contains('working')) tray.progress(null, 'Can’t reach tavya: trying again…');
+    filesImportWatch.timers.set(pid, setTimeout(() => { filesImportWatch.timers.delete(pid); watchFilesImports(pid, true); }, Math.min(60_000, 2_000 * 2 ** fails)));
+    return;
+  }
   const ours = imports.filter((one) => ['queued', 'running', 'paused'].includes(one.state) || filesImportTrays.has(one.id));
   for (const one of ours) showFilesImport(pid, one);
   const running = ours.some((one) => one.state === 'queued' || one.state === 'running');

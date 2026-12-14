@@ -171,7 +171,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           ...(foldersOnly ? [] : [...provider.files.values()].filter((f) => f.parent === parent).map((f) => {
             const native = f.mime?.startsWith('application/vnd.google-apps.');
             return { id: f.id, name: f.name, mimeType: f.mime ?? 'application/octet-stream', modifiedTime: f.modified ?? '2024-03-01T10:00:00.000Z',
-              ...(native ? { version: f.revision ?? '7' } : { size: String(contentOf(f).size), md5Checksum: revisionOf(f), version: '3' }) };
+              ...(native ? { version: f.revision ?? '7' } : { size: String(contentOf(f).size), md5Checksum: revisionOf(f), headRevisionId: `h${revisionOf(f).slice(0, 12)}`, version: '3' }) };
           })),
         ];
         return send(200, page(listed, url.searchParams.get('pageToken'), Math.min(1000, Number(url.searchParams.get('pageSize') ?? 100)), 'files'));
@@ -180,6 +180,13 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
       if (exportLink) {
         const file = provider.files.get(decodeURIComponent(exportLink[1]!));
         return file ? stream({ ...file, bytes: Buffer.from(`EXPORT ${file.id} ${url.searchParams.get('mime')}`) }) : send(404, {});
+      }
+      // A revision's bytes: only the file's head revision is kept here.
+      const revision = /^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/.exec(url.pathname);
+      if (revision && url.searchParams.get('alt') === 'media') {
+        const file = provider.files.get(decodeURIComponent(revision[1]!));
+        if (!file || `h${revisionOf(file).slice(0, 12)}` !== decodeURIComponent(revision[2]!)) return send(404, { error: { code: 404, message: 'Revision not found' } });
+        return stream(file, req.headers.range as string | undefined);
       }
       const one = /^\/drive\/v3\/files\/([^/]+)(\/export)?$/.exec(url.pathname);
       if (one) {

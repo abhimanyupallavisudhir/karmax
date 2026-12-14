@@ -159,7 +159,7 @@ import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
 import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
-import { FILE_IMPORT_TABLES, deleteProjectFileImports } from './file-imports.js';
+import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } from './file-imports.js';
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
@@ -8947,6 +8947,7 @@ export class Store {
       (await deletePlaceFileRows(this.db, value.projectId, id));
       (await deletePlaceSearchRows(this.db, value.projectId, id));
       (await deletePlaceTrashRows(this.db, value.projectId, id));
+      (await deletePlaceImportRows(this.db, id));
       (await this.db.prepare('DELETE FROM resource_attachments WHERE id=?').run(id));
       (await this.db.exec('COMMIT'));
       return value;

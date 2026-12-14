@@ -1053,7 +1053,8 @@ export class ServiceConnections {
       if (!account || !apps(account)) continue;
       if ('userId' in as) {
         if (c.grantedConnectionId) continue;
-        if (c.ownerProjectId ? c.ownerProjectId === as.projectId : c.ownerId === as.userId && !!(await this.store.organizationMembership(org, as.userId))) add(c, account);
+        // A person still in the organization: their own accounts, and the project's own (whose data they may change: the caller judges that).
+        if ((c.ownerProjectId ? c.ownerProjectId === as.projectId : c.ownerId === as.userId) && !!(await this.store.organizationMembership(org, as.userId))) add(c, account);
       } else if (await this.usableBy(c, as.taskId, as.projectId)) add(c, account);
     }
     return out;
@@ -1071,7 +1072,7 @@ export class ServiceConnections {
     if ('userId' in as) {
       const c = (await this.get(org, id));
       const own = !c.ownerProjectId && c.ownerId === as.userId && !c.grantedConnectionId && !c.instant && !c.reconnects;
-      if (!(own && (await this.store.organizationMembership(org, as.userId))) && c.ownerProjectId !== as.projectId)
+      if (!((own || c.ownerProjectId === as.projectId) && (await this.store.organizationMembership(org, as.userId))))
         throw new ConnectionError(c.ownerId && c.ownerId !== as.userId ? await this.ownerOnly(c, 'use').then((e) => e.message) : 'This account is not yours to use here', 403);
       if (c.status !== 'active' || !(c.mcp || c.accountId)) throw new ConnectionError(`Reconnect ${c.label} in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409);
       account = c;
