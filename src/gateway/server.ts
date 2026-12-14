@@ -16182,12 +16182,14 @@ function isWorldGone(error: unknown): boolean {
 const INERT_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|application\/pdf|video\/(?:mp4|webm|quicktime)|audio\/(?:mpeg|mp4|wav|ogg|flac)|text\/(?:plain|csv)|application\/json)(?:;|$)/i;
 const ACTIVE_DOCUMENT_MEDIA = /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:;|$)/i;
 export function untrustedContentHeaders(mediaType: string, filename: string): Record<string, string> {
-  const name = filename.replace(/["\\\r\n]/g, '_');
+  // An ASCII name for every client, and the real one (RFC 6266 `filename*`) where it is not ASCII: a header can't carry `€` or `日本`.
+  const name = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_');
+  const exact = name === filename ? '' : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
   const inert = INERT_MEDIA.test(mediaType);
   const active = ACTIVE_DOCUMENT_MEDIA.test(mediaType);
   return {
     'content-type': inert || active ? mediaType : 'application/octet-stream',
-    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"`,
+    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"${exact}`,
     'content-security-policy': active
       ? "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; form-action 'none'"
       : "sandbox; default-src 'none'",

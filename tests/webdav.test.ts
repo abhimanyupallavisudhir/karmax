@@ -130,6 +130,19 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     const head = await f.dav.request(f.maintainer, 'HEAD', `${f.root}/site/data/raw/pages/a.txt`);
     expect([head.status, head.headers.get('content-length'), head.text]).toEqual([200, '6', '']);
     expect((await f.dav.request(f.maintainer, 'GET', `${f.root}/site/README.md`)).text).toBe('# Site\n\nSee [the guide](docs/guide.md).\n');
+    // Names beyond Latin-1 (litmus put_get_utf8_segment): written and read back, here and in Files.
+    const unicode = `${f.root}/site/data/raw/${encodeURIComponent('€ résumé 日本.txt')}`;
+    expect((await f.dav.request(f.maintainer, 'PUT', unicode, { body: 'unicode\n' })).status).toBe(201);
+    expect((await f.dav.request(f.maintainer, 'GET', unicode)).text).toBe('unicode\n');
+    const inFiles = await f.get('site/data/raw/€ résumé 日本.txt', f.maintainer, true);
+    expect([inFiles.status, inFiles.headers.get('content-disposition')]).toEqual([200, `inline; filename="_ r_sum_ __.txt"; filename*=UTF-8''${encodeURIComponent('€ résumé 日本.txt')}`]);
+    // A fragment names nothing: refused, never taken as its folder (litmus delete_fragment).
+    expect((await new Promise<number>((resolve) => {
+      const target = new URL(f.server.url);
+      http.request({ hostname: target.hostname, port: target.port, method: 'DELETE', path: `${f.root}/site/data/raw/pages/#frag`, headers: { authorization: `Bearer ${f.maintainer}` } },
+        (response) => { response.resume(); resolve(response.statusCode!); }).end();
+    }))).toBe(400);
+    expect((await f.get('site/data/raw/pages', f.maintainer)).status).toBe(200);
   }, 60_000);
 
   it('writes: PUT (one request, chunked, resumable), logged via sync; conditions answer 412, never overwriting a newer version', async () => {

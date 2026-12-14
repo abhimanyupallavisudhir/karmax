@@ -5929,6 +5929,12 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-share-newlink { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .files-share-label { font-size: var(--fs-12); color: var(--ink-2); margin-right: 2px; }
 .files-share-foot { display: flex; justify-content: flex-end; }
+.files-drive-dialog { width: min(480px, calc(100vw - 32px)); }
+.files-drive-dialog .form-row { display: flex; flex-direction: column; gap: 4px; margin: 0; }
+.files-drive-dialog .form-row > span:first-child, .files-drive-label { font-size: var(--fs-12); color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+.files-drive-password { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+/* A phone can't mount a drive (its apps keep files on the device instead). */
+@media (max-width: 640px) { .files-drive { display: none; } }
 @media (max-width: 560px) {
   .files-share-linkrow { flex-wrap: wrap; }
   .files-share-url { flex-basis: 100%; order: 3; }

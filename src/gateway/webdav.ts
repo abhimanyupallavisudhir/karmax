@@ -99,6 +99,8 @@ export class WebDav {
     try {
       // OPTIONS says what this is to anyone (Windows asks before signing in); it names nothing.
       if (method === 'OPTIONS') { drain(req); res.writeHead(200, { allow: ALLOW, 'content-length': '0' }); return void res.end(); }
+      // A fragment is never part of what a request names (a `#` in a name arrives as %23).
+      if ((req.url ?? '').includes('#')) throw new DavError(400, 'A request names no fragment');
       const caller = await this.signIn(req, res);
       if (!caller) return;
       const segments = davSegments(url.pathname);
