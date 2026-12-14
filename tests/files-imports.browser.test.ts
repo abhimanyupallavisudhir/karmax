@@ -137,9 +137,13 @@ it('a paused import says why in its tray and offers Reconnect; after a reload it
     await page.locator('#files-body .files-row').first().waitFor();
     await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent()).toBe('Import paused');
   });
-  await step('signed in again, it goes on by itself to the end', async () => {
+  await step('signed in again, it goes on by itself to the end, though the page’s first looks get no answer', async () => {
+    // The tray asks again, less and less often, rather than stop looking (it never stays as it was for good).
+    let refused = 0;
+    await page.route(/\/files\/imports\?active=1/, (route) => (refused++ < 2 ? route.abort() : route.continue()));
     s.token.value = s.google.token;
-    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent(), { timeout: 60_000 }).toBe('Imported 42 files from Google Drive');
+    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent(), { timeout: 90_000 }).toBe('Imported 42 files from Google Drive');
+    expect(refused).toBeGreaterThanOrEqual(2);
   });
   expect(s.errors).toEqual([]);
-}, 150_000);
+}, 200_000);

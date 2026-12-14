@@ -164,7 +164,7 @@ abstract class Client {
       if (response.ok || (stream && response.status === 206)) return response;
       if ((response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect') {
         await response.body?.cancel().catch(() => undefined);
-        throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} sent the download elsewhere; it was not followed.`, 502);
+        throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} sent the download elsewhere; it was not followed.`, 422);
       }
       const body = await response.text().catch(() => '');
       if (response.status === 401 || this.unauthorized(response, body)) {

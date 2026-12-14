@@ -70,6 +70,15 @@ export interface FakeProvider {
   sent: number;
   /** Google only: exports refused as too large through files.export (served through the export link). */
   bigExports: Set<string>;
+  /** A size the listing says for a file, other than what it holds (it changed after being listed). */
+  listedSize: Map<string, number>;
+  /** Folders the account may not list (Google: 403; Dropbox: restricted content). */
+  forbidden: Set<string>;
+  /** Google only: export links pointing here instead (another site). */
+  exportLinkTo?: string;
+  /** Downloads of these files answered with a redirect to `redirectTo`. */
+  redirect: Set<string>;
+  redirectTo?: string;
   close(): Promise<void>;
   add(file: FakeFile): FakeFile;
   folder(folder: FakeFolder): FakeFolder;
@@ -92,6 +101,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
   let cutDone = false;
   const provider = {
     url: '', token: 'token-1', folders: new Map(), files: new Map(), sharedDrives: [], log: [], sent: 0, bigExports: new Set(),
+    listedSize: new Map(), forbidden: new Set(), redirect: new Set(),
     release() { held = false; for (const done of releases.splice(0)) done(); },
     add(file: FakeFile) { provider.files.set(file.id, file); return file; },
     folder(folder: FakeFolder) { provider.folders.set(folder.id, folder); return folder; },
@@ -165,13 +175,14 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
       if (url.pathname === '/drive/v3/files') {
         const q = url.searchParams.get('q') ?? '';
         const parent = /'([^']+)' in parents/.exec(q)?.[1] ?? '';
+        if (provider.forbidden.has(parent)) return send(403, { error: { code: 403, message: 'The user does not have sufficient permissions for this file.', errors: [{ reason: 'insufficientFilePermissions' }] } });
         const foldersOnly = q.includes("mimeType = 'application/vnd.google-apps.folder'");
         const listed = [
           ...[...provider.folders.values()].filter((f) => f.parent === parent).map((f) => ({ id: f.id, name: f.name, mimeType: 'application/vnd.google-apps.folder' })),
           ...(foldersOnly ? [] : [...provider.files.values()].filter((f) => f.parent === parent).map((f) => {
             const native = f.mime?.startsWith('application/vnd.google-apps.');
             return { id: f.id, name: f.name, mimeType: f.mime ?? 'application/octet-stream', modifiedTime: f.modified ?? '2024-03-01T10:00:00.000Z',
-              ...(native ? { version: f.revision ?? '7' } : { size: String(contentOf(f).size), md5Checksum: revisionOf(f), headRevisionId: `h${revisionOf(f).slice(0, 12)}`, version: '3' }) };
+              ...(native ? { version: f.revision ?? '7' } : { size: String(provider.listedSize.get(f.id) ?? contentOf(f).size), md5Checksum: revisionOf(f), headRevisionId: `h${revisionOf(f).slice(0, 12)}`, version: '3' }) };
           })),
         ];
         return send(200, page(listed, url.searchParams.get('pageToken'), Math.min(1000, Number(url.searchParams.get('pageSize') ?? 100)), 'files'));
@@ -186,6 +197,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
       if (revision && url.searchParams.get('alt') === 'media') {
         const file = provider.files.get(decodeURIComponent(revision[1]!));
         if (!file || `h${revisionOf(file).slice(0, 12)}` !== decodeURIComponent(revision[2]!)) return send(404, { error: { code: 404, message: 'Revision not found' } });
+        if (provider.redirect.has(file.id)) return send(302, {}, { location: `${provider.redirectTo}/${file.id}` });
         return stream(file, req.headers.range as string | undefined);
       }
       const one = /^\/drive\/v3\/files\/([^/]+)(\/export)?$/.exec(url.pathname);
@@ -200,11 +212,12 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           return stream({ ...file, bytes: Buffer.from(`EXPORT ${file.id} ${url.searchParams.get('mimeType')}`) });
         }
         if (url.searchParams.get('alt') === 'media') {
+          if (provider.redirect.has(id)) return send(302, {}, { location: `${provider.redirectTo}/${id}` });
           if (file.mime?.startsWith('application/vnd.google-apps.')) return send(403, { error: { code: 403, message: 'Only files with binary content can be downloaded.' } });
           return stream(file, req.headers.range as string | undefined);
         }
         if (url.searchParams.get('fields') === 'exportLinks')
-          return send(200, { exportLinks: { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': `${provider.url}/export-link/${id}?mime=docx` } });
+          return send(200, { exportLinks: { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': `${provider.exportLinkTo ?? `${provider.url}/export-link`}/${id}?mime=docx` } });
         return send(200, { id, name: file.name, mimeType: file.mime ?? 'application/octet-stream' });
       }
       return send(404, { error: { message: `no route ${url.pathname}` } });
@@ -215,10 +228,11 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
       if (url.pathname === '/2/files/list_folder' || url.pathname === '/2/files/list_folder/continue') {
         const args = await body();
         const [parent, from] = url.pathname.endsWith('continue') ? String(args.cursor).split('|') : [String(args.path ?? ''), '0'];
+        if (provider.forbidden.has(parent!)) return send(409, { error_summary: 'path/restricted_content/..', error: { '.tag': 'path', path: { '.tag': 'restricted_content' } } });
         const entries = [
           ...[...provider.folders.values()].filter((f) => f.parent === parent).map((f) => ({ '.tag': 'folder', id: f.id, name: f.name })),
           ...[...provider.files.values()].filter((f) => f.parent === parent).map((f) => ({ '.tag': 'file', id: f.id, name: f.name,
-            ...(f.exportAs ? { is_downloadable: false, export_info: { export_as: f.exportAs } } : { size: contentOf(f).size, is_downloadable: true }),
+            ...(f.exportAs ? { is_downloadable: false, export_info: { export_as: f.exportAs } } : { size: provider.listedSize.get(f.id) ?? contentOf(f).size, is_downloadable: true }),
             rev: f.revision ?? revisionOf(f).slice(0, 12), client_modified: f.modified ?? '2023-11-05T08:30:00Z', server_modified: '2024-01-01T00:00:00Z' })),
         ];
         const size = 500, at = Number(from);

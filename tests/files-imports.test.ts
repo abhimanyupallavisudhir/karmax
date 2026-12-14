@@ -5,6 +5,9 @@ import { fakeDropbox, fakeGoogleDrive, type FakeProvider } from './helpers/fake-
 import { ImportRefusal, type ImportAccounts } from '../src/platform/file-imports.js';
 import { projectActivity } from '../src/store/file-activity.js';
 import type { ImportView } from '../src/domain/file-imports.js';
+import { RateLimiter } from '../src/integrations/file-import-providers.js';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 // Imports into Files from Google Drive and Dropbox (wiki features/project-files
 // § Imports; planned/files-drive Phase 3): a real gateway and a real restic
@@ -24,29 +27,34 @@ const FORM = 'application/vnd.google-apps.form';
 /** Accounts as a test gives them: alice owns one of each; the token each is used with now (a reconnect changes it). */
 function testAccounts(google: FakeProvider, dropbox: FakeProvider) {
   const tokens: Record<string, string> = { conn_drive: google.token, conn_dropbox: dropbox.token };
+  /** An account refused from now on, as the connections service would (409: sign in again; 403/404: not yours, gone). */
+  const refused = new Map<string, { status: number; message: string }>();
   const accounts: ImportAccounts = {
     list: async (_org, _project, principal) => principal === 'user:alice'
       ? [{ connectionId: 'conn_drive', provider: 'google-drive', label: 'Google Drive', status: 'active' },
         { connectionId: 'conn_dropbox', provider: 'dropbox', label: 'Dropbox', status: 'active' }] : [],
     open: async (_org, _project, principal, connectionId) => {
       if (principal !== 'user:alice' || !(connectionId in tokens)) throw new ImportRefusal('This account is not yours to use here', 403);
+      const refuse = () => { const why = refused.get(connectionId); if (why) throw new ImportRefusal(why.message, why.status, why.status === 409 ? connectionId : undefined); };
+      refuse();
       return { provider: connectionId === 'conn_drive' ? 'google-drive' : 'dropbox', label: connectionId === 'conn_drive' ? 'Google Drive' : 'Dropbox',
-        token: async () => tokens[connectionId]! };
+        token: async () => { refuse(); return tokens[connectionId]!; } };
     },
   };
-  return { accounts, tokens };
+  return { accounts, tokens, refused };
 }
 
 async function fixture(options: { setupGoogle?: (p: FakeProvider) => void; setupDropbox?: (p: FakeProvider) => void; store?: string;
-  limits?: Record<string, number>; run?: boolean } = {}) {
+  limits?: Record<string, number>; run?: boolean; gateway?: Record<string, unknown>; limiter?: RateLimiter } = {}) {
   const google = await fakeGoogleDrive(options.setupGoogle);
   const dropbox = await fakeDropbox(options.setupDropbox);
   cleanups.push(() => google.close(), () => dropbox.close());
-  const { accounts, tokens } = testAccounts(google, dropbox);
+  const { accounts, tokens, refused } = testAccounts(google, dropbox);
   const endpoints = { google: google.url, dropboxApi: dropbox.url, dropboxContent: dropbox.url };
   const limits = { pollMs: 50, leaseMs: 3_000, quotaRecheckMs: 300, reconnectRecheckMs: 300, ...options.limits };
   const f = await projectFilesFixture(cleanups, { ...(options.store ? { store: options.store } : {}),
-    gateway: { fileImports: { endpoints, accounts, limits, ...(options.run === false ? { run: false } : {}) } } });
+    gateway: { ...options.gateway, fileImports: { endpoints, accounts, limits, ...(options.limiter ? { limiter: options.limiter } : {}),
+      ...(options.run === false ? { run: false } : {}) } } });
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
   const base = `${f.server.url}/api/projects/${f.project.id}/files/imports`;
   const call = async (method: string, path: string, body?: unknown, token = maintainer) => {
@@ -71,7 +79,7 @@ async function fixture(options: { setupGoogle?: (p: FakeProvider) => void; setup
   };
   const read = async (path: string) => Buffer.from(await (await f.get(path, maintainer, true)).arrayBuffer());
   const stat = async (path: string) => (await f.get(path, maintainer)).json();
-  return { ...f, google, dropbox, accountTokens: tokens, maintainer, call, start, until, read, stat, endpoints, accounts, limits };
+  return { ...f, google, dropbox, accountTokens: tokens, refused, maintainer, call, start, until, read, stat, endpoints, accounts, limits };
 }
 
 /** A small Drive: folders, plain files, Google's own documents, an empty folder, two files of one name, a Form. */
@@ -324,5 +332,153 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect(await open()).toBe(0);
     expect(f.google.files.has('big')).toBe(true);
     expect((await f.call('GET', `/${started.id}`)).body.import.state).toBe('cancelled');
+  }, 120_000);
+
+  // ── what review round 1 asked (task #1453) ──
+
+  it('is judged again as it runs: its starter losing the right to change the data stops it, saying why', async () => {
+    const revoked = new Set<string>();
+    const authorization = { capabilitiesAsync: async (principal: string) => revoked.has(principal) ? ['project:settings:read'] : ['project:settings:read', 'project:settings:write'],
+      audit: async () => undefined };
+    const f = await fixture({ gateway: { authorization }, limits: { recheckMs: 100, batchFiles: 1, parallel: 1 },
+      limiter: new RateLimiter({ 'google-drive': { perSecond: 4, burst: 1 } }),
+      setupGoogle: (p) => { for (let i = 0; i < 40; i++) p.add({ id: `r${i}`, name: `r-${i}.txt`, parent: 'root', bytes: Buffer.from(`r ${i}`) }); } });
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const deadline = Date.now() + 30_000;
+    while ((await f.call('GET', `/${started.id}`)).body.import.files.done < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    revoked.add('user:alice');
+    const { import: stopped } = await f.until(started.id, ['failed', 'done']);
+    expect(stopped).toMatchObject({ state: 'failed', message: 'Stopped: Whoever started it may no longer change this project’s data.' });
+    expect(stopped.files.done).toBeLessThan(40);
+    // Failed for good: nothing runs it again by itself.
+    const downloads = f.google.log.filter((entry) => entry.path.includes('alt=media')).length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(f.google.log.filter((entry) => entry.path.includes('alt=media')).length).toBe(downloads);
+  }, 120_000);
+
+  it('stops, saying why, when the data folder it imports into was removed in Settings (and never writes into the detached data)', async () => {
+    const f = await fixture({ run: false, setupGoogle: smallDrive });
+    const started = await f.start({ connection: 'conn_drive', source: 'f-work', to: 'site/data/raw' });
+    const before = Number((await f.store.db.prepare('SELECT COUNT(*) AS n FROM resource_revisions WHERE attachmentId = ?').get(f.data.id) as any).n);
+    await f.store.deleteResourceAttachment(f.data.id);
+    (f.gateway as any).fileImports().run();
+    const { import: stopped } = await f.until(started.id, ['failed', 'done']);
+    expect(stopped).toMatchObject({ state: 'failed', message: 'Stopped: The folder it imports into was removed or moved in Settings.' });
+    expect(before).toBeGreaterThan(0);
+    expect(f.google.log.filter((entry) => entry.path.includes('alt=media'))).toEqual([]);
+  }, 120_000);
+
+  it('only a refused sign-in pauses; an account no longer theirs, or gone, stops it with the reason', async () => {
+    const f = await fixture({ run: false, setupGoogle: smallDrive, setupDropbox: (p) => { p.add({ id: 'id:x', name: 'x.txt', parent: '', bytes: Buffer.from('x') }); } });
+    const drive = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const box = await f.start({ connection: 'conn_dropbox', to: 'site/data/raw' });
+    f.refused.set('conn_drive', { status: 403, message: 'This account is not yours to use here' });
+    f.refused.set('conn_dropbox', { status: 409, message: 'Reconnect Dropbox in Settings → Connected apps' });
+    (f.gateway as any).fileImports().run();
+    expect((await f.until(drive.id, ['failed', 'paused', 'done'])).import).toMatchObject({ state: 'failed', message: 'Stopped: This account is not yours to use here' });
+    expect((await f.until(box.id, ['failed', 'paused', 'done'])).import).toMatchObject({ state: 'paused', reason: 'reconnect' });
+    f.refused.delete('conn_dropbox');
+    expect((await f.until(box.id, ['done', 'failed'])).import.state).toBe('done');
+  }, 120_000);
+
+  it('a file that changes while it is imported is left out alone (small or big; never a file of two revisions), and the rest lands', async () => {
+    const big = 3 * 1024 * 1024;
+    const f = await fixture({ limits: { small: 1024 * 1024, part: 1024 * 1024, exportMax: 8 }, setupGoogle: (p) => {
+      p.add({ id: 'ok', name: 'ok.txt', parent: 'root', bytes: Buffer.from('fine') });
+      p.add({ id: 'shrank', name: 'shrank.txt', parent: 'root', bytes: Buffer.from('short') });
+      p.listedSize.set('shrank', 50);
+      p.add({ id: 'grew', name: 'grew.txt', parent: 'root', bytes: Buffer.alloc(5_000, 1) });
+      p.listedSize.set('grew', 10);
+      p.add({ id: 'doc', name: 'Long', parent: 'root', mime: DOC });
+      p.add({ id: 'big', name: 'big.bin', parent: 'root', size: big, seed: 'v1' });
+      p.hold = { id: 'big', after: 1024 * 1024 + 10 };
+    } });
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const deadline = Date.now() + 30_000;
+    while (f.google.sent < 1024 * 1024 + 10 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    // Edited at Google while its second part streams: the third is asked of the revision listed, which is gone.
+    f.google.files.get('big')!.seed = 'v2';
+    f.google.release();
+    const { import: done, errors } = await f.until(started.id, ['done', 'failed']);
+    expect(done).toMatchObject({ state: 'done', files: { found: 5, failed: 4 } });
+    expect(Object.fromEntries(errors.map((error) => [error.path, error.error]))).toEqual({
+      'My Drive/shrank.txt': 'It changed while being imported: import it again.',
+      'My Drive/grew.txt': 'It changed while being imported: import it again.',
+      'My Drive/Long.docx': 'Bigger than 0 MiB as a file.',
+      'My Drive/big.bin': 'It changed while being imported: import it again.',
+    });
+    expect((await f.read('site/data/raw/My Drive/ok.txt')).toString()).toBe('fine');
+    expect((await f.stat('site/data/raw/My Drive')).entries.map((entry: any) => entry.name)).toEqual(['ok.txt']);
+    // Every part was asked of the one revision listed.
+    expect(f.google.log.filter((entry) => entry.range).every((entry) => entry.path.includes('/revisions/'))).toBe(true);
+  }, 120_000);
+
+  it('a folder the account may not read is left out and named; the rest comes (Drive and Dropbox)', async () => {
+    const f = await fixture({ setupGoogle: (p) => { smallDrive(p); p.forbidden.add('f-photos'); }, setupDropbox: (p) => {
+      p.folder({ id: 'id:locked', name: 'Locked', parent: '' });
+      p.add({ id: 'id:in', name: 'in.txt', parent: 'id:locked', bytes: Buffer.from('no') });
+      p.add({ id: 'id:out', name: 'out.txt', parent: '', bytes: Buffer.from('yes') });
+      p.forbidden.add('id:locked');
+    } });
+    const drive = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const box = await f.start({ connection: 'conn_dropbox', to: 'site/data/raw' });
+    const fromDrive = await f.until(drive.id, ['done', 'failed']);
+    expect(fromDrive.import.state).toBe('done');
+    expect(fromDrive.errors).toContainEqual({ path: 'My Drive/Work/Photos', error: 'This folder can’t be read with this account.' });
+    expect((await f.read('site/data/raw/My Drive/Work/budget.csv')).toString()).toBe('x,y\n1,2\n');
+    const fromBox = await f.until(box.id, ['done', 'failed']);
+    expect(fromBox.import.state).toBe('done');
+    expect(fromBox.errors).toEqual([{ path: 'Dropbox/Locked', error: 'This folder can’t be read with this account.' }]);
+    expect((await f.read('site/data/raw/Dropbox/out.txt')).toString()).toBe('yes');
+  }, 120_000);
+
+  it('never sends the account’s token to another site: a redirect is not followed, an export link elsewhere is not used', async () => {
+    const hits: string[] = [];
+    const spy = http.createServer((req, res) => { hits.push(`${req.url} ${req.headers.authorization ?? ''}`); res.end('stolen'); });
+    await new Promise<void>((resolve) => spy.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => spy.close(() => resolve())));
+    const elsewhere = `http://127.0.0.1:${(spy.address() as AddressInfo).port}`;
+    const f = await fixture({ setupGoogle: (p) => {
+      smallDrive(p);
+      p.redirect.add('a'); p.redirectTo = elsewhere;
+      p.bigExports.add('d'); p.exportLinkTo = elsewhere;
+    } });
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const { import: done, errors } = await f.until(started.id, ['done', 'failed']);
+    expect(done.state).toBe('done');
+    expect(errors).toContainEqual({ path: 'My Drive/notes.txt', error: 'Google Drive sent the download elsewhere; it was not followed.' });
+    expect(errors).toContainEqual({ path: 'My Drive/Work/Plan.docx', error: 'Google Drive gave an export link to another site; it was not used.' });
+    expect(hits).toEqual([]);
+  }, 120_000);
+
+  it('resuming is its starter’s; anyone who may change the data may stop it; people who only read see it, not the account', async () => {
+    const f = await fixture({ setupGoogle: smallDrive });
+    f.refused.set('conn_drive', { status: 409, message: 'Reconnect Google Drive' });
+    const started = await f.call('POST', '', { connection: 'conn_drive', to: 'site/data/raw' });
+    expect(started.status).toBe(409);
+    f.refused.delete('conn_drive');
+    const mine = await f.start({ connection: 'conn_drive', to: 'site/data/raw', source: 'f-work' });
+    f.refused.set('conn_drive', { status: 409, message: 'Reconnect Google Drive' });
+    await f.until(mine.id, ['paused', 'done']);
+    const bob = (await f.tokens.mintPrincipal('user:bob', capsOf('maintainer') as string[], f.project.id)).token;
+    expect(await f.call('POST', `/${mine.id}/resume`, {}, bob)).toMatchObject({ status: 403, body: { error: expect.stringMatching(/^Only whoever started an import can resume it/) } });
+    // A viewer sees it and its errors, without the account's connection.
+    const carol = (await f.tokens.mintPrincipal('user:carol', capsOf('viewer') as string[], f.project.id)).token;
+    const seen = await f.call('GET', `/${mine.id}`, undefined, carol);
+    expect(seen.status).toBe(200);
+    expect(seen.body.import).toMatchObject({ connectionId: '', account: 'Google Drive', by: 'user:alice' });
+    expect((await f.call('GET', '', undefined, carol)).body.imports[0]).toMatchObject({ id: mine.id, connectionId: '' });
+    expect((await f.call('GET', `/${mine.id}`)).body.import.connectionId).toBe('conn_drive');
+    // bob stops it.
+    expect(await f.call('POST', `/${mine.id}/cancel`, {}, bob)).toMatchObject({ status: 200, body: { state: 'cancelled' } });
+  }, 120_000);
+
+  it('takes turns: a run lets go of its import after its time slice, and the import still finishes once', async () => {
+    const f = await fixture({ limits: { sliceMs: 1, batchFiles: 2, parallel: 1 },
+      setupGoogle: (p) => { for (let i = 0; i < 9; i++) p.add({ id: `t${i}`, name: `t-${i}.txt`, parent: 'root', bytes: Buffer.from(`t ${i}`) }); } });
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const { import: done } = await f.until(started.id, ['done', 'failed']);
+    expect(done).toMatchObject({ state: 'done', files: { found: 9, done: 9 } });
+    expect(f.google.log.filter((entry) => entry.path.includes('alt=media')).length).toBe(9);
   }, 120_000);
 });

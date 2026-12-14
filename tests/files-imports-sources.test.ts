@@ -8,7 +8,7 @@ import { ProviderAuthError, ProviderLimited, RateLimiter, sourceProvider } from 
 import { candidateName, connectionProvider, exportedName, googleUnimportable, safeName } from '../src/domain/file-imports.js';
 import { importFilesRequest } from '../src/platform/import-files-tool.js';
 import {
-  FILE_IMPORT_TABLES, claimFileImport, insertFileImport, nextImportFolder, nextImportItems, planImportItems, recordImportPage, renewFileImportClaim,
+  FILE_IMPORT_DOWN, FILE_IMPORT_TABLES, claimFileImport, deletePlaceImportRows, releaseFileImportClaim, insertFileImport, nextImportFolder, nextImportItems, planImportItems, recordImportPage, renewFileImportClaim,
   seenImport, setFileImportState, settleImportItems,
 } from '../src/store/file-imports.js';
 import { Store } from '../src/store/db.js';
@@ -91,6 +91,16 @@ describe('an import reads a person’s own connected account, through its OAuth 
     // Every request carried the vault's token; none was ever given to a caller.
     expect(google.log.every((entry) => entry.status !== 401)).toBe(true);
     expect(JSON.stringify((await call(alice, 'GET', '')).body)).not.toContain(google.token);
+    // The project's own account: any member who may change the data uses it; one who left the organization no longer does.
+    await f.store.kvSet('service-connection:conn_proj', JSON.stringify({ id: 'conn_proj', organizationId: org, ownerProjectId: f.project.id, toolkit: '',
+      label: 'Team Drive', projectIds: [f.project.id], status: 'active', createdAt: now, updatedAt: now, revision: 'r1',
+      mcp: { type: 'http', url: 'https://drivemcp.googleapis.com/mcp/v1', auth: 'oauth' } }));
+    await broker.registerHandle('service-connection-mcp:conn_proj', JSON.stringify({ tokens: { access_token: google.token, token_type: 'Bearer' },
+      expiresAt: now + 3_600_000 }), organizationScope(org));
+    expect((await call(bob, 'GET', '/accounts')).body.accounts.map((one: any) => one.connectionId)).toEqual(['conn_proj']);
+    await f.store.removeOrganizationMembership(org, 'bob');
+    expect((await call(bob, 'GET', '/accounts')).body.accounts).toEqual([]);
+    expect((await call(bob, 'POST', '', { connection: 'conn_proj', source: 'f-1', to: 'site/data/raw' })).status).toBe(403);
   }, 120_000);
 });
 
@@ -218,5 +228,40 @@ describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
     // Ended: never claimed again, never changed again.
     expect(await claimFileImport(db, 200_000, 60_000)).toBeUndefined();
     expect(await setFileImportState(db, 'imp_1', { state: 'running' }, 7_000)).toBe(false);
+  }, 60_000);
+
+  it('takes turns between organizations: one running its most is passed over until one of its runs lets go', async () => {
+    const store = await Store.create(await own(url));
+    cleanups.push(() => store.close());
+    await store.db.exec(FILE_IMPORT_TABLES);
+    const db = store.db;
+    const add = (id: string, organizationId: string, at: number) => insertFileImport(db, { id, organizationId, projectId: 'p', principal: 'user:alice', connectionId: 'c',
+      provider: 'google-drive', account: 'Drive', sourceId: 'root', sourceName: 'My Drive', destination: 'My Drive', attachmentId: 'att', inside: 'My Drive' }, at);
+    await add('a1', 'org-a', 1_000); await add('a2', 'org-a', 1_001); await add('b1', 'org-b', 1_002);
+    const first = (await claimFileImport(db, 2_000, 60_000, [], 1))!;
+    expect(first.id).toBe('a1');
+    // org-a runs its one: b1 goes next, though a2 waited longer.
+    expect((await claimFileImport(db, 2_000, 60_000, [], 1))!.id).toBe('b1');
+    expect(await claimFileImport(db, 2_000, 60_000, [], 1)).toBeUndefined();
+    // a1's run let go after its slice (due now, at the back): a2's turn.
+    await setFileImportState(db, 'a1', { state: 'running', runAfter: 3_000 }, 3_000, first.claimToken);
+    await releaseFileImportClaim(db, 'a1', first.claimToken!);
+    expect((await claimFileImport(db, 3_000, 60_000, [], 1))!.id).toBe('a2');
+  }, 60_000);
+
+  it('goes back (FILE_IMPORT_DOWN), and forgets what it put in a data resource deleted', async () => {
+    const store = await Store.create(await own(url));
+    cleanups.push(() => store.close());
+    const db = store.db;
+    await db.prepare(`INSERT INTO file_import_seen (attachmentId, pathHash, path, provider, sourceId, revision, contentId, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run('att-gone', 'h1', 'a.txt', 'google-drive', 'a', 'r1', 'cid', 1);
+    const seen = async () => Number((await db.prepare('SELECT COUNT(*) AS n FROM file_import_seen WHERE attachmentId = ?').get('att-gone') as any).n);
+    expect(await seen()).toBe(1);
+    await deletePlaceImportRows(db, 'att-gone');
+    expect(await seen()).toBe(0);
+    await db.exec(FILE_IMPORT_DOWN);
+    await expect(db.prepare('SELECT COUNT(*) AS n FROM file_imports').get()).rejects.toThrow();
+    await db.exec(FILE_IMPORT_TABLES);
+    expect(Number((await db.prepare('SELECT COUNT(*) AS n FROM file_imports').get() as any).n)).toBe(0);
   }, 60_000);
 });
