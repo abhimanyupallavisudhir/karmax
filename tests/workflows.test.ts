@@ -842,6 +842,49 @@ describe('the v1 workflow family (real Temporal + git, mock agent)', () => {
     await wf.terminate('test done');
   });
 
+  /** tavya-error 74182cbb9ce13d59, end to end: a task waiting behind a GitHub
+   *  fallback holder publishes no merge domain, and Move to top on it answered
+   *  a 500. Through the real gateway and coordinator it now moves, a wrong
+   *  domain is a 409 naming the right one, and no coordinator is created. */
+  it('reorders a task the coordinator holds even when its view names no domain', async () => {
+    const domain = 'github:acme/app:main';
+    const project = await h.store.createProject('Fallback landing', {});
+    const queued = async (title: string, state: Record<string, unknown>) => {
+      const task = await h.store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.21.0', params: { prompt: 'x' } as any });
+      await h.store.saveView(task.id, { taskId: task.id, title, workflow: 'software-dev', stage: 'merge', status: 'waiting',
+        messages: [], transcripts: [], actions: [], updatedAt: 1, targetBranch: 'main', state,
+        landing: { participants: { 'acme/app#1': { key: 'acme/app#1', repo: 'app', slug: 'acme/app', number: 1, target: 'main', domain, owner: 'karmax', state: 'ready' } } } } as any);
+      return task.id;
+    };
+    const holder = await queued('Holder', { mergeDomains: [domain] });
+    const first = await queued('First', { mergeDomains: [] });
+    const waiter = await queued('Waiter', { mergeDomains: [] });
+    const wf = await h.client.workflow.start('mergeQueue', { taskQueue: TASK_QUEUE, workflowId: mergeQueueId(domain),
+      args: [{ domain, state: { domain, queue: [first, waiter], current: holder, processed: 0 } }] });
+    const gateway = await h.startGateway();
+    try {
+      const token = (await h.tokens.mintPrincipal('user:queue', ['task:*', 'queue:*'], project.id, 60_000)).token;
+      const post = (path: string, body: unknown) => fetch(`${gateway.url}${path}?projectId=${project.id}`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const q = async () => ((await wf.query('queue')) as any).queue as string[];
+
+      expect((await post('/api/queue/prioritize', { domain, taskId: waiter })).status).toBe(200);
+      await expect.poll(q, { timeout: 10_000 }).toEqual([waiter, first]);
+      expect((await post('/api/queue/move', { domain, taskId: waiter })).status).toBe(200);
+      await expect.poll(q, { timeout: 10_000 }).toEqual([first, waiter]);
+      expect((await post('/api/queue/prioritize', { taskId: waiter })).status).toBe(200); // domain left out
+      await expect.poll(q, { timeout: 10_000 }).toEqual([waiter, first]);
+
+      const wrong = await post('/api/queue/prioritize', { domain: 'acme/app:main', taskId: first });
+      expect(wrong.status).toBe(409);
+      expect(((await wrong.json()) as { error: string }).error).toContain(`"${domain}"`);
+      await expect(h.client.workflow.getHandle(mergeQueueId('acme/app:main')).describe()).rejects.toThrow();
+    } finally {
+      await gateway.close();
+      await wf.terminate('test done');
+    }
+  });
+
   it('agent queue owns capacity and supports durable waiting-order changes', async () => {
     const { agentQueueId } = await import('../src/coordinators/names.js');
     const held = [

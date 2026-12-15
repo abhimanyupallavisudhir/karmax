@@ -925,8 +925,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'reorder_queue',
-    description: 'Prioritize a task in a merge queue domain.',
-    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['domain', 'task_id'] },
+    description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).',
+    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['task_id'] },
   },
   {
     name: 'propose_workflow_edit',

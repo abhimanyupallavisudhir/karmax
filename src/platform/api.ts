@@ -50,6 +50,7 @@ import {
   SIG_CANCEL_ACCOUNT,
   SIG_PRIORITIZE,
   SIG_REORDER,
+  QRY_QUEUE,
   SIG_SET_AGENT_CAPACITY,
   QRY_AGENT_QUEUE,
   QRY_ACCOUNT_TASK_LEASES,
@@ -63,7 +64,7 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
 import { reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
@@ -435,25 +436,26 @@ function calledAgentFields(params: Record<string, unknown>): ValueMap {
 }
 
 /**
- * Reject a queue reorder aimed at a domain this task does not hold — reorders
- * signal-with-start the domain's coordinator, so an unchecked domain lets any
- * task create and poke a coordinator for any string.
- *
- * A multi-repo task takes ONE merge slot PER REPO, so the check has to be
- * against the whole set. Views published before software-dev@1.9.0 / merge-only
- * @1.5.0 carry only `mergeDomain` — the *first* domain — so for those the set
- * is derived from the task's world and target exactly as the workflow derives
- * it (mergeQueueDomains), plus the recorded singular. A task with neither has
- * never queued and holds no domain.
+ * The merge-queue domains a task's view says it may be queued in: where to
+ * look when a reorder names no domain, or names one the task is not in. Only a
+ * hint — the coordinators are the fact (`KarmaxApi.mergeQueueSlot`). A view
+ * names them in several ways, by version: `mergeDomains` (every slot held,
+ * software-dev >= 1.10; under a GitHub fallback landing only those already
+ * granted, none while the task waits), `mergeDomain` (the first), the world's
+ * repositories with the target (mergeQueueDomains, as the workflow derives
+ * them), and a GitHub landing's participants (`github:<slug>:<target>`).
  */
-function assertInMergeDomain(task: TaskRecord, domain: string): void {
+function mergeQueueCandidates(task: TaskRecord): string[] {
   const view = task.lastView;
-  const state = view?.state as { mergeDomain?: unknown; mergeDomains?: unknown } | undefined;
-  const held = Array.isArray(state?.mergeDomains) ? (state!.mergeDomains as string[]) : [
-    ...(typeof state?.mergeDomain === 'string' ? [state.mergeDomain] : []),
-    ...(view?.targetBranch ? mergeQueueDomains(view.world, view.targetBranch, task.projectId) : []),
-  ];
-  if (!held.includes(domain)) throw new Error('task is not in that merge queue domain');
+  const state = view?.state as { mergeDomain?: unknown; mergeDomains?: unknown; recoveryWorld?: WorldHandleRef } | undefined;
+  const world = view?.world ?? state?.recoveryWorld;
+  const target = view?.targetBranch ?? world?.target;
+  return [...new Set([
+    ...(Array.isArray(state?.mergeDomains) ? state.mergeDomains : []),
+    state?.mergeDomain,
+    ...Object.values(view?.landing?.participants ?? {}).map((participant) => participant?.domain),
+    ...(target && world ? mergeQueueDomains(world, target, task.projectId) : []),
+  ].filter((domain): domain is string => typeof domain === 'string' && domain.length > 0))];
 }
 
 
@@ -13209,38 +13211,71 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }
   }
 
-  async reorderQueue(token: string, domain: string, taskId: string): Promise<void> {
+  /** Move a waiting task to the front of a merge queue. `domain` may be left
+   * out: it is then the one queue the task waits in. */
+  async reorderQueue(token: string, domain: string | undefined, taskId: string): Promise<void> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'reorder_queue', { projectId: task.projectId, taskId }));
-    assertInMergeDomain(task, domain);
-    await this.deps.client.workflow.signalWithStart(MERGE_QUEUE_WORKFLOW, {
-      workflowId: mergeQueueId(domain),
-      taskQueue: this.deps.taskQueue,
-      args: [{ domain }],
-      signal: SIG_PRIORITIZE,
-      signalArgs: [{ taskId }],
-    });
+    const slot = await this.mergeQueueSlot(task, domain);
+    if (!slot.waiting) return; // it holds the slot: already first
+    await this.deps.client.workflow.getHandle(mergeQueueId(slot.domain)).signal(SIG_PRIORITIZE, { taskId });
   }
 
   /**
    * Reposition a queued task (drag-and-drop / move-to-bottom): place `taskId`
    * immediately before `beforeTaskId`, or at the end when no anchor is given.
    */
-  async moveQueueItem(token: string, domain: string, taskId: string, beforeTaskId?: string): Promise<void> {
+  async moveQueueItem(token: string, domain: string | undefined, taskId: string, beforeTaskId?: string): Promise<void> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'reorder_queue', { projectId: task.projectId, taskId }));
-    assertInMergeDomain(task, domain);
     if (beforeTaskId && (await this.deps.store.getTask(beforeTaskId))?.projectId !== task.projectId)
-      throw new Error('cannot reorder across project authorization boundaries');
-    await this.deps.client.workflow.signalWithStart(MERGE_QUEUE_WORKFLOW, {
-      workflowId: mergeQueueId(domain),
-      taskQueue: this.deps.taskQueue,
-      args: [{ domain }],
-      signal: SIG_REORDER,
-      signalArgs: [{ taskId, beforeTaskId }],
-    });
+      throw new CapabilityError('cannot reorder across project authorization boundaries');
+    const slot = await this.mergeQueueSlot(task, domain);
+    if (!slot.waiting) return; // the merging task keeps its slot
+    await this.deps.client.workflow.getHandle(mergeQueueId(slot.domain)).signal(SIG_REORDER, { taskId, beforeTaskId });
+  }
+
+  /**
+   * Where `task` is in a merge queue, asked of the queue's coordinator — the
+   * one fact; a task view lags it and, under a GitHub fallback landing, lists
+   * no domain while the task waits (tavya-error 74182cbb9ce13d59). Never starts
+   * a coordinator, so a reorder cannot create one for an arbitrary string
+   * (PL-5). A domain the task is not in is the caller's mistake: a 409 naming
+   * the queues it does wait in. With no domain, the one it waits in.
+   */
+  private async mergeQueueSlot(task: TaskRecord, domain: string | undefined): Promise<{ domain: string; waiting: boolean }> {
+    const membership = async (candidate: string): Promise<'waiting' | 'merging' | undefined> => {
+      let view: { queue?: unknown; current?: unknown };
+      try {
+        view = (await this.deps.client.workflow.getHandle(mergeQueueId(candidate)).query(QRY_QUEUE)) as typeof view;
+      } catch (error) {
+        if (error instanceof WorkflowNotFoundError) return undefined;
+        throw error;
+      }
+      if (view?.current === task.id) return 'merging';
+      return Array.isArray(view?.queue) && view.queue.includes(task.id) ? 'waiting' : undefined;
+    };
+    if (domain) {
+      const found = await membership(domain);
+      if (found) return { domain, waiting: found === 'waiting' };
+    }
+    // Only to name where the task is: a candidate whose coordinator cannot answer is skipped.
+    const named = (await Promise.all(mergeQueueCandidates(task).filter((candidate) => candidate !== domain)
+      .map(async (candidate) => ({ candidate, found: await membership(candidate).catch(() => undefined) }))))
+      .filter((entry) => entry.found);
+    const list = (entries: typeof named) => entries.map((entry) => `"${entry.candidate}"`).join(', ');
+    if (!domain) {
+      const waiting = named.filter((entry) => entry.found === 'waiting');
+      if (waiting.length === 1) return { domain: waiting[0]!.candidate, waiting: true };
+      if (waiting.length > 1)
+        throw new ValidationError(`task ${task.id} waits in several merge queues (${list(waiting)}): name one as domain`);
+      if (named.length) return { domain: named[0]!.candidate, waiting: false }; // merging: already first
+    }
+    throw new ConflictError(domain
+      ? `task ${task.id} is not in merge queue "${domain}"; ${named.length ? `it is in ${list(named)}` : 'it is not waiting in any merge queue'}`
+      : `task ${task.id} is not waiting in any merge queue`);
   }
 
   async queueView(token: string, domain: string, projectId?: string): Promise<{ queue: string[]; current?: string }> {
