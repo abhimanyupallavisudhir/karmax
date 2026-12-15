@@ -28,7 +28,7 @@ function statement(prefix) {
   return src.slice(start, src.indexOf(';\n', start) + 1);
 }
 const code = [
-  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const liveInboxItem = '),
+  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const alertsHere = '), statement('const liveInboxItem = '),
   ...['urgencyRank', 'inboxUnreadCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals',
     'announceInbox', 'inboxTitle', 'showVisualNotification', 'showSystemNotification', 'syncNotificationAlerts', 'updateBell',
     'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'inboxState'].map(fn),
@@ -117,6 +117,25 @@ const code = [
     await page.evaluate(() => loadInbox());
     assert.deepEqual(await openPopups(), []);
     assert.deepEqual(await alerts(), []);
-    console.log('Notification alert checks passed (resolve, read here, read elsewhere, open, dismiss, restate).');
+    // #1456: a critical ask about the task on screen is read as it arrives, and
+    // still shows (no system popup over the page they are on) and rings.
+    await page.evaluate(() => {
+      S.selected = 'verify';
+      window.sounds = [];
+      window.playNotificationSound = (urgency) => sounds.push(urgency);
+      window.readAsksOnScreen = () => { for (const item of S.inbox) if (item.taskId === S.selected) item.unread = false; };
+    });
+    await serve([{ ...ask('verify-phone'), taskId: 'verify' }, { ...ask('routine', 'normal'), taskId: 'verify' }]);
+    await page.evaluate(() => loadInbox());
+    assert.deepEqual(await alerts(), ['verify-phone'], 'an urgent ask on screen shows in the app');
+    assert.deepEqual(await openPopups(), [], 'no system popup over the page it is on');
+    assert.deepEqual(await page.evaluate(() => sounds), ['critical'], 'and it rings');
+    assert.equal(await page.evaluate(() => S.inbox.find((item) => item.id === 'verify-phone').unread), false, 'read: it is on screen');
+    await page.evaluate(() => loadInbox());
+    assert.deepEqual(await alerts(), ['verify-phone'], 'read on arrival, its alert stays until dismissed or answered');
+    await serve([]);
+    await page.evaluate(() => loadInbox());
+    assert.deepEqual(await alerts(), [], 'answered: it goes');
+    console.log('Notification alert checks passed (resolve, read here, read elsewhere, open, dismiss, restate, urgent on screen).');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exit(1); });

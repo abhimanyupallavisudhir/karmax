@@ -69,7 +69,7 @@ function constant(name) {
       };
     });
     await page.addScriptTag({ content: [
-      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'function syncDocumentTitle() {}',
+      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function syncDocumentTitle() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'inboxNotices', 'inboxNoticesHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
         'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
