@@ -1562,3 +1562,178 @@ describe('creating repositories in a connected account', () => {
     await neither.close();
   });
 });
+
+describe('a repository transferred between installations', () => {
+  // GitHub delivers the old and the new installation's webhooks in either order.
+  // When the old one's reconcile runs first, the repository has already left its
+  // list but its row still names the old connection: it must move, not be deleted.
+  const setup = async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-github-transfer-'));
+    const store = (await Store.create(':memory:'));
+    const broker = new CredentialBroker(new Vault(dir));
+    (await broker.registerHandle(GITHUB_APP_PRIVATE_KEY_HANDLE, crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
+      privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } }).privateKey,
+    INSTALLATION_SCOPE));
+    const organization = (await store.createOrganization({ name: 'Tavya', ownerUserId: 'owner' }));
+    const elsewhere = (await store.createOrganization({ name: 'Other', ownerUserId: 'other' }));
+    const payload = (owner: string, name = 'app') => ({ id: 12345, name, private: true, archived: false,
+      ssh_url: `git@github.com:${owner}/${name}.git`, default_branch: 'main', owner: { login: owner } });
+    // installation id → its repositories, as GitHub lists them now.
+    const lists = new Map<string, any[]>([['1', [payload('abhimanyupallavisudhir')]], ['2', []], ['3', []]]);
+    const calls: Array<{ path: string; method: string; auth?: string }> = [];
+    const fakeFetch = async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const auth = new Headers(init.headers).get('authorization') ?? undefined;
+      calls.push({ path: url.pathname, method: init.method ?? 'GET', auth });
+      const minted = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url.pathname);
+      if (minted) return Response.json({ token: `token-${minted[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      if (url.pathname === '/installation/repositories') {
+        const installation = auth?.replace('Bearer token-', '') ?? '';
+        if (!lists.has(installation)) return new Response('not found', { status: 404 });
+        return Response.json({ repositories: lists.get(installation) });
+      }
+      if (/\/keys\/\d+$/.test(url.pathname) && init.method === 'DELETE') return new Response(null, { status: 204 });
+      return new Response('not found', { status: 404 });
+    };
+    const service = (await GitHubAppService.create(store, broker, { appId: '123', fetch: fakeFetch as typeof fetch }));
+    const connect = (organizationId: string, installationId: string, accountLogin: string) => store.upsertGitConnection({
+      organizationId, provider: 'github', installationId, accountLogin, accountType: 'Organization' });
+    const oldConnection = await connect(organization.id, '1', 'abhimanyupallavisudhir');
+    const newConnection = await connect(organization.id, '2', 'tavya-io');
+    const [repository] = await service.reconcile(oldConnection);
+    const project = await store.createProject('Transfer', {}, organization.id);
+    await store.attachProjectRepository({ projectId: project.id, repositoryId: repository!.id });
+    const transfer = (to: string) => {
+      lists.set('1', []);
+      lists.set(to, [payload('tavya-io', 'renamed')]);
+    };
+    const cleanup = async () => { (await store.close()); fs.rmSync(dir, { recursive: true, force: true }); };
+    return { store, broker, service, organization, elsewhere, connect, oldConnection, newConnection, repository: repository!,
+      project, transfer, lists, calls, cleanup };
+  };
+
+  it('moves the repository to the sibling connection in place when the old installation reconciles first', async () => {
+    const { store, service, oldConnection, newConnection, repository, project, transfer, calls, cleanup } = await setup();
+    const deleteRepository = vi.spyOn(store, 'deleteRepository');
+    transfer('2');
+
+    expect(await service.reconcile(oldConnection)).toEqual([]);
+    expect(deleteRepository).not.toHaveBeenCalled();
+    expect(await store.getRepository(repository.id)).toMatchObject({ id: repository.id, providerId: '12345',
+      owner: 'tavya-io', name: 'renamed', sshUrl: 'git@github.com:tavya-io/renamed.git', gitConnectionId: newConnection.id });
+    expect(await store.projectIdsForRepository(repository.id)).toEqual([project.id]);
+
+    // The new installation's own webhook then finds it already there.
+    expect((await service.reconcile(newConnection)).map((repo) => repo.id)).toEqual([repository.id]);
+    expect(await service.reconcile(oldConnection)).toEqual([]);
+    expect(deleteRepository).not.toHaveBeenCalled();
+    expect(await store.projectIdsForRepository(repository.id)).toEqual([project.id]);
+    expect(await store.listRepositories(repository.organizationId)).toHaveLength(1);
+    expect(calls.some((call) => call.method === 'DELETE')).toBe(false);
+    await cleanup();
+  });
+
+  it('lists each sibling installation once however many repositories left', async () => {
+    const { store, service, oldConnection, connect, organization, transfer, lists, calls, cleanup } = await setup();
+    const more = [12346, 12347, 12348].map((id) => ({ id, name: `r${id}`, private: true, archived: false,
+      ssh_url: `git@github.com:abhimanyupallavisudhir/r${id}.git`, default_branch: 'main', owner: { login: 'abhimanyupallavisudhir' } }));
+    lists.set('1', [...lists.get('1')!, ...more]);
+    await service.reconcile(oldConnection);
+    await connect(organization.id, '3', 'third');
+    transfer('2');
+    lists.set('2', [...lists.get('2')!, ...more.map((item) => ({ ...item, owner: { login: 'tavya-io' },
+      ssh_url: `git@github.com:tavya-io/${item.name}.git` }))]);
+    const before = calls.length;
+    await service.reconcile(oldConnection);
+    const listings = calls.slice(before).filter((call) => call.path === '/installation/repositories');
+    expect(listings.map((call) => call.auth).sort()).toEqual(['Bearer token-1', 'Bearer token-2', 'Bearer token-3']);
+    expect((await store.listRepositories(organization.id)).map((repo) => repo.owner)).toEqual(Array(4).fill('tavya-io'));
+    await cleanup();
+  });
+
+  it('does not ask sibling installations when nothing left', async () => {
+    const { service, oldConnection, calls, cleanup } = await setup();
+    const before = calls.length;
+    await service.reconcile(oldConnection);
+    expect(calls.slice(before).filter((call) => call.path === '/installation/repositories')
+      .map((call) => call.auth)).toEqual(['Bearer token-1']);
+    await cleanup();
+  });
+
+  it('still deletes a repository no connection of the organization has', async () => {
+    const { store, broker, service, oldConnection, repository, project, lists, calls, cleanup } = await setup();
+    const cloneHandle = `github:repository:${repository.id}:clone`;
+    const writeHandle = `github:repository:${repository.id}:write`;
+    (await broker.registerHandle(cloneHandle, 'OLD-CLONE-KEY', INSTALLATION_SCOPE));
+    (await broker.registerHandle(writeHandle, 'OLD-WRITE-KEY', INSTALLATION_SCOPE));
+    (await store.setRepositoryDeployKeys({ repositoryId: repository.id, cloneKeyId: '201', writeKeyId: '202', cloneHandle, writeHandle }));
+    lists.set('1', []);
+    await service.reconcile(oldConnection);
+    expect(await store.getRepository(repository.id)).toBeUndefined();
+    expect(await store.projectIdsForRepository(repository.id)).toEqual([]);
+    expect(project.id).toBeTruthy();
+    expect(calls.filter((call) => call.method === 'DELETE').map((call) => [call.path, call.auth])).toEqual([
+      ['/repos/abhimanyupallavisudhir/app/keys/201', 'Bearer token-1'],
+      ['/repos/abhimanyupallavisudhir/app/keys/202', 'Bearer token-1'],
+    ]);
+    expect(await broker.hasHandle(cloneHandle)).toBe(false);
+    await cleanup();
+  });
+
+  it('removes legacy deploy keys with the new installation token when the repository moves', async () => {
+    const { store, broker, service, oldConnection, newConnection, repository, transfer, calls, cleanup } = await setup();
+    const cloneHandle = `github:repository:${repository.id}:clone`;
+    const writeHandle = `github:repository:${repository.id}:write`;
+    (await broker.registerHandle(cloneHandle, 'OLD-CLONE-KEY', INSTALLATION_SCOPE));
+    (await broker.registerHandle(writeHandle, 'OLD-WRITE-KEY', INSTALLATION_SCOPE));
+    (await store.setRepositoryDeployKeys({ repositoryId: repository.id, cloneKeyId: '201', writeKeyId: '202', cloneHandle, writeHandle }));
+    transfer('2');
+    await service.reconcile(oldConnection);
+    expect(await store.getRepository(repository.id)).toMatchObject({ gitConnectionId: newConnection.id });
+    expect(calls.filter((call) => call.method === 'DELETE').map((call) => [call.path, call.auth])).toEqual([
+      ['/repos/tavya-io/renamed/keys/201', 'Bearer token-2'],
+      ['/repos/tavya-io/renamed/keys/202', 'Bearer token-2'],
+    ]);
+    expect(await store.repositoryDeployKeys(repository.id)).toBeUndefined();
+    await cleanup();
+  });
+
+  it('removes a repository transferred to an installation of another organization, or to none', async () => {
+    for (const target of ['other-organization', 'unconnected', 'suspended'] as const) {
+      const { store, service, oldConnection, newConnection, elsewhere, connect, organization, repository, transfer, calls, cleanup } = await setup();
+      if (target === 'other-organization') await connect(elsewhere.id, '3', 'someone-else');
+      if (target === 'suspended') await store.upsertGitConnection({ organizationId: organization.id, provider: 'github',
+        installationId: '3', accountLogin: 'suspended', accountType: 'Organization', suspendedAt: Date.now() });
+      transfer('3');
+      const before = calls.length;
+      await service.reconcile(oldConnection);
+      expect(await store.getRepository(repository.id), target).toBeUndefined();
+      // Only this organization's active installations are asked.
+      expect(calls.slice(before).filter((call) => call.path === '/installation/repositories').map((call) => call.auth).sort(), target)
+        .toEqual(['Bearer token-1', 'Bearer token-2']);
+      expect(newConnection.organizationId).toBe(organization.id);
+      if (target === 'other-organization') {
+        // The other organization gets its own row, never this one's.
+        const otherConnection = (await store.listGitConnections(elsewhere.id))[0]!;
+        const [theirs] = await service.reconcile(otherConnection);
+        expect(theirs).toMatchObject({ organizationId: elsewhere.id, gitConnectionId: otherConnection.id });
+        expect(theirs!.id).not.toBe(repository.id);
+        expect(await store.projectIdsForRepository(theirs!.id)).toEqual([]);
+      }
+      await cleanup();
+    }
+  });
+
+  it('keeps the repository for a later pass when a sibling installation cannot be read', async () => {
+    const { store, service, oldConnection, repository, project, lists, cleanup } = await setup();
+    lists.set('1', []);
+    lists.delete('2'); // GitHub answers 404 for the sibling's listing
+    await service.reconcile(oldConnection);
+    expect(await store.getRepository(repository.id)).toMatchObject({ gitConnectionId: oldConnection.id });
+    expect(await store.projectIdsForRepository(repository.id)).toEqual([project.id]);
+    lists.set('2', []);
+    await service.reconcile(oldConnection);
+    expect(await store.getRepository(repository.id)).toBeUndefined();
+    await cleanup();
+  });
+});

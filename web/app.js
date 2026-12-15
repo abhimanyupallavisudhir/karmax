@@ -9036,8 +9036,10 @@ async function loadTaskStore(projectId, { force = false } = {}) {
   return loading;
 }
 
-const STORE_NEEDS = { github: ['Needs GitHub', 'Connect a GitHub repository to this project first'], chat: ['Needs a chat bot', 'Connect a chat bot to this project first'],
-  repository: ['Needs a repository', 'Add a repository to this project first'] };
+// [what it says, its tip, where in Project settings it is fixed]
+const STORE_NEEDS = { github: ['Needs GitHub', 'Connect a GitHub repository to this project first', 'project-git'],
+  chat: ['Needs a chat bot', 'Connect a chat bot to this project first', 'project-events'],
+  repository: ['Needs a repository', 'Add a repository to this project first', 'project-git'] };
 // What the project lacks for it, unless it already has it.
 function storeNeed(item) {
   return !(item.repeatable && item.installed?.length) && item.missing?.length ? STORE_NEEDS[item.missing[0]] : null;
@@ -9126,7 +9128,7 @@ function storeRowHtml(listed) {
   return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
-        ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<span>${esc(need[0])}</span>` : ''}</div>` : ''}
+        ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<a class="store-need" data-spa href="${esc(`${projectRoute(projectId, 'settings')}#${need[2]}`)}" title="${esc(need[1])}">${esc(need[0])}</a>` : ''}</div>` : ''}
       </div>
       <div class="task-right">${installed ? `<span class="store-installed">✓ ${installed > 1 ? `${installed} installed` : 'Installed'}</span>` : ''}${action}</div>
       ${link}
@@ -9230,20 +9232,13 @@ function storeRecsHtml() {
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
   // An Authorizer is at your own risk: there to take, never recommended.
   const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
-  // Only what can run now: the rest wait in the store, and the one thing most of
-  // them lack (a GitHub repository) is said once, not on every row.
+  if (!items.length) return '';
+  // All of them: what can run now first, then the rest, each row saying what it lacks.
   const ready = items.filter((item) => !item.missing?.length);
-  const later = items.length - ready.length;
-  if (!ready.length && !later) return '';
   const store = listQueryRoute(STORE_VIEW_QUERY);
-  const github = items.filter((item) => item.missing?.includes('github')).length;
-  const more = [
-    later ? `<a href="${esc(store)}" data-store-view>${later} more in the Task store</a>` : '',
-    github ? `<a data-spa href="${esc(`${projectRoute(projectId, 'settings')}#project`)}" title="${esc(`${github} of them need a GitHub repository${S.tab === 'home' ? ` in ${projectById(projectId)?.name || 'the project'}` : ''}`)}">Connect GitHub</a>` : '',
-  ].filter(Boolean).join('<span aria-hidden="true">·</span>');
   return `<section class="store-recs">
       <h2 class="task-group-heading"><span>Recommended from the <a href="${esc(store)}" data-store-view>Task store</a></span><button class="btn sm ghost" id="store-recs-dismiss">Dismiss</button></h2>
-      ${ready.length ? `<div class="task-list">${ready.map(storeRowHtml).join('')}</div>` : ''}${more ? `<div class="store-recs-more">${more}</div>` : ''}
+      <div class="task-list">${[...ready, ...items.filter((item) => item.missing?.length)].map(storeRowHtml).join('')}</div>
     </section>`;
 }
 function wireTaskStore() {
