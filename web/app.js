@@ -31565,9 +31565,12 @@ async function hydratePersonalRelay(card) {
   const r = view.relay || {};
   const attr = 'data-relay-sharing';
   const since = r.since ? new Date(r.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
+  const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
+  const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
   const status = r.online
-    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(r.version || '')}">${esc(r.label || 'A computer')}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
-    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(computersTip)}">${esc(computers.map((c) => c.label).join(', '))}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
   box.innerHTML = `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>

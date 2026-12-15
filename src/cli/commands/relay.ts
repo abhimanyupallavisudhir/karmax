@@ -4,13 +4,21 @@ import type { Api } from '../api.js';
 import { CliError, EXIT, bytes, table, type Output } from '../util.js';
 import { VERSION } from '../version.js';
 import { decider } from './personal.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_CAPS, startRelay, type RelayEvent } from '../../relay/tunnel.mjs';
+import { configDir } from '../config.js';
+import { login, logout } from './auth.js';
+import { installService, realServiceHost, serviceArgs, ServiceError, uninstallService, type ServiceHost } from '../relay-service.js';
 
 export const RELAY_HELP = `  relay                                  Route your agents' browsing through this computer, until Ctrl-C:
                                          sites see this computer's address for their browsing, so their actions look like yours
         [--name <label>]                 … shown to you and in tavya (default: this computer's name)
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
+  relay --install [--name …] [--allow-lan …]   Keep it running on this computer as a service (systemd, launchd): for an
+                                         always-on machine. Laptops sleep with the lid shut; with both on, a task keeps the computer it began on
+  relay --uninstall                      Stop and remove that service, and its sign-in
   relay status | log                     Whether your relay is online, and which task reached which host
   relay share [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
 `;
@@ -22,8 +30,59 @@ export async function relay(api: Api, args: string[], out: Output, flags: Record
   if (sub === 'log') return log(api, out);
   if (sub === 'share') return share(api, out, flags);
   if (sub) throw new CliError(`unknown relay command "${sub}"\n${RELAY_HELP}`, EXIT.usage);
+  if (flags.install) return install(api.server, out, flags);
+  if (flags.uninstall) return uninstall(api.server, out);
   return run(api, out, flags);
 }
+
+/** The service's own sign-in lives here: a file only its owner reads, never the keychain (locked while nobody is logged in). */
+export const serviceConfigDir = () => path.join(configDir(), 'relay-service');
+
+/** Sign in as the service and write its unit (or agent), then start it. */
+export async function install(server: string, out: Output, flags: Record<string, any>, host: ServiceHost = realServiceHost(),
+  signIn: (dir: string) => Promise<void> = () => login(server, quiet(out), { name: `tavya relay on ${os.hostname()}`, browser: flags.browser !== false }),
+  script = process.argv[1] ? fs.realpathSync(process.argv[1]) : ''): Promise<number> {
+  if (!script) throw new CliError('cannot tell where this tavya is installed', EXIT.failed);
+  const dir = serviceConfigDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  process.stderr.write('Sign in for the service (it keeps its own sign-in, which you can revoke on its own):\n');
+  await asService(dir, () => signIn(dir));
+  try {
+    const { file, notes } = installService(host, { node: process.execPath, script, args: serviceArgs(flags), server, configDir: dir, home: host.home });
+    out.result({ installed: file, notes }, [`Installed ${file}: your agents’ browsing can go through this computer whenever it is on.`, ...notes].join('\n'));
+    return 0;
+  } catch (error) {
+    if (error instanceof ServiceError) throw new CliError(error.message, EXIT.failed);
+    throw error;
+  }
+}
+
+export async function uninstall(server: string, out: Output, host: ServiceHost = realServiceHost()): Promise<number> {
+  let result;
+  try { result = uninstallService(host); } catch (error) {
+    if (error instanceof ServiceError) throw new CliError(error.message, EXIT.failed);
+    throw error;
+  }
+  const dir = serviceConfigDir();
+  if (fs.existsSync(dir)) {
+    await asService(dir, () => logout(server, quiet(out))).catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  out.result(result, result.removed ? `Removed ${result.file}; the service’s sign-in is revoked.` : 'No relay service was installed here.');
+  return 0;
+}
+
+/** Run with the service's sign-in (its directory, no keychain). */
+async function asService<T>(dir: string, work: () => Promise<T>): Promise<T> {
+  const saved = { dir: process.env.TAVYA_CONFIG_DIR, keychain: process.env.TAVYA_NO_KEYCHAIN };
+  process.env.TAVYA_CONFIG_DIR = dir;
+  process.env.TAVYA_NO_KEYCHAIN = '1';
+  try { return await work(); } finally {
+    if (saved.dir === undefined) delete process.env.TAVYA_CONFIG_DIR; else process.env.TAVYA_CONFIG_DIR = saved.dir;
+    if (saved.keychain === undefined) delete process.env.TAVYA_NO_KEYCHAIN; else process.env.TAVYA_NO_KEYCHAIN = saved.keychain;
+  }
+}
+const quiet = (out: Output): Output => ({ ...out, result: () => undefined } as Output);
 
 const number = (value: unknown, name: string) => {
   if (value === undefined) return undefined;
@@ -47,8 +106,11 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
   };
   let finished: ((code: number) => void) | undefined;
   const done = new Promise<number>((resolve) => { finished = resolve; });
+  // Installed as a service: it waits out a refused sign-in instead of exiting (the person signs it in again, or uninstalls it).
+  const service = Boolean(flags.service);
+  let retry: NodeJS.Timeout | undefined;
   const handle = startRelay({
-    url: url.href, label, version: `cli ${VERSION}`, lan,
+    url: url.href, label, version: `cli ${VERSION}${service ? ' service' : ''}`, lan, service,
     caps: Object.fromEntries(Object.entries(caps).filter(([, v]) => v !== undefined)),
     headers: async () => ({ authorization: `Bearer ${await api.token()}` }),
     onEvent: (event: RelayEvent) => {
@@ -63,7 +125,8 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
         };
         print(event, `${clock()}  ${words[event.status] ?? event.status}`);
         if (event.status === 'replaced') finished?.(0);
-        if (event.status === 'refused') finished?.(EXIT.auth);
+        if (event.status === 'refused' && !service) finished?.(EXIT.auth);
+        if (event.status === 'refused' && service) { clearTimeout(retry); retry = setTimeout(() => handle.reconnect(), 5 * 60_000); }
       } else if (event.type === 'open') {
         // Which task reaches which host, as it happens (never a path or what it carries).
         print(event, `${clock()}  ${taskName(event.task)}  ${event.host}`);
@@ -77,6 +140,7 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
   process.once('SIGTERM', stop);
   if (lan.length && !out.json) process.stderr.write(`LAN hosts it may reach: ${lan.join(', ')}\n`);
   const code = await done;
+  clearTimeout(retry);
   handle.stop();
   process.off('SIGINT', stop);
   process.off('SIGTERM', stop);
@@ -85,6 +149,7 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
 
 interface RelayView {
   relay: { online: boolean; label?: string; version?: string; since?: number; connections?: number; caps?: Record<string, number>;
+    computers?: Array<{ label: string; version: string; since: number; service: boolean; connections: number }>;
     tasks?: Array<{ taskNum?: number; taskId: string; host: string }> };
   sharing: { visibility: string; ownTasks: string; decides: string; people?: Record<string, string> };
   log: Array<{ taskId: string; taskNum?: number; taskTitle?: string; host: string; connections: number; bytes: number; refused?: number; last: number }>;
@@ -95,7 +160,9 @@ async function status(api: Api, out: Output): Promise<number> {
   const view = await api.request<RelayView>('GET', '/api/user/relay');
   const r = view.relay;
   const lines = [
-    r.online ? `Online: “${r.label}” (${r.version ?? ''}) since ${new Date(r.since!).toLocaleString()}, ${r.connections ?? 0} connections now` : 'Offline: no computer is routing your agents’ browsing.',
+    ...(r.online ? (r.computers?.length ? r.computers : [{ label: r.label!, version: r.version ?? '', since: r.since!, service: false, connections: r.connections ?? 0 }])
+      .map((c) => `Online: “${c.label}” (${c.version}${c.service ? ', installed' : ''}) since ${new Date(c.since).toLocaleString()}, ${c.connections} connections now`)
+      : ['Offline: no computer is routing your agents’ browsing. On a computer that stays on: tavya relay --install']),
     `Serves: ${view.sharing.ownTasks === 'allow' ? 'your own tasks' : 'your own tasks, once you allow each'}${view.sharing.visibility === 'organization' ? '; others may ask' : ''}`,
     ...view.requests.map((q) => `Asks: ${q.requester ?? 'someone'}’s task ${q.taskNum != null ? `#${q.taskNum}` : ''} (${q.id})${q.why ? ` — ${q.why}` : ''}`),
   ];
