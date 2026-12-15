@@ -11,7 +11,7 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { approxSite, siteAccess } from '../browser-extension/lib/policy.js';
 import { classifyAction } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
-import { extensionIdFromKey, bundledExtensionId, browserRedirectUris } from '../src/auth/browser-extension-ids.js';
+import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
@@ -118,10 +118,11 @@ describe('what asks first', () => {
 });
 
 describe('the extension', () => {
-  it('has one ID wherever it is loaded from, and only that ID can sign in', () => {
+  it('signs in only as itself: the copy from tavya.io/download (its ID from its key) and the stores’ listed copies', () => {
     expect(bundledExtensionId()).toBe(extensionIdFromKey((manifest as { key: string }).key));
     expect(bundledExtensionId()).toMatch(/^[a-p]{32}$/);
-    expect(browserRedirectUris()).toEqual([`https://${bundledExtensionId()}.chromiumapp.org/signed-in`]);
+    expect(STORE_EXTENSION_IDS.chrome).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
+    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome].map((id) => `https://${id}.chromiumapp.org/signed-in`));
   });
   it('asks for no permission to read the person’s tabs, history, bookmarks, passwords or pages', () => {
     const permissions = (manifest as { permissions: string[] }).permissions;
@@ -155,6 +156,9 @@ describe('the extension', () => {
       const block = listing.slice(listing.indexOf(heading)).match(/```\n([\s\S]*?)\n```/)![1]!;
       expect([...block].length, field).toBeLessThanOrEqual(Number(limit));
     }
+    // The store shows the manifest's description as the listing's summary and refuses an upload over 132.
+    const summary = listing.slice(listing.indexOf('### Summary')).match(/```\n([\s\S]*?)\n```/)![1]!;
+    expect(manifest.description).toBe(summary);
   });
   it('knows every action the tool offers', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/background.js'), 'utf8');
