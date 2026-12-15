@@ -8969,12 +8969,12 @@ export class Gateway {
       }
       if (p === '/api/queue/prioritize' && method === 'POST') {
         const b = await this.body(req);
-        await api.reorderQueue(token, b.domain, b.taskId);
+        await api.reorderQueue(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/queue/move' && method === 'POST') {
         const b = await this.body(req);
-        await api.moveQueueItem(token, b.domain, b.taskId, b.beforeTaskId || undefined);
+        await api.moveQueueItem(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId, b.beforeTaskId || undefined);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/agent-queue' && method === 'GET') {
