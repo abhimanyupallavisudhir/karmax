@@ -1299,6 +1299,8 @@ export interface TaskList {
 export interface AttentionAsk {
   kinds: string[];
   at: number;
+  /** The loudest of them (`urgencyRank`: 0 low … 3 critical); absent ⇒ normal. */
+  urgency?: number;
   /** Asks only the task's pull requests make (SPEC §11.1): the task itself is not waiting on them. */
   pullRequests?: Array<{ checkout: string; kind: string }>;
 }

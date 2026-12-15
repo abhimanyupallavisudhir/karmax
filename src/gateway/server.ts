@@ -14331,7 +14331,7 @@ export class Gateway {
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
-    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page, Date.now(), { everywhere: true }));
   }
 
   /** A project's task list: `q` evaluated over the project, a page of it when

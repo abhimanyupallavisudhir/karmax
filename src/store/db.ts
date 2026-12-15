@@ -6357,9 +6357,9 @@ export class Store {
    * count. Reads by the (userId, …) indexes.
    */
   async attentionAsks(userId: string, organizationId: string): Promise<Map<string, AttentionAsk>> {
-    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt FROM inbox WHERE userId=? AND organizationId=?
+    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt, urgency FROM inbox WHERE userId=? AND organizationId=?
       AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL ORDER BY urgency DESC, createdAt DESC`)
-      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number }>;
+      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
     // A pull request's ask is its task's (SPEC §11.1): it is the task that waits on them.
     const headers = await this.taskHeaders(rows.map((row) => String(row.taskId)));
     const out = new Map<string, AttentionAsk>();
@@ -6371,6 +6371,8 @@ export class Store {
       const ask = out.get(taskId) ?? out.set(taskId, { kinds: [], at: 0 }).get(taskId)!;
       ask.kinds.push(kind);
       ask.at = Math.max(ask.at, Number(row.createdAt));
+      const urgency = Number(row.urgency);
+      if (Number.isFinite(urgency)) ask.urgency = Math.max(ask.urgency ?? urgency, urgency);
       if (header?.pullRequest) (ask.pullRequests ??= []).push({ checkout: header.pullRequest.checkout, kind });
       else (own.get(taskId) ?? own.set(taskId, new Set()).get(taskId)!).add(kind);
     }
