@@ -299,6 +299,82 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 15, 2026 Claude Code upgrade audit
+
+Claude Agent SDK is now **0.3.347** (Claude Code **2.1.347**, from 0.3.332 /
+2.1.332). The GitHub releases in between are 2.1.333–2.1.337, 2.1.339–2.1.341
+and 2.1.345–2.1.346. The SDK changelog has "parity" entries for 0.3.338 and
+0.3.342–0.3.344, but there is no Claude Code 2.1.338 or 2.1.342–2.1.344 on npm
+or GitHub. The watcher started this run as a routine catch-up (2.1.333 was 14
+days old). Both changelogs were read over the whole range, and `sdk.d.ts` was
+diffed. **The binary no longer carries its JavaScript as text.** 2.1.347 ships
+Bun bytecode with one merged string pool, so the `strings` diffs of earlier
+audits find no `type:"…"`, `safetyCheck` reason or `last-wins` table. What
+still works: search the `.bun` ELF section for a known string (`grep -c -aF`)
+and the model-id regex. Record types now come from real sessions.
+
+- **No new model and no new effort level.** The model ids in the binary are
+  2.1.332's, and the SDK's effort enum (`low`…`max`) is unchanged. Haiku 5.5
+  reaching `/model` on Bedrock, Vertex and Foundry does not apply to tavya.
+  New since 2.1.345: a message that safeguards flag as cryptanalysis switches
+  Fable 5.2 to Fable 5.1, and Opus 5.5 to Opus 5. tavya meters each request by
+  the model its frame names (`ClaudeStreamUsage`), so such a turn is priced as
+  the model that answered.
+- **Settings now go in the initialize request** (`settingsDelivery:
+  'initialize'`, `CLAUDE_SETTINGS_DELIVERY` in `src/agent/claude.ts`). tavya's
+  inline `settings` are its work-environment `SessionStart` hook, which holds
+  only a file path. SDK 0.3.345 deprecated leaving the delivery unset for a host
+  that spawns Claude Code itself: that host gets one `DeprecationWarning` per
+  process, and a later SDK will switch the default. The new delivery needs
+  Claude Code 2.1.327 or newer, which remote worlds have (they run the SDK's
+  own). `--settings` must never go in `CLAUDE_EXTRA_ARGS`, because Claude Code
+  refuses it beside settings on stdin. `harness-compatibility` proves it on the
+  real binary: the hook still runs before the first command, Bash sees the
+  project secret, and argv has no `--settings`.
+- **A new session record, `api-request-route`** (`{provider, credential}`,
+  2.1.337), is written several times in every session. panagent warned
+  `claude_unknown_record` on every real 2.1.347 session, so it is now in the
+  silent set beside `api-request` (panagent and the vendored copy).
+- **SDK changes tavya does not hit.** 0.3.347 ignores a last output line that
+  has no newline. tavya's `spawnClaudeCodeProcess` passes Claude Code's bytes
+  through unchanged, locally and over the PTY. 0.3.346 refuses control messages
+  in the prompt stream, and 0.3.345 deprecates `assistant` /
+  `compact_boundary` messages there. tavya's stream carries only user
+  messages. Read-only Bash with shell syntax, `mv` under `acceptEdits`, and
+  unchecked auto-mode actions ending `is_error` concern other permission modes:
+  tavya runs `bypassPermissions`, and its `canUseTool` fallback allows all.
+  0.3.340 deprecates the MCP SDK v1 peer dependency, and a release at least 7
+  days later moves it to `@modelcontextprotocol/server` v2. tavya's
+  `karmax_control` server is built on `@modelcontextprotocol/sdk`
+  (`controlMcpServer`), so **a later upgrade must check whether the SDK's peer
+  changed** and port that server if `instance` must be v2. 0.3.347 still
+  declares `@modelcontextprotocol/sdk ^1.29.0`.
+- **Behaviour changes worth knowing.** Since 2.1.334, auto-compact compacts 1M
+  models near 400K, `-p` and SDK runs too (rolling out). tavya sets no
+  `autoCompactWindow` and assumes no context size. Since 2.1.333, Claude Code
+  stops background commands once the host has gone; tavya already reports them
+  as `stoppedBackgroundShells`. 2.1.333 added `keep_alive` lines, which the
+  startup diagnostics already counted. 2.1.347 stops `SessionStart` hooks from
+  appending the same `CLAUDE_ENV_FILE` line at every resume. tavya's hook
+  appends one, so resumed sessions now source the file once.
+- Unchanged for tavya: the SDK message union and subtypes, the rate-limit
+  windows (`utilization_precise` is only added), the disk-full wordings
+  `isDiskFullMessage` matches, and `session_writes_lost`.
+- Verified: typecheck, every chunk, run with `TYPECHECK_HEAP_MB=3000` (at the
+  default 1400 MB, the `src` and a test chunk sometimes run out of heap; they
+  peak near 1.64 GB on either SDK). The agent suites passed too: 35 files, 463
+  passed, with the real-binary suites (`harness-compatibility`: tools, effort,
+  resume, fork, metering incl. sub-agents, mid-turn replay, MCP and settings
+  from initialize). The live
+  Claude turns matched master's 2.1.332 run exactly. With
+  `ANTHROPIC_API_KEY`: 6 passed, with native fork failing only on the
+  documented Messages-API fallback, and `live-agent` passed. On the
+  subscription: 5 passed, native fork included. No SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`. The real `/usage` panel still parses.
+  panagent's tests passed, with its native Claude test on 2.1.347, and all six
+  2.1.347 sessions the live runs wrote convert without a warning. The
+  watcher's `--dry-run` reports Claude Code current.
+
 ## December 12, 2026 Codex upgrade audit
 
 Codex is now **0.177.3** (from 0.174.0). The stable releases in between are
@@ -497,7 +573,7 @@ levels compiled into both binaries.
 
 ## November 27, 2026 Claude Code upgrade audit
 
-Claude Agent SDK is now **0.3.332** (Claude Code **2.1.332**, from 0.3.322 /
+Claude Agent SDK is now **0.3.332** (Claude Code **2.1.332**; now 2.1.347, above; from 0.3.322 /
 2.1.322). The GitHub releases in between are 2.1.323 and 2.1.325–2.1.331.
 2.1.324 is on npm (SDK 0.3.324 says only "parity") but has no GitHub release
 and no changelog entry. The watcher started this run as a routine catch-up
