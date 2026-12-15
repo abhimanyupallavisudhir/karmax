@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
-import { reachLine, unreachableNote, type AlertReach } from '../src/domain/alert-reach.js';
+import { reachLine, ringHeld, RING_INTERVAL_MS, unreachableNote, type AlertReach } from '../src/domain/alert-reach.js';
 
 /**
  * #1456 (2026-12-14): an agent asked its owner twice at urgency "critical"
@@ -26,7 +26,11 @@ async function fixture(open: StoreBackend['open']) {
     workflowVersion: '1.0.0', params: { prompt: 'run it' }, createdBy: { kind: 'user', userId: 'owner' } });
   const task = await store.createTask({ projectId: project.id, title: 'Publish the extension', workflow: 'software-dev',
     workflowVersion: '1.0.0', params: { prompt: 'publish' }, createdBy: { kind: 'task-agent', taskId: ceo.id, role: 'do' } as any });
-  const at = () => Date.now();
+  // The clock the events carry: a repeat rings again only RING_INTERVAL_MS later.
+  // An hour ago, so every delivery it queues is due now (claimDelivery reads the real clock).
+  let now = Date.now() - 3_600_000;
+  const at = () => now;
+  const advance = (ms: number) => { now += ms; };
   const humanWait = async () => {
     const view = { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['@creator'], detail: 'Open g.co/verify on your phone' },
@@ -51,7 +55,7 @@ async function fixture(open: StoreBackend['open']) {
   const deliverAll = async () => { for (let claim = await store.claimDelivery(); claim; claim = await store.claimDelivery()) await store.completeDelivery(claim.id); };
   const addDevice = () => store.savePushSubscription('owner', { endpoint: 'https://fcm.googleapis.com/fcm/send/phone',
     keys: { p256dh: 'p256dh', auth: 'auth' }, label: 'Chrome on Android' });
-  return { store, organization, task, humanWait, resume, escalate, mention, inbox, channels, deliverAll, addDevice };
+  return { store, organization, project, task, humanWait, resume, escalate, mention, inbox, channels, deliverAll, addDevice, advance, at };
 }
 
 describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) => {
@@ -83,6 +87,7 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
     expect(first).toMatchObject({ kind: 'mentioned', urgency: 'critical' });
     expect(await f.channels(first!.id)).toEqual(['browser', 'push']);
     await f.deliverAll();
+    f.advance(RING_INTERVAL_MS);
     await f.mention('critical');
     expect(await f.channels(first!.id)).toEqual(['browser', 'push']);
 
@@ -107,12 +112,15 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
     await f.escalate('critical');
     const missed = await f.store.missedAlert('owner', f.organization.id);
     expect(missed).toMatchObject({ urgency: 'critical', taskId: f.task.id, organizationId: f.organization.id });
+    // What the session carries (any organization), so the console's boot asks nothing more.
+    expect(await f.store.firstMissedAlert('owner')).toEqual(missed);
     // The first one is kept (one tip, about the first).
     await f.mention('high');
     expect((await f.store.missedAlert('owner', f.organization.id))?.at).toBe(missed!.at);
     // Dismissed: not shown again.
     await f.store.dismissMissedAlert('owner', f.organization.id);
     expect(await f.store.missedAlert('owner', f.organization.id)).toBeUndefined();
+    expect(await f.store.firstMissedAlert('owner')).toBeUndefined();
     await f.resume();
     await f.mention('critical');
     expect(await f.inbox()).toEqual([expect.objectContaining({ kind: 'mentioned', urgency: 'critical' })]);
@@ -139,6 +147,150 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
     expect(await f.store.alertReach('owner', f.organization.id, 'critical')).toMatchObject({ email: true });
     // Email reaches them now: the tip has nothing left to say.
     expect(await f.store.missedAlert('owner', f.organization.id)).toBeUndefined();
+  });
+});
+
+describe.each(storeBackends)('repeated rings are capped per person per task ($name)', ({ open }) => {
+  it('rings a repeated ask at most once in 5 minutes, while its inbox row still updates', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.mention('high');
+    const [row] = await f.inbox();
+    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+    await f.deliverAll();
+    // Asked again 4 minutes later: the bell and For me show it as new, no device rings.
+    f.advance(4 * 60_000);
+    await f.mention('high');
+    const [again] = await f.inbox();
+    expect(again).toMatchObject({ id: row!.id, unread: true, urgency: 'high' });
+    expect(await f.channels(row!.id)).toEqual(['browser']);
+    // Quieter inside the window: held too.
+    await f.deliverAll();
+    await f.mention('normal');
+    expect(await f.channels(row!.id)).toEqual(['browser']);
+    // 5 minutes after the ring: it rings again.
+    await f.deliverAll();
+    f.advance(60_000);
+    await f.mention('high');
+    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+  });
+
+  it('always rings an ask that got more urgent, and restarts the window from it', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.mention('high');
+    const [row] = await f.inbox();
+    await f.deliverAll();
+    f.advance(60_000);
+    await f.mention('critical');
+    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+    await f.deliverAll();
+    f.advance(4 * 60_000); // 5 min after the first ring, 4 after the louder one
+    await f.mention('critical');
+    expect(await f.channels(row!.id)).toEqual(['browser']);
+  });
+
+  it('drops a different ask on the same task at the same urgency inside the window (its row still appears)', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.mention('critical');
+    await f.deliverAll();
+    // A new ask (escalate_to_human) supersedes the mention with a row of its own, 2 minutes later.
+    f.advance(2 * 60_000);
+    await f.humanWait();
+    await f.escalate('critical');
+    const rows = await f.inbox();
+    expect(rows).toEqual([expect.objectContaining({ kind: 'escalated', urgency: 'critical', unread: true })]);
+    expect(await f.channels(rows[0]!.id)).toEqual(['browser']);
+  });
+
+  it('caps per task: an ask on another task rings at once', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.mention('critical');
+    const other = await f.store.createTask({ projectId: f.project.id, title: 'Other', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } });
+    await f.store.appendEvent({ taskId: other.id, type: 'task.mentioned', ts: f.at(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Another', urgency: 'critical' } });
+    const row = (await f.inbox()).find((item) => item.taskId === other.id);
+    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+  });
+
+  it('records no ring when nothing could ring, so a device added later rings at once', async () => {
+    const f = await fixture(open);
+    await f.mention('critical');
+    const [row] = await f.inbox();
+    expect(await f.channels(row!.id)).toEqual(['browser']);
+    await f.deliverAll();
+    await f.addDevice();
+    f.advance(60_000);
+    await f.mention('critical');
+    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+  });
+
+  it('counts a desktop app as reachable only while it runs', async () => {
+    const f = await fixture(open);
+    const desktop = await f.store.savePushSubscription('owner', { kind: 'desktop', key: 'desktop-key-0123456789', label: 'tavya on Mac' });
+    let online = false;
+    f.store.desktopOnline = (id) => online && id === desktop.id;
+    expect(await f.store.alertReach('owner', f.organization.id, 'critical')).toMatchObject({ devices: 0, pushDevices: 0 });
+    // Closed: nothing rang, so nothing is held and the one-time tip is kept.
+    await f.mention('critical');
+    expect(await f.store.missedAlert('owner', f.organization.id)).toMatchObject({ urgency: 'critical' });
+    online = true;
+    expect(await f.store.alertReach('owner', f.organization.id, 'critical')).toMatchObject({ devices: 1, pushDevices: 1 });
+  });
+
+  it('keeps no ring older than a day, and none for an erased person', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.mention('critical');
+    const count = async () => Number(((await f.store.db.prepare('SELECT COUNT(*) n FROM alert_rings').get()) as { n: number | string }).n);
+    expect(await count()).toBe(1);
+    const other = await f.store.createTask({ projectId: f.project.id, title: 'Later', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } });
+    f.advance(86_400_000 + 1);
+    await f.store.appendEvent({ taskId: other.id, type: 'task.mentioned', ts: f.at(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Later', urgency: 'critical' } });
+    expect(await count()).toBe(1);
+  });
+});
+
+describe.each(storeBackends)('push devices leave an audit trail ($name)', ({ open }) => {
+  const trail = async (store: Awaited<ReturnType<StoreBackend['open']>>) => ((await store.db.prepare(
+    "SELECT principalId, action, scopeKey, detail FROM audit_log WHERE action LIKE 'push-device.%' ORDER BY seq").all()) as Array<Record<string, string>>)
+    .map((row) => ({ ...row, detail: JSON.parse(row.detail!) }));
+  it('records each device added and removed, with who removed it and why', async () => {
+    const store = await open();
+    const web = await store.savePushSubscription('u1', { endpoint: 'https://fcm.googleapis.com/fcm/send/a', keys: { p256dh: 'p', auth: 'a' }, label: 'Chrome on Android' });
+    // Saved again (fresh keys): the same device, nothing new to record.
+    await store.savePushSubscription('u1', { endpoint: 'https://fcm.googleapis.com/fcm/send/a', keys: { p256dh: 'p2', auth: 'a2' }, label: 'Chrome on Android' });
+    const phone = await store.savePushSubscription('u1', { kind: 'fcm', token: 'token-one-0123456789abc', platform: 'android', label: 'tavya on Android' });
+    await store.savePushSubscription('u1', { kind: 'fcm', token: 'token-two-0123456789abc', platform: 'android', label: 'tavya on Android', replaces: phone.id });
+    await store.expirePushSubscription(web.id, 'push service 410');
+    const desktop = await store.savePushSubscription('u1', { kind: 'desktop', key: 'desktop-key-0123456789', label: 'tavya on Linux' });
+    await store.deletePushSubscription('u1', desktop.id);
+    expect(await trail(store)).toEqual([
+      { principalId: 'user:u1', action: 'push-device.added', scopeKey: 'user:u1', detail: { device: web.id, kind: 'web', label: 'Chrome on Android' } },
+      { principalId: 'user:u1', action: 'push-device.added', scopeKey: 'user:u1', detail: { device: phone.id, kind: 'fcm', platform: 'android', label: 'tavya on Android' } },
+      { principalId: 'system:push', action: 'push-device.removed', scopeKey: 'user:u1', detail: { device: phone.id, kind: 'fcm', label: 'tavya on Android', reason: 'its token rotated' } },
+      { principalId: 'user:u1', action: 'push-device.added', scopeKey: 'user:u1', detail: expect.objectContaining({ kind: 'fcm' }) },
+      { principalId: 'system:push', action: 'push-device.removed', scopeKey: 'user:u1', detail: { device: web.id, kind: 'web', label: 'Chrome on Android', reason: 'push service 410' } },
+      { principalId: 'user:u1', action: 'push-device.added', scopeKey: 'user:u1', detail: { device: desktop.id, kind: 'desktop', label: 'tavya on Linux' } },
+      { principalId: 'user:u1', action: 'push-device.removed', scopeKey: 'user:u1', detail: { device: desktop.id, kind: 'desktop', label: 'tavya on Linux', reason: 'turned off by them' } },
+    ]);
+    expect(await store.listPushSubscriptions('u1')).toEqual([expect.objectContaining({ kind: 'fcm', token: 'token-two-0123456789abc' })]);
+    expect(await store.expirePushSubscription(web.id, 'again')).toBeUndefined();
+  });
+});
+
+describe('the ring cap rule', () => {
+  it('holds a ring no louder than the last one inside the window', () => {
+    expect(ringHeld(undefined, 3, 0)).toBe(false);
+    expect(ringHeld({ at: 0, urgency: 2 }, 2, RING_INTERVAL_MS - 1)).toBe(true);
+    expect(ringHeld({ at: 0, urgency: 2 }, 1, RING_INTERVAL_MS - 1)).toBe(true);
+    expect(ringHeld({ at: 0, urgency: 2 }, 3, 1)).toBe(false);
+    expect(ringHeld({ at: 0, urgency: 2 }, 2, RING_INTERVAL_MS)).toBe(false);
   });
 });
 

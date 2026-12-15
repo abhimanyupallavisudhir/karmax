@@ -6271,6 +6271,7 @@ async function boot() {
     history.replaceState({ kx: 1 }, '', '/');
   S.token = session.token || null; // Better Auth uses an HttpOnly same-origin cookie.
   S.user = session.user || null;
+  S.unalerted = session.unalerted || null;
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
@@ -7604,42 +7605,76 @@ function wireVerificationBanner() {
   $('#verify-dismiss')?.addEventListener('click', () => { S.verifyBannerDismissed = true; $('#verify-banner')?.remove(); });
 }
 
-// ── an urgent ask nothing could ring ───────────────────────────────────────
-// The first high or critical ask that could not alert the person (no device
-// with push on, no email): a one-time banner with push on this device one tap
-// away (wiki features/push-and-voice § Who an ask can alert). The server keeps
-// it until they dismiss it or a device of theirs gets push.
-let missedAlertDue = true;
+// ── push, offered where an ask is ──────────────────────────────────────────
+// One banner, two reasons (wiki features/push-and-voice § Offering push):
+//  - the first ask that arrives in this browser while it has no push: offered
+//    once per browser, never on page load, the permission prompt only on a tap;
+//  - the first high or critical ask that could not alert the person (no device
+//    with push on, no email): shown on the next page they open, until they
+//    dismiss it or a device of theirs gets push (the server keeps it).
+// A plain Safari tab on an iPhone has no Web Push: it says how to get it instead.
+const PUSH_OFFERED = 'karmax-push-offered';
 async function checkMissedAlert(arrivals = []) {
-  if (arrivals.some((item) => item.urgency === 'high' || item.urgency === 'critical')) missedAlertDue = true;
-  if (!missedAlertDue || $('#alert-banner') || !$('#app .body') || !S.organizations?.length) return;
-  missedAlertDue = false;
-  for (const organization of S.organizations || []) {
-    const answer = await api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(organization.id)}`).catch(() => null);
-    if (answer?.missed && !$('#alert-banner')) return showMissedAlert(answer.missed);
+  if ($('#alert-banner') || !$('#app .body')) return;
+  // At boot the session carries it (any organization); an urgent arrival asks for this organization's.
+  let missed = S.unalerted;
+  S.unalerted = null;
+  const urgent = arrivals.find((item) => item.urgency === 'high' || item.urgency === 'critical');
+  if (!missed && urgent && S.organizationId)
+    missed = (await api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(S.organizationId)}`).catch(() => null))?.missed;
+  if (missed && !$('#alert-banner')) return showAlertBanner({ missed });
+  const ask = arrivals.find((item) => item.actionable);
+  if (ask && !$('#alert-banner') && await pushOfferDue()) {
+    try { localStorage.setItem(PUSH_OFFERED, String(Date.now())); } catch {}
+    showAlertBanner({ ask });
   }
 }
-function missedAlertHtml(missed) {
-  const route = inboxItemRoute(missed);
-  const ask = missed.task?.num ? `#${missed.task.num}` : 'An agent';
-  const what = route ? `<a data-spa href="${esc(route)}">${esc(ask)}</a>` : esc(ask);
-  const here = pushSupported();
-  return `<div class="verify-banner alert-banner" id="alert-banner" role="status">
-    <span>${what} asked you urgently, and nothing could alert you: no device of yours has push on.</span>
-    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Urgent asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>` : ''}
-    <a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>
+// This browser could ring for asks and does not yet: push works here (or would
+// from the Home Screen), notifications are not blocked, and it was not offered before.
+async function pushOfferDue() {
+  try { if (localStorage.getItem(PUSH_OFFERED)) return false; } catch { return false; }
+  if (nativeApp()) return false; // the apps ask in their own way (wireNativePushOffer)
+  if (homeScreenForPush()) return true;
+  if (!pushSupported() || Notification.permission === 'denied') return false;
+  return !(await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription().catch(() => null));
+}
+// Safari on an iPhone or iPad delivers Web Push only to a site added to the
+// Home Screen (iOS 16.4+, our manifest's display: standalone), never to a tab.
+function homeScreenForPush() {
+  if (typeof navigator === 'undefined' || nativeApp() || !S.meta?.deliveryChannels?.includes('push')) return false;
+  const ua = navigator.userAgent || '';
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const standalone = navigator.standalone === true || !!globalThis.matchMedia?.('(display-mode: standalone)').matches;
+  return ios && !standalone && typeof window.PushManager === 'undefined';
+}
+function homeScreenLineHtml() {
+  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn push on. iOS 16.4 or later.`)}</span>`;
+}
+function alertBannerHtml({ missed, ask }) {
+  const item = missed || ask;
+  const route = inboxItemRoute(item);
+  const who = item.task?.num ? `#${item.task.num}` : 'An agent';
+  const what = route ? `<a data-spa href="${esc(route)}">${esc(who)}</a>` : esc(who);
+  const here = pushSupported() && !homeScreenForPush();
+  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has push on.`
+    : `${what} needs you. Get alerts here when you’re away?`;
+  return `<div class="verify-banner alert-banner" id="alert-banner" role="status" data-reason="${missed ? 'missed' : 'ask'}">
+    <span>${text}</span>
+    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>`
+      : homeScreenForPush() ? homeScreenLineHtml() : ''}
+    ${missed ? `<a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>` : ''}
     <button class="verify-dismiss" id="alert-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
   </div>`;
 }
-function showMissedAlert(missed) {
+function showAlertBanner(reason) {
   const body = $('#app .body');
   if (!body || $('#alert-banner')) return;
-  body.insertAdjacentHTML('beforebegin', missedAlertHtml(missed));
+  body.insertAdjacentHTML('beforebegin', alertBannerHtml(reason));
   const close = () => $('#alert-banner')?.remove();
   $('#alert-settings')?.addEventListener('click', close);
   $('#alert-dismiss')?.addEventListener('click', () => {
     close();
-    api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(missed.organizationId)}`, { method: 'DELETE' }).catch(() => {});
+    if (reason.missed) api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(reason.missed.organizationId)}`, { method: 'DELETE' }).catch(() => {});
   });
   const button = $('#alert-push-here');
   button?.addEventListener('click', async () => {
@@ -35374,7 +35409,7 @@ async function enablePush() {
   return api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ ...subscription.toJSON(), label: deviceLabel() }) });
 }
 async function disablePush(devices) {
-  if (desktopShell()) return disableDesktopPush();
+  if (desktopShell()) return disableDesktopPush({ off: true });
   if (nativeApp()) return disableNativePush();
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
@@ -35384,7 +35419,8 @@ async function disablePush(devices) {
 // Signing out stops this device receiving that person's pushes (a shared computer).
 async function forgetPushDevice() {
   if (desktopShell()) return disableDesktopPush().catch(() => {});
-  if (nativeApp()) return disableNativePush().catch(() => {});
+  // Whoever signs in next on this phone is asked once again.
+  if (nativeApp()) return disableNativePush({ signOut: true }).catch(() => {});
   if (!pushSupported()) return;
   try {
     const subscription = await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription();
@@ -35430,21 +35466,27 @@ function nativePushToken(plugin) {
       .catch((error) => done(reject, error));
   });
 }
+let nativePushEnabling = false;
 async function enableNativePush() {
   const plugin = nativePlugin('PushNotifications');
   let permission = await plugin.checkPermissions();
   if (permission.receive !== 'granted' && permission.receive !== 'denied') permission = await plugin.requestPermissions();
   if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn push on.`);
-  const token = await nativePushToken(plugin);
+  nativePushEnabling = true;
+  try { return await saveNativePushToken(await nativePushToken(plugin)); }
+  finally { nativePushEnabling = false; }
+}
+// This phone's current FCM token, as its device (the one it had is replaced).
+async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
     platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
   return device;
 }
-async function disableNativePush() {
+async function disableNativePush({ signOut = false } = {}) {
   const id = nativePushDeviceId();
-  try { localStorage.removeItem(NATIVE_PUSH_DEVICE); } catch {}
+  try { localStorage.removeItem(NATIVE_PUSH_DEVICE); if (signOut) localStorage.removeItem(NATIVE_PUSH_ASKED); } catch {}
   if (id) await api(`/api/user/push-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
   await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
@@ -35464,13 +35506,14 @@ async function enableDesktopPush() {
   const state = desktopPushState();
   const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
-  saveDesktopPushState({ key, deviceId: device.id });
+  saveDesktopPushState({ key, deviceId: device.id }); // on again: no longer turned off
   announceDesktopPush();
   return device;
 }
-async function disableDesktopPush() {
+// `off`: the person turned it off (Profile), so starting the app does not turn it on again.
+async function disableDesktopPush({ off = false } = {}) {
   const { key, deviceId } = desktopPushState();
-  saveDesktopPushState({ key });
+  saveDesktopPushState({ key, ...(off ? { off: true } : {}) });
   if (deviceId) await api(`/api/user/push-subscriptions/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
   announceDesktopPush();
 }
@@ -35656,11 +35699,51 @@ async function wireNativeApp() {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') consoleReady.then(() => receiveShare()); });
   }
   syncAppBadge(forMeTotal());
+  // The desktop app rings for asks from sign-in on, unless the person turned it off here.
+  if (desktopShell()) {
+    if (pushSupported() && !desktopPushState().off) await enableDesktopPush().catch(() => {});
+    return;
+  }
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
-  if (S.meta?.nativePush && nativePushDeviceId() && (await push.checkPermissions()).receive === 'granted')
-    await enableNativePush().catch(() => {});
+  // FCM hands a new token whenever it rotates one (and at every register): the server gets it, replacing the old.
+  await push.addListener('registration', ({ value }) => {
+    if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
+  });
+  if (!S.meta?.nativePush) return;
+  const permission = (await push.checkPermissions()).receive;
+  if (nativePushDeviceId()) { if (permission === 'granted') await enableNativePush().catch(() => {}); return; }
+  // Never registered on this phone: already allowed (Android before 13), it just registers; else ask, once.
+  if (permission === 'granted') await enableNativePush().catch(() => {});
+  else if (permission !== 'denied' && !nativePushAsked()) consoleReady.then(() => offerNativePush()).catch(() => {});
+}
+
+// The phone app's one ask (after sign-in): why, then the system's own prompt.
+// "Not now" is remembered on this phone; Profile → Notifications keeps the switch.
+const NATIVE_PUSH_ASKED = 'karmax-native-push-asked';
+function nativePushAsked() { try { return !!localStorage.getItem(NATIVE_PUSH_ASKED); } catch { return true; } }
+function offerNativePush() {
+  if (!S.user || nativePushAsked() || document.querySelector('.push-offer-dialog')) return;
+  try { localStorage.setItem(NATIVE_PUSH_ASKED, String(Date.now())); } catch {}
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card push-offer-dialog';
+  dialog.setAttribute('aria-labelledby', 'push-offer-title');
+  dialog.innerHTML = `<div class="push-offer-mark" aria-hidden="true">${brandMark()}</div>
+    <h2 id="push-offer-title">Get notified when an agent needs you?</h2>
+    <p>Approvals and urgent questions ring this phone, even with ${esc(siteName())} closed.</p>
+    <div class="push-offer-actions"><button class="btn primary" type="button" data-allow>Turn on</button><button class="btn" type="button" data-later>Not now</button></div>`;
+  document.body.appendChild(dialog);
+  const done = () => { dialog.close(); dialog.remove(); };
+  dialog.querySelector('[data-later]').addEventListener('click', done);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
+  dialog.querySelector('[data-allow]').addEventListener('click', async () => {
+    done();
+    try { await enableNativePush(); toast('Push is on for this phone.'); }
+    catch (error) { toast(error.message, true); }
+  });
+  dialog.showModal();
+  dialog.querySelector('[data-allow]').focus();
 }
 
 // Signing the app in: the system browser (Google and GitHub refuse sign-in
@@ -36514,7 +36597,8 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
-      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>' : ''}
+      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
+        : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
     </div>
     ${permissionNote}
   </div>`;

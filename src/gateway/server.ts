@@ -7,6 +7,7 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
+import type { MissedAlert } from '../domain/alert-reach.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
@@ -2549,6 +2550,8 @@ export class Gateway {
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
           preferences: (await this.deps.store.userPreferences(current.user.id)),
+          // The first urgent ask nothing could ring (any organization): the console's banner, with no request of its own at boot.
+          unalerted: (await this.missedAlertShown(await this.deps.store.firstMissedAlert(current.user.id))),
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -5310,12 +5313,7 @@ export class Gateway {
       if (p === '/api/inbox/unalerted') {
         const subject = requireHumanSubject(callerIdentity);
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
-        if (method === 'GET') {
-          const missed = await store.missedAlert(subject.userId, requestedScope.organizationId);
-          const task = missed && (await store.taskHeaders([missed.taskId])).get(missed.taskId);
-          return this.json(res, 200, { missed: missed ? { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId,
-            taskId: missed.taskId, ...(task ? { task } : {}) } : null });
-        }
+        if (method === 'GET') return this.json(res, 200, { missed: (await this.missedAlertShown(await store.missedAlert(subject.userId, requestedScope.organizationId))) });
         if (method === 'DELETE') {
           await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
           return this.json(res, 200, { missed: null });
@@ -12180,6 +12178,13 @@ export class Gateway {
 
   /** Unlike the static asset shell, the installable-app name follows the live
    * installation setting. Icons keep their stable setting-resolved URLs. */
+  /** A missed alert as the console shows it: with its task's header. */
+  private async missedAlertShown(missed: MissedAlert | undefined) {
+    if (!missed) return null;
+    const task = (await this.deps.store.taskHeaders([missed.taskId])).get(missed.taskId);
+    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
+  }
+
   private async webManifest(res: http.ServerResponse) {
     const name = (await this.siteName);
     const body = JSON.stringify({

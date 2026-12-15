@@ -125,17 +125,22 @@ export class NativePush {
       } catch (error) {
         return { outcome: 'retry', detail: error instanceof Error ? error.message : String(error) };
       }
-      const answer = await response.json().catch(() => ({})) as { error?: { status?: string; message?: string; details?: Array<{ errorCode?: string }> } };
+      const answer = await response.json().catch(() => ({})) as { error?: { status?: string; message?: string;
+        details?: Array<{ errorCode?: string; fieldViolations?: Array<{ field?: string }> }> } };
       const code = answer.error?.details?.find((detail) => detail.errorCode)?.errorCode ?? answer.error?.status ?? '';
       const detail = `${response.status}${code ? ` ${code}` : ''}`;
       if (response.ok) return { outcome: 'sent', detail };
       // The app was uninstalled or the token expired: FCM will never take it again.
       if (response.status === 404 || code === 'UNREGISTERED') return { outcome: 'gone', detail };
+      // A token from another Firebase project, or one FCM says is not a token at all: it never will be ours.
+      if (code === 'SENDER_ID_MISMATCH') return { outcome: 'gone', detail };
+      if (code === 'INVALID_ARGUMENT' && answer.error?.details?.some((entry) => entry.fieldViolations?.some((violation) => violation.field === 'message.token')))
+        return { outcome: 'gone', detail: `${detail} (message.token)` };
       // An access token Google stopped accepting: fetch another, once.
       if (response.status === 401 && attempt === 0) { this.tokens.forget(account, FCM_SCOPE); continue; }
       if (response.status === 429 || response.status >= 500) return { outcome: 'retry', detail };
-      // 400 INVALID_ARGUMENT, 403 SENDER_ID_MISMATCH (a token from another Firebase project), THIRD_PARTY_AUTH_ERROR
-      // (the APNs key in Firebase): repeating will not help, and the device may be fine once the operator fixes it.
+      // Any other 400 INVALID_ARGUMENT (the message, not the token), THIRD_PARTY_AUTH_ERROR (the APNs key in
+      // Firebase): repeating will not help, and the device is fine once the operator fixes it, so it is kept.
       this.options.log?.(`FCM refused a message: ${detail}${answer.error?.message ? ` ${answer.error.message}` : ''}`);
       return { outcome: 'refused', detail };
     }
