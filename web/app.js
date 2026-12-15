@@ -33231,7 +33231,7 @@ async function hydratePersonalBrowser(card) {
     const task = entry.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: entry.taskId, num: entry.taskNum }))}" data-spa>#${esc(entry.taskNum)}</a>` : `#${esc(entry.taskNum ?? '?')}`;
     const [chip, tone] = BROWSER_OUTCOME_CHIP[entry.outcome] || [];
     return `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(entry.ts).toLocaleString())}">${esc(fmtAgo(entry.ts))}</time>${task}
-      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
+      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.target ? ` “${esc(entry.target)}”${entry.site ? ' on' : ''}` : ''}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).

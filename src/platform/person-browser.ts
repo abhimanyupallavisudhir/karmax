@@ -40,6 +40,8 @@ const settingsKey = (userId: string) => `person-browser:settings:${userId}`;
 const grantKey = (owner: string, taskId: string) => `person-browser:grant:${owner}:${taskId}`;
 const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
+/** A task's last unanswered ask in the log: its answer's row replaces it, so one action is one row. */
+const askedKey = (userId: string, taskId: string) => `person-browser:asked:${userId}:${taskId}`;
 const deviceKey = (grantId: string) => `person-browser:device:${grantId}`;
 export const organizationSettingKey = (organizationId: string) => `person-browser:organization:${organizationId}`;
 const LOG_KEPT = 500;
@@ -61,6 +63,8 @@ export interface BrowserLogEntry {
   /** Whose task it was (when not the browser's owner's own). */
   personUserId?: string;
   site: string; action: string; kind?: Consequence;
+  /** An action the person was asked about: what its card named (“Place order”, ≤ 80 characters). Never other page text. */
+  target?: string;
   outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined';
 }
 
@@ -188,7 +192,18 @@ export class PersonBrowser {
   private appended = 0;
   async append(userId: string, entry: BrowserLogEntry): Promise<void> {
     const key = `${logPrefix(userId)}${String(entry.ts).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
+    // An ask and what came of it (asked again, done, approved, declined) are one action: the newer row replaces the ask's.
+    const pending = await this.deps.store.kvGet(askedKey(userId, entry.taskId));
+    if (pending) {
+      const asked = JSON.parse(pending) as { key: string; action: string; site: string; target?: string };
+      if (asked.action === entry.action && asked.site === entry.site && (!asked.target || asked.target === entry.target)) {
+        await this.deps.store.kvDelete(asked.key);
+        await this.deps.store.kvDelete(askedKey(userId, entry.taskId));
+      }
+    }
     await this.deps.store.kvSet(key, JSON.stringify(entry));
+    if (entry.outcome === 'asked')
+      await this.deps.store.kvSet(askedKey(userId, entry.taskId), JSON.stringify({ key, action: entry.action, site: entry.site, ...(entry.target ? { target: entry.target } : {}) }));
     if (++this.appended % 25 !== 0) return;
     const rows = await this.deps.store.kvEntries(logPrefix(userId));
     for (const row of rows.sort((a, b) => b.key.localeCompare(a.key)).slice(LOG_KEPT)) await this.deps.store.kvDelete(row.key);
@@ -234,7 +249,8 @@ export class PersonBrowser {
         const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
           name: action, args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
-          await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined);
+          await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined,
+            approved ? String(approved.label) : undefined);
           return answer(result.data, ownerName);
         }
         const code = String(result.code ?? 'failed');
@@ -308,7 +324,8 @@ export class PersonBrowser {
     const elicitations = this.deps.elicitations();
     if (!elicitations) throw new Refused('unavailable', 'tavya cannot ask the person here (no vault).');
     const { task, owner, organizationId, input } = context;
-    await this.record(context, site, 'asked', kind === 'action' ? args.kind as Consequence : undefined);
+    const target = kind === 'action' ? String(args.label ?? '') || undefined : undefined;
+    await this.record(context, site, 'asked', kind === 'action' ? args.kind as Consequence : undefined, target);
     const outcome = await elicitations.ask({
       organizationId, projectId: task.projectId, taskId: task.id, role: input.role,
       source: { kind: 'browser', connectionId: `browser-${kind}:${owner}`, label: context.label, server: site || 'your browser',
@@ -320,7 +337,7 @@ export class PersonBrowser {
     });
     if ('waiting' in outcome) throw new Waiting(outcome.waiting.id, outcome.waiting.text);
     if (outcome.answer.action === 'accept') return;
-    await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined);
+    await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined, target);
     throw new Refused('declined', `${context.ownerName} said no${kind === 'site' ? ` to ${site}` : ''}. Don’t ask again unless they tell you to; continue without it.`);
   }
 
@@ -357,10 +374,11 @@ export class PersonBrowser {
     return out;
   }
 
-  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence): Promise<void> {
+  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence, target?: string): Promise<void> {
+    const named = target?.replace(/\s+/g, ' ').trim().slice(0, 80);
     await this.append(context.owner, { ts: Date.now(), taskId: context.task.id, ...(context.task.num !== undefined ? { taskNum: context.task.num } : {}),
       projectId: context.task.projectId, organizationId: context.organizationId, ...(context.person !== context.owner && context.person ? { personUserId: context.person } : {}),
-      site, action: context.input.action, ...(kind ? { kind } : {}), outcome }).catch(() => undefined);
+      site, action: context.input.action, ...(kind ? { kind } : {}), ...(named ? { target: named } : {}), outcome }).catch(() => undefined);
   }
 }
 
