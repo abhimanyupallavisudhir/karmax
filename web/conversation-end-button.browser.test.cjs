@@ -1,13 +1,13 @@
-// Real browser regression: the one floating button back to the end of a
-// conversation (task #1469, merged into #1301's ↓ Latest). While the message
-// box is out of view — the reader is somewhere up the thread — a small round
-// button floats at the thread's bottom right; where the box takes a message it
-// is "Write a message": a click glides down to the box (instantly for a reader
-// who asked for less motion) and focuses it with its draft as it was. In view,
-// the button is gone. Something arriving meanwhile marks it. Where nothing can
-// be written it is ↓ Latest and only scrolls. It works in every conversation
-// (the shared one with called-in agents, the Review stage) and on a phone,
-// above the Status bar. Light and dark screenshots for each.
+// Real browser regression: the two buttons that float at a conversation's
+// bottom while its end is out of view (task #1489, correcting #1469). Read back
+// up the thread, Reply here opens the message box right where you are — the
+// scroll position does not move — pinned to the thread's bottom, so you keep
+// reading and scrolling while you write. Scrolled down to where the box belongs,
+// the two are one: the same box, its draft and caret as they were, nothing
+// jumping. Sent from there, you stay where you were. An empty pinned box goes
+// away on Esc or ✕; one being written stays. ↓ Latest is its own button: it
+// goes down to the end. Desktop (a shared conversation with its recipient
+// chip), a phone with its keyboard open, and a conversation with no box.
 // Run: node web/conversation-end-button.browser.test.cjs   (SCREENSHOT_DIR=<dir> also saves screenshots)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -20,7 +20,8 @@ const schema = [{ name: 'software-dev', params: [], stages: [{ key: 'do', label:
 const para = 'The hero now leads with what the product does, and the pricing table lines up on phones. ';
 const message = (i) => ({ id: `m${i}`, role: i % 2 ? 'agent' : 'user', text: i % 2 ? para.repeat(4) : `Could you look at part ${i} of the page?`, ts: 1_700_000_000_000 + i * 60_000 });
 const followUp = { name: 'followUp', enabled: true, args: ['text'] };
-const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
+const openPr = { name: 'openPr', label: 'Open PR', enabled: true };
+const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
 
 (async () => {
   const browser = await launch();
@@ -28,15 +29,31 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
   if (shots) fs.mkdirSync(shots, { recursive: true });
   const shot = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, name) }); };
 
-  const open = async (options, fields, stage = 'do') => {
-    const task = { id: 't1', projectId: 'p', num: 1, title: 'Tidy the landing page', workflow: 'software-dev', params: {}, tags: [], lastView: { stage, status: 'waiting' } };
+  // `keyboard` stands in for iOS Safari: the layout keeps its size and only the
+  // visual viewport shrinks above the keyboard (the console fits itself to it).
+  const open = async (options, fields, { keyboard = false } = {}) => {
+    const task = { id: 't1', projectId: 'p', num: 1, title: 'Tidy the landing page', workflow: 'software-dev', params: {}, tags: [], lastView: { stage: 'do', status: 'waiting' } };
     const messages = Array.from({ length: 24 }, (_, i) => message(i));
-    const view = taskView(task, { stage, status: 'waiting', messages, ...fields });
+    const view = taskView(task, { stage: 'do', status: 'waiting', messages, ...fields });
     const context = await browser.newContext({ serviceWorkers: 'block', ...options });
-    const { sockets } = await fakeConsole(context, { project, tasks: [task], schema, api(p) {
+    const sent = [];
+    const { sockets } = await fakeConsole(context, { project, tasks: [task], schema, api(p, request) {
       if (p === '/api/tasks/t1') return view;
       if (p === '/api/contributions') return { slots: [], events: [], commands: [{ id: 'task.followUp', workflow: 'software-dev', title: 'Send follow-up', keybinding: 'f' }] };
+      if ((p === '/api/tasks/t1/messages' || p === '/api/tasks/t1/signal') && request.method() === 'POST') {
+        const body = request.postDataJSON();
+        sent.push(body);
+        const reply = { id: `r${sent.length}`, role: 'user', author: 'user:u', to: body.to, text: body.text, ts: Date.now() };
+        view.messages = [...view.messages, reply];
+        return { message: reply };
+      }
     } });
+    if (keyboard) await context.addInitScript(() => {
+      const viewport = new EventTarget();
+      Object.assign(viewport, { width: innerWidth, height: innerHeight, scale: 1, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0 });
+      Object.defineProperty(window, 'visualViewport', { value: viewport });
+      window.showKeyboard = (height) => { viewport.height = height ?? innerHeight; viewport.dispatchEvent(new Event('resize')); };
+    });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
     const errors = [];
@@ -44,169 +61,282 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
     await page.goto('http://console.test/org/workspace/tasks/1');
     await page.locator('#ck-thread .ck-end').waitFor();
     await page.waitForTimeout(300);
-    let seq = 10;
-    const arrive = async () => {
-      messages.push(message(messages.length));
-      sockets.at(-1).send(JSON.stringify({ seq: seq++, type: 'view.updated', taskId: 't1', projectId: 'p', ts: Date.now(), payload: { ...view, messages: [...messages] } }));
-      await page.waitForFunction((n) => document.getElementById('ck-thread').textContent.includes(`part ${n} of`) || document.querySelectorAll('#ck-thread .msg').length > n, messages.length - 1).catch(() => {});
-      await page.waitForTimeout(250);
-    };
-    return { context, page, errors, arrive };
+    return { context, page, errors, sent, sockets, view };
   };
-  // Shown: on screen and opaque (it fades), with what it says and does.
-  const button = (page) => page.evaluate(() => {
+
+  // Everything the assertions look at, against the thread's visible part.
+  const state = (page) => page.evaluate(() => {
     const thread = document.getElementById('ck-thread');
-    const b = thread.querySelector('.ck-latest');
-    const r = b.getBoundingClientRect(), t = thread.getBoundingClientRect();
+    const shown = (el) => !!el && !el.hidden && getComputedStyle(el).visibility === 'visible' && el.getClientRects().length > 0;
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
+    const reply = thread.querySelector('.ck-reply'), latest = thread.querySelector('.ck-latest');
     const ta = thread.querySelector('.followup-input');
-    const box = ta?.getBoundingClientRect();
-    const style = getComputedStyle(b);
-    return { shown: !b.hidden && style.visibility === 'visible', opacity: Number(style.opacity), label: b.getAttribute('aria-label'), title: b.title,
-      kind: b.dataset.kind, unread: b.classList.contains('unread'), text: b.textContent.trim(), rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width },
-      thread: { left: t.left, right: t.right, top: t.top, bottom: t.bottom }, box: box && { top: box.top, bottom: box.bottom, right: box.right },
-      gap: thread.scrollHeight - thread.scrollTop - thread.clientHeight, focused: !!ta && document.activeElement === ta,
-      value: ta?.value, caret: ta && [ta.selectionStart, ta.selectionEnd], focusedTag: document.activeElement?.tagName };
+    const box = ta?.closest('.prompt-field');
+    const t = thread.getBoundingClientRect();
+    const vv = window.visualViewport ? window.visualViewport.height : innerHeight;
+    const unpin = thread.querySelector('.ck-unpin');
+    return {
+      scrollTop: thread.scrollTop, gap: thread.scrollHeight - thread.scrollTop - thread.clientHeight, threadHeight: thread.clientHeight,
+      thread: { top: t.top, bottom: Math.min(t.bottom, vv) },
+      pinned: thread.classList.contains('pinned'),
+      boxes: document.querySelectorAll('.followup-input').length,
+      reply: { shown: shown(reply), label: reply?.getAttribute('aria-label'), title: reply?.title, rect: reply && rect(reply) },
+      latest: { shown: shown(latest), label: latest?.getAttribute('aria-label'), title: latest?.title, unread: !!latest?.classList.contains('unread'), rect: rect(latest) },
+      unpin: shown(unpin),
+      box: box && rect(box), field: ta && rect(ta), focused: !!ta && document.activeElement === ta,
+      value: ta?.value, caret: ta && [ta.selectionStart, ta.selectionEnd], inner: ta && ta.scrollHeight - ta.clientHeight,
+      chip: thread.querySelector('.recipient-chip, .composer-recipient, [data-recipient-chip]')?.textContent?.trim() ?? null,
+      foot: (() => { const f = thread.querySelector('.ck-end > .tp-foot'); return f ? getComputedStyle(f).visibility : null; })(),
+    };
   });
-  const scrollUp = async (page) => {
-    await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = 0; });
+  const onScreen = (s) => s.box.top >= s.thread.top - 1 && s.box.bottom <= s.thread.bottom + 1;
+  const scrollTo = async (page, top) => {
+    await page.locator('#ck-thread').evaluate((el, y) => { el.scrollTop = y; }, top);
+    await page.waitForTimeout(120);
+  };
+  const scrollUp = async (page, top) => {
+    await scrollTo(page, top);
     await page.waitForFunction(() => { const b = document.querySelector('#ck-thread .ck-latest'); return !b.hidden && getComputedStyle(b).opacity === '1'; });
   };
-  const toEnd = async (page) => {
-    await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = el.scrollHeight; });
-    await page.waitForFunction(() => document.querySelector('#ck-thread .ck-latest').hidden);
+  // Down to the very end in small steps, as a wheel goes: the box never jumps on the way.
+  const scrollHome = async (page, step = 23) => {
+    const tops = await page.evaluate(async (dy) => {
+      const thread = document.getElementById('ck-thread');
+      const box = thread.querySelector('.followup-input').closest('.prompt-field');
+      const out = [];
+      const frame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      for (let i = 0; i < 400; i++) {
+        const before = thread.scrollTop;
+        thread.scrollTop = before + dy;
+        await frame();
+        out.push({ top: box.getBoundingClientRect().top, moved: thread.scrollTop - before, pinned: thread.classList.contains('pinned') });
+        if (thread.scrollTop === before) break;
+      }
+      return out;
+    }, step);
+    for (let i = 1; i < tops.length; i++) {
+      const shift = tops[i - 1].top - tops[i].top;
+      assert.ok(shift >= -1 && shift <= tops[i].moved + 1, `the box moves only as the thread scrolls, never jumps (step ${i}: ${JSON.stringify(tops.slice(Math.max(0, i - 2), i + 2))})`);
+    }
+    await page.waitForTimeout(150);
+    return tops;
+  };
+  // Clicked where it shows, as a person does: Playwright's click() and tap() first
+  // scroll an element's place into view, which for a sticky one is somewhere else.
+  const clickAt = async (page, selector) => {
+    const r = await page.locator(selector).evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    await page.mouse.click(r.x, r.y);
   };
   const typeDraft = async (page) => {
-    await page.locator('.followup-input').click();
-    await page.keyboard.type(DRAFT.split('\n')[0]);
+    const [first, second] = DRAFT.split('\n');
+    await page.keyboard.type(first);
     await page.keyboard.press('Shift+Enter');
-    await page.keyboard.type(DRAFT.split('\n')[1]);
-    // Leave the caret mid-draft: the button must not move it.
-    await page.locator('.followup-input').evaluate((ta) => ta.setSelectionRange(4, 4));
-    await page.locator('#ck-thread').evaluate((el) => el.focus());
+    await page.keyboard.type(second);
   };
 
   // Each scenario is its own browser context, run side by side: the whole file
   // stays well inside the suite's 20 s per file (tests/helpers/run-web-regression.ts).
-  // ── Desktop, a shared conversation with a called-in agent (the @Agent chip) ──
+  // ── Desktop: a shared conversation (the recipient chip) with a task action ──
   const desktop = async (scheme) => {
-      {
-        const participants = [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 12 }, { key: 'agent-1', label: 'Agent 1', role: 'do', state: 'idle', messages: 1 }];
-        const { context, page, errors, arrive } = await open({ viewport: { width: 1280, height: 800 }, colorScheme: scheme }, { actions: [followUp], participants });
-        let b = await button(page);
-        assert.equal(b.shown, false, `${scheme}: the box in view, no button (${JSON.stringify(b)})`);
-        await typeDraft(page);
-        await scrollUp(page);
-        b = await button(page);
-        assert.ok(b.shown && b.opacity === 1, `${scheme}: the box scrolled away, the button floats in`);
-        assert.equal(b.kind, 'write');
-        assert.equal(b.label, 'Write a message (f)', 'named in its tooltip, with the existing f shortcut');
-        assert.equal(b.title, b.label);
-        assert.equal(b.text, '', 'an icon, no text');
-        assert.equal(b.rect.width, 40);
-        assert.ok(b.rect.bottom <= b.thread.bottom - 16 && b.rect.bottom >= b.thread.bottom - 32, `bottom of the thread (${JSON.stringify(b)})`);
-        // Beside the reading column's right edge, not over its text.
-        const column = await page.locator('#ck-thread > .thread').evaluate((el) => el.getBoundingClientRect().right);
-        assert.ok(b.rect.left > column && b.rect.left - column < 32, `right of the reading column (${b.rect.left} vs ${column})`);
-        await shot(page, `desktop-${scheme}-write.png`);
+    const participants = [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 12 }, { key: 'agent-1', label: 'Agent 1', role: 'do', state: 'idle', messages: 1 }];
+    const { context, page, errors, sent } = await open({ viewport: { width: 1280, height: 800 }, colorScheme: scheme }, { actions: [followUp, openPr], participants });
+    let s = await state(page);
+    assert.equal(s.reply.shown || s.latest.shown, false, `${scheme}: at the end, no buttons (${JSON.stringify(s)})`);
+    const chip = s.chip;
+    await shot(page, `desktop-${scheme}-1-at-end.png`);
 
-        // Something new arrives below: a dot, and the tooltip says so.
-        await arrive();
-        b = await button(page);
-        assert.ok(b.shown && b.unread, `${scheme}: new messages mark it`);
-        assert.equal(b.label, 'New messages · Write a message (f)');
-        await shot(page, `desktop-${scheme}-new-messages.png`);
+    // Read back up: both buttons, each named in its tooltip.
+    await scrollUp(page, 900);
+    s = await state(page);
+    assert.ok(s.reply.shown && s.latest.shown, `${scheme}: scrolled up, Reply here and ↓ Latest`);
+    assert.equal(s.reply.label, 'Reply here (f)');
+    assert.equal(s.reply.title, s.reply.label);
+    assert.equal(s.latest.label, 'Jump to latest');
+    assert.ok(s.reply.rect.bottom <= s.latest.rect.top, 'Reply here above ↓ Latest');
+    const column = await page.locator('#ck-thread > .thread').evaluate((el) => el.getBoundingClientRect().right);
+    assert.ok(s.reply.rect.left > column && s.reply.rect.left - column < 32, `right of the reading column (${s.reply.rect.left} vs ${column})`);
+    await shot(page, `desktop-${scheme}-2-read-back.png`);
 
-        // Click: it glides (not a jump) to the end and focuses the box, its draft and caret intact.
-        const before = (await button(page)).gap;
-        await page.locator('.ck-latest').click();
-        const right = await button(page);
-        assert.ok(right.focused, `${scheme}: the box has focus at once`);
-        // A glide passes through the middle of the thread on its way down; a jump would not.
-        await page.waitForFunction((from) => { const t = document.getElementById('ck-thread'); const gap = t.scrollHeight - t.scrollTop - t.clientHeight; return gap > 50 && gap < from - 50; },
-          before, { polling: 'raf', timeout: 2000 });
-        await page.waitForFunction(() => { const t = document.getElementById('ck-thread'); return t.scrollHeight - t.scrollTop - t.clientHeight < 2; });
-        await page.waitForTimeout(250);
-        b = await button(page);
-        assert.ok(b.box.bottom <= b.thread.bottom && b.box.top >= b.thread.top, `${scheme}: the box in view`);
-        assert.ok(b.focused, `${scheme}: and focused`);
-        assert.equal(b.value, DRAFT, 'the draft as it was');
-        assert.deepEqual(b.caret, [4, 4], 'its caret where it was left');
-        assert.equal(b.shown, false, 'the button gone');
-        assert.equal(b.unread, false, 'its mark read');
-        await shot(page, `desktop-${scheme}-arrived.png`);
+    // Reply here: the box opens where the reader is; the thread does not move.
+    const top = s.scrollTop;
+    await clickAt(page, '.ck-reply');
+    s = await state(page);
+    assert.equal(s.scrollTop, top, `${scheme}: Reply here leaves the scroll position exactly where it is`);
+    await page.waitForTimeout(250); // ↓ Latest rises above the box
+    s = await state(page);
+    assert.equal(s.scrollTop, top);
+    assert.ok(s.pinned && s.focused, `${scheme}: the box is open and focused`);
+    assert.ok(onScreen(s), `${scheme}: the box is on screen (${JSON.stringify(s.box)} in ${JSON.stringify(s.thread)})`);
+    assert.ok(s.thread.bottom - s.box.bottom < 24, `${scheme}: at the bottom of the thread (${s.thread.bottom - s.box.bottom}px above it)`);
+    assert.equal(s.boxes, 1, 'one box, not a copy');
+    assert.equal(s.chip, chip, 'with its recipient chip');
+    assert.equal(s.foot, 'hidden', 'the actions under it stay out of sight');
+    assert.equal(s.reply.shown, false, 'Reply here gives way to the box');
+    assert.ok(s.latest.shown && s.latest.rect.bottom <= s.box.top, `↓ Latest stays, above the box (${s.latest.rect.bottom} ≤ ${s.box.top})`);
+    assert.ok(s.unpin, 'an empty pinned box offers ✕');
+    await shot(page, `desktop-${scheme}-3-reply-here.png`);
 
-        // Scrolling back by hand hides it as well.
-        await scrollUp(page);
-        await toEnd(page);
-        assert.deepEqual(errors, []);
-        await context.close();
-      }
+    // Writing there keeps the reader where they are.
+    await typeDraft(page);
+    s = await state(page);
+    assert.equal(s.scrollTop, top, `${scheme}: typing does not scroll the thread`);
+    assert.equal(s.value, DRAFT);
+    assert.equal(s.unpin, false, 'a box being written has no ✕');
+    // …and reading on: the thread scrolls under the box, which stays put and keeps focus.
+    const boxTop = s.box.top;
+    await page.locator('#ck-thread .thread').hover();
+    await page.mouse.wheel(0, -300);
+    await page.waitForTimeout(250);
+    s = await state(page);
+    assert.ok(s.scrollTop < top - 100, `${scheme}: the thread still scrolls (${top} → ${s.scrollTop})`);
+    assert.ok(Math.abs(s.box.top - boxTop) < 1 && s.focused && s.pinned, `${scheme}: the box stays pinned and focused`);
+    await shot(page, `desktop-${scheme}-3-pinned-writing.png`);
+
+    // Esc with a draft only leaves the box (the page's keys come back); it stays pinned.
+    await page.locator('.followup-input').evaluate((ta) => ta.setSelectionRange(4, 4));
+    await page.keyboard.press('Escape');
+    s = await state(page);
+    assert.ok(s.pinned && !s.focused, `${scheme}: Esc with a draft keeps it pinned`);
+    await clickAt(page, '.followup-input');
+    await page.locator('.followup-input').evaluate((ta) => ta.setSelectionRange(4, 4));
+
+    // Scrolled home, the two are one: the same box in its place, draft and caret intact.
+    const tops = await scrollHome(page);
+    assert.ok(tops.some((t) => t.pinned) && !tops.at(-1).pinned, 'it was pinned on the way down and is home at the end');
+    s = await state(page);
+    assert.ok(!s.pinned && s.gap < 2, `${scheme}: home at the end`);
+    assert.equal(s.boxes, 1);
+    assert.equal(s.value, DRAFT, 'the draft as it was');
+    assert.deepEqual(s.caret, [4, 4], 'its caret where it was left');
+    assert.ok(s.focused, 'still being written in');
+    assert.equal(s.chip, chip, 'the recipient chip as it was');
+    assert.equal(s.foot, 'visible', 'the actions under it again');
+    assert.equal(s.reply.shown || s.latest.shown, false, 'no buttons at the end');
+    await shot(page, `desktop-${scheme}-4-home.png`);
+
+    // Sent from the pinned box: the reader stays where they are; ↓ Latest marks what was sent.
+    await scrollUp(page, 700);
+    s = await state(page);
+    assert.ok(s.reply.shown, 'scrolled up again with a draft: Reply here');
+    await clickAt(page, '.ck-reply');
+    const at = (await state(page)).scrollTop;
+    await clickAt(page, '.followup-send');
+    await page.waitForFunction(() => !document.querySelector('.followup-input').value);
+    await page.waitForTimeout(500);
+    s = await state(page);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].text.endsWith(DRAFT), `the draft is what was sent (${sent[0].text})`);
+    assert.ok(Math.abs(s.scrollTop - at) < 2, `${scheme}: sending keeps the scroll position (${at} → ${s.scrollTop})`);
+    assert.ok(!s.pinned && !s.focused, `${scheme}: sent, the box is back in its place`);
+    assert.ok(s.latest.shown && s.latest.unread, `${scheme}: ↓ Latest marks the sent message (${JSON.stringify(s.latest)})`);
+    assert.ok(s.reply.shown, 'Reply here again');
+    assert.match(s.latest.label, /New messages/);
+    await shot(page, `desktop-${scheme}-5-sent.png`);
+
+    // An empty pinned box goes away on Esc, and on ✕; nothing moves.
+    const still = s.scrollTop;
+    await clickAt(page, '.ck-reply');
+    assert.ok((await state(page)).pinned);
+    await page.keyboard.press('Escape');
+    s = await state(page);
+    assert.ok(!s.pinned && !s.focused && s.scrollTop === still, `${scheme}: Esc closes an empty pinned box (${JSON.stringify({ pinned: s.pinned, focused: s.focused, scrollTop: s.scrollTop, still })})`);
+    assert.ok(s.reply.shown, 'Reply here is back');
+    assert.equal(page.url(), 'http://console.test/org/workspace/tasks/1', 'Esc did not also leave the page');
+    await clickAt(page, '.ck-reply');
+    await clickAt(page, '.ck-unpin');
+    s = await state(page);
+    assert.ok(!s.pinned && s.scrollTop === still, `${scheme}: ✕ closes it`);
+
+    // f opens it in place too.
+    await page.locator('#ck-thread').focus();
+    await page.keyboard.press('f');
+    s = await state(page);
+    assert.ok(s.pinned && s.focused && s.scrollTop === still, `${scheme}: f opens the box where the reader is`);
+    await page.keyboard.press('Escape');
+
+    // ↓ Latest is its own action: down to the end, the box not focused.
+    await clickAt(page, '.ck-latest');
+    await page.waitForFunction(() => { const t = document.getElementById('ck-thread'); return t.scrollHeight - t.scrollTop - t.clientHeight < 2; });
+    await page.waitForFunction(() => document.querySelector('#ck-thread .ck-latest').hidden);
+    s = await state(page);
+    assert.ok(!s.focused && !s.pinned && !s.latest.unread, `${scheme}: ↓ Latest only scrolls`);
+    assert.deepEqual(errors, []);
+    await context.close();
   };
-  // ── Phone: above the Status bar, clear of the home indicator; a tap opens the box ──
+
+  // ── A long draft: the pinned box grows to 40% of the thread, then scrolls inside ──
+  const long = async () => {
+    const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 } }, { actions: [followUp] });
+    await scrollUp(page, 600);
+    await clickAt(page, '.ck-reply');
+    const top = (await state(page)).scrollTop;
+    await page.keyboard.type('line\n'.repeat(30).trim());
+    let s = await state(page);
+    assert.equal(s.scrollTop, top, 'a long draft does not move the thread');
+    assert.ok(s.box.height <= s.threadHeight * 0.4 + 8, `the box stops at about 40% of the thread (${s.box.height} of ${s.threadHeight})`);
+    assert.ok(s.inner > 0, 'and scrolls inside');
+    const caret = await page.locator('.followup-input').evaluate((ta) => ta.scrollTop + ta.clientHeight >= ta.scrollHeight - 2);
+    assert.ok(caret, 'its caret, at the end, in view');
+    assert.ok(onScreen(s), 'the box on screen');
+    await shot(page, 'desktop-long-draft.png');
+    // Home, it is the box it always is: as tall as its draft.
+    await scrollHome(page);
+    s = await state(page);
+    assert.ok(!s.pinned && s.inner <= 1, `home, the whole draft shows (${s.inner})`);
+    assert.deepEqual(errors, []);
+    await context.close();
+  };
+
+  // ── Phone: thumb-sized buttons; the pinned box sits above the keyboard ──
   const phone = async (scheme) => {
-      {
-        const participants = [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 12 }];
-        const { context, page, errors } = await open({ ...devices['iPhone 13'], colorScheme: scheme }, { actions: [followUp], participants });
-        let b = await button(page);
-        assert.equal(b.shown, false, `phone ${scheme}: the box in view, no button`);
-        await scrollUp(page);
-        b = await button(page);
-        assert.ok(b.shown, `phone ${scheme}: scrolled up, the button`);
-        assert.equal(b.rect.width, 44, 'phone: a thumb-sized target');
-        assert.ok(b.rect.right <= b.thread.right - 8 && b.rect.bottom <= b.thread.bottom - 8, `phone: inside the thread, bottom right (${JSON.stringify(b)})`);
-        const peek = await page.locator('.status-peek').evaluate((el) => el.getBoundingClientRect().top).catch(() => Infinity);
-        assert.ok(b.rect.bottom < peek, `phone: above the Status bar (${b.rect.bottom} < ${peek})`);
-        await shot(page, `phone-${scheme}-write.png`);
-        await page.locator('.ck-latest').tap();
-        await page.waitForFunction(() => document.activeElement?.classList.contains('followup-input'));
-        await page.waitForFunction(() => { const t = document.getElementById('ck-thread'); return t.scrollHeight - t.scrollTop - t.clientHeight < 2; });
-        await page.waitForTimeout(250);
-        b = await button(page);
-        assert.ok(b.focused && !b.shown, `phone ${scheme}: tapped, the box focused and the button gone`);
-        await shot(page, `phone-${scheme}-focused.png`);
-        assert.deepEqual(errors, []);
-        await context.close();
-      }
+    const { context, page, errors } = await open({ ...devices['iPhone 13'], colorScheme: scheme }, { actions: [followUp] }, { keyboard: true });
+    await scrollUp(page, 1500);
+    let s = await state(page);
+    assert.ok(s.reply.shown && s.latest.shown, `phone ${scheme}: scrolled up, both buttons`);
+    assert.equal(s.reply.rect.width, 44, 'a thumb-sized target');
+    const peek = await page.locator('.status-peek').evaluate((el) => el.getBoundingClientRect().top).catch(() => Infinity);
+    assert.ok(s.latest.rect.bottom < peek, `above the Status bar (${s.latest.rect.bottom} < ${peek})`);
+    await shot(page, `phone-${scheme}-1-read-back.png`);
+    const top = s.scrollTop;
+    const at = await page.locator('.ck-reply').evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    await page.touchscreen.tap(at.x, at.y);
+    // The keyboard opens: only the visual viewport shrinks; the console fits above it.
+    await page.evaluate(() => window.showKeyboard(Math.round(innerHeight * 0.55)));
+    await page.waitForTimeout(300);
+    s = await state(page);
+    assert.ok(s.pinned && s.focused, `phone ${scheme}: open and focused`);
+    assert.ok(Math.abs(s.scrollTop - top) < 2, `phone ${scheme}: the thread did not move (${top} → ${s.scrollTop})`);
+    assert.ok(onScreen(s), `phone ${scheme}: the box is above the keyboard (${JSON.stringify(s.box)} in ${JSON.stringify(s.thread)})`);
+    await page.keyboard.type('Reading on while I write');
+    s = await state(page);
+    assert.ok(Math.abs(s.scrollTop - top) < 2 && onScreen(s), `phone ${scheme}: typing keeps both where they are`);
+    await shot(page, `phone-${scheme}-2-pinned.png`);
+    await scrollHome(page);
+    s = await state(page);
+    assert.ok(!s.pinned && s.value === 'Reading on while I write' && s.focused && onScreen(s), `phone ${scheme}: home, one box, draft intact (${JSON.stringify(s)})`);
+    await shot(page, `phone-${scheme}-3-home.png`);
+    assert.deepEqual(errors, []);
+    await context.close();
   };
-  // ── Review stage, with less motion asked for: the jump is instant ──
-  const review = async () => {
-    {
-      const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 }, reducedMotion: 'reduce' },
-        { actions: [followUp, { name: 'approve', label: 'Confirm', enabled: true }] }, 'review');
-      await scrollUp(page);
-      const b = await button(page);
-      assert.equal(b.kind, 'write', 'review: the same button');
-      await page.locator('.ck-latest').click();
-      const after = await button(page);
-      assert.ok(after.gap < 2, `review, reduced motion: at the end at once (${after.gap})`);
-      assert.ok(after.focused, 'review: focused');
-      await page.waitForFunction(() => document.querySelector('#ck-thread .ck-latest').hidden);
-      assert.deepEqual(errors, []);
-      await context.close();
-    }
-  };
-  // ── Nothing to write (the box is not offered): ↓ Latest, which only scrolls ──
-  const latest = async () => {
-    {
-      const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 } }, { actions: [{ name: 'openPr', label: 'Open PR', enabled: true }] });
-      assert.equal(await page.locator('.followup-input').count(), 0);
-      await scrollUp(page);
-      const b = await button(page);
-      assert.equal(b.kind, 'latest');
-      assert.equal(b.label, 'Latest');
-      await page.locator('.ck-latest').click();
-      await page.waitForFunction(() => { const t = document.getElementById('ck-thread'); return t.scrollHeight - t.scrollTop - t.clientHeight < 2; });
-      await page.waitForFunction(() => document.querySelector('#ck-thread .ck-latest').hidden);
-      assert.notEqual((await button(page)).focusedTag, 'TEXTAREA');
-      assert.deepEqual(errors, []);
-      await context.close();
-    }
+
+  // ── Nothing to write (the box is not offered): only ↓ Latest ──
+  const latestOnly = async () => {
+    const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 } }, { actions: [openPr] });
+    assert.equal(await page.locator('.followup-input').count(), 0);
+    await scrollUp(page, 0);
+    const s = await state(page);
+    assert.ok(s.latest.shown && !s.reply.shown, 'no box, no Reply here');
+    await clickAt(page, '.ck-latest');
+    await page.waitForFunction(() => { const t = document.getElementById('ck-thread'); return t.scrollHeight - t.scrollTop - t.clientHeight < 2; });
+    await page.waitForFunction(() => document.querySelector('#ck-thread .ck-latest').hidden);
+    assert.deepEqual(errors, []);
+    await context.close();
   };
 
   try {
     // Dark differs only in colour: it is drawn when screenshots are asked for.
     const schemes = shots ? ['light', 'dark'] : ['light'];
-    await Promise.all([...schemes.flatMap((scheme) => [desktop(scheme), phone(scheme)]), review(), latest()]);
+    await Promise.all([...schemes.flatMap((scheme) => [desktop(scheme), phone(scheme)]), long(), latestOnly()]);
     console.log('conversation end button browser regression passed');
   } finally {
     await browser.close();
