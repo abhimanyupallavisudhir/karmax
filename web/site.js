@@ -33,7 +33,7 @@
     page('/compare/vibe-kanban', 'compare/vibe-kanban.md', 'tavya as a Vibe Kanban alternative', 'Compare', '2026-11-14', 'Vibe Kanban'),
     page('/compare/terragon', 'compare/terragon.md', 'tavya as a Terragon alternative', 'Compare', '2026-11-14', 'Terragon'),
     page('/download', 'download.md', 'Download tavya', 'Site', '2026-11-28', 'Download'),
-    page('/about', 'about.md', 'About tavya', 'Site', '2026-12-07', 'About'),
+    page('/about', 'about.md', 'About tavya', 'Site', '2026-12-15', 'About'),
     page('/changelog', 'changelog.md', 'Changelog', 'Site', '2026-12-07'),
   ];
 
@@ -307,5 +307,8 @@
   const source = 'https://github.com/abhimanyupallavisudhir/karmax';
   // Where else this product lives (schema.org sameAs).
   const sameAs = [source, 'https://www.npmjs.com/package/@tavya/cli', 'https://registry.modelcontextprotocol.io/v0/servers?search=io.tavya/tavya'];
-  root.KarmaxSite = { pages, landing, compare, compareCell, compareMark, comparisonTable, answers, glossary, glossaryList, source, sameAs };
+  // Who makes it (schema.org founder, and /about's "Who makes it"): their own profiles, not the product's.
+  const founder = { name: 'Abhimanyu Pallavi Sudhir', image: '/media/founder.jpg',
+    sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] };
+  root.KarmaxSite = { pages, landing, compare, compareCell, compareMark, comparisonTable, answers, glossary, glossaryList, source, sameAs, founder };
 })(typeof globalThis === 'object' ? globalThis : this);
