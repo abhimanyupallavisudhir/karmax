@@ -26,6 +26,7 @@ import { newId } from '../src/util/id.js';
 
 // Page-side code below runs in the browser; the test project has no DOM types.
 declare const document: any;
+declare const getComputedStyle: any, innerHeight: number;
 
 const EXTENSION = path.resolve('browser-extension');
 const OUT = process.env.KARMAX_SHOTS ? path.resolve(process.env.KARMAX_SHOTS) : '';
@@ -142,12 +143,15 @@ const inExtension = <T>(fn: string): Promise<T> => worker.evaluate(fn) as Promis
 const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
 const BROWSER_WORDS: Record<string, string> = { new_page: 'opened', take_snapshot: 'read', click: 'clicked' };
 const saved: string[] = [];
-/** The console a quarter larger, so it reads at the store's thumbnail size: 1024×640 CSS pixels shot at 1.25 (1280×800). */
-async function enlarged(page: Page) {
-  const scale = 1.25, width = SIZE.width / scale, height = SIZE.height / scale;
+/**
+ * The console enlarged, so it reads at the store's thumbnail size: `width` CSS pixels (1024: a quarter larger, a
+ * multiple of 8 so both sides are whole) shot at the scale that makes them 1280×800.
+ */
+async function enlarged(page: Page, width = 1024) {
+  const height = width * SIZE.height / SIZE.width;
   await page.setViewportSize({ width, height });
   const cdp = await page.context().newCDPSession(page);
-  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: false });
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: SIZE.width / width, mobile: false });
   // Playwright's own screenshot would shoot at its scale (1), so these are shot by Chrome directly.
   shooters.set(page, async () => Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 }
@@ -201,7 +205,10 @@ it('shoots the store screenshots', async () => {
     await expect.poll(async () => (found = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 60_000 }).toBe(true);
     return found;
   };
-  /** The task page with its card, scrolled so the message containing `from` starts the view (nothing cut off above). */
+  /**
+   * The task page with its card, scrolled so the message containing `from` starts the view (nothing cut off above),
+   * cropped above the message box: at a readable size the box can't show whole as well, and half a box looks broken.
+   */
   const taskPage = async (from: string) => {
     const page = await context.newPage();
     await page.setViewportSize(SIZE);
@@ -218,15 +225,20 @@ it('shoots the store screenshots', async () => {
     await page.evaluate(() => {
       for (const fold of document.querySelectorAll('details[open] > summary.fold-head')) (fold as any).click();
       document.getElementById('key-echo')?.remove();
+      document.activeElement?.blur();
     });
-    await page.locator('.msg', { hasText: from }).last().evaluate((element: any) => {
-      element.scrollIntoView({ block: 'start' });
-      let scroller = element.parentElement;
-      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
-      scroller?.scrollBy(0, -16);
+    const fit = await page.locator('.msg', { hasText: from }).last().evaluate((element: any) => {
+      const thread = document.getElementById('ck-thread');
+      thread.scrollTop += element.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+      // The crop: everything from the message box down keeps its place, unseen.
+      document.querySelector('#ck-thread > .ck-end').style.visibility = 'hidden';
+      const asks = thread.querySelector('.browser-ask').closest('.msg').getBoundingClientRect();
+      return { page: document.scrollingElement.scrollHeight - innerHeight, top: element.getBoundingClientRect().top - thread.getBoundingClientRect().top,
+        asks: innerHeight - asks.bottom };
     });
-    await page.locator('.browser-ask').first().scrollIntoViewIfNeeded();
-    await page.evaluate(() => document.activeElement?.blur());
+    expect(fit.page, 'the console fits the window').toBeLessThanOrEqual(0);
+    expect(fit.top, 'the first message starts whole').toBeGreaterThanOrEqual(12);
+    expect(fit.asks, 'the approval card ends inside the picture').toBeGreaterThanOrEqual(12);
     await page.waitForTimeout(1000);
     return page;
   };
@@ -275,12 +287,31 @@ it('shoots the store screenshots', async () => {
   await section.evaluate((element: any) => element.scrollIntoView({ block: 'center' }));
   // Nothing else shows: everything around it is hidden (keeping its place, so the section stays on its white card).
   await section.evaluate((element: any) => {
-    for (let node = element; node.parentElement && node !== document.body; node = node.parentElement)
+    let card = element;
+    while (card && getComputedStyle(card).backgroundColor === 'rgba(0, 0, 0, 0)') card = card.parentElement;
+    const paper = card ? getComputedStyle(card).backgroundColor : '#fff';
+    for (let node = element; node.parentElement && node !== document.documentElement; node = node.parentElement) {
       for (const sibling of node.parentElement.children) if (sibling !== node) sibling.style.visibility = 'hidden';
+      // Nor the edges of the cards it sits in, which the picture's frame would cut through: all on its own card's paper.
+      Object.assign(node.parentElement.style, { borderColor: 'transparent', boxShadow: 'none', outline: 'none', background: paper });
+    }
   });
   await page.mouse.move(0, 0);
-  const box = (await section.boundingBox())!;
   const pad = 12;
+  // The section narrowed until, padded, it has the picture's shape, so it fills the frame top to bottom (no empty bands).
+  const narrowed = await section.evaluate((element: any, { pad, ratio }: { pad: number; ratio: number }) => {
+    for (let width = element.getBoundingClientRect().width; width > 560; width -= 4) {
+      element.style.width = `${width}px`;
+      const box = element.getBoundingClientRect();
+      if ((box.width + 2 * pad) / (box.height + 2 * pad) <= ratio) return true;
+    }
+    return false;
+  }, { pad, ratio: SIZE.width / SIZE.height });
+  expect(narrowed, 'the Browser section takes the picture’s shape').toBe(true);
+  await section.evaluate((element: any) => element.scrollIntoView({ block: 'center' }));
+  expect((await log.locator('.browser-log-row > span').allInnerTexts()).filter((text) => text && text !== 'Approved'), 'what picture 4 shows of the log')
+    .toEqual(['clicked “Place order” on papercorner.example', 'clicked on papercorner.example', 'read papercorner.example', 'opened papercorner.example']);
+  const box = (await section.boundingBox())!;
   const width = Math.max(box.width + 2 * pad, (box.height + 2 * pad) * SIZE.width / SIZE.height);
   const clip = { x: box.x + box.width / 2 - width / 2, y: box.y + box.height / 2 - width * SIZE.height / SIZE.width / 2, width, height: width * SIZE.height / SIZE.width };
   expect(clip.y, 'the Browser section fits the window').toBeGreaterThanOrEqual(0);
