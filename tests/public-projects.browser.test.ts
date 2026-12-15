@@ -68,7 +68,10 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
       await expect.poll(async () => (await (await adminPage.request.get(`${f.url}/api/public/projects/${f.website.id}`)).status())).toBe(200);
       // The other project stays private.
       expect(await box.locator(`[data-public-project="${f.vaultRoom.id}"]`).isChecked()).toBe(false);
-      if (shots) await box.screenshot({ path: path.join(shots, 'public-projects-settings.png') });
+      if (shots) {
+        await expect.poll(() => adminPage.locator('.toast').count(), { timeout: 15_000 }).toBe(0);
+        await box.screenshot({ path: path.join(shots, 'public-projects-settings.png') });
+      }
     });
     await admin.step('Project settings show the same switch, on', async () => {
       await adminPage.goto(`${f.url}/acme/website/settings#project-people`);
