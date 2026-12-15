@@ -129,6 +129,11 @@ it('cleans only personal access/settings and preserves shared work, history and 
   // Their devices stop receiving pushes; another person's keep theirs.
   expect(await store.listPushSubscriptions('u_1')).toEqual([]);
   expect(await store.listPushSubscriptions('uX1')).toHaveLength(1);
+  // …and the audit trail of which devices they had goes with them.
+  const deviceTrail = async (id: string) => Number(((await store.db.prepare(
+    "SELECT COUNT(*) n FROM audit_log WHERE scopeKey=? AND action LIKE 'push-device.%'").get(`user:${id}`)) as { n: number | string }).n);
+  expect(await deviceTrail('u_1')).toBe(0);
+  expect(await deviceTrail('uX1')).toBe(1);
   expect(await store.listPrincipalGrants('user:uX1')).toHaveLength(1);
   expect((await broker.listHandles()).some(h => h.includes(':u_1:'))).toBe(false);
   expect(await broker.hasHandle('github-app:user:uX1:account:9:authorization')).toBe(true);

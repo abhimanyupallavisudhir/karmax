@@ -6055,6 +6055,16 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .offline-keep-meta { margin: 0; color: var(--ink-3); }
 .offline-keep-refused { margin: 0; color: var(--danger); }
 .offline-keep-actions { display: flex; gap: 8px; margin-top: 4px; }
+/* The phone app's one ask for push (web/app.js offerNativePush): why, then the system's prompt. */
+.push-offer-dialog { width: min(360px, calc(100vw - 32px)); display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+.push-offer-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.push-offer-dialog h2 { margin: 0; font-size: var(--h3); }
+.push-offer-dialog p { margin: 0; color: var(--ink-3); }
+.push-offer-mark .mark { width: 48px; height: 48px; border-radius: 12px; display: block; }
+.push-offer-actions { display: flex; flex-direction: column; align-self: stretch; gap: 8px; margin-top: 6px; }
+.push-offer-actions .btn { justify-content: center; }
+/* Safari tabs on iPhone have no Web Push: the line saying how to get it. */
+.home-screen-line { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); }
 .offline-shell { min-height: 100vh; padding: calc(var(--inset-top, 0px) + 12px) 12px 12px; background: var(--paper); box-sizing: border-box; }
 .offline-shell .files-page { max-width: 960px; margin: 0 auto; }
 

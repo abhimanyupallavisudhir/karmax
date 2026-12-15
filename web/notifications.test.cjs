@@ -49,6 +49,8 @@ global.pushSupported = () => pushHere;
 // A browser, not the phone app (wiki features/phone-apps).
 global.nativeApp = () => false;
 global.storeApp = () => false;
+// Not an iPhone Safari tab (push-and-voice.browser.test.ts covers that line).
+global.homeScreenForPush = () => false;
 for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'announceInbox',
   'notificationSoundPrefs', 'siteName', 'showSystemNotification', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
 Object.assign(global, require('../tests/helpers/console-glossary.cjs')(policyTip));

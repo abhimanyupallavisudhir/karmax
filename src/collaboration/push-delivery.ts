@@ -117,6 +117,12 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     } catch { return 'mailto:webpush@localhost'; }
   }
 
+  /** A device whose sends fail for good: removed, with its reason in the log and the audit log. */
+  private async expire(device: { id: string; kind: string; label?: string }, reason: string): Promise<void> {
+    const removed = await this.options.store.expirePushSubscription(device.id, reason);
+    if (removed) this.options.log?.(`removed ${device.kind} device ${device.id}${device.label ? ` (${device.label})` : ''}: ${reason}`);
+  }
+
   async deliver(envelope: DeliveryEnvelope): Promise<void> {
     const { store, native, desktop } = this.options;
     const all = await store.listPushSubscriptions(envelope.inbox.userId);
@@ -149,7 +155,7 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
             // Its home-screen widget's count, which an alert alone does not wake the app to update.
             if (device.platform === 'android') await native!.refresh(device.token).catch(() => undefined);
           }
-          else if (outcome === 'gone') await store.expirePushSubscription(device.id);
+          else if (outcome === 'gone') await this.expire(device, `FCM ${detail}`);
           else if (outcome === 'retry') retryable.push(`${device.id}: ${detail}`);
           return;
         }
@@ -157,10 +163,11 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
         const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: PUSH_URGENCY[envelope.inbox.urgency],
           ttlSeconds: PUSH_TTL_SECONDS, topic, fetcher: this.options.fetcher });
         if (status >= 200 && status < 300) { delivered++; await store.markPushed(device.id); return; }
-        if (status === 404 || status === 410) { await store.expirePushSubscription(device.id); return; }
+        if (status === 404 || status === 410) { await this.expire(device, `push service ${status}`); return; }
         if (status === 429 || status >= 500) { retryable.push(`${device.id}: ${status}`); return; }
-        // 400/403/413: this request will not succeed by repeating it (a key mismatch after a lost VAPID key, a malformed subscription).
-        this.options.log?.(`push to ${device.id} refused with ${status}`);
+        // 400/403/413: this request will not succeed by repeating it, but the device may be fine: a 403 is our
+        // VAPID JWT or key (Apple's BadJwtToken), a 413 our payload. Kept, so the operator's fix reaches it.
+        this.options.log?.(`push to ${device.id} refused with ${status}; kept`);
       } catch (error) {
         retryable.push(`${device.id}: ${error instanceof Error ? error.message : String(error)}`);
       }

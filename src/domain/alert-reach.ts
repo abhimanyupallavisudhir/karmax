@@ -70,3 +70,17 @@ export function unreachableNote(reaches: AlertReach[]): string | undefined {
   return 'No device can alert them now: they see this when they next open tavya, which then shows them how to turn alerts on. '
     + 'If it cannot wait, plan for a late answer.';
 }
+
+/** At most one ring (push, email, Slack) per person per task in this long,
+ * unless the ask got more urgent (wiki features/push-and-voice § Repeated rings). */
+export const RING_INTERVAL_MS = 5 * 60_000;
+
+/** The last ring a person got about one task (table `alert_rings`). */
+export interface LastRing { at: number; urgency: number }
+
+/** A ring at `urgency` (its rank) at `at` is held: they were rung about this
+ * task under {@link RING_INTERVAL_MS} ago, at least as urgently. Held means
+ * dropped, never sent later: by then they may well have read it. */
+export function ringHeld(last: LastRing | undefined, urgency: number, at: number): boolean {
+  return !!last && at - last.at < RING_INTERVAL_MS && urgency <= last.urgency;
+}

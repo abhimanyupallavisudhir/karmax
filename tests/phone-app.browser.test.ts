@@ -237,9 +237,21 @@ it('turns native push on for the phone once the installation can send it, and op
 
     await nativePush.configure(firebaseKey);
 
-    await step('with it: the switch, off, asking nothing yet', async () => {
+    await step('with it: the app asks once, with its reason, before the phone\'s prompt; Not now is kept', async () => {
+      await page.reload();
+      const offer = page.locator('.push-offer-dialog');
+      await offer.waitFor();
+      expect(await offer.innerText()).toMatch(/Get notified when an agent needs you\?/);
+      expect(await page.evaluate(`${push}.calls.filter(([m]) => m === 'requestPermissions').length`)).toBe(0);
+      await offer.getByRole('button', { name: 'Not now' }).click();
+      await expect.poll(() => offer.count()).toBe(0);
       await page.reload();
       await toggle.waitFor();
+      await page.waitForTimeout(300);
+      expect(await page.locator('.push-offer-dialog').count()).toBe(0);
+    });
+
+    await step('the switch stays in Profile, off, asking nothing yet', async () => {
       expect(await toggle.isChecked()).toBe(false);
       expect(await page.locator('#notifications [data-notify="critical:push"]').count()).toBe(1);
       expect(await page.evaluate(`${push}.calls.filter(([m]) => m === 'requestPermissions').length`)).toBe(0);
@@ -291,5 +303,65 @@ it('turns native push on for the phone once the installation can send it, and op
   } finally {
     await nativePush.remove();
     await context.close();
+  }
+}, 120_000);
+
+// #1473: nobody had ever turned push on (push_subscriptions was empty on
+// tavya.io). The app now asks once after sign-in, in context, then the
+// phone's own prompt; a token FCM rotates while it runs replaces the old one.
+it('asks for push once after sign-in, registers the phone, and follows a rotated token', async () => {
+  await nativePush.configure(firebaseKey);
+  const { user } = await g.owner({ name: 'Dee', email: 'dee@example.test', password: PASSWORD, organization: 'Delta' });
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.95', viewport: PHONE });
+  await context.addInitScript(fakeApp);
+  const push = 'window.__app.PushNotifications';
+  try {
+    await signIn(context, g.url, 'dee@example.test', PASSWORD);
+    const offer = page.locator('.push-offer-dialog');
+    await step('signed in: one short ask, nothing asked of the phone yet', async () => {
+      await page.goto(`${g.url}/`);
+      await offer.waitFor();
+      expect(await offer.innerText()).toMatch(/Approvals and urgent questions ring this phone/);
+      expect(await page.evaluate(`${push}.calls.filter(([m]) => m === 'requestPermissions').length`)).toBe(0);
+      await shot(page, 'app-push-offer');
+    });
+    await step('Turn on: the phone\'s prompt, then the device is registered', async () => {
+      await offer.getByRole('button', { name: 'Turn on' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
+      expect(await page.evaluate(`${push}.calls.filter(([m]) => m === 'requestPermissions').length`)).toBe(1);
+      expect((await g.store.listPushSubscriptions(user.id))[0]).toMatchObject({ kind: 'fcm', token: 'fcm-token-of-this-phone-0123456789:APA91b' });
+      await expect.poll(() => offer.count()).toBe(0);
+    });
+    await step('FCM rotates the token while the app runs: the server gets the new one, the old one goes', async () => {
+      await page.evaluate(`${push}.emit('registration', { value: 'rotated-while-running-0123456789:APA91b' })`);
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((device) => device.kind === 'fcm' && device.token))
+        .toEqual(['rotated-while-running-0123456789:APA91b']);
+    });
+    await step('started again: no second ask', async () => {
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(400);
+      expect(await offer.count()).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+
+  // A phone that already allows notifications (Android before 13) registers at sign-in, asking nothing.
+  const { user: eve } = await g.owner({ name: 'Eve', email: 'eve@example.test', password: PASSWORD, organization: 'Echo' });
+  const second = await openConsole(browser, { ip: '192.0.2.96', viewport: PHONE });
+  await second.context.addInitScript(() => { try { localStorage.setItem('fake-push-permission', 'granted'); } catch {} });
+  await second.context.addInitScript(fakeApp);
+  try {
+    await signIn(second.context, g.url, 'eve@example.test', PASSWORD);
+    await second.step('already allowed: registered silently, no ask', async () => {
+      await second.page.goto(`${g.url}/`);
+      await expect.poll(async () => (await g.store.listPushSubscriptions(eve.id)).length).toBe(1);
+      expect(await second.page.locator('.push-offer-dialog').count()).toBe(0);
+    });
+    expect(second.errors).toEqual([]);
+  } finally {
+    await second.context.close();
   }
 }, 120_000);
