@@ -120,7 +120,11 @@ describe('connection gateway flow', () => {
     expect((await request(`/api/tasks/${taskId}/timing`, { token: agent })).status).toBe(403);
     for (const secret of ['exact-account', 'private-session', 'Fixture mail', 'secret-api-key']) expect(JSON.stringify(timing)).not.toContain(secret);
     await request('/api/settings/global/timing', {method:'PUT',body:{values:{enabled:false}}});
-    expect((await request(`/api/tasks/${taskId}/timing`)).status).not.toBe(200);
+    // Switched off is the installation's state, not a fault (tavya-error
+    // 1c86f3f510e6d956: a plain Error answered 500 and was reported as a bug).
+    const off = await request(`/api/tasks/${taskId}/timing`);
+    expect(off.status).toBe(409);
+    expect(await off.json()).toEqual({ error: 'Timing is off for this installation', code: 'feature_off' });
     expect((await (await request(`/api/tasks/${taskId}/events`)).json() as any[]).some(e=>e.type==='timing')).toBe(false);
     expect((await (await request(`/api/activity?organizationId=${org}`)).json() as any[]).some(e=>e.type==='timing')).toBe(false);
     const count = (await store.eventsOfType(taskId,'timing')).length;

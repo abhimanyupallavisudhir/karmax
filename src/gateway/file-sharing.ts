@@ -3,6 +3,7 @@ import type { Store } from '../store/db.js';
 import type { FilePins, FileKind } from '../world/project-files.js';
 import { sharingPolicy } from './conversation-sharing.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
+import { FeatureOffError } from '../platform/errors.js';
 
 /**
  * Public links to a file or folder of a project's Files (wiki
@@ -45,10 +46,13 @@ export async function revokeFileShare(store: Store, projectId: string, filePath:
   });
 }
 
+/** A file link refused because its organization or project switched public links off. */
+export const FILE_LINKS_OFF = 'Public links are turned off in organization or project settings';
+
 /** The path's link, made now from `snapshot` unless one exists. */
 export async function createFileShare(store: Store, projectId: string, filePath: string, createdBy: string | undefined,
   snapshot: () => Promise<{ pins: FilePins; kind: FileKind }>): Promise<FileShare> {
-  if (!(await sharingPolicy(store, projectId)).effective) throw new Error('Public links are turned off for this project');
+  if (!(await sharingPolicy(store, projectId)).effective) throw new FeatureOffError(FILE_LINKS_OFF);
   const existing = await currentFileShare(store, projectId, filePath);
   if (existing) return existing;
   // Read the versions outside the transaction: it may fetch from GitHub.
