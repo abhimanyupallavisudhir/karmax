@@ -6899,6 +6899,8 @@ async function searchOnce(flight) {
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
     S.searchResultKey = key;
+    // For me carries how many drafts of yours the list holds: the Drafts chip says so in every view of it.
+    if (typeof r.drafts === 'number') S.draftCounts = { ...S.draftCounts, [scope]: r.drafts };
     S.searchFailed = false;
     S.searchTimedOut = false;
     S.searchPending = false;
@@ -8765,6 +8767,7 @@ function effectiveQuery(q, facets = ['run', 'subtask']) {
 // can't be deleted (no ✕). Keep the queries in step with the facets in src/domain/search.ts.
 // Views filter the list; grouping lives in the Group menu, so no view only groups.
 const BUILTIN_VIEWS = [
+  { id: 'builtin:drafts', name: 'Drafts', query: 'is:my-draft -is:archived' },
   { id: 'builtin:scheduled', name: 'Scheduled', query: 'is:scheduled -is:archived sort:nextRun-asc' },
   { id: 'builtin:series', name: 'Repeatable', query: 'is:series -is:archived' },
   { id: 'builtin:archived', name: 'Archived', query: 'is:archived' },
@@ -8779,6 +8782,7 @@ const BUILTIN_VIEWS = [
 const ACTIVE_VIEW_QUERY = '-is:archived';
 const ACTIVE_VIEW = '__active__'; // the chip for every task that isn't archived
 const FOR_ME_VIEW = '__for_me__'; // the default chip: what waits on you
+const DRAFTS_VIEW = 'builtin:drafts'; // beside it: your drafts, which ask nothing
 // The task store lists ready-made tasks, not the project's: the console answers
 // `is:store` itself (the rest of the query filters the store by its words).
 const STORE_VIEW = '__store__';
@@ -8813,10 +8817,12 @@ async function loadOrgViews(organizationId = S.organizationId) {
 // Every view chip of the list in its order — For me, Active, the built-ins, the
 // Task store, then the saved ones. Their position is their number: `v 1` … `v 9`.
 function listViewChips(tab = S.tab) {
+  const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
+    drafts,
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
-    ...BUILTIN_VIEWS,
+    ...builtins,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
     ...savedViews(tab).map((v) => ({ id: v.id, name: v.name, icon: v.icon, query: stringifyQuery(v.query || {}), saved: true })),
   ];
@@ -8831,9 +8837,11 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [DRAFTS_VIEW]: conceptText('drafts'), [STORE_VIEW]: conceptText('task-store') };
+  const drafts = S.draftCounts?.[listScope()];
   const chips = listViewChips().map((v, i) => {
-    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
+    const count = v.id === DRAFTS_VIEW && drafts ? ` <span class="view-count">${drafts}</span>` : '';
+    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${count}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
     return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
@@ -8975,7 +8983,8 @@ function tasksView() {
   const count = flat.length;
   const more = r && r.total > r.tasks.length ? r.total - r.tasks.length : 0;
   const canShowMore = more && r.tasks.length < LIST_MAX;
-  const notices = inboxNoticesHtml();
+  const noticeRows = inboxNoticeRows();
+  const notices = noticeRows.length > 0;
   const store = isStoreQuery(S.search);
   let body;
   // Rows sit on one surface, ruled between (`.task-list`): a list, not a stack of cards.
@@ -8994,7 +9003,9 @@ function tasksView() {
         return `<h2 class="task-group-heading">${esc(g.label)} <span class="task-group-count">${gt.length} task${gt.length === 1 ? '' : 's'}</span></h2>${gt.map((t) => row(t)).join('')}`;
       }).join(''));
   } else {
-    body = list(flat.map((t) => row(t)).join(''));
+    // A task's place in the order: how loudly it asks, and when (the server's sort keys).
+    const keyed = flat.map((t) => ({ urgency: urgencyRank(r?.urgency?.[t.id]), at: r?.updated?.[t.id] || 0, html: row(t) }));
+    body = list(withInboxNotices(keyed, noticeRows));
   }
   // Every empty list is one muted line; the query it ran is in the search box.
   const empty = S.searchFailed
@@ -9026,13 +9037,13 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}${noticeRows.length ? ` · ${noticeRows.length} notice${noticeRows.length === 1 ? '' : 's'}` : ''}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
       <div class="organizer-row">${viewsBar()}${queryToolbarHtml(S.search || '', 'q', trailing)}</div>
     </div>
-    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
+    ${notices && (store || groups) ? `<div class="task-list">${inboxNoticesHtml()}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
       ? `<button type="button" class="btn sm list-more" id="list-more"${S.searchPending ? ' disabled' : ''}>Show ${Math.min(more, LIST_PAGE)} more</button>` : ''}${storeRecsHtml()}`;
 }
 
@@ -9397,7 +9408,12 @@ function attentionChip(t) {
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
     : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
-  return statusHtml(label, 'human', { title, className: `attention ${kind}` });
+  return statusHtml(label, 'human', { title, className: `attention ${kind}` }) + rowUrgencyHtml(t);
+}
+// A row that asks loudly (high, critical) says so, as a notice does; quieter ones say nothing.
+function rowUrgencyHtml(t) {
+  const urgency = S.searchResult?.urgency?.[t.id];
+  return urgency && urgencyRank(urgency) >= urgencyRank('high') ? urgencyChip(urgency) : '';
 }
 // A row's project as a slug — `project` within an organization, `org/project`
 // on the bell's page, whose rows span every organization. A label, not a status:
@@ -34759,8 +34775,11 @@ function markInboxItemReadLocally(item) {
   updateBell();
 }
 // Routine updates (outcomes of tasks you follow) never count toward the badge.
+// It counts what the Inbox lists unread: a row per task (however many of its
+// asks are new) and per notice, so the number matches the rows marked new.
 function inboxUnreadCount() {
-  return (S.inbox || []).filter((item) => item.unread && item.kind !== 'update').length;
+  return new Set((S.inbox || []).filter((item) => item.unread && item.kind !== 'update')
+    .map((item) => isInboxNotice(item) ? `notice:${item.id}` : item.taskId)).size;
 }
 function taskHasUnreadAsk(taskId) {
   return (S.inbox || []).some((item) => item.unread && item.kind !== 'update' && item.taskId === taskId);
@@ -34835,32 +34854,56 @@ function inboxTitle(item, fallback = item.kind) {
 // Every priority is explicit; color and bars make the urgent levels scannable.
 function urgencyChip(urgency) {
   const level = URGENCY_LEVELS[urgencyRank(urgency)];
-  return `<span class="urgency-chip ${level}" aria-label="${level} urgency"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
+  return `<span class="urgency-chip ${level}" aria-label="${level} urgency" title="${esc(conceptText('urgency'))}"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
 }
 
 // Asks that are not a task's — a sign-in to renew, storage over its limit, an
 // Avatar or resource to approve — head the bell's For me list.
+// A notice is about something other than a task: it has a `subject` (sign-ins,
+// service limits, credits…) and a made-up `taskId` (`credential:…`,
+// `service-limit:…`), or no task at all. The page lists every one the bell counts.
+function isInboxNotice(item) {
+  return item.kind !== 'update' && (!!item.subject || !item.taskId) && (item.actionable || item.unread);
+}
 function inboxNotices() {
-  return (S.inbox || []).filter((item) => item.actionable && item.kind !== 'update' && !item.taskId && !item.task)
+  return (S.inbox || []).filter(isInboxNotice)
     .sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency) || b.createdAt - a.createdAt);
 }
 function inboxNoticesHtml() {
-  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return '';
-  return inboxNotices().map((item) => {
-    const projectId = item.subject?.projectId;
-    const organization = organizationById(item.organizationId);
-    const where = (projectId && projectLabel({ projectId }))
-      || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
-    return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
-      ${statusHtml('', 'human', { className: 'task-lead' })}
-      <div class="task-main">
-        <div class="task-title">${esc(inboxTitle(item))}</div>
-        <div class="task-sub">${where}</div>
-      </div>
-      <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
-      <div class="task-right">${urgencyChip(item.urgency)}</div>
-    </div>`;
-  }).join('');
+  return inboxNoticeRows().map((row) => row.html).join('');
+}
+// Each notice's row, with where it sorts among the tasks: by urgency, then time.
+function inboxNoticeRows() {
+  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return [];
+  return inboxNotices().map((item) => ({ urgency: urgencyRank(item.urgency), at: item.createdAt || 0, html: inboxNoticeHtml(item) }));
+}
+function inboxNoticeHtml(item) {
+  const projectId = item.subject?.projectId;
+  const organization = organizationById(item.organizationId);
+  const where = (projectId && projectLabel({ projectId }))
+    || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
+  return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
+    ${statusHtml('', 'human', { className: 'task-lead' })}
+    <div class="task-main">
+      <div class="task-title">${esc(inboxTitle(item))}</div>
+      <div class="task-sub">${where}</div>
+    </div>
+    <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
+    <div class="task-right">${urgencyChip(item.urgency)}</div>
+  </div>`;
+}
+// One list, most urgent first, then newest (the server's `for:` order): the
+// notices go between the task rows where their urgency and time put them.
+function withInboxNotices(rows, notices) {
+  if (!notices.length) return rows.map((row) => row.html).join('');
+  const out = [];
+  let next = 0;
+  for (const row of rows) {
+    while (next < notices.length && (notices[next].urgency > row.urgency
+      || (notices[next].urgency === row.urgency && notices[next].at >= row.at))) out.push(notices[next++].html);
+    out.push(row.html);
+  }
+  return [...out, ...notices.slice(next).map((notice) => notice.html)].join('');
 }
 // A notice links to what it is about, so it opens in a new tab too (and still
 // counts as read); a plain click marks it read and navigates in place.

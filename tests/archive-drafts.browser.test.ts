@@ -35,7 +35,8 @@ it('a draft is archived from its row, its page and the keyboard, and unarchived 
     const toast = page.locator('.toast').last();
 
     await step('a draft row has Archive beside Delete, and archiving asks nothing', async () => {
-      await page.goto(`${g.url}/acme/website`);
+      // Drafts ask nothing, so they are in the Drafts view, not For me.
+      await page.goto(`${g.url}/acme/website?q=${encodeURIComponent('is:my-draft -is:archived')}`);
       const row = draftRow(footer.id);
       await row.waitFor();
       await row.hover();

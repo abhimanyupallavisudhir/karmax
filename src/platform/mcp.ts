@@ -1241,7 +1241,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'workflow, created, updated, num, is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), ' +
         'trigger (dependency|schedule|event|none, groupable), schedule (cron text), nextRun (sortable date), ' +
         'dependsOn:#N / blocks:#N (the dependency graph), and any workflow param via `param.<key>` / `agent_<role>.model`. ' +
-        '`for:me` / `for:<name|email|user:id>` = tasks waiting on that person (review, input, approval, assignment, unread mention) plus their drafts; ' +
+        '`for:me` / `for:<name|email|user:id>` = tasks waiting on that person (review, input, approval, assignment, unread mention, a Needs-you step), most urgent first; ' +
+        'drafts ask nothing, so they are not in it: `is:my-draft` lists your own; ' +
         '`project:<id|slug|name>`. Add `sort:priority-desc` and `group:tag` to order/bucket. Empty query returns all tasks (runs of a series included — ' +
         'add `-is:run` to hide them). E.g. `is:scheduled sort:nextRun-asc`, `dependsOn:#42`, `is:blocked-on-deps`. ' +
         'Pass `organizationId` instead of `projectId` to search every project of the organization you can read (results carry projectId).',

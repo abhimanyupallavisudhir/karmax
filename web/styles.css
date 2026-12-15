@@ -865,7 +865,7 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
   .inbox-row .task-right { justify-content:flex-end; gap:10px; }
 }
 .priority-bars { letter-spacing:1px; }
-.inbox-row .urgency-chip { white-space:nowrap; }
+.inbox-row .urgency-chip, .task-state .urgency-chip { white-space:nowrap; flex:none; }
 /* Priority uses labels and bars, so color is never the only cue. */
 .urgency-chip {
   display:inline-block; padding:1px 7px; border-radius:999px;
@@ -4120,6 +4120,8 @@ html[data-theme="dark"] .github-signin-btn:active,
 .view-chip.add { color: var(--ink-3); border-style: dashed; font-family: inherit; background: none; }
 .view-chip.builtin { border-style: dotted; }
 .view-chip.builtin.active { border-style: solid; }
+.view-count { font-size: var(--fs-10); font-weight: 600; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.view-chip.active .view-count { color: inherit; }
 .view-x { opacity: 0; font-size: var(--fs-10); color: var(--ink-3); cursor: pointer; margin-left: -1px; transition: opacity .1s; }
 .view-chip:hover .view-x { opacity: .65; }
 .view-x:hover { opacity: 1; color: var(--danger); }

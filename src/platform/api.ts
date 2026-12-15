@@ -10932,10 +10932,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   /** Evaluate one query across already-authorized projects — an organization's,
    *  or every organization's: one sort and grouping over all of them, then a
-   *  page of the result. */
+   *  page of the result. `everywhere` (the Inbox, GET /api/search) is about the
+   *  person, not an organization: no CEO leads it or is for them by itself, so
+   *  someone who can reach many organizations sees only what asks them. */
   async searchAuthorizedOrganization(projects: Project[], query: string | TaskQuery, principalId: string,
-    page: { limit?: number; offset?: number } = {}, now = Date.now()) {
-    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, 'organization');
+    page: { limit?: number; offset?: number } = {}, now = Date.now(), options: { everywhere?: boolean } = {}) {
+    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, options.everywhere ? 'none' : 'organization');
     return {
       ...pageOfResult(result, page),
       projects: projects.map((project) => ({ id: project.id, name: project.name, slug: slugify(project.name), organizationId: project.organizationId ?? 'org_personal' })),
@@ -10951,10 +10953,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * explicit; every other query uses the compact projection.
    */
   /** `ceos`: which CEOs lead the list and are always in For me — each
-   *  project's own (`project`), or only the organization's (`organization`, so
-   *  an organization's lists are not one CEO per project). */
+   *  project's own (`project`), only the organization's (`organization`, so
+   *  an organization's lists are not one CEO per project), or none (`none`: the
+   *  Inbox, where a CEO is listed only when it asks the person something). */
   private async evaluateProjects(projects: Project[], query: string | TaskQuery, principalId: string, now: number,
-    ceos: 'project' | 'organization'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
+    ceos: 'project' | 'organization' | 'none'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
     const q: TaskQuery = typeof query === 'string' ? parseQuery(query) : query ?? {};
     const needsConversation = q.filters?.some((clause) =>
       clause.field === 'conversation' || clause.field === 'says') ?? false;
@@ -11003,7 +11006,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
     }
-    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || project.coordinator)
+    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || (ceos === 'organization' && project.coordinator))
       .map((project) => this.deps.store.kvGet(CEO_KEY(project.id))))).filter((id): id is string => !!id && !id.startsWith('creating:')));
     const candidates = attentionCandidates(q, ctx);
     // A CEO is for everyone: read it even when nothing in it waits on them.

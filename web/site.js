@@ -291,8 +291,9 @@
       ['auto-top-up', 'Auto top-up', 'Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set.', 'compute top-up'],
     ]],
     ['Where to look', [
-      ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions, and your drafts.', 'for:me'],
-      ['inbox', 'Inbox', 'What needs you in every organization, plus notices. The bell counts what you haven’t read.', 'bell, notifications, /api/inbox'],
+      ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions and steps for you. Most urgent first.', 'for:me'],
+      ['drafts', 'Drafts', 'Tasks you saved and haven’t run yet.', 'is:my-draft'],
+      ['inbox', 'Inbox', 'What needs you in every organization, plus notices, most urgent first. The bell counts what you haven’t read.', 'bell, notifications, /api/inbox'],
       ['todo', 'Status card', 'A task’s summary of what you need to know now: what needs you, answers to your questions, notes, and the agent’s work.', 'to-do list, update_status, tavya task status'],
       ['parameters', 'Parameters', 'A task’s settings: its agents, computer, authorization, triggers and budget. Some stay editable while it runs.'],
       ['priority', 'Priority', 'Which task gets model quota first when logins are busy; quota is kept back for higher priorities.', 'priority:>=2'],
