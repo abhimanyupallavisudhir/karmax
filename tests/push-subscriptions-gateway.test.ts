@@ -155,6 +155,9 @@ describe('push subscriptions through the gateway', () => {
     const shown = await call('carol', 'GET', route);
     expect(shown.body.missed).toMatchObject({ urgency: 'critical', taskId: task.id, organizationId: org.id,
       task: { id: task.id, title: 'Verify the phone' } });
+    // Without an organization: whichever of theirs has one.
+    expect((await call('carol', 'GET', '/api/inbox/unalerted')).body.missed).toMatchObject({ taskId: task.id, organizationId: org.id });
+    expect((await call('carol', 'DELETE', '/api/inbox/unalerted')).status).toBe(400);
     // Only theirs, and only a person's.
     expect((await call('alice', 'GET', route)).body).toEqual({ missed: null });
     expect((await call('robot', 'GET', route)).status).toBe(403);

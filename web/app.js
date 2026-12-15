@@ -6243,6 +6243,7 @@ async function boot() {
   const session = await sessionRead;
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
+  S.missedAlert = session.missedAlert || null;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
   if (session.preferences) S.preferences = session.preferences;
   S.sso = session.sso || null;
@@ -7609,15 +7610,13 @@ function wireVerificationBanner() {
 // with push on, no email): a one-time banner with push on this device one tap
 // away (wiki features/push-and-voice § Who an ask can alert). The server keeps
 // it until they dismiss it or a device of theirs gets push.
-let missedAlertDue = true;
+// Boot reads it with the session (no request of its own); an urgent ask arriving later asks again.
 async function checkMissedAlert(arrivals = []) {
-  if (arrivals.some((item) => item.urgency === 'high' || item.urgency === 'critical')) missedAlertDue = true;
-  if (!missedAlertDue || $('#alert-banner') || !$('#app .body') || !S.organizations?.length) return;
-  missedAlertDue = false;
-  for (const organization of S.organizations || []) {
-    const answer = await api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(organization.id)}`).catch(() => null);
-    if (answer?.missed && !$('#alert-banner')) return showMissedAlert(answer.missed);
-  }
+  if ($('#alert-banner') || !$('#app .body')) return;
+  if (S.missedAlert) { const missed = S.missedAlert; S.missedAlert = null; return showMissedAlert(missed); }
+  if (!arrivals.some((item) => item.urgency === 'high' || item.urgency === 'critical')) return;
+  const answer = await api('/api/inbox/unalerted').catch(() => null);
+  if (answer?.missed && !$('#alert-banner')) showMissedAlert(answer.missed);
 }
 function missedAlertHtml(missed) {
   const route = inboxItemRoute(missed);
