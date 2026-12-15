@@ -120,7 +120,10 @@ import {
   COMPUTE_PACK,
   COMPUTE_PRICE_MULTIPLIER,
   computeChargeMicros,
+  computeMultiplierAt,
   type ComputePriceChange,
+  type CreditPricing,
+  creditMultiplierAt,
   EntitlementError,
   isHostedPlanId,
   organizationEntitlements,
@@ -3123,6 +3126,39 @@ export class Store {
   /** The multiplier on the organization's compute at `at`. */
   async computePriceMultiplier(organizationId: string, at = Date.now()): Promise<number> {
     return (await this.computePrice(organizationId, at)).multiplier;
+  }
+
+  /** When this installation began charging everything but its computers at
+   * cost (passThroughMultiplier): the first boot of that release, recorded
+   * once (startPassThroughPricing). Null before it: every charge at the
+   * organization's compute multiplier, as before. Never changes once set. */
+  async passThroughSince(): Promise<number | null> {
+    if (this.passThroughSinceCache != null) return this.passThroughSinceCache;
+    const value = Number(await this.kvGet(PASS_THROUGH_SINCE_KEY));
+    if (Number.isFinite(value) && value > 0) this.passThroughSinceCache = value;
+    return this.passThroughSinceCache;
+  }
+  private passThroughSinceCache: number | null = null;
+
+  /** Record the cut-over to at-cost pass-through at `at`, once: a later boot
+   * keeps the first. Audited when it is recorded. Returns when it took effect
+   * and whether this call recorded it. */
+  async startPassThroughPricing(at = Date.now(), detail: Record<string, unknown> = {}): Promise<{ since: number; recorded: boolean }> {
+    const recorded = await this.kvClaim(PASS_THROUGH_SINCE_KEY, String(Math.round(at)));
+    if (recorded) await this.appendAudit({ ts: at, principalId: 'system:boot', action: 'pricing.pass-through', detail: { since: Math.round(at), ...detail } });
+    this.passThroughSinceCache = null;
+    return { since: (await this.passThroughSince())!, recorded };
+  }
+
+  /** The prices of every organization (or one) charges are computed at. */
+  async creditPricingByOrganization(organizationId?: string): Promise<{ since: number | null; pricing: (organizationId: string) => CreditPricing }> {
+    const [changes, since] = await Promise.all([this.computePriceChangesByOrganization(organizationId), this.passThroughSince()]);
+    return { since, pricing: (id) => ({ changes: changes.get(id) ?? [], passThroughSince: since }) };
+  }
+
+  /** The organization's prices charges are computed at. */
+  async creditPricing(organizationId: string): Promise<CreditPricing> {
+    return (await this.creditPricingByOrganization(organizationId)).pricing(organizationId);
   }
 
   /** Mark the organization's compute up by `markupPercent` from `at` on (null:
@@ -11017,7 +11053,7 @@ export class Store {
       WHERE fundingSource='managed' AND kind IN ('world.active','world.disk','agent.cost')${organizationId ? ' AND organizationId=?' : ''}
         AND startedAt<? AND ((endedAt>startedAt AND endedAt>?) OR (endedAt<=startedAt AND startedAt>=?))`)
       .all(...(organizationId ? [organizationId] : []), to, from, from)) as Array<Record<string, unknown>>;
-    const prices = await this.computePriceChangesByOrganization(organizationId);
+    const { pricing } = await this.creditPricingByOrganization(organizationId);
     const totals = new Map<string, { organizationId: string; provider: string; costMicros: number; chargedMicros: number; seconds: number }>();
     for (const row of rows) {
       const startedAt = Number(row.startedAt), endedAt = Number(row.endedAt), duration = endedAt - startedAt;
@@ -11025,9 +11061,10 @@ export class Store {
       const key = `${row.organizationId}\u0000${row.provider}`;
       const entry = totals.get(key) ?? { organizationId: String(row.organizationId), provider: String(row.provider), costMicros: 0, chargedMicros: 0, seconds: 0 };
       entry.costMicros += Number(row.costMicros) * share;
-      // What tavya charges for it: at the organization's price when it ran.
-      entry.chargedMicros += usageChargeMicros(prices.get(String(row.organizationId)) ?? [],
-        { costMicros: Number(row.costMicros), startedAt, endedAt }, from, to);
+      // What tavya charges for it: computers at the organization's price when
+      // they ran, everything else at cost from the cut-over.
+      entry.chargedMicros += usageChargeMicros(pricing(String(row.organizationId)),
+        { costMicros: Number(row.costMicros), startedAt, endedAt, kind: String(row.kind), provider: String(row.provider) }, from, to);
       if (row.kind === 'world.active') entry.seconds += Number(row.quantity) * share;
       totals.set(key, entry);
     }
@@ -11067,12 +11104,36 @@ export class Store {
    * released as actual usage arrives, and stops counting `COMPUTE_HOLD_SETTLE_MS`
    * after it ends whatever the provider reported. In provider cost micros. */
   async computeHeldCostMicros(organizationId: string, now = Date.now(), exceptId?: string): Promise<number> {
+    return Math.round((await this.heldHolds(organizationId, now, exceptId)).reduce((total, hold) => total + hold.costMicros, 0));
+  }
+
+  /** What the organization's holds reserve now at tavya's prices: a
+   * computer's at its compute multiplier, a lump sum (a generation, a
+   * dictated phrase, a paid tool call: holdSpend) at its provider's
+   * pass-through price, as each will be charged once booked. */
+  async computeHeldChargeMicros(organizationId: string, now = Date.now(), exceptId?: string, pricing?: CreditPricing): Promise<number> {
+    const holds = await this.heldHolds(organizationId, now, exceptId);
+    if (!holds.length) return 0;
+    const prices = pricing ?? await this.creditPricing(organizationId);
+    // Provider cost summed per price, then charged: a computer-only sum charges as it always did.
+    const byMultiplier = new Map<number, number>();
+    for (const hold of holds) {
+      const multiplier = creditMultiplierAt(prices, hold, now);
+      byMultiplier.set(multiplier, (byMultiplier.get(multiplier) ?? 0) + hold.costMicros);
+    }
+    return [...byMultiplier].reduce((total, [multiplier, cost]) => total + computeChargeMicros(Math.round(cost), multiplier), 0);
+  }
+
+  /** The holds still reserving, each with the provider cost it reserves and
+   * the kind of usage it stands in for. */
+  private async heldHolds(organizationId: string, now: number, exceptId?: string): Promise<Array<{ costMicros: number; kind: string; provider: string }>> {
     const holds = (await this.db.prepare(`SELECT * FROM compute_holds WHERE organizationId=?
       AND COALESCE(closedAt, endsAt)>?${exceptId ? ' AND id<>?' : ''}`)
       .all(organizationId, now - COMPUTE_HOLD_SETTLE_MS, ...(exceptId ? [exceptId] : []))) as Array<Record<string, unknown>>;
-    if (!holds.length) return 0;
+    if (!holds.length) return [];
     const booked = (await this.computeBookedUntil(organizationId, [...new Set(holds.map((hold) => String(hold.taskId ?? '')))]));
-    return Math.round(holds.reduce((total, hold) => total + heldCost(hold, booked.get(String(hold.taskId ?? '')), now), 0));
+    return holds.map((hold) => ({ costMicros: heldCost(hold, booked.get(String(hold.taskId ?? '')), now), provider: String(hold.provider),
+      kind: hold.amountMicros != null ? 'agent.cost' : 'world.active' }));
   }
 
   /** When the provider's booked managed usage of each task ends, per kind. */
@@ -11105,14 +11166,15 @@ export class Store {
       if (existing && existing.organizationId !== input.organizationId) throw new Error('compute hold belongs to another organization');
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const multiplier = computeMultiplierAt(pricing.changes, now);
       const startedAt = existing ? Number(existing.startedAt) : now;
       const row = { ...existing, ...input, startedAt, endsAt: now, closedAt: null };
       const booked = (await this.computeBookedUntil(input.organizationId, [input.taskId ?? ''])).get(input.taskId ?? '');
       // What this work has run since its last booked usage is owed whatever happens next.
       const owed = heldCost(row, booked, now);
-      const free = creditMicros - used - computeChargeMicros(held + owed, multiplier);
+      const free = creditMicros - used - held - computeChargeMicros(owed, multiplier);
       const perMs = computeChargeMicros(input.activeMicrosPerHour + input.diskMicrosPerHour, multiplier) / 3_600_000;
       const fits = perMs > 0 ? now + Math.max(0, free) / perMs : Infinity;
       const endsAt = Math.floor(Math.min(input.until, fits));
@@ -11140,9 +11202,10 @@ export class Store {
       (await this.db.lock(`usage:${input.organizationId}`));
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
-      if (creditMicros - used - computeChargeMicros(held + input.amountMicros, multiplier) < 0) return false;
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const charge = computeChargeMicros(input.amountMicros, creditMultiplierAt(pricing, { kind: 'agent.cost', provider: input.provider }, now));
+      if (creditMicros - used - held - charge < 0) return false;
       // A lump hold names no task for computeBookedUntil: a task's machine
       // usage must not release it; only closing it does.
       (await this.db.prepare(`INSERT INTO compute_holds (id, organizationId, taskId, worldId, provider, purpose,
@@ -13830,6 +13893,9 @@ function heldCost(hold: Record<string, unknown>, booked: { active: number; disk:
   const span = (bookedUntil = 0) => Math.max(0, end - Math.max(start, bookedUntil)) / 3_600_000;
   return Number(hold.activeMicrosPerHour) * span(booked?.active) + Number(hold.diskMicrosPerHour) * span(booked?.disk);
 }
+
+/** kv: when pass-through spend began to be charged at cost (Store.passThroughSince). */
+const PASS_THROUGH_SINCE_KEY = 'pricing:pass-through-since';
 
 function monthWindow(now: number): { from: number; to: number } {
   const date = new Date(now);

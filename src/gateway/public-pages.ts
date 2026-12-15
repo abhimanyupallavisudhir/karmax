@@ -101,10 +101,11 @@ function renderMarkdown(staticDir: string, source: string): string {
   return markdown.render(source);
 }
 
-/** A cell of the comparison: 'yes', 'no', a shortfall string, or [tone, text]. */
+/** A cell of the comparison: 'yes', 'no', a shortfall string, or [tone ('yes' | 'partial' | 'no'), text]. */
 type Compared = 'yes' | 'no' | string | [string, string];
 type CompareRow = [string, Record<string, Compared>];
-type LandingPart = [shot: string, title: string, line: string, alt: string];
+type BuiltPart = [picture: string, title: string, line: string, href: string, alt: string];
+type Capability = [name: string, label: string, title: string, line: string, points: string[], alt: string];
 
 /** web/site.js: the pages beside the console, the landing's words and the glossary, shared with web/app.js. */
 export interface Site {
@@ -113,11 +114,17 @@ export interface Site {
   /** tavya's ideas in plain words: the console's ⓘ tips, /docs/glossary and `tavya glossary` say these. */
   glossary: Array<{ id: string; term: string; tip: string; group: string; also?: string }>;
   landing: {
-    steps: [string, LandingPart[]];
-    autonomy: [string, string, LandingPart[]];
+    lede: string;
+    /** The hero's second button: [label, where]. */
+    explore: [string, string];
+    built: [string, BuiltPart[]];
+    capabilities: [string, Capability[]];
     automations: Array<[string, string]>;
-    features: [string, LandingPart[]];
-    quotes: Array<[string, string]>;
+    thread: Array<[string, string, string]>;
+    agency: Array<[string, string, string, string]>;
+    team: Array<[string, string, string, string]>;
+    trust: [string, Array<[string, string]>];
+    close: string;
     answers: [string, Array<[string, string]>];
   };
   /** `groups` (and flat `rows`) are the landing's; `more` is what /compare adds. */
@@ -125,9 +132,13 @@ export interface Site {
     groups: Array<[string, CompareRow[]]>; rows: CompareRow[]; more: CompareRow[] };
   source: string;
   sameAs: string[];
+  /** tavya.io's founder: `image` is a path on this site; `sameAs` are their own profiles. */
+  founder: { name: string; image: string; sameAs: string[] };
 }
 
 interface SiteScript extends Site {
+  /** A comparison cell's tone and words. */
+  compareCell(value: Compared | undefined): { tone: 'yes' | 'partial' | 'no' | 'limit'; text?: string };
   /** The comparison as a Markdown table: a page's `{{comparison}}`. */
   comparisonTable(): string;
   /** The glossary as Markdown lists, one per group: a page's `{{glossary}}`. */
@@ -224,40 +235,46 @@ export function publicEntries(ctx: Pick<PublicPageContext, 'staticDir' | 'launch
 export const publicPaths = (ctx: Pick<PublicPageContext, 'staticDir' | 'launch'>) => publicEntries(ctx).map((entry) => entry.path);
 
 /** The landing for readers that run no script: what web/app.js (renderLanding) draws, in the same words. */
-function landingBody(ctx: PublicPageContext, description: string): string {
+function landingBody(ctx: PublicPageContext): string {
   const { landing, compare } = publicSite(ctx.staticDir);
-  const emphasis = (text: string) => esc(text).replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  const parts = (list: LandingPart[]) => `<ul>${list.map(([, title, line]) => `<li><b>${esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>`;
-  const [stepsTitle, steps] = landing.steps;
-  const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
-  const [featuresTitle, features] = landing.features;
+  const { script } = siteScript(ctx.staticDir);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [exploreLabel, exploreHref] = landing.explore;
   const [answersTitle] = landing.answers;
+  const tones = { yes: 'yes', partial: 'partly', no: 'no', limit: 'no' } as const;
   const cell = (value: Compared | undefined) => {
-    if (value === 'yes') return 'yes';
-    if (!value || value === 'no') return 'no';
-    return esc(Array.isArray(value) ? value[1] : value);
+    const { tone, text } = script.compareCell(value);
+    return text ? `${tones[tone]}: ${esc(text)}` : tones[tone];
   };
   const colSpan = compare.products.length + 1;
   const comparison = compare.groups.length ? `<h2>${esc(compare.title)}</h2>
 <table><thead><tr><th></th>${compare.products.map((product) => `<th>${product.path ? `<a href="${esc(product.path)}">${esc(product.name)}</a>` : esc(product.name)}</th>`).join('')}</tr></thead>
 <tbody>${compare.groups.map(([group, rows]) => `<tr><th colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th>${esc(label)}</th>${compare.products.map((product) => `<td>${cell(values[product.id])}</td>`).join('')}</tr>`).join('')}`).join('')}</tbody></table>
 <p>As of ${esc(compare.asOf)}. <a href="/compare">The comparison in full</a></p>` : '';
+  const trial = ctx.launch.trial && ctx.managedCompute.length ? ctx.launch.trial : undefined;
+  const meta = ['Open source (AGPL-3.0)', ...(trial ? [`${money(Math.round(trial.creditMicros / 10_000))} free trial for ${trial.days} days, no card needed`] : []), 'Self-host or managed cloud'];
   const answers = landingAnswers(ctx);
   return `<h1>The best agent workspace for all your work.</h1>
-<p>${esc(description)}</p>
+<p>${esc(landing.lede)}</p>
+<p><a href="/signup">Start free</a> · <a href="${esc(exploreHref)}">${esc(exploreLabel)}</a></p>
+<p>${esc(meta.join(' · '))}</p>
 <p><a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a></p>
-<h2>${esc(stepsTitle)}</h2>
-${parts(steps)}
-<h2>${esc(autonomyTitle)}</h2>
-<p>${esc(autonomyLine)}</p>
-${parts(autonomy)}
-<ul>${landing.automations.map(([title, when]) => `<li>${esc(title)}, ${esc(when)}</li>`).join('')}</ul>
-<h2>${esc(featuresTitle)}</h2>
-${parts(features)}
+<h2 id="built-with-tavya">${esc(builtTitle)}</h2>
+<ul>${built.map(([, title, line, href]) => `<li><b>${href ? `<a href="${esc(href)}">${esc(title)}</a>` : esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
 ${comparison}
-${landing.quotes.length ? landing.quotes.map(([quote, who]) => `<blockquote>${emphasis(quote)} — ${esc(who)}</blockquote>`).join('\n') : ''}
+<h2>${esc(capTitle)}</h2>
+${capabilities.map(([name, label, title, line, points]) => `<h3>${esc(label)}: ${esc(title)}</h3>
+<p>${esc(line)}</p>
+<ul>${points.map((point) => `<li>${esc(point)}</li>`).join('')}${name === 'fan-out' ? landing.automations.map(([what, when]) => `<li>${esc(what)}, ${esc(when)}</li>`).join('') : ''}</ul>`).join('\n')}
+<h2>${esc(trustTitle)}</h2>
+<ul>${trust.map(([title, line]) => `<li><b>${esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
+<p><a href="/legal/security">Security</a></p>
 ${answers.length ? `<h2>${esc(answersTitle)}</h2>\n${answers.map(([question, answer]) => `<h3>${esc(question)}</h3>\n${renderMarkdown(ctx.staticDir, answer)}`).join('\n')}` : ''}
-<p><a href="/signup">Get started</a> · <a href="/login">Sign in</a></p>`;
+<h2>${esc(landing.close)}</h2>
+<p><a href="/signup">Start free</a> · <a href="/pricing">See pricing</a> · <a href="${esc(publicSite(ctx.staticDir).source)}">GitHub</a> · <a href="/login">Sign in</a></p>
+<p><i>-tavya</i> (Sanskrit): that which is to be done.</p>`;
 }
 
 /** The landing's questions with this installation's numbers. */
@@ -271,15 +288,19 @@ function landingAnswers(ctx: PublicPageContext): Array<[string, string]> {
 function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found' | undefined {
   const site = ctx.siteName;
   if (pathname === '/') {
-    const description = `The best agent workspace for all your work. ${site} gives each task its own agent and computer, with your files, accounts and budget.`;
+    const description = `The best agent workspace for all your work. ${publicSite(ctx.staticDir).landing.lede}`;
     const offers = ctx.launch.pricingCatalog.map((plan) => ({ '@type': 'Offer', name: plan.name,
       price: (plan.monthlyBasePriceCents / 100).toFixed(2), priceCurrency: plan.currency.toUpperCase(), url: `${ctx.origin}/pricing` }));
     // Who makes it and where else it lives: what tells this tavya from the other things of that name.
-    const founder = ctx.launch.operator?.name ? { founder: { '@type': 'Person', name: ctx.launch.operator.name } } : {};
-    const sameAs = site === BRAND ? { sameAs: publicSite(ctx.staticDir).sameAs } : {};
+    // tavya.io names its founder, their face and their own profiles (on /about); another installation names its operator.
+    const brand = site === BRAND ? publicSite(ctx.staticDir) : undefined;
+    const founder = brand ? { founder: { '@type': 'Person', '@id': `${ctx.origin}/about#founder`, name: brand.founder.name, url: `${ctx.origin}/about`,
+      image: `${ctx.origin}${brand.founder.image}`, sameAs: brand.founder.sameAs } }
+      : ctx.launch.operator?.name ? { founder: { '@type': 'Person', name: ctx.launch.operator.name } } : {};
+    const sameAs = brand ? { sameAs: brand.sameAs } : {};
     return {
       path: '/', title: `${site} — ${LANDING_TAGLINE}`, name: `${site} — ${LANDING_TAGLINE}`, description,
-      body: landingBody(ctx, description),
+      body: landingBody(ctx),
       structuredData: { '@context': 'https://schema.org', '@graph': [
         { '@type': 'Organization', '@id': `${ctx.origin}/#organization`, name: site, url: `${ctx.origin}/`, logo: `${ctx.origin}/brand/icon-512.png`,
           description, ...founder, ...sameAs },
@@ -294,7 +315,7 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
     const description = clip(`${site} pricing: ${plans.map((plan) => `${plan.name} ${plan.monthlyBasePriceCents ? `${money(plan.monthlyBasePriceCents)}/month` : `(${money(0)})`}`).join(', ')}. Every plan has unlimited projects; plans differ in people, agents at once, storage and compute.`);
     return { path: '/pricing', title: `Pricing · ${site}`, name: 'Pricing', description,
       body: `<h1>Pricing</h1><ul>${plans.map((plan) => `<li>${esc(planLine(plan, ctx.launch, ctx.managedCompute.length > 0, ctx.siteName))}</li>`).join('')}</ul>${ctx.managedCompute.length
-        ? `<p>${site} credits pay for the cloud computers agents work on, the AI models they use through ${site} and what they buy through it (images, video, speech, apps), charged at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.</p>` : ''}` };
+        ? `<p>${site} credits pay for the cloud computers agents work on, at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price, and for the AI models agents use through ${site} and what they buy through it (images, video, speech, apps), at what ${site} pays for them plus payment fees. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.</p>` : ''}` };
   }
   if (pathname === '/legal') {
     return { path: '/legal', title: `Policies · ${site}`, name: 'Policies', description: `${site}'s terms, privacy, billing, security and acceptable-use policies, with their current versions.`,

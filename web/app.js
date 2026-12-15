@@ -6389,6 +6389,7 @@ function installShellListeners() {
   if (installShellListeners.installed) return;
   installShellListeners.installed = true;
   bindKeys();
+  installNewTabKeys();
   document.addEventListener('click', echoClickedShortcut, true);
   installLinkRouter();
   installTagRouter();
@@ -7989,7 +7990,7 @@ function renderShell() {
       <div class="main"><div class="main-inner" id="main"></div></div>
     </div>
     <span class="ws-offline hidden" id="ws-offline" role="status">Reconnecting — live updates paused</span>
-    <kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd>
+    <div class="key-dock"><kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd><button class="newtab-chip" id="newtab-chip" type="button" aria-live="polite" hidden></button></div>
     <aside class="hosted-onboarding" id="hosted-onboarding" aria-live="polite" hidden></aside>`;
   $('#rail-palette').addEventListener('click', openPalette);
   $('#rail-new-task').addEventListener('click', () => openNewTaskForm());
@@ -7997,6 +7998,8 @@ function renderShell() {
   $('#mobile-ask').addEventListener('click', () => askTavya());
   $('#rail-help').addEventListener('click', openHelp);
   $('#key-echo').addEventListener('animationend', () => echoKeys('')); // faded out
+  $('#newtab-chip').addEventListener('click', () => setNewTab('')); // a click turns it off
+  setNewTab(NEW_TAB.mode); // the shell redrawn: the chip shows what is on
   wireVerificationBanner();
   checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
@@ -13596,13 +13599,15 @@ function addAttemptButton(cls = '') {
 // Follow the rendered links so keyboard navigation uses the same pinned routes
 // and tab selection as clicking an attempt card. A draft's form floats above its
 // task page, so the form's own switcher wins.
-function cycleAttempt(delta) {
-  if (!S.selected || !S.view) return;
+// The attempt card { / } reach (a link to that attempt's page), or null.
+function adjacentAttemptCard(delta) {
+  if (!S.selected || !S.view) return null;
   const cards = [...($('#tf-page') || document).querySelectorAll('[data-attempt-select]')];
   const index = cards.findIndex((card) => card.dataset.attemptSelect === S.selected);
-  if (cards.length < 2 || index < 0) return;
-  cards[(index + delta + cards.length) % cards.length].click();
+  if (cards.length < 2 || index < 0) return null;
+  return cards[(index + delta + cards.length) % cards.length];
 }
+function cycleAttempt(delta) { adjacentAttemptCard(delta)?.click(); }
 
 function wireAttempts(v) {
   document.querySelectorAll('[data-attempt-principal]').forEach((button) => {
@@ -14652,23 +14657,27 @@ function captureConversationScroll(thread) {
   // The message box, the thread's end, holds still while someone writes in it
   // (output arriving above pushes the conversation up, not the caret away) and
   // while it is all that shows.
+  // Pinned, the box shows but the end is not in its place: the reader's row holds.
   const end = thread.querySelector(':scope > .ck-end');
-  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const endShown = !!end && !composerPinned(thread) && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
   const writing = endShown && end.contains(document.activeElement);
   const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
     .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
-// One button back to the end of the conversation — the latest, the message box,
-// the actions: offered while that end is out of view (an IntersectionObserver
-// on it, not a scroll handler), marked when something arrived since. Where the
-// box takes a message it is "Write a message": the thread glides down and the
-// box takes focus with its draft as it was; else it is ↓ Latest. Wired once per
-// thread, painted on every render.
+// Read back up a conversation, its end — the latest, the message box, the
+// actions — is out of view (an IntersectionObserver on it, not a scroll
+// handler), and two buttons float at the thread's bottom: Reply here opens the
+// message box where you are, and ↓ Latest goes down to the end, marked when
+// something arrived since. Wired once per thread, painted on every render.
+//
+// Reply here pins the box (pinComposer): the one message box, not a copy, made
+// sticky to the bottom of the thread, so you keep reading and scrolling while
+// you write. Scrolled down to where it belongs, it is there already: sticky
+// lets go of it in its own place, and the pin ends (wiki features/task-page).
 function wireConversationEnd(thread, arrived) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
+  if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
   if (!thread.endWired) {
     thread.endWired = true;
     // Away: no part of the end shows above the thread's last 24px.
@@ -14679,13 +14688,25 @@ function wireConversationEnd(thread, arrived) {
       paintConversationEnd(thread);
     }, { root: thread, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
-    // to the visual viewport): the caret of the box being written in stays above it.
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
-    }).observe(thread);
+    // to the visual viewport): the caret of the box being written in stays
+    // above it — a pinned box is above it already, the thread fit to what shows.
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        const active = document.activeElement;
+        if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+        if (composerPinned(thread)) measurePinnedComposer(thread);
+      }).observe(thread);
+      // The pinned box grows as it is written in: ↓ Latest stays above it.
+      thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
+    }
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+    }, { passive: true });
     thread.addEventListener('click', (event) => {
-      if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      if (event.target.closest('.ck-reply')) pinComposer(thread);
+      else if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      else if (event.target.closest('.ck-unpin')) unpinComposer(thread);
     });
   }
   // A render may draw the end anew: watch the one on the page.
@@ -14694,6 +14715,16 @@ function wireConversationEnd(thread, arrived) {
     if (thread.endTarget) thread.endObserver.unobserve(thread.endTarget);
     thread.endTarget = end;
     if (end) thread.endObserver.observe(end);
+  }
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (thread.composeObserver && compose !== thread.composeTarget) {
+    if (thread.composeTarget) thread.composeObserver.unobserve(thread.composeTarget);
+    thread.composeTarget = compose;
+    if (compose) thread.composeObserver.observe(compose);
+  }
+  if (composerPinned(thread)) {
+    if (!conversationComposer(thread)) unpinComposer(thread, false);
+    else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
   }
   paintConversationEnd(thread, arrived);
 }
@@ -14704,40 +14735,117 @@ function conversationEndAway(thread) {
     : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
 }
 function conversationComposer(thread) {
-  return thread.querySelector(':scope > .ck-end .followup-input:not([disabled])');
+  return thread?.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
-  const away = conversationEndAway(thread);
+  const latest = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!latest) return;
+  const reply = thread.querySelector(':scope > .ck-latest-dock > .ck-reply');
+  const pinned = composerPinned(thread);
+  // Pinned, the box shows but its place, the end, does not.
+  const away = pinned || conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
-  if (button.hidden !== !away) button.hidden = !away;
-  button.classList.toggle('unread', !!thread.unseenOutput);
-  const write = !!conversationComposer(thread);
-  if (button.dataset.kind !== (write ? 'write' : 'latest')) {
-    button.dataset.kind = write ? 'write' : 'latest';
-    button.innerHTML = write ? ICON.compose : ICON.arrowDown;
+  if (latest.hidden !== !away) latest.hidden = !away;
+  latest.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
+  if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  if (reply) {
+    const offered = away && !pinned && !!conversationComposer(thread);
+    if (reply.hidden !== !offered) reply.hidden = !offered;
+    const hint = commandHint('Reply here', 'task.followUp');
+    if (reply.title !== hint) { reply.title = hint; reply.setAttribute('aria-label', hint); }
   }
-  const label = write ? commandHint(thread.unseenOutput ? 'New messages · Write a message' : 'Write a message', 'task.followUp')
-    : thread.unseenOutput ? 'New messages' : 'Latest';
-  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
 }
-// Down to the end (instantly for a reader who asked for less motion), and into
-// the message box, its draft and caret as they were: a caret never placed goes
-// after the draft. The box is focused quietly, so nothing cuts the glide short.
+// ↓ Latest: down to the end (instantly for a reader who asked for less motion).
+// A pinned box rides down with it and settles in its place.
 function goToConversationEnd(thread) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   thread.scrollTo({ top: thread.scrollHeight, behavior: still ? 'auto' : 'smooth' });
-  const input = conversationComposer(thread);
-  if (input) {
-    input.quietFocus = true;
-    input.focus({ preventScroll: true });
-    input.quietFocus = false;
-    if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
-  }
   thread.unseenOutput = false;
   paintConversationEnd(thread);
+}
+
+// ── The message box, pinned where you read ───────────────────────────────────
+// Pinned, the end of the thread is `position: sticky` to the thread's bottom,
+// its inset set so the box itself sits on the bottom edge and the actions under
+// it hang below, out of sight (styles.css .ck-thread.pinned). Nothing is copied
+// and nothing moves in the page: the draft, caret, attachments and recipient
+// chip are the box's own. The state lives on the thread, which every repaint
+// keeps (patchConversationEnd).
+function composerPinned(thread) {
+  return !!thread?.classList.contains('pinned');
+}
+function pinComposer(thread) {
+  const input = conversationComposer(thread);
+  if (!input) return false;
+  thread.classList.add('pinned');
+  measurePinnedComposer(thread);
+  // Quietly: a focus would otherwise bring the box's place into view.
+  input.quietFocus = true;
+  input.focus({ preventScroll: true });
+  input.quietFocus = false;
+  if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
+  keepCaretInBox(input);
+  paintConversationEnd(thread);
+  return true;
+}
+// `refocus`: the keyboard goes back to the page — the box is out of sight now.
+function unpinComposer(thread, refocus = true) {
+  if (!composerPinned(thread)) return;
+  thread.classList.remove('pinned');
+  const end = thread.querySelector(':scope > .ck-end');
+  // Back in its place, the end is away or not now, not when the observer next reports.
+  if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
+  if (refocus && end?.contains(document.activeElement)) {
+    document.activeElement.blur();
+    thread.focus({ preventScroll: true });
+  }
+  paintConversationEnd(thread);
+}
+// Esc, or ✕: an empty pinned box goes away. One being written stays until it
+// is sent or scrolled home.
+function unpinEmptyComposer() {
+  const thread = document.getElementById('ck-thread');
+  if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
+  unpinComposer(thread);
+  return true;
+}
+function pinnedComposerEmpty(thread) {
+  const box = thread.querySelector(':scope > .ck-end .followup-box');
+  const input = box?.querySelector('.followup-input');
+  return !!input && !input.value.trim() && !box.querySelector('.img-chip, .file-chip');
+}
+// Home: the end is no longer held up off its place (its top is where the
+// thread above it ends), so it is in its place, and the pin ends unseen.
+function mergePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const above = end?.previousElementSibling;
+  if (!above) return;
+  const place = above.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(end).marginTop) || 0);
+  if (end.getBoundingClientRect().top >= place - 1) unpinComposer(thread, false);
+}
+// What the pinned box's CSS needs: how far the end reaches below the box (the
+// actions, which hang out of sight), the thread's bottom padding (a sticky
+// inset counts from inside it), the box's height (↓ Latest floats above it)
+// and the thread's height (the box grows to 40% of it, then scrolls).
+function measurePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (!compose) return;
+  const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
+  set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
+  set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
+  set('--pin-box', compose.offsetHeight);
+  set('--pin-room', thread.clientHeight);
+}
+// The pinned box scrolls inside once it is as tall as it may be: its caret stays in it.
+function keepCaretInBox(ta) {
+  if (ta.scrollHeight <= ta.clientHeight) return;
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = caretOffset(ta);
+  if (top + line > ta.scrollTop + ta.clientHeight) ta.scrollTop = top + line - ta.clientHeight + (parseFloat(getComputedStyle(ta).paddingBottom) || 0);
+  else if (top < ta.scrollTop) ta.scrollTop = top;
 }
 function lastConversationKey(thread) {
   const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
@@ -14766,6 +14874,8 @@ function settleConversation(thread, fresh, before) {
   // A new answer while the task is open (not the one it opened on), once.
   const spoken = S.spokenAnswers || (S.spokenAnswers = {});
   if (last && target !== last.key && spoken[key] !== target) { spoken[key] = target; readAloud(answer); }
+  // Writing in the pinned box, the reader is reading where they are: the answer waits, marked on ↓ Latest.
+  if (!fresh && composerPinned(thread)) { landings[key] = { key: target, top: thread.scrollTop }; return; }
   const untouched = !!last && !!before && Math.abs(before.top - last.top) < 2;
   if (!fresh && (target === last?.key || !(before?.atBottom || untouched))) return;
   const question = thread.querySelector('[data-land-question]');
@@ -17490,7 +17600,7 @@ function conversationPane(v, t) {
   const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+    ? `<div class="ck-compose"><button type="button" class="ck-unpin" title="Close" aria-label="Close">${ICON.dismiss}</button><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
         field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
@@ -17501,9 +17611,10 @@ function conversationPane(v, t) {
     : '';
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
-  // the whole height, and one button (wireConversationEnd) brings them back.
+  // the whole height. Read back, Reply here opens the box where you are, and
+  // ↓ Latest goes back down (wireConversationEnd).
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -22778,11 +22889,13 @@ function wireFollowupSizing(ta, key) {
       // shrinks the box; the thread keeps its place while the box is measured.
       const thread = ta.closest('#ck-thread');
       const scrollTop = thread?.scrollTop;
+      const inner = ta.scrollTop;
       ta.style.height = 'auto';
       const border = ta.offsetHeight - ta.clientHeight;
       ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = 0;
+      // Pinned, the box stops growing at 40% of the thread and scrolls inside (keepCaretInBox).
+      ta.scrollTop = composerPinned(thread) ? inner : 0;
       if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
@@ -22815,6 +22928,8 @@ function wireFollowupSizing(ta, key) {
 function revealCaret(ta) {
   const thread = ta.closest('#ck-thread');
   if (!thread) return;
+  // A pinned box is on screen wherever the thread is: the reader's place stays.
+  if (composerPinned(thread)) { keepCaretInBox(ta); return; }
   const view = thread.getBoundingClientRect();
   // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
   const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
@@ -23443,13 +23558,14 @@ function followContinuation(v, result) {
 }
 // Put a sent reply on screen at once — even if this browser's event WebSocket
 // is reconnecting; the durable WS copy is de-duplicated by conversationEntries
-// once it lands — then show the end of the conversation and refresh.
-function showSentReply(v, role, result, repaint = true) {
+// once it lands — then show the end of the conversation and refresh. `stay`:
+// sent from the box pinned where the reader is, they stay there (↓ Latest marks it).
+function showSentReply(v, role, result, repaint = true, stay = false) {
   if (result?.message && !S.taskEvents.some((event) => event.type === 'conversation.message' && event.payload?.message?.id === result.message.id)) {
     S.taskEvents.push({ type: 'conversation.message', taskId: v.taskId, ts: result.message.ts, payload: { role: result.role || role, message: result.message } });
   }
   if (!repaint) return;
-  S.conversationSent = `${v.taskId}/${role}`;
+  if (!stay) S.conversationSent = `${v.taskId}/${role}`;
   renderTaskPage();
   setTimeout(refreshTask, 250);
   setTimeout(refreshTasks, 400);
@@ -23495,6 +23611,9 @@ function wireFollowups(v) {
       if (btn.disabled) return;
       btn.disabled = true;
       box.setAttribute('aria-busy', 'true');
+      // Sent from the box pinned where the reader is: they stay where they are.
+      const pinnedThread = () => { const thread = box.closest('#ck-thread') || document.getElementById('ck-thread'); return composerPinned(thread) ? thread : null; };
+      const stay = !!pinnedThread();
       // Attachments still uploading go with this message: Send shows it is waiting for them.
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
@@ -23557,7 +23676,9 @@ function wireFollowups(v) {
         if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
         toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
           ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
-        showSentReply(v, role, null);
+        const pinned = pinnedThread();
+        if (pinned) unpinComposer(pinned);
+        showSentReply(v, role, null, true, stay);
       } catch (e) { toast(e.message, true); }
       finally {
         if (waiting) finishActionFeedback(waiting, sent);
@@ -24700,7 +24821,7 @@ function insightComputeTile(data, tile) {
   if (!c || !(c.totals.activeSeconds || c.totals.diskGbHours || c.previous.activeSeconds || c.credit)) return '';
   const time = insDuration(c.totals.activeSeconds * 1000);
   if (!c.money) return tile('Compute', 'Time machines ran for your tasks', time, insDelta(c.totals.activeSeconds, c.previous.activeSeconds, data.days));
-  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed compute is charged to your credit at ${c.multiplier}× list.`,
+  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed computers are charged to your credit at ${c.multiplier}× list.`,
     insMoney(c.totals.listMicros), insDelta(c.totals.listMicros, c.previous.listMicros, data.days),
     c.totals.chargedMicros ? `${insMoney(c.totals.chargedMicros)} charged` : `${time} machine`);
 }
@@ -24991,7 +25112,7 @@ function insightComputeHtml(data) {
   return `<section class="card ins-card ins-compute"><div class="ins-card-h"><span>Compute</span>${seg}</div>
     <table class="ins-table"><thead><tr><th><span class="sr-only">${esc(by)}</span></th><th class="num ins-time-col" title="Time machines ran">Machine</th>
       ${c.money ? '<th class="num" title="What the provider bills, at its list price">List</th>' : ''}
-      ${charged ? `<th class="num" title="Charged to your compute credit: managed compute at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
+      ${charged ? `<th class="num" title="Charged to your credit: managed computers at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
     <tbody>${body}</tbody></table></section>`;
 }
 
@@ -25143,7 +25264,7 @@ function insightCreditHtml(data) {
       axis: [[0, date(0)], [days - 1, date(days - 1)]],
       tip: (i) => `<div class="ins-tip-h">${esc(date(i))}</div>${i <= today ? insTipRow('Charged so far', insMoney(spent[i]), 'var(--accent)')
         : insTipRow('At this pace', insMoney(projection[i]), 'var(--accent)')}${insTipRow('Credit', insMoney(total))}` })}
-    <div class="ins-foot" title="Managed compute is charged at ${data.compute.multiplier}× the provider's list price; your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
+    <div class="ins-foot" title="Managed computers are charged at ${data.compute.multiplier}× the provider's list price; models, images, speech and apps at cost plus fees. Your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
 }
 
 // Where provider "Any" put this organization's computers, and why.
@@ -38078,7 +38199,7 @@ function openModelGatewayDialog(gateway, onSaved) {
       <label class="form-row"><span>API key</span><input class="gateway-key" type="password" autocomplete="off" placeholder="${gateway?.keyConfigured ? 'Saved · leave blank to keep' : 'Key the gateway accepts'}"></label>
       <label class="form-row"><span>Models ${policyTip('As Claude Code or Codex names them, comma-separated')}</span>
         <input class="gateway-models" value="${esc((gateway?.models || []).join(', '))}" placeholder="claude-opus-5-5, claude-haiku-5-5, gpt-6.1-sol"></label>
-      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price; organizations pay this × their compute markup')}</span>
+      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price: what this gateway costs you. Organizations pay it plus payment fees')}</span>
         <input class="gateway-price" type="number" min="0.01" max="100" step="0.01" value="${esc(String(gateway?.priceMultiplier ?? 1))}"></label>
       <label class="switch"><input class="toggle gateway-enabled" type="checkbox" ${gateway?.enabled ? 'checked' : ''}>Offer to organizations</label></div>
     <div class="modal-actions">${gateway ? '<button class="btn danger gateway-delete" type="button">Delete</button>' : ''}<span class="label-row-fill"></span><button class="btn gateway-cancel" type="button">Cancel</button><button class="btn primary gateway-save" type="button">Save</button></div></div>`;
@@ -38632,7 +38753,7 @@ function planBillingMarkup(e, state) {
       <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
     ${giftRows}
-    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
+    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge for this organization's computers. Models and what agents buy stay at cost plus fees, or this if lower. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
@@ -40093,12 +40214,19 @@ function fuzzyScore(q, s) {
 
 // -- the assembled registry ---------------------------------------------------
 // A command that goes somewhere: its `href` is where, so the palette offers it
-// as a link (it opens in a new tab too) and running it goes there in place.
+// as a link (it opens in a new tab too), a tapped Shift opens it in a new tab
+// (runCommand), and running it goes there in place. Every command that opens a
+// place declares `href` (web/keynav.test.cjs fails on one that navigates without);
+// `href` may answer null where the command opens nothing this time.
 function navCommand(href) { return { href, run: () => go(href()) }; }
 // Host commands. `key` is only the fallback — the binding of record comes from
 // the server's command registry (S.contributions), so packages can rebind ids.
 const HOST_COMMANDS = [
-  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', run: () => openPalette() },
+  // The palette picks the place: a pending new tab waits for its pick (keepsNewTab).
+  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', keepsNewTab: true, run: () => openPalette() },
+  // A tapped Shift / two taps (not keybindings: the tap detector runs them); here for the palette.
+  { id: 'nav.newTabNext', title: 'Open the next in a new tab', key: null, sub: '⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab('armed') },
+  { id: 'nav.newTabLock', title: 'Open all in new tabs', key: null, sub: '⇧ ⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab(NEW_TAB.mode === 'locked' ? '' : 'locked') },
   { id: 'help.keyboard', title: 'Keyboard shortcuts', key: '?', group: 'General', run: () => openHelp() },
   // Opens the task form, in the project new tasks go to (Home's choice, else the open project).
   // `n` picks a template (0, the Task defaults, is Enter); `N` skips the picker.
@@ -40106,7 +40234,7 @@ const HOST_COMMANDS = [
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
   // On a settings page / searches its settings; elsewhere, the tasks.
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => {
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', inPlace: true, run: () => {
     const settings = settingsSearchField();
     if (settings) { settings.focus(); settings.select(); return; }
     if (!isTaskListTab()) switchTab('tasks');
@@ -40146,8 +40274,9 @@ function allCommands() {
   const add = (c) => out.push({ available: true, ...c, keys: c.keybinding ? parseKeybinding(c.keybinding) : null });
   for (const h of HOST_COMMANDS) {
     const d = declared.get(h.id);
-    add({ id: h.id, title: d?.title || h.title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      ...(h.available ? { available: h.available() } : {}) });
+    const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
+    add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
   viewCommands().forEach(add);
@@ -40158,12 +40287,15 @@ function allCommands() {
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
   const rail = inRail();
   const listy = ['tasks', 'home', 'queue'].includes(S.tab) && !rail;
-  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
-  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
+  // With a task open, j/k open the next task: a place (its address), so a tapped Shift opens it in a new tab.
+  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(1) : null), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
+  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(-1) : null), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
   add({ id: 'list.next.arrow', title: 'Next task / row', keybinding: 'ArrowDown', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(1) });
   add({ id: 'list.prev.arrow', title: 'Previous task / row', keybinding: 'ArrowUp', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(-1) });
-  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
-  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
+  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
+  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
   add({ id: 'list.archive', title: 'Archive / unarchive selected row', keybinding: 'e', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: archiveCursorRow });
   // Projects rail (after g p): j/k walk projects + global entries, ↵ selects,
   // Esc returns. Same keys as the list — the two contexts are exclusive.
@@ -40171,16 +40303,16 @@ function allCommands() {
   add({ id: 'rail.prev', title: 'Previous project', keybinding: 'k', group: 'Projects', palette: false, available: rail, run: () => moveRail(-1) });
   add({ id: 'rail.next.arrow', title: 'Next project', keybinding: 'ArrowDown', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(1) });
   add({ id: 'rail.prev.arrow', title: 'Previous project', keybinding: 'ArrowUp', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(-1) });
-  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, run: () => document.activeElement?.click() });
-  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, run: () => document.activeElement?.click() });
+  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
+  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
   // Task-page navigation (host grammar, like j/k): u goes back to the list
   // (Gmail-style — Esc does too, once overlays are popped), [ / ] switch the
   // page's views, { / } its attempts, i the details rail, t the terminal. Documented in the help panel's static "On a task page" section
   // (help: false here) so they're discoverable before a page is open.
   add({ id: 'task.back', title: 'Back to the list', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
   const attemptsAvailable = !!(S.selected && S.view && document.querySelectorAll('[data-attempt-select]').length > 1);
-  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
-  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
+  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(-1)), run: () => cycleAttempt(-1) });
+  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(1)), run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
   add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
   add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
@@ -40298,8 +40430,16 @@ function openActionForm(a) {
 
 // Focus the selected conversation's follow-up box — the box lives per-agent on
 // the Check-in tab, so switch there first if another tab is showing.
+// f: into the message box — read back up the conversation, opened where you are (Reply here).
 function focusFollowup() {
   if (S.taskTab !== 'checkin') setTaskTab('checkin');
+  const thread = document.getElementById('ck-thread');
+  const input = conversationComposer(thread);
+  if (input && (composerPinned(thread) || conversationEndAway(thread))) {
+    if (composerPinned(thread)) input.focus({ preventScroll: true });
+    else pinComposer(thread);
+    return;
+  }
   document.querySelector('.followup-input:not([disabled])')?.focus();
 }
 
@@ -40326,6 +40466,8 @@ function cursorRow() { return cursorRows().find((r) => rowKey(r) === S.cursorId)
 // link router only fires for anchors), so click that; draft rows carry their
 // own click handler on the div, so fall back to the row itself.
 function openListRow(row) { if (row) (row.querySelector('a.row-link') || row).click(); }
+// Where a row's link goes (a draft row has none: it opens the form).
+function rowHref(row) { return linkHref(row?.querySelector('a.row-link')); }
 function openCursorRow() { openListRow(cursorRow()); }
 function archiveCursorRow() { cursorRow()?.querySelector('[data-archive],[data-unarchive]')?.click(); }
 // With a task page open, j/k walk the same task order the list shows — when the
@@ -40340,11 +40482,15 @@ function taskOrder() {
     .slice().sort(byLastUpdate)
     .map((t) => t.id);
 }
-function openAdjacentTask(delta) {
+function adjacentTask(delta) {
   const order = taskOrder();
   // A key pressed before the previous step's page opened continues from its target.
   const i = order.indexOf(S.taskWalkTarget || S.selected);
-  const next = order[i < 0 ? 0 : i + delta];
+  return order[i < 0 ? 0 : i + delta] || null;
+}
+function adjacentTaskHref(delta) { const next = adjacentTask(delta); return next ? taskUrl(next) : null; }
+function openAdjacentTask(delta) {
+  const next = adjacentTask(delta);
   if (!next) return;
   S.cursorId = S.taskWalkTarget = next;
   goToTask(next);
@@ -40454,7 +40600,7 @@ function toolbarButtons() {
 function toolbarCommands() {
   return toolbarButtons().slice(0, 9).map((b, i) => ({
     id: `tool.${i + 1}`, title: b.dataset.tool, keybinding: `. ${i + 1}`, group: 'Toolbar', help: false,
-    target: b, run: () => b.click(),
+    target: b, href: () => linkHref(b), run: () => b.click(),
   }));
 }
 
@@ -40542,6 +40688,131 @@ function submitsByKey(button) {
   return !!field && submitTarget(field) === button;
 }
 
+// -- Shift tap: open in a new tab (wiki features/keyboard-shortcuts § New tab) --
+// Shift pressed and released alone (within NEW_TAB_TAP_MS, nothing else pressed,
+// no mouse button, wheel or IME composition, not in a field) arms "the next
+// shortcut that opens a place opens it in a new tab"; two taps within
+// NEW_TAB_DOUBLE_MS lock it on until two taps again (or Esc). A held Shift (⇧T,
+// capitals, Shift+click, Shift+wheel) is never a tap. One rule decides what
+// opens a place: the command's `href` (runCommand), or for Enter on a focused
+// link or list row, where that link goes. Per page: a new tab starts unlocked.
+const NEW_TAB_TAP_MS = 500;
+const NEW_TAB_DOUBLE_MS = 400;
+const NEW_TAB_IDLE_MS = 2000;
+const NEW_TAB = { mode: '', held: false, clean: false, down: 0, lastTap: 0, before: '', pointer: false, timer: 0, choosing: false, pushes: 0 };
+const NEW_TAB_TIPS = {
+  armed: 'The next shortcut opens in a new tab · Esc cancels',
+  locked: 'Shortcuts open in new tabs · ⇧ ⇧ or Esc to stop',
+};
+function setNewTab(mode) {
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.mode = mode;
+  NEW_TAB.lastTap = 0; // a tap after Esc, a pick or a click starts afresh
+  NEW_TAB.choosing = false;
+  if (mode === 'armed') NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+  const chip = typeof document !== 'undefined' && document.getElementById('newtab-chip');
+  if (!chip) return;
+  chip.hidden = !mode;
+  chip.classList.toggle('locked', mode === 'locked');
+  chip.title = NEW_TAB_TIPS[mode] || '';
+  chip.setAttribute('aria-label', NEW_TAB_TIPS[mode] || '');
+  chip.innerHTML = mode ? `${mode === 'locked' ? ICON.lock : ''}<span>⇧ new tab</span>` : '';
+}
+/** The one-shot is spent (a lock stays). */
+function consumeNewTab() { if (NEW_TAB.mode === 'armed') setNewTab(''); }
+/** A key while armed restarts its idle time, unless a chooser (the palette) holds it. */
+function newTabActivity() {
+  if (NEW_TAB.mode !== 'armed' || NEW_TAB.choosing) return;
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+}
+// From the key event itself, so the browser counts it as the person's gesture.
+// In the desktop app this opens a tavya window on that page (desktop/src/main.cjs).
+function openInNewTab(url) { window.open(url, '_blank', 'noopener'); }
+/** Where a link element goes, or null: not a link, a same-page `#…`, script or download. */
+function linkHref(el) {
+  const a = el?.closest?.('a[href]');
+  const raw = a?.getAttribute('href');
+  if (!a || !raw || raw.startsWith('#') || /^javascript:/i.test(raw) || a.hasAttribute('download')) return null;
+  return a.href;
+}
+function commandHref(command) {
+  try { return command.href?.() || null; } catch { return null; }
+}
+/** Run a registry command: with a new tab pending, one that opens a place opens it there instead. */
+function runCommand(command, { keys = '', newTab = !!NEW_TAB.mode } = {}) {
+  const href = newTab ? commandHref(command) : null;
+  if (command.keepsNewTab && NEW_TAB.mode === 'armed') { clearTimeout(NEW_TAB.timer); NEW_TAB.choosing = true; }
+  else consumeNewTab();
+  if (keys) echoKeys(href ? `⇧ ${keys}` : keys, href ? `${command.title} · new tab` : command.title);
+  if (href) return openInNewTab(href);
+  // The rule's guard: a command that adds a page to the history opens a place, so it
+  // must say where (`href`) — else a tapped Shift could not send it to a new tab.
+  // `inPlace` marks the few that move this page only to do their work here (/ searches).
+  const from = currentPath(), pushes = NEW_TAB.pushes;
+  const result = command.run();
+  if (!command.href && !command.inPlace && NEW_TAB.pushes !== pushes && currentPath() !== from) {
+    const error = new Error(`The shortcut ${command.id} opens a place but declares no href (web/app.js runCommand)`);
+    if (typeof reportError === 'function') reportError(error); else console.error(error);
+  }
+  return result;
+}
+function newTabShiftDown(e) {
+  if (e.repeat) return;
+  if (NEW_TAB.held) { NEW_TAB.clean = false; return; } // both Shifts: a layout switch, not a tap
+  NEW_TAB.held = true;
+  NEW_TAB.down = e.timeStamp;
+  NEW_TAB.clean = !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && !NEW_TAB.pointer
+    && !takesTypedKeys(e.target) && !narrowViewport();
+}
+function newTabShiftUp(e) {
+  const tap = NEW_TAB.held && NEW_TAB.clean && e.timeStamp - NEW_TAB.down <= NEW_TAB_TAP_MS && !e.isComposing && !takesTypedKeys(e.target);
+  NEW_TAB.held = NEW_TAB.clean = false;
+  if (!tap) return;
+  if (NEW_TAB.lastTap && e.timeStamp - NEW_TAB.lastTap <= NEW_TAB_DOUBLE_MS) return setNewTab(NEW_TAB.before === 'locked' ? '' : 'locked');
+  const before = NEW_TAB.mode;
+  // One tap arms, one more (later) disarms; a lock needs two taps to undo.
+  if (before !== 'locked') setNewTab(before ? '' : 'armed');
+  NEW_TAB.before = before;
+  NEW_TAB.lastTap = e.timeStamp;
+}
+// Esc pops the topmost layer first: an open dialog or full screen, then this.
+function newTabEscape(e) {
+  const covered = takesTypedKeys(e.target) || !!topSurface() || !!$('.ck-fullscreen');
+  if (NEW_TAB.mode === 'armed' || !covered) setNewTab('');
+  if (covered) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  resetChord();
+}
+function installNewTabKeys() {
+  if (installNewTabKeys.done) return;
+  installNewTabKeys.done = true;
+  // Counts the pages added to the history, for runCommand's guard.
+  const push = history.pushState;
+  history.pushState = function pushState(...args) { NEW_TAB.pushes++; return push.apply(this, args); };
+  // Capture, on the window: before any handler that stops a key, so a held Shift is always seen.
+  addEventListener('keydown', (e) => {
+    if (e.key === 'Shift') return newTabShiftDown(e);
+    if (NEW_TAB.held) NEW_TAB.clean = false;
+    NEW_TAB.lastTap = 0; // Shift, a key, Shift is not a double tap
+    if (!NEW_TAB.mode || isBareModifier(e.key)) return;
+    if (e.key === 'Escape') return newTabEscape(e);
+    newTabActivity();
+  }, true);
+  addEventListener('keyup', (e) => { if (e.key === 'Shift') newTabShiftUp(e); }, true);
+  // A Shift+click or Shift+wheel (sideways scrolling) holds Shift for the mouse.
+  const pointer = (e) => { NEW_TAB.pointer = e.buttons !== 0; NEW_TAB.lastTap = 0; if (NEW_TAB.held) NEW_TAB.clean = false; };
+  addEventListener('pointerdown', pointer, true);
+  addEventListener('pointerup', pointer, true);
+  addEventListener('pointercancel', () => { NEW_TAB.pointer = false; }, true);
+  addEventListener('wheel', () => { if (NEW_TAB.held) NEW_TAB.clean = false; }, { capture: true, passive: true });
+  // Leaving the window (a key up we never see) drops a pending tap and the one-shot; a lock stays.
+  const away = () => { NEW_TAB.held = NEW_TAB.clean = NEW_TAB.pointer = false; NEW_TAB.lastTap = 0; consumeNewTab(); };
+  addEventListener('blur', away);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) away(); });
+}
+
 // -- the dispatcher ------------------------------------------------------------
 const CHORD = { pending: [], timer: 0 };
 function resetChord() { CHORD.pending = []; clearTimeout(CHORD.timer); clearPendingEcho(); hideChordHints(); }
@@ -40579,7 +40850,7 @@ function dispatchKey(e) {
   e.preventDefault();
   const exact = candidates.find((c) => c.keys.length === CHORD.pending.length + 1);
   const longer = candidates.some((c) => c.keys.length > CHORD.pending.length + 1);
-  if (exact && !longer) { resetChord(); echoKeys(fmtKeys(exact.keybinding), exact.title); exact.run(); return true; }
+  if (exact && !longer) { resetChord(); runCommand(exact, { keys: fmtKeys(exact.keybinding) }); return true; }
   CHORD.pending.push(snap); // a chord prefix ('g' …) — wait briefly for the rest
   echoKeys(fmtKeys(candidates[0].keybinding).split(' ').slice(0, CHORD.pending.length).join(' '), '', true);
   // The controls the prefix can reach show their next key; reading them takes longer.
@@ -40610,6 +40881,12 @@ function bindKeys() {
     // close themselves, so Esc must not also pop whatever lies beneath them.
     const dialogOpen = !!document.querySelector('body > .modal-overlay');
     const overlayOpen = dialogOpen || $('#overlay-root').childElementCount > 0 || $('#modal-root').childElementCount > 0;
+    // Esc puts an empty pinned message box away (one being written stays).
+    if (e.key === 'Escape' && !overlayOpen && unpinEmptyComposer()) {
+      e.preventDefault();
+      resetChord();
+      return;
+    }
     if (e.key === 'Escape' && !overlayOpen && $('.ck-fullscreen')) {
       e.preventDefault();
       resetChord();
@@ -40631,6 +40908,19 @@ function bindKeys() {
     // Focus wins over global commands for plain Enter, including inside an
     // overlay. Native controls need no help; custom tabindex/role controls do.
     const focusedAction = focusedEnterAction(e, t);
+    // A tapped Shift: Enter on a focused link (a Files row, a link in a dialog) or
+    // list row opens where it goes in a new tab; on a plain button it just presses it.
+    if (focusedAction && NEW_TAB.mode) {
+      const control = focusedAction === 'click' ? t.closest('[role="button"], [tabindex="0"]') : t;
+      const href = control.matches('#main .task-row, #main .queue-item') ? rowHref(control) : linkHref(control);
+      consumeNewTab();
+      if (href) {
+        e.preventDefault();
+        resetChord();
+        openInNewTab(href);
+        return;
+      }
+    }
     if (focusedAction === 'native') return;
     if (focusedAction === 'click') {
       e.preventDefault();
@@ -40663,7 +40953,8 @@ function openPalette() {
   </div></div>`;
   const input = $('#pal-in');
   const list = $('#pal-list');
-  const close = () => (root.remove());
+  // Closed without a pick, a new tab it was holding is dropped.
+  const close = () => { root.remove(); if (NEW_TAB.choosing) consumeNewTab(); };
   let items = [];
   let active = 0;
   const GROUP_ORDER = { Task: 0, General: 1, Navigation: 2, List: 3 };
@@ -40676,7 +40967,7 @@ function openPalette() {
       const score = fuzzyScore(q, c.title);
       if (score < 0) continue;
       // The open task's own commands need no workflow name beside them.
-      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, run: c.run, href: c.href?.() });
+      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, id: c.id, run: c.run, href: commandHref(c), keepsNewTab: c.keepsNewTab, inPlace: c.inPlace });
     }
     items.sort((a, b) => (GROUP_ORDER[a.group] ?? 9) - (GROUP_ORDER[b.group] ?? 9) || b.score - a.score);
     items = items.slice(0, 14);
@@ -40693,13 +40984,19 @@ function openPalette() {
     }).join('') || `<div class="pal-empty">No matches</div>`;
     list.querySelector('.opt.active')?.scrollIntoView({ block: 'nearest' });
   };
-  const run = (i) => { const it = items[i]; if (!it) return; close(); if (it.kbd) echoKeys(fmtKeys(it.kbd), it.title); it.run(); };
+  // Shift+Enter, or a tapped Shift before ⌘K, opens a place in a new tab.
+  const run = (i, newTab = !!NEW_TAB.mode) => {
+    const it = items[i];
+    if (!it) return;
+    close();
+    runCommand({ ...it, href: it.href ? () => it.href : undefined }, { keys: it.kbd ? fmtKeys(it.kbd) : '', newTab });
+  };
   input.addEventListener('input', build);
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); close(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(items.length - 1, active + 1); draw(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); draw(); }
-    else if (e.key === 'Enter') { e.preventDefault(); run(active); }
+    else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); run(active, e.shiftKey || !!NEW_TAB.mode); }
   });
   // A command that goes somewhere is a link: a modified click opens it in a new tab.
   list.addEventListener('click', (e) => { const o = e.target.closest('.opt'); if (o) plainClick(() => run(Number(o.dataset.i)))(e); });
@@ -40729,6 +41026,8 @@ function openHelp() {
   const group = (g) => cmds.filter((c) => c.group === g);
   const sections = [
     ['General', rows(group('General'))
+      + row('⇧', 'Open the next in a new tab')
+      + row('⇧ ⇧', 'Open all in new tabs · again to stop')
       + row(fmtKeys('meta+Enter'), 'Save, apply or send')
       + row('Esc', 'Close · leave a field · exit full screen')],
     ['Navigation', rows(group('Navigation'))],
@@ -41082,7 +41381,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour), and for the AI models agents use through ${esc(siteName())} and what they buy through it (images, video, speech, apps), at what ${esc(siteName())} pays for them plus payment fees. The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
@@ -41098,37 +41397,33 @@ function openPublicAuth(path, render) {
 
 // ── public landing ───────────────────────────────────────────────────────────
 // The landing wears the console's look (light or dark, default or classic), like
-// Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
-// visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
+// Docs and Pricing: the line and the launch film, what has been built with tavya, where
+// other agents stop (each pictured by the console in the visitor's look: screenshots in
+// web/media/landing/<name>-light|dark.webp from design/landing-v3, and parts drawn with the
+// console's own pieces), how it compares, why it is safe, the questions, the last word.
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
 const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
-// Its words (how a task goes, the autonomous company, what every task gets, how it
-// compares, what people say, the questions) are web/site.js's, which the gateway reads too.
+// Its words are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
+const LANDING_SHOT_SIZES = { 'fan-out': [319, 367], vault: [960, 420], models: [650, 357], files: [742, 304] };
+// The Built-with pictures, as the launch film's closing gallery shows them: its stills and Pramāṇa's page (their pixel sizes).
+const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], video: [752, 312], photos: [752, 310] };
 
-// Shared grouped comparison table for the landing page and /compare.
+// Shared grouped comparison table for the landing page and /compare: green ✓, amber ◐, red ✕.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
-  const { compare, compareCell } = globalThis.KarmaxSite;
+  const { compare, compareCell, compareMark } = globalThis.KarmaxSite;
   const colSpan = compare.products.length + 1;
+  // What each tone says to a screen reader, before a label.
+  const spoken = { yes: 'Yes', partial: 'Partly', no: 'No', limit: 'No' };
   const compared = (value) => {
-    const parsed = compareCell(value);
-    if (parsed.tone === 'yes') {
-      return parsed.text
-        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
-    }
-    if (parsed.tone === 'no') {
-      return parsed.text
-        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="no"><span aria-label="No">✕</span></td>';
-    }
-    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+    const { tone, text } = compareCell(value);
+    const cls = tone === 'limit' ? 'no' : tone;
+    if (!text) return `<td class="${cls}"><span aria-label="${spoken[tone]}">${compareMark[tone]}</span></td>`;
+    return `<td class="${cls} note"><span class="cmp-badge"><i aria-hidden="true">${compareMark[tone]}</i> <span class="sr-only">${spoken[tone]}: </span>${esc(text)}</span></td>`;
   };
   const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
   const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
@@ -41137,35 +41432,54 @@ function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMa
     <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
   </table>`;
 }
+// The three tones, in words, under a comparison.
+function compareLegend() {
+  return '<span class="cmp-legend" aria-hidden="true"><span class="yes">✓ Yes</span><span class="partial">◐ Partly</span><span class="no">✕ No</span></span>';
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
   const { landing, compare, source } = globalThis.KarmaxSite;
   const film = landingFilmCut();
-  const [stepsTitle, steps] = landing.steps;
-  const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
-  const [featuresTitle, features] = landing.features;
-  // A heading whose last words are the point: "Build the *autonomous company*".
-  const pointed = (title, words) => esc(title).replace(new RegExp(`${words}$`), `<em>${words}</em>`);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [exploreLabel, exploreHref] = landing.explore;
   // A screenshot in the visitor's look: the light and dark one, CSS shows one.
   const shot = (name, alt) => {
     const [width, height] = LANDING_SHOT_SIZES[name];
-    return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    return `<div class="lp-shot">${['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('')}</div>`;
   };
-  const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const icon = (paths) => `<svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+  const icons = { mail: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="m3 5.5 7 5 7-5"/>'),
+    card: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M2.5 8.5h15M5.5 12.5h3"/>') };
+  // The parts each picture adds to its screenshot, drawn with the console's pieces.
+  const parts = {
+    models: () => `<ol class="lp-thread">${landing.thread.map(([harness, name, text]) => `<li><b><i class="lp-harness" data-harness="${harness}"></i>${esc(name)}</b><p>${esc(text)}</p></li>`).join('')}</ol>`,
+    vault: () => `<ul class="lp-moments">${landing.agency.map(([kind, title, detail, outcome]) => `<li>${icons[kind]}<span><b>${esc(title)}</b><small>${esc(detail)}</small></span><i>${esc(outcome)}</i></li>`).join('')}</ul>`,
+    'fan-out': () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`,
+  };
+  const figure = (name, alt) => name === 'team'
+    ? `<figure class="lp-figure" aria-label="${esc(alt)}"><ul class="lp-team">${landing.team.map(([initials, who, level, note]) => `<li><i aria-hidden="true">${esc(initials)}</i><span><b>${esc(who)}</b>${note ? `<small>${esc(note)}</small>` : ''}</span><em>${esc(level)}</em></li>`).join('')}</ul></figure>`
+    : `<figure class="lp-figure" data-name="${name}">${shot(name, alt)}${parts[name]?.() || ''}</figure>`;
+  const builtArt = (name, alt) => {
+    const [width, height] = LANDING_BUILT_SIZES[name];
+    return `<img src="/media/landing/built-${name}.webp" alt="${esc(alt)}" width="${width}" height="${height}" loading="lazy" decoding="async">`;
+  };
+  const comparison = compare.groups.length ? `<section class="lp-compare" id="compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
         <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
-        <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
+        <p class="lp-compare-foot">${compareLegend()}<span>${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></span></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
-  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
-    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
+  const heroMeta = ['Open source (AGPL-3.0)',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free trial for ${trial.trialDays} days, no card needed`] : []), 'Self-host or managed cloud'].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
+  const external = '<span class="lp-out" aria-hidden="true">↗</span>';
   installPublicLinks();
   document.body.classList.add('landing-active');
   document.title = `${siteName()} — the best agent workspace for all your work`;
@@ -41179,7 +41493,7 @@ function renderLanding() {
         <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
-        <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <a class="landing-start" id="landing-start" href="/signup">Start free</a>
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
@@ -41196,9 +41510,10 @@ function renderLanding() {
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
         <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
-        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
+        <p class="lp-lede">${esc(landing.lede)}</p>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
+          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" id="landing-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
         </div>
         <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
@@ -41208,35 +41523,37 @@ function renderLanding() {
         </figure>
       </section>
 
-      <section class="lp-steps" aria-labelledby="lp-steps-title">
-        <h2 id="lp-steps-title">${esc(stepsTitle)}</h2>
-        <ol>${steps.map(([name, title, line, alt]) => `
-          <li class="lp-step"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot">${shot(name, alt)}</figure></li>`).join('')}
-        </ol>
-      </section>
-
-      <section class="lp-auto" aria-labelledby="lp-auto-title">
-        <h2 id="lp-auto-title">${pointed(autonomyTitle, 'autonomous company')}</h2>
-        <p class="lp-auto-lede">${esc(autonomyLine)}</p>
-        <div class="lp-auto-grid">${autonomy.map(([name, title, line, alt]) => `
-          <article class="lp-auto-card"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot"${name === 'automations' ? ` aria-label="${esc(alt)}"` : ''}>${name === 'automations' ? automations() : shot(name, alt)}</figure></article>`).join('')}
-        </div>
-      </section>
-
-      <section class="lp-features" aria-labelledby="lp-features-title">
-        <h2 id="lp-features-title">${esc(featuresTitle)}</h2>
-        <div class="lp-grid">${features.map(([name, title, line, alt]) => `
-          <article class="lp-feature"><h3>${esc(title)}</h3>
-            <p>${esc(line)}</p>
-            <figure class="lp-shot"${name === 'fan-out' ? ' data-anchor="center"' : ''}>${shot(name, alt)}</figure></article>`).join('')}
-        </div>
+      <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
+        <h2 id="lp-built-title">${esc(builtTitle)}</h2>
+        <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          return `
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+        }).join('')}
+        </ul>
       </section>
 
       ${comparison}
 
-      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
-        <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>` : ''}
+      <section class="lp-caps" aria-labelledby="lp-caps-title">
+        <h2 id="lp-caps-title">${esc(capTitle)}</h2>
+        ${capabilities.map(([name, label, title, line, points, alt]) => `
+        <article class="lp-cap" data-name="${name}">
+          <div class="lp-cap-text">
+            <p class="lp-kicker">${esc(label)}</p>
+            <h3>${esc(title)}</h3>
+            <p>${esc(line)}</p>
+            <ul class="lp-points">${points.map((point) => `<li>${esc(point)}</li>`).join('')}</ul>
+          </div>
+          ${figure(name, alt)}
+        </article>`).join('')}
+      </section>
+
+      <section class="lp-trust" aria-labelledby="lp-trust-title">
+        <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
+        <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
+        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+      </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
@@ -41247,15 +41564,16 @@ function renderLanding() {
 
       <section class="lp-end" aria-labelledby="lp-end-title">
         <div class="lp-end-mark" aria-hidden="true">${brandMark()}</div>
-        <h2 id="lp-end-title">Just do things.</h2>
+        <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Get started with ${site}</a>
-          <a class="lp-ghost" href="/pricing">See pricing</a>
+          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p>Just do things.</p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);

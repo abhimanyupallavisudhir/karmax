@@ -148,10 +148,10 @@ ok(!src.includes("id: 'list.quickAdd'"), 'no Ctrl/Cmd+Enter quick-add: tasks are
 // node scripts/test-task-list-keyboard.cjs
 eval(extractFn('openListRow'));
 let keydown;
-new Function('document', '$', 'focusedEnterAction', 'openListRow',
+new Function('document', '$', 'focusedEnterAction', 'openListRow', 'NEW_TAB',
   `${extractFn('takesTypedKeys')}\n${extractFn('bindKeys')}\nbindKeys();`)(
   { addEventListener: (_type, handler) => { keydown = handler; }, querySelector: () => null },
-  () => ({ childElementCount: 0 }), focusedEnterAction, openListRow,
+  () => ({ childElementCount: 0 }), focusedEnterAction, openListRow, { mode: '' },
 );
 for (const kind of ['task', 'queue', 'draft', 'nested']) {
   const clicks = [];
@@ -272,7 +272,10 @@ global.document = {
   addEventListener: (name, handler) => { attemptKeydown = handler; },
 };
 global.CHORD = { pending: [], timer: null };
-for (const name of ['cycleAttempt', 'allCommands', 'echoKeys', 'clearPendingEcho', 'resetChord', 'dispatchKey', 'takesTypedKeys', 'bindKeys']) eval(extractFn(name));
+global.NEW_TAB = { mode: '', pushes: 0 };
+global.location = { pathname: '/', search: '' };
+for (const name of ['adjacentAttemptCard', 'cycleAttempt', 'linkHref', 'allCommands', 'echoKeys', 'clearPendingEcho', 'resetChord', 'dispatchKey', 'takesTypedKeys', 'bindKeys',
+  'runCommand', 'commandHref', 'consumeNewTab', 'currentPath']) eval(extractFn(name));
 bindKeys();
 const press = (key, typing = false) => attemptKeydown({
   ...ev(key), preventDefault() {},
@@ -335,6 +338,42 @@ setPlatform('Linux x86_64');
 ok(fmtKeys('meta+Enter') === 'Ctrl+↵', 'the shortcut reads Ctrl+↵ off a Mac');
 setPlatform('MacIntel');
 ok(fmtKeys('meta+Enter') === '⌘↵', 'and ⌘↵ on a Mac');
+
+// ── runCommand: a tapped Shift sends a command's place to a new tab; the guard catches one that does not say ──
+{
+  const opens = [], reported = [];
+  let modeSet = null;
+  global.openInNewTab = (url) => opens.push(url);
+  global.setNewTab = (mode) => { modeSet = mode; NEW_TAB.mode = mode; };
+  global.reportError = (error) => reported.push(error.message);
+  let ran = 0;
+  const place = { id: 'nav.place', title: 'Place', href: () => '/place', run: () => { ran++; } };
+  NEW_TAB.mode = 'armed';
+  runCommand(place);
+  ok(opens.join() === '/place' && ran === 0, 'armed: a command with href opens it in a new tab instead of running');
+  ok(modeSet === '' && NEW_TAB.mode === '', 'and spends the tap');
+  runCommand(place);
+  ok(opens.length === 1 && ran === 1, 'unarmed: it runs in place');
+  NEW_TAB.mode = 'locked';
+  runCommand(place); runCommand(place);
+  ok(opens.length === 3 && NEW_TAB.mode === 'locked', 'locked: every one opens in a new tab and the lock stays');
+  NEW_TAB.mode = 'armed';
+  runCommand({ id: 'x', title: 'X', href: () => null, run: () => { ran++; } });
+  ok(ran === 2 && NEW_TAB.mode === '', 'an href answering null opens nothing: it runs and spends the tap');
+  NEW_TAB.mode = '';
+  const sneaky = { id: 'nav.sneaky', title: 'Sneaky', run: () => { NEW_TAB.pushes++; location.pathname = '/elsewhere'; } };
+  runCommand(sneaky);
+  ok(reported.length === 1 && reported[0].includes('nav.sneaky'), 'a command that adds a page to the history without href is reported');
+  location.pathname = '/';
+  runCommand({ ...sneaky, inPlace: true });
+  ok(reported.length === 1, 'unless it says it moves in place (inPlace)');
+  runCommand({ id: 'nav.same', title: 'Same', run: () => { NEW_TAB.pushes++; } });
+  ok(reported.length === 1, 'a history entry for the same address (a viewer) is no place');
+  location.pathname = '/';
+  delete global.reportError;
+}
+ok(/\{ id: 'nav\.search'[^\n]*inPlace: true/.test(src), '/ moves to the list only to search there: inPlace');
+ok(src.includes("{ id: 'nav.commandPalette'") && /\{ id: 'nav\.commandPalette'[^\n]*keepsNewTab: true/.test(src), 'the palette holds a tap for its pick');
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
