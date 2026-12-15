@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
 
 /**
@@ -94,6 +94,27 @@ describe.each(storeBackends)("a question asked of people keeps its Inbox row whi
     await g.escalate();
     await g.publish('active', { status: 'done' });
     expect(await g.store.personAsksOpen(g.task.id)).toBe(false);
+  });
+
+  // A lifecycle tick is on every task's hot path: its asks are derived (the whole conversation read and
+  // parsed) only when there is an escalation row to keep.
+  it('never derives the asks of a task with no escalation row, on any tick or save', async () => {
+    const f = await fixture(open);
+    const derive = vi.spyOn(f.store, 'personAsksOpen');
+    f.say({ role: 'agent', text: 'Working on it.' });
+    await f.publish('active');
+    f.say({ role: 'agent', text: 'Which port should I use?', asks: true, to: ['agent:responder'] });
+    await f.publish('active');
+    f.say({ role: 'user', author: `task:${f.ceo.id}`, text: 'Use 9223.', to: ['agent:do'] });
+    await f.publish('active');
+    await f.store.appendEvent({ taskId: f.task.id, type: 'turn.resumed', ts: Date.now(), payload: { role: 'do' } });
+    await f.publish('active');
+    expect(derive).not.toHaveBeenCalled();
+    // With one, it is: the row stays only while its question is open.
+    await f.escalate();
+    await f.publish('active');
+    expect(derive).toHaveBeenCalled();
+    expect(await f.row()).toBeDefined();
   });
 
   it('an ask to an agent (a needs_input pause) is not kept: the task working again discharges it as before', async () => {

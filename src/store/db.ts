@@ -7059,22 +7059,49 @@ export class Store {
    * and 63 s after they were asked, while the card still listed them).
    */
   async personAsksOpen(taskId: string): Promise<boolean> {
-    const row = (await this.db.prepare('SELECT lastView, conversation, parentTaskId, createdBy FROM tasks WHERE id=?').get(taskId)) as
-      { lastView?: string; conversation?: string; parentTaskId?: string | null; createdBy?: string | null } | undefined;
-    let view: TaskView | undefined;
-    try { view = row && rowToTaskView(row); } catch { return false; }
-    if (!view || ['done', 'cancelled'].includes(view.status)) return false;
+    // Everything the answer depends on except the conversation itself, which is named by its
+    // revision (conversationRef) or, stored inline, its length: a save that changes none of it
+    // (most saves while an ask is open) reuses the last answer instead of parsing the whole
+    // conversation again (≈29 ms for 5,000 messages / 3 MB, measured for #1494).
+    const head = (await this.db.prepare(`SELECT lastView, conversationRef, LENGTH(conversation) conversationLength, parentTaskId, createdBy
+      FROM tasks WHERE id=?`).get(taskId)) as { lastView?: string; conversationRef?: string | null; conversationLength?: number | string | null;
+        parentTaskId?: string | null; createdBy?: string | null } | undefined;
+    if (!head?.lastView) return false;
+    let status: Partial<TaskView> & { messages?: unknown[] };
+    try { status = JSON.parse(head.lastView); } catch { return false; }
+    if (!status.status || ['done', 'cancelled'].includes(status.status)) return false;
+    const closures = (await this.kvGet(askClosuresKey(taskId)));
+    const dismissals = (await this.kvGet(askDismissalsKey(taskId)));
+    const key = JSON.stringify([status.status, status.waitingFor ?? null, head.conversationRef ?? null, Number(head.conversationLength ?? 0),
+      status.messages?.length ?? null, closures ?? null, dismissals ?? null, head.parentTaskId ?? null, head.createdBy ?? null]);
+    const cached = this.personAsksMemo.get(taskId);
+    if (cached?.key === key) return cached.open;
+    const row = (await this.db.prepare('SELECT conversation FROM tasks WHERE id=?').get(taskId)) as { conversation?: string | null } | undefined;
+    let view: TaskView;
+    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return false; }
     const parse = (raw: string | undefined) => { try { return raw ? JSON.parse(raw) as unknown : undefined; } catch { return undefined; } };
-    const record = parse((await this.kvGet(askClosuresKey(taskId))));
+    const record = parse(closures);
     let creator: { kind?: string; taskId?: string } = {};
-    try { creator = row?.createdBy ? JSON.parse(row.createdBy) : {}; } catch { /* none */ }
-    const answeringTasks = [row?.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
+    try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
+    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
       .filter((id): id is string => !!id && id !== taskId);
     const openFrom = readAsksOpenFrom(record);
     const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
       { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
-      readAskDismissals(parse((await this.kvGet(askDismissalsKey(taskId))))).items);
-    return asks.some((ask) => ask.people && askOpen(ask));
+      readAskDismissals(parse(dismissals)).items);
+    const open = asks.some((ask) => ask.people && askOpen(ask));
+    // A few hundred tasks with a person's ask open at once at most; the oldest entry goes first.
+    this.personAsksMemo.delete(taskId);
+    this.personAsksMemo.set(taskId, { key, open });
+    if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
+    return open;
+  }
+  /** personAsksOpen's last answer per task, and the inputs it was derived from. */
+  private readonly personAsksMemo = new Map<string, { key: string; open: boolean }>();
+
+  /** Whether anyone has a task's escalation row (idx_inbox_task): the cheap check before deriving its asks. */
+  private async hasEscalationRow(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='escalated' AND subject IS NULL LIMIT 1").get(taskId));
   }
 
   /** A task held on a person by its state: Needs input from people, or escalated (not to its parent). */
@@ -7093,7 +7120,7 @@ export class Store {
    * changes no lifecycle state, so no `view.updated` comes with it.
    */
   private async dischargeAnsweredEscalations(taskId: string): Promise<void> {
-    if (!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='escalated' AND subject IS NULL LIMIT 1").get(taskId))) return;
+    if (!(await this.hasEscalationRow(taskId))) return;
     if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return;
     // A login only a person can restore is an ask of its own (raiseHold).
     const wait = (await this.db.prepare(`SELECT json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.detail') detail,
@@ -7162,8 +7189,11 @@ export class Store {
       // any ask it had parked on is answered unless it is STILL on a human.
       // A question it asked of people by name stays theirs while it is open, whatever woke the task
       // (a message, a restarted turn): its row goes when the question is answered or closed.
+      // Its conversation is derived only when there is a row to keep (an indexed probe): nearly every
+      // view.updated is a task with none, and the derivation reads and parses its whole conversation.
       const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
-        : loginWait || (await this.personAsksOpen(task.id)) ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
+        : loginWait || ((await this.hasEscalationRow(task.id)) && (await this.personAsksOpen(task.id)))
+          ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
