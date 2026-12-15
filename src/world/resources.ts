@@ -43,6 +43,7 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
+import { ResourceEdge } from './resource-edge.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
 import { checkpointStale } from './checkpoint-staleness.js';
@@ -467,7 +468,8 @@ export class ProjectResourceService {
   readonly restic: ResticResources;
   readonly repositoryServer: ResourceRepositoryServer;
   private loopback?: Promise<string>;
-  private edge?: () => string | undefined;
+  /** Whether saves go through the Cloudflare edge or straight here (resource-edge.ts). */
+  readonly edgeRoute?: ResourceEdge;
 
   /** `repositories.world` is where a remote sandbox reaches the repositories
    * (the public URL); this host's own restic uses a loopback port. */
@@ -491,16 +493,15 @@ export class ProjectResourceService {
       if (!fallback) throw new Error('resource storage is not configured');
       return fallback;
     };
-    this.edge = repositories.edge;
+    if (repositories.edge) this.edgeRoute = new ResourceEdge({ store, url: () => repositories.edge?.() });
     const tokens = new RepositoryTokens(broker);
     this.repositoryServer = new ResourceRepositoryServer({ store, tokens, objects, edge: () => !!repositories.edge?.(),
       ...(repositories.proxyReads ? { proxyReads: true } : {}) });
     this.restic = new ResticResources({ store, broker, tokens, locationOf, objects,
       endpoints: { host: () => this.loopbackUrl(),
         // Reads skip the edge: it carries upload bytes and nothing else (RepositoryEndpoints.world).
-        world: (handle, access) => access === 'read'
-          ? repositories.world?.(handle) ?? repositories.edge?.()
-          : repositories.edge?.() ?? repositories.world?.(handle),
+        world: (handle) => repositories.world?.(handle) ?? repositories.edge?.(),
+        ...(this.edgeRoute ? { edge: this.edgeRoute } : {}),
         direct: (repository) => this.repositoryServer.directUploads(repository.name) },
       ...(repositories.cacheDir ? { cacheDir: repositories.cacheDir } : {}) });
     if (engine instanceof ObjectSnapshotEngine) engine.setAttachmentResolver(async (id) => (await store.getResourceAttachment(id)));
@@ -742,6 +743,12 @@ export class ProjectResourceService {
         finished: async (index, tookMs, error) => {
           if (error) await failed(restic[index]!);
           else await restored(restic[index]!, tookMs, true);
+        },
+        // Kept even when resuming succeeds: the cause would be lost otherwise (2026-12-14).
+        resumed: async (index, error) => {
+          await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+            `Restoring ${restic[index]!.attachment.name} stopped partway; it was resumed in place. ${error.message}`,
+            attachmentId: restic[index]!.attachment.id } });
         } }), { worldKind: world.handle.kind, operation: `${restic.length} resources` });
       await forEachConcurrent(restores.filter((entry) => entry.revision.engine !== RESTIC_ENGINE), (entry) => legacyOne(entry, progress),
         HOST_RESTORES_AT_ONCE);
@@ -2635,8 +2642,10 @@ export class ProjectResourceService {
       revisionId?: string; parent?: string }> {
     const attachment = await this.requiredAttachment(attachmentId);
     if (!isSnapshotDriver(attachment.driver)) throw new Error(`resource "${attachment.name}" has no files to transfer`);
-    // Only an upload needs the edge; a read is redirected to the store by tavya.
-    const base = options.access === 'read' ? options.publicUrl : this.edge?.() ?? options.publicUrl;
+    // Only an upload needs the edge, and only while it serves; a read is redirected to the store by tavya.
+    const edge = options.access === 'append' ? await this.edgeRoute?.forSaves() : undefined;
+    if (options.access === 'append' && this.edgeRoute?.url() && !edge) await this.edgeRoute.countDirect();
+    const base = edge ?? options.publicUrl;
     const expiresAt = Date.now() + 23 * 3_600_000;
     if (options.access === 'read') {
       const revisionId = options.revisionId ?? attachment.currentRevisionId;

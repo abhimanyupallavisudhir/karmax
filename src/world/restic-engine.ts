@@ -16,6 +16,7 @@ import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamH
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
+import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind } from './types.js';
@@ -35,13 +36,14 @@ import { isRemoteWorldKind } from './types.js';
 export const RESTIC_ENGINE = 'restic@1';
 
 export interface RepositoryEndpoints {
-  /** Base URL (no trailing slash) at which a remote world reaches the
-   * repositories with a grant of `access`. Only uploads need the edge (it
-   * carries their bytes past this server), so a save gets the edge when one
-   * is deployed and a reader gets this server, whose answers to reads are
-   * redirects to the store anyway: a restore then costs the edge nothing
-   * (one of pramana's made ~8.8k Worker requests, 2026-12-14). */
-  world(handle: WorldHandle, access: RepositoryAccess): string | undefined;
+  /** tavya's own base URL (no trailing slash) as a remote world reaches it:
+   * every read, and every save the edge does not take. A read never goes
+   * through the edge: tavya answers it with a redirect to the store either
+   * way, and through Workers Free each one counted against 100,000 a day (one
+   * restore of pramana's raw_data made ~8.8k, 2026-12-14). */
+  world(handle: WorldHandle): string | undefined;
+  /** The Cloudflare edge saves go through, when one is deployed (resource-edge.ts). */
+  edge?: ResourceEdge;
   /** Whether a world's uploads go from the edge straight into the store,
    * holding none of them in this server's memory. */
   direct?(repository: Repository): Promise<boolean>;
@@ -200,6 +202,20 @@ const POLL_MS = 2_000;
  * saves and restores of a changed few files take well under a second. */
 const FIRST_POLL_MS = 100;
 const CONNECTIONS = 8;
+/** A save through the edge stopped because the edge refuses requests (resource-edge.ts). */
+export class EdgeRefused extends Error {
+  constructor(readonly hold: EdgeHold) { super(`the resource edge refuses requests (${hold.reason})`); }
+}
+
+/** restic's line for a request it will try again: "Save(<data/…>) returned
+ * error, retrying after 1.2s: …". It goes on retrying a refused request for
+ * many minutes, so a save through the edge asks the edge at the first such
+ * line, and again at most every {@link EDGE_CHECK_EVERY_MS} while they come. */
+const RESTIC_RETRYING = /returned error, retrying after/;
+const EDGE_CHECK_EVERY_MS = 30_000;
+/** Lines of a save's log read at each poll: enough to see a retry among progress lines. */
+const EDGE_TAIL_LINES = 40;
+
 /** Each upload through the edge waits on two calls to this server, an ocean
  * away from many sandboxes: measured from E2B (Seattle) to R2 EU, 8, 16 and 32
  * connections uploaded at 46, 55 and 85 MiB/s. The relay keeps 8: it buffers
@@ -418,6 +434,8 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   async restoreMany(world: World, items: RestoreItem[], options: { key: string; hostConcurrency: number;
     checkContinue?: () => Promise<void>; started(index: number, at: number): Promise<void>;
     finished(index: number, tookMs: number, error?: Error): Promise<void>;
+    /** Item `index`'s restore failed and is being resumed in place, once (`error`: restic's first errors). */
+    resumed?(index: number, error: Error): Promise<void>;
     /** `reached`: how many bytes of item `index` are restored, when a status line says. */
     progress?: (reached?: { index: number; bytes: number }) => void }): Promise<void> {
     if (!items.length) return;
@@ -443,7 +461,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       }, options.hostConcurrency);
       return;
     }
-    const base = this.deps.endpoints.world(world.handle, 'read');
+    const base = this.deps.endpoints.world(world.handle);
     if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
     const binary = await this.worldBinary(world, base, items[0]!.repository);
     // The plan holds every item's grant and password: written mode 600 beside
@@ -506,6 +524,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
           if (!Number.isInteger(i) || i < 0 || i >= items.length) continue;
           if (what === 'start' && !started.has(i)) { started.add(i); options.progress?.(); await options.started(i, Number(value) + shift); }
           else if (what === 'error') failures.set(i, Buffer.from(value ?? '', 'base64').toString('utf8'));
+          else if (what === 'resumed') {
+            // `resumed <index> <exit code> <its output, base64>`
+            const output = Buffer.from(code ?? '', 'base64').toString('utf8');
+            await options.resumed?.(i, resticFailure({ code: Number(value), stdout: output, stderr: output }, 'restoring the resource'));
+          }
           else if (what === 'done' && started.has(i)) {
             ended.add(i);
             options.progress?.();
@@ -1066,7 +1089,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * the binary there and a read grant for the repository. */
   async worldReader(world: World, repository: Repository): Promise<{ binary: string; env: Record<string, string>; expiresAt: number }> {
     const remote = isRemoteWorldKind(world.handle.kind);
-    const base = remote ? this.deps.endpoints.world(world.handle, 'read') : await this.deps.endpoints.host();
+    const base = remote ? this.deps.endpoints.world(world.handle) : await this.deps.endpoints.host();
     if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
     const binary = remote ? await this.worldBinary(world, base, repository) : hostResticBinary();
     const expiresAt = Date.now() + TOKEN_HOURS * 3_600_000;
@@ -1229,7 +1252,6 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     const file = place.file ? await this.realPath(place) : undefined;
     const directory = file ? path.posix.dirname(file) : place.path;
     const remote = isRemoteWorldKind(place.world.handle.kind);
-    const connections = remote && await this.deps.endpoints.direct?.(attachment) ? EDGE_CONNECTIONS : CONNECTIONS;
     // Named entries go in a list (names may start with a dash), written once per key.
     let list: string | undefined;
     if (place.entries) {
@@ -1238,21 +1260,41 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       list = `.karmax-injection/restic-entries/${crypto.createHash('sha256').update(options.key).digest('hex').slice(0, 16)}`;
       await place.world.writeFile(list, place.entries.map((entry) => `${entry}\n`).join(''));
     }
-    const args = [...backupArgs(options.parent, connections), ...(options.dryRun ? ['--dry-run'] : []),
-      ...(options.exclude ?? []).flatMap((pattern) => ['--exclude', pattern]),
-      ...(list ? ['--files-from-verbatim', path.posix.join(place.world.handle.root, list)] : [file ? path.posix.basename(file) : '.'])];
     const progress = options.dryRun ? {} : { onProgress: options.onProgress };
-    const save = () => remote
-      ? this.inWorld(place.world, attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory })
-      : this.onHost(attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory });
+    /** One restic run: through the edge when `edge` is given, else straight to tavya. */
+    const run = async (edge?: ResourceEdge) => {
+      const connections = edge && await this.deps.endpoints.direct?.(attachment) ? EDGE_CONNECTIONS : CONNECTIONS;
+      const args = [...backupArgs(options.parent, connections), ...(options.dryRun ? ['--dry-run'] : []),
+        ...(options.exclude ?? []).flatMap((pattern) => ['--exclude', pattern]),
+        ...(list ? ['--files-from-verbatim', path.posix.join(place.world.handle.root, list)] : [file ? path.posix.basename(file) : '.'])];
+      return remote
+        ? this.inWorld(place.world, attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory, ...(edge ? { edge } : {}) })
+        : this.onHost(attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory });
+    };
+    // A save never fails on the edge (resource-edge.ts): one it refuses, or
+    // that fails while it does not answer, runs again straight to tavya.
+    const edge = remote ? this.deps.endpoints.edge : undefined;
+    const save = async (): Promise<ResticRun> => {
+      if (!edge?.url()) return run();
+      // Counted per save, not per check of one (a dry run).
+      const direct = async () => { if (!options.dryRun) await edge.countDirect(); return run(); };
+      if (!(await edge.forSaves())) return direct();
+      let refused: EdgeRefused | undefined;
+      let first: ResticRun | undefined;
+      try { first = await run(edge); }
+      catch (error) { if (!(error instanceof EdgeRefused)) throw error; refused = error; }
+      if (first && first.code === 0) return first;
+      if (!refused && !(await edge.check())) return first!;
+      return direct();
+    };
     // A dry run uploads nothing. A retried activity's save is the same owner
     // as the attempt whose restic may still run in the world.
-    const run = await (options.dryRun ? save() : this.saving(attachment, `${place.world.handle.id}:${options.key}`, options, save))
+    const ran = await (options.dryRun ? save() : this.saving(attachment, `${place.world.handle.id}:${options.key}`, options, save))
       .finally(() => list && place.world.exec('rm', ['-f', '--', list], { cwd: place.world.handle.root }).catch(() => undefined));
-    if (run.code !== 0 && /snapshot is empty/.test(`${run.stdout}\n${run.stderr}`)) throw new NothingToSave(resticFailure(run, 'saving the resource'));
-    if (run.code !== 0) throw resticFailure(run, 'saving the resource');
-    const summary = summaryOf(run.stdout);
-    return { ...captureOf(run.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
+    if (ran.code !== 0 && /snapshot is empty/.test(`${ran.stdout}\n${ran.stderr}`)) throw new NothingToSave(resticFailure(ran, 'saving the resource'));
+    if (ran.code !== 0) throw resticFailure(ran, 'saving the resource');
+    const summary = summaryOf(ran.stdout);
+    return { ...captureOf(ran.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
   }
 
   private async realPath(place: ResticPlace): Promise<string> {
@@ -1304,21 +1346,39 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * `options.key`; one that finds it finished runs restic again, which then
    * has everything already stored. */
   private async inWorld(world: World, attachment: Repository, access: RepositoryAccess, quota: boolean, args: string[],
-    options: ResticRunOptions & { cwd?: string; prefix?: string; suffix?: string }): Promise<ResticRun> {
-    const base = this.deps.endpoints.world(world.handle, access);
-    if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
-    const binary = await this.worldBinary(world, base, attachment);
+    options: ResticRunOptions & { cwd?: string; prefix?: string; suffix?: string;
+      /** A save through the edge: restic talks to `edge.url()`, and a refusal it retries is checked at once ({@link EdgeRefused}). */
+      edge?: ResourceEdge }): Promise<ResticRun> {
+    const own = this.deps.endpoints.world(world.handle);
+    const edgeUrl = options.edge?.url();
+    const base = edgeUrl ?? own;
+    if (!base || !own) throw new Error('this world cannot reach the resource store (no public URL is configured)');
+    // The binary is a read: from tavya, never through the edge.
+    const binary = await this.worldBinary(world, own, attachment);
     const command = `set -e\n${options.prefix ? `${options.prefix}\n` : ''}${options.cwd ? `cd -- ${quote(options.cwd)}\n` : ''}`
       + `${quote(binary)} ${args.map(quote).join(' ')}${options.suffix ?? ''}`;
     const { job, forget } = await this.worldJob(world, options.key, command,
       async () => ({ ...await this.env(attachment, base, access, quota), RESTIC_CACHE_DIR: path.posix.join(world.handle.root, CACHE_DIR) }));
+    // When the edge was last asked whether it serves.
+    let lastCheck = -Infinity;
     try {
       for (let wait = FIRST_POLL_MS; ; wait = Math.min(wait * 2, POLL_MS)) {
         await options.checkContinue?.();
-        const [status] = await jobStatuses(world, [job], { root: SYSTEM_JOB_ROOT, tailLines: 4 });
+        const [status] = await jobStatuses(world, [job], { root: SYSTEM_JOB_ROOT, tailLines: options.edge ? EDGE_TAIL_LINES : 4 });
         for (const line of (status?.tail ?? '').split('\n').reverse()) {
           const progress = progressOf(line);
           if (progress) { options.onProgress?.(progress); break; }
+        }
+        // restic retries a refused request for many minutes (measured: see
+        // EDGE_CHECK_EVERY_MS); the edge is asked at the first sign instead.
+        if (options.edge && status?.state === 'running' && RESTIC_RETRYING.test(status.tail ?? '')
+          && performance.now() - lastCheck >= EDGE_CHECK_EVERY_MS) {
+          lastCheck = performance.now();
+          const hold = await options.edge.check();
+          if (hold) {
+            if (await forget()) await stopJobs(world, [job], SYSTEM_JOB_ROOT).catch(() => undefined);
+            throw new EdgeRefused(hold);
+          }
         }
         if (status?.state === 'exited') {
           const log = await world.exec('bash', ['-c', `tail -c 1048576 ${quote(`${SYSTEM_JOB_ROOT}/${job}/log`)}`],
@@ -1422,6 +1482,14 @@ const RESTORE_MANY = [
   '. "$d/plan"; rm -f -- "$d/plan"',
   `trap 'rm -rf -- "$d"' EXIT`,
   WORLD_TICKS_MS,
+  // restic's output without its status lines: its first errors, then its last.
+  `errors() { grep -v '"message_type":"status"' -- "$1" > "$1.e" 2>/dev/null; if [ "$(wc -c < "$1.e")" -le 4000 ]; then cat -- "$1.e"; else head -c 2000 -- "$1.e"; echo; tail -c 2000 -- "$1.e"; fi; rm -f -- "$1.e"; }`,
+  'restore() {',
+  '  local i=$1 s=$2 t=$3; shift 3',
+  '  ( export RESTIC_REPOSITORY="${R[$i]}" RESTIC_REST_USERNAME=tavya RESTIC_REST_PASSWORD="${T[$i]}" RESTIC_PASSWORD="${P[$i]}"',
+  '    [ -z "${H[$i]}" ] || export RESTIC_KEY_HINT="${H[$i]}"',
+  '    exec "$restic" restore "$s" --target "$t" "$@" --no-lock --json -o "rest.connections=$connections" ) >> "$d/$i.out" 2>&1',
+  '}',
   'one() {',
   '  local i=$1 t s e o=()',
   // Over an existing copy (a ready image's): writable again, then only what
@@ -1433,10 +1501,17 @@ const RESTORE_MANY = [
   '    if [ $# -eq 1 ]; then chmod -R u+w -- "${D[$i]}" || return 1; o=(--overwrite if-changed --delete); else rm -rf -- "${D[$i]}" || return 1; fi',
   '  fi',
   '  if [ "${F[$i]}" = 1 ]; then t="$d/$i.d"; rm -rf -- "$t"; else t=${D[$i]}; mkdir -p -- "$t" || return 1; fi',
+  // A restore that fails is resumed once, in place: --overwrite if-changed
+  // keeps every file already written whole (size and modification time
+  // match; restic sets the time only once a file is complete) and fetches the
+  // rest, a half-written file included. Before, a failure destroyed the
+  // machine and setup restored everything again on a new one (pramana,
+  // 2026-12-14: twelve 204 GB restores redone for three files).
   '  for s in ${S[$i]}; do',
-  '    ( export RESTIC_REPOSITORY="${R[$i]}" RESTIC_REST_USERNAME=tavya RESTIC_REST_PASSWORD="${T[$i]}" RESTIC_PASSWORD="${P[$i]}"',
-  '      [ -z "${H[$i]}" ] || export RESTIC_KEY_HINT="${H[$i]}"',
-  '      exec "$restic" restore "$s" --target "$t" "${o[@]}" --no-lock --json -o "rest.connections=$connections" ) || return $?',
+  '    restore "$i" "$s" "$t" "${o[@]}" && continue',
+  '    echo "resumed $i $? $(errors "$d/$i.out" | base64 | tr -d \'\\n\')" >&3',
+  '    [ ${#o[@]} -gt 0 ] || o=(--overwrite if-changed)',
+  '    restore "$i" "$s" "$t" "${o[@]}" || return $?',
   '  done',
   '  if [ "${F[$i]}" = 1 ]; then',
   '    shopt -s dotglob nullglob; e=("$t"/*)',
@@ -1448,8 +1523,9 @@ const RESTORE_MANY = [
   'run() {',
   '  local i=$1 c b t',
   '  echo "start $i $(now_ms)"; b=$(ticks_ms)',
-  '  one "$i" > "$d/$i.out" 2>&1; c=$?',
-  '  if [ "$c" -ne 0 ]; then : > "$d/failed"; echo "error $i $(tail -c 2000 "$d/$i.out" | base64 | tr -d \'\\n\')"; fi',
+  // fd 3 is the job's own output, where `resumed` goes beside start/done.
+  '  : > "$d/$i.out"; one "$i" 3>&1 >> "$d/$i.out" 2>&1; c=$?',
+  '  if [ "$c" -ne 0 ]; then : > "$d/failed"; echo "error $i $(errors "$d/$i.out" | base64 | tr -d \'\\n\')"; fi',
   '  rm -f -- "$d/$i.out"',
   '  t=$(( $(ticks_ms) - b )); [ "$t" -ge 0 ] || t=0',
   '  echo "done $i $t $c"',
