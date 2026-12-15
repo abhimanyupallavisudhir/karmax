@@ -102,15 +102,22 @@ describe.skipIf(!runnable)('the desktop app', () => {
     const opened = shown.find((w: any) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
     expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
     expect(opened.menu).toBe(true);
-    // Its menu's Close Window closes it; the main window stays.
+    // Close Window picked from the second window's own menu bar closes that window, whichever has the focus:
+    // Electron hands the item the window it was used from, as here. Focus is pinned to the main window
+    // (a bare Xvfb gives none, a desktop may give it to either), so acting on the focus instead fails.
     await app.evaluate(({ BrowserWindow, Menu }) => {
       const other = BrowserWindow.getAllWindows().find((w: any) => w.webContents.getURL().endsWith('/profile'))!;
-      other.focus();
-      const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
-      const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
-      if (close) close.click(); else other.close();
+      const main = BrowserWindow.getAllWindows().find((w: any) => w !== other)!;
+      const focused = BrowserWindow.getFocusedWindow;
+      BrowserWindow.getFocusedWindow = () => main;
+      try {
+        const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
+        const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
+        if (close) close.click(undefined, other, other.webContents); else other.close();
+      } finally { BrowserWindow.getFocusedWindow = focused; }
     });
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => w.webContents.getURL())))
+      .toEqual([`${g.url}/`]);
     expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
   });
 

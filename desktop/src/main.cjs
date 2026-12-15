@@ -340,12 +340,12 @@ function start() {
     }
     function appMenu() {
       return Menu.buildFromTemplate([
-        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: () => closeFocusedWindow() },
+        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: (_item, used) => closeWindow(used) },
           { label: 'Quit', accelerator: 'Control+Q', click: () => { quitting = true; app.quit(); } }] }]),
         { role: 'editMenu' },
         { label: 'View', submenu: [
-          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: () => focusedConsole()?.navigationHistory.goBack() },
-          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: () => focusedConsole()?.navigationHistory.goForward() },
+          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: (_item, used) => consoleOf(used)?.navigationHistory.goBack() },
+          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: (_item, used) => consoleOf(used)?.navigationHistory.goForward() },
           { type: 'separator' },
           { role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' },
           { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
@@ -353,11 +353,13 @@ function start() {
         { role: 'windowMenu' },
       ]);
     }
-    // The menu acts on the window in front: the main one hides (it lives on in the tray), another closes.
-    function focusedConsole() { return (BrowserWindow.getFocusedWindow() || win)?.webContents; }
-    function closeFocusedWindow() {
-      const focused = BrowserWindow.getFocusedWindow();
-      if (!focused || focused === win) win?.hide(); else focused.close();
+    // The menu acts on the window it was used from (Electron passes it; for a key, the
+    // focused one): the main window hides (it lives on in the tray), another closes.
+    const menuWindow = (used) => (used && !used.isDestroyed() ? used : BrowserWindow.getFocusedWindow() || win);
+    function consoleOf(used) { return menuWindow(used)?.webContents; }
+    function closeWindow(used) {
+      const target = menuWindow(used);
+      if (!target || target === win) win?.hide(); else target.close();
     }
     function refreshMenus() { tray?.setContextMenu(trayMenu()); }
 
