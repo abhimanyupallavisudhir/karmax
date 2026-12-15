@@ -319,7 +319,7 @@ export class TaskTodos {
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
         { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
           ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
-      .map(({ asker, ...ask }): TodoAsk => {
+      .map(({ asker, people: _people, ...ask }): TodoAsk => {
         if (!askOpen(ask)) return ask;
         // The wait's own question: whom it waits on. The main agent's other
         // questions, while its agent Responder answers it: the Responder's (#1391).

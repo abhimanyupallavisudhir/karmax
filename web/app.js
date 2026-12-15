@@ -6646,7 +6646,7 @@ async function loadInbox(changed) {
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
+  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -6689,6 +6689,7 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
       'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+      'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-updated',
       'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
@@ -7030,6 +7031,8 @@ async function searchOnce(flight) {
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
     S.searchResultKey = key;
+    // For me carries how many drafts of yours the list holds: the Drafts chip says so in every view of it.
+    if (typeof r.drafts === 'number') S.draftCounts = { ...S.draftCounts, [scope]: r.drafts };
     S.searchFailed = false;
     S.searchTimedOut = false;
     S.searchPending = false;
@@ -7213,6 +7216,9 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+  // An environment change asking for approval (wiki features/project-environment), and one riding with Review.
+  'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-proposed',
+  'environment.change-updated',
   // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
@@ -7491,6 +7497,7 @@ function connectWs() {
     if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
+    if (ev.type.startsWith('environment.')) environmentReviewCache.delete(ev.taskId);
     if (S.selected && ev.taskId === S.selected) {
       if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
@@ -8896,6 +8903,7 @@ function effectiveQuery(q, facets = ['run', 'subtask']) {
 // can't be deleted (no ✕). Keep the queries in step with the facets in src/domain/search.ts.
 // Views filter the list; grouping lives in the Group menu, so no view only groups.
 const BUILTIN_VIEWS = [
+  { id: 'builtin:drafts', name: 'Drafts', query: 'is:my-draft -is:archived' },
   { id: 'builtin:scheduled', name: 'Scheduled', query: 'is:scheduled -is:archived sort:nextRun-asc' },
   { id: 'builtin:series', name: 'Repeatable', query: 'is:series -is:archived' },
   { id: 'builtin:archived', name: 'Archived', query: 'is:archived' },
@@ -8910,6 +8918,7 @@ const BUILTIN_VIEWS = [
 const ACTIVE_VIEW_QUERY = '-is:archived';
 const ACTIVE_VIEW = '__active__'; // the chip for every task that isn't archived
 const FOR_ME_VIEW = '__for_me__'; // the default chip: what waits on you
+const DRAFTS_VIEW = 'builtin:drafts'; // beside it: your drafts, which ask nothing
 // The task store lists ready-made tasks, not the project's: the console answers
 // `is:store` itself (the rest of the query filters the store by its words).
 const STORE_VIEW = '__store__';
@@ -8944,10 +8953,12 @@ async function loadOrgViews(organizationId = S.organizationId) {
 // Every view chip of the list in its order — For me, Active, the built-ins, the
 // Task store, then the saved ones. Their position is their number: `v 1` … `v 9`.
 function listViewChips(tab = S.tab) {
+  const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
+    drafts,
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
-    ...BUILTIN_VIEWS,
+    ...builtins,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
     ...savedViews(tab).map((v) => ({ id: v.id, name: v.name, icon: v.icon, query: stringifyQuery(v.query || {}), saved: true })),
   ];
@@ -8962,9 +8973,11 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [DRAFTS_VIEW]: conceptText('drafts'), [STORE_VIEW]: conceptText('task-store') };
+  const drafts = S.draftCounts?.[listScope()];
   const chips = listViewChips().map((v, i) => {
-    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
+    const count = v.id === DRAFTS_VIEW && drafts ? ` <span class="view-count">${drafts}</span>` : '';
+    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${count}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
     return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
@@ -9106,7 +9119,8 @@ function tasksView() {
   const count = flat.length;
   const more = r && r.total > r.tasks.length ? r.total - r.tasks.length : 0;
   const canShowMore = more && r.tasks.length < LIST_MAX;
-  const notices = inboxNoticesHtml();
+  const noticeRows = inboxNoticeRows();
+  const notices = noticeRows.length > 0;
   const store = isStoreQuery(S.search);
   let body;
   // Rows sit on one surface, ruled between (`.task-list`): a list, not a stack of cards.
@@ -9125,7 +9139,9 @@ function tasksView() {
         return `<h2 class="task-group-heading">${esc(g.label)} <span class="task-group-count">${gt.length} task${gt.length === 1 ? '' : 's'}</span></h2>${gt.map((t) => row(t)).join('')}`;
       }).join(''));
   } else {
-    body = list(flat.map((t) => row(t)).join(''));
+    // A task's place in the order: how loudly it asks, and when (the server's sort keys).
+    const keyed = flat.map((t) => ({ urgency: urgencyRank(r?.urgency?.[t.id]), at: r?.updated?.[t.id] || 0, html: row(t) }));
+    body = list(withInboxNotices(keyed, noticeRows));
   }
   // Every empty list is one muted line; the query it ran is in the search box.
   const empty = S.searchFailed
@@ -9157,13 +9173,13 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}${noticeRows.length ? ` · ${noticeRows.length} notice${noticeRows.length === 1 ? '' : 's'}` : ''}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
       <div class="organizer-row">${viewsBar()}${queryToolbarHtml(S.search || '', 'q', trailing)}</div>
     </div>
-    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
+    ${notices && (store || groups) ? `<div class="task-list">${inboxNoticesHtml()}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
       ? `<button type="button" class="btn sm list-more" id="list-more"${S.searchPending ? ' disabled' : ''}>Show ${Math.min(more, LIST_PAGE)} more</button>` : ''}${storeRecsHtml()}`;
 }
 
@@ -9528,7 +9544,12 @@ function attentionChip(t) {
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
     : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
-  return statusHtml(label, 'human', { title, className: `attention ${kind}` });
+  return statusHtml(label, 'human', { title, className: `attention ${kind}` }) + rowUrgencyHtml(t);
+}
+// A row that asks loudly (high, critical) says so, as a notice does; quieter ones say nothing.
+function rowUrgencyHtml(t) {
+  const urgency = S.searchResult?.urgency?.[t.id];
+  return urgency && urgencyRank(urgency) >= urgencyRank('high') ? urgencyChip(urgency) : '';
 }
 // A row's project as a slug — `project` within an organization, `org/project`
 // on the bell's page, whose rows span every organization. A label, not a status:
@@ -16593,11 +16614,11 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
   if (!wrap || v.stage !== 'review') return;
   const isCurrent = beginAsyncElementRender(wrap);
   try {
-    const all = await loadResourceReview(v, force);
+    const [all, environment] = await Promise.all([loadResourceReview(v, force), loadEnvironmentReview(v, force)]);
     // Until its copies are compared (as it enters Review), none is known to have changed.
     const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
-    if (!items.length) {
+    if (!items.length && !environment) {
       wrap.classList.add('hidden');
       wrap.innerHTML = '';
       return;
@@ -16605,7 +16626,7 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
     const thread = wrap.closest?.('.ck-thread');
     const atBottom = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
     wrap.classList.remove('hidden');
-    wrap.innerHTML = `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
+    wrap.innerHTML = `${environment ? environmentReviewHtml(v, environment) : ''}${!items.length ? '' : `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
       if (item.candidate?.state === 'discarded')
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
@@ -16618,8 +16639,9 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
       return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>`}`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
+    if (environment) wireEnvironmentReview(v, environment, wrap);
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {
       const item = items.find((entry) => entry.resource.id === button.dataset.resourceId);
       const key = `${v.taskId}/${item.resource.id}`;
@@ -16683,6 +16705,57 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
       wireResourceReview(v, true);
     });
   }
+}
+// The environment change riding with a Review (wiki features/project-environment): its diff and runs, applied on
+// confirmation unless excluded. Read with the resources, and from the same cache's lifetime.
+const environmentReviewCache = new Map();
+function loadEnvironmentReview(v, force = false) {
+  const cached = environmentReviewCache.get(v.taskId);
+  if (!force && cached && cached.view.stage === v.stage && (cached.view === v || (v.updatedAt != null && cached.view.updatedAt === v.updatedAt))) return cached.promise;
+  const entry = { view: v };
+  entry.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes`)
+    .then((changes) => changes.filter((change) => change.via === 'review' && change.status === 'pending').at(-1) || null, () => null);
+  environmentReviewCache.set(v.taskId, entry);
+  return entry.promise;
+}
+function environmentReviewHtml(v, change) {
+  const fields = environmentChangeFields(change);
+  const [checked, why] = environmentCheckState(change);
+  const frozen = !!v.state?.applyingResources || !!change.confirmed;
+  return `<div class="resource-review-heading"><b>Environment</b> ${policyTip('Every new task’s computer is made with it. Applied on confirmation unless excluded, once its new commands pass their check.')}</div>
+    <div class="resource-review-list environment-review" data-environment-change="${esc(change.id)}"><div class="resource-review-row"><div class="resource-review-name"><b>${esc(fields)}</b><span class="task-sub environment-check environment-check-${esc(change.checkState)}"${why ? ` title="${esc(why)}"` : ''}>${esc(checked)}</span>${change.held ? `<span class="task-sub">${esc(change.held)}</span>` : ''}</div><div class="resource-review-controls"><span class="task-sub resource-selection-state">${change.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm environment-exclude" aria-pressed="${!!change.excluded}" ${frozen ? 'disabled' : ''}>${change.excluded ? 'Include' : 'Exclude'}</button></div></div>
+    <details class="environment-diff" open><summary>Changes</summary><div class="md">${renderMessageBody([change.why, change.diff].filter(Boolean).join('\n\n'))}</div></details></div>`;
+}
+// Its check, in a word or two, and why (a tooltip): tavya re-runs the Install and Boot commands it adds; Setup's check is its build.
+function environmentCheckState(change) {
+  const count = change.checks.length;
+  const commands = `${count} new command${count === 1 ? '' : 's'}`;
+  if (change.checkState === 'checking') return ['Checking…', `Re-running ${commands} in the task’s computer`];
+  if (change.checkState === 'failed') return ['✗ Check failed', change.checkNote || ''];
+  if (change.checkState === 'not-checked') return ['Not checked', change.checkNote || ''];
+  if (count) return [`✓ ${commands} checked`, ''];
+  return change.change.setup ? ['Setup: checked by its build', 'The image build applying it is its check'] : ['Removes commands only', ''];
+}
+// "Setup and Install in app": the fields a change names.
+function environmentChangeFields(change) {
+  const names = [...(change.change.setup ? ['Setup'] : []), ...Object.keys(change.change.install || {}).map((name) => `Install in ${name}`), ...(change.change.boot ? ['Boot'] : [])];
+  return names.length <= 1 ? names[0] || 'Environment' : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}
+function wireEnvironmentReview(v, change, wrap) {
+  const button = wrap.querySelector('.environment-exclude');
+  if (!button) return;
+  const key = `${v.taskId}/environment:${change.id}`;
+  button.addEventListener('click', async () => {
+    if (resourceChoiceWrites.has(key)) return;
+    const write = { excluded: !change.excluded };
+    button.disabled = true; button.textContent = 'Saving…';
+    write.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes/${encodeURIComponent(change.id)}/selection`, {
+      method: 'PUT', body: JSON.stringify({ excluded: write.excluded }),
+    }).finally(() => { resourceChoiceWrites.delete(key); environmentReviewCache.delete(v.taskId); });
+    resourceChoiceWrites.set(key, write);
+    try { await write.promise; } catch (error) { toast(error.message, true); }
+    wireResourceReview(v, true, wrap);
+  });
 }
 async function waitResourceChoices(taskId) {
   while ([...resourceChoiceWrites.keys()].some((key) => key.startsWith(`${taskId}/`))) {
@@ -20853,6 +20926,7 @@ const TODO_KINDS = {
   spend: ['$', 'Spending request'],
   'repository-access': ['⎇', 'GitHub access request'],
   relay: ['⌂', 'Browsing through your computer'],
+  environment: ['⚙', 'Environment change'],
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
@@ -21744,7 +21818,10 @@ function statusTabItemHtml(v, item, state) {
     // A question's answer is its Reply (below), like any item's.
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
-      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+      ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
+        // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
+        ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
+        : `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -25617,6 +25694,10 @@ function operationsHtml(m) {
     <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
   const d = (c, better) => insDelta(c.now, c.prev, days, better);
   const topCause = r.setupByCause.find((cause) => cause.now);
+  // Why agent turns restarted (metrics restartsByCause), in a tooltip's words.
+  const RESTART_CAUSE_WORDS = { deploy: 'tavya updates', restart: 'tavya restarts', 'failure:tools': 'tools didn’t start',
+    'failure:auth': 'sign-in refused', 'failure:sandbox': 'computer failed', 'failure:other': 'other failures',
+    'failure:unknown': 'failures (kind not recorded)', unknown: 'not recorded' };
   const CAUSE_SHORT = { credit: 'out of credit', capacity: 'no computer free', disk: 'disk full', clone: 'clone failed', branch: 'branch missing',
     restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
   const failures = ci.failures;
@@ -25628,7 +25709,8 @@ function operationsHtml(m) {
       t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
     tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
       t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
-    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert',
+    tile('Restarts', `Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert${
+      (r.restartsByCause || []).some((c) => c.now) ? `. Why: ${r.restartsByCause.filter((c) => c.now).map((c) => `${insNum(c.now)} ${RESTART_CAUSE_WORDS[c.cause] || c.cause}`).join(', ')}` : ''}`,
       pct(r.restartRate.now), d(r.restartRate, 'down'),
       `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns${r.deployRestarts?.now ? `, ${insNum(r.deployRestarts.now)} at deploys` : ''}`,
       series(m.daily.series.restarts)),
@@ -30246,6 +30328,8 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// What an Install field is for, on its ⓘ: tavya does not run these itself (wiki features/project-environment).
+const INSTALL_TIP = 'Your agents run these before building or testing; ready images run them ahead.';
 // The Environment card's recipe as its fields show it.
 function environmentRecipe(box) {
   const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
@@ -30286,7 +30370,7 @@ async function hydrateProjectEnvironment(proj) {
       <div class="project-form-grid">
         <label class="form-row wide"><span>Base image <small>(optional)</small></span><input id="environment-image" list="environment-image-options" value="${esc(spec?.image || '')}" placeholder="Use provider default"></label>
         <div class="form-row wide"><span><label for="environment-setup">Setup commands</label> ${policyTip('Baked into builds, before any repository is checked out.')}</span><textarea id="environment-setup" rows="3" placeholder="sudo apt-get install -y postgresql-client">${esc((spec?.setup || []).join('\n'))}</textarea></div>
-        ${installRepos.map((name) => `<label class="form-row wide"><span>Install in ${esc(name)}</span><textarea data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></label>`).join('')}
+        ${installRepos.map((name, index) => `<div class="form-row wide"><span><label for="environment-install-${index}">Install in ${esc(name)}</label> ${policyTip(INSTALL_TIP)}</span><textarea id="environment-install-${index}" data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></div>`).join('')}
         <div class="form-row wide"><span><label for="environment-boot">Boot commands</label> ${policyTip('Run as each task starts.')}</span><textarea id="environment-boot" rows="3" placeholder="npm run db:migrate&#10;python manage.py migrate&#10;uv run python manage.py migrate">${esc((spec?.boot || []).join('\n'))}</textarea></div>
         <label class="switch form-row wide"><input id="environment-docker" type="checkbox" ${spec?.includeDocker ? 'checked' : ''}><span><b>Include Docker ${policyTip('Needed when per-task services run as containers.')}</b></span></label>
       </div>
@@ -33450,6 +33534,8 @@ async function hydratePersonalApps(card) {
 // every agent in them, the sites agents may use and what they did there.
 const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
   type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
+// "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
+const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
 const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'] };
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
@@ -33485,7 +33571,7 @@ async function hydratePersonalBrowser(card) {
     const task = entry.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: entry.taskId, num: entry.taskNum }))}" data-spa>#${esc(entry.taskNum)}</a>` : `#${esc(entry.taskNum ?? '?')}`;
     const [chip, tone] = BROWSER_OUTCOME_CHIP[entry.outcome] || [];
     return `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(entry.ts).toLocaleString())}">${esc(fmtAgo(entry.ts))}</time>${task}
-      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
+      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.target ? ` “${esc(entry.target)}”` : ''}${entry.site ? `${entry.target || !BROWSER_SITE_OBJECT.has(entry.action) ? ' on' : ''} <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
@@ -34892,8 +34978,11 @@ function markInboxItemReadLocally(item) {
   updateBell();
 }
 // Routine updates (outcomes of tasks you follow) never count toward the badge.
+// It counts what the Inbox lists unread: a row per task (however many of its
+// asks are new) and per notice, so the number matches the rows marked new.
 function inboxUnreadCount() {
-  return (S.inbox || []).filter((item) => item.unread && item.kind !== 'update').length;
+  return new Set((S.inbox || []).filter((item) => item.unread && item.kind !== 'update')
+    .map((item) => isInboxNotice(item) ? `notice:${item.id}` : item.taskId)).size;
 }
 function taskHasUnreadAsk(taskId) {
   return (S.inbox || []).some((item) => item.unread && item.kind !== 'update' && item.taskId === taskId);
@@ -34968,32 +35057,56 @@ function inboxTitle(item, fallback = item.kind) {
 // Every priority is explicit; color and bars make the urgent levels scannable.
 function urgencyChip(urgency) {
   const level = URGENCY_LEVELS[urgencyRank(urgency)];
-  return `<span class="urgency-chip ${level}" aria-label="${level} urgency"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
+  return `<span class="urgency-chip ${level}" aria-label="${level} urgency" title="${esc(conceptText('urgency'))}"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
 }
 
 // Asks that are not a task's — a sign-in to renew, storage over its limit, an
 // Avatar or resource to approve — head the bell's For me list.
+// A notice is about something other than a task: it has a `subject` (sign-ins,
+// service limits, credits…) and a made-up `taskId` (`credential:…`,
+// `service-limit:…`), or no task at all. The page lists every one the bell counts.
+function isInboxNotice(item) {
+  return item.kind !== 'update' && (!!item.subject || !item.taskId) && (item.actionable || item.unread);
+}
 function inboxNotices() {
-  return (S.inbox || []).filter((item) => item.actionable && item.kind !== 'update' && !item.taskId && !item.task)
+  return (S.inbox || []).filter(isInboxNotice)
     .sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency) || b.createdAt - a.createdAt);
 }
 function inboxNoticesHtml() {
-  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return '';
-  return inboxNotices().map((item) => {
-    const projectId = item.subject?.projectId;
-    const organization = organizationById(item.organizationId);
-    const where = (projectId && projectLabel({ projectId }))
-      || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
-    return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
-      ${statusHtml('', 'human', { className: 'task-lead' })}
-      <div class="task-main">
-        <div class="task-title">${esc(inboxTitle(item))}</div>
-        <div class="task-sub">${where}</div>
-      </div>
-      <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
-      <div class="task-right">${urgencyChip(item.urgency)}</div>
-    </div>`;
-  }).join('');
+  return inboxNoticeRows().map((row) => row.html).join('');
+}
+// Each notice's row, with where it sorts among the tasks: by urgency, then time.
+function inboxNoticeRows() {
+  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return [];
+  return inboxNotices().map((item) => ({ urgency: urgencyRank(item.urgency), at: item.createdAt || 0, html: inboxNoticeHtml(item) }));
+}
+function inboxNoticeHtml(item) {
+  const projectId = item.subject?.projectId;
+  const organization = organizationById(item.organizationId);
+  const where = (projectId && projectLabel({ projectId }))
+    || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
+  return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
+    ${statusHtml('', 'human', { className: 'task-lead' })}
+    <div class="task-main">
+      <div class="task-title">${esc(inboxTitle(item))}</div>
+      <div class="task-sub">${where}</div>
+    </div>
+    <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
+    <div class="task-right">${urgencyChip(item.urgency)}</div>
+  </div>`;
+}
+// One list, most urgent first, then newest (the server's `for:` order): the
+// notices go between the task rows where their urgency and time put them.
+function withInboxNotices(rows, notices) {
+  if (!notices.length) return rows.map((row) => row.html).join('');
+  const out = [];
+  let next = 0;
+  for (const row of rows) {
+    while (next < notices.length && (notices[next].urgency > row.urgency
+      || (notices[next].urgency === row.urgency && notices[next].at >= row.at))) out.push(notices[next++].html);
+    out.push(row.html);
+  }
+  return [...out, ...notices.slice(next).map((notice) => notice.html)].join('');
 }
 // A notice links to what it is about, so it opens in a new tab too (and still
 // counts as read); a plain click marks it read and navigates in place.
@@ -36119,15 +36232,41 @@ async function appSignIn() {
   if (keepsToken && answer.deviceToken) await signIn.saveDeviceToken({ token: answer.deviceToken }).catch(() => {});
   return boot();
 }
+// Who answered a push: the push service as people know it (the push log, wiki features/push-and-voice § Push log).
+function pushServiceName(service) {
+  const host = String(service || '');
+  if (host === 'Firebase' || /(^|\.)(googleapis|google)\.com$/.test(host)) return 'Google';
+  if (/(^|\.)push\.apple\.com$/.test(host)) return 'Apple';
+  if (/(^|\.)push\.services\.mozilla\.com$/.test(host)) return 'Mozilla';
+  if (/(^|\.)notify\.windows\.com$/.test(host)) return 'Microsoft';
+  return host === 'desktop app' ? 'the app' : host || 'the push service';
+}
+// What became of a push, in a few words: "taken by Google", "refused (403)".
+function pushOutcomeText(send) {
+  const by = pushServiceName(send.service);
+  if (send.outcome === 'accepted') return send.service === 'desktop app' ? 'shown by the app' : `taken by ${by}`;
+  if (send.outcome === 'gone') return `${by} no longer knows it`;
+  if (send.outcome === 'skipped') return 'app not running';
+  return `${send.outcome === 'refused' ? 'refused' : 'failed'}${send.status ? ` (${send.status})` : ''}`;
+}
+// A device's last push: when, and what its push service did with it; the tooltip says what "taken" means.
+function pushLastSendHtml(device) {
+  const send = device.lastSend;
+  if (!send) return device.lastPushedAt ? `Last alert ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`;
+  const tip = send.outcome === 'accepted' && send.service !== 'desktop app'
+    ? `${pushServiceName(send.service)} took the alert for this device. If it didn’t show, check the device’s notification settings for ${siteName()} and its browser.`
+    : send.detail || pushOutcomeText(send);
+  return `<span class="push-last-send${send.outcome === 'accepted' ? '' : ' warn'}" title="${esc(tip)}">${send.test ? 'Test alert' : 'Last alert'} ${esc(fmtAgo(send.at))} · ${esc(pushOutcomeText(send))}</span>`;
+}
 function pushDevicesHtml(devices, current, blocked = false) {
   const others = devices.filter((device) => device.id !== current?.id);
   return `<div class="setting-row" id="push-device-row">
       <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
-      <span class="setting-value"></span>
+      <span class="setting-value setting-muted">${current?.lastSend ? pushLastSendHtml(current) : ''}</span>
       <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
-      <span class="setting-value setting-muted">${device.lastPushedAt ? `Last push ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`}</span>
+      <span class="setting-value setting-muted">${pushLastSendHtml(device)}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop push to ${esc(device.label || 'this device')}" title="Stop push to ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
     </div>`).join('')}`;
 }
@@ -36194,9 +36333,17 @@ function setNotifyPref(level, behaviour, on) {
 }
 // Announce new asks and priority increases after the first list; opening the
 // app must never replay the backlog as a burst of notifications.
+// A row seen before arrives again when it got louder, or was asked anew (a newer
+// createdAt: #1494's second SMS code, as critical as the first, showed nothing).
 function inboxArrivals(previous, items) {
-  return previous ? items.filter((item) => item.unread && (!previous.has(item.id)
-    || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
+  return previous ? items.filter((item) => {
+    if (!item.unread) return false;
+    if (!previous.has(item.id)) return true;
+    const seen = previous instanceof Map ? previous.get(item.id) : undefined;
+    if (seen === undefined) return false;
+    return typeof seen === 'number' ? urgencyRank(item.urgency) > seen
+      : urgencyRank(item.urgency) > seen.rank || Number(item.createdAt || 0) > seen.at;
+  }) : [];
 }
 // `here`: asks about the task on screen (read as they arrived): no system popup
 // over the page they are on (the in-app alert shows in its place), and their
@@ -36907,7 +37054,7 @@ function notificationsCard() {
         <span class="urgency-chip ${level}">${level.charAt(0).toUpperCase() + level.slice(1)}</span>
         ${behaviours.map((behaviour) => { const server = SERVER_BEHAVIOURS.includes(behaviour.key); return `<span><input type="checkbox" data-notify="${level}:${behaviour.key}"
           aria-label="${behaviour.label} for ${level} urgency" ${behaviour.key === 'email' && !emailReady ? `title="${esc(headTip.email)}"` : ''} ${(server ? serverValue(behaviour.key, level) : prefs[level][behaviour.key]) ? 'checked' : ''} ${server && (behaviour.key === 'email' && !emailReady || S.deliveryPreferences?.organizationId !== S.organizationId) ? 'disabled' : ''}/></span>`; }).join('')}
-        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification">Test</button></span>
+        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification here, and to your devices if Push is on">Test</button></span>
       </div>`).join('')}
     </div>
     <div class="setting-rows ruled">
@@ -36971,17 +37118,30 @@ function wireNotificationsCard() {
     if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
       Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
-  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', () => {
+  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', async () => {
     const level = button.dataset.notifyTest;
     const behaviour = notifyPrefs()[level];
     if (behaviour.visual) showVisualNotification({ id: `test-${level}`, urgency: level, kind: 'escalated', task: { title: `Test ${level} notification` } });
     if (behaviour.sound) playNotificationSound(level);
     const shown = behaviour.notify && showSystemNotification({ id: `test-${level}`, urgency: level,
       kind: 'escalated', task: { title: `Test ${level} notification` } });
-    toast(behaviour.notify && !shown
-      ? 'Allow notifications in this browser to see the popup.'
-      : behaviour.notify || behaviour.sound || behaviour.visual ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
-    behaviour.notify && !shown);
+    // Pushed at this level: every device of theirs rings too, and says what its push service did
+    // (#1494: FCM took two alerts that neither device showed). Its popup here replaces the one above (same tag).
+    let sent = [];
+    if ($('#main').querySelector(`[data-notify="${level}:push"]`)?.checked) {
+      button.disabled = true;
+      try { sent = (await api('/api/user/push-test', { method: 'POST', body: JSON.stringify({ urgency: level }) })).sent; }
+      catch (error) { if (error.status !== 409) return toast(error.message, true); }
+      finally { button.disabled = false; }
+      wirePushDevices().catch(() => {});
+    }
+    const failed = sent.filter((send) => send.outcome !== 'accepted');
+    const here = behaviour.notify || behaviour.sound || behaviour.visual;
+    toast(failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.`
+      : behaviour.notify && !shown && !sent.length ? 'Allow notifications in this browser to see the popup.'
+      : sent.length ? `Sent a ${level} notification${here ? ' here and' : ''} to ${sent.length} device${sent.length === 1 ? '' : 's'}.`
+      : here ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
+    failed.length > 0 || (behaviour.notify && !shown && !sent.length));
   }));
   $('#notify-permission')?.addEventListener('click', async () => {
     try { await Notification.requestPermission(); } catch {}
@@ -40112,7 +40272,7 @@ function newProject(options) {
   const renderInstall = () => {
     const typed = Object.fromEntries([...host.querySelectorAll('[data-install]')].map((field) => [field.dataset.install, field.value]));
     const names = [...new Set(projectRepositories().map(repositoryCheckoutName))];
-    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
+    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)} ${policyTip(INSTALL_TIP)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
   };
   const renderGit = () => {
     const box = $in('.np-git');

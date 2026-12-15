@@ -865,7 +865,7 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
   .inbox-row .task-right { justify-content:flex-end; gap:10px; }
 }
 .priority-bars { letter-spacing:1px; }
-.inbox-row .urgency-chip { white-space:nowrap; }
+.inbox-row .urgency-chip, .task-state .urgency-chip { white-space:nowrap; flex:none; }
 /* Priority uses labels and bars, so color is never the only cue. */
 .urgency-chip {
   display:inline-block; padding:1px 7px; border-radius:999px;
@@ -3968,6 +3968,7 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
+.push-last-send.warn { color: var(--danger); }
 .attach-file-button:focus,
 .attach-file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
 /* The prompt's clean bottom row: the "wiki context" field — no border, just a
@@ -4119,6 +4120,8 @@ html[data-theme="dark"] .github-signin-btn:active,
 .view-chip.add { color: var(--ink-3); border-style: dashed; font-family: inherit; background: none; }
 .view-chip.builtin { border-style: dotted; }
 .view-chip.builtin.active { border-style: solid; }
+.view-count { font-size: var(--fs-10); font-weight: 600; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.view-chip.active .view-count { color: inherit; }
 .view-x { opacity: 0; font-size: var(--fs-10); color: var(--ink-3); cursor: pointer; margin-left: -1px; transition: opacity .1s; }
 .view-chip:hover .view-x { opacity: .65; }
 .view-x:hover { opacity: 1; color: var(--danger); }
@@ -6420,3 +6423,9 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .ab-topup { display: flex; gap: 6px; margin-top: 8px; }
 .ab-topup-amount { flex: 1; min-width: 0; }
 .authz-member-row > .ab-slot { margin-top: 9px; }
+
+/* An environment change riding with a Review (wiki features/project-environment): its row, then its diff. */
+.environment-diff { padding:4px 0 8px; border-bottom:1px solid var(--line); }
+.environment-diff > summary { cursor:pointer; font-size:var(--fs-12); color:var(--ink-3); }
+.environment-diff .md pre { margin:6px 0; font-size:var(--fs-12); }
+.environment-check-failed { color:var(--danger-ink); }

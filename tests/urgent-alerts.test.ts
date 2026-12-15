@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
-import { reachLine, ringHeld, RING_INTERVAL_MS, unreachableNote, type AlertReach } from '../src/domain/alert-reach.js';
+import { askFirstLine, askReachNotice, ASK_LINE_MAX, askRingKey, reachLine, ringTime, RING_FLOOR_MS, RING_INTERVAL_MS, unreachableNote, type AlertReach } from '../src/domain/alert-reach.js';
 
 /**
  * #1456 (2026-12-14): an agent asked its owner twice at urgency "critical"
@@ -44,18 +44,22 @@ async function fixture(open: StoreBackend['open']) {
       messages: [], actions: [], state: {}, updatedAt: at() } as any, undefined, undefined, undefined, { lifecycleEvent: false });
     await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: at(), payload: { stage: 'do', status: 'active', waitingFor: null } });
   };
-  const escalate = (urgency: string) => store.appendEvent({ taskId: task.id, type: 'task.escalated', ts: at(),
-    payload: { audience: ['@creator'], detail: 'Open g.co/verify on your phone', urgency } });
-  const mention = (urgency: string) => store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: at(),
-    payload: { recipients: ['@creator'], by: 'do', text: 'Fresh link', urgency } });
+  const escalate = (urgency: string, detail = 'Open g.co/verify on your phone', ask?: string) => store.appendEvent({ taskId: task.id,
+    type: 'task.escalated', ts: at(), payload: { audience: ['@creator'], detail, urgency, ...(ask ? { ask } : {}) } });
+  const mention = (urgency: string, text = 'Fresh link') => store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: at(),
+    payload: { recipients: ['@creator'], by: 'do', text, urgency } });
   const inbox = () => store.listInbox('owner', organization.id);
   const channels = async (inboxId: string, state = 'pending') => ((await store.db.prepare(
     'SELECT channel FROM delivery_outbox WHERE inboxId=? AND state=? ORDER BY channel').all(inboxId, state)) as Array<{ channel: string }>)
     .map((row) => row.channel);
+  // When each pending ring goes, from now (0: at once).
+  const rings = async (inboxId: string) => Object.fromEntries(((await store.db.prepare(
+    "SELECT channel, nextAt FROM delivery_outbox WHERE inboxId=? AND state='pending' AND channel<>'browser'").all(inboxId)) as Array<{ channel: string; nextAt: number | string }>)
+    .map((row) => [row.channel, Number(row.nextAt) - now]));
   const deliverAll = async () => { for (let claim = await store.claimDelivery(); claim; claim = await store.claimDelivery()) await store.completeDelivery(claim.id); };
   const addDevice = () => store.savePushSubscription('owner', { endpoint: 'https://fcm.googleapis.com/fcm/send/phone',
     keys: { p256dh: 'p256dh', auth: 'auth' }, label: 'Chrome on Android' });
-  return { store, organization, project, task, humanWait, resume, escalate, mention, inbox, channels, deliverAll, addDevice, advance, at };
+  return { store, organization, project, task, humanWait, resume, escalate, mention, inbox, channels, rings, deliverAll, addDevice, advance, at };
 }
 
 describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) => {
@@ -72,11 +76,13 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
     const [raised] = await f.inbox();
     expect(raised).toMatchObject({ id: listed!.id, urgency: 'critical' });
     expect(await f.channels(raised!.id)).toEqual(['browser', 'push']);
-    // A restatement that is no louder is not a new notification.
+    // The lifecycle tick restating it is no new notification…
     await f.deliverAll();
     await f.humanWait();
-    await f.escalate('critical');
     expect(await f.channels(raised!.id)).toEqual([]);
+    // …but the agent asking again is: it rings once the same ask's hold ends (#1494).
+    await f.escalate('critical');
+    expect(await f.rings(raised!.id)).toEqual({ push: RING_INTERVAL_MS });
   });
 
   it('alerts again for a second urgent message, and for a louder mention while another ask is open', async () => {
@@ -150,32 +156,32 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
   });
 });
 
-describe.each(storeBackends)('repeated rings are capped per person per task ($name)', ({ open }) => {
-  it('rings a repeated ask at most once in 5 minutes, while its inbox row still updates', async () => {
+describe.each(storeBackends)('repeated rings are spaced per person per task, never dropped ($name)', ({ open }) => {
+  it('rings the same ask again at most once in 5 minutes; a restatement inside waits for the hold to end', async () => {
     const f = await fixture(open);
     await f.addDevice();
     await f.mention('high');
     const [row] = await f.inbox();
-    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+    expect(await f.rings(row!.id)).toEqual({ push: 0 });
     await f.deliverAll();
-    // Asked again 4 minutes later: the bell and For me show it as new, no device rings.
+    // Asked again 4 minutes later: the bell and For me show it as new at once; the device rings 1 minute later.
     f.advance(4 * 60_000);
     await f.mention('high');
     const [again] = await f.inbox();
     expect(again).toMatchObject({ id: row!.id, unread: true, urgency: 'high' });
-    expect(await f.channels(row!.id)).toEqual(['browser']);
-    // Quieter inside the window: held too.
-    await f.deliverAll();
-    await f.mention('normal');
-    expect(await f.channels(row!.id)).toEqual(['browser']);
-    // 5 minutes after the ring: it rings again.
-    await f.deliverAll();
-    f.advance(60_000);
-    await f.mention('high');
     expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+    expect(await f.rings(row!.id)).toEqual({ push: 60_000 });
+    // Said once more while that ring waits: still one ring, at the same time.
+    f.advance(30_000);
+    await f.mention('high');
+    expect(await f.rings(row!.id)).toEqual({ push: 30_000 });
+    // The hold ends: it is sent (claimDelivery takes what is due).
+    await f.deliverAll();
+    expect(await f.rings(row!.id)).toEqual({});
+    expect(await f.channels(row!.id, 'delivered')).toEqual(['browser', 'push']);
   });
 
-  it('always rings an ask that got more urgent, and restarts the window from it', async () => {
+  it('always rings an ask that got more urgent at once, and restarts the window from it', async () => {
     const f = await fixture(open);
     await f.addDevice();
     await f.mention('high');
@@ -183,25 +189,73 @@ describe.each(storeBackends)('repeated rings are capped per person per task ($na
     await f.deliverAll();
     f.advance(60_000);
     await f.mention('critical');
-    expect(await f.channels(row!.id)).toEqual(['browser', 'push']);
+    expect(await f.rings(row!.id)).toEqual({ push: 0 });
     await f.deliverAll();
     f.advance(4 * 60_000); // 5 min after the first ring, 4 after the louder one
     await f.mention('critical');
-    expect(await f.channels(row!.id)).toEqual(['browser']);
+    expect(await f.rings(row!.id)).toEqual({ push: 60_000 });
   });
 
-  it('drops a different ask on the same task at the same urgency inside the window (its row still appears)', async () => {
+  it('rings a different ask on the same task a minute after the last ring at the latest (#1494: a new SMS code rang nothing)', async () => {
     const f = await fixture(open);
     await f.addDevice();
-    await f.mention('critical');
+    await f.humanWait();
+    await f.escalate('critical', 'Google texted a code: reply with it');
+    const [row] = await f.inbox();
+    expect(await f.rings(row!.id)).toEqual({ push: 0 });
     await f.deliverAll();
-    // A new ask (escalate_to_human) supersedes the mention with a row of its own, 2 minutes later.
+    // 30 s later, another ask: new and unread at once, its ring 30 s later (a minute after the last).
+    f.advance(30_000);
+    await f.store.markInbox('owner', row!.id, false); // read on arrival (the task on screen)
+    await f.escalate('critical', 'Google has just sent a new 6-digit code');
+    const [next] = await f.inbox();
+    expect(next).toMatchObject({ id: row!.id, kind: 'escalated', urgency: 'critical', unread: true });
+    expect(await f.rings(row!.id)).toEqual({ push: RING_FLOOR_MS - 30_000 });
+    await f.deliverAll();
+    // 2 minutes on, a third: at once.
     f.advance(2 * 60_000);
+    await f.escalate('critical', 'Still waiting for the code');
+    expect(await f.rings(row!.id)).toEqual({ push: 0 });
+  });
+
+  it('counts a reworded copy that replaces an ask as the same ask (its key)', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
     await f.humanWait();
     await f.escalate('critical');
-    const rows = await f.inbox();
-    expect(rows).toEqual([expect.objectContaining({ kind: 'escalated', urgency: 'critical', unread: true })]);
-    expect(await f.channels(rows[0]!.id)).toEqual(['browser']);
+    const [row] = await f.inbox();
+    await f.deliverAll();
+    f.advance(2 * 60_000);
+    await f.escalate('critical', 'Open g.co/verify on your phone (reworded)', askRingKey('Open g.co/verify on your phone'));
+    expect(await f.rings(row!.id)).toEqual({ push: RING_INTERVAL_MS - 2 * 60_000 });
+  });
+
+  it('drops a held ring with its ask: answered before the hold ends, nothing rings', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.humanWait();
+    await f.escalate('critical');
+    const [row] = await f.inbox();
+    await f.deliverAll();
+    f.advance(60_000);
+    await f.escalate('critical');
+    expect(await f.rings(row!.id)).toEqual({ push: RING_INTERVAL_MS - 60_000 });
+    await f.resume();
+    expect(await f.inbox()).toEqual([]);
+    expect(await f.rings(row!.id)).toEqual({});
+  });
+
+  it('tells the asking agent when its ring waits', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await f.humanWait();
+    await f.escalate('critical');
+    await f.deliverAll();
+    f.advance(60_000);
+    await f.escalate('critical');
+    const reach = await f.store.alertReach('owner', f.organization.id, 'critical', f.task.id, f.at());
+    expect(reach.heldUntil).toBe(f.at() + RING_INTERVAL_MS - 60_000);
+    expect(reachLine(reach)).toMatch(/push to 1 device at \d\d:\d\d UTC \(they were rung about this task a moment ago\)$/);
   });
 
   it('caps per task: an ask on another task rings at once', async () => {
@@ -256,6 +310,38 @@ describe.each(storeBackends)('repeated rings are capped per person per task ($na
   });
 });
 
+describe.each(storeBackends)('what a ring says: the ask, never its form or secrets (#1494, $name)', ({ open }) => {
+  it("lists and pushes an escalation's first line, scrubbed, at most 120 characters", async () => {
+    const f = await fixture(open);
+    await f.humanWait();
+    const sms = '```form\n{"title": "Google SMS code", "fields": [{"name": "code", "label": "Code", "default": "482913"}]}\n```';
+    await f.escalate('critical', `**Google has just texted** a code; the token ghp_abcdefghijklmnopqrstuvwxyz0123456789 is set.\n\n${sms}`);
+    const [row] = await f.inbox();
+    const said = (await f.store.inboxAsks([row!])).get(row!.id)!;
+    expect(said).toBe('Google has just texted a code; the token [redacted] is set.');
+    const g = await fixture(open);
+    await g.mention('high', `${'word '.repeat(60)}\nsecond line`);
+    const [mentioned] = await g.inbox();
+    const line = (await g.store.inboxAsks([mentioned!])).get(mentioned!.id)!;
+    expect([...line].length).toBeLessThanOrEqual(ASK_LINE_MAX);
+    expect(line).toMatch(/^word word .*…$/);
+  });
+});
+
+describe('an ask in a line (askFirstLine)', () => {
+  it('keeps the first line of prose: no form, code, markdown marks or links', () => {
+    expect(askFirstLine('```form\n{"fields": []}\n```\n\n## Need the code\nmore')).toBe('Need the code');
+    expect(askFirstLine('> **Open** [g.co/verify](https://g.co/verify) on `your phone`')).toBe('Open g.co/verify on your phone');
+    expect(askFirstLine('Pick one\n```form\n{"fields": [{"name": "a", "default": "secret"}]}')).toBe('Pick one');
+    expect(askFirstLine('```form\n{"fields": [{"name": "a", "default": "secret"}]}')).toBe('');
+    expect(askFirstLine('x'.repeat(200))).toBe(`${'x'.repeat(ASK_LINE_MAX - 1)}…`);
+  });
+  it('tells the asking agent, on its next turn, whom its question reached', () => {
+    expect(askReachNotice(Date.UTC(2026, 11, 15, 20, 50, 24), ['Abhimanyu: push to 2 devices']))
+      .toBe('Your question at 20:50 UTC reached Abhimanyu: push to 2 devices.');
+  });
+});
+
 describe.each(storeBackends)('push devices leave an audit trail ($name)', ({ open }) => {
   const trail = async (store: Awaited<ReturnType<StoreBackend['open']>>) => ((await store.db.prepare(
     "SELECT principalId, action, scopeKey, detail FROM audit_log WHERE action LIKE 'push-device.%' ORDER BY seq").all()) as Array<Record<string, string>>)
@@ -284,13 +370,19 @@ describe.each(storeBackends)('push devices leave an audit trail ($name)', ({ ope
   });
 });
 
-describe('the ring cap rule', () => {
-  it('holds a ring no louder than the last one inside the window', () => {
-    expect(ringHeld(undefined, 3, 0)).toBe(false);
-    expect(ringHeld({ at: 0, urgency: 2 }, 2, RING_INTERVAL_MS - 1)).toBe(true);
-    expect(ringHeld({ at: 0, urgency: 2 }, 1, RING_INTERVAL_MS - 1)).toBe(true);
-    expect(ringHeld({ at: 0, urgency: 2 }, 3, 1)).toBe(false);
-    expect(ringHeld({ at: 0, urgency: 2 }, 2, RING_INTERVAL_MS)).toBe(false);
+describe('when a ring goes (ringTime)', () => {
+  it('rings louder at once, the same ask 5 minutes after the last ring, another ask a minute after it', () => {
+    expect(ringTime(undefined, 3, 10)).toBe(10);
+    expect(ringTime({ at: 0, urgency: 2, ask: 'a' }, 3, 1, 'a')).toBe(1);
+    expect(ringTime({ at: 0, urgency: 2, ask: 'a' }, 2, 1, 'a')).toBe(RING_INTERVAL_MS);
+    expect(ringTime({ at: 0, urgency: 3, ask: 'a' }, 2, 1, 'a')).toBe(RING_INTERVAL_MS);
+    expect(ringTime({ at: 0, urgency: 2, ask: 'a' }, 2, 1, 'b')).toBe(RING_FLOOR_MS);
+    expect(ringTime({ at: 0, urgency: 2, ask: 'a' }, 2, RING_INTERVAL_MS + 5, 'a')).toBe(RING_INTERVAL_MS + 5);
+    expect(ringTime({ at: 0, urgency: 2 }, 2, 1)).toBe(RING_INTERVAL_MS);
+  });
+  it('keys an ask by its words, whitespace aside', () => {
+    expect(askRingKey('Reply with  the\ncode')).toBe(askRingKey('Reply with the code'));
+    expect(askRingKey('Reply with the code')).not.toBe(askRingKey('Reply with the new code'));
   });
 });
 

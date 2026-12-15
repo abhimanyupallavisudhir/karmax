@@ -34,9 +34,11 @@ async function seed(now = NOW) {
   const event = (taskId: string, type: string, payload: Record<string, unknown>, ts: number) => store.appendEvent({ taskId, type, ts, payload });
   const view = (taskId: string, view: Record<string, unknown>, ts: number) => event(taskId, 'view.updated', {
     stage: 'do', status: 'active', waitingFor: null, waitingDetail: null, ...view }, ts);
-  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5', restartCause: string | null = null) => store.db.prepare(`INSERT INTO usage_admissions
-    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?, ?)`)
-    .run(id, organization.id, projectId, taskId, model, createdAt, restartCause);
+  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5', restartCause: string | null = null,
+    restartFailure: string | null = null) => store.db.prepare(`INSERT INTO usage_admissions
+    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt, restartCause, restartFailure)
+    VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?, ?, ?)`)
+    .run(id, organization.id, projectId, taskId, model, createdAt, restartCause, restartFailure);
   const usage = (row: { id: string; projectId: string; taskId?: string; kind: string; provider: string; costMicros?: number; quantity?: number;
     metadata?: Record<string, unknown>; startedAt: number; endedAt?: number }) => store.db.prepare(`INSERT INTO usage_events
     (id, organizationId, projectId, taskId, worldId, provider, kind, quantity, unit, costMicros, startedAt, endedAt, metadata, fundingSource, costClassification)
@@ -393,6 +395,41 @@ for (const name of BACKENDS) {
         .find((finding) => finding.rule === 'restarts')!;
       expect(after.firing).toBe(true);
       expect(after.summary).toContain('Since the deploy at 2026-12-03 04:00 UTC: 6 restarted of 32 turn attempts');
+      await f.store.close();
+    });
+
+    // Incident restarts:organization:1797367439227 (2026-12-15): 8 restarts, all "failure", and only the tasks'
+    // histories told a revoked login from a sandbox E2B could not place or a browser port another process held.
+    it('splits the restarts by why they ran, the ones recorded before the kinds as unknown', async () => {
+      backend = name;
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Work');
+      // The week before: two restarts with no cause recorded, one failure before its kind was kept.
+      await f.admission('a:attempt:2', t.id, f.web.id, NOW - 10 * DAY);
+      await f.admission('b:attempt:2', t.id, f.web.id, NOW - 9 * DAY);
+      await f.admission('c:attempt:2', t.id, f.web.id, NOW - 9 * DAY, undefined, 'failure');
+      // This week, shaped like 2026-12-15: seven tool failures, one revoked login, one placement, one deploy.
+      for (let i = 0; i < 7; i++) await f.admission(`tools${i}:attempt:${i + 2}`, t.id, f.web.id, NOW - 5 * HOUR + i * 5 * MIN, undefined, 'failure', 'tools');
+      await f.admission('auth:attempt:2', t.id, f.web.id, NOW - 6 * HOUR, undefined, 'failure', 'auth');
+      await f.admission('box:attempt:2', t.id, f.web.id, NOW - 6 * HOUR, undefined, 'failure', 'sandbox');
+      await f.admission('dep:attempt:2', t.id, f.web.id, NOW - 7 * HOUR, undefined, 'deploy');
+      // A first attempt is no restart, whatever it says.
+      await f.admission('first', t.id, f.web.id, NOW - 7 * HOUR, undefined, 'failure', 'auth');
+      await f.ledger.project();
+      const report = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      expect(report.reliability.restarts).toMatchObject({ now: 10, prev: 3 });
+      expect(report.reliability.restartsByCause).toEqual([
+        { cause: 'failure:tools', now: 7, prev: 0 },
+        { cause: 'deploy', now: 1, prev: 0 },
+        { cause: 'failure:auth', now: 1, prev: 0 },
+        { cause: 'failure:sandbox', now: 1, prev: 0 },
+        { cause: 'unknown', now: 0, prev: 2 },
+        { cause: 'failure:unknown', now: 0, prev: 1 },
+      ]);
+      // Projecting again counts nothing twice.
+      await f.ledger.project();
+      expect((await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 })).reliability.restartsByCause)
+        .toEqual(report.reliability.restartsByCause);
       await f.store.close();
     });
 

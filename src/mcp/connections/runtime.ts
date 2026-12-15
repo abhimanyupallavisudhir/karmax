@@ -6,7 +6,7 @@ import type { World } from '../../world/types.js';
 import type { AgentMcpServer } from '../../contrib/manifests.js';
 import { isRemoteAgentWorld, ensureRemoteNode, ensureRemoteBrowser } from '../../agent/remote-process.js';
 import { mcpServerMap } from '../../autonomy/config-homes.js';
-import { AgentToolsUnavailable } from '../../agent/limits.js';
+import { AgentToolBlocked, AgentToolsUnavailable } from '../../agent/limits.js';
 import { BUILTIN_MCPS, McpConnections, validateMcpSelection, type McpConnection } from './store.js';
 import type { AskResult } from './elicit-call.js';
 import { connectionHeaders } from './oauth.js';
@@ -22,8 +22,9 @@ export async function prepareConnections(service: McpConnections | undefined, wo
   /** Told every credential value written into the world, before it is written. */
   onSecrets?: (values: string[]) => void,
   /** A browser that cannot be made ready fails the turn as `AgentToolsUnavailable`
-   *  (retried as infrastructure), unless `toolsOptional`: then it is left out and named. */
-  tools: { toolsOptional?: boolean; onUnavailable?: (name: string) => void;
+   *  (retried as infrastructure), unless `toolsOptional`: then it is left out and named.
+   *  One whose own check names a cause no retry fixes (AgentToolBlocked) is left out at once, with that `reason`. */
+  tools: { toolsOptional?: boolean; onUnavailable?: (name: string, reason?: string) => void;
     /** A connection's server asks the person something (wiki features/mcp-elicitation): without this, servers are not told tavya can ask. */
     elicit?: (input: { connection: McpConnection; requestId: string; tool?: string; args?: unknown; params: unknown; signal: AbortSignal }) => Promise<AskResult> } = {}): Promise<AgentMcpServer[]> {
   validateMcpSelection(ids);
@@ -42,6 +43,7 @@ export async function prepareConnections(service: McpConnections | undefined, wo
     let servers: Awaited<ReturnType<typeof ensureRemoteBrowser>>;
     try { servers = remote ? await ensureRemoteBrowser(world, browser, bin) : mcpServerMap({ browser }); }
     catch (error) {
+      if (error instanceof AgentToolBlocked) { tools.onUnavailable?.(browser, error.reason); continue; }
       if (!tools.toolsOptional) throw new AgentToolsUnavailable([{ name: browser, status: 'failed' }], { cause: error });
       tools.onUnavailable?.(browser);
       continue;

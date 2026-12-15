@@ -596,6 +596,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'propose_environment_change',
+    description:
+      "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+    parameters: {
+      type: 'object',
+      properties: {
+        setup: { type: 'array', items: { type: 'string' }, description: 'The whole new Setup list.' },
+        install: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } },
+          description: 'Per repository name, its whole new Install list ([] removes it).' },
+        boot: { type: 'array', items: { type: 'string' }, description: 'The whole new Boot list.' },
+        why: { type: 'string', description: 'One or two sentences for the reviewer: what needs it.' },
+        now: { type: 'boolean', description: 'Ask for approval now instead of with your Review.' },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'generate',
     description:
       'Use any model OpenRouter serves (or fal.ai / Unifically, below), paid from your organization\'s credit (or its own OpenRouter key), with no account at the lab: text (ask another model: GPT, Gemini, DeepSeek, …; bulk work on a cheap one), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…) or speech (ElevenLabs…). Before it runs, what it can cost at most is worked out from the model\'s price list and held on the credit; it is refused when the credit cannot cover that (Out of credits: give your people the Plan & billing link it names), or when it is above max_cost_usd. Text comes back in the result (and is saved at path if given); media is saved into this world at path. A video waits up to wait_minutes, else returns its job_id: call again with job_id and path to collect it. Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech.',
@@ -875,7 +892,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Fields: status, stage, priority, tag (a/b path matches descendants), workflow, created, updated, num, '
       + 'is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), '
       + 'trigger, schedule, nextRun, dependsOn:#N / blocks:#N, and any workflow param via `param.<key>`. '
-      + '`for:me` / `for:<name|email>` = tasks waiting on that person plus their drafts; `project:<id|slug|name>`. '
+      + '`for:me` / `for:<name|email>` = tasks waiting on that person (most urgent first; never drafts: `is:my-draft` lists yours); `project:<id|slug|name>`. '
       + 'Add `sort:priority-desc` and `group:tag`. An empty query returns everything. '
       + 'Pass organization_id instead of project_id to search every project of the organization you can read.',
     parameters: { type: 'object', properties: { project_id: { type: 'string' }, organization_id: { type: 'string' }, query: { type: 'string' } } },
@@ -1456,7 +1473,7 @@ export const WORLD_TOOL_NAMES = new Set([
   ...SDK_NATIVE_TOOLS,
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
-  'verify_resource_revision', 'propose_project_resource',
+  'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
   // They drive the browser in the world.
   'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
@@ -1894,6 +1911,13 @@ export function platformToolHandlers(
             : { kind: 'environment', name: String(args.target_environment) },
       });
       await ctx.createReviewInfo({ summary: `Project resource proposed: ${String(args.name ?? '')}. Included on confirmation unless excluded.`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
+      return JSON.stringify(result);
+    },
+    async propose_environment_change(args) {
+      const result = await platformRequest('POST', '/api/agent/environment-changes', {
+        ...(args?.setup !== undefined ? { setup: args.setup } : {}), ...(args?.install !== undefined ? { install: args.install } : {}),
+        ...(args?.boot !== undefined ? { boot: args.boot } : {}), ...(args?.why ? { why: String(args.why) } : {}),
+        ...(args?.now === true ? { now: true } : {}) });
       return JSON.stringify(result);
     },
     async generate(args) {

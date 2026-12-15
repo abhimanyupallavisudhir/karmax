@@ -963,7 +963,8 @@ export class CodexAdapter implements AgentAdapter {
           // generic-error correlation without positive account proof.
         });
       const unavailableTools: string[] = [...(remoteHome?.unavailableTools ?? [])];
-      if (unavailableTools.length) await ctx.emitActivity?.(toolsUnavailableActivity(unavailableTools));
+      const unavailableReasons = remoteHome?.unavailableReasons ?? {};
+      if (unavailableTools.length) await ctx.emitActivity?.(toolsUnavailableActivity(unavailableTools, unavailableReasons));
       const requiredMcp = input.profile.mcpConnections !== undefined ? (input.agentMcp ?? []).map((s) => s.name) : remote ? Object.keys(remoteHome?.browserMcp ?? {}) : [];
       const readiness = requiredMcp.length ? timed('provider.mcp-readiness', async () => {
         // Dynamic Karmax tools use this control channel and therefore need no
@@ -1065,7 +1066,7 @@ export class CodexAdapter implements AgentAdapter {
       // Each message's images go right after its own text, never gathered after the newest message.
       let nextInput: any[] = [];
       for (const segment of promptSegments(convo, {
-        ...(unavailableTools.length ? { before: toolsUnavailableNotice(unavailableTools) } : {}),
+        ...(unavailableTools.length ? { before: toolsUnavailableNotice(unavailableTools, unavailableReasons) } : {}),
         empty: resuming ? 'Continue.' : 'Begin the task described in the developer instructions.' })) {
         if (segment.text || !nextInput.length) nextInput.push({ type: 'text', text: segment.text, text_elements: [] });
         nextInput.push(...await imageItems(segment.images));

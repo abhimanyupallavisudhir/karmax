@@ -544,6 +544,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       entry.blocked = { url: params.request.url };
       return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
     })().catch(() => {});
+  } else if (method === 'Page.windowOpen') {
+    // The page itself opens a tab (a link to a new tab, window.open): tabs.onCreated claims it for the agent.
+    entry.openedAt = Date.now();
+    for (const waiter of entry.openWaiters.splice(0)) waiter();
   } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
     entry.loading = true;
   } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
@@ -600,13 +604,30 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (entry && map.tasks[entry.taskId]?.groupId !== change.groupId) return release(tabId);
   });
 });
+/**
+ * Whether the agent's page in `tabId` just opened a tab itself (CDP's Page.windowOpen, now or within `ms`). Chrome
+ * also names the active tab as the opener of any tab opened beside it (Ctrl+T, a bookmark, another program's new
+ * tab), which stays the person's.
+ */
+async function pageOpenedTab(tabId, ms = 1000) {
+  const entry = cdp.state(tabId);
+  const fresh = () => entry.openedAt !== undefined && Date.now() - entry.openedAt < 5000;
+  if (!fresh() && entry.attached) await new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    entry.openWaiters.push(() => { clearTimeout(timer); resolve(); });
+  });
+  const opened = fresh();
+  if (opened) entry.openedAt = undefined;
+  return opened;
+}
+
 // A tab an agent's page opens (a link to a new tab, window.open) is the agent's too, in its group.
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.openerTabId === undefined) return;
   void (async () => {
     const map = await agents();
     const opener = map.tabs[tab.openerTabId];
-    if (!opener) return;
+    if (!opener || !(await pageOpenedTab(tab.openerTabId))) return;
     const task = map.tasks[opener.taskId];
     await cdp.attach(tab.id);
     const pageId = await changeAgents((value) => {

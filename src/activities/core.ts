@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { askReachNoticeKey } from '../domain/alert-reach.js';
 import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
@@ -57,8 +58,8 @@ import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog,
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
-import { usageAdmissionId as admissionIdFor, type RestartCause } from '../domain/turn-admission.js';
-import { attemptRestartCause } from './attempt-process.js';
+import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
+import { attemptRestart, recordAttemptFailure } from './attempt-process.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -175,6 +176,7 @@ import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext }
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { fillCardInWorld, fillCardViaCdp } from '../autonomy/card-fill.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
+import { BROWSER_PORT_NOTE } from '../autonomy/cdp-endpoint.js';
 import { ConfigHomeManager, tokenToInject } from '../autonomy/config-homes.js';
 import { findProviderSession, materializeFork } from '../agent/fork.js';
 import { CodexHistoryError } from '../agent/codex-history.js';
@@ -3677,6 +3679,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let scheduleToStartWallEstimateMs: number | undefined;
       let computeHoldId: string | undefined;
       let attemptCause: RestartCause | undefined;
+      let attemptFailure: RestartFailure | undefined;
       try {
         const activity = activityContext.current();
         timingAttempt = activity.info.attempt;
@@ -3687,7 +3690,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ?? (activity.info.attempt > 1 ? (await store.kvGet(`turnsession:${timingTurnId}`)) : undefined);
         heartbeat = () => activity.heartbeat(hbSession ? { session: hbSession } : undefined);
         // First, before anything can fail: which process runs this attempt, and so what ended the one before.
-        attemptCause = await attemptRestartCause(store, timingTurnId, activity.info.attempt);
+        ({ cause: attemptCause, failure: attemptFailure } = await attemptRestart(store, timingTurnId, activity.info.attempt));
         // Cross-clock estimate only: Temporal schedule to worker receipt.
         if ((await timingEnabled(store))) scheduleToStartWallEstimateMs = Date.now() - activity.info.currentAttemptScheduledTimestampMs;
       } catch { /* direct fixture */ }
@@ -4940,6 +4943,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           await store.kvDelete(formNoticeKey);
         }
       }
+      // Who its last escalate_to_human reached, and through what: that call stopped
+      // its turn before it could read the result (src/domain/alert-reach.ts askReachNotice).
+      const reachNoticeKey = askReachNoticeKey(args.taskId, speaker);
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(reachNoticeKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+          await store.kvDelete(reachNoticeKey);
+        }
+      }
       // What people changed on the task's to-do list since the agent was last
       // told: a quiet note on the newest message it has not read, never a wake
       // of its own (wiki features/task-status). Read once: a retried attempt
@@ -5123,7 +5137,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.admitAgentUsage({ id: admissionId, organizationId, projectId: args.task.projectId,
             taskId: args.taskId, provider: modelProvider, model: profile.model, fundingSource,
             ...(activityAttempt > 1 ? { retryOf: Array.from({ length: activityAttempt - 1 },
-              (_, index) => admissionIdFor(turnId, index + 1)), ...(attemptCause ? { restartCause: attemptCause } : {}) } : {}),
+              (_, index) => admissionIdFor(turnId, index + 1)), ...(attemptCause ? { restartCause: attemptCause } : {}),
+              ...(attemptFailure ? { restartFailure: attemptFailure } : {}) } : {}),
           }));
           // A rejected admission does not own the existing reservation and must
           // not release it in finally (it may belong to a different live turn).
@@ -5180,9 +5195,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // restored cloud sandbox or a repeatedly-forked session can still read them.
         const turnMessages = await materializeFileAttachments(world, messages);
         const unreadyTools: string[] = [];
+        const unreadyReasons: Record<string, string> = {};
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
-          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name),
+          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name, reason) => { unreadyTools.push(name); if (reason) unreadyReasons[name] = reason; },
             // A server's question goes to whoever keeps the connection, as a card in this task (wiki features/mcp-elicitation).
             ...(deps.broker ? { elicit: (() => {
               const elicitations = new McpElicitations({ store, broker: deps.broker, authorization: deps.authorization,
@@ -5196,7 +5212,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               });
             })() } : {}) }));
         // A retry goes on without a tool that still would not start; the agent and the conversation are told.
-        if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools),
+        if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools, unreadyReasons),
           role: args.role, attempt: activityAttempt, workflowRunId,
           ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
         (await store.appendAudit({ principalId: `task:${args.taskId}`, action: 'mcp.selected', scopeKey: `project:${args.task.projectId}`, detail: { connections: profile.mcpConnections ?? [], role: args.role } }));
@@ -5287,6 +5303,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             relayNote = relayPromptNote(session.mode);
           } catch (error) { warn(error); }
         }
+        // A cloud world's browser tools own their port and profile (#1456: an agent's own Chrome on the port left every turn without them).
+        if (!computerless && relayBrowser(profile.mcpConnections) && isRemoteAgentWorld(world)) relayNote += BROWSER_PORT_NOTE;
         // Concurrent agents (part C): who this turn is to the share guard, the
         // other agents' trees read only where the world allows, and what its
         // prompt says about both. Never holds the turn back.
@@ -5310,7 +5328,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + (isolation?.notice ? `\n\n${isolation.notice}` : '') + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + (isolation?.notice ? `\n\n${isolation.notice}` : '') + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools, unreadyReasons)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           // An agent of a shared conversation is resumed after its pause
           // (software-dev-participant-waits-v1).
@@ -5862,10 +5880,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }, undefined, timingSignal));
       } catch (error) {
         if (timingSignal?.aborted) throw timingSignal.reason instanceof Error ? timingSignal.reason : error;
-        if (resultCheckpointed) throw ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false,
-          message: error instanceof Error ? error.message : String(error), cause: error instanceof Error ? error : undefined });
-        if (error instanceof ApplicationFailure) throw error;
-        throw classifyTurnError(error);
+        const failure = resultCheckpointed ? ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false,
+          message: error instanceof Error ? error.message : String(error), cause: error instanceof Error ? error : undefined })
+          : error instanceof ApplicationFailure ? error : classifyTurnError(error);
+        // What kind of failure this was, for the attempt that resumes it (wiki features/metrics § Restarts).
+        await recordAttemptFailure(store, timingTurnId, failure);
+        throw failure;
       } finally {
         if (keepAlive) clearInterval(keepAlive);
         if (computeHoldId) (await store.closeComputeHold(computeHoldId).catch(() => undefined));
@@ -6866,6 +6886,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(error.guide ? { details: [{ guide: error.guide }] } : {}) });
         throw providerUnavailable(error);
       } finally { clearInterval(pulse); }
+      // The environment change that rode with this Review, unless excluded (wiki features/project-environment).
+      // Applying is recorded once: a retried attempt finds it applied.
+      const { settleReviewedEnvironmentChanges } = await import('../platform/environment-changes.js');
+      await settleReviewedEnvironmentChanges(store, taskId, deps.providerConnections as import('../world/environment-build-start.js').BuildConnections | undefined);
     },
 
     /** Bring into a parent's world what its sub-tasks handed it: their

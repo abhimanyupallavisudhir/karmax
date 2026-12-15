@@ -234,6 +234,11 @@ async function seedEveryKind(f: Awaited<ReturnType<typeof fixture>>, kind: Decis
     // Browsing through Ann's computer (wiki features/browsing-relay): hers alone to decide.
     case 'relay': return void await f.store.kvSet('relay:request:rrq_1', JSON.stringify({ id: 'rrq_1', taskId, projectId: f.project.id, organizationId: org,
       owner: 'owner', requester: 'dev', why: 'The shop blocks cloud servers', status: 'pending', createdAt: now, updatedAt: now }));
+    // An environment change asking for approval (wiki features/project-environment): whoever may change the project's settings.
+    case 'environment': return void await f.store.kvSet(`environment-change:${taskId}:env_1`, JSON.stringify({ id: 'env_1', taskId, projectId: f.project.id,
+      organizationId: org, change: { setup: ['apt-get install -y texlive'] }, before: { setup: [] },
+      checks: [], checkState: 'passed',
+      via: 'approval', status: 'pending', audience: ['@creator'], createdAt: now, updatedAt: now }));
     case 'review': case 'review-named': return;
   }
 }
@@ -439,6 +444,25 @@ describe('a question routed to an agent', () => {
     // A task it does not report to answers nothing.
     expect(conversationAsks({ status: 'active', messages: [form, { ...ceo, author: 'task:other' }] as any }, { answeringTasks: ['ceo'] }))
       .toMatchObject([{ id: 'form:ask-9:0', done: false }]);
+  });
+
+  it('a question asked of people by name (escalate_to_human) is theirs: a message from the task it reports to answers nothing (#1494)', () => {
+    const sms = '```form\n{"title": "Google SMS code", "fields": [{"name": "code", "label": "6-digit code"}]}\n```';
+    const form = { ...asked('ask-925a', `Google has just texted a code. Reply with it now.\n\n${sms}`, 2), to: ['@creator'] };
+    const question = { ...asked('ask-77', 'Is the phone with +44 7771 next to you?', 2), to: ['@creator'], asks: true };
+    // The CEO's note about a port clash, to the agent that asked (20:51 on #1456).
+    const ceo = { id: 'u-ceo', role: 'user', author: 'task:ceo', authorLabel: 'Task #2', text: 'Port 9222 is taken by #1492: use 9223.', ts: 3, to: ['agent:do'] };
+    for (const ask of [form, question]) {
+      const [open] = conversationAsks({ status: 'active', messages: [ask, ceo] as any }, { answeringTasks: ['ceo'], openFrom: 0 });
+      expect(open).toMatchObject({ done: false, people: true });
+      // A person's answer closes it.
+      const [done] = conversationAsks({ status: 'active', messages: [ask, ceo, answer('u-1', '- 6-digit code: 482913', 4)] as any }, { answeringTasks: ['ceo'], openFrom: 0 });
+      expect(done).toMatchObject({ done: true, doneBy: 'user:owner' });
+    }
+    // The same form asked of no one by name stays the CEO's to answer in words (#1391).
+    const [routed] = conversationAsks({ status: 'active', messages: [{ ...form, to: undefined }, ceo] as any }, { answeringTasks: ['ceo'], openFrom: 0 });
+    expect(routed).toMatchObject({ done: true, doneBy: 'task:ceo' });
+    expect(routed!.people).toBeUndefined();
   });
 
   it("while its agent Responder answers it, the main agent's question waits on the Responder, not on a person", async () => {

@@ -15,6 +15,7 @@ function taskNumber(row: TaskNumberRow): TaskNumber {
 export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
+import { scrubSecrets } from '../platform/error-reports.js';
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
 import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
 import { STORE_TASKS } from '../domain/task-store.js';
@@ -28,7 +29,7 @@ import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
-import { alerts, missedAlertKey, missedAlertPrefix, readMissedAlert, ringHeld, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
+import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
@@ -91,6 +92,8 @@ import {
   DeliveryChannel,
   PushSubscriptionInput,
   PushSubscriptionRecord,
+  PushSend,
+  PushSendRecord,
   Urgency,
   OrganizationIdentityPolicy,
   WorldCheckpoint,
@@ -135,10 +138,10 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import type { RestartCause } from '../domain/turn-admission.js';
+import type { RestartCause, RestartFailure } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
-import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -281,12 +284,12 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested', 'relay.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
-  'spend.approval-resolved', 'relay.approval-resolved'];
+  'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -1217,7 +1220,7 @@ export class Store {
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
         state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
-        restartCause TEXT
+        restartCause TEXT, restartFailure TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1320,15 +1323,27 @@ export class Store {
         kind TEXT NOT NULL DEFAULT 'web', platform TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(userId);
-      -- The last ring (push, email, Slack) each person got about each task, so a
-      -- repeated ask rings at most once in RING_INTERVAL_MS unless it got louder.
-      -- Neither the outbox nor the inbox keeps it: a repeat deletes the rows that
-      -- went out and a superseding ask replaces the inbox row. Pruned after a day.
+      -- The last ring (push, email, Slack) each person got about each task, and
+      -- which ask it was about, so the same ask rings at most once in
+      -- RING_INTERVAL_MS (another ask after RING_FLOOR_MS) unless it got louder;
+      -- a held ring is sent when the hold ends (\`at\` may be ahead). Neither the
+      -- outbox nor the inbox keeps it: a repeat deletes the rows that went out
+      -- and a superseding ask replaces the inbox row. Pruned after a day.
       CREATE TABLE IF NOT EXISTS alert_rings (
-        userId TEXT NOT NULL, taskId TEXT NOT NULL, at INTEGER NOT NULL, urgency INTEGER NOT NULL,
+        userId TEXT NOT NULL, taskId TEXT NOT NULL, at INTEGER NOT NULL, urgency INTEGER NOT NULL, ask TEXT,
         PRIMARY KEY (userId, taskId)
       );
       CREATE INDEX IF NOT EXISTS idx_alert_rings_at ON alert_rings(at);
+      -- Each push to each device and what its push service answered (wiki
+      -- features/push-and-voice § Push log): kept 7 days, so "it never rang" can
+      -- be told apart from "the push service took it". Erased with the person.
+      CREATE TABLE IF NOT EXISTS push_sends (
+        id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
+        inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
+        service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
+      CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
       CREATE TABLE IF NOT EXISTS organization_identity_policy (
         organizationId TEXT PRIMARY KEY, oidcProviderId TEXT, verifiedDomains TEXT NOT NULL,
         enforceSso INTEGER NOT NULL, scimTokenId TEXT, scimTokenHash TEXT, updatedAt INTEGER NOT NULL
@@ -1809,6 +1824,9 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
+    const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
+    if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
     // To-do items got a title and a markdown body (wiki features/task-status):
     // an item from before keeps its text as its title, a long one is split.
     const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
@@ -1979,6 +1997,9 @@ export class Store {
     // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
     if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
+    // For a `failure` restart, what kind (src/domain/turn-admission.ts RestartFailure); older rows have none.
+    if (!usageAdmissionCols.some((c) => c.name === 'restartFailure'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartFailure TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -5934,6 +5955,8 @@ export class Store {
     if (['done', 'cancelled', 'failed'].includes(view.status))
       (await this.db.prepare('INSERT OR IGNORE INTO kv(k,v) VALUES (?,?)').run(`retention:settled:${taskId}`, String(Date.now())));
     else (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:settled:${taskId}`));
+    // An answer to a question asked of people, given while the task works on, changes no lifecycle state.
+    (await this.dischargeAnsweredEscalations(taskId));
     const lifecycle = lifecycleEventPayload(view);
     if (options?.lifecycleEvent !== false
       && (!prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle))) {
@@ -6412,9 +6435,18 @@ export class Store {
   async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     for (const item of items) {
-      if (item.kind !== 'approval-requested' || item.subject) continue;
-      const ask = (await this.eventBySeq(item.taskId, item.eventSeq))?.payload?.ask;
-      if (typeof ask === 'string' && ask) out.set(item.id, ask);
+      if (item.subject || !['approval-requested', 'escalated', 'mentioned'].includes(item.kind)) continue;
+      const event = (await this.eventBySeq(item.taskId, item.eventSeq));
+      if (item.kind === 'approval-requested') {
+        const ask = event?.payload?.ask;
+        if (typeof ask === 'string' && ask) out.set(item.id, ask);
+        continue;
+      }
+      // A question or a message to them: its first line (what a push, a popup and the row say; #1494).
+      const said = event?.type === 'task.escalated' ? event.payload?.detail : event?.type === 'task.mentioned' ? event.payload?.text
+        : event?.type === 'view.updated' && event.payload?.waitingFor === 'human' ? event.payload?.waitingDetail : undefined;
+      const line = typeof said === 'string' ? askFirstLine(scrubSecrets(said)) : '';
+      if (line) out.set(item.id, line);
     }
     return out;
   }
@@ -6430,9 +6462,9 @@ export class Store {
    * count. Reads by the (userId, …) indexes.
    */
   async attentionAsks(userId: string, organizationId: string): Promise<Map<string, AttentionAsk>> {
-    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt FROM inbox WHERE userId=? AND organizationId=?
+    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt, urgency FROM inbox WHERE userId=? AND organizationId=?
       AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL ORDER BY urgency DESC, createdAt DESC`)
-      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number }>;
+      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
     // A pull request's ask is its task's (SPEC §11.1): it is the task that waits on them.
     const headers = await this.taskHeaders(rows.map((row) => String(row.taskId)));
     const out = new Map<string, AttentionAsk>();
@@ -6444,6 +6476,8 @@ export class Store {
       const ask = out.get(taskId) ?? out.set(taskId, { kinds: [], at: 0 }).get(taskId)!;
       ask.kinds.push(kind);
       ask.at = Math.max(ask.at, Number(row.createdAt));
+      const urgency = Number(row.urgency);
+      if (Number.isFinite(urgency)) ask.urgency = Math.max(ask.urgency ?? urgency, urgency);
       if (header?.pullRequest) (ask.pullRequests ??= []).push({ checkout: header.pullRequest.checkout, kind });
       else (own.get(taskId) ?? own.set(taskId, new Set()).get(taskId)!).add(kind);
     }
@@ -6701,7 +6735,7 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
     // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
@@ -6713,22 +6747,37 @@ export class Store {
     // Whether anything could have interrupted them, before a repeat is held back.
     const interrupts = channels.some((channel) => channel !== 'browser' && channel !== 'push' && this.delivers(channel))
       || (channels.includes('push') && (await this.reachablePushDevices(userId)) > 0);
+    // When the rings go: the same ask once in RING_INTERVAL_MS, another after RING_FLOOR_MS, louder at once
+    // (ringTime); a held ring waits in the outbox and goes when its hold ends, unless its ask is closed first
+    // (its row, and so its deliveries, deleted). The inbox row itself updates at once (browser).
+    let ringAt = at + (options.delayMs ?? 0);
     if (interrupts && taskId) {
-      // One ring per person per task in RING_INTERVAL_MS, unless louder: the inbox row still updates (browser).
-      const ringAt = at + (options.delayMs ?? 0), rank = urgencyRank(urgency);
-      const last = (await this.db.prepare('SELECT at, urgency FROM alert_rings WHERE userId=? AND taskId=?').get(userId, taskId)) as
-        { at: number | string; urgency: number | string } | undefined;
-      if (ringHeld(last && { at: Number(last.at), urgency: Number(last.urgency) }, rank, ringAt)) {
-        for (let i = channels.length - 1; i >= 0; i--) if (channels[i] !== 'browser') channels.splice(i, 1);
-      } else {
-        (await this.db.prepare('DELETE FROM alert_rings WHERE at<?').run(ringAt - 86_400_000));
-        (await this.db.prepare(`INSERT INTO alert_rings (userId, taskId, at, urgency) VALUES (?, ?, ?, ?)
-          ON CONFLICT (userId, taskId) DO UPDATE SET at=excluded.at, urgency=excluded.urgency`).run(userId, taskId, ringAt, rank));
-      }
+      const rank = urgencyRank(urgency);
+      const last = (await this.db.prepare('SELECT at, urgency, ask FROM alert_rings WHERE userId=? AND taskId=?').get(userId, taskId)) as
+        { at: number | string; urgency: number | string; ask?: string | null } | undefined;
+      ringAt = ringTime(last && { at: Number(last.at), urgency: Number(last.urgency), ...(last.ask ? { ask: String(last.ask) } : {}) },
+        rank, ringAt, options.ask);
+      // A ring of this row already waiting goes first: this one joins it (one ring, at the earlier time).
+      const waiting = (await this.db.prepare(`SELECT MIN(nextAt) nextAt FROM delivery_outbox WHERE inboxId=? AND state='pending'
+        AND channel<>'browser'`).get(inboxId)) as { nextAt?: number | string | null } | undefined;
+      if (waiting?.nextAt != null) ringAt = Math.min(ringAt, Number(waiting.nextAt));
+      (await this.db.prepare('DELETE FROM alert_rings WHERE at<?').run(ringAt - 86_400_000));
+      (await this.db.prepare(`INSERT INTO alert_rings (userId, taskId, at, urgency, ask) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (userId, taskId) DO UPDATE SET at=excluded.at, urgency=excluded.urgency, ask=excluded.ask`).run(userId, taskId, ringAt, rank, options.ask ?? null));
     }
-    for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
-      (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
-      .run(newId('delivery'), inboxId, channel, at + (options.delayMs ?? 0), at));
+    for (const channel of channels) {
+      const nextAt = channel === 'browser' ? at + (options.delayMs ?? 0) : ringAt;
+      // One pending delivery per row and channel: one held already waits, and goes at the earlier time.
+      const pending = (await this.db.prepare("SELECT id, nextAt FROM delivery_outbox WHERE inboxId=? AND channel=? AND state='pending'")
+        .get(inboxId, channel)) as { id: string; nextAt: number | string } | undefined;
+      if (pending) {
+        if (Number(pending.nextAt) > nextAt) (await this.db.prepare('UPDATE delivery_outbox SET nextAt=? WHERE id=?').run(nextAt, pending.id));
+        continue;
+      }
+      (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
+        (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
+        .run(newId('delivery'), inboxId, channel, nextAt, at));
+    }
     // A level the person wants to be interrupted for, and nothing that can: kept
     // (the first time) for the console's one-time tip (GET /api/inbox/unalerted).
     // Not for a notice that emails by itself (it may well have reached them).
@@ -6741,9 +6790,9 @@ export class Store {
 
   /** Deliver an inbox row again, at `urgency`: it asks anew or louder. What is
    * still pending or being sent stays (one per channel); what went out goes again. */
-  private async redeliver(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency, at: number): Promise<void> {
+  private async redeliver(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency, at: number, ask?: string): Promise<void> {
     (await this.db.prepare("DELETE FROM delivery_outbox WHERE inboxId=? AND state NOT IN ('pending', 'sending')").run(inboxId));
-    (await this.queueDeliveries(inboxId, userId, preferences, urgency, at));
+    (await this.queueDeliveries(inboxId, userId, preferences, urgency, at, ask ? { ask } : {}));
   }
 
   /** A person's push devices that can ring now: a desktop app only while it runs. */
@@ -6758,13 +6807,17 @@ export class Store {
 
   /** What can interrupt a person for an ask at `urgency` in an organization,
    * now: the devices it would be pushed to, and email (wiki features/push-and-voice). */
-  async alertReach(userId: string, organizationId: string, urgency: Urgency): Promise<AlertReach> {
+  async alertReach(userId: string, organizationId: string, urgency: Urgency, taskId?: string, now = Date.now()): Promise<AlertReach> {
     const preferences = (await this.getDeliveryPreferences(userId, organizationId));
     const wanted = preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency];
     const devices = this.delivers('push') ? (await this.reachablePushDevices(userId)) : 0;
     const name = (await this.userDisplayName(userId));
+    // A ring about this task held back (ringTime): when it goes.
+    const held = taskId ? (await this.db.prepare(`SELECT MIN(d.nextAt) nextAt FROM delivery_outbox d JOIN inbox i ON i.id=d.inboxId
+      WHERE i.userId=? AND i.taskId=? AND d.state='pending' AND d.channel<>'browser'`).get(userId, taskId)) as { nextAt?: number | string | null } | undefined : undefined;
+    const heldUntil = held?.nextAt != null && Number(held.nextAt) > now + 1_000 ? Number(held.nextAt) : undefined;
     return { userId, ...(name ? { name } : {}), urgency, wanted, devices, pushDevices: wanted ? devices : 0,
-      email: this.delivers('email') && !!(preferences.emailUrgencies?.[urgency] ?? preferences.email) };
+      email: this.delivers('email') && !!(preferences.emailUrgencies?.[urgency] ?? preferences.email), ...(heldUntil ? { heldUntil } : {}) };
   }
 
   /** The first urgent ask that could not interrupt this person, while it still
@@ -6857,6 +6910,41 @@ export class Store {
   async listPushSubscriptions(userId: string): Promise<PushSubscriptionRecord[]> {
     return ((await this.db.prepare('SELECT * FROM push_subscriptions WHERE userId=? ORDER BY createdAt, id').all(userId)) as PushSubscriptionRow[])
       .map(rowToPushSubscription);
+  }
+
+  /** How long the push log keeps a send (push_sends). */
+  static readonly PUSH_LOG_MS = 7 * 86_400_000;
+
+  /** Keep what each push service answered (the push log, wiki features/push-and-voice § Push log); older than 7 days goes. */
+  async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean }): Promise<void> {
+    if (!sends.length) return;
+    return this.db.transaction(async () => {
+      (await this.db.prepare('DELETE FROM push_sends WHERE at<?').run(about.at - Store.PUSH_LOG_MS));
+      for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('pushsend'), userId, send.deviceId, about.at, about.inboxId ?? null, about.taskId ?? null,
+          about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null));
+    });
+  }
+
+  /** A person's push log, newest first (7 days). */
+  async listPushSends(userId: string, opts: { limit?: number; deviceId?: string } = {}): Promise<PushSendRecord[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
+      Array<Record<'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test', string | number | null>>;
+    return rows.map((row) => ({ deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
+      ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
+      ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
+      ...(Number(row.test) ? { test: true } : {}) }));
+  }
+
+  /** Each of a person's devices with its last send (the push log). */
+  async listPushDevices(userId: string): Promise<PushSubscriptionRecord[]> {
+    const devices = (await this.listPushSubscriptions(userId));
+    const sends = (await this.listPushSends(userId, { limit: 500 }));
+    return devices.map((device) => {
+      const last = sends.find((send) => send.deviceId === device.id);
+      return last ? { ...device, lastSend: last } : device;
+    });
   }
 
   /** Remove one of the person's own devices; false if they have none by that id. */
@@ -7040,6 +7128,87 @@ export class Store {
   }
 
   /**
+   * Whether the task has a question open that its agent asked of people by
+   * name (escalate_to_human): the same derivation as its Status card
+   * (conversationAsks, with its closures, "Not now"s and the tasks it reports
+   * to), so the person's Inbox row and the card open and close together. A
+   * question stays open while the task works on, woken by another message or
+   * a restarted turn (#1494: #1456's critical asks left the owner's Inbox 9 s
+   * and 63 s after they were asked, while the card still listed them).
+   */
+  async personAsksOpen(taskId: string): Promise<boolean> {
+    // Everything the answer depends on except the conversation itself, which is named by its
+    // revision (conversationRef) or, stored inline, its length: a save that changes none of it
+    // (most saves while an ask is open) reuses the last answer instead of parsing the whole
+    // conversation again (≈29 ms for 5,000 messages / 3 MB, measured for #1494).
+    const head = (await this.db.prepare(`SELECT lastView, conversationRef, LENGTH(conversation) conversationLength, parentTaskId, createdBy
+      FROM tasks WHERE id=?`).get(taskId)) as { lastView?: string; conversationRef?: string | null; conversationLength?: number | string | null;
+        parentTaskId?: string | null; createdBy?: string | null } | undefined;
+    if (!head?.lastView) return false;
+    let status: Partial<TaskView> & { messages?: unknown[] };
+    try { status = JSON.parse(head.lastView); } catch { return false; }
+    if (!status.status || ['done', 'cancelled'].includes(status.status)) return false;
+    const closures = (await this.kvGet(askClosuresKey(taskId)));
+    const dismissals = (await this.kvGet(askDismissalsKey(taskId)));
+    const key = JSON.stringify([status.status, status.waitingFor ?? null, head.conversationRef ?? null, Number(head.conversationLength ?? 0),
+      status.messages?.length ?? null, closures ?? null, dismissals ?? null, head.parentTaskId ?? null, head.createdBy ?? null]);
+    const cached = this.personAsksMemo.get(taskId);
+    if (cached?.key === key) return cached.open;
+    const row = (await this.db.prepare('SELECT conversation FROM tasks WHERE id=?').get(taskId)) as { conversation?: string | null } | undefined;
+    let view: TaskView;
+    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return false; }
+    const parse = (raw: string | undefined) => { try { return raw ? JSON.parse(raw) as unknown : undefined; } catch { return undefined; } };
+    const record = parse(closures);
+    let creator: { kind?: string; taskId?: string } = {};
+    try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
+    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
+      .filter((id): id is string => !!id && id !== taskId);
+    const openFrom = readAsksOpenFrom(record);
+    const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
+      { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
+      readAskDismissals(parse(dismissals)).items);
+    const open = asks.some((ask) => ask.people && askOpen(ask));
+    // A few hundred tasks with a person's ask open at once at most; the oldest entry goes first.
+    this.personAsksMemo.delete(taskId);
+    this.personAsksMemo.set(taskId, { key, open });
+    if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
+    return open;
+  }
+  /** personAsksOpen's last answer per task, and the inputs it was derived from. */
+  private readonly personAsksMemo = new Map<string, { key: string; open: boolean }>();
+
+  /** Whether anyone has a task's escalation row (idx_inbox_task): the cheap check before deriving its asks. */
+  private async hasEscalationRow(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='escalated' AND subject IS NULL LIMIT 1").get(taskId));
+  }
+
+  /** A task held on a person by its state: Needs input from people, or escalated (not to its parent). */
+  private async heldOnPerson(taskId: string): Promise<boolean> {
+    const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.status') status FROM tasks WHERE id=?`).get(taskId)) as { stage?: string | null; waiting?: string | null; status?: string | null } | undefined;
+    if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return false;
+    return state.waiting === 'human' || (state.stage === 'escalated' && state.waiting !== 'parent');
+  }
+
+  /**
+   * Drop a task's escalation rows once nothing holds it on a person: not its
+   * state, and no question asked of people still open (answered, withdrawn,
+   * replaced or put aside). Called whenever its conversation or its asks
+   * change — an answer to a question asked while the task kept working
+   * changes no lifecycle state, so no `view.updated` comes with it.
+   */
+  private async dischargeAnsweredEscalations(taskId: string): Promise<void> {
+    if (!(await this.hasEscalationRow(taskId))) return;
+    if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return;
+    // A login only a person can restore is an ask of its own (raiseHold).
+    const wait = (await this.db.prepare(`SELECT json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.detail') detail,
+      json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt FROM tasks WHERE id=?`).get(taskId)) as
+      { waiting?: string | null; detail?: string | null; resetAt?: number | null } | undefined;
+    if (wait && accountWaitNeedsPerson({ kind: wait.waiting, detail: wait.detail, earliestResetAt: wait.resetAt })) return;
+    (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [taskId]));
+  }
+
+  /**
    * An inbox row is a LIVE ask (or the task's latest outcome), never a copy of
    * the event log. Three invariants keep the panel readable, and every one of
    * them is a bug this replaced:
@@ -7096,8 +7265,13 @@ export class Store {
     else if (ev.type === 'view.updated') {
       // The task is live again, so its last outcome has stopped being news — and
       // any ask it had parked on is answered unless it is STILL on a human.
+      // A question it asked of people by name stays theirs while it is open, whatever woke the task
+      // (a message, a restarted turn): its row goes when the question is answered or closed.
+      // Its conversation is derived only when there is a row to keep (an indexed probe): nearly every
+      // view.updated is a task with none, and the derivation reads and parses its whole conversation.
       const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
-        : loginWait ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
+        : loginWait || ((await this.hasEscalationRow(task.id)) && (await this.personAsksOpen(task.id)))
+          ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
@@ -7115,6 +7289,7 @@ export class Store {
     // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
     if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      else (await this.dischargeAnsweredEscalations(task.id));
       return;
     }
     if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
@@ -7162,6 +7337,11 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
+    } else if (ev.type === 'environment.approval-requested') {
+      // An environment change (wiki features/project-environment): the people its task's Authorizer
+      // names who may change the project's settings, else the project's maintainers.
+      kind = 'approval-requested'; actionable = true;
+      users = await this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
     } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
       // A payment on a person's card, or browsing through a person's computer,
       // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
@@ -7219,6 +7399,10 @@ export class Store {
     // demoting an agent's "critical" back to the kind's default on the next tick.
     const requested = coordinatorFailed ? 'critical' as const
       : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
+    // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
+    const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
+      : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
+      : ev.type === 'view.updated' && ev.payload.waitingFor === 'human' ? askRingKey(ev.payload.waitingDetail) : undefined;
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
@@ -7232,18 +7416,27 @@ export class Store {
           .run(eventSeq, actionable ? 1 : 0, ev.ts, ...(requested ? [urgencyRank(requested)] : []), existing.id));
         // …and a new notification: an ask said again alerts again (#1456 asked twice).
         if (actionable) (await this.redeliver(existing.id, userId, preferences, requested
-          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts));
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts, ringAsk));
         continue;
       }
       if (existing) {
         // The same ask, restated. Point it at the newest event but leave its age
-        // and read state alone: a repeat is not a new notification.
-        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''} WHERE id=?`)
-          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // and read state alone: a repeat is not a new notification. Louder, it is
+        // one: unread again, so a page that read it as it arrived (the task on
+        // screen, its lifecycle tick at the kind's default) announces it at its
+        // real level (#1494).
+        // An agent asking (escalate_to_human) is a new ask even where its task's row is
+        // still listed for an open earlier one: new, unread, and it rings (ringTime holds it
+        // if the person was just rung about this task).
+        const asked = actionable && ev.type === 'task.escalated';
+        const raised = actionable && (asked || louder(existing));
+        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
+          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));
         // Unless it got louder: an escalation's urgency comes on `task.escalated`,
         // after the lifecycle tick that listed it at the kind's default (normal,
         // which pushes nothing by default), so a critical escalate_to_human rang no device (#1456).
-        if (actionable && louder(existing)) (await this.redeliver(existing.id, userId, preferences, requested!, ev.ts));
+        if (raised) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY[kind], ev.ts, ringAsk));
         continue;
       }
       if (kind === 'mentioned') {
@@ -7254,7 +7447,7 @@ export class Store {
         if (stronger) {
           if (actionable && louder(stronger)) {
             (await this.db.prepare('UPDATE inbox SET urgency=?, unread=1, readAt=NULL WHERE id=?').run(urgencyRank(requested!), stronger.id));
-            (await this.redeliver(stronger.id, userId, preferences, requested!, ev.ts));
+            (await this.redeliver(stronger.id, userId, preferences, requested!, ev.ts, ringAsk));
           }
           continue;
         }
@@ -7267,7 +7460,8 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt, { delayMs: alertDelayMs }));
+      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
+        { delayMs: alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}) }));
     }
   
     });
@@ -7301,7 +7495,8 @@ export class Store {
         AND (COALESCE(json_extract(t.lastView, '$.stage'), '') <> 'escalated'
           OR COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') = 'parent')`).all()) as
       Array<{ taskId: string; waiting?: string | null; detail?: string | null; resetAt?: number | null }>;
-    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt }))
+    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt })
+      && !(await this.personAsksOpen(String(row.taskId))))
       dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
@@ -10967,7 +11162,9 @@ export class Store {
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
     now?: number; retryOf?: string | string[];
     /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
-    restartCause?: RestartCause }): Promise<{ reused: boolean }> {
+    restartCause?: RestartCause;
+    /** With restartCause `failure`: what kind of failure ended the attempt before. */
+    restartFailure?: RestartFailure }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -11034,9 +11231,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause, restartFailure) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now, input.restartCause ?? null));
+          input.fundingSource, 0, now, input.restartCause ?? null, input.restartCause === 'failure' ? input.restartFailure ?? null : null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
