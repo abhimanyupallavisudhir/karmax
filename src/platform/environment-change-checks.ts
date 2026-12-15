@@ -188,7 +188,7 @@ export class EnvironmentChangeFollower {
 
   /** Tell the proposing agent its change failed its check, or could not be checked, with the output. Once. */
   private async tellFailure(change: EnvironmentChange): Promise<void> {
-    const task = await this.deps.store.getTask(change.taskId);
+    const task = await this.deps.store.taskMetadataAsync(change.taskId);
     // A cancelled task applies nothing and is not woken.
     if (task && task.lastView?.status !== 'cancelled') {
       const failed = change.checks.find((check) => check.exitCode !== undefined && check.exitCode !== 0);
@@ -208,7 +208,7 @@ export class EnvironmentChangeFollower {
     const build = change.applied!.build!;
     const what = `The environment change (${changedFieldsWords(change)}) was applied, but building the project's image on ${build.provider} failed`
       + `${build.error ? `:\n\n\`\`\`\n${build.error.slice(-1500)}\n\`\`\`` : '.'}`;
-    const task = await this.deps.store.getTask(change.taskId);
+    const task = await this.deps.store.taskMetadataAsync(change.taskId);
     if (task && task.lastView?.status !== 'cancelled')
       await this.deps.tell(change.taskId, `${what}\n\nNew tasks start without it until a build succeeds. Find the failing Setup command, fix it, and propose the corrected Setup with propose_environment_change.`);
     const by = change.resolution?.by;

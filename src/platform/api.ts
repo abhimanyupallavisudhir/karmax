@@ -1346,7 +1346,7 @@ export class KarmaxApi {
 
   /** `GET /api/tasks/:id/environment-changes`: a task's environment changes, each with its diff. */
   async listEnvironmentChanges(token: string, taskId: string) {
-    const task = await this.deps.store.getTask(taskId);
+    const task = await this.deps.store.taskMetadataAsync(taskId);
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     await this.require(token, 'get_task', { projectId: task.projectId, taskId });
     return (await taskEnvironmentChanges(this.deps.store, taskId)).map((change) => ({ ...change, diff: environmentDiffMarkdown(change) }));
@@ -1355,7 +1355,7 @@ export class KarmaxApi {
   /** `PUT /api/tasks/:id/environment-changes/:changeId/selection {excluded}`: leave a Review's change out of its Confirm, or back in. */
   async setEnvironmentChangeExcluded(token: string, taskId: string, changeId: string, excluded: unknown) {
     if (typeof excluded !== 'boolean') throw new ValidationError('excluded must be a boolean');
-    const task = await this.deps.store.getTask(taskId);
+    const task = await this.deps.store.taskMetadataAsync(taskId);
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     await this.require(token, 'exclude_environment_change', { projectId: task.projectId, taskId });
     const change = await environmentChange(this.deps.store, taskId, changeId);
@@ -1373,7 +1373,7 @@ export class KarmaxApi {
    * stops it asking anyone; it stays answerable.
    */
   async decideEnvironmentChange(token: string, taskId: string, changeId: string, action: 'apply' | 'decline', options: { dismiss?: boolean } = {}) {
-    const task = await this.deps.store.getTask(taskId);
+    const task = await this.deps.store.taskMetadataAsync(taskId);
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const change = await environmentChange(this.deps.store, taskId, changeId);
     if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);

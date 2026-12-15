@@ -146,9 +146,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
   }
   // An environment change asking for approval (wiki features/project-environment); one riding with Review is the Review's.
-  const cancelled = (await store.getTask(taskId).catch(() => undefined))?.lastView?.status === 'cancelled';
-  for (const change of await read(() => taskEnvironmentChanges(store, taskId))) {
-    if (change.via !== 'approval' || change.organizationId !== organizationId) continue;
+  const approvals = (await read(() => taskEnvironmentChanges(store, taskId)))
+    .filter((change) => change.via === 'approval' && change.organizationId === organizationId);
+  // Whether its task was cancelled: from the task's metadata, never its whole conversation.
+  const cancelled = approvals.length > 0
+    && (await store.taskMetadataAsync(taskId).catch(() => undefined))?.lastView?.status === 'cancelled';
+  for (const change of approvals) {
     const open = change.status === 'pending' && !cancelled;
     await push({ kind: 'environment', id: change.id, title: `Change ${changedFieldsWords(change)} in the project's environment`,
       why: [change.why, environmentDiffMarkdown(change)].filter(Boolean).join('\n\n'),
