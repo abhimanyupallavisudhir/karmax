@@ -6401,15 +6401,16 @@ async function boot() {
     // A page of a public organization or project opens read-only, without an
     // account (wiki features/public-projects); one that is not public asks to
     // sign in at its own address, so signing in opens it there.
-    const route = parseRoute(currentPath());
-    const publicView = await publicOrganizationFor(route);
+    const authPage = ['/login', '/signup', '/mcp-callback', '/device', '/oauth/consent', '/link/chat'].includes(location.pathname);
+    const route = authPage ? null : parseRoute(currentPath());
+    const publicView = route && await publicOrganizationFor(route);
     if (publicView) return openPublicView(publicView, false);
-    const organizationPage = !!route.org && (route.name === 'global' || route.name === 'project') && !route.legacy;
+    const organizationPage = !!route?.org && (route.name === 'global' || route.name === 'project') && !route.legacy;
     // The public root explains the product before asking for an account. Auth
     // callbacks, invitations and explicit auth routes still land directly on
     // the form they need, so a person following a link never has to hunt.
-    return siteView(S.pendingInvite || S.justVerified || S.signInError || organizationPage || ['/login', '/mcp-callback', '/device', '/oauth/consent', '/link/chat'].includes(location.pathname)
-      ? renderLogin : location.pathname === '/signup' ? renderSignup : renderLanding);
+    return siteView(S.pendingInvite || S.justVerified || S.signInError || (authPage && location.pathname !== '/signup')
+      ? renderLogin : location.pathname === '/signup' ? renderSignup : organizationPage ? renderLogin : renderLanding);
   }
   // Successful password/social auth returns to the public auth URL it started
   // from. Those URLs are not organizations; canonicalise before app routing.

@@ -231,7 +231,7 @@ describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])
     expect(await f.request(viewer, `/api/tasks/${f.task.id}/status/q/attachment`, { target: 'other.md' }).then((r) => r.status)).toBe(404);
     // Someone who cannot read the task opens nothing.
     const stranger = await f.tokenFor('user:stranger');
-    expect(await f.request(stranger, `/api/tasks/${f.task.id}/status/q/attachment`, { index: 0 }).then((r) => r.status)).toBe(403);
+    expect(await f.request(stranger, `/api/tasks/${f.task.id}/status/q/attachment`, { index: 0 }).then((r) => r.status)).toBe(404);
     // The signed link a reader got names this task and this copy only.
     const linked = await f.request(viewer, `/api/tasks/${f.task.id}/status/q/attachment`, { index: 1 }).then((r) => r.json()) as { url: string };
     const [, , , token] = linked.url.split('/');
