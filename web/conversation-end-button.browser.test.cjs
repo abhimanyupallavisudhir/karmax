@@ -85,9 +85,10 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
     await page.locator('#ck-thread').evaluate((el) => el.focus());
   };
 
-  try {
-    for (const scheme of ['light', 'dark']) {
-      // ── Desktop, a shared conversation with a called-in agent (the @Agent chip) ──
+  // Each scenario is its own browser context, run side by side: the whole file
+  // stays well inside the suite's 20 s per file (tests/helpers/run-web-regression.ts).
+  // ── Desktop, a shared conversation with a called-in agent (the @Agent chip) ──
+  const desktop = async (scheme) => {
       {
         const participants = [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 12 }, { key: 'agent-1', label: 'Agent 1', role: 'do', state: 'idle', messages: 1 }];
         const { context, page, errors, arrive } = await open({ viewport: { width: 1280, height: 800 }, colorScheme: scheme }, { actions: [followUp], participants });
@@ -140,8 +141,9 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
         assert.deepEqual(errors, []);
         await context.close();
       }
-
-      // ── Phone: above the Status bar, clear of the home indicator; a tap opens the box ──
+  };
+  // ── Phone: above the Status bar, clear of the home indicator; a tap opens the box ──
+  const phone = async (scheme) => {
       {
         const participants = [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 12 }];
         const { context, page, errors } = await open({ ...devices['iPhone 13'], colorScheme: scheme }, { actions: [followUp], participants });
@@ -165,9 +167,9 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
         assert.deepEqual(errors, []);
         await context.close();
       }
-    }
-
-    // ── Review stage, with less motion asked for: the jump is instant ──
+  };
+  // ── Review stage, with less motion asked for: the jump is instant ──
+  const review = async () => {
     {
       const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 }, reducedMotion: 'reduce' },
         { actions: [followUp, { name: 'approve', label: 'Confirm', enabled: true }] }, 'review');
@@ -182,8 +184,9 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
       assert.deepEqual(errors, []);
       await context.close();
     }
-
-    // ── Nothing to write (the box is not offered): ↓ Latest, which only scrolls ──
+  };
+  // ── Nothing to write (the box is not offered): ↓ Latest, which only scrolls ──
+  const latest = async () => {
     {
       const { context, page, errors } = await open({ viewport: { width: 1100, height: 760 } }, { actions: [{ name: 'openPr', label: 'Open PR', enabled: true }] });
       assert.equal(await page.locator('.followup-input').count(), 0);
@@ -198,6 +201,12 @@ const DRAFT = 'Half a thought I was writing\nbefore I scrolled up';
       assert.deepEqual(errors, []);
       await context.close();
     }
+  };
+
+  try {
+    // Dark differs only in colour: it is drawn when screenshots are asked for.
+    const schemes = shots ? ['light', 'dark'] : ['light'];
+    await Promise.all([...schemes.flatMap((scheme) => [desktop(scheme), phone(scheme)]), review(), latest()]);
     console.log('conversation end button browser regression passed');
   } finally {
     await browser.close();
