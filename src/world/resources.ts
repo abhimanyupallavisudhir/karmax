@@ -497,7 +497,10 @@ export class ProjectResourceService {
       ...(repositories.proxyReads ? { proxyReads: true } : {}) });
     this.restic = new ResticResources({ store, broker, tokens, locationOf, objects,
       endpoints: { host: () => this.loopbackUrl(),
-        world: (handle) => repositories.edge?.() ?? repositories.world?.(handle),
+        // Reads skip the edge: it carries upload bytes and nothing else (RepositoryEndpoints.world).
+        world: (handle, access) => access === 'read'
+          ? repositories.world?.(handle) ?? repositories.edge?.()
+          : repositories.edge?.() ?? repositories.world?.(handle),
         direct: (repository) => this.repositoryServer.directUploads(repository.name) },
       ...(repositories.cacheDir ? { cacheDir: repositories.cacheDir } : {}) });
     if (engine instanceof ObjectSnapshotEngine) engine.setAttachmentResolver(async (id) => (await store.getResourceAttachment(id)));
@@ -2632,7 +2635,8 @@ export class ProjectResourceService {
       revisionId?: string; parent?: string }> {
     const attachment = await this.requiredAttachment(attachmentId);
     if (!isSnapshotDriver(attachment.driver)) throw new Error(`resource "${attachment.name}" has no files to transfer`);
-    const base = this.edge?.() ?? options.publicUrl;
+    // Only an upload needs the edge; a read is redirected to the store by tavya.
+    const base = options.access === 'read' ? options.publicUrl : this.edge?.() ?? options.publicUrl;
     const expiresAt = Date.now() + 23 * 3_600_000;
     if (options.access === 'read') {
       const revisionId = options.revisionId ?? attachment.currentRevisionId;

@@ -61,11 +61,12 @@ async function fixture(options: { verifiesChecksums?: boolean } = {}) {
   const worlds = new WorldRegistry();
   worlds.register(new WorktreeProvider(path.join(dir, 'worlds')));
   let edgeUrl = '';
+  let originUrl = '';
   const resources = new ProjectResourceService(store, worlds, new ObjectSnapshotEngine(objects, broker, locations), broker,
-    undefined, locations, { objects, edge: () => edgeUrl, world: () => 'http://unused.invalid' });
+    undefined, locations, { objects, edge: () => edgeUrl, world: () => originUrl });
   // tavya's public route, counting the bytes uploaded to it (locks are a few hundred).
   const origin = { uploadBytes: 0 };
-  const originUrl = await listen((req, res) => {
+  originUrl = await listen((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     if (!url.pathname.startsWith(REPOSITORY_ROUTE)) { res.writeHead(404).end(); return; }
     if (req.method === 'POST' && !req.headers['x-tavya-edge']) origin.uploadBytes += Number(req.headers['content-length'] ?? 0);
@@ -77,7 +78,15 @@ async function fixture(options: { verifiesChecksums?: boolean } = {}) {
   const env: EdgeEnv = { ORIGIN: originUrl };
   const worker = await serveWorkerd({ modules: [{ name: 'worker.js', esModule: await bundleRepositoryEdge() }], bindings: { ORIGIN: originUrl } });
   cleanups.push(() => worker.close());
-  edgeUrl = worker.url;
+  // What reaches the edge: every request Cloudflare would count against the account's daily allowance.
+  const edge = { requests: [] as Array<{ method: string; path: string }> };
+  edgeUrl = await listen((req, res) => {
+    edge.requests.push({ method: req.method ?? 'GET', path: new URL(req.url ?? '/', 'http://x').pathname });
+    const forward = http.request(new URL(req.url ?? '/', worker.url), { method: req.method, headers: { ...req.headers, host: new URL(worker.url).host } },
+      (answer) => { res.writeHead(answer.statusCode ?? 502, answer.headers); answer.pipe(res); });
+    forward.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(forward);
+  });
   const attachment = await store.createResourceAttachment({ organizationId: project.organizationId!, projectId: project.id,
     name: 'Data', driver: 'volume@1', target: { kind: 'path', path: 'data' }, access: 'write', isolation: 'fork', source: {},
     credentialHandles: [], storageLocationId: managed.id, publish: 'review' });
@@ -91,7 +100,7 @@ async function fixture(options: { verifiesChecksums?: boolean } = {}) {
     vi.spyOn(worlds, 'open').mockResolvedValue(world);
     return { task, world };
   };
-  return { dir, store, project, managed, objects, s3, resources, attachment, sandbox, origin, edgeUrl, originUrl, env };
+  return { dir, store, project, managed, objects, s3, resources, attachment, sandbox, origin, edge, edgeUrl, originUrl, env };
 }
 
 it('saves from a world straight into the store through the edge, its bytes never passing through tavya, and restores', async () => {
@@ -118,6 +127,36 @@ it('saves from a world straight into the store through the edge, its bytes never
   const verified = await f.resources.verifyRevision(f.project.id, f.attachment.id, promoted.revision.id, 0, 1000);
   expect(verified.status).toBe('complete');
   expect(verified.files.find((file) => file.path === 'big.bin')?.sha256).toBe(sha256(changed));
+});
+
+it('restores and reads without the edge: only saves, which upload, go through it', async () => {
+  // Workers Free allows 100,000 requests a day; one restore of pramana's raw_data (8,909 packs) made ~8.8k (2026-12-14).
+  const f = await fixture();
+  const corpus = Array.from({ length: 40 }, (_, i) => ({ path: `pages/${i}.bin`, data: crypto.randomBytes(200 * 1024) }));
+  await f.resources.importFiles(f.attachment.id, corpus);
+  const { task, world } = await f.sandbox();
+  world.handle = await f.resources.materialize(f.project.id, task.id, world, 1);
+  world.handle = (await f.store.registerWorld(world.handle, f.project.id)) as typeof world.handle;
+  expect(sha256(fs.readFileSync(path.join(world.handle.root, 'data/pages/7.bin')))).toBe(sha256(corpus[7]!.data));
+  // World setup's restore (and the restic binary it fetched) never touched the edge.
+  expect(f.edge.requests).toEqual([]);
+  // An agent's own reads (tavya-data) are given tavya's URL too.
+  const repository = await f.resources.restic.current(f.attachment);
+  const reader = await f.resources.restic.worldReader(world, repository);
+  expect(reader.env.RESTIC_REPOSITORY).toBe(`rest:${f.originUrl}${REPOSITORY_ROUTE}${repository.name}/`);
+  // A laptop's read grant names tavya; its append grant the edge.
+  const read = await f.resources.workspaceGrant(f.attachment.id, { access: 'read', publicUrl: f.originUrl });
+  expect(read.env.RESTIC_REPOSITORY?.startsWith(`rest:${f.originUrl}/`)).toBe(true);
+  const append = await f.resources.workspaceGrant(f.attachment.id, { access: 'append', publicUrl: f.originUrl });
+  expect(append.env.RESTIC_REPOSITORY?.startsWith(`rest:${f.edgeUrl}/`)).toBe(true);
+
+  // A save goes through the edge: its uploads, plus the few reads restic makes to open the repository.
+  fs.writeFileSync(path.join(world.handle.root, 'data/pages/7.bin'), crypto.randomBytes(200 * 1024));
+  await f.resources.promote(task.id, f.attachment.id);
+  const uploads = f.edge.requests.filter((request) => request.method === 'POST' && /\/(data|index|snapshots)\//.test(request.path));
+  expect(uploads.length).toBeGreaterThan(0);
+  // Proportional to what changed (one file of 40), not to the repository: a handful of requests per restic run.
+  expect(f.edge.requests.length).toBeLessThan(80);
 });
 
 it('lets the edge store only what tavya allows, and only what matches its name', async () => {

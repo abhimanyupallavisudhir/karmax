@@ -36,8 +36,12 @@ export const RESTIC_ENGINE = 'restic@1';
 
 export interface RepositoryEndpoints {
   /** Base URL (no trailing slash) at which a remote world reaches the
-   * repositories: the edge when one is deployed, else this server. */
-  world(handle: WorldHandle): string | undefined;
+   * repositories with a grant of `access`. Only uploads need the edge (it
+   * carries their bytes past this server), so a save gets the edge when one
+   * is deployed and a reader gets this server, whose answers to reads are
+   * redirects to the store anyway: a restore then costs the edge nothing
+   * (one of pramana's made ~8.8k Worker requests, 2026-12-14). */
+  world(handle: WorldHandle, access: RepositoryAccess): string | undefined;
   /** Whether a world's uploads go from the edge straight into the store,
    * holding none of them in this server's memory. */
   direct?(repository: Repository): Promise<boolean>;
@@ -439,7 +443,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       }, options.hostConcurrency);
       return;
     }
-    const base = this.deps.endpoints.world(world.handle);
+    const base = this.deps.endpoints.world(world.handle, 'read');
     if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
     const binary = await this.worldBinary(world, base, items[0]!.repository);
     // The plan holds every item's grant and password: written mode 600 beside
@@ -1062,7 +1066,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * the binary there and a read grant for the repository. */
   async worldReader(world: World, repository: Repository): Promise<{ binary: string; env: Record<string, string>; expiresAt: number }> {
     const remote = isRemoteWorldKind(world.handle.kind);
-    const base = remote ? this.deps.endpoints.world(world.handle) : await this.deps.endpoints.host();
+    const base = remote ? this.deps.endpoints.world(world.handle, 'read') : await this.deps.endpoints.host();
     if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
     const binary = remote ? await this.worldBinary(world, base, repository) : hostResticBinary();
     const expiresAt = Date.now() + TOKEN_HOURS * 3_600_000;
@@ -1301,7 +1305,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * has everything already stored. */
   private async inWorld(world: World, attachment: Repository, access: RepositoryAccess, quota: boolean, args: string[],
     options: ResticRunOptions & { cwd?: string; prefix?: string; suffix?: string }): Promise<ResticRun> {
-    const base = this.deps.endpoints.world(world.handle);
+    const base = this.deps.endpoints.world(world.handle, access);
     if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
     const binary = await this.worldBinary(world, base, attachment);
     const command = `set -e\n${options.prefix ? `${options.prefix}\n` : ''}${options.cwd ? `cd -- ${quote(options.cwd)}\n` : ''}`
