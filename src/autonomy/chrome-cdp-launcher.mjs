@@ -261,11 +261,12 @@ const RELAY_TOOL = {
     + 'Use it when a site turns this cloud computer away (403, 429, "access denied", a captcha or bot check): many sites block datacenter addresses. '
     + 'The site then sees their IP address, so act as they would. Sites that turned the browser away are switched automatically when their computer is online; '
     + 'this tool switches one yourself (stop: true switches it back), and says whether their computer is online. '
-    + 'If the answer lists other people’s computers, `ask` (a userId from it) asks that person to let this task use theirs.',
+    + 'Their computer offline and you need it: `ask: "person"` gives them a step to turn it on, which ticks itself and resumes this task when it is online; '
+    + 'end your turn after asking, and never ask them in a message. If the answer lists other people’s computers, `ask` (a userId from it) asks that person to let this task use theirs.',
   inputSchema: { type: 'object', properties: {
     site: { type: 'string', description: 'The site or a URL on it, e.g. "example.com".' },
     stop: { type: 'boolean', description: 'Load the site through the task’s own computer again.' },
-    ask: { type: 'string', description: 'The userId of another person whose computer this task asks to use.' },
+    ask: { type: 'string', description: '"person": ask the person this task acts for to turn their computer on (or allow it). A userId: ask that person to let this task use theirs.' },
     why: { type: 'string', description: 'With ask: why, in a sentence they will read.' },
   }, required: ['site'] },
 };
@@ -277,8 +278,9 @@ async function relayToolCall(args = {}) {
     const answer = await relayCall('/ask', { owner: String(args.ask), why: args.why ? String(args.why) : undefined });
     if (!answer) return { ...text('Could not reach tavya to ask.'), isError: true };
     if (answer.status !== 'pending' && answer.status !== 'allowed') return { ...text(answer.error ?? answer.message ?? 'The ask failed.'), isError: true };
-    await relayCall('/route', { site: args.site, through: 'relay' });
-    return text(`${answer.message} ${String(args.site)} goes through their computer once they do; until then it loads through the task’s own connection.`);
+    const routed = await relayCall('/route', { site: args.site, through: 'relay' });
+    if (answer.status === 'allowed') return text(`${answer.message} ${routed?.message ?? ''}`.trim());
+    return text(`${answer.message} ${String(args.site)} goes through their computer once it serves this task; until then it loads through the task’s own connection.`);
   }
   const answer = await relayCall('/route', { site: String(args.site ?? ''), through: args.stop ? 'direct' : 'relay' });
   if (!answer) return { ...text('The relay proxy did not answer.'), isError: true };

@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
-import { RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayLogEntry } from '../domain/browsing-relay.js';
+import { RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayLogEntry } from '../domain/browsing-relay.js';
 import { ValidationError } from './errors.js';
 
 type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
@@ -63,6 +63,10 @@ export async function relayGrant(store: Pick<Store, 'kvGet'>, taskId: string): P
 
 export interface RelayRequest {
   id: string;
+  /** `online`: the relay is allowed but offline, and the task asks its owner to
+   * turn it on ("Turn on browsing through your computer"); it ticks itself
+   * when that relay comes online (settleOnlineAsks). Absent: an approval. */
+  want?: 'online';
   taskId: string;
   projectId: string;
   organizationId: string;
@@ -75,7 +79,7 @@ export interface RelayRequest {
   dismissed?: boolean;
   createdAt: number;
   updatedAt: number;
-  resolution?: { action: 'task' | 'always' | 'deny'; by: string; at: number };
+  resolution?: { action: 'task' | 'always' | 'deny' | 'online'; by: string; at: number };
   /** Taken back by the asking task (withdraw_ask). */
   withdrawn?: { by: string; reason: string };
 }
@@ -96,9 +100,10 @@ export async function relayRequests(store: Pick<Store, 'kvEntries'>, filter: { t
   return out.sort((a, b) => a.createdAt - b.createdAt);
 }
 
-/** A pending request of this task for this owner's relay, or a new one. */
+/** A pending request of this task for this owner's relay (of the same kind: an approval, or a turn-on ask), or a new one. */
 export async function openRelayRequest(store: Kv, args: Omit<RelayRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>): Promise<{ request: RelayRequest; created: boolean }> {
-  const existing = (await relayRequests(store, { taskId: args.taskId })).find((r) => r.owner === args.owner && r.status === 'pending');
+  const existing = (await relayRequests(store, { taskId: args.taskId }))
+    .find((r) => r.owner === args.owner && r.status === 'pending' && r.want === args.want);
   if (existing) return { request: existing, created: false };
   const now = Date.now();
   const request: RelayRequest = { ...args, id: `rrq_${randomUUID().replace(/-/g, '').slice(0, 20)}`, status: 'pending', createdAt: now, updatedAt: now };
@@ -127,6 +132,61 @@ export async function resolveRelayRequest(store: Kv, request: RelayRequest, acti
   await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(next));
   if (action !== 'deny') await store.kvSet(GRANT(request.taskId), JSON.stringify({ owner: request.owner, by, at: now, requestId: request.id } satisfies RelayGrant));
   return next;
+}
+
+// ── asks to turn a relay on (wiki features/browsing-relay § Asking for it) ──
+
+/** The turn-on asks a task waits on: pending, not put aside. */
+export async function pendingOnlineAsks(store: Pick<Store, 'kvEntries'>, taskId: string): Promise<RelayRequest[]> {
+  return (await relayRequests(store, { taskId })).filter((r) => r.want === 'online' && r.status === 'pending' && !r.dismissed);
+}
+
+/** The owner's relay came online: every turn-on ask for it is answered (by them), ignored ones too. */
+export async function settleOnlineAsks(store: Kv, owner: string, now = Date.now()): Promise<RelayRequest[]> {
+  const settled: RelayRequest[] = [];
+  for (const request of await relayRequests(store, { owner })) {
+    if (request.want !== 'online' || request.status !== 'pending') continue;
+    const next: RelayRequest = { ...request, status: 'allowed', updatedAt: now, resolution: { action: 'online', by: owner, at: now } };
+    await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(next));
+    settled.push(next);
+  }
+  return settled;
+}
+
+/** When a relay dropped, and which tasks were told (so they hear when it is back). */
+export interface RelayDrop { at: number; cause: RelayDropCause; label?: string; tasks: string[] }
+const DROPPED = (owner: string) => `relay:dropped:${owner}`;
+
+export async function relayDrop(store: Pick<Store, 'kvGet'>, owner: string): Promise<RelayDrop | undefined> {
+  try { const raw = await store.kvGet(DROPPED(owner)); return raw ? JSON.parse(raw) as RelayDrop : undefined; } catch { return undefined; }
+}
+export async function saveRelayDrop(store: Pick<Store, 'kvSet' | 'kvDelete'>, owner: string, drop: RelayDrop | undefined): Promise<void> {
+  if (drop) await store.kvSet(DROPPED(owner), JSON.stringify(drop)); else await store.kvDelete(DROPPED(owner));
+}
+
+// ── which computer each task's browsing goes through (sticky) ──
+
+const BOUND_PREFIX = 'relay:bound:';
+
+export async function relayBinding(store: Pick<Store, 'kvGet'>, taskId: string): Promise<RelayBinding | undefined> {
+  try { const raw = await store.kvGet(BOUND_PREFIX + taskId); return raw ? JSON.parse(raw) as RelayBinding : undefined; } catch { return undefined; }
+}
+export async function saveRelayBinding(store: Pick<Store, 'kvSet' | 'kvDelete'>, taskId: string, binding: RelayBinding | undefined): Promise<void> {
+  if (binding) await store.kvSet(BOUND_PREFIX + taskId, JSON.stringify(binding)); else await store.kvDelete(BOUND_PREFIX + taskId);
+}
+/** Every task bound to one of this owner's computers. */
+export async function relayBindings(store: Pick<Store, 'kvEntries'>, owner: string): Promise<Array<{ taskId: string; binding: RelayBinding }>> {
+  const out: Array<{ taskId: string; binding: RelayBinding }> = [];
+  for (const { key, value } of await store.kvEntries(BOUND_PREFIX)) {
+    try { const binding = JSON.parse(value) as RelayBinding; if (binding.owner === owner) out.push({ taskId: key.slice(BOUND_PREFIX.length), binding }); }
+    catch { /* skip */ }
+  }
+  return out;
+}
+
+/** The tasks whose browsing went through this owner's relay since `since` (from the owner's log). */
+export async function relayLogTasks(store: Pick<Store, 'kvEntries'>, owner: string, since: number): Promise<string[]> {
+  return [...new Set((await relayLogEntries(store, owner)).filter(({ entry }) => entry.last >= since).map(({ entry }) => entry.taskId))];
 }
 
 // ── the owner's log ──
@@ -180,4 +240,6 @@ export async function deleteRelayData(store: Kv, userId: string): Promise<void> 
   await store.kvDelete(SETTINGS(userId));
   for (const { key } of await store.kvEntries(LOG(userId))) await store.kvDelete(key);
   for (const request of await relayRequests(store, { owner: userId })) await store.kvDelete(RELAY_REQUEST_PREFIX + request.id);
+  await store.kvDelete(DROPPED(userId));
+  for (const { taskId } of await relayBindings(store, userId)) await store.kvDelete(BOUND_PREFIX + taskId);
 }

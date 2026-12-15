@@ -442,20 +442,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id; merchant in request_spend must be the checkout domain.',
+      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Use the returned request_id within 30 minutes of the grant (or of its approval, however late that came); merchant in request_spend must be the checkout domain.'
+      + ' The number and CVC are typed into the page, never given to you, then masked (masked: true): screenshots show dots and snapshots leave those fields out. Never read the filled fields\' values (e.g. with evaluate_script), and when masked is false take no screenshot of the form: either would put the card in your context.'
+      + ' A separate year field gets two digits when it takes two (maxlength 2, YY). @tab stays on the box a checkout moves focus to by itself once a field is complete.'
+      + ' Only text inputs are filled: choose dropdowns (country, a month/year select) and type a state/region, which the card does not carry, with your browser tools.',
     parameters: {
       type: 'object',
       properties: {
         request_id: { type: 'string' },
         number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field with the browser tool.' },
-        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing.' },
+        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing (not when the checkout already moved focus on).' },
         expiry_selector: { type: 'string', description: 'Combined MM/YY field. Use this or both month/year selectors. @tab advances once from the prior field.' },
         exp_month_selector: { type: 'string' },
         exp_year_selector: { type: 'string' },
         line1_selector: { type: 'string', description: 'Optional billing street field; filled only when the card carries a billing address.' },
         city_selector: { type: 'string', description: 'Optional billing city field.' },
         postal_code_selector: { type: 'string', description: 'Optional billing postal/ZIP field.' },
-        country_selector: { type: 'string', description: 'Optional billing country field.' },
+        country_selector: { type: 'string', description: 'Optional billing country text field (a country dropdown is not filled).' },
       },
       required: ['request_id', 'number_selector', 'cvc_selector'],
     },
@@ -808,7 +811,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {

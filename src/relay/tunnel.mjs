@@ -27,6 +27,7 @@ import { Duplex, Transform } from 'node:stream';
 import { BlockList, isIP } from 'node:net';
 import net from 'node:net';
 import dnsPromises from 'node:dns/promises';
+import { randomUUID } from 'node:crypto';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -445,10 +446,14 @@ export function normalizeCaps(raw = {}) {
  *   connect?: (address: string, port: number) => import('node:net').Socket,
  *   WebSocket?: typeof globalThis.WebSocket,
  *   now?: () => number,
+ *   instance?: string,
+ *   service?: boolean,
  * }} options
  */
 export function startRelay(options) {
-  const { url, headers, label, version = '', onEvent = () => {}, lookup = defaultLookup, now = Date.now } = options;
+  const { url, headers, label, version = '', onEvent = () => {}, lookup = defaultLookup, now = Date.now, service = false } = options;
+  // This process's own id: tavya keeps a task's browsing on the same computer across its reconnects.
+  const instance = options.instance ?? randomUUID();
   const WS = options.WebSocket ?? globalThis.WebSocket;
   const caps = normalizeCaps(options.caps);
   const allow = parseLanAllow(options.lan);
@@ -564,7 +569,7 @@ export function startRelay(options) {
       },
     });
     mux = channel;
-    socket.onopen = () => { opened = true; channel.control({ type: 'hello', label, version, protocol: PROTOCOL_VERSION, caps, lan: allow.length }); };
+    socket.onopen = () => { opened = true; channel.control({ type: 'hello', label, version, protocol: PROTOCOL_VERSION, caps, lan: allow.length, instance, service }); };
     socket.onmessage = (event) => { if (typeof event.data !== 'string') channel.receive(event.data); };
     socket.onerror = () => { /* onclose follows */ };
     socket.onclose = (event) => {

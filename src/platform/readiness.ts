@@ -15,7 +15,8 @@ import type { ConfigHomeManager } from '../autonomy/config-homes.js';
 import { credentialProvider, credentialServesProfile, mockAgentEnabled, planAllowed, profilePlanFlag } from '../agent/provider-registry.js';
 import { enabledFeatures } from './early-access.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelRelativeCost, type IncludedModelSettings } from '../agent/included-model.js';
-import { creditRail, type CreditRail } from '../agent/model-gateways.js';
+import { creditRail, type CreditRail, gatewayUsageProvider } from '../agent/model-gateways.js';
+import { passThroughMultiplier } from '../domain/entitlements.js';
 import { catalogueModelId } from '../agent/model-prices.js';
 import { DEFAULT_MCP_CONNECTIONS, defaultEffort, defaultModel, roleDefaultProfile } from '../agent/profiles.js';
 import { enumerateCredentials, resolveCredentials, type Credential } from './credentials.js';
@@ -183,13 +184,15 @@ export async function projectReadiness(deps: ReadinessDeps,
 }
 
 /** How many times the included model's cost a task on the credit costs: its
- * model at OpenRouter's (list) prices, × a gateway's price multiplier. */
+ * model at OpenRouter's (list) prices, × a gateway's price multiplier, which
+ * pays no OpenRouter fee (passThroughMultiplier). */
 async function relativeCost(included: IncludedModelSettings, rail: CreditRail,
   agent: Pick<AgentProfile, 'model' | 'effort'>): Promise<number | undefined> {
   if (rail.kind === 'included') return includedModelRelativeCost(included, agent.model!, agent.effort);
   const id = catalogueModelId(rail.model);
   const listed = id ? await includedModelRelativeCost(included, id, agent.effort) : undefined;
-  return listed === undefined ? undefined : listed * (rail.kind === 'gateway' ? rail.gateway.priceMultiplier : 1);
+  return listed === undefined ? undefined : listed * (rail.kind === 'gateway'
+    ? rail.gateway.priceMultiplier * passThroughMultiplier(gatewayUsageProvider(rail.gateway.id)) / passThroughMultiplier('openrouter') : 1);
 }
 
 async function storageReadiness(deps: ReadinessDeps, organizationId: string): Promise<Pick<Readiness, 'storage'>> {

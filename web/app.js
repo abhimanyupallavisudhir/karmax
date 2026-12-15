@@ -20812,13 +20812,13 @@ function todoMarkHtml(item, where) {
 // or dropped line, and its mark-seen tick.
 function statusTagsHtml(item, where) {
   const tags = [];
-  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
+  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you marked it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
   // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
-  if (item.unseen && statusSeeable(item))
+  if ((item.unseen || item.updated) && statusSeeable(item))
     tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
   return tags.join('');
 }
@@ -21306,7 +21306,7 @@ async function dismissTodo(v, item) {
   // A card item of its own: a step put aside for everyone, anything else put away for the reader.
   if (!todoIsDerived(item)) {
     const step = itemSection(item) === 'you';
-    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, seenAt: Date.now() });
+    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, updated: false, seenAt: Date.now() });
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(item.id)}/dismiss`, { method: 'POST', body: '{}' });
       toast(step ? 'Not now' : 'Put away');
@@ -21545,9 +21545,9 @@ function statusTabItemHtml(v, item, state) {
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
-    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. Back if it changes.';
+    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
   const mayDismiss = derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway;
+    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item);
   const dismiss = mayDismiss
     ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
@@ -21566,7 +21566,7 @@ function statusTabItemHtml(v, item, state) {
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
       ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
-    const seen = statusSeeable(item) ? (item.unseen
+    const seen = statusSeeable(item) ? (item.unseen || item.updated
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
@@ -24761,7 +24761,7 @@ function insightComputeTile(data, tile) {
   if (!c || !(c.totals.activeSeconds || c.totals.diskGbHours || c.previous.activeSeconds || c.credit)) return '';
   const time = insDuration(c.totals.activeSeconds * 1000);
   if (!c.money) return tile('Compute', 'Time machines ran for your tasks', time, insDelta(c.totals.activeSeconds, c.previous.activeSeconds, data.days));
-  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed compute is charged to your credit at ${c.multiplier}× list.`,
+  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed computers are charged to your credit at ${c.multiplier}× list.`,
     insMoney(c.totals.listMicros), insDelta(c.totals.listMicros, c.previous.listMicros, data.days),
     c.totals.chargedMicros ? `${insMoney(c.totals.chargedMicros)} charged` : `${time} machine`);
 }
@@ -25052,7 +25052,7 @@ function insightComputeHtml(data) {
   return `<section class="card ins-card ins-compute"><div class="ins-card-h"><span>Compute</span>${seg}</div>
     <table class="ins-table"><thead><tr><th><span class="sr-only">${esc(by)}</span></th><th class="num ins-time-col" title="Time machines ran">Machine</th>
       ${c.money ? '<th class="num" title="What the provider bills, at its list price">List</th>' : ''}
-      ${charged ? `<th class="num" title="Charged to your compute credit: managed compute at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
+      ${charged ? `<th class="num" title="Charged to your credit: managed computers at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
     <tbody>${body}</tbody></table></section>`;
 }
 
@@ -25204,7 +25204,7 @@ function insightCreditHtml(data) {
       axis: [[0, date(0)], [days - 1, date(days - 1)]],
       tip: (i) => `<div class="ins-tip-h">${esc(date(i))}</div>${i <= today ? insTipRow('Charged so far', insMoney(spent[i]), 'var(--accent)')
         : insTipRow('At this pace', insMoney(projection[i]), 'var(--accent)')}${insTipRow('Credit', insMoney(total))}` })}
-    <div class="ins-foot" title="Managed compute is charged at ${data.compute.multiplier}× the provider's list price; your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
+    <div class="ins-foot" title="Managed computers are charged at ${data.compute.multiplier}× the provider's list price; models, images, speech and apps at cost plus fees. Your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
 }
 
 // Where provider "Any" put this organization's computers, and why.
@@ -31628,9 +31628,12 @@ async function hydratePersonalRelay(card) {
   const r = view.relay || {};
   const attr = 'data-relay-sharing';
   const since = r.since ? new Date(r.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
+  const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
+  const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
   const status = r.online
-    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(r.version || '')}">${esc(r.label || 'A computer')}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
-    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(computersTip)}">${esc(computers.map((c) => c.label).join(', '))}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
   box.innerHTML = `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
@@ -38136,7 +38139,7 @@ function openModelGatewayDialog(gateway, onSaved) {
       <label class="form-row"><span>API key</span><input class="gateway-key" type="password" autocomplete="off" placeholder="${gateway?.keyConfigured ? 'Saved · leave blank to keep' : 'Key the gateway accepts'}"></label>
       <label class="form-row"><span>Models ${policyTip('As Claude Code or Codex names them, comma-separated')}</span>
         <input class="gateway-models" value="${esc((gateway?.models || []).join(', '))}" placeholder="claude-opus-5-5, claude-haiku-5-5, gpt-6.1-sol"></label>
-      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price; organizations pay this × their compute markup')}</span>
+      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price: what this gateway costs you. Organizations pay it plus payment fees')}</span>
         <input class="gateway-price" type="number" min="0.01" max="100" step="0.01" value="${esc(String(gateway?.priceMultiplier ?? 1))}"></label>
       <label class="switch"><input class="toggle gateway-enabled" type="checkbox" ${gateway?.enabled ? 'checked' : ''}>Offer to organizations</label></div>
     <div class="modal-actions">${gateway ? '<button class="btn danger gateway-delete" type="button">Delete</button>' : ''}<span class="label-row-fill"></span><button class="btn gateway-cancel" type="button">Cancel</button><button class="btn primary gateway-save" type="button">Save</button></div></div>`;
@@ -38690,7 +38693,7 @@ function planBillingMarkup(e, state) {
       <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
     ${giftRows}
-    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
+    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge for this organization's computers. Models and what agents buy stay at cost plus fees, or this if lower. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
@@ -41140,7 +41143,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour), and for the AI models agents use through ${esc(siteName())} and what they buy through it (images, video, speech, apps), at what ${esc(siteName())} pays for them plus payment fees. The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
@@ -41156,37 +41159,33 @@ function openPublicAuth(path, render) {
 
 // ── public landing ───────────────────────────────────────────────────────────
 // The landing wears the console's look (light or dark, default or classic), like
-// Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
-// visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
+// Docs and Pricing: the line and the launch film, what has been built with tavya, where
+// other agents stop (each pictured by the console in the visitor's look: screenshots in
+// web/media/landing/<name>-light|dark.webp from design/landing-v3, and parts drawn with the
+// console's own pieces), how it compares, why it is safe, the questions, the last word.
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
 const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
-// Its words (how a task goes, the autonomous company, what every task gets, how it
-// compares, what people say, the questions) are web/site.js's, which the gateway reads too.
+// Its words are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
+const LANDING_SHOT_SIZES = { 'fan-out': [319, 367], vault: [960, 420], models: [650, 357], files: [742, 304] };
+// The Built-with pictures, as the launch film's closing gallery shows them: its stills and Pramāṇa's page (their pixel sizes).
+const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], video: [752, 312], photos: [752, 310] };
 
-// Shared grouped comparison table for the landing page and /compare.
+// Shared grouped comparison table for the landing page and /compare: green ✓, amber ◐, red ✕.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
-  const { compare, compareCell } = globalThis.KarmaxSite;
+  const { compare, compareCell, compareMark } = globalThis.KarmaxSite;
   const colSpan = compare.products.length + 1;
+  // What each tone says to a screen reader, before a label.
+  const spoken = { yes: 'Yes', partial: 'Partly', no: 'No', limit: 'No' };
   const compared = (value) => {
-    const parsed = compareCell(value);
-    if (parsed.tone === 'yes') {
-      return parsed.text
-        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
-    }
-    if (parsed.tone === 'no') {
-      return parsed.text
-        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="no"><span aria-label="No">✕</span></td>';
-    }
-    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+    const { tone, text } = compareCell(value);
+    const cls = tone === 'limit' ? 'no' : tone;
+    if (!text) return `<td class="${cls}"><span aria-label="${spoken[tone]}">${compareMark[tone]}</span></td>`;
+    return `<td class="${cls} note"><span class="cmp-badge"><i aria-hidden="true">${compareMark[tone]}</i> <span class="sr-only">${spoken[tone]}: </span>${esc(text)}</span></td>`;
   };
   const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
   const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
@@ -41195,35 +41194,54 @@ function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMa
     <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
   </table>`;
 }
+// The three tones, in words, under a comparison.
+function compareLegend() {
+  return '<span class="cmp-legend" aria-hidden="true"><span class="yes">✓ Yes</span><span class="partial">◐ Partly</span><span class="no">✕ No</span></span>';
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
   const { landing, compare, source } = globalThis.KarmaxSite;
   const film = landingFilmCut();
-  const [stepsTitle, steps] = landing.steps;
-  const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
-  const [featuresTitle, features] = landing.features;
-  // A heading whose last words are the point: "Build the *autonomous company*".
-  const pointed = (title, words) => esc(title).replace(new RegExp(`${words}$`), `<em>${words}</em>`);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [exploreLabel, exploreHref] = landing.explore;
   // A screenshot in the visitor's look: the light and dark one, CSS shows one.
   const shot = (name, alt) => {
     const [width, height] = LANDING_SHOT_SIZES[name];
-    return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    return `<div class="lp-shot">${['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('')}</div>`;
   };
-  const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const icon = (paths) => `<svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+  const icons = { mail: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="m3 5.5 7 5 7-5"/>'),
+    card: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M2.5 8.5h15M5.5 12.5h3"/>') };
+  // The parts each picture adds to its screenshot, drawn with the console's pieces.
+  const parts = {
+    models: () => `<ol class="lp-thread">${landing.thread.map(([harness, name, text]) => `<li><b><i class="lp-harness" data-harness="${harness}"></i>${esc(name)}</b><p>${esc(text)}</p></li>`).join('')}</ol>`,
+    vault: () => `<ul class="lp-moments">${landing.agency.map(([kind, title, detail, outcome]) => `<li>${icons[kind]}<span><b>${esc(title)}</b><small>${esc(detail)}</small></span><i>${esc(outcome)}</i></li>`).join('')}</ul>`,
+    'fan-out': () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`,
+  };
+  const figure = (name, alt) => name === 'team'
+    ? `<figure class="lp-figure" aria-label="${esc(alt)}"><ul class="lp-team">${landing.team.map(([initials, who, level, note]) => `<li><i aria-hidden="true">${esc(initials)}</i><span><b>${esc(who)}</b>${note ? `<small>${esc(note)}</small>` : ''}</span><em>${esc(level)}</em></li>`).join('')}</ul></figure>`
+    : `<figure class="lp-figure" data-name="${name}">${shot(name, alt)}${parts[name]?.() || ''}</figure>`;
+  const builtArt = (name, alt) => {
+    const [width, height] = LANDING_BUILT_SIZES[name];
+    return `<img src="/media/landing/built-${name}.webp" alt="${esc(alt)}" width="${width}" height="${height}" loading="lazy" decoding="async">`;
+  };
+  const comparison = compare.groups.length ? `<section class="lp-compare" id="compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
         <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
-        <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
+        <p class="lp-compare-foot">${compareLegend()}<span>${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></span></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
-  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
-    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
+  const heroMeta = ['Open source (AGPL-3.0)',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free trial for ${trial.trialDays} days, no card needed`] : []), 'Self-host or managed cloud'].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
+  const external = '<span class="lp-out" aria-hidden="true">↗</span>';
   installPublicLinks();
   document.body.classList.add('landing-active');
   document.title = `${siteName()} — the best agent workspace for all your work`;
@@ -41237,7 +41255,7 @@ function renderLanding() {
         <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
-        <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <a class="landing-start" id="landing-start" href="/signup">Start free</a>
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
@@ -41254,9 +41272,10 @@ function renderLanding() {
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
         <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
-        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
+        <p class="lp-lede">${esc(landing.lede)}</p>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
+          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" id="landing-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
         </div>
         <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
@@ -41266,35 +41285,37 @@ function renderLanding() {
         </figure>
       </section>
 
-      <section class="lp-steps" aria-labelledby="lp-steps-title">
-        <h2 id="lp-steps-title">${esc(stepsTitle)}</h2>
-        <ol>${steps.map(([name, title, line, alt]) => `
-          <li class="lp-step"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot">${shot(name, alt)}</figure></li>`).join('')}
-        </ol>
-      </section>
-
-      <section class="lp-auto" aria-labelledby="lp-auto-title">
-        <h2 id="lp-auto-title">${pointed(autonomyTitle, 'autonomous company')}</h2>
-        <p class="lp-auto-lede">${esc(autonomyLine)}</p>
-        <div class="lp-auto-grid">${autonomy.map(([name, title, line, alt]) => `
-          <article class="lp-auto-card"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot"${name === 'automations' ? ` aria-label="${esc(alt)}"` : ''}>${name === 'automations' ? automations() : shot(name, alt)}</figure></article>`).join('')}
-        </div>
-      </section>
-
-      <section class="lp-features" aria-labelledby="lp-features-title">
-        <h2 id="lp-features-title">${esc(featuresTitle)}</h2>
-        <div class="lp-grid">${features.map(([name, title, line, alt]) => `
-          <article class="lp-feature"><h3>${esc(title)}</h3>
-            <p>${esc(line)}</p>
-            <figure class="lp-shot"${name === 'fan-out' ? ' data-anchor="center"' : ''}>${shot(name, alt)}</figure></article>`).join('')}
-        </div>
+      <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
+        <h2 id="lp-built-title">${esc(builtTitle)}</h2>
+        <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          return `
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+        }).join('')}
+        </ul>
       </section>
 
       ${comparison}
 
-      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
-        <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>` : ''}
+      <section class="lp-caps" aria-labelledby="lp-caps-title">
+        <h2 id="lp-caps-title">${esc(capTitle)}</h2>
+        ${capabilities.map(([name, label, title, line, points, alt]) => `
+        <article class="lp-cap" data-name="${name}">
+          <div class="lp-cap-text">
+            <p class="lp-kicker">${esc(label)}</p>
+            <h3>${esc(title)}</h3>
+            <p>${esc(line)}</p>
+            <ul class="lp-points">${points.map((point) => `<li>${esc(point)}</li>`).join('')}</ul>
+          </div>
+          ${figure(name, alt)}
+        </article>`).join('')}
+      </section>
+
+      <section class="lp-trust" aria-labelledby="lp-trust-title">
+        <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
+        <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
+        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+      </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
@@ -41305,15 +41326,16 @@ function renderLanding() {
 
       <section class="lp-end" aria-labelledby="lp-end-title">
         <div class="lp-end-mark" aria-hidden="true">${brandMark()}</div>
-        <h2 id="lp-end-title">Just do things.</h2>
+        <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Get started with ${site}</a>
-          <a class="lp-ghost" href="/pricing">See pricing</a>
+          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p>Just do things.</p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);
