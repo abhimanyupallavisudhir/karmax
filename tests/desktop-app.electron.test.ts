@@ -93,13 +93,13 @@ describe.skipIf(!runnable)('the desktop app', () => {
 
   it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
     const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
-    const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { window.open('/profile', '_blank', 'noopener'); })]);
+    const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
     await child.waitForLoadState('domcontentloaded');
     expect(child.url()).toBe(`${g.url}/profile`);
     expect(await child.evaluate(() => (globalThis as any).Capacitor?.isNativePlatform())).toBe(true);
     const shown = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
     expect(shown).toHaveLength(2);
-    const opened = shown.find((w) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
+    const opened = shown.find((w: any) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
     expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
     expect(opened.menu).toBe(true);
     // Its menu's Close Window closes it; the main window stays.

@@ -13599,13 +13599,15 @@ function addAttemptButton(cls = '') {
 // Follow the rendered links so keyboard navigation uses the same pinned routes
 // and tab selection as clicking an attempt card. A draft's form floats above its
 // task page, so the form's own switcher wins.
-function cycleAttempt(delta) {
-  if (!S.selected || !S.view) return;
+// The attempt card { / } reach (a link to that attempt's page), or null.
+function adjacentAttemptCard(delta) {
+  if (!S.selected || !S.view) return null;
   const cards = [...($('#tf-page') || document).querySelectorAll('[data-attempt-select]')];
   const index = cards.findIndex((card) => card.dataset.attemptSelect === S.selected);
-  if (cards.length < 2 || index < 0) return;
-  cards[(index + delta + cards.length) % cards.length].click();
+  if (cards.length < 2 || index < 0) return null;
+  return cards[(index + delta + cards.length) % cards.length];
 }
+function cycleAttempt(delta) { adjacentAttemptCard(delta)?.click(); }
 
 function wireAttempts(v) {
   document.querySelectorAll('[data-attempt-principal]').forEach((button) => {
@@ -40188,8 +40190,8 @@ function allCommands() {
   // (help: false here) so they're discoverable before a page is open.
   add({ id: 'task.back', title: 'Back to the list', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
   const attemptsAvailable = !!(S.selected && S.view && document.querySelectorAll('[data-attempt-select]').length > 1);
-  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
-  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
+  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(-1)), run: () => cycleAttempt(-1) });
+  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(1)), run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
   add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
   add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
