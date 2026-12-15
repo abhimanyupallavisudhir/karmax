@@ -4,7 +4,10 @@
  * copy, so it always speaks this server's protocol. Load it unpacked in Chrome
  * or Edge (chrome://extensions → Developer mode → Load unpacked); the store
  * listings are the other way in. Its manifest's key keeps its ID — and so its
- * sign-in address — the same for every copy.
+ * sign-in address — the same for every copy. `storeFiles` is the same extension
+ * packaged for the Chrome Web Store and Edge Add-ons (wiki ops/chrome-web-store):
+ * at the zip's root and without the key, since a store gives its listing an ID
+ * of its own (scripts/extension-store-zip.ts writes it).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,6 +32,16 @@ export function extensionFiles(root = ROOT): Array<{ name: string; data: Buffer 
   };
   walk(root);
   return out;
+}
+
+/** What a store's upload holds: the same files at the zip's root, the manifest without its `key`. */
+export function storeFiles(root = ROOT): Array<{ name: string; data: Buffer }> {
+  return extensionFiles(root).map(({ name, data }) => {
+    const relative = name.replace(/^tavya-extension\//, '');
+    if (relative !== 'manifest.json') return { name: relative, data };
+    const { key: _key, ...manifest } = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+    return { name: relative, data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`) };
+  });
 }
 
 /** A plain zip (deflate), enough for every unzip tool and the stores' uploads. */

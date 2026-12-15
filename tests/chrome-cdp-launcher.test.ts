@@ -73,7 +73,7 @@ it('refuses to attach to an unowned CDP endpoint (AU-20)', async () => {
   try {
     await expect(exec(process.execPath, [launcher], { timeout: 3000, env: { ...process.env,
       KARMAX_CDP_PORT: String(port), KARMAX_CDP_KEEP_ALIVE: '0', KARMAX_CDP_MCP_BIN: process.execPath,
-    } })).rejects.toThrow(/already in use/);
+    } })).rejects.toThrow(/is held by process \d+/);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 
@@ -161,13 +161,160 @@ it('still refuses a retained-world endpoint served from another profile (AU-20)'
     await expect(exec(process.execPath, [launcher], { timeout: 5000, env: { ...process.env,
       KARMAX_CDP_PORT: String(port), KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_MCP_BIN: process.execPath,
       KARMAX_CDP_USER_DATA_DIR: path.join(dir, 'profile'),
-    } })).rejects.toThrow(/already in use by an unowned browser/);
+    } })).rejects.toThrow(/is held by process \d+ \(node\): stop it or start it on another port/);
     // The foreign server keeps running.
     expect((await fetch(`http://127.0.0.1:${port}/`)).ok).toBe(true);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// #1456 (2026-12-15): an agent's own signed-in Chrome, started in a job on
+// Chrome's conventional 9222, held tavya's browser port; the launcher refused
+// it and every turn restarted, then went on without browser tools. tavya's
+// browser has its own port, the agent is told why when something holds it
+// anyway, and the turn starts without the tools at once instead of failing.
+describe('tavya\'s own browser port', () => {
+  const freePort = async () => {
+    const reservation = http.createServer();
+    await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+    const port = (reservation.address() as { port: number }).port;
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+    return port;
+  };
+  /** A stand-in Chrome: serves the DevTools endpoint on its port and, like Chrome, takes its profile's SingletonLock. */
+  const fakeChrome = (dir: string) => {
+    const chrome = path.join(dir, 'chrome');
+    fs.writeFileSync(chrome, `#!${process.execPath}
+const fs = require('node:fs'), http = require('node:http'), os = require('node:os'), path = require('node:path');
+const arg = (name) => (process.argv.find((a) => a.startsWith('--' + name + '=')) || '').split('=').slice(1).join('=');
+const lock = path.join(arg('user-data-dir'), 'SingletonLock');
+try { fs.unlinkSync(lock); } catch {}
+fs.symlinkSync(os.hostname() + '-' + process.pid, lock);
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'pids'))}, process.pid + '\\n');
+http.createServer((req, res) => res.end(JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }))).listen(Number(arg('remote-debugging-port')), '127.0.0.1');
+`, { mode: 0o700 });
+    const mcp = path.join(dir, 'mcp');
+    fs.writeFileSync(mcp, `#!${process.execPath}
+const url = process.argv[process.argv.indexOf('--browserUrl') + 1];
+fetch(url + '/json/version').then(r => r.json()).then(s => console.log(JSON.stringify(s)));
+`, { mode: 0o700 });
+    return { chrome, mcp };
+  };
+  /** Every stand-in Chrome a test started, stopped (a launcher keeps its browser alive). */
+  const stopBrowsers = (dir: string) => {
+    for (const pid of (fs.existsSync(path.join(dir, 'pids')) ? fs.readFileSync(path.join(dir, 'pids'), 'utf8') : '').split('\n').filter(Boolean))
+      try { process.kill(Number(pid), 'SIGKILL'); } catch { /* already stopped */ }
+  };
+  /** Another process on `port` serving a DevTools-like endpoint, started in a durable job when `job` is given. */
+  const foreignBrowser = async (port: number, job?: string, argv: string[] = []) => {
+    const child = spawn(process.execPath, ['-e', `require('node:http').createServer((q, r) => r.end('{}')).listen(${port}, '127.0.0.1', () => console.log('up'))`, '--', ...argv],
+      { env: { ...process.env, ...(job ? { KARMAX_JOB: job } : {}) }, stdio: ['ignore', 'pipe', 'ignore'] });
+    await new Promise<void>((resolve, reject) => { child.stdout!.once('data', () => resolve()); child.once('exit', () => reject(new Error(`port ${port} busy`))); });
+    return child;
+  };
+  const preflight = async (env: NodeJS.ProcessEnv) =>
+    JSON.parse((await exec(process.execPath, [launcher], { env: { ...env, KARMAX_CDP_PREFLIGHT: '1' }, timeout: 10_000 })).stdout);
+
+  it('is 19222, which an agent\'s own browser on Chrome\'s 9222 does not block', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-port-'));
+    const { chrome, mcp } = fakeChrome(dir);
+    const profile = path.join(dir, 'profile');
+    let foreign: ChildProcess | undefined;
+    try {
+      try { foreign = await foreignBrowser(9222, 'job-own-chrome'); } catch { /* 9222 taken on this machine: the agent's browser is already there */ }
+      const env: NodeJS.ProcessEnv = { ...process.env, KARMAX_CDP_CHROME: chrome, KARMAX_CDP_MCP_BIN: mcp, KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: profile };
+      delete env.KARMAX_CDP_PORT;
+      expect(await preflight(env)).toEqual({ ok: true });
+      const attached = JSON.parse((await exec(process.execPath, [launcher], { env, timeout: 20_000 })).stdout);
+      expect(attached.args).toContain('--remote-debugging-port=19222');
+      expect(JSON.parse(fs.readFileSync(path.join(profile, '.karmax-browser-owner.json'), 'utf8'))).toEqual({ port: 19222, pid: attached.pid });
+    } finally {
+      foreign?.kill('SIGKILL');
+      stopBrowsers(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Worlds that kept tavya's browser alive across the move hold it on the old
+  // port with the world's profile: a new Chrome on that profile would hand
+  // itself to the old one and exit, so the old one is replaced, sign-ins kept.
+  it('replaces the world\'s browser recorded on the old port, keeping its profile', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-move-'));
+    const { chrome, mcp } = fakeChrome(dir);
+    const profile = path.join(dir, 'profile');
+    fs.mkdirSync(profile, { mode: 0o700 });
+    fs.writeFileSync(path.join(profile, 'Cookies'), 'signed in');
+    const [oldPort, port] = [await freePort(), await freePort()];
+    const old = spawn(chrome, ['--headless=new', `--remote-debugging-port=${oldPort}`, '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`, 'about:blank'],
+      { stdio: 'ignore' });
+    const pids = [old.pid!];
+    try {
+      await expect.poll(async () => { try { return (await fetch(`http://127.0.0.1:${oldPort}/json/version`)).ok; } catch { return false; } }).toBe(true);
+      fs.writeFileSync(path.join(profile, '.karmax-browser-owner.json'), JSON.stringify({ port: oldPort, pid: old.pid }));
+      const env = { ...process.env, KARMAX_CDP_PORT: String(port), KARMAX_CDP_CHROME: chrome, KARMAX_CDP_MCP_BIN: mcp,
+        KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: profile };
+      // Its own browser, not a blocker.
+      expect(await preflight(env)).toEqual({ ok: true });
+      const attached = JSON.parse((await exec(process.execPath, [launcher], { env, timeout: 20_000 })).stdout);
+      pids.push(attached.pid);
+      expect(attached.pid).not.toBe(old.pid);
+      expect(attached.args).toEqual(expect.arrayContaining([`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`]));
+      await expect.poll(() => old.exitCode ?? old.signalCode).not.toBeNull();
+      expect(fs.readFileSync(path.join(profile, 'Cookies'), 'utf8')).toBe('signed in');
+      expect(JSON.parse(fs.readFileSync(path.join(profile, '.karmax-browser-owner.json'), 'utf8'))).toEqual({ port, pid: attached.pid });
+    } finally {
+      for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* already stopped */ } }
+      stopBrowsers(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('names the job holding its port, and starts nothing', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-held-'));
+    const { chrome, mcp } = fakeChrome(dir);
+    const port = await freePort();
+    const foreign = await foreignBrowser(port, 'job-18f48038');
+    try {
+      const env = { ...process.env, KARMAX_CDP_PORT: String(port), KARMAX_CDP_CHROME: chrome, KARMAX_CDP_MCP_BIN: mcp,
+        KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: path.join(dir, 'profile') };
+      expect(await preflight(env)).toEqual({ blocked: { reason: 'port',
+        message: `port ${port}, which your browser tools' browser uses, is held by your job job-18f48038 (node, pid ${foreign.pid}): stop it (stop_job) or start your own browser on another port` } });
+      // Run for real, it fails with the same words and a code of its own, leaving the job's process alone.
+      const failure = await exec(process.execPath, [launcher], { env, timeout: 10_000 }).then(() => undefined, (error) => error);
+      expect(failure.code).toBe(3);
+      expect(failure.stderr).toContain(`is held by your job job-18f48038 (node, pid ${foreign.pid})`);
+      expect((await fetch(`http://127.0.0.1:${port}/`)).ok).toBe(true);
+      expect(fs.existsSync(path.join(dir, 'profile'))).toBe(false);
+    } finally {
+      foreign.kill('SIGKILL');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('names the job holding its profile', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-locked-'));
+    const { chrome, mcp } = fakeChrome(dir);
+    const profile = path.join(dir, 'profile');
+    fs.mkdirSync(profile, { mode: 0o700 });
+    // The agent's own Chrome on another port, but on the browser tools' profile.
+    const foreign = await foreignBrowser(await freePort(), 'job-1', [`--user-data-dir=${profile}`]);
+    fs.symlinkSync(`${os.hostname()}-${foreign.pid}`, path.join(profile, 'SingletonLock'));
+    try {
+      const env = { ...process.env, KARMAX_CDP_PORT: String(await freePort()), KARMAX_CDP_CHROME: chrome, KARMAX_CDP_MCP_BIN: mcp,
+        KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: profile };
+      expect(await preflight(env)).toEqual({ blocked: { reason: 'profile',
+        message: `your browser tools' profile is in use by your job job-1 (node, pid ${foreign.pid}): stop it, or give your own browser another --user-data-dir` } });
+      // A lock left by a browser that is gone is no blocker.
+      foreign.kill('SIGKILL');
+      await expect.poll(() => foreign.exitCode ?? foreign.signalCode).not.toBeNull();
+      expect(await preflight(env)).toEqual({ ok: true });
+    } finally {
+      foreign.kill('SIGKILL');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // A desktop world asks for a visible browser (KARMAX_CDP_HEADFUL). If it

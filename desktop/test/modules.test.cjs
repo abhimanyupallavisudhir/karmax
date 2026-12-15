@@ -382,3 +382,10 @@ test('the bridge answers only the console\'s top frame and passes {code, message
     assert.ok(createOfflineStore({ dir: path.join(root, 'u', 'offline-files'), origin: ORIGIN, request: async () => ({}) }).edits().edits.length === 0);
   });
 }
+
+test('a console window opened from another takes its size, a step down and right', () => {
+  const { cascadedBounds, STEP } = require('../src/windows.cjs');
+  assert.deepEqual(cascadedBounds({ x: 100, y: 50, width: 1200, height: 800 }), { x: 100 + STEP, y: 50 + STEP, width: 1200, height: 800 });
+  assert.deepEqual(cascadedBounds(undefined), { width: 1280, height: 840 });
+  assert.deepEqual(cascadedBounds({ x: 0, y: 0, width: 0, height: 0 }), { width: 1280, height: 840 });
+});

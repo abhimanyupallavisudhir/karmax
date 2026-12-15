@@ -12,6 +12,7 @@ import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
+import { relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
@@ -65,7 +66,7 @@ import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSo
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
-import { reachLine, unreachableNote } from '../domain/alert-reach.js';
+import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
@@ -129,6 +130,11 @@ import { AuthorizationRequests, type AuthorizationRequest } from './authorizatio
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
+import { applyEnvironmentChange, changedFieldsWords, changesNothing, editedFields, environmentChange, environmentDiffMarkdown,
+  newCommands, normalizeEdit, notApplicable, recordEnvironmentChange, taskEnvironmentChanges, updateEnvironmentChange, type EnvironmentChange, type EnvironmentCheck } from './environment-changes.js';
+import { EnvironmentChangeFollower } from './environment-change-checks.js';
+import type { BuildConnections } from '../world/environment-build-start.js';
+import { ProjectEnvironment } from '../store/project-environment.js';
 import { McpElicitations, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
 import { computerlessModelNeed } from '../agent/computerless.js';
@@ -405,6 +411,14 @@ const UNKEPT_START_FIELDS: ReadonlySet<string> = new Set(['base', 'target', 'rep
 /** Decisions a task page shows as under way once accepted (`acceptedAction`). */
 const ACCEPTED_ACTIONS = new Set<string>([SIG.confirm, SIG.openPr, SIG.retry]);
 const acceptedActionKey = (taskId: string) => `accepted-action:${taskId}`;
+
+/** Why an approval's Apply is disabled, in a tooltip's words; undefined once it may be applied. */
+function environmentApplyBlocked(change: EnvironmentChange): string | undefined {
+  if (change.checkState === 'checking') return 'Checking its commands…';
+  if (change.checkState === 'failed') return `A check failed${change.checkNote ? `: ${change.checkNote}` : ''}`;
+  if (change.checkState === 'not-checked') return `Not checked${change.checkNote ? `: ${change.checkNote}` : ''}`;
+  return undefined;
+}
 
 /** `_`-prefixed task params are platform metadata — the task's authorization
  * and delegation, its pinned GitHub account, fork provenance, the Temporal run
@@ -1203,6 +1217,190 @@ export class KarmaxApi {
     try { await (await this.workflowHandle(taskId)).signal(SIG.resourceResolved); }
     catch (error) { if (!(error instanceof WorkflowNotFoundError)) throw error; }
     return result;
+  }
+
+  // ── environment changes an agent proposes (wiki features/project-environment) ──
+
+  /**
+   * `propose_environment_change`: the calling task proposes an edit to its
+   * project's Setup, Install and/or Boot commands. It is recorded at once and
+   * answers with its id: the Install and Boot commands it adds are re-run in
+   * the task's own world in the background (`checking`; Install in its
+   * repository's checkout), each exit code and duration recorded, and only a
+   * change whose checks passed is ever applied (environment-change-checks.ts).
+   * Setup's check is the build applying it starts. An agent holding
+   * project:settings:write proposes too: the recipe runs in every future task.
+   * It rides with the task's Review (applied on Confirm unless excluded), or,
+   * for a task that will not reach Review soon (`now`, a long-running task, a
+   * workflow whose Review applies none, a task past Review), asks the task's
+   * Authorizer, who applies or declines it.
+   */
+  async proposeEnvironmentChange(token: string, input: { setup?: unknown; install?: unknown; boot?: unknown; why?: unknown; now?: unknown }) {
+    const caller = await this.requireCallingTask(token, 'propose_environment_change');
+    if (!caller.taskId || caller.taskId === '*') throw new CapabilityError('propose_environment_change requires a task-agent token');
+    const task = await this.deps.store.getTask(caller.taskId);
+    if (!task) throw new NotFoundError('calling task not found');
+    const project = await this.deps.store.getProject(task.projectId);
+    if (!project) throw new NotFoundError('calling task project is unavailable');
+    const organizationId = project.organizationId ?? 'org_personal';
+    const edit = normalizeEdit(input);
+    if (!edit.setup && !edit.install && !edit.boot) throw new ValidationError('name at least one of setup, install or boot');
+    const why = typeof input.why === 'string' && input.why.trim() ? input.why.trim().slice(0, 2000) : undefined;
+    const environments = new ProjectEnvironment(this.deps.store);
+    const spec = await environments.spec(project.id);
+    if (changesNothing(spec, edit)) throw new ValidationError('the recipe already has exactly these commands');
+    // Setup is checked by the build applying it starts, never in this world (it is system-level, run before checkout).
+    const checks: EnvironmentCheck[] = newCommands(spec, edit).filter((command) => command.field !== 'setup')
+      .map((command) => ({ field: command.field, ...(command.repository ? { repository: command.repository } : {}), command: command.command }));
+    if (edit.install || checks.length) {
+      const handle = (await this.deps.store.currentWorld(task.id)) as WorldHandle | undefined;
+      if (checks.length && !handle) throw new ValidationError('this task has no computer to check the new commands in');
+      const repos = handle ? worldRepos(handle) : [];
+      for (const name of Object.keys(edit.install ?? {}))
+        if (handle && !repos.some((repo) => repo.name === name))
+          throw new ValidationError(`install: no repository "${name}" here; its repositories: ${repos.map((repo) => repo.name).join(', ') || 'none'}`);
+    }
+    const via = this.environmentChangeVia(task, input.now === true);
+    let audience: string[] | undefined;
+    let authorizerRoute: unknown;
+    if (via === 'approval') ({ audience, authorizerRoute } = await this.environmentChangeAudience(task, organizationId));
+    const { change, superseded } = await recordEnvironmentChange(this.deps.store, { taskId: task.id, projectId: project.id, organizationId,
+      change: edit, before: editedFields(spec, edit), checks, ...(why ? { why } : {}), via,
+      ...(audience ? { audience } : {}), ...(authorizerRoute ? { authorizerRoute } : {}) });
+    for (const prior of superseded) if (prior.via === 'approval')
+      await this.emitTaskEvent({ taskId: task.id, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId: prior.id, action: 'superseded' } });
+    await this.deps.store.appendAudit({ principalId: `task:${task.id}`, action: 'environment:change-propose', scopeKey: `project:${project.id}`,
+      detail: { changeId: change.id, via, change: edit } });
+    if (via === 'approval') {
+      const ask = `Change ${changedFieldsWords(change)} in the project's environment`;
+      await this.emitTaskEvent({ taskId: task.id, type: 'environment.approval-requested', ts: Date.now(),
+        payload: { requestId: change.id, audience, ask } });
+    } else await this.emitTaskEvent({ taskId: task.id, type: 'environment.change-proposed', ts: Date.now(), payload: { changeId: change.id } });
+    this.environmentChanges().start(change);
+    const decided = via === 'review'
+      ? 'It rides with your Review: Confirm applies it, unless the reviewer excludes it.'
+      : `${audience?.length === 1 && audience[0] === '@maintainers' ? 'The project\'s maintainers' : 'This task\'s Authorizer'} can apply it with one click.`;
+    return { id: change.id, via, checkState: change.checkState,
+      message: change.checkState === 'checking'
+        ? `Recorded. tavya is re-running its ${checks.length === 1 ? 'new Install/Boot command' : `${checks.length} new Install/Boot commands`} in this computer`
+          + ' in the background; it can be applied only once they pass, and you get a message if one fails. Keep working. ' + decided
+        : `Recorded. ${decided}${edit.setup ? ' Its Setup is checked by the image build applying it starts; you hear if that fails.' : ''}` };
+  }
+
+  /** Follows proposed environment changes: their checks, applying a confirmed one, its build (environment-change-checks.ts). */
+  private environmentChangeFollower?: EnvironmentChangeFollower;
+  environmentChanges(): EnvironmentChangeFollower {
+    return this.environmentChangeFollower ??= new EnvironmentChangeFollower({
+      store: this.deps.store,
+      openWorld: (taskId, handle) => this.openCollaborationWorld(taskId, handle),
+      tell: (taskId, text) => this.sayToTask(taskId, text, 'Environment check', 'system:environment'),
+      mention: async (taskId, people, text) => {
+        const event = { taskId, type: 'task.mentioned', ts: Date.now(),
+          payload: { recipients: people, by: 'tavya', text: text.slice(0, 500), urgency: DEFAULT_URGENCY.mentioned } };
+        const seq = await this.deps.store.appendEvent(event);
+        this.deps.bus?.emit({ ...event, seq });
+      },
+      changed: (change) => this.emitTaskEvent({ taskId: change.taskId, type: 'environment.change-updated', ts: Date.now(),
+        payload: { changeId: change.id, status: change.status, checkState: change.checkState, ...(change.applied?.build ? { build: change.applied.build.state } : {}) } }),
+      connections: this.deps.providerConnections as BuildConnections | undefined,
+    });
+  }
+
+  /** Boot and the reconcile sweep: pick up every environment change still needing something (a check a restart cut short, a build). */
+  async followEnvironmentChanges(): Promise<void> {
+    await this.environmentChanges().follow();
+  }
+
+  /** Where a new environment change goes: with the task's Review, when that Review is still ahead and applies it on Confirm. */
+  private environmentChangeVia(task: TaskRecord, now: boolean): 'review' | 'approval' {
+    if (now || longRunningOn(task.params as Record<string, unknown> | undefined)) return 'approval';
+    const view = task.lastView;
+    if (view && (['done', 'cancelled'].includes(view.status) || ['merge', 'done'].includes(String(view.stage)))) return 'approval';
+    const [major, minor] = task.workflowVersion.split('.').map(Number);
+    const reviewMinor = task.workflow === 'software-dev' || task.workflow === 'goal' ? 19 : task.workflow === 'just-do' ? 5 : undefined;
+    const reviewApplies = reviewMinor !== undefined && Number.isFinite(major) && Number.isFinite(minor)
+      && (major! > 1 || (major === 1 && minor! >= reviewMinor));
+    // A pull request shipped from another task (software-dev ≥ 1.30) settles no data of its own.
+    if (!reviewApplies || (task.workflow !== 'just-do' && minor! >= 30 && (task.params as { shippedFrom?: unknown } | undefined)?.shippedFrom)) return 'approval';
+    return 'review';
+  }
+
+  /** Who an environment change asks (wiki features/task-authorizer): the people its Authorizer names who may change
+   *  the project's settings; when none of them may, the project's maintainers. Never automatic, never an agent. */
+  private async environmentChangeAudience(task: TaskRecord, organizationId: string): Promise<{ audience: string[]; authorizerRoute?: AuthorizerRoute }> {
+    const authorization = this.deps.authorization;
+    const field = await this.taskAuthorizer(task).catch(() => undefined);
+    if (!field || !authorization) return { audience: ['@maintainers'] };
+    const nominees = await authorizerNominees(this.deps.store, task, field);
+    const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
+      allows(await authorization.capabilities(`user:${userId}`, task.projectId, organizationId), 'project:settings:write'));
+    // `person` undefined: "Approve all I hold" never applies an environment change.
+    const routed = await this.routeByAuthorizer(field, { ...nominees, tasks: [], avatars: [] }, { users, tasks: [], avatars: [] }, undefined, organizationId);
+    if (routed.route.fallback) return { audience: ['@maintainers'], authorizerRoute: routed.route };
+    return { audience: routed.route.asked, authorizerRoute: routed.route };
+  }
+
+  private async emitTaskEvent(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) {
+    const seq = await this.deps.store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+  }
+
+  /** `GET /api/tasks/:id/environment-changes`: a task's environment changes, each with its diff. */
+  async listEnvironmentChanges(token: string, taskId: string) {
+    const task = await this.deps.store.taskMetadataAsync(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'get_task', { projectId: task.projectId, taskId });
+    return (await taskEnvironmentChanges(this.deps.store, taskId)).map((change) => ({ ...change, diff: environmentDiffMarkdown(change) }));
+  }
+
+  /** `PUT /api/tasks/:id/environment-changes/:changeId/selection {excluded}`: leave a Review's change out of its Confirm, or back in. */
+  async setEnvironmentChangeExcluded(token: string, taskId: string, changeId: string, excluded: unknown) {
+    if (typeof excluded !== 'boolean') throw new ValidationError('excluded must be a boolean');
+    const task = await this.deps.store.taskMetadataAsync(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'exclude_environment_change', { projectId: task.projectId, taskId });
+    const change = await environmentChange(this.deps.store, taskId, changeId);
+    if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
+    if (change.via !== 'review') throw new ValidationError('this change asks for approval: apply or decline it instead');
+    if (change.status !== 'pending' || change.confirmed || task.lastView?.state?.applyingResources)
+      throw new ConflictError('this change can only be included or excluded before its Review is confirmed');
+    return (await updateEnvironmentChange(this.deps.store, taskId, changeId, (current) => ({ ...current, excluded }))) ?? change;
+  }
+
+  /**
+   * `POST /api/tasks/:id/environment-changes/:changeId/apply` | `/decline {dismiss?}`:
+   * a change that asked for approval. Whoever may change the project's
+   * settings decides, except the proposing task itself. Ignore (`dismiss`)
+   * stops it asking anyone; it stays answerable.
+   */
+  async decideEnvironmentChange(token: string, taskId: string, changeId: string, action: 'apply' | 'decline', options: { dismiss?: boolean } = {}) {
+    const task = await this.deps.store.taskMetadataAsync(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const change = await environmentChange(this.deps.store, taskId, changeId);
+    if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
+    const caller = await this.require(token, 'decide_environment_change', { projectId: task.projectId });
+    if (caller.taskId === taskId) throw new CapabilityError('A task does not decide its own environment change: a person, or whoever its Authorizer names, does');
+    if (change.via !== 'approval') throw new ValidationError('this change rides with its task\'s Review: Confirm applies it, Exclude leaves it out');
+    if (change.status !== 'pending') return change;
+    if (task.lastView?.status === 'cancelled') throw new ConflictError('its task was cancelled, so its environment change is not applied');
+    const by = decidingPrincipal(caller);
+    if (action === 'decline' && options.dismiss) {
+      const next = (await updateEnvironmentChange(this.deps.store, taskId, change.id, (current) => ({ ...current, dismissed: true }))) ?? change;
+      await this.emitTaskEvent({ taskId, type: 'environment.approval-dismissed', ts: Date.now(), payload: { requestId: change.id, by } });
+      return next;
+    }
+    if (action === 'apply') {
+      const blocked = notApplicable(change);
+      if (blocked) throw new ConflictError(`Not applied: ${blocked}.`);
+    }
+    const next: EnvironmentChange = action === 'apply'
+      ? await applyEnvironmentChange(this.deps.store, change, by,
+        { connections: this.deps.providerConnections as BuildConnections | undefined, onBuildFinished: () => void this.environmentChanges().follow() })
+      : (await updateEnvironmentChange(this.deps.store, taskId, change.id, (current) => current.status !== 'pending' ? undefined
+        : { ...current, status: 'declined', resolution: { action: 'decline', by, at: Date.now() } })) ?? change;
+    if (action === 'apply' && next.status !== 'applied') throw new ConflictError(`Not applied: ${notApplicable(next) ?? 'it changed meanwhile'}.`);
+    await this.emitTaskEvent({ taskId, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId: change.id, action, by } });
+    return next;
   }
 
   // ── another task's files (wiki features/task-files) ─────────────────────────
@@ -5422,12 +5620,30 @@ export class KarmaxApi {
         const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
         const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
         const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
+        // Turning it on is done on that computer: nothing to click, only Ignore.
+        if (raw.request.want === 'online') return { mayDecide: decider === 'owner',
+          ...(decider === 'owner' ? {} : { waitingOn: (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner' }),
+          ...(decider === 'owner' ? { dismissRoute: { method: 'POST' as const, path: `${route}/deny`, body: { dismiss: true } } } : {}) };
         const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `${route}/deny`, body: { dismiss: true } },
             actions: [{ label: 'Allow', primary: true, route: { method: 'POST', path: `${route}/allow`, body: {} }, tip: 'For this task' },
               ...(requester ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/allow`, body: { always: true } }, tip: `${possessive(requester)} tasks use it from now on, without asking` }] : []),
               { label: 'Decline', route: { method: 'POST', path: `${route}/deny`, body: {} } }] } : {}) };
+      }
+      case 'environment': {
+        // Whoever may change the project's settings, never the proposing task itself (wiki features/project-environment).
+        const may = reader.taskId !== raw.request.taskId && await check('project:settings:write', { projectId: task.projectId });
+        const route = `/api/tasks/${encodeURIComponent(raw.request.taskId)}/environment-changes/${encodeURIComponent(raw.request.id)}`;
+        const asked = may ? [] : await this.deps.store.humanAudience(task.id, raw.request.audience ?? ['@maintainers']);
+        // Apply waits for its checks (wiki features/project-environment § Checks).
+        const blocked = environmentApplyBlocked(raw.request);
+        const waitingOn = may ? undefined : (await this.authz.names(asked.map((id) => `user:${id}`))) ?? 'someone who may change the project\'s settings';
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: { method: 'POST', path: `${route}/decline`, body: { dismiss: true } },
+            actions: [{ label: 'Apply', primary: true, route: { method: 'POST', path: `${route}/apply`, body: {} },
+              ...(blocked ? { disabled: true, tip: blocked } : { tip: 'Every new task gets it' }) },
+              { label: 'Decline', route: { method: 'POST', path: `${route}/decline`, body: {} } }] } : {}) };
       }
     }
   }
@@ -5628,10 +5844,21 @@ export class KarmaxApi {
         }
         break;
       }
+      case 'environment': {
+        const change = await environmentChange(this.deps.store, taskId, requestId);
+        if (change?.status === 'pending') {
+          await updateEnvironmentChange(this.deps.store, taskId, change.id, (current) => current.status !== 'pending' ? undefined
+            : { ...current, status: 'withdrawn', withdrawn: { by, reason } });
+          await emit({ taskId, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId, action: 'withdraw', by, reason } });
+        }
+        break;
+      }
       case 'relay': {
         const withdrawn = await withdrawRelayRequest(this.deps.store, requestId, by, reason);
         if (withdrawn) await emit({ taskId, type: 'relay.approval-resolved', ts: Date.now(),
           payload: { requestId, ownerUserId: withdrawn.owner, action: 'withdraw', by, reason } });
+        // A wait on it (software-dev RELAY_ONLINE_WAIT) checks again.
+        if (withdrawn?.want === 'online') await this.connectionsChanged(taskId).catch(() => undefined);
         break;
       }
       default:
@@ -7641,18 +7868,37 @@ export class KarmaxApi {
     args = { ...args, audience: canonicalSelectors(args.audience) };
     // A form nobody would be shown is refused here, saying why (wiki features/message-forms).
     assertMessageForms(String(args.message ?? ''));
-    // The question it replaces: checked first, closed once this one is asked (as of now, so it points at this one).
-    const replacing = args.replaces ? Date.now() : undefined;
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { check: true });
-    const asked = await this.escalateToHumanAsked(token, caller, args);
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { at: replacing });
-    return asked;
+    // The question it replaces: checked first, closed (as of now, so it points at this one)
+    // once this one is valid, before the escalation stops the asking agent's turn and its
+    // token with it: nothing after asking may still need it (#1494: #1456's `replaces` at
+    // 20:39 was never recorded).
+    // A replaced question stays open until the one replacing it is asked (conversationAsks).
+    // A reworded copy is the same ask to the person's devices: it keeps the one it replaces' ring key.
+    const replaces = args.replaces;
+    if (replaces) await this.withdrawAsk(token, replaces, { replaced: true }, { check: true });
+    const ringAsk = replaces ? await this.replacedAskRingKey(caller, replaces) : undefined;
+    return this.escalateToHumanAsked(token, caller, { ...args, ...(ringAsk ? { ringAsk } : {}),
+      ...(replaces ? { beforeAsking: async () => { await this.withdrawAsk(token, replaces, { replaced: true }, { at: Date.now() }); } } : {}) });
+  }
+
+  /** The ring key (askRingKey) of the question an escalation replaces: its own escalation's, else its words'. */
+  private async replacedAskRingKey(caller: ScopedToken, itemId: string): Promise<string | undefined> {
+    const taskId = caller.taskId !== '*' ? caller.taskId : undefined;
+    const messageId = /^(?:form|question):(.+?)(?::\d+)?$/.exec(itemId)?.[1];
+    if (!taskId || !messageId) return undefined;
+    const view = await this.deps.store.taskSnapshotAsync(taskId).catch(() => undefined);
+    const text = view?.messages?.find((message) => message.id === messageId)?.text;
+    if (typeof text !== 'string') return undefined;
+    const escalation = (await this.deps.store.eventsOfType(taskId, 'task.escalated')).findLast((event) => event.payload?.detail === text);
+    return typeof escalation?.payload?.ask === 'string' && escalation.payload.ask ? escalation.payload.ask : askRingKey(text);
   }
 
   private async escalateToHumanAsked(
     token: string,
     caller: ScopedToken,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; ringAsk?: string;
+      /** Run once the ask is valid, before anything stops the asking turn (and its token). */
+      beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
     const taskId = args.taskId ?? (caller.taskId !== '*' ? caller.taskId : undefined);
     if (!taskId) throw new Error('taskId is required for a non-task caller');
@@ -7712,6 +7958,7 @@ export class KarmaxApi {
     const detail = String(args.message ?? '').trim();
     if (!detail) throw new Error('message is required');
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
+    await args.beforeAsking?.();
 
     let held: TaskView;
     if (!redirect && passing?.count) {
@@ -7747,13 +7994,18 @@ export class KarmaxApi {
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated) },
+        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
     const people = audience.filter((selector) => !selector.startsWith('avatar:'));
     const reach = people.length ? await this.alertReaches(task, people, event.payload.urgency) : undefined;
     if (reach) held = { ...held, reached: reach.reached, ...(reach.note ? { note: reach.note } : {}) } as TaskView;
+    // The asking agent's turn stopped inside this call, so it never reads this result:
+    // what reached whom is told on its next turn (runAgentTurn's reach notice).
+    if (reach?.reached.length && caller.taskId === taskId)
+      await this.deps.store.kvSet(askReachNoticeKey(taskId, caller.participant ?? caller.role ?? MAIN_AGENT),
+        askReachNotice(event.ts, reach.reached, reach.note)).catch(() => undefined);
     // After the escalation, so its approvals are the people's ask (one actionable row per task).
     if (passing?.count) await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
     if (task.parentTaskId && caller.taskId === taskId) await this.noteInParent(task, audience, detail);
@@ -8170,7 +8422,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * when it asks before their tasks use it, or another member's visible one.
    * The ask goes to its owner alone (and their Authorizer, when they let it decide).
    */
-  async requestRelay(taskId: string, args: { owner?: string; why?: string }): Promise<{ status: 'allowed' | 'pending'; requestId?: string; message: string }> {
+  async requestRelay(taskId: string, args: { owner?: string; why?: string; online?: (userId: string) => boolean }):
+    Promise<{ status: 'allowed' | 'pending'; requestId?: string; message: string; online?: boolean }> {
     const store = this.deps.store;
     const task = await store.getTask(taskId);
     if (!task) throw new NotFoundError(`task ${taskId} not found`);
@@ -8186,8 +8439,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const { sharing } = await relaySettings(store, owner);
     if (!sharingShows(sharing, owner, person)) throw new NotFoundError(`${ownerName ? possessive(ownerName) : 'That'} relay is not one this task can ask for`);
     const granted = (await relayGrant(store, taskId))?.owner === owner;
-    if (granted || sharingAllows(sharing, owner, person, 'use'))
-      return { status: 'allowed', message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task.` };
+    if (granted || sharingAllows(sharing, owner, person, 'use')) {
+      const online = args.online?.(owner) ?? true;
+      if (online) return { status: 'allowed', online, message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task, and is online.` };
+      // Allowed but offline: ask its owner to turn it on (wiki features/browsing-relay § Asking for it). It ticks itself when it comes online.
+      return this.askRelayOnline(taskId, { task, organizationId, owner, person, ownerName, why: args.why });
+    }
     const { request, created } = await openRelayRequest(store, { taskId, projectId: task.projectId, organizationId, owner, requester: person,
       ...(args.why ? { why: args.why } : {}) });
     if (created) {
@@ -8213,6 +8470,48 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
       message: `Asked ${owner === person ? 'the task’s person' : ownerName ?? 'its owner'} to let this task browse through their computer; it starts once they allow it.` };
   }
 
+  /** A "Turn on browsing through your computer" step for the relay's owner: theirs alone to do, it ticks itself when the relay comes online. */
+  private async askRelayOnline(taskId: string, args: { task: TaskRecord; organizationId: string; owner: string; person: string; ownerName?: string; why?: string }):
+    Promise<{ status: 'pending'; requestId: string; message: string; online: false }> {
+    const store = this.deps.store;
+    const { request, created } = await openRelayRequest(store, { taskId, projectId: args.task.projectId, organizationId: args.organizationId,
+      owner: args.owner, requester: args.person, want: 'online', ...(args.why ? { why: args.why } : {}) });
+    if (created) {
+      const ask = relayOnlineTitle(args.owner === args.person ? undefined : args.ownerName);
+      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(),
+        payload: { requestId: request.id, ownerUserId: args.owner, audience: [`user:${args.owner}`], ask, want: 'online' } };
+      const seq = await store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+    }
+    const whose = args.owner === args.person ? 'the task’s person' : args.ownerName ?? 'its owner';
+    return { status: 'pending', requestId: request.id, online: false,
+      message: `${args.owner === args.person ? 'Their' : `${args.ownerName ? possessive(args.ownerName) : 'That'}`} computer is offline. Asked ${whose} to turn it on: `
+        + 'the step ticks itself and this task resumes by itself the moment it is online. End your turn now (or pause with minutes to give up after a while); do not ask again in a message.' };
+  }
+
+  /** The relay's owner turned it on: the ask's event (its inbox item goes, open pages re-read). */
+  async relayAskSettled(request: RelayRequest): Promise<void> {
+    const event = { taskId: request.taskId, type: 'relay.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, ownerUserId: request.owner, action: 'online', by: `user:${request.owner}` } };
+    const seq = await this.deps.store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+  }
+
+  /**
+   * What the browsing relay tells a task's agent (its relay dropped, moved or
+   * is back; wiki features/browsing-relay § Telling agents): mid-turn, at once;
+   * `wake` (it waits on the relay), now, waking it in Do; otherwise a note on
+   * its next turn, never a wake of its own.
+   */
+  async relayNotice(taskId: string, text: string, opts: { wake: boolean }): Promise<void> {
+    const task = await this.deps.store.getTask(taskId);
+    const view = task?.lastView;
+    if (!task || ['done', 'cancelled', 'failed'].includes(view?.status ?? '')) return;
+    const working = view?.stage === 'do' && view.agentTurn?.state === 'running';
+    if ((working || (opts.wake && view?.stage === 'do')) && (await this.resumeAfterCredentialDecision(taskId, text)).resumed) return;
+    await this.todos.addAskNotice(taskId, text);
+  }
+
   /** The owner's (or their Authorizer's) answer to a relay request: this task, always this person's tasks, no, or Ignore. */
   async decideRelayRequest(caller: ScopedToken, id: string, action: 'task' | 'always' | 'deny' | 'dismiss', reason?: unknown): Promise<RelayRequest> {
     const store = this.deps.store;
@@ -8223,6 +8522,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (decider !== 'owner' && !(decider === 'avatar' && sharing.decides === 'avatar' && action !== 'dismiss'))
       throw new CapabilityError(await ownerOnlyText(store, request.owner, 'computer', 'browsing through'));
     if (request.status !== 'pending') return request;
+    if (request.want === 'online' && action !== 'dismiss')
+      throw new ValidationError('This step ticks itself when your computer’s relay comes online: turn it on in the tavya app, or run `tavya relay`.');
     const by = decidingPrincipal(caller);
     const next = await resolveRelayRequest(store, request, action, by);
     // The Authorizer called in for it: what it decided, and its one sentence, on the card (avatar-decisions.ts).
@@ -8233,6 +8534,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const event = { taskId: request.taskId, type, ts: Date.now(), payload: { requestId: id, ownerUserId: request.owner, action, by } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
+    if (request.want === 'online') {
+      // Put aside: a task waiting on it resumes its agent (never slides to Review); otherwise the agent reads it next turn.
+      const who = (await store.userDisplayName(request.owner)) ?? 'The person';
+      await this.relayNotice(request.taskId, `${who} put aside "${relayOnlineTitle()}" without turning it on. Carry on without their computer, or ask again later if you still need it.`, { wake: true });
+      await this.connectionsChanged(request.taskId).catch(() => undefined);
+    }
     return next;
   }
 
@@ -10845,10 +11152,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   /** Evaluate one query across already-authorized projects — an organization's,
    *  or every organization's: one sort and grouping over all of them, then a
-   *  page of the result. */
+   *  page of the result. `everywhere` (the Inbox, GET /api/search) is about the
+   *  person, not an organization: no CEO leads it or is for them by itself, so
+   *  someone who can reach many organizations sees only what asks them. */
   async searchAuthorizedOrganization(projects: Project[], query: string | TaskQuery, principalId: string,
-    page: { limit?: number; offset?: number } = {}, now = Date.now()) {
-    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, 'organization');
+    page: { limit?: number; offset?: number } = {}, now = Date.now(), options: { everywhere?: boolean } = {}) {
+    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, options.everywhere ? 'none' : 'organization');
     return {
       ...pageOfResult(result, page),
       projects: projects.map((project) => ({ id: project.id, name: project.name, slug: slugify(project.name), organizationId: project.organizationId ?? 'org_personal' })),
@@ -10864,10 +11173,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * explicit; every other query uses the compact projection.
    */
   /** `ceos`: which CEOs lead the list and are always in For me — each
-   *  project's own (`project`), or only the organization's (`organization`, so
-   *  an organization's lists are not one CEO per project). */
+   *  project's own (`project`), only the organization's (`organization`, so
+   *  an organization's lists are not one CEO per project), or none (`none`: the
+   *  Inbox, where a CEO is listed only when it asks the person something). */
   private async evaluateProjects(projects: Project[], query: string | TaskQuery, principalId: string, now: number,
-    ceos: 'project' | 'organization'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
+    ceos: 'project' | 'organization' | 'none'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
     const q: TaskQuery = typeof query === 'string' ? parseQuery(query) : query ?? {};
     const needsConversation = q.filters?.some((clause) =>
       clause.field === 'conversation' || clause.field === 'says') ?? false;
@@ -10916,7 +11226,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
     }
-    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || project.coordinator)
+    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || (ceos === 'organization' && project.coordinator))
       .map((project) => this.deps.store.kvGet(CEO_KEY(project.id))))).filter((id): id is string => !!id && !id.startsWith('creating:')));
     const candidates = attentionCandidates(q, ctx);
     // A CEO is for everyone: read it even when nothing in it waits on them.
@@ -11539,7 +11849,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
     if (!organizationId) return { reached: [] };
     const users = (await this.deps.store.humanAudience(task.id, selectors));
-    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency)));
+    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency, task.id)));
     const note = unreachableNote(reaches);
     return { reached: reaches.map(reachLine), ...(note ? { note } : {}) };
   }
@@ -11591,6 +11901,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   async messageAgent(token: string, taskId: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(noTaskMessage(taskId));
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
@@ -11913,7 +12224,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
     // collaboration) carry payloads whose absence wedges the receiver.
-    if (!scopedTask) throw new NotFoundError(`no task ${taskId}`);
+    if (!scopedTask) throw new NotFoundError(noTaskMessage(taskId));
     if (!PUBLIC_TASK_SIGNALS.has(signal)
       && !scopedTask.lastView?.actions?.some((action) => action.kind === 'signal' && action.name === signal))
       throw new ValidationError(`signal "${signal}" cannot be sent to a task`);
@@ -12324,6 +12635,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       (await this.writePending(task.id, [...queue, { message, role: conversation, by: caller.principal, ...authority }]));
       return { queued: { ...message, queued: true as const } };
     });
+    // A person's reply to a Status item (its quote at the head): they follow
+    // that item from now on (wiki features/task-status § Seen). Their message
+    // matters more than the mark: a failure to record it never refuses it.
+    const replier = speakingUser(caller);
+    if (replier) await this.todos.followReply(task.id, replier, message.text, message.ts).catch(() => undefined);
     if ('send' in decided) return this.dispatchFollowUp(decided.send, role, message, receivedAt);
     // It may have become ready while this was written.
     void this.flushPendingMessages(task.id);
@@ -14529,4 +14845,11 @@ function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
 /** The saved copies an item's attachments name (wiki features/task-status § Attachments). */
 function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): string[] {
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
+}
+
+/** "no task X", and for a #number what to pass instead (#1494: "2" meant the CEO, #2 of another project). */
+export function noTaskMessage(taskId: string): string {
+  return /^#?\d+$/.test(String(taskId).trim())
+    ? `no task ${taskId}: task_id takes a task's id (task_…), not its #number. find_task(project_id, number) gives the id (for a task in another project, pass that project's id)`
+    : `no task ${taskId}`;
 }

@@ -6,6 +6,7 @@ import {
 } from '../domain/metrics.js';
 import { conversationalTask } from '../domain/attention.js';
 import { syntheticTask } from '../domain/metrics.js';
+import { restartLabel } from '../domain/turn-admission.js';
 import {
   activeOrganizations, admissionsBetween, closeIncident, dayOf, factId, incidentsSince, insertFacts, markClearing, metricEvents,
   metricProjectEvents, openIncident, openIncidents, organizationsWithUsage, pruneFacts, readDays, readFacts, readMetricTaskStates,
@@ -416,6 +417,9 @@ export class MetricsLedger {
       if (attempt > 1) facts.push({ ...base, id: factId('restart', row.id), metric: 'turn.restarted' });
       // A release of tavya restarted it: counted with the rest, but no sign of a regression (wiki features/metrics § Restarts).
       if (attempt > 1 && row.restartCause === 'deploy') facts.push({ ...base, id: factId('restart-deploy', row.id), metric: 'turn.restarted-by-deploy' });
+      // Why it ran, for the report's split (none recorded: "unknown").
+      const cause = attempt > 1 ? restartLabel(row.restartCause, row.restartFailure) : undefined;
+      if (cause) facts.push({ ...base, id: factId('restart-cause', row.id), metric: 'turn.restart-cause', dim: cause });
     }
     if (!facts.length) return 0;
     let written = 0;
@@ -822,7 +826,11 @@ export interface MetricsReport {
     failures: Array<{ task: string; outcome: string }> };
   reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared;
     /** Of the restarts, those a release of tavya caused: how many turns were running at each deploy. */
-    deployRestarts: Compared; setupFailures: Compared;
+    deployRestarts: Compared;
+    /** The restarts by why they ran: deploy, restart, failure:tools|auth|sandbox|other, and unknown (nothing recorded,
+     * as for every restart before the kinds were kept), most first (wiki features/metrics § Restarts). */
+    restartsByCause: Array<{ cause: string; now: number; prev: number }>;
+    setupFailures: Compared;
     setupByCause: Array<{ cause: string; label: string; now: number; prev: number }>; resized: Record<string, number>;
     /** Each time a task stopped on an error for someone to fix, whatever came of it; by the stage it stopped in. */
     stops: Compared; stopsByStage: Record<string, number> };
@@ -980,6 +988,15 @@ export async function metricsReport(store: Store, organizationId: string, option
       turnAttempts: compared(attempts, attemptsPrev), restarts: compared(restarts, restartsPrev),
       restartRate: compared(ratio(restarts, attempts), ratio(restartsPrev, attemptsPrev), 3),
       deployRestarts: cmp('turn.restarted-by-deploy'),
+      restartsByCause: (() => {
+        const causesNow = dims('turn.restart-cause'), causesPrev = dims('turn.restart-cause', previousFirst, firstDay - 1);
+        const known = (by: Record<string, number>) => Object.values(by).reduce((total, n) => total + n, 0);
+        const unknown = { now: Math.max(0, restarts - known(causesNow)), prev: Math.max(0, restartsPrev - known(causesPrev)) };
+        return [...[...new Set([...Object.keys(causesNow), ...Object.keys(causesPrev)])]
+          .map((cause) => ({ cause, now: causesNow[cause] ?? 0, prev: causesPrev[cause] ?? 0 })),
+          ...(unknown.now || unknown.prev ? [{ cause: 'unknown', ...unknown }] : [])]
+          .sort((a, b) => b.now - a.now || b.prev - a.prev || a.cause.localeCompare(b.cause));
+      })(),
       setupFailures: cmp('setup.failed'),
       setupByCause: [...new Set([...Object.keys(setupNow), ...Object.keys(setupPrev)])]
         .map((cause) => ({ cause, label: SETUP_CAUSES[cause as keyof typeof SETUP_CAUSES] ?? cause, now: setupNow[cause] ?? 0, prev: setupPrev[cause] ?? 0 }))

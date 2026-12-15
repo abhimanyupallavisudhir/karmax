@@ -130,7 +130,7 @@ describe('the activities that end turns and worlds', () => {
     const { store, broker, vault, item, project, task } = await setup();
     const worlds = new WorldRegistry();
     const pages = vi.spyOn(worldFill, 'openWorldPage').mockImplementation(async (_w, opts) => {
-      expect(opts).toMatchObject({ expectDomains: ['example.com'], cdpUrl: 'http://127.0.0.1:9222', anyPage: true });
+      expect(opts).toMatchObject({ expectDomains: ['example.com'], cdpUrl: 'http://127.0.0.1:19222', anyPage: true });
       return openPage(devtools, { expectDomains: opts.expectDomains, anyPage: true });
     });
     const core = makeCoreActivities({ store, worlds, broker, profiles: new ProfileResolver(store, 'mock'),

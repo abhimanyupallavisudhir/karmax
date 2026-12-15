@@ -46,13 +46,17 @@ it('a project opened from the organization home lists its tasks, however slow th
     const thesis = await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Thesis' });
     const draft = (projectId: string, prompt: string) => consoleRequest(context, g.url, 'POST', `/api/projects/${projectId}/tasks`,
       { workflow: 'software-dev', params: { prompt }, draft: true });
-    await draft(website.id, 'Fix the footer');
+    const footer = await draft(website.id, 'Fix the footer');
     const chapter = await draft(thesis.id, 'Write chapter three');
-    const row = page.locator(`#main .task-row[data-draft="${chapter.id}"]`);
+    // The home lists both drafts; Thesis's For me lists neither (drafts ask
+    // nothing) and its Drafts chip counts its own one, so a late home answer
+    // painted over it would show.
+    const rows = page.locator(`#main .task-row[data-draft="${footer.id}"], #main .task-row[data-draft="${chapter.id}"]`);
+    const drafts = page.locator('.view-chip[data-view="builtin:drafts"] .view-count');
 
     await step('the home loads', async () => {
-      await page.goto(`${g.url}/acme`);
-      await page.locator('#main .task-row').first().waitFor();
+      await page.goto(`${g.url}/acme?q=${encodeURIComponent('is:my-draft -is:archived')}`);
+      await expect.poll(() => rows.count()).toBe(2);
       await expect.poll(() => searching(page).count()).toBe(0);
     });
 
@@ -66,14 +70,16 @@ it('a project opened from the organization home lists its tasks, however slow th
     await step('the sidebar opens Thesis: its list settles with its task', async () => {
       await page.locator(`.project-link[data-project="${thesis.id}"]`).click();
       await expect.poll(() => page.url()).toBe(`${g.url}/acme/thesis`);
-      await row.waitFor({ timeout: 6000 });
+      await expect.poll(() => drafts.textContent({ timeout: 500 }).catch(() => ''), { timeout: 6000 }).toBe('1');
       await expect.poll(() => searching(page).count(), { timeout: 6000 }).toBe(0);
+      expect(await rows.count()).toBe(0);
     });
     // The project's list never asks the organization.
     expect(organizationSearches).toBe(0);
     // And a late answer from the home cannot repaint it later.
     await page.waitForTimeout(2000);
-    expect(await row.count()).toBe(1);
+    expect(await rows.count()).toBe(0);
+    expect(await drafts.textContent()).toBe('1');
     expect(await searching(page).count()).toBe(0);
     expect(errors).toEqual([]);
   } finally {
@@ -98,7 +104,7 @@ it('a list read that never answers ends in Try again, which lists the tasks', as
       await route.continue();
     });
     await step('a direct load whose search never answers says so, with Try again', async () => {
-      await page.goto(`${g.url}/bonn/thesis`);
+      await page.goto(`${g.url}/bonn/thesis?q=${encodeURIComponent('is:my-draft')}`);
       await page.locator('#retry-search').waitFor({ timeout: 8000 });
       expect(await page.locator('#main').innerText()).toContain('The server took too long');
       if (shots) await page.screenshot({ path: `${shots}/list-search-timed-out.png` });
@@ -132,7 +138,7 @@ it('a busy project\'s list answers a typed search while live events keep re-runn
     const chapter = await draft('Write chapter three');
     const footer = await draft('Fix the footer');
     await step('the list loads', async () => {
-      await page.goto(`${g.url}/cork/lab`);
+      await page.goto(`${g.url}/cork/lab?q=${encodeURIComponent('is:my-draft')}`);
       await page.locator(`#main .task-row[data-draft="${footer.id}"]`).waitFor();
     });
     // Every search answers in 700 ms, and a task changes every 300 ms: each change

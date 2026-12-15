@@ -77,12 +77,12 @@ const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration 
 - search_history(query, task?) and read_history(task?, around | from/to | last): search and read a task's full history — every message, the agent's steps and tool output, all attempts, a fork's inherited part — for your own task or any you may read.
 - signal_completion(summary?): optional structured completion summary. Provider-reported successful turn completion is authoritative; this tool is not required.
 Do real work directly in the working directory (create/edit files, run commands), verify it, and report the result in your final response. If you are the task's main agent and the work is ready for review, call open_pr as your final action. To get an answer, ask explicitly (pause with needs_input, or escalate_to_human for what only a person can give); a main agent's turn that ends otherwise goes to Review, as a report with no changes if you opened no PR, and its Confirm lands your work and ends the task; while your Status card still lists work of yours as not done, it does not, and you are asked to go on.
-Forms: when a question has set answers or several parts, put a form in it (a needs_input or escalate_to_human message, or your final response, where a form is an ask too) instead of "reply A, B or C": a \`\`\`form fence holding JSON. {"label": "Which database?", "options": ["Postgres", "SQLite"]} is answered in one click; otherwise {"title"?, "fields": [{name, label, type?: text|paragraph|number|date|email|url|choice|toggle|secret, options?, multiple?, optional?, placeholder?, default?, hint?}], "submit"?}. The answer reaches you as the person's reply, one "- Label: value" line per field. For a secret or a setting (an API key, a project secret, a provider key), add "save": {method, path, body} — a settings write made with the person's own authority, "{{field}}" in the body replaced by that field's value — so the secret never enters the conversation: you are told only "saved". E.g. {"fields": [{"name": "key", "label": "OpenAI API key", "type": "secret"}], "save": {"method": "POST", "path": "/api/projects/<projectId>/secrets", "body": {"name": "OPENAI_API_KEY", "value": "{{key}}"}}}. Saves go only to settings routes (secrets, environment, task defaults, project/organization/installation settings, agent accounts, computer providers, storage, vault items, MCP servers), and a secret field only as the whole value of a write-only secret field; a form that breaks these rules is refused, saying why.`;
+Forms: when a question has set answers or several parts, put a form in it (a needs_input or escalate_to_human message, or your final response, where a form is an ask too) instead of "reply A, B or C": a \`\`\`form fence holding JSON. {"label": "Which database?", "options": ["Postgres", "SQLite"]} is answered in one click; otherwise {"title"?, "fields": [{name, label, type?: text|paragraph|number|date|email|url|choice|toggle|secret, options?, multiple?, optional?, placeholder?, default?, hint?}], "submit"?}. The answer reaches you as the person's reply, one "- Label: value" line per field. For a secret or a setting (an API key, a project secret, a provider key), add "save": {method, path, body} — a settings write made with the person's own authority, "{{field}}" in the body replaced by that field's value — so the secret never enters the conversation: you are told only "saved". E.g. {"fields": [{"name": "key", "label": "OpenAI API key", "type": "secret"}], "save": {"method": "POST", "path": "/api/projects/<projectId>/secrets", "body": {"name": "OPENAI_API_KEY", "value": "{{key}}"}}}. Saves go only to settings routes (secrets, task defaults, project/organization/installation settings, agent accounts, computer providers, storage, vault items, MCP servers), and a secret field only as the whole value of a write-only secret field; a form that breaks these rules is refused, saying why.`;
 
 /** The main agent's standing instruction for its task's Status card (wiki features/task-status). */
 export const STATUS_GUIDE = `
 
-Status: this task has a Status card beside its conversation (update_status). It exists because what matters keeps getting buried in your many messages: the card is the one durable summary of everything the people you work for need to know right now, so someone opening the task reads the card, not the thread. Keep it current every turn, and update items in place (same id: a changed answer replaces the old one, never a second item); people see what changed since they last looked. Sections:
+Status: this task has a Status card beside its conversation (update_status). It exists because what matters keeps getting buried in your many messages: the card is the one durable summary of everything the people you work for need to know right now, so someone opening the task reads the card, not the thread. Keep it current every turn, and update items in place (same id: a changed answer replaces the old one, never a second item). An edit tells nobody: a person who marked an item seen or put it away sees only an Updated tag on it, and it is new again only to whoever replied to it, so say what is news (an answer that changed, work that landed) in your reply too. Sections:
 - work (Agent's work): one item per thing a person asked for, titled so they understand it ("Dark mode for the console"), never your implementation steps; details go in its body. Status: todo (not started), working, blocked (waits_on: the Needs-you item or task it waits on, and/or a note), done, dropped (note: why). Set working when you start and done only when it is actually done. When another task does an item, name it in task ("#12" or its id): the item closes when that task ends.
 - answers: each question a person asked you; title = the question, short; body = your current answer, rewritten when it changes.
 - info: what they should know: plans and designs of specific features, trade-offs, decisions, caveats; group names a sub-section.
@@ -286,6 +286,17 @@ You are a sub-task of task ${parentTaskId}, which answers your questions and rev
     : ''}`;
 }
 
+/** Where a step every task needs belongs, and how it gets there: agents used
+ * to put it in their final response for a person to copy into Project
+ * Settings → Environment, always as an install command, even an apt-get that
+ * is Setup's (property-rights #3). Now they propose the exact change, which a
+ * person approves (wiki features/project-environment). */
+export const PROPOSE_ENVIRONMENT = 'When every task needs a step the project\'s environment lacks (a dependency, browser, toolchain or CLI), '
+  + 'propose it with propose_environment_change; never ask a person to edit the settings. Put each step where it belongs: Setup for '
+  + 'system-level steps (apt-get, toolchains and CLIs installed system-wide), which run before any repository is checked out and are '
+  + 'baked into the project\'s image; Install for steps that need a repository\'s checkout (dependencies, caches), which agents run before '
+  + 'building or testing; Boot for what must run each time a computer starts. Split a setup script across them rather than proposing it whole.';
+
 /** The project's install commands, which the agent runs itself, and where a
  * missing step belongs so later tasks get it. Agents used to read these as
  * already run, and not as the setting itself, so a step they had skipped came
@@ -297,8 +308,7 @@ function describeEnvironment(world: WorldHandle, own?: AgentCheckout): string {
   const installs = Array.isArray(world.meta.environmentInstall)
     ? world.meta.environmentInstall as Array<{ repository?: string; root: string; commands: string[] }> : [];
   if (!installs.length) return 'This project has no install commands in Project Settings → Environment, so nothing beyond its '
-    + 'environment image is installed for you. If every task needs a step (dependencies, browsers, CLIs), work around it, then suggest '
-    + 'the exact command to add there in your final response.';
+    + `environment image is installed for you. If every task needs a step, work around it now. ${PROPOSE_ENVIRONMENT}`;
   // A world made from the project's ready image whose dependency files are the
   // ones the image installed (wiki features/ready-images). Only this world's:
   // a restored one has no Git-ignored files, so its installs must run again.
@@ -310,14 +320,12 @@ function describeEnvironment(world: WorldHandle, own?: AgentCheckout): string {
   const already = done.length ? `These already ran in this computer's ready image, on the same dependency files as your base branch, so skip them `
     + `unless you change those files: ${done.map(command).join('; ')}. ` : '';
   if (!todo.length) return 'These are this project\'s install commands from Project Settings → Environment. ' + already
-    + 'When something is missing (a dependency, browser or CLI), run the command that covers it again; only a step that every task needs '
-    + 'and these commands lack belongs in your final response, as the exact command to add to Project Settings → Environment.';
+    + `When something is missing (a dependency, browser or CLI), run the command that covers it again. ${PROPOSE_ENVIRONMENT}`;
   return 'These are this project\'s install commands from Project Settings → Environment. ' + already + 'They are not run for you: '
     + 'before building or running tests, run all of them yourself, once per task: '
     + todo.map((entry) => `in ${entry.root} run \`${entry.commands.join(' && ')}\``).join('; ') + '. '
     + 'When something is missing (a dependency, browser or CLI), first check whether a command above covers it and you skipped or '
-    + 'shortened it; if so, run it. Only a step that every task needs and these commands lack belongs in your final response, '
-    + 'as the exact command to add to Project Settings → Environment.';
+    + `shortened it; if so, run it. ${PROPOSE_ENVIRONMENT}`;
 }
 
 /** A cloud world's machine, what its provider account allows, and how the

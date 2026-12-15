@@ -523,8 +523,8 @@ export class ClaudeAdapter implements AgentAdapter {
       Object.assign(configuredMcp, remoteHome.browserMcp ?? {});
     }
     // A retry that goes on without the login's browser says so.
-    if (remoteHome?.unavailableTools?.length) await ctx.emitActivity?.(toolsUnavailableActivity(remoteHome.unavailableTools));
-    const unavailableNotice = remoteHome?.unavailableTools?.length ? `\n\n${toolsUnavailableNotice(remoteHome.unavailableTools)}` : '';
+    if (remoteHome?.unavailableTools?.length) await ctx.emitActivity?.(toolsUnavailableActivity(remoteHome.unavailableTools, remoteHome.unavailableReasons));
+    const unavailableNotice = remoteHome?.unavailableTools?.length ? `\n\n${toolsUnavailableNotice(remoteHome.unavailableTools, remoteHome.unavailableReasons)}` : '';
     const { forwardEnv: _forwardEnv, ...platform } = platformMcpSpec(
       process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505',
     );

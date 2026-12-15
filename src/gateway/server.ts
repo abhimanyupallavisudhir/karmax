@@ -288,6 +288,8 @@ export interface GatewayDeps {
   nativePush?: import('../collaboration/native-push.js').NativePush;
   /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
   desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
+  /** A test alert to each of a person's devices, and each push service's answer (PushDeliveryAdapter.test). */
+  pushTest?: (userId: string, urgency: import('../domain/types.js').Urgency) => Promise<import('../domain/types.js').PushSend[]>;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
@@ -379,7 +381,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
-  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
@@ -596,6 +598,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/(?:secrets|services|environment)(?:\/|$)/.test(p))
     return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/resources/.test(p)) return read ? 'task:read' : 'task:review:execute';
+  // A task's environment changes (wiki features/project-environment): who may exclude, apply or decline one is decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/environment-changes(?:\/[^/]+\/(?:selection|apply|decline))?$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/resource-candidates/.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
@@ -644,6 +648,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // The github tool decides each call itself, by repository and route (src/platform/github-rest.ts).
   if (p === '/api/agent/github/request' || p === '/api/agent/github/release-asset') return 'project:read';
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
+  if (p === '/api/agent/environment-changes') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   // A task takes back a question or request it asked (withdraw_ask).
@@ -2023,7 +2028,10 @@ export class Gateway {
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
+    const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
+        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
@@ -2048,7 +2056,7 @@ export class Gateway {
             ws.on('error', () => {});
             if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
-              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay', clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
@@ -5349,6 +5357,24 @@ export class Gateway {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
       }
+      // The push log (7 days): each push to each of the person's devices and what its push service answered.
+      if (p === '/api/user/push-sends' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const device = url.searchParams.get('device') ?? undefined;
+        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
+          ...(device ? { deviceId: device } : {}) }));
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      if (p === '/api/user/push-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const sent = await this.deps.pushTest(subject.userId, urgency as import('../domain/types.js').Urgency);
+        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
+        return this.json(res, 200, { sent });
+      }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
@@ -5361,7 +5387,7 @@ export class Gateway {
           return browser;
         };
         if (!pushSubscription[1] && method === 'GET')
-          return this.json(res, 200, (await store.listPushSubscriptions(subject.userId)).map(shown));
+          return this.json(res, 200, (await store.listPushDevices(subject.userId)).map(shown));
         if (!pushSubscription[1] && method === 'POST') {
           const b = await this.body(req);
           if (b.label !== undefined && typeof b.label !== 'string') return this.json(res, 400, { error: 'label must be text' });
@@ -6034,8 +6060,7 @@ export class Gateway {
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
           transferGeneration: (await store.kvGet(`project-transfer-current:${project.id}`)) ?? '' };
-        const { ProjectEnvironment, proposeEnvironment, beginEnvironmentBuild, finishEnvironmentBuild,
-          recoverEnvironmentBuild, environmentBuildRevision, environmentBuildIsActive, recordEnvironmentBuilder,
+        const { ProjectEnvironment, proposeEnvironment, recoverEnvironmentBuild, environmentBuildRevision,
         } = await import('../store/project-environment.js');
         const environments = new ProjectEnvironment(store);
         const sub = projectEnvironment[2];
@@ -6098,37 +6123,11 @@ export class Gateway {
             return this.json(res, 200, { recovered: true });
           }
           if (method === 'POST' && sub === 'build') {
-            const spec = (await environments.spec(project.id));
-            if (!spec) return this.json(res, 400, { error: 'accept or configure an environment proposal first' });
             const body = await this.body(req);
-            const executionConfig = (await store.effectiveProjectConfig(project));
-            let provider = String(body.provider ?? executionConfig.worldProvider ?? 'worktree');
-            // "Any": build for the computer it tries first among those that
-            // bake environments (E2B, Daytona); a VM world runs setup live.
-            if (provider === 'any') {
-              const reach = (await this.deps.providerConnections?.reachable(project.organizationId ?? 'org_personal')) ?? [];
-              const ordered = [...reach].sort((a, b) => Number(!!a.managed) - Number(!!b.managed));
-              const chosen = ordered.find((view) => view.features.environmentBuilds) ?? ordered[0];
-              if (!chosen) return this.json(res, 400, { error: 'connect a computer in Settings → Computers first' });
-              provider = chosen.provider;
-            }
-            const digest = environments.digest(spec);
-            const connection = ['e2b', 'daytona'].includes(provider)
-              ? (await this.deps.providerConnections?.resolve(project.organizationId, provider)) : undefined;
-            const { buildEnvironment } = await import('../world/environment-build.js');
-            const attempt = await beginEnvironmentBuild(store, project.id, buildScope, provider, digest);
-            void buildEnvironment({ provider, projectId: project.id, digest, spec, buildId: attempt.buildId,
-              resources: (await store.effectiveProjectConfig(project)).resources,
-              onBuilderCreated: id => recordEnvironmentBuilder(store, attempt, id),
-              assertActive: async () => { if (!await environmentBuildIsActive(store, attempt)) throw new Error('Environment build was invalidated.'); },
-              ...(connection ? { connection: { apiKey: connection.apiKey,
-                apiUrl: (connection.config as any)?.apiUrl, target: (connection.config as any)?.target,
-                template: (connection.config as any)?.template } } : {}) })
-              .then((result) => finishEnvironmentBuild(store, attempt, { ref: result.ref, ...(result.base ? { base: result.base } : {}), status: 'ready' }),
-                (error) => finishEnvironmentBuild(store, attempt,
-                  { status: 'failed', error: String(error instanceof Error ? error.message : error).slice(0, 800) }))
-              .catch(error => console.error('Failed to persist environment build completion', error));
-            return this.json(res, 202, { building: { provider, digest } });
+            const { startEnvironmentBuild } = await import('../world/environment-build-start.js');
+            const building = await startEnvironmentBuild(store, project, this.deps.providerConnections,
+              body.provider === undefined ? undefined : String(body.provider));
+            return this.json(res, 202, { building });
           }
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -6534,6 +6533,17 @@ export class Gateway {
           await this.deps.resources.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!);
           return this.json(res, 200, { discarded: true });
         } catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      const taskEnvironmentChange = p.match(/^\/api\/tasks\/([^/]+)\/environment-changes(?:\/([^/]+)\/(selection|apply|decline))?$/);
+      if (taskEnvironmentChange && ((method === 'GET' && !taskEnvironmentChange[2])
+        || (taskEnvironmentChange[3] === 'selection' && method === 'PUT') || (['apply', 'decline'].includes(taskEnvironmentChange[3] ?? '') && method === 'POST'))) {
+        try {
+          const [, taskId, changeId, action] = taskEnvironmentChange;
+          if (!changeId) return this.json(res, 200, await api.listEnvironmentChanges(token, taskId!));
+          const body = await this.body(req);
+          if (action === 'selection') return this.json(res, 200, await api.setEnvironmentChangeExcluded(token, taskId!, changeId, body.excluded));
+          return this.json(res, 200, await api.decideEnvironmentChange(token, taskId!, changeId, action as 'apply' | 'decline', { dismiss: body.dismiss === true }));
+        } catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
       const taskResourceCandidate = p.match(/^\/api\/tasks\/([^/]+)\/resource-candidates\/([^/]+)\/(adopt|discard)$/);
       if (taskResourceCandidate && method === 'POST') {
@@ -8175,6 +8185,11 @@ export class Gateway {
         try { return this.json(res, 200, await api.proposeProjectResource(token, b as any)); }
         catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      if (p === '/api/agent/environment-changes' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await api.proposeEnvironmentChange(token, b)); }
+        catch (error) { return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) }); }
       }
       if (p === '/api/agent/escalate' && method === 'POST') {
         const b = await this.body(req);
@@ -13079,7 +13094,7 @@ export class Gateway {
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
-      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request.`;
+      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request: it is reserved for 30 minutes from this approval.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
@@ -13253,8 +13268,8 @@ export class Gateway {
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {
-        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
-          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' && body.owner !== 'person' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined, online: (userId) => this.relayHub?.relayStatus(userId).online ?? false });
         void this.relayHub?.recheckAll(taskId);
         return this.json(res, 200, answer);
       } catch (error) { return failed(error); }
@@ -13297,7 +13312,8 @@ export class Gateway {
       const t = await taskOf(entry.taskId);
       return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
     }));
-    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+    // Approvals only: a step to turn it on is done on the computer, and ticks itself.
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed && !r.want)
       .map(async (r) => {
         const num = (await taskOf(r.taskId))?.num;
         return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
@@ -14328,7 +14344,7 @@ export class Gateway {
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
-    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page, Date.now(), { everywhere: true }));
   }
 
   /** A project's task list: `q` evaluated over the project, a page of it when
@@ -14817,7 +14833,7 @@ export class Gateway {
     // These endpoints operate on the authenticated calling task. Collaboration
     // additionally authorizes its target in the service after parsing the body.
     const callingTaskRoute = p === '/api/agent/git/publish'
-      || p === '/api/agent/resource-candidates' || p === '/api/agent/collaboration/request'
+      || p === '/api/agent/resource-candidates' || p === '/api/agent/environment-changes' || p === '/api/agent/collaboration/request'
       || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p);
     const scope = callingTaskRoute && authRecord.taskId && authRecord.taskId !== '*'
       ? { ...requestedScope, taskId: authRecord.taskId } : requestedScope;

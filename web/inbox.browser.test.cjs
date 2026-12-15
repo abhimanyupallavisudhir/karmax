@@ -52,6 +52,7 @@ function constant(name) {
       window.organizationById = id => S.organizations.find(o => o.id === id);
       window.projectById = id => S.projects.find(p => p.id === id);
       window.formatBytes = n => `${n} B`;
+      window.conceptText = () => 'How loudly a notification alerts you.';
       window.opened = [];
       window.openInboxItem = item => opened.push(item.id);
       window.inboxItemRoute = item => (item.subject?.kind === 'credential' ? '/fixture/settings#settings-agents' : `/fixture/karmax/avatars/${item.id}`);
@@ -71,7 +72,7 @@ function constant(name) {
     await page.addScriptTag({ content: [
       constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function syncDocumentTitle() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
-        'inboxNotices', 'inboxNoticesHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
+        'isInboxNotice', 'inboxNotices', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'rowUrgencyHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
         'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
       ...['ARCHIVE_ICON', 'UNARCHIVE_ICON'].map((name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0]),
       src.match(/const PARKED_WAITS = [^\n]*/)[0],

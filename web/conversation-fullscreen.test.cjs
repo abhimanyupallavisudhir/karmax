@@ -18,7 +18,7 @@ const context = vm.createContext({
   S: {}, ICON: { expand: 'expand', collapse: 'collapse' },
   $: selector => selector === '#conversation-fullscreen' ? button : selector === '.ck-pane' ? pane : selector === '.ck-fullscreen' ? (pane.fullscreen ? pane : null) : roots,
   document: { addEventListener: (type, handler) => keydown = handler, querySelector: () => null },
-  resetChord() {}, focusedEnterAction: () => null, closeTopOverlay() { overlayClosed = true; },
+  resetChord() {}, focusedEnterAction: () => null, closeTopOverlay() { overlayClosed = true; }, unpinEmptyComposer: () => false,
 });
 vm.runInContext(fn('conversationFullscreenButton') + '\n' + fn('setConversationFullscreen') + '\n' + fn('takesTypedKeys') + '\n' + fn('bindKeys'), context);
 assert.match(context.conversationFullscreenButton(), /aria-label="Full screen"/);

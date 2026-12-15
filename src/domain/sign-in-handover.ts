@@ -40,6 +40,6 @@ export function handoverNotice(args: { personName: string; site: string; mine: b
     `To use it: open ${args.site} in your browser (navigate_page), then call use_session {"domain": "${args.site}"}. The page reloads signed in; check it, then carry on.`,
     args.relay ? `While you use it, ${args.site} goes through ${args.personName}’s computer, so the site sees their usual address.` : '',
     args.mine ? '' : 'It works only in this task and is deleted when the task ends.',
-    `Never sign out of ${args.site}: that would sign ${args.personName} out too.`,
+    `Never sign out of ${args.site}: that would sign ${args.personName} out too. Keep it in this browser: moved to another browser or computer, a site such as Google takes it for stolen and signs the account out.`,
   ].filter(Boolean).join(' ');
 }

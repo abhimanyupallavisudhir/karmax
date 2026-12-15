@@ -73,15 +73,29 @@ describe('public pages for search engines and link previews (hosted)', () => {
     // Readers that run no script get the content and a link to every public page.
     expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>The best agent workspace for all your work\.<\/h1>/);
     expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a>');
-    expect(page.body).toContain('<h2>How a task goes</h2>');
-    expect(page.body).toContain('<li><b>Review and approve</b>: Or leave the review to an agent.</li>');
-    expect(page.body).toContain('<h2>Build the autonomous company</h2>');
-    expect(page.body).toContain('<li>Dream, every night at 3:00</li>');
-    expect(page.body).not.toContain('no one has a moat');
+    expect(page.body).toContain('<p><a href="/signup">Start free</a> · <a href="#built-with-tavya">See what’s built with it</a></p>');
+    expect(page.body).toContain('<p>Open source (AGPL-3.0) · Self-host or managed cloud</p>');
+    // What has been built with it, then where other agents stop, in the console's words.
+    expect(page.body).toContain('<h2 id="built-with-tavya">Built with tavya.io</h2>');
+    expect(page.body).toContain('<li><b><a href="https://indike.org/pramana">Pramāṇa</a></b>: ');
+    expect(page.body).toContain('<h2>Where other agents stop</h2>');
+    expect(page.body).toContain('<h3>Cross-model teams: Every model in one thread — checking each other’s work.</h3>');
+    expect(page.body).toContain('<li>Maintain the project wiki, every Monday</li>');
+    expect(page.body).toContain('<h2>Safe to hand over</h2>');
+    expect(page.body).toContain('<h2>Hand off the whole project.</h2>');
+    expect(page.body).toContain('<p><i>-tavya</i> (Sanskrit): that which is to be done.</p>');
+    for (const retired of ['How a task goes', 'Build the autonomous company', 'Just do things.', 'no one has a moat']) expect(page.body).not.toContain(retired);
     // Who makes it and where else it lives tell this tavya from the others of that name.
     const organization = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'Organization');
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
-    expect(organization.description).toContain('gives each task its own agent and computer');
+    // Its founder is a person with a face and profiles of their own: the profiles are theirs, not the product's.
+    expect(organization.founder).toEqual({ '@type': 'Person', '@id': `${base}/about#founder`, name: 'Abhimanyu Pallavi Sudhir', url: `${base}/about`,
+      image: `${base}/media/founder.jpg`, sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] });
+    expect(organization.sameAs).not.toContain('https://x.com/abhimanyupasu/');
+    expect(page.body).not.toContain('youtube.com');
+    const portrait = await get('/media/founder.jpg');
+    expect([portrait.status, portrait.headers['content-type']]).toEqual([200, 'image/jpeg']);
+    expect(organization.description).toContain('Run Claude Code, Codex, and open models together.');
     // Inter downloads with the page, so the landing never paints a fallback face first.
     expect(page.body).toContain('<link rel="preload" href="/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin />');
     for (const cut of ['/media/tavya-launch.mp4', '/media/tavya-launch-portrait.mp4']) {
@@ -97,7 +111,10 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const { landing, compare } = publicSite(web);
     expect(page.body).toContain(`<h2>${compare.title}</h2>`);
     expect(page.body).toContain('<th><a href="/compare/claude-code">Claude Code</a></th>');
-    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>CLI only</td>');
+    // Three tones: yes, partly (a weaker form) and no, each with its label.
+    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>no: CLI only</td>');
+    expect(page.body).toContain('<tr><th>Choose any model &amp; harness</th><td>yes</td><td>no: Claude only</td><td>no: OpenAI only</td><td>partly: fixed harness</td>');
+    expect(page.body).not.toContain('Bring your own cloud account');
     expect(page.body).toContain('<th colspan="7">Real-world agency</th>');
     expect(page.body).toContain('<tr><th>Payment cards with task budgets &amp; approval</th><td>yes</td><td>no</td>');
     expect(page.body).toContain('<a href="/compare">The comparison in full</a>');
@@ -123,7 +140,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(hub.body).not.toContain('{{comparison}}');
     expect(hub.body).toMatch(/<th[^>]*><a href="\/compare\/devin"[^>]*>Devin<\/a><\/th>/);
     expect(hub.body).toContain('Git hosts');
-    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | asks each time | ✕ | ✕ | ✕ |');
+    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | ✕ asks each time | ✕ | ✕ | ✕ |');
     expect((await get('/legal/security')).body).not.toMatch(/this draft/i);
     // Every comparison says where tavya is ahead, and where the other is.
     expect(hub.body).toMatch(/<h2[^>]*>Where tavya is ahead<\/h2>/);
@@ -136,7 +153,14 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const devin = await get('/compare/devin');
     expect([devin.status, title(devin.body), canonical(devin.body)]).toEqual([200, 'tavya vs Devin · tavya', `${base}/compare/devin`]);
     expect(title((await get('/about')).body)).toBe('About tavya · tavya');
-    expect((await get('/about')).body).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    const about = (await get('/about')).body;
+    expect(about).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    // Who makes it: a face and the founder's own profiles.
+    expect(about).toContain(`<img src="${base}/media/founder.jpg" alt="Abhimanyu Pallavi Sudhir"`);
+    for (const profile of ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir']) {
+      expect(about).toContain(`href="${profile}"`);
+    }
+    expect(about).not.toContain('youtube.com');
     expect(title((await get('/changelog')).body)).toBe('Changelog · tavya');
     const missing = await get('/compare/no-such-product');
     expect([missing.status, missing.headers['x-robots-tag']]).toEqual([404, 'noindex']);

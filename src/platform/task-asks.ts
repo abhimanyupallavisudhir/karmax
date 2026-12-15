@@ -12,6 +12,8 @@ import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
+import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
+import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -26,7 +28,8 @@ export type RawRequest =
   | { kind: 'repository-access'; request: RepositoryAccessRequest }
   | { kind: 'spend'; request: SpendRequestRow }
   | { kind: 'elicitation'; request: McpElicitation }
-  | { kind: 'relay'; request: RelayRequest };
+  | { kind: 'relay'; request: RelayRequest }
+  | { kind: 'environment'; request: EnvironmentChange };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
 export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
@@ -138,10 +141,28 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
     if (request.organizationId !== organizationId) continue;
-    const title = await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
-    await push({ kind: 'relay', id: request.id, title, ...(request.why ? { why: request.why } : {}),
+    // Turning it on (the relay is allowed but offline): the owner's step on their computer, its how in the body.
+    const online = request.want === 'online';
+    const title = online ? relayOnlineTitle(request.owner === request.requester ? undefined : (await store.userDisplayName(request.owner)) ?? undefined)
+      : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
+    const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
+    await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
+  }
+  // An environment change asking for approval (wiki features/project-environment); one riding with Review is the Review's.
+  const approvals = (await read(() => taskEnvironmentChanges(store, taskId)))
+    .filter((change) => change.via === 'approval' && change.organizationId === organizationId);
+  // Whether its task was cancelled: from the task's metadata, never its whole conversation.
+  const cancelled = approvals.length > 0
+    && (await store.taskMetadataAsync(taskId).catch(() => undefined))?.lastView?.status === 'cancelled';
+  for (const change of approvals) {
+    const open = change.status === 'pending' && !cancelled;
+    await push({ kind: 'environment', id: change.id, title: `Change ${changedFieldsWords(change)} in the project's environment`,
+      why: [change.why, environmentDiffMarkdown(change)].filter(Boolean).join('\n\n'),
+      state: open ? (change.dismissed ? 'closed' : 'open') : change.status === 'applied' || change.status === 'declined' ? 'done' : 'closed',
+      ...decided(change.resolution ? { ...change.resolution, action: change.resolution.action === 'decline' ? 'deny' : 'apply' } : undefined),
+      createdAt: change.createdAt }, { kind: 'environment', request: change });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }

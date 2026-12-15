@@ -5,11 +5,12 @@
  * advice. Keep the version beside the text: acceptance evidence is useful only when it can be
  * tied to the exact disclosure a person saw.
  */
-import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, HOSTED_PLANS, STORAGE_PACK } from '../domain/entitlements.js';
+import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, HOSTED_PLANS, passThroughMultiplier, PAYMENT_FEE_SHARE,
+  PROVIDER_PURCHASE_FEE, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-12-10.1';
-export const POLICY_EFFECTIVE_DATE = 'December 10, 2026';
+export const POLICY_VERSION = '2026-12-15.1';
+export const POLICY_EFFECTIVE_DATE = 'December 15, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
 export type PolicySlug = 'terms' | 'acceptable-use' | 'privacy' | 'billing' | 'subprocessors' | 'security' | 'data' | 'dpa';
@@ -28,6 +29,10 @@ export interface PolicyDocument {
 const dollars = (cents: number) => `$${cents % 100 ? (cents / 100).toFixed(2) : cents / 100}`;
 const pack = dollars(COMPUTE_PACK.priceCents);
 const packCredit = dollars(COMPUTE_PACK.creditMicros / 10_000);
+/** A share as the terms write it: 5.5%, 10%. */
+const percent = (share: number) => `${Math.round(share * 1000) / 10}%`;
+/** A multiplier as the terms write it: 1.17×. */
+const times = (multiplier: number) => `${Math.round(multiplier * 100) / 100}×`;
 const gb = (bytes: number) => `${Math.round(bytes / 1024 ** 3)} GB`;
 
 const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>> = {
@@ -172,8 +177,8 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
         'Compute top-ups bought before 5 December 2026 last until used. Monthly compute packs sold before that date stay until the subscription’s next renewal after it; they are removed before that renewal without charge, are not renewed, and owners are told a few days before.',
         `A plan the operator gifts is free until the operator removes it. A gifted Team covers the seats gifted with it; its owner can buy more seats, and an owner of a gifted plan can buy storage packs, at the prices above, on a subscription of their own beside the gift, billed and canceled like a paid plan's. Removing the last seat or pack from that subscription ends it at the end of the period paid for. ${pack} packs need no subscription.`,
         `Where tavya offers it, a new organization gets a free trial of ${dollars(COMPUTE_TRIAL.creditMicros / 10_000)} of managed compute, usable for its first ${COMPUTE_TRIAL.days} days, once per person: only the first organization a person creates has one. The trial is used before any other compute, does not renew and expires unused at its end; it is not money and is not refunded or paid out.`,
-        'Managed compute also covers the included model, where tavya offers one: an AI model tavya runs for an organization’s agents through OpenRouter, so they need no login or key of the organization’s own, and any other model on OpenRouter an organization chooses instead. Either is charged against the same amount at twice what the model’s provider charged tavya for it, as OpenRouter reports it; tavya shows, before a task starts, about how many times the included model’s cost a task on a chosen model costs. An organization’s own logins and API keys are billed by their providers, not by tavya.',
-        'Managed compute is charged against the month’s amount at twice the provider’s list price for the computer’s size and running time (and, where the provider charges for it, its disk, including while the computer is paused), as shown in Organization settings. Unused compute of the month’s amount does not carry over to the next month and is not refunded. Computers on an organization’s own provider account are billed by that provider, not by tavya.',
+        `Managed compute also pays for the AI models agents use through tavya — the included model, where tavya offers one (an AI model tavya runs through OpenRouter, so agents need no login or key of the organization’s own), and any other model on OpenRouter an organization chooses — and for the images, video, speech, dictation and paid app tools they buy through tavya. These are charged at what tavya pays for them: the provider’s charge as it reports it, plus the fees tavya pays to buy it (OpenRouter’s ${percent(PROVIDER_PURCHASE_FEE.openrouter!)}) and to take payment for credit (${percent(PAYMENT_FEE_SHARE)}): ${times(passThroughMultiplier('openrouter'))} what OpenRouter charged, ${times(passThroughMultiplier(''))} what other providers charged. tavya shows, before a task starts, about how many times the included model’s cost a task on a chosen model costs. An organization’s own logins and API keys are billed by their providers, not by tavya.`,
+        'Managed computers are charged against the month’s amount at twice the provider’s list price for the computer’s size and running time (and, where the provider charges for it, its disk, including while the computer is paused), as shown in Organization settings. Unused compute of the month’s amount does not carry over to the next month and is not refunded. Computers on an organization’s own provider account are billed by that provider, not by tavya.',
         `Before work runs on a managed computer, tavya sets aside the cost of its next ${COMPUTE_TERMS.holdMinutes} minutes from the compute left, and renews that while the work runs. What is set aside is not a charge: once the provider reports the actual usage, only that is charged and the rest is released. Work starts only if at least ${COMPUTE_TERMS.minStartMinutes} minutes of its computer fit. When the compute left no longer covers the next minutes, the agent is told a few minutes ahead, its turn is stopped and its computer paused with its files kept, and the work waits until more compute is added or the next month begins; it then continues by itself. tavya does not charge for compute used beyond the amount.`,
         `Auto top-up is off unless an organization owner turns it on in Plan & billing; it needs an active paid subscription. While it is on and the organization’s work needs more compute than is left, tavya buys a ${pack} pack as above, charged at once to the payment method saved for the subscription. It buys as many as the work needs, but never more in a calendar month than the monthly limit the owner set (before tax). A pack does not change the subscription or its renewal price. If a payment is declined, auto top-up pauses for a day and the owners are told. An owner can turn it off or change the limit at any time, for later packs.`,
         `When an organization’s compute is used up and not topped up, its owners are told by email and in tavya. If it is still used up ${COMPUTE_TERMS.graceDays} days later — or sooner for very large disks, once their cost beyond the amount would reach ${dollars(COMPUTE_TERMS.overrunCapMicros / 10_000)} of compute, but never less than ${COMPUTE_TERMS.minGraceHours === 1 ? 'an hour' : `${COMPUTE_TERMS.minGraceHours} hours`} later — its paused managed computers are hibernated: each is saved and its machine and disk deleted. The files its repositories track and their uncommitted changes are kept in managed storage and restored when its task continues; files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored. Owners are reminded a day before, when there is more than a day, and told when it is done.`,
@@ -399,7 +404,8 @@ export function publicLaunchInfo(env: NodeJS.ProcessEnv = process.env, stored?: 
     acceptance: { signup: policyVersions('signup'), checkout: policyVersions('checkout') },
     pricingCatalog: Object.values(HOSTED_PLANS).map((plan) => ({ ...plan, currency: 'usd' as const,
       billingInterval: 'month' as const })),
-    packs: { storage: STORAGE_PACK, compute: COMPUTE_PACK, computePriceMultiplier: COMPUTE_PRICE_MULTIPLIER, computeTopUpCents: COMPUTE_PACK.priceCents },
+    packs: { storage: STORAGE_PACK, compute: COMPUTE_PACK, computePriceMultiplier: COMPUTE_PRICE_MULTIPLIER, computeTopUpCents: COMPUTE_PACK.priceCents,
+      passThroughMultipliers: { openrouter: passThroughMultiplier('openrouter'), other: passThroughMultiplier('') } },
     trial: COMPUTE_TRIAL,
     checkoutDisclosures: CHECKOUT_DISCLOSURES,
     // These are deliberately public operator fields, not private KYC details.

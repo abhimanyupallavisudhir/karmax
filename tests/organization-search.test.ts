@@ -5,6 +5,7 @@ import { AuthorizationService, projectScope } from '../src/platform/authorizatio
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { apiOps } from '../src/platform/mcp.js';
+import { CEO_KEY } from '../src/domain/coordinator.js';
 
 /**
  * The organization home is one task list over every project of the organization
@@ -77,21 +78,24 @@ describe('organization task list', () => {
     } finally { await f.store.close(); }
   });
 
-  it('answers for:me from the inbox plus own drafts, and says why', async () => {
+  it('answers for:me from the inbox, says why, and counts her drafts apart (#1495)', async () => {
     const f = await fixture();
     try {
       const { body } = await f.call(f.ana, f.org.id, 'q=for:me');
-      expect(titles(body)).toEqual(['ana draft', 'review the app']);
+      expect(titles(body)).toEqual(['review the app']);
       expect(body.reasons[f.t2.id]).toEqual(['mentioned']);
-      expect(body.reasons[f.t4.id]).toEqual(['draft']);
+      // Her draft asks nothing: it is the Drafts view's, and For me says how many there are.
+      expect(body.drafts).toBe(1);
+      expect(titles((await f.call(f.ana, f.org.id, `q=${encodeURIComponent('is:my-draft -is:archived')}`)).body)).toEqual(['ana draft']);
       // When each row came to her: what the list shows beside it.
-      expect(Object.keys(body.updated).sort()).toEqual([f.t2.id, f.t4.id].sort());
+      expect(Object.keys(body.updated)).toEqual([f.t2.id]);
       expect(Object.values(body.updated).every((at) => typeof at === 'number' && at > 0)).toBe(true);
+      expect(body.urgency).toEqual({ [f.t2.id]: 'normal' });
       // A person by name or email; an unknown name matches nobody.
-      expect(titles((await f.call(f.ana, f.org.id, 'q=for:"ana lima"')).body)).toEqual(['ana draft', 'review the app']);
-      expect(titles((await f.call(f.ana, f.org.id, 'q=for:ANA@example.com')).body)).toEqual(['ana draft', 'review the app']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=for:"ana lima"')).body)).toEqual(['review the app']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=for:ANA@example.com')).body)).toEqual(['review the app']);
       expect(titles((await f.call(f.ana, f.org.id, 'q=for:nobody')).body)).toEqual([]);
-      expect(titles((await f.call(f.ana, f.org.id, 'q=-for:me')).body)).toEqual(['redesign header']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=-for:me')).body)).toEqual(['ana draft', 'redesign header']);
     } finally { await f.store.close(); }
   });
 
@@ -107,7 +111,7 @@ describe('organization task list', () => {
       await f.store.appendEvent({ taskId: stuck.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'waiting',
         waitingFor: 'account', waitingDetail: waitingFor.detail, waitingProvider: 'claude', waitingResetAt: null } });
       const mine = (await f.call(f.ana, f.org.id, 'q=for:me')).body;
-      expect(titles(mine)).toEqual(['ana draft', 'needs a login', 'review the app']);
+      expect(titles(mine)).toEqual(['needs a login', 'review the app']);
       expect(mine.reasons[stuck.id]).toEqual(['escalated']);
       const owner = { user: 'Olu', userId: 'owner', email: 'olu@example.com', apiToken: 'session' };
       expect(titles((await f.call(owner, f.org.id, 'q=for:me')).body)).toContain('needs a login');
@@ -127,10 +131,10 @@ describe('organization task list', () => {
   it('counts a query per project without the rows, for the sidebar\'s For me numbers', async () => {
     const f = await fixture();
     try {
-      // Two of Ana's three For me tasks are in App; the rest is never sent.
+      // Ana's one For me task is in App (her draft asks nothing); the rest is never sent.
       const { status, body } = await f.call(f.ana, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
       expect(status).toBe(200);
-      expect(body).toEqual({ total: 2, counts: { [f.app.id]: 2 } });
+      expect(body).toEqual({ total: 1, counts: { [f.app.id]: 1 } });
       // Every row counts, beyond one page of them.
       expect((await f.call(f.ana, f.org.id, 'q=&countBy=project&limit=1')).body.counts).toEqual({ [f.web.id]: 1, [f.app.id]: 2 });
     } finally { await f.store.close(); }
@@ -152,7 +156,7 @@ describe('organization task list', () => {
       const active = titles((await f.call(f.ana, f.org.id, 'q=-is:archived -is:folded')).body);
       const forMe = titles((await f.call(f.ana, f.org.id, 'q=for:me -is:archived')).body);
       expect(active).toEqual(['ana draft', 'child asks ana', 'redesign header', 'review the app']);
-      expect(forMe).toEqual(['ana draft', 'child asks ana', 'review the app']);
+      expect(forMe).toEqual(['child asks ana', 'review the app']);
       expect(forMe.filter((title: string) => !active.includes(title))).toEqual([]);
       // Asking for sub-tasks shows them all.
       expect(titles((await f.call(f.ana, f.org.id, 'q=is:subtask')).body)).toEqual(['child asks ana', 'child asks olu', 'quiet child']);
@@ -260,13 +264,62 @@ describe('search across every organization', () => {
       await f.store.appendEvent({ taskId: f.t5.id, type: 'task.mentioned', ts: Date.now(), payload: { principal: { kind: 'user', userId: 'ana' } } });
       const { status, body } = await f.everywhere(f.ana, 'q=for:me');
       expect(status).toBe(200);
-      expect(titles(body)).toEqual(['ana draft', 'other org', 'review the app']);
+      expect(titles(body)).toEqual(['other org', 'review the app']);
       expect(body.reasons[f.t5.id]).toEqual(['mentioned']);
+      expect(body.drafts).toBe(1);
       expect(body.projects.find((project: any) => project.id === f.elsewhere.id)).toMatchObject({ slug: 'elsewhere', organizationId: f.other.id });
       expect(body.projects.find((project: any) => project.id === f.app.id)).toMatchObject({ organizationId: f.org.id });
       // Every query works, an empty one included; still nothing she cannot read.
       expect(titles((await f.everywhere(f.ana, 'q=')).body)).toEqual(['ana draft', 'other org', 'redesign header', 'review the app']);
       expect(titles((await f.everywhere(f.ana, 'q=sort:title-asc&limit=1')).body)).toEqual(['ana draft']);
+    } finally { await f.store.close(); }
+  });
+
+  // #1495: the owner, who holds a global grant, saw all 36 organizations' CEOs
+  // (30 of them never-started drafts) heading his Inbox, his own asks below them.
+  it('shows someone who can reach every organization only what asks them: no CEO, no draft, loudest first', async () => {
+    const f = await fixture();
+    try {
+      // A member of Acme only; every other organization he reaches through his grant.
+      await f.authorization.grant('system:test', { principalId: 'user:god', scopeKey: 'global', profileId: 'god' });
+      await f.store.setOrganizationMembership(f.org.id, 'god', 'member');
+      const god = { user: 'God', userId: 'god', email: 'god@example.com', apiToken: 'session' };
+      // Each organization's CEO, a draft the platform made in its CEO project, as production has them.
+      for (const organization of [f.org, f.other]) {
+        const { project } = await f.store.ensureOrganizationCoordinatorProject(organization.id);
+        const ceo = await f.store.createTask({ projectId: project.id, title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev', workflowVersion: '1',
+          params: { prompt: '', draft: true, coordinator: { wakeHours: 24 }, _authorization: { principal: 'system:ceo' } },
+          createdBy: { kind: 'user', userId: 'owner' } });
+        await f.store.kvSet(CEO_KEY(project.id), ceo.id);
+      }
+      const ownDraft = await f.store.createTask({ projectId: f.web.id, title: 'god draft', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'later', draft: true }, createdBy: { kind: 'user', userId: 'god' } });
+      // A normal ask for him in Acme, arriving last…
+      // …and, in an organization he only reaches through his grant, an older high
+      // one: a task his own task's agent created asks its @creator, as #1456 did.
+      const his = await f.store.createTask({ projectId: f.web.id, title: 'his task', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'run' }, createdBy: { kind: 'user', userId: 'god' } });
+      const asking = await f.store.createTask({ projectId: f.elsewhere.id, title: 'agent-made asks its creator', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'ask' }, createdBy: { kind: 'task-agent', taskId: his.id, role: 'do' } } as any);
+      const now = Date.now();
+      await f.store.appendEvent({ taskId: asking.id, type: 'task.escalated', ts: now - 60_000,
+        payload: { audience: ['@creator'], detail: 'Google texted a code: reply with it now', urgency: 'high' } });
+      await f.store.appendEvent({ taskId: f.t1.id, type: 'task.mentioned', ts: now, payload: { principal: { kind: 'user', userId: 'god' } } });
+      // Ana's ask on another task is hers, not his.
+      const { status, body } = await f.everywhere(god, `q=${encodeURIComponent('for:me -is:archived')}`);
+      expect(status).toBe(200);
+      expect(body.tasks.map((task: any) => task.title)).toEqual(['agent-made asks its creator', 'redesign header']);
+      expect(body.tasks[0].projectId).toBe(f.elsewhere.id);
+      expect(body.urgency).toEqual({ [asking.id]: 'high', [f.t1.id]: 'normal' });
+      expect(body.reasons[asking.id]).toEqual(['escalated']);
+      expect(body.drafts).toBe(1);
+      expect(body.tasks.map((task: any) => task.id)).not.toContain(ownDraft.id);
+      // His Drafts view across every organization lists his own draft, not the CEOs the platform made.
+      expect(titles((await f.everywhere(god, `q=${encodeURIComponent('is:my-draft -is:archived')}`)).body)).toEqual(['god draft']);
+      // An organization's own list still leads with its CEO.
+      const home = (await f.call(god, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}`)).body;
+      expect(home.tasks[0].title).toBe('CEO (Organization Co-ordinator)');
+      expect(home.tasks.map((task: any) => task.title)).toContain('redesign header');
     } finally { await f.store.close(); }
   });
 

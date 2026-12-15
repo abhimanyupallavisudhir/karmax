@@ -91,6 +91,38 @@ describe.skipIf(!runnable)('the desktop app', () => {
       'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 
+  it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
+    // The main window shows on ready-to-show, which a slow runner reaches after the first test.
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
+    const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
+    await child.waitForLoadState('domcontentloaded');
+    expect(child.url()).toBe(`${g.url}/profile`);
+    expect(await child.evaluate(() => (globalThis as any).Capacitor?.isNativePlatform())).toBe(true);
+    const shown = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
+    expect(shown).toHaveLength(2);
+    const opened = shown.find((w: any) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
+    expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
+    expect(opened.menu).toBe(true);
+    // Close Window picked from the second window's own menu bar closes that window, whichever has the focus:
+    // Electron hands the item the window it was used from, as here. Focus is pinned to the main window
+    // (a bare Xvfb gives none, a desktop may give it to either), so acting on the focus instead fails.
+    await app.evaluate(({ BrowserWindow, Menu }) => {
+      const other = BrowserWindow.getAllWindows().find((w: any) => w.webContents.getURL().endsWith('/profile'))!;
+      const main = BrowserWindow.getAllWindows().find((w: any) => w !== other)!;
+      const focused = BrowserWindow.getFocusedWindow;
+      BrowserWindow.getFocusedWindow = () => main;
+      try {
+        const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
+        const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
+        if (close) close.click(undefined, other, other.webContents); else other.close();
+      } finally { BrowserWindow.getFocusedWindow = focused; }
+    });
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => w.webContents.getURL())))
+      .toEqual([`${g.url}/`]);
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+  });
+
   it('shows the For-me count the console reports in the tray', async () => {
     await page.evaluate(() => (globalThis as any).Capacitor.Plugins.TavyaDesktop.setBadge({ count: 3 }));
     expect(await app.evaluate(() => (globalThis as any).tavyaDesktop.tray())).toMatchObject({ tooltip: 'tavya · 3 for you', forMe: 3,

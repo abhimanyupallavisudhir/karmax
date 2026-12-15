@@ -123,7 +123,7 @@ export interface RunTurnDeps {
   fillPaymentCard?: (args: {
     requestId: string;
     selectors: import('../autonomy/card-fill.js').CardFillSelectors;
-  }) => Promise<{ filled: true; origin: string }>;
+  }) => Promise<{ filled: true; origin: string; masked: boolean }>;
 }
 
 export type { ShipBranchRequest, ShipBranchOutcome } from '../domain/types.js';
