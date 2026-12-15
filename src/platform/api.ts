@@ -12386,6 +12386,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       (await this.writePending(task.id, [...queue, { message, role: conversation, by: caller.principal, ...authority }]));
       return { queued: { ...message, queued: true as const } };
     });
+    // A person's reply to a Status item (its quote at the head): they follow
+    // that item from now on (wiki features/task-status § Seen). Their message
+    // matters more than the mark: a failure to record it never refuses it.
+    const replier = speakingUser(caller);
+    if (replier) await this.todos.followReply(task.id, replier, message.text, message.ts).catch(() => undefined);
     if ('send' in decided) return this.dispatchFollowUp(decided.send, role, message, receivedAt);
     // It may have become ready while this was written.
     void this.flushPendingMessages(task.id);

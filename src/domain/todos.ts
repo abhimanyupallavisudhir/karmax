@@ -95,8 +95,8 @@ export interface TodoItem {
   createdAt: number;
   updatedAt: number;
   /** When what a reader sees of it last changed (title, body, section,
-   *  status, note): seen before that, it is unseen again ("Updated"). A
-   *  reorder is not a change. */
+   *  status, note): a reader who marked it before that sees it "Updated",
+   *  new again only if they follow it (seenState). A reorder is not a change. */
   changedAt: number;
   /** When an agent last wrote it: the message of that moment is where it came from. */
   sourceAt?: number;
@@ -166,8 +166,8 @@ export interface TodoItemView extends TodoItem {
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
   /** For this reader (seen is per person): whether it is new to them. Only
-   *  Answers, Info and finished work are seen; `updated`: they had seen it,
-   *  and it changed since. */
+   *  Answers, Info and finished work are seen; `updated`: it changed since
+   *  they marked it (new again only if they follow it: seenState). */
   unseen?: boolean;
   updated?: boolean;
   /** When this reader saw it (or put it away: `put away`), and whether that
@@ -347,28 +347,45 @@ export const todoClosed = (item: Pick<TodoItem, 'done' | 'status'>): boolean => 
 export const seeable = (item: Pick<TodoItem, 'section' | 'status'>): boolean =>
   item.section === 'answers' || item.section === 'info' || (item.section === 'work' && (item.status === 'done' || item.status === 'dropped'));
 
-/** A reader's mark on an item: seen at `at`, or put away (dismissed for them). */
-export interface SeenMark { at: number; putAway?: boolean }
+/**
+ * A reader's mark on an item: seen at `at`, or put away (dismissed for them).
+ * `follow`: they replied to it (Re: Status) since they last marked it, so its
+ * changes after `at` are news to them again until they mark it once more.
+ */
+export interface SeenMark { at: number; putAway?: boolean; follow?: boolean }
 
 /**
  * How one reader sees an item (seen is per person, wiki features/task-status
- * § Seen): seen if they marked it since it last changed (or everyone did:
- * `seenAllAt`); `updated` if their mark is older than its last change;
- * archived when seen 14 days ago, or put away. A Needs-you item is never
- * seen: it is done or not, for everyone.
+ * § Seen). A reader who marked it seen or put it away is done with it: that
+ * holds when the agent edits it afterwards (the agent's reply is the news),
+ * except while they follow it — they replied to it — when a change after
+ * their mark makes it new again. An item nobody marked is seen by everyone
+ * from `seenAllAt` (finished before seen marks existed). `updated`: changed
+ * since the reader last marked it, whether or not that made it new. Seen 14
+ * days ago, or put away, it is archived. Put away holds only while the item
+ * is one people mark (finished work: a reopened one shows while it is open).
+ * A Needs-you item is never seen: it is done or not, for everyone.
  */
 export function seenState(item: Pick<TodoItem, 'section' | 'status' | 'changedAt' | 'seenAllAt'>, mark: SeenMark | undefined, now: number):
   { unseen: boolean; updated: boolean; seenAt?: number; putAway?: boolean; archived: boolean } {
-  if (item.section === 'you') return { unseen: false, updated: false, archived: false };
-  const own = mark && mark.at >= item.changedAt ? mark : undefined;
-  const everyone = item.seenAllAt != null && item.seenAllAt >= item.changedAt ? item.seenAllAt : undefined;
+  if (item.section === 'you' || !seeable(item)) return { unseen: false, updated: false, archived: false };
+  const own = mark && (!mark.follow || mark.at >= item.changedAt) ? mark : undefined;
+  const seenAt = own ? own.at : mark ? undefined : item.seenAllAt ?? undefined;
   const putAway = !!own?.putAway;
-  const seenAt = own ? own.at : everyone;
-  const seen = putAway || (seeable(item) && seenAt != null);
-  const before = !!mark || item.seenAllAt != null;
-  return { unseen: seeable(item) && !seen, updated: !seen && before && (mark ? mark.at < item.changedAt : true) && seeable(item),
-    ...(seen && seenAt != null ? { seenAt } : {}), ...(putAway ? { putAway } : {}),
-    archived: putAway || (seen && seenAt != null && now - seenAt > STATUS_ARCHIVE_AFTER_MS) };
+  const lastLook = mark ? mark.at : item.seenAllAt;
+  return { unseen: seenAt == null, updated: lastLook != null && lastLook < item.changedAt,
+    ...(seenAt != null ? { seenAt } : {}), ...(putAway ? { putAway } : {}),
+    archived: putAway || (seenAt != null && now - seenAt > STATUS_ARCHIVE_AFTER_MS) };
+}
+
+/**
+ * The item a person's message replies to, read from the quote the console
+ * puts at its head (wiki features/task-status § Reply):
+ * `> Re: Status · answers · q-db — Which database?`.
+ */
+export function statusReplyTarget(text: unknown): { section: StatusSection; id: string } | undefined {
+  const match = /^> Re: Status · (you|answers|info|work) · (\S+) — /.exec(String(text ?? ''));
+  return match ? { section: match[1] as StatusSection, id: match[2]! } : undefined;
 }
 
 /** The agent's message an item came from: the first it wrote at or after the item (its reply of that moment). */

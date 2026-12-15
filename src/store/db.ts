@@ -1495,7 +1495,7 @@ export class Store {
       -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
-      -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
+      -- reader sees changed: one who marked it before sees it Updated), \`sourceAt\` (when the agent wrote
       -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
       -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself),
       -- \`attachments\` (JSON: what the agent attached, files by their saved copy, § Attachments).
@@ -1508,9 +1508,10 @@ export class Store {
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
-      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves. Short ids only in the key.
+      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves, \`follow\` 1 when they
+      -- replied to it since (its changes are news to them again). Short ids only in the key.
       CREATE TABLE IF NOT EXISTS task_status_seen (
-        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0,
+        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0, follow INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (taskId, userId, itemId)
       );
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
@@ -1798,6 +1799,9 @@ export class Store {
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
     // What the agent attached to an item (wiki features/task-status § Attachments).
     if (!todoCols.some(column => column.name === 'attachments')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN attachments TEXT');
+    // A reader who replied to an item follows it (wiki features/task-status § Seen).
+    const seenCols = await this.db.prepare('PRAGMA table_info(task_status_seen)').all() as { name: string }[];
+    if (!seenCols.some(column => column.name === 'follow')) await this.db.exec('ALTER TABLE task_status_seen ADD COLUMN follow INTEGER NOT NULL DEFAULT 0');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -7703,24 +7707,40 @@ export class Store {
 
   /** One reader's seen marks on a task's Status card (wiki features/task-status § Seen). */
   async statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>> {
-    const rows = (await this.db.prepare('SELECT itemId, at, putAway FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number }>;
-    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}) }]));
+    const rows = (await this.db.prepare('SELECT itemId, at, putAway, follow FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number; follow: number }>;
+    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}), ...(Number(row.follow) ? { follow: true } : {}) }]));
   }
 
-  /** Mark items seen (or put away) by one reader, or — `at` undefined — unseen again. */
+  /**
+   * Mark items seen (or put away) by one reader, or — `at` undefined — unseen
+   * again. Marking ends following (a reply's); a plain seen mark never takes
+   * back a put away: only unseen again (no mark) does.
+   */
   async setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void> {
     await this.db.transaction(async () => {
       for (const itemId of itemIds) {
         if (!mark) { (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId=? AND userId=? AND itemId=?').run(taskId, userId, itemId)); continue; }
-        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway) VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, putAway=excluded.putAway`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
+        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, ?, 0)
+          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=0,
+            putAway=CASE WHEN task_status_seen.putAway = 1 THEN 1 ELSE excluded.putAway END`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
       }
     });
   }
 
   /**
+   * A reader replied to an item at `at`: they have read it as it is then, and
+   * follow it — its changes after that are news to them until they mark it
+   * again. A put away stays (until it changes, when following brings it back).
+   */
+  async followStatusItem(taskId: string, userId: string, itemId: string, at: number): Promise<void> {
+    (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, 0, 1)
+      ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=1`).run(taskId, userId, itemId, at));
+  }
+
+  /**
    * How many items of each task's Status card are new to `userId` (Answers,
-   * Info and finished work they have not seen since it last changed), for
+   * Info and finished work they never marked, or follow and that changed
+   * since: the rule of seenState in src/domain/todos.ts), for
    * the tasks of these projects that have any. One read for a whole list.
    */
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
@@ -7730,8 +7750,7 @@ export class Store {
         LEFT JOIN task_status_seen s ON s.taskId = td.taskId AND s.userId = ? AND s.itemId = td.id
       WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL
         AND (td.section IN ('answers', 'info') OR (td.section = 'work' AND td.status IN ('done', 'dropped')))
-        AND (s.at IS NULL OR s.at < COALESCE(td.changedAt, td.updatedAt))
-        AND (td.seenAllAt IS NULL OR td.seenAllAt < COALESCE(td.changedAt, td.updatedAt))
+        AND ((s.at IS NULL AND td.seenAllAt IS NULL) OR (s.follow = 1 AND s.at < COALESCE(td.changedAt, td.updatedAt)))
       GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
     return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
   }
