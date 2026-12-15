@@ -1945,6 +1945,8 @@ export class Store {
     if (!projectCols.some((c) => c.name === 'folder')) (await this.db.exec('ALTER TABLE projects ADD COLUMN folder TEXT'));
     // An organization's co-ordinator project (ensureOrganizationCoordinatorProject): one each.
     if (!projectCols.some((c) => c.name === 'coordinator')) (await this.db.exec('ALTER TABLE projects ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0'));
+    // Public read-only browsing (wiki features/public-projects): a project's own opt-in, effective only while its organization allows it.
+    if (!projectCols.some((c) => c.name === 'publicReadOnly')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicReadOnly INTEGER NOT NULL DEFAULT 0'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_coordinator ON projects(organizationId) WHERE coordinator = 1'));
     if (!cols.some((c) => c.name === 'credentialSelections')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN credentialSelections TEXT'));
     if (!cols.some((c) => c.name === 'conversation')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversation TEXT'));
@@ -1991,6 +1993,11 @@ export class Store {
       (await this.db.exec('ALTER TABLE organizations ADD COLUMN computePacks INTEGER NOT NULL DEFAULT 0'));
     if (!organizationCols.some((c) => c.name === 'seatLimit'))
       (await this.db.exec('ALTER TABLE organizations ADD COLUMN seatLimit INTEGER'));
+    // Public read-only browsing (wiki features/public-projects): whether its projects may be made public, and its wiki.
+    if (!organizationCols.some((c) => c.name === 'publicProjects'))
+      (await this.db.exec('ALTER TABLE organizations ADD COLUMN publicProjects INTEGER NOT NULL DEFAULT 0'));
+    if (!organizationCols.some((c) => c.name === 'publicWiki'))
+      (await this.db.exec('ALTER TABLE organizations ADD COLUMN publicWiki INTEGER NOT NULL DEFAULT 0'));
     const giftCols = (await this.db.prepare('PRAGMA table_info(subscription_gifts)').all()) as { name: string }[];
     if (!giftCols.some((c) => c.name === 'seats'))
       (await this.db.exec('ALTER TABLE subscription_gifts ADD COLUMN seats INTEGER'));
@@ -3264,6 +3271,39 @@ export class Store {
     return (await this.getOrganization(id))!;
   
     });
+  }
+
+  /** Who may browse the organization without signing in (wiki features/public-projects):
+   * `publicProjects` lets its projects opt in one by one; `publicWiki` shows its wiki too. */
+  async setOrganizationPublicAccess(id: string, change: { publicProjects?: boolean; publicWiki?: boolean }): Promise<Organization> {
+    return this.db.transaction(async () => {
+      if (!(await this.getOrganization(id))) throw new Error('organization not found');
+      if (change.publicProjects !== undefined)
+        (await this.db.prepare('UPDATE organizations SET publicProjects=? WHERE id=?').run(change.publicProjects ? 1 : 0, id));
+      if (change.publicWiki !== undefined)
+        (await this.db.prepare('UPDATE organizations SET publicWiki=? WHERE id=?').run(change.publicWiki ? 1 : 0, id));
+      return (await this.getOrganization(id))!;
+    });
+  }
+
+  /** A project's own opt-in to public read-only browsing; it shows only while its organization allows public projects. */
+  async setProjectPublicReadOnly(id: string, publicReadOnly: boolean): Promise<Project> {
+    return this.db.transaction(async () => {
+      const project = await this.getProject(id);
+      if (!project) throw new Error('project not found');
+      // The co-ordinator project holds the organization's own work (Ask, metrics, people's attention).
+      if (publicReadOnly && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
+      (await this.db.prepare('UPDATE projects SET publicReadOnly=? WHERE id=?').run(publicReadOnly ? 1 : 0, id));
+      return (await this.getProject(id))!;
+    });
+  }
+
+  /** An organization by its slug, or a slug it had before a rename. */
+  async organizationBySlug(slug: string): Promise<Organization | undefined> {
+    const [row] = await this.readRows<Record<string, unknown>>('SELECT * FROM organizations WHERE slug = ?', [slug]);
+    if (row) return rowToOrganization(row);
+    const [alias] = await this.readRows<{ organizationId: string }>('SELECT organizationId FROM organization_aliases WHERE slug = ?', [slug]);
+    return alias ? this.getOrganization(String(alias.organizationId)) : undefined;
   }
 
   /** Discovery deliberately returns names only, never tenant settings. */
@@ -13740,7 +13780,8 @@ function requiredTargets(policy: ConfirmationPolicy): number {
 function rowToOrganization(r: any): Organization {
   return { id: r.id, name: r.name, slug: r.slug, kind: r.kind, nameVisibility: r.nameVisibility === 'public' ? 'public' : 'members',
     plan: isHostedPlanId(r.plan) ? r.plan : 'free', storagePacks: Number(r.storagePacks ?? 0) || 0,
-    computePacks: Number(r.computePacks ?? 0) || 0, ...(r.seatLimit == null ? {} : { seatLimit: Number(r.seatLimit) }), createdAt: r.createdAt };
+    computePacks: Number(r.computePacks ?? 0) || 0, ...(r.seatLimit == null ? {} : { seatLimit: Number(r.seatLimit) }),
+    ...(Number(r.publicProjects) ? { publicProjects: true as const } : {}), ...(Number(r.publicWiki) ? { publicWiki: true as const } : {}), createdAt: r.createdAt };
 }
 
 function rowToTeam(r: any): Team {
@@ -13896,7 +13937,8 @@ function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unk
 
 function rowToProject(r: any): Project {
   return { id: r.id, organizationId: r.organizationId ?? 'org_personal', name: r.name, createdAt: r.createdAt, config: JSON.parse(r.config), order: r.ord ?? 0,
-    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}) };
+    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}),
+    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}) };
 }
 
 /** The organization's wiki repository, in the key-value store. */

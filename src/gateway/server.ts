@@ -50,6 +50,8 @@ import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
+import { PublicReads } from './public-read.js';
+import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
@@ -319,6 +321,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
   if (/^\/api\/projects\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
+  // Public read-only browsing (wiki features/public-projects): /api/public is answered before any session is
+  // read (PublicReads, Gateway.handle) and needs no capability; the organization allows it, each project opts in.
+  if (p.startsWith('/api/public/')) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/public-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  if (/^\/api\/projects\/[^/]+\/public-access$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/conversation-share$/.test(p)) return 'task:conversation:share';
   if (p === MCP_CLIENT_METADATA_PATH && read) return 'none';
   if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
@@ -1122,6 +1129,76 @@ export class Gateway {
 
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
   private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
+
+  private publicReadsMade?: PublicReads;
+  /** `/api/public/*` (wiki features/public-projects). */
+  private publicReads(): PublicReads {
+    return this.publicReadsMade ??= new PublicReads({
+      view: this.publicView(), api: this.deps.api,
+      projectFiles: () => this.projectFiles(),
+      hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId),
+      clientAddress: (req) => this.clientAddress(req),
+      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download),
+      sendArtifact: (req, res, artifact, download) => this.serveSavedArtifact(req, res, artifact, { download }),
+      sendBytes: (res, name, data) => {
+        const type = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? (path.extname(name).toLowerCase() === '.svg' ? 'image/svg+xml' : 'application/octet-stream');
+        res.writeHead(200, { ...artifactHeaders(type, name), 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow', 'content-length': String(data.length) });
+        res.end(data);
+      },
+    });
+  }
+  private publicViewMade?: PublicView;
+  private publicView(): PublicView {
+    return this.publicViewMade ??= new PublicView({ store: this.deps.store, engine: this.authz,
+      hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId) });
+  }
+
+  /**
+   * Whether a refused caller may be told that what a request names exists:
+   * only someone inside its organization — a member, one of its tasks' agents,
+   * or an installation operator. Anyone else gets the answer a missing one gets
+   * (wiki features/public-projects § Zero leakage); members keep the refusal
+   * that says what is missing and who can grant it.
+   */
+  private async maySee(token: string, record: ScopedToken, userId: string | undefined,
+    scope: { projectId?: string; organizationId?: string; taskId?: string }): Promise<boolean> {
+    const { store } = this.deps;
+    // A task or project that is in no organization is none.
+    if (scope.taskId && !scope.projectId) return false;
+    const organizationId = scope.organizationId ?? (scope.projectId ? await store.projectOrganizationAsync(scope.projectId) : undefined);
+    if (!organizationId) return !scope.projectId;
+    if (!(await store.getOrganization(organizationId))) return false;
+    if (userId && await store.organizationMembership(organizationId, userId)) return true;
+    if (record.taskId && record.taskId !== '*') {
+      const taskProject = await store.taskProjectIdAsync(record.taskId);
+      if (taskProject && await store.projectOrganizationAsync(taskProject) === organizationId) return true;
+    }
+    // Anything granted there (a token is minted for the scope it names, with the caller's capabilities in it).
+    if (record.caps.length > 0 && (record.organizationId === organizationId
+      || (record.projectId && record.projectId !== '*' && await store.projectOrganizationAsync(record.projectId) === organizationId))) return true;
+    return this.authz.can(token, 'organization:read', { organizationId });
+  }
+
+  /** The public-access settings as People & authorization and Project settings show them. */
+  /** Each answer's `canManage` is what its `PUT` then does (shown = works, `routeFlags`). */
+  private async publicAccess(scope: { organizationId: string } | { projectId: string }, may: (method: string, target: string) => Promise<boolean>) {
+    const { store } = this.deps;
+    const projectPut = (id: string) => may('PUT', `/api/projects/${encodeURIComponent(id)}/public-access`);
+    if ('projectId' in scope) {
+      const project = await store.getProject(scope.projectId);
+      if (!project) throw new Error('project not found');
+      const organization = await store.getOrganization(project.organizationId ?? 'org_personal');
+      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, organizationAllows: !!organization?.publicProjects,
+        effective: await this.publicView().readable({ projectId: project.id }), canManage: !project.coordinator && await projectPut(project.id) };
+    }
+    const organization = await store.getOrganization(scope.organizationId);
+    if (!organization) throw new Error('organization not found');
+    const projects = (await store.listOrganizationProjects(organization.id)).filter((project) => !project.coordinator);
+    return { organizationId: organization.id, publicProjects: !!organization.publicProjects, publicWiki: !!organization.publicWiki,
+      canManage: await may('PUT', `/api/organizations/${encodeURIComponent(organization.id)}/public-access`),
+      projects: await Promise.all(projects.map(async (project) => ({ id: project.id, name: project.name, publicReadOnly: !!project.publicReadOnly,
+        effective: !!(organization.publicProjects && project.publicReadOnly), canManage: await projectPut(project.id) }))) };
+  }
 
   /** Git in task worlds reaches GitHub through here (wiki features/github-gateway). */
   private githubGitGateway = new GithubGitGateway({
@@ -2494,6 +2571,9 @@ export class Gateway {
     }
     const sharedFiles = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)(\/raw)?$/);
     if (sharedFiles && (req.method === 'GET' || req.method === 'HEAD')) return this.serveSharedFiles(req, res, url, sharedFiles[1]!, !!sharedFiles[2]);
+    // Public organizations and projects (wiki features/public-projects): their own
+    // routes, which never read a session; the rest of /api/ is unchanged for them.
+    if (await this.publicReads().handle(req, res, url)) return;
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -3221,6 +3301,10 @@ export class Gateway {
         (await this.deps.authorization?.audit(principal, `http.denied.${required}`, auditScope,
           { path: p, method, reason: checked.reason ?? `missing capability ${required}`,
             ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
+        // A caller who may not see the project or organization a request names
+        // learns nothing of it — not its name, not that it exists: the answer a
+        // missing one gets (wiki features/public-projects § Zero leakage).
+        if (!(await this.maySee(token, authRecord, callerIdentity.humanSubject?.userId ?? session.userId, requestedScope))) return this.json(res, 404, { error: 'Not found' });
         return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
       }
       if (checked.ok && checked.record) {
@@ -3245,6 +3329,34 @@ export class Gateway {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
+      // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
+      const publicAccess = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/public-access$/);
+      if (publicAccess) {
+        const organization = publicAccess[1] === 'organizations';
+        const id = publicAccess[2]!;
+        if (method !== 'GET' && method !== 'PUT') return this.json(res, 405, { error: 'method not allowed' });
+        try {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const flag = (key: string) => body[key] === undefined ? undefined : typeof body[key] === 'boolean' ? body[key] as boolean : null;
+            if (organization) {
+              const change = { publicProjects: flag('publicProjects'), publicWiki: flag('publicWiki') };
+              if (change.publicProjects === null || change.publicWiki === null || (change.publicProjects === undefined && change.publicWiki === undefined))
+                return this.json(res, 400, { error: 'publicProjects and publicWiki are true or false' });
+              await store.setOrganizationPublicAccess(id, { ...(change.publicProjects !== undefined ? { publicProjects: change.publicProjects } : {}),
+                ...(change.publicWiki !== undefined ? { publicWiki: change.publicWiki } : {}) });
+            } else {
+              const value = flag('publicReadOnly');
+              if (value === null || value === undefined) return this.json(res, 400, { error: 'publicReadOnly is true or false' });
+              await store.setProjectPublicReadOnly(id, value);
+            }
+          }
+          return this.json(res, 200, await this.publicAccess(organization ? { organizationId: id } : { projectId: id }, this.routeFlags(req, authRecord)));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, /not found/.test(message) ? 404 : 400, { error: message });
+        }
+      }
       const sharingSettings = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/conversation-sharing$/);
       if (sharingSettings) {
         const [, scope, id] = sharingSettings;

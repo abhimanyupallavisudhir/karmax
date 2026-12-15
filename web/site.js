@@ -222,6 +222,7 @@
       ['team', 'Team', 'A named group of people that can be given access, asked or set to review as one, e.g. @team:leaders.'],
       ['autonomous', 'Autonomous project', 'Nobody is asked: a co-ordinator (CEO) plans the work, agents answer and review, and an Authorizer decides requests within a budget.'],
       ['early-access', 'Early access', 'New features reach organizations that turned this on first, then everyone. They may still change.', 'feature flags'],
+      ['public-project', 'Public project', 'Anyone, signed in or not, can read its tasks, files and wiki, and change nothing. People, settings and secrets stay private.', 'publicReadOnly, publicProjects, /api/public'],
     ]],
     ['What agents can use', [
       ['vault', 'Vault', 'Encrypted passwords, keys and notes. Agents use them without seeing them, unless you allow it.', 'vault item, credential, Passwords'],

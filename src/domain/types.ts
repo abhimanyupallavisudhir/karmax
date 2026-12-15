@@ -79,6 +79,10 @@ export interface Organization {
   /** People a Team covers when nothing bills a new seat (a gifted Team, with
    * any seats bought beside it); absent when anyone may join. */
   seatLimit?: number;
+  /** Its projects may each be opened to anyone, read-only (wiki features/public-projects). */
+  publicProjects?: true;
+  /** While `publicProjects`: its wiki is public too. */
+  publicWiki?: true;
   createdAt: number;
 }
 
@@ -723,6 +727,9 @@ export interface Project {
    * one per organization, where its organization-wide work (Ask) lives; it
    * cannot be deleted, renamed or moved to another organization. */
   coordinator?: true;
+  /** Anyone may browse it, read-only, while its organization allows public
+   * projects (wiki features/public-projects); never the co-ordinator project. */
+  publicReadOnly?: true;
 }
 
 export interface ProjectConfig {
