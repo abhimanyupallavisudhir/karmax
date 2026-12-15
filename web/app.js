@@ -6389,6 +6389,7 @@ function installShellListeners() {
   if (installShellListeners.installed) return;
   installShellListeners.installed = true;
   bindKeys();
+  installNewTabKeys();
   document.addEventListener('click', echoClickedShortcut, true);
   installLinkRouter();
   installTagRouter();
@@ -7989,7 +7990,7 @@ function renderShell() {
       <div class="main"><div class="main-inner" id="main"></div></div>
     </div>
     <span class="ws-offline hidden" id="ws-offline" role="status">Reconnecting — live updates paused</span>
-    <kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd>
+    <div class="key-dock"><kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd><button class="newtab-chip" id="newtab-chip" type="button" aria-live="polite" hidden></button></div>
     <aside class="hosted-onboarding" id="hosted-onboarding" aria-live="polite" hidden></aside>`;
   $('#rail-palette').addEventListener('click', openPalette);
   $('#rail-new-task').addEventListener('click', () => openNewTaskForm());
@@ -7997,6 +7998,8 @@ function renderShell() {
   $('#mobile-ask').addEventListener('click', () => askTavya());
   $('#rail-help').addEventListener('click', openHelp);
   $('#key-echo').addEventListener('animationend', () => echoKeys('')); // faded out
+  $('#newtab-chip').addEventListener('click', () => setNewTab('')); // a click turns it off
+  setNewTab(NEW_TAB.mode); // the shell redrawn: the chip shows what is on
   wireVerificationBanner();
   checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
@@ -13596,13 +13599,15 @@ function addAttemptButton(cls = '') {
 // Follow the rendered links so keyboard navigation uses the same pinned routes
 // and tab selection as clicking an attempt card. A draft's form floats above its
 // task page, so the form's own switcher wins.
-function cycleAttempt(delta) {
-  if (!S.selected || !S.view) return;
+// The attempt card { / } reach (a link to that attempt's page), or null.
+function adjacentAttemptCard(delta) {
+  if (!S.selected || !S.view) return null;
   const cards = [...($('#tf-page') || document).querySelectorAll('[data-attempt-select]')];
   const index = cards.findIndex((card) => card.dataset.attemptSelect === S.selected);
-  if (cards.length < 2 || index < 0) return;
-  cards[(index + delta + cards.length) % cards.length].click();
+  if (cards.length < 2 || index < 0) return null;
+  return cards[(index + delta + cards.length) % cards.length];
 }
+function cycleAttempt(delta) { adjacentAttemptCard(delta)?.click(); }
 
 function wireAttempts(v) {
   document.querySelectorAll('[data-attempt-principal]').forEach((button) => {
@@ -40207,12 +40212,19 @@ function fuzzyScore(q, s) {
 
 // -- the assembled registry ---------------------------------------------------
 // A command that goes somewhere: its `href` is where, so the palette offers it
-// as a link (it opens in a new tab too) and running it goes there in place.
+// as a link (it opens in a new tab too), a tapped Shift opens it in a new tab
+// (runCommand), and running it goes there in place. Every command that opens a
+// place declares `href` (web/keynav.test.cjs fails on one that navigates without);
+// `href` may answer null where the command opens nothing this time.
 function navCommand(href) { return { href, run: () => go(href()) }; }
 // Host commands. `key` is only the fallback — the binding of record comes from
 // the server's command registry (S.contributions), so packages can rebind ids.
 const HOST_COMMANDS = [
-  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', run: () => openPalette() },
+  // The palette picks the place: a pending new tab waits for its pick (keepsNewTab).
+  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', keepsNewTab: true, run: () => openPalette() },
+  // A tapped Shift / two taps (not keybindings: the tap detector runs them); here for the palette.
+  { id: 'nav.newTabNext', title: 'Open the next in a new tab', key: null, sub: '⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab('armed') },
+  { id: 'nav.newTabLock', title: 'Open all in new tabs', key: null, sub: '⇧ ⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab(NEW_TAB.mode === 'locked' ? '' : 'locked') },
   { id: 'help.keyboard', title: 'Keyboard shortcuts', key: '?', group: 'General', run: () => openHelp() },
   // Opens the task form, in the project new tasks go to (Home's choice, else the open project).
   // `n` picks a template (0, the Task defaults, is Enter); `N` skips the picker.
@@ -40220,7 +40232,7 @@ const HOST_COMMANDS = [
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
   // On a settings page / searches its settings; elsewhere, the tasks.
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => {
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', inPlace: true, run: () => {
     const settings = settingsSearchField();
     if (settings) { settings.focus(); settings.select(); return; }
     if (!isTaskListTab()) switchTab('tasks');
@@ -40260,8 +40272,9 @@ function allCommands() {
   const add = (c) => out.push({ available: true, ...c, keys: c.keybinding ? parseKeybinding(c.keybinding) : null });
   for (const h of HOST_COMMANDS) {
     const d = declared.get(h.id);
-    add({ id: h.id, title: d?.title || h.title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      ...(h.available ? { available: h.available() } : {}) });
+    const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
+    add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
   viewCommands().forEach(add);
@@ -40272,12 +40285,15 @@ function allCommands() {
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
   const rail = inRail();
   const listy = ['tasks', 'home', 'queue'].includes(S.tab) && !rail;
-  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
-  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
+  // With a task open, j/k open the next task: a place (its address), so a tapped Shift opens it in a new tab.
+  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(1) : null), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
+  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(-1) : null), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
   add({ id: 'list.next.arrow', title: 'Next task / row', keybinding: 'ArrowDown', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(1) });
   add({ id: 'list.prev.arrow', title: 'Previous task / row', keybinding: 'ArrowUp', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(-1) });
-  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
-  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
+  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
+  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
   add({ id: 'list.archive', title: 'Archive / unarchive selected row', keybinding: 'e', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: archiveCursorRow });
   // Projects rail (after g p): j/k walk projects + global entries, ↵ selects,
   // Esc returns. Same keys as the list — the two contexts are exclusive.
@@ -40285,16 +40301,16 @@ function allCommands() {
   add({ id: 'rail.prev', title: 'Previous project', keybinding: 'k', group: 'Projects', palette: false, available: rail, run: () => moveRail(-1) });
   add({ id: 'rail.next.arrow', title: 'Next project', keybinding: 'ArrowDown', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(1) });
   add({ id: 'rail.prev.arrow', title: 'Previous project', keybinding: 'ArrowUp', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(-1) });
-  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, run: () => document.activeElement?.click() });
-  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, run: () => document.activeElement?.click() });
+  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
+  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
   // Task-page navigation (host grammar, like j/k): u goes back to the list
   // (Gmail-style — Esc does too, once overlays are popped), [ / ] switch the
   // page's views, { / } its attempts, i the details rail, t the terminal. Documented in the help panel's static "On a task page" section
   // (help: false here) so they're discoverable before a page is open.
   add({ id: 'task.back', title: 'Back to the list', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
   const attemptsAvailable = !!(S.selected && S.view && document.querySelectorAll('[data-attempt-select]').length > 1);
-  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
-  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
+  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(-1)), run: () => cycleAttempt(-1) });
+  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(1)), run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
   add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
   add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
@@ -40448,6 +40464,8 @@ function cursorRow() { return cursorRows().find((r) => rowKey(r) === S.cursorId)
 // link router only fires for anchors), so click that; draft rows carry their
 // own click handler on the div, so fall back to the row itself.
 function openListRow(row) { if (row) (row.querySelector('a.row-link') || row).click(); }
+// Where a row's link goes (a draft row has none: it opens the form).
+function rowHref(row) { return linkHref(row?.querySelector('a.row-link')); }
 function openCursorRow() { openListRow(cursorRow()); }
 function archiveCursorRow() { cursorRow()?.querySelector('[data-archive],[data-unarchive]')?.click(); }
 // With a task page open, j/k walk the same task order the list shows — when the
@@ -40462,11 +40480,15 @@ function taskOrder() {
     .slice().sort(byLastUpdate)
     .map((t) => t.id);
 }
-function openAdjacentTask(delta) {
+function adjacentTask(delta) {
   const order = taskOrder();
   // A key pressed before the previous step's page opened continues from its target.
   const i = order.indexOf(S.taskWalkTarget || S.selected);
-  const next = order[i < 0 ? 0 : i + delta];
+  return order[i < 0 ? 0 : i + delta] || null;
+}
+function adjacentTaskHref(delta) { const next = adjacentTask(delta); return next ? taskUrl(next) : null; }
+function openAdjacentTask(delta) {
+  const next = adjacentTask(delta);
   if (!next) return;
   S.cursorId = S.taskWalkTarget = next;
   goToTask(next);
@@ -40576,7 +40598,7 @@ function toolbarButtons() {
 function toolbarCommands() {
   return toolbarButtons().slice(0, 9).map((b, i) => ({
     id: `tool.${i + 1}`, title: b.dataset.tool, keybinding: `. ${i + 1}`, group: 'Toolbar', help: false,
-    target: b, run: () => b.click(),
+    target: b, href: () => linkHref(b), run: () => b.click(),
   }));
 }
 
@@ -40664,6 +40686,131 @@ function submitsByKey(button) {
   return !!field && submitTarget(field) === button;
 }
 
+// -- Shift tap: open in a new tab (wiki features/keyboard-shortcuts § New tab) --
+// Shift pressed and released alone (within NEW_TAB_TAP_MS, nothing else pressed,
+// no mouse button, wheel or IME composition, not in a field) arms "the next
+// shortcut that opens a place opens it in a new tab"; two taps within
+// NEW_TAB_DOUBLE_MS lock it on until two taps again (or Esc). A held Shift (⇧T,
+// capitals, Shift+click, Shift+wheel) is never a tap. One rule decides what
+// opens a place: the command's `href` (runCommand), or for Enter on a focused
+// link or list row, where that link goes. Per page: a new tab starts unlocked.
+const NEW_TAB_TAP_MS = 500;
+const NEW_TAB_DOUBLE_MS = 400;
+const NEW_TAB_IDLE_MS = 2000;
+const NEW_TAB = { mode: '', held: false, clean: false, down: 0, lastTap: 0, before: '', pointer: false, timer: 0, choosing: false, pushes: 0 };
+const NEW_TAB_TIPS = {
+  armed: 'The next shortcut opens in a new tab · Esc cancels',
+  locked: 'Shortcuts open in new tabs · ⇧ ⇧ or Esc to stop',
+};
+function setNewTab(mode) {
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.mode = mode;
+  NEW_TAB.lastTap = 0; // a tap after Esc, a pick or a click starts afresh
+  NEW_TAB.choosing = false;
+  if (mode === 'armed') NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+  const chip = typeof document !== 'undefined' && document.getElementById('newtab-chip');
+  if (!chip) return;
+  chip.hidden = !mode;
+  chip.classList.toggle('locked', mode === 'locked');
+  chip.title = NEW_TAB_TIPS[mode] || '';
+  chip.setAttribute('aria-label', NEW_TAB_TIPS[mode] || '');
+  chip.innerHTML = mode ? `${mode === 'locked' ? ICON.lock : ''}<span>⇧ new tab</span>` : '';
+}
+/** The one-shot is spent (a lock stays). */
+function consumeNewTab() { if (NEW_TAB.mode === 'armed') setNewTab(''); }
+/** A key while armed restarts its idle time, unless a chooser (the palette) holds it. */
+function newTabActivity() {
+  if (NEW_TAB.mode !== 'armed' || NEW_TAB.choosing) return;
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+}
+// From the key event itself, so the browser counts it as the person's gesture.
+// In the desktop app this opens a tavya window on that page (desktop/src/main.cjs).
+function openInNewTab(url) { window.open(url, '_blank', 'noopener'); }
+/** Where a link element goes, or null: not a link, a same-page `#…`, script or download. */
+function linkHref(el) {
+  const a = el?.closest?.('a[href]');
+  const raw = a?.getAttribute('href');
+  if (!a || !raw || raw.startsWith('#') || /^javascript:/i.test(raw) || a.hasAttribute('download')) return null;
+  return a.href;
+}
+function commandHref(command) {
+  try { return command.href?.() || null; } catch { return null; }
+}
+/** Run a registry command: with a new tab pending, one that opens a place opens it there instead. */
+function runCommand(command, { keys = '', newTab = !!NEW_TAB.mode } = {}) {
+  const href = newTab ? commandHref(command) : null;
+  if (command.keepsNewTab && NEW_TAB.mode === 'armed') { clearTimeout(NEW_TAB.timer); NEW_TAB.choosing = true; }
+  else consumeNewTab();
+  if (keys) echoKeys(href ? `⇧ ${keys}` : keys, href ? `${command.title} · new tab` : command.title);
+  if (href) return openInNewTab(href);
+  // The rule's guard: a command that adds a page to the history opens a place, so it
+  // must say where (`href`) — else a tapped Shift could not send it to a new tab.
+  // `inPlace` marks the few that move this page only to do their work here (/ searches).
+  const from = currentPath(), pushes = NEW_TAB.pushes;
+  const result = command.run();
+  if (!command.href && !command.inPlace && NEW_TAB.pushes !== pushes && currentPath() !== from) {
+    const error = new Error(`The shortcut ${command.id} opens a place but declares no href (web/app.js runCommand)`);
+    if (typeof reportError === 'function') reportError(error); else console.error(error);
+  }
+  return result;
+}
+function newTabShiftDown(e) {
+  if (e.repeat) return;
+  if (NEW_TAB.held) { NEW_TAB.clean = false; return; } // both Shifts: a layout switch, not a tap
+  NEW_TAB.held = true;
+  NEW_TAB.down = e.timeStamp;
+  NEW_TAB.clean = !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && !NEW_TAB.pointer
+    && !takesTypedKeys(e.target) && !narrowViewport();
+}
+function newTabShiftUp(e) {
+  const tap = NEW_TAB.held && NEW_TAB.clean && e.timeStamp - NEW_TAB.down <= NEW_TAB_TAP_MS && !e.isComposing && !takesTypedKeys(e.target);
+  NEW_TAB.held = NEW_TAB.clean = false;
+  if (!tap) return;
+  if (NEW_TAB.lastTap && e.timeStamp - NEW_TAB.lastTap <= NEW_TAB_DOUBLE_MS) return setNewTab(NEW_TAB.before === 'locked' ? '' : 'locked');
+  const before = NEW_TAB.mode;
+  // One tap arms, one more (later) disarms; a lock needs two taps to undo.
+  if (before !== 'locked') setNewTab(before ? '' : 'armed');
+  NEW_TAB.before = before;
+  NEW_TAB.lastTap = e.timeStamp;
+}
+// Esc pops the topmost layer first: an open dialog or full screen, then this.
+function newTabEscape(e) {
+  const covered = takesTypedKeys(e.target) || !!topSurface() || !!$('.ck-fullscreen');
+  if (NEW_TAB.mode === 'armed' || !covered) setNewTab('');
+  if (covered) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  resetChord();
+}
+function installNewTabKeys() {
+  if (installNewTabKeys.done) return;
+  installNewTabKeys.done = true;
+  // Counts the pages added to the history, for runCommand's guard.
+  const push = history.pushState;
+  history.pushState = function pushState(...args) { NEW_TAB.pushes++; return push.apply(this, args); };
+  // Capture, on the window: before any handler that stops a key, so a held Shift is always seen.
+  addEventListener('keydown', (e) => {
+    if (e.key === 'Shift') return newTabShiftDown(e);
+    if (NEW_TAB.held) NEW_TAB.clean = false;
+    NEW_TAB.lastTap = 0; // Shift, a key, Shift is not a double tap
+    if (!NEW_TAB.mode || isBareModifier(e.key)) return;
+    if (e.key === 'Escape') return newTabEscape(e);
+    newTabActivity();
+  }, true);
+  addEventListener('keyup', (e) => { if (e.key === 'Shift') newTabShiftUp(e); }, true);
+  // A Shift+click or Shift+wheel (sideways scrolling) holds Shift for the mouse.
+  const pointer = (e) => { NEW_TAB.pointer = e.buttons !== 0; NEW_TAB.lastTap = 0; if (NEW_TAB.held) NEW_TAB.clean = false; };
+  addEventListener('pointerdown', pointer, true);
+  addEventListener('pointerup', pointer, true);
+  addEventListener('pointercancel', () => { NEW_TAB.pointer = false; }, true);
+  addEventListener('wheel', () => { if (NEW_TAB.held) NEW_TAB.clean = false; }, { capture: true, passive: true });
+  // Leaving the window (a key up we never see) drops a pending tap and the one-shot; a lock stays.
+  const away = () => { NEW_TAB.held = NEW_TAB.clean = NEW_TAB.pointer = false; NEW_TAB.lastTap = 0; consumeNewTab(); };
+  addEventListener('blur', away);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) away(); });
+}
+
 // -- the dispatcher ------------------------------------------------------------
 const CHORD = { pending: [], timer: 0 };
 function resetChord() { CHORD.pending = []; clearTimeout(CHORD.timer); clearPendingEcho(); hideChordHints(); }
@@ -40701,7 +40848,7 @@ function dispatchKey(e) {
   e.preventDefault();
   const exact = candidates.find((c) => c.keys.length === CHORD.pending.length + 1);
   const longer = candidates.some((c) => c.keys.length > CHORD.pending.length + 1);
-  if (exact && !longer) { resetChord(); echoKeys(fmtKeys(exact.keybinding), exact.title); exact.run(); return true; }
+  if (exact && !longer) { resetChord(); runCommand(exact, { keys: fmtKeys(exact.keybinding) }); return true; }
   CHORD.pending.push(snap); // a chord prefix ('g' …) — wait briefly for the rest
   echoKeys(fmtKeys(candidates[0].keybinding).split(' ').slice(0, CHORD.pending.length).join(' '), '', true);
   // The controls the prefix can reach show their next key; reading them takes longer.
@@ -40759,6 +40906,19 @@ function bindKeys() {
     // Focus wins over global commands for plain Enter, including inside an
     // overlay. Native controls need no help; custom tabindex/role controls do.
     const focusedAction = focusedEnterAction(e, t);
+    // A tapped Shift: Enter on a focused link (a Files row, a link in a dialog) or
+    // list row opens where it goes in a new tab; on a plain button it just presses it.
+    if (focusedAction && NEW_TAB.mode) {
+      const control = focusedAction === 'click' ? t.closest('[role="button"], [tabindex="0"]') : t;
+      const href = control.matches('#main .task-row, #main .queue-item') ? rowHref(control) : linkHref(control);
+      consumeNewTab();
+      if (href) {
+        e.preventDefault();
+        resetChord();
+        openInNewTab(href);
+        return;
+      }
+    }
     if (focusedAction === 'native') return;
     if (focusedAction === 'click') {
       e.preventDefault();
@@ -40791,7 +40951,8 @@ function openPalette() {
   </div></div>`;
   const input = $('#pal-in');
   const list = $('#pal-list');
-  const close = () => (root.remove());
+  // Closed without a pick, a new tab it was holding is dropped.
+  const close = () => { root.remove(); if (NEW_TAB.choosing) consumeNewTab(); };
   let items = [];
   let active = 0;
   const GROUP_ORDER = { Task: 0, General: 1, Navigation: 2, List: 3 };
@@ -40804,7 +40965,7 @@ function openPalette() {
       const score = fuzzyScore(q, c.title);
       if (score < 0) continue;
       // The open task's own commands need no workflow name beside them.
-      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, run: c.run, href: c.href?.() });
+      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, id: c.id, run: c.run, href: commandHref(c), keepsNewTab: c.keepsNewTab, inPlace: c.inPlace });
     }
     items.sort((a, b) => (GROUP_ORDER[a.group] ?? 9) - (GROUP_ORDER[b.group] ?? 9) || b.score - a.score);
     items = items.slice(0, 14);
@@ -40821,13 +40982,19 @@ function openPalette() {
     }).join('') || `<div class="pal-empty">No matches</div>`;
     list.querySelector('.opt.active')?.scrollIntoView({ block: 'nearest' });
   };
-  const run = (i) => { const it = items[i]; if (!it) return; close(); if (it.kbd) echoKeys(fmtKeys(it.kbd), it.title); it.run(); };
+  // Shift+Enter, or a tapped Shift before ⌘K, opens a place in a new tab.
+  const run = (i, newTab = !!NEW_TAB.mode) => {
+    const it = items[i];
+    if (!it) return;
+    close();
+    runCommand({ ...it, href: it.href ? () => it.href : undefined }, { keys: it.kbd ? fmtKeys(it.kbd) : '', newTab });
+  };
   input.addEventListener('input', build);
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); close(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(items.length - 1, active + 1); draw(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); draw(); }
-    else if (e.key === 'Enter') { e.preventDefault(); run(active); }
+    else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); run(active, e.shiftKey || !!NEW_TAB.mode); }
   });
   // A command that goes somewhere is a link: a modified click opens it in a new tab.
   list.addEventListener('click', (e) => { const o = e.target.closest('.opt'); if (o) plainClick(() => run(Number(o.dataset.i)))(e); });
@@ -40857,6 +41024,8 @@ function openHelp() {
   const group = (g) => cmds.filter((c) => c.group === g);
   const sections = [
     ['General', rows(group('General'))
+      + row('⇧', 'Open the next in a new tab')
+      + row('⇧ ⇧', 'Open all in new tabs · again to stop')
       + row(fmtKeys('meta+Enter'), 'Save, apply or send')
       + row('Esc', 'Close · leave a field · exit full screen')],
     ['Navigation', rows(group('Navigation'))],
