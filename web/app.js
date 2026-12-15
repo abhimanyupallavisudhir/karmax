@@ -6516,10 +6516,15 @@ async function loadInbox(changed) {
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
-  // and is not announced to someone already looking at it.
+  // and is not announced to someone already looking at it…
+  const arrived = inboxArrivals(seen, S.inbox);
   readAsksOnScreen();
-  const arrivals = inboxArrivals(seen, S.inbox);
-  announceInbox(arrivals);
+  // …unless it is urgent: having its page open is not watching it, so a high or
+  // critical ask still sounds and shows as that level says (#1456: the owner,
+  // on the task's page, heard nothing when its agent asked critically).
+  const here = arrived.filter((item) => !item.unread && urgencyRank(item.urgency) >= urgencyRank('high'));
+  const arrivals = [...inboxArrivals(seen, S.inbox), ...here];
+  announceInbox(arrivals, new Set(here.map((item) => item.id)));
   checkMissedAlert(arrivals).catch(() => {});
   updateBell();
   // Nobody looking: the sidebar and the list are read when they are (automatic).
@@ -35936,13 +35941,17 @@ function inboxArrivals(previous, items) {
   return previous ? items.filter((item) => item.unread && (!previous.has(item.id)
     || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
 }
-function announceInbox(items) {
+// `here`: asks about the task on screen (read as they arrived): no system popup
+// over the page they are on (the in-app alert shows in its place), and their
+// in-app alert stays until dismissed or answered.
+function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
     const behaviour = prefs[item.urgency] || prefs.normal;
-    if (behaviour.notify) showSystemNotification(item);
-    if (behaviour.visual) showVisualNotification(item);
+    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item);
+    // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
+    if (behaviour.visual || (behaviour.notify && here.has(item.id))) { if (here.has(item.id)) alertsHere.add(item.id); showVisualNotification(item); }
     // One sound per batch. `items` is urgency-ordered, so the first level that
     // asks for a sound is the loudest one that arrived — five asks landing
     // together are a single event to the person hearing it.
@@ -35952,8 +35961,11 @@ function announceInbox(items) {
 // Alerts mirror the inbox: each leaves when its ask is read or resolved, however
 // that happens. Every inbox change ends in updateBell, which calls this.
 const systemNotifications = new Map();
+// In-app alerts of urgent asks that arrived about the task on screen: read at once, shown all the same.
+const alertsHere = new Set();
 function syncNotificationAlerts() {
-  const live = new Set(S.inbox.filter((item) => item.unread).map((item) => item.id));
+  const live = new Set(S.inbox.filter((item) => item.unread || alertsHere.has(item.id)).map((item) => item.id));
+  for (const id of alertsHere) if (!S.inbox.some((item) => item.id === id)) alertsHere.delete(id);
   document.querySelectorAll('#notification-alerts > .notification-alert').forEach((alert) => {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
