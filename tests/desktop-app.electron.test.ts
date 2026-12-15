@@ -92,6 +92,8 @@ describe.skipIf(!runnable)('the desktop app', () => {
   });
 
   it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
+    // The main window shows on ready-to-show, which a slow runner reaches after the first test.
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
     const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
     const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
     await child.waitForLoadState('domcontentloaded');
@@ -118,7 +120,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     });
     await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => w.webContents.getURL())))
       .toEqual([`${g.url}/`]);
-    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
   });
 
   it('shows the For-me count the console reports in the tray', async () => {
