@@ -211,17 +211,21 @@ export function prewarmRemoteAgentHome(world: World, provider: Provider, localHo
     bootstrap.catch(() => undefined);
     const entry: WorldBootstrap = { ...(localHome || acp ? { key: request.key } : {}), bootstrap };
     if (browser) {
-      entry.browser = bootstrap.then((prepared) => readyBrowser(runtimeWorld, prepared.runtimeBin, prepared.browser).catch((error) => {
+      let shipped: (written: Promise<unknown>) => void = () => {};
+      const launcherShipped = new Promise<unknown>((resolve) => { shipped = resolve; });
+      entry.browser = bootstrap.then((prepared) => readyBrowser(runtimeWorld, prepared.runtimeBin, prepared.browser, shipped).catch((error) => {
         if (error && typeof error === 'object') browserFailures.add(error);
         throw error;
       }));
       entry.browser.catch(() => undefined);
       // A world without this release's launcher (a first turn, a deploy) could not be asked in the probe:
-      // ask the launcher just shipped, still beside prompt preparation.
+      // ask the launcher as soon as it is shipped, beside the browser's repair and prompt preparation.
       if (preflight) {
-        const tools = entry.browser;
-        entry.blocker = bootstrap.then((prepared) => prepared.browser?.preflight ? prepared.browser.preflight.blocked
-          : tools.then((ready) => browserBlocker(runtimeWorld, browserServers(runtimeWorld, 'chrome-devtools', ready, prepared.runtimeBin))));
+        entry.blocker = bootstrap.then(async (prepared) => {
+          if (prepared.browser?.preflight) return prepared.browser.preflight.blocked;
+          await launcherShipped;
+          return browserBlocker(runtimeWorld, prepared.runtimeBin);
+        });
         entry.blocker.catch(() => undefined);
       }
     }
@@ -1832,7 +1836,7 @@ const ask = JSON.parse(preflightJson);
 let preflight;
 if (ask && digest === ask.digest) try {
   const out = require('node:child_process').execFileSync(process.execPath, [launcher], { timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'],
-    env: { ...process.env, KARMAX_CDP_PREFLIGHT: '1', KARMAX_CDP_PORT: ask.port, KARMAX_CDP_USER_DATA_DIR: ask.profile } }).toString();
+    env: { ...process.env, ...ask.env } }).toString();
   const answer = JSON.parse(out.trim().split('\n').pop());
   preflight = typeof answer?.blocked?.message === 'string' ? { blocked: answer.blocked.message } : {};
 } catch {}
@@ -1843,7 +1847,7 @@ process.stdout.write('\n${BROWSER_MARKER}' + JSON.stringify({ ...(ready ? { read
 function browserProbeCommand(world: World, node: string, preflight = false): string {
   return [node, '-e', REMOTE_BROWSER_PROBE, path.posix.join(world.handle.root, BROWSER_MARKER_FILE),
     path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS),
-    JSON.stringify(preflight ? { digest: launcherUnitDigest(), port: String(DEFAULT_CDP_PORT), profile: browserProfile(world) } : null),
+    JSON.stringify(preflight ? { digest: launcherUnitDigest(), env: preflightEnv(world) } : null),
     ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name))].map(quote).join(' ');
 }
 
@@ -1872,6 +1876,10 @@ function launcherUnitDigest(): string {
   return unitDigest = hash.digest('hex');
 }
 const browserProfile = (world: World) => path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile');
+/** What the launcher's preflight reads: the port, the profile and the owner record its browser keeps (KEEP_ALIVE),
+ * as browserServers gives them, so tavya's own browser from an earlier turn is its own, never a blocker. */
+const preflightEnv = (world: World): Record<string, string> => ({ KARMAX_CDP_PREFLIGHT: '1', KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT),
+  KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: browserProfile(world) });
 
 /** The browser MCP servers for this world, rewritten to sandbox-local, pinned
  * executables. Readiness is established once per turn (LT-22): by the
@@ -1901,7 +1909,7 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
   if (browser === 'chrome-devtools') {
     // The probe asked the launcher when the world held this release's; else (it was just shipped) ask it now.
     const reason = prewarmed && entry?.blocker ? await entry.blocker.catch(() => undefined)
-      : probe?.preflight ? probe.preflight.blocked : await browserBlocker(world, servers);
+      : probe?.preflight ? probe.preflight.blocked : await browserBlocker(world, bin);
     if (reason) throw new AgentToolBlocked(browser, reason);
   }
   return servers;
@@ -1914,11 +1922,9 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
  * check that cannot run says nothing: the launcher then fails as it did, and
  * the turn is retried once without it (AgentToolsUnavailable).
  */
-async function browserBlocker(world: World, servers: NonNullable<RemoteAgentHome['browserMcp']>): Promise<string | undefined> {
-  const server = servers['chrome-devtools'];
-  if (!server) return undefined;
-  const result = await world.exec(server.command, server.args, { env: { ...server.env, KARMAX_CDP_PREFLIGHT: '1' }, timeoutMs: 20_000 })
-    .catch(() => undefined);
+async function browserBlocker(world: World, runtimeBin: string | undefined): Promise<string | undefined> {
+  const result = await world.exec(runtimeBin ? path.posix.join(runtimeBin, 'node') : 'node', [path.posix.join(world.handle.root, CDP_LAUNCHER)],
+    { env: preflightEnv(world), timeoutMs: 20_000 }).catch(() => undefined);
   const line = result?.stdout.split('\n').reverse().find((candidate) => candidate.startsWith('{'));
   try {
     const message = JSON.parse(line ?? '')?.blocked?.message;
@@ -1931,11 +1937,14 @@ async function browserBlocker(world: World, servers: NonNullable<RemoteAgentHome
  * the actual guarantee: a world is never handed to an agent with a configured
  * browser MCP that cannot start its browser. The marker and the CDP launcher
  * are written only when the probe found them missing or different. */
-async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe): Promise<BrowserTools> {
+async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe,
+  /** Told when this release's launcher is in place, before the browser's repair ends (its preflight may run then). */
+  onLauncher?: (written: Promise<unknown>) => void): Promise<BrowserTools> {
   // The launcher and the relay files it starts are one unit: any of them changed or missing writes them all.
   const launcherWrite = probe?.launcher === launcherUnitDigest() ? undefined
     : Promise.all([world.writeFile(CDP_LAUNCHER, cdpLauncherSource()), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name)))]);
   launcherWrite?.catch(() => undefined);
+  onLauncher?.(launcherWrite ?? Promise.resolve());
   const tools = probe?.ready ?? await repairBrowser(world, runtimeBin, probe);
   if (!probe?.ready) await world.writeFile(BROWSER_MARKER_FILE, JSON.stringify({ ...tools, ...BROWSER_VERSIONS }));
   await launcherWrite;

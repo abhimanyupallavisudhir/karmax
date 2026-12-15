@@ -490,6 +490,25 @@ it('LT-22 learns that another process holds the browser\'s port inside the boots
   } finally { holder.kill('SIGKILL'); }
 });
 
+// The check must know tavya's own browser: kept alive from an earlier turn, it holds the port by design.
+it('LT-22 does not take tavya\'s own browser from an earlier turn for a blocker', async () => {
+  const fixture = codexFixture({ tools: BROWSER });
+  stageBakedBrowser(fixture.root);
+  await fixture.turn();
+  const own = spawn(process.execPath, ['-e', `require('node:http').createServer(() => {}).listen(${DEFAULT_CDP_PORT}, '127.0.0.1', () => console.log('up'))`],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const listening = await new Promise<boolean>((resolve) => { own.stdout!.once('data', () => resolve(true)); own.once('exit', () => resolve(false)); });
+    if (!listening) return; // the port is taken on this machine already
+    const profile = path.join(fixture.root, '.karmax-injection/agent/browser-profile');
+    fs.mkdirSync(profile, { recursive: true });
+    fs.writeFileSync(path.join(profile, '.karmax-browser-owner.json'), JSON.stringify({ port: DEFAULT_CDP_PORT, pid: own.pid }));
+    const later = await fixture.turn();
+    expect(later.connection).toEqual({ execs: [], writes: [], unavailable: [] });
+    expect(later.launches[0]).toContain('mcp_servers.chrome-devtools.command');
+  } finally { own.kill('SIGKILL'); }
+});
+
 it('LT-22 runs a first turn\'s browser smoke test while the prompt is prepared', async () => {
   const fixture = codexFixture({ tools: BROWSER });
   stageBakedBrowser(fixture.root, 300);
