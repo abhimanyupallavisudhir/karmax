@@ -14208,7 +14208,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     args: { projectId: string; title: string; repo: string; branch: string; target: string },
   ): Promise<TaskRecord> {
     const caller = (await this.require(token, 'edit_workflow', { projectId: args.projectId }));
-    if (this.deps.hosted) throw new CapabilityError('Workflow code editing is disabled in hosted deployments; built-ins change only with a platform release');
+    if (this.deps.hosted) throw new FeatureOffError('Workflow code editing is disabled in hosted deployments; built-ins change only with a platform release');
     const project = (await this.deps.store.getProject(args.projectId));
     if (!project) throw new NotFoundError(`no project ${args.projectId}`);
     const mergeOnly = MANIFESTS.find((m) => m.name === 'merge-only');
@@ -14337,7 +14337,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    */
   async installWorkflow(token: string, args: { url: string; ref?: string; name?: string }, organizationId = 'org_personal'): Promise<{ name: string; version: string }> {
     (await this.require(token, 'install_workflow', { organizationId }));
-    if (this.deps.hosted) throw new FeatureOffError('External workflow code is off in hosted deployments');
+    if (this.deps.hosted) throw new FeatureOffError('External workflow code is disabled in hosted deployments');
     if (!this.deps.workflows) throw new FeatureOffError('workflow installation is not enabled on this server');
     return this.deps.workflows.install(args, organizationId);
   }
