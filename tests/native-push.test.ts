@@ -137,8 +137,9 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
     g.assertions.length = 0;
     const webSent: string[] = [];
     const webFetch = (async (url: string) => { webSent.push(url); return new Response(null, { status: 201 }); }) as unknown as typeof fetch;
+    const logs: string[] = [];
     const push = new PushDeliveryAdapter({ store, keys: async () => generateVapidKeys(), fetcher: webFetch, native,
-      publicUrl: 'https://tavya.example', siteName: async () => 'tavya' });
+      publicUrl: 'https://tavya.example', siteName: async () => 'tavya', log: (line) => logs.push(line) });
     const dispatcher = new DeliveryDispatcher(store, { browser: new BrowserDeliveryAdapter(), push });
     const ask = async (urgency: string, title = urgency) => {
       const task = await store.createTask({ projectId: project.id, title, workflow: 'just-do', workflowVersion: '1',
@@ -146,7 +147,7 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
       await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now(), payload: { urgency } });
       return task;
     };
-    return { store, org, g, native, webSent, dispatcher, ask };
+    return { store, org, g, native, webSent, dispatcher, ask, logs };
   }
 
   it('sends each of a person\'s phones one FCM message at the levels they chose, beside their browsers', async () => {
@@ -192,6 +193,35 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
       expect((await f.store.listPushSubscriptions('owner')).map((device) => device.label)).toEqual(['New phone']);
       // Nothing worth retrying: the delivery is settled, not queued again.
       expect((await f.store.deliveryFailures()).filter((row) => row.channel === 'push')).toEqual([]);
+    } finally { await f.store.close(); }
+  });
+
+  it('removes a phone whose token can never be ours, logged and audited with the reason; keeps one the operator must fix', async () => {
+    const f = await fixture();
+    try {
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'foreign-token', platform: 'android', label: 'Other project' });
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'not-a-token', platform: 'android', label: 'Garbled' });
+      await f.store.savePushSubscription('owner', { kind: 'fcm', token: 'iphone-token', platform: 'ios', label: 'iPhone' });
+      f.g.answers.set('foreign-token', { status: 403, body: { error: { code: 403, status: 'PERMISSION_DENIED',
+        details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'SENDER_ID_MISMATCH' }] } } });
+      f.g.answers.set('not-a-token', { status: 400, body: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'The registration token is not a valid FCM registration token',
+        details: [{ '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [{ field: 'message.token' }] }] } } });
+      // The APNs key in Firebase is wrong: every iPhone fails alike until the operator fixes it.
+      f.g.answers.set('iphone-token', { status: 401, body: { error: { code: 401, status: 'UNAUTHENTICATED',
+        details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'THIRD_PARTY_AUTH_ERROR' }] } } });
+      await f.ask('critical');
+      await f.dispatcher.drain();
+      expect((await f.store.listPushSubscriptions('owner')).map((device) => device.label)).toEqual(['iPhone']);
+      const removedLines = f.logs.filter((line) => line.startsWith('removed'));
+      expect(removedLines).toHaveLength(2);
+      expect(removedLines).toContainEqual(expect.stringMatching(/^removed fcm device push_\S+ \(Other project\): FCM 403 SENDER_ID_MISMATCH$/));
+      expect(removedLines).toContainEqual(expect.stringMatching(/^removed fcm device push_\S+ \(Garbled\): FCM 400 INVALID_ARGUMENT \(message.token\)$/));
+      const removed = ((await f.store.db.prepare("SELECT principalId, detail FROM audit_log WHERE action='push-device.removed' ORDER BY seq").all()) as Array<{ principalId: string; detail: string }>)
+        .map((row) => ({ principalId: row.principalId, ...JSON.parse(row.detail) }));
+      expect(removed.map((row) => [row.principalId, row.label, row.reason]).sort()).toEqual([
+        ['system:push', 'Garbled', 'FCM 400 INVALID_ARGUMENT (message.token)'],
+        ['system:push', 'Other project', 'FCM 403 SENDER_ID_MISMATCH'],
+      ]);
     } finally { await f.store.close(); }
   });
 

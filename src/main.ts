@@ -56,7 +56,7 @@ import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-rest
 import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconciler.js';
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
-import type { KarmaxEvent } from './domain/types.js';
+import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
 const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
@@ -368,14 +368,18 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
-  const delivery = new DeliveryDispatcher(store, {
+  const deliveryAdapters = {
     browser: new BrowserDeliveryAdapter(),
     push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
       siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
       log: (line) => console.warn(`[push] ${line}`) }),
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
-  }, async (id) => {
+  };
+  // What can reach a person is what these deliver (Store.alertReach; nothing queued for a channel without one).
+  store.deliveryChannels = new Set(Object.keys(deliveryAdapters) as DeliveryChannel[]);
+  store.desktopOnline = (deviceId) => desktopPush.connected(deviceId) > 0;
+  const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
   });

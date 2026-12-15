@@ -237,6 +237,7 @@ const ICON = {
   previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
   dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  compose: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
   arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
@@ -6382,6 +6383,7 @@ async function boot() {
   const session = await sessionRead;
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
+  S.missedAlert = session.missedAlert || null;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
   if (session.preferences) S.preferences = session.preferences;
   S.sso = session.sso || null;
@@ -6671,9 +6673,16 @@ async function loadInbox(changed) {
   S.inboxState = inboxState(S.inbox);
   S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
   // What arrives about the task in front of the person is read as it arrives,
-  // and is not announced to someone already looking at it.
+  // and is not announced to someone already looking at it…
+  const arrived = inboxArrivals(seen, S.inbox);
   readAsksOnScreen();
-  announceInbox(inboxArrivals(seen, S.inbox));
+  // …unless it is urgent: having its page open is not watching it, so a high or
+  // critical ask still sounds and shows as that level says (#1456: the owner,
+  // on the task's page, heard nothing when its agent asked critically).
+  const here = arrived.filter((item) => !item.unread && urgencyRank(item.urgency) >= urgencyRank('high'));
+  const arrivals = [...inboxArrivals(seen, S.inbox), ...here];
+  announceInbox(arrivals, new Set(here.map((item) => item.id)));
+  checkMissedAlert(arrivals).catch(() => {});
   updateBell();
   // Nobody looking: the sidebar and the list are read when they are (automatic).
   refreshForMeCounts();
@@ -7759,6 +7768,84 @@ function wireVerificationBanner() {
   $('#verify-dismiss')?.addEventListener('click', () => { S.verifyBannerDismissed = true; $('#verify-banner')?.remove(); });
 }
 
+// ── push, offered where an ask is ──────────────────────────────────────────
+// One banner, two reasons (wiki features/push-and-voice § Offering push):
+//  - the first ask that arrives in this browser while it has no push: offered
+//    once per browser, never on page load, the permission prompt only on a tap;
+//  - the first high or critical ask that could not alert the person (no device
+//    with push on, no email): shown on the next page they open, until they
+//    dismiss it or a device of theirs gets push (the server keeps it).
+// A plain Safari tab on an iPhone has no Web Push: it says how to get it instead.
+const PUSH_OFFERED = 'karmax-push-offered';
+async function checkMissedAlert(arrivals = []) {
+  if ($('#alert-banner') || !$('#app .body')) return;
+  // Boot reads it with the session (no request of its own); an urgent ask arriving later asks again.
+  let missed = S.missedAlert;
+  S.missedAlert = null;
+  if (!missed && arrivals.some((item) => item.urgency === 'high' || item.urgency === 'critical'))
+    missed = (await api('/api/inbox/unalerted').catch(() => null))?.missed;
+  if (missed && !$('#alert-banner')) return showAlertBanner({ missed });
+  const ask = arrivals.find((item) => item.actionable);
+  if (ask && !$('#alert-banner') && await pushOfferDue()) {
+    try { localStorage.setItem(PUSH_OFFERED, String(Date.now())); } catch {}
+    showAlertBanner({ ask });
+  }
+}
+// This browser could ring for asks and does not yet: push works here (or would
+// from the Home Screen), notifications are not blocked, and it was not offered before.
+async function pushOfferDue() {
+  try { if (localStorage.getItem(PUSH_OFFERED)) return false; } catch { return false; }
+  if (nativeApp()) return false; // the apps ask in their own way (wireNativePushOffer)
+  if (homeScreenForPush()) return true;
+  if (!pushSupported() || Notification.permission === 'denied') return false;
+  return !(await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription().catch(() => null));
+}
+// Safari on an iPhone or iPad delivers Web Push only to a site added to the
+// Home Screen (iOS 16.4+, our manifest's display: standalone), never to a tab.
+function homeScreenForPush() {
+  if (typeof navigator === 'undefined' || nativeApp() || !S.meta?.deliveryChannels?.includes('push')) return false;
+  const ua = navigator.userAgent || '';
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const standalone = navigator.standalone === true || !!globalThis.matchMedia?.('(display-mode: standalone)').matches;
+  return ios && !standalone && typeof window.PushManager === 'undefined';
+}
+function homeScreenLineHtml() {
+  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn push on. iOS 16.4 or later.`)}</span>`;
+}
+function alertBannerHtml({ missed, ask }) {
+  const item = missed || ask;
+  const route = inboxItemRoute(item);
+  const who = item.task?.num ? `#${item.task.num}` : 'An agent';
+  const what = route ? `<a data-spa href="${esc(route)}">${esc(who)}</a>` : esc(who);
+  const here = pushSupported() && !homeScreenForPush();
+  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has push on.`
+    : `${what} needs you. Get alerts here when you’re away?`;
+  return `<div class="verify-banner alert-banner" id="alert-banner" role="status" data-reason="${missed ? 'missed' : 'ask'}">
+    <span>${text}</span>
+    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>`
+      : homeScreenForPush() ? homeScreenLineHtml() : ''}
+    ${missed ? `<a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>` : ''}
+    <button class="verify-dismiss" id="alert-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
+  </div>`;
+}
+function showAlertBanner(reason) {
+  const body = $('#app .body');
+  if (!body || $('#alert-banner')) return;
+  body.insertAdjacentHTML('beforebegin', alertBannerHtml(reason));
+  const close = () => $('#alert-banner')?.remove();
+  $('#alert-settings')?.addEventListener('click', close);
+  $('#alert-dismiss')?.addEventListener('click', () => {
+    close();
+    if (reason.missed) api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(reason.missed.organizationId)}`, { method: 'DELETE' }).catch(() => {});
+  });
+  const button = $('#alert-push-here');
+  button?.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await enablePush(); close(); toast('Push is on for this device.'); }
+    catch (error) { toast(error.message, true); button.disabled = false; }
+  });
+}
+
 // Mirrors BRAND_ICONS in src/domain/brand.ts — each id is a directory under web/brand/.
 const BRAND_ICON_CHOICES = [
   { id: 'diamond', label: 'Diamond' },
@@ -8068,6 +8155,7 @@ function renderShell() {
   $('#rail-help').addEventListener('click', openHelp);
   $('#key-echo').addEventListener('animationend', () => echoKeys('')); // faded out
   wireVerificationBanner();
+  checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
     $('#rail')?.classList.remove('mobile-open');
     $('#rail-scrim')?.classList.remove('visible');
@@ -14736,45 +14824,84 @@ function captureConversationScroll(thread) {
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
-// ↓ (Latest): offered while the end of the conversation — the latest, the
-// message box, the actions — is out of view, and marked when something arrived
-// since; it goes back there. Wired once per thread, painted on every render.
+// One button back to the end of the conversation — the latest, the message box,
+// the actions: offered while that end is out of view (an IntersectionObserver
+// on it, not a scroll handler), marked when something arrived since. Where the
+// box takes a message it is "Write a message": the thread glides down and the
+// box takes focus with its draft as it was; else it is ↓ Latest. Wired once per
+// thread, painted on every render.
 function wireConversationEnd(thread, arrived) {
   const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
   if (!button) return;
   if (!thread.endWired) {
     thread.endWired = true;
-    let frame = 0;
-    thread.addEventListener('scroll', () => {
-      if (!frame) frame = requestAnimationFrame(() => { frame = 0; paintConversationEnd(thread); });
-    }, { passive: true });
+    // Away: no part of the end shows above the thread's last 24px.
+    if (typeof IntersectionObserver === 'function') thread.endObserver = new IntersectionObserver((entries) => {
+      const entry = entries.filter((e) => e.target === thread.endTarget).at(-1);
+      if (!entry) return;
+      thread.endAway = !entry.isIntersecting;
+      paintConversationEnd(thread);
+    }, { root: thread, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays above it.
     if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
       const active = document.activeElement;
       if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
-      paintConversationEnd(thread);
     }).observe(thread);
     thread.addEventListener('click', (event) => {
-      if (!event.target.closest('.ck-latest')) return;
-      thread.scrollTop = thread.scrollHeight;
-      paintConversationEnd(thread);
+      if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
     });
   }
+  // A render may draw the end anew: watch the one on the page.
+  const end = thread.querySelector(':scope > .ck-end');
+  if (thread.endObserver && end !== thread.endTarget) {
+    if (thread.endTarget) thread.endObserver.unobserve(thread.endTarget);
+    thread.endTarget = end;
+    if (end) thread.endObserver.observe(end);
+  }
   paintConversationEnd(thread, arrived);
+}
+function conversationEndAway(thread) {
+  if (thread.endObserver && thread.endTarget) return thread.endAway ?? false;
+  const end = thread.querySelector(':scope > .ck-end');
+  return end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
+    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+}
+function conversationComposer(thread) {
+  return thread.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
   const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
   if (!button) return;
-  const end = thread.querySelector(':scope > .ck-end');
-  const away = end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
-    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  const away = conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
   if (button.hidden !== !away) button.hidden = !away;
   button.classList.toggle('unread', !!thread.unseenOutput);
-  const label = thread.unseenOutput ? 'New messages' : 'Latest';
+  const write = !!conversationComposer(thread);
+  if (button.dataset.kind !== (write ? 'write' : 'latest')) {
+    button.dataset.kind = write ? 'write' : 'latest';
+    button.innerHTML = write ? ICON.compose : ICON.arrowDown;
+  }
+  const label = write ? commandHint(thread.unseenOutput ? 'New messages · Write a message' : 'Write a message', 'task.followUp')
+    : thread.unseenOutput ? 'New messages' : 'Latest';
   if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
+}
+// Down to the end (instantly for a reader who asked for less motion), and into
+// the message box, its draft and caret as they were: a caret never placed goes
+// after the draft. The box is focused quietly, so nothing cuts the glide short.
+function goToConversationEnd(thread) {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  thread.scrollTo({ top: thread.scrollHeight, behavior: still ? 'auto' : 'smooth' });
+  const input = conversationComposer(thread);
+  if (input) {
+    input.quietFocus = true;
+    input.focus({ preventScroll: true });
+    input.quietFocus = false;
+    if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
+  }
+  thread.unseenOutput = false;
+  paintConversationEnd(thread);
 }
 function lastConversationKey(thread) {
   const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
@@ -17552,7 +17679,7 @@ function conversationPane(v, t) {
     : '';
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
-  // the whole height, and ↓ (wireConversationEnd) brings them back.
+  // the whole height, and one button (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
     <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
@@ -35565,7 +35692,7 @@ async function enablePush() {
   return api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ ...subscription.toJSON(), label: deviceLabel() }) });
 }
 async function disablePush(devices) {
-  if (desktopShell()) return disableDesktopPush();
+  if (desktopShell()) return disableDesktopPush({ off: true });
   if (nativeApp()) return disableNativePush();
   const subscription = await (await pushRegistration())?.pushManager.getSubscription();
   const device = subscription && devices.find((entry) => entry.endpoint === subscription.endpoint);
@@ -35575,7 +35702,8 @@ async function disablePush(devices) {
 // Signing out stops this device receiving that person's pushes (a shared computer).
 async function forgetPushDevice() {
   if (desktopShell()) return disableDesktopPush().catch(() => {});
-  if (nativeApp()) return disableNativePush().catch(() => {});
+  // Whoever signs in next on this phone is asked once again.
+  if (nativeApp()) return disableNativePush({ signOut: true }).catch(() => {});
   if (!pushSupported()) return;
   try {
     const subscription = await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription();
@@ -35621,21 +35749,27 @@ function nativePushToken(plugin) {
       .catch((error) => done(reject, error));
   });
 }
+let nativePushEnabling = false;
 async function enableNativePush() {
   const plugin = nativePlugin('PushNotifications');
   let permission = await plugin.checkPermissions();
   if (permission.receive !== 'granted' && permission.receive !== 'denied') permission = await plugin.requestPermissions();
   if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn push on.`);
-  const token = await nativePushToken(plugin);
+  nativePushEnabling = true;
+  try { return await saveNativePushToken(await nativePushToken(plugin)); }
+  finally { nativePushEnabling = false; }
+}
+// This phone's current FCM token, as its device (the one it had is replaced).
+async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
     platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
   return device;
 }
-async function disableNativePush() {
+async function disableNativePush({ signOut = false } = {}) {
   const id = nativePushDeviceId();
-  try { localStorage.removeItem(NATIVE_PUSH_DEVICE); } catch {}
+  try { localStorage.removeItem(NATIVE_PUSH_DEVICE); if (signOut) localStorage.removeItem(NATIVE_PUSH_ASKED); } catch {}
   if (id) await api(`/api/user/push-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
   await nativePlugin('PushNotifications')?.unregister().catch(() => {});
 }
@@ -35655,13 +35789,14 @@ async function enableDesktopPush() {
   const state = desktopPushState();
   const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
-  saveDesktopPushState({ key, deviceId: device.id });
+  saveDesktopPushState({ key, deviceId: device.id }); // on again: no longer turned off
   announceDesktopPush();
   return device;
 }
-async function disableDesktopPush() {
+// `off`: the person turned it off (Profile), so starting the app does not turn it on again.
+async function disableDesktopPush({ off = false } = {}) {
   const { key, deviceId } = desktopPushState();
-  saveDesktopPushState({ key });
+  saveDesktopPushState({ key, ...(off ? { off: true } : {}) });
   if (deviceId) await api(`/api/user/push-subscriptions/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }).catch((error) => { if (error.status !== 404) throw error; });
   announceDesktopPush();
 }
@@ -35836,6 +35971,10 @@ const consoleReady = new Promise((resolve) => { markConsoleReady = resolve; });
 async function wireNativeApp() {
   if (nativeAppWired || !nativeApp()) return;
   nativeAppWired = true;
+  // The desktop app rings for asks from sign-in on, unless the person turned it off here (started
+  // before anything is awaited, so Profile's switch, painted later, waits for it).
+  if (desktopShell() && pushSupported() && !desktopPushState().off) registeringPush(enableDesktopPush());
+  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) registeringPush(startNativePush(nativePlugin('PushNotifications')));
   await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
   await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
   // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
@@ -35847,11 +35986,58 @@ async function wireNativeApp() {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') consoleReady.then(() => receiveShare()); });
   }
   syncAppBadge(forMeTotal());
+  if (desktopShell()) return;
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
-  if (S.meta?.nativePush && nativePushDeviceId() && (await push.checkPermissions()).receive === 'granted')
-    await enableNativePush().catch(() => {});
+  // FCM hands a new token whenever it rotates one (and at every register): the server gets it, replacing the old.
+  await push.addListener('registration', ({ value }) => {
+    if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
+  });
+}
+// At each start: a phone with push on registers again (a rotated token replaces its row);
+// one never registered registers if the phone already allows it (Android before 13), else is asked once.
+async function startNativePush(push) {
+  const permission = (await push.checkPermissions()).receive;
+  if (nativePushDeviceId()) { if (permission === 'granted') await enableNativePush(); return; }
+  if (permission === 'granted') await enableNativePush();
+  else if (permission !== 'denied' && !nativePushAsked()) consoleReady.then(() => offerNativePush()).catch(() => {});
+}
+
+// A registration the app makes by itself (at sign-in, at start): Profile's switch
+// waits for it, so it never shows "off" for a device about to be on, and a tap
+// then would turn off what the person never turned off.
+let pushRegistering = null;
+function registeringPush(promise) {
+  const settled = pushRegistering = promise.catch(() => {}).finally(() => { if (pushRegistering === settled) pushRegistering = null; });
+  return settled;
+}
+
+// The phone app's one ask (after sign-in): why, then the system's own prompt.
+// "Not now" is remembered on this phone; Profile → Notifications keeps the switch.
+const NATIVE_PUSH_ASKED = 'karmax-native-push-asked';
+function nativePushAsked() { try { return !!localStorage.getItem(NATIVE_PUSH_ASKED); } catch { return true; } }
+function offerNativePush() {
+  if (!S.user || nativePushAsked() || document.querySelector('.push-offer-dialog')) return;
+  try { localStorage.setItem(NATIVE_PUSH_ASKED, String(Date.now())); } catch {}
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card push-offer-dialog';
+  dialog.setAttribute('aria-labelledby', 'push-offer-title');
+  dialog.innerHTML = `<div class="push-offer-mark" aria-hidden="true">${brandMark()}</div>
+    <h2 id="push-offer-title">Get notified when an agent needs you?</h2>
+    <p>Approvals and urgent questions ring this phone, even with ${esc(siteName())} closed.</p>
+    <div class="push-offer-actions"><button class="btn primary" type="button" data-allow>Turn on</button><button class="btn" type="button" data-later>Not now</button></div>`;
+  document.body.appendChild(dialog);
+  const done = () => { dialog.close(); dialog.remove(); };
+  dialog.querySelector('[data-later]').addEventListener('click', done);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
+  dialog.querySelector('[data-allow]').addEventListener('click', async () => {
+    done();
+    try { await enableNativePush(); toast('Push is on for this phone.'); }
+    catch (error) { toast(error.message, true); }
+  });
+  dialog.showModal();
+  dialog.querySelector('[data-allow]').focus();
 }
 
 // Signing the app in: the system browser (Google and GitHub refuse sign-in
@@ -35932,6 +36118,7 @@ async function wirePushDevices() {
   if (!slot || !pushSupported()) return;
   let devices = [];
   const paint = async () => {
+    await pushRegistering;
     devices = await api('/api/user/push-subscriptions');
     const current = await thisPushDevice(devices).catch(() => null);
     const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
@@ -35993,13 +36180,17 @@ function inboxArrivals(previous, items) {
   return previous ? items.filter((item) => item.unread && (!previous.has(item.id)
     || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
 }
-function announceInbox(items) {
+// `here`: asks about the task on screen (read as they arrived): no system popup
+// over the page they are on (the in-app alert shows in its place), and their
+// in-app alert stays until dismissed or answered.
+function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
     const behaviour = prefs[item.urgency] || prefs.normal;
-    if (behaviour.notify) showSystemNotification(item);
-    if (behaviour.visual) showVisualNotification(item);
+    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item);
+    // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
+    if (behaviour.visual || (behaviour.notify && here.has(item.id))) { if (here.has(item.id)) alertsHere.add(item.id); showVisualNotification(item); }
     // One sound per batch. `items` is urgency-ordered, so the first level that
     // asks for a sound is the loudest one that arrived — five asks landing
     // together are a single event to the person hearing it.
@@ -36009,8 +36200,11 @@ function announceInbox(items) {
 // Alerts mirror the inbox: each leaves when its ask is read or resolved, however
 // that happens. Every inbox change ends in updateBell, which calls this.
 const systemNotifications = new Map();
+// In-app alerts of urgent asks that arrived about the task on screen: read at once, shown all the same.
+const alertsHere = new Set();
 function syncNotificationAlerts() {
-  const live = new Set(S.inbox.filter((item) => item.unread).map((item) => item.id));
+  const live = new Set(S.inbox.filter((item) => item.unread || alertsHere.has(item.id)).map((item) => item.id));
+  for (const id of alertsHere) if (!S.inbox.some((item) => item.id === id)) alertsHere.delete(id);
   document.querySelectorAll('#notification-alerts > .notification-alert').forEach((alert) => {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
@@ -36705,7 +36899,8 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
-      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>' : ''}
+      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
+        : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
     </div>
     ${permissionNote}
   </div>`;

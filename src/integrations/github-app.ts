@@ -1071,12 +1071,44 @@ export class GitHubAppService {
 
   async reconcile(connection: GitConnection): Promise<Repository[]> {
     const token = await this.installationToken(connection);
+    const remote = await this.installationRepositories(token);
+    const active = new Set<string>();
+    const repositories: Repository[] = [];
+    const existing = await this.store.listRepositories(connection.organizationId);
+    for (const item of remote) {
+      const prior = existing.find((repo) => repo.providerId === String(item.id));
+      if (item.archived && !prior) continue;
+      const repository = await this.importRepository(connection, item, token, prior);
+      active.add(repository.id);
+      repositories.push(repository);
+    }
+    const gone = (await this.store.listRepositories(connection.organizationId))
+      .filter((repository) => repository.gitConnectionId === connection.id && !active.has(repository.id));
+    if (!gone.length) return repositories;
+    // A repository transferred between two installations this organization
+    // connected (a personal account to its GitHub organization) leaves the old
+    // installation's list before, or after, the new one's webhook arrives: the
+    // order is GitHub's. Deleting it here would detach it from every project, so
+    // each other active installation of the organization is listed once (never
+    // once per repository) and a repository found there moves to it in place.
+    // One that cannot be checked stays until a later pass can.
+    const elsewhere = await this.siblingRepositories(connection);
+    for (const repository of gone) {
+      const found = repository.providerId ? elsewhere.found.get(repository.providerId) : undefined;
+      if (found) await this.importRepository(found.connection, found.item, found.token, repository);
+      else if (!elsewhere.complete) continue;
+      else await this.removeRepository(repository, token);
+    }
+    return repositories;
+  }
+
+  /** Every repository an installation token can see. A page ceiling, and a
+   * shape check: an unbounded loop over a paginated endpoint is a
+   * remote-controlled loop, and a response missing `repositories` would throw a
+   * bare `TypeError: not iterable` that tells the operator nothing. 100 pages =
+   * 10,000 repositories, far beyond any real installation. */
+  private async installationRepositories(token: string): Promise<GitHubRepositoryPayload[]> {
     const remote: GitHubRepositoryPayload[] = [];
-    // A page ceiling, and a shape check. The loop had neither: a `for (;;)` over
-    // a paginated endpoint is an unbounded remote-controlled loop, and a response
-    // missing `repositories` threw a bare `TypeError: not iterable` that told the
-    // operator nothing. 100 pages = 10,000 repositories, far beyond any real
-    // installation.
     for (let page = 1; page <= MAX_REPOSITORY_PAGES; page++) {
       const response = await this.request<{ repositories: GitHubRepositoryPayload[] }>(
         `/installation/repositories?per_page=100&page=${page}`, token,
@@ -1086,25 +1118,48 @@ export class GitHubAppService {
       remote.push(...response.repositories);
       if (response.repositories.length < 100) break;
     }
-    const active = new Set<string>();
-    const repositories: Repository[] = [];
-    const existing = await this.store.listRepositories(connection.organizationId);
-    for (const item of remote) {
-      const prior = existing.find((repo) => repo.providerId === String(item.id));
-      if (item.archived && !prior) continue;
-      const upstream = item.fork ? prior?.upstream ?? await this.forkUpstream(item, token) : undefined;
-      const repository = (await this.store.upsertRepository({ organizationId: connection.organizationId, provider: 'github',
-        providerId: String(item.id), owner: item.owner.login, name: item.name, sshUrl: item.ssh_url,
-        defaultBranch: item.default_branch, private: item.private, gitConnectionId: connection.id,
-        ...(upstream ? { upstream } : {}) }));
-      active.add(repository.id);
-      await this.removeLegacyDeployKeys(repository, token);
-      repositories.push(repository);
+    return remote;
+  }
+
+  /** The repositories the organization's OTHER active installations hold, by
+   * GitHub id; `complete` is false when one of them could not be read. Only the
+   * same organization's connections are asked: a repository moved to another
+   * tenant's installation is that tenant's, never claimed here. */
+  private async siblingRepositories(connection: GitConnection): Promise<{
+    complete: boolean;
+    found: Map<string, { connection: GitConnection; item: GitHubRepositoryPayload; token: string }>;
+  }> {
+    const found = new Map<string, { connection: GitConnection; item: GitHubRepositoryPayload; token: string }>();
+    let complete = true;
+    const siblings = (await this.store.listGitConnections(connection.organizationId))
+      .filter((sibling) => sibling.provider === 'github' && sibling.id !== connection.id && !sibling.suspendedAt);
+    for (const sibling of siblings) {
+      try {
+        const token = await this.installationToken(sibling);
+        for (const item of await this.installationRepositories(token))
+          if (!found.has(String(item.id))) found.set(String(item.id), { connection: sibling, item, token });
+      } catch (error) {
+        complete = false;
+        console.warn(`[github] could not list ${sibling.accountLogin}'s repositories; repositories that left ${connection.accountLogin} stay until it can be read:`,
+          error instanceof Error ? error.message : error);
+      }
     }
-    for (const repository of (await this.store.listRepositories(connection.organizationId))) {
-      if (repository.gitConnectionId === connection.id && !active.has(repository.id)) await this.removeRepository(repository, token);
-    }
-    return repositories;
+    return { complete, found };
+  }
+
+  /** Records a repository the installation holds, matched by its immutable
+   * GitHub id so a rename or a transfer keeps its id and its projects, and
+   * removes deploy keys an older version left on it, with this installation's
+   * token (the keys moved with the repository). */
+  private async importRepository(connection: GitConnection, item: GitHubRepositoryPayload, token: string,
+    prior: Repository | undefined): Promise<Repository> {
+    const upstream = item.fork ? prior?.upstream ?? await this.forkUpstream(item, token) : undefined;
+    const repository = (await this.store.upsertRepository({ organizationId: connection.organizationId, provider: 'github',
+      providerId: String(item.id), owner: item.owner.login, name: item.name, sshUrl: item.ssh_url,
+      defaultBranch: item.default_branch, private: item.private, gitConnectionId: connection.id,
+      ...(upstream ? { upstream } : {}) }));
+    await this.removeLegacyDeployKeys(repository, token);
+    return repository;
   }
 
   async deliverWebhook(event: string, deliveryId: string, raw: Buffer, signature: string | undefined,
