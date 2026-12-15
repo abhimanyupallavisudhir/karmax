@@ -197,6 +197,25 @@ describe('pinned downloads', () => {
     expect(direct).toEqual([]);
   });
 
+  // A Docker build cannot reach the Actions cache: there a release asset is
+  // fetched with the same backoff (wal-g: CI #3437 gave up after curl's own
+  // four tries in 7 s; restic: scripts/fetch-restic.mjs).
+  it('fetches release assets in image builds with backoff, never in one curl', () => {
+    const deploy = path.join(repoRoot, 'deploy');
+    const dockerfiles = fs.readdirSync(deploy).filter((name) => name.endsWith('Dockerfile'));
+    let fetching = 0;
+    for (const name of dockerfiles) {
+      const text = fs.readFileSync(path.join(deploy, name), 'utf8');
+      if (!text.includes('releases/download')) continue;
+      fetching++;
+      expect(text, name).not.toMatch(/\b(curl|wget)\b[^\n]*releases\/download/);
+      expect(text, name).toMatch(/for attempt in 1 2 3 4 5 6 7 8; do/);
+      expect(text, name).toMatch(/gave up after 8 attempts/);
+      expect(text, name).toMatch(/\?attempt=\$attempt/);
+    }
+    expect(fetching).toBeGreaterThanOrEqual(1);
+  });
+
   it('caches each asset under its checksum', () => {
     const steps = parse(fs.readFileSync(path.join(action, 'action.yml'), 'utf8')).runs.steps;
     expect(steps[0].uses).toMatch(/^actions\/cache@[0-9a-f]{40}$/);
@@ -248,5 +267,105 @@ describe('pinned downloads', () => {
       await edge.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// Some AWS-hosted ubuntu-26.04 runners (image 20261207.23.1) boot with a 0-byte
+// ubuntu.sources (actions/runner-images#15501), so apt knows no Ubuntu package:
+// 11 test shards failed "Unable to locate package fonts-unifont" on 2026-12-09
+// and 12-10 (task #1142). The apt-sources action writes it again before any apt
+// step, and apt installs retry after a pause (the image's own zz-retries
+// overrides any Acquire::Retries a workflow writes into apt.conf.d).
+describe('apt sources', () => {
+  const action = path.join(repoRoot, '.github', 'actions', 'apt-sources');
+  const runner = (files: Record<string, string>) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apt-sources-'));
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    }
+    const repair = () => spawnSync(path.join(action, 'repair.sh'), { env: { ...process.env, APT_ROOT: root }, encoding: 'utf8' });
+    const read = (file: string) => fs.existsSync(path.join(root, file)) ? fs.readFileSync(path.join(root, file), 'utf8') : undefined;
+    return { root, repair, read, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  };
+  const osRelease = 'NAME="Ubuntu"\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\nUBUNTU_CODENAME=resolute\n';
+  const configured = 'Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: resolute resolute-updates resolute-backports\nComponents: main universe restricted multiverse\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n';
+  const microsoft = 'Types: deb\nURIs: https://packages.microsoft.com/ubuntu/26.04/prod\nSuites: resolute\nComponents: main\n';
+
+  it('writes an empty ubuntu.sources again from cloud-init\'s template, and drops the Microsoft source', () => {
+    const r = runner({
+      'etc/os-release': osRelease,
+      'etc/apt/sources.list.d/ubuntu.sources': '',
+      'etc/apt/sources.list.d/microsoft-prod.sources': microsoft,
+      'etc/cloud/templates/sources.list.ubuntu.deb822.tmpl': configured,
+      'etc/apt/apt-mirrors.txt': 'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1\n',
+    });
+    try {
+      const run = r.repair();
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain('actions/runner-images#15501');
+      expect(r.read('etc/apt/sources.list.d/ubuntu.sources')).toBe(configured);
+      expect(r.read('etc/apt/sources.list.d/microsoft-prod.sources')).toBeUndefined();
+    } finally { r.done(); }
+  });
+
+  it('writes a stock source through the mirror list when the template is unusable', () => {
+    const r = runner({
+      'etc/os-release': osRelease,
+      'etc/apt/sources.list.d/ubuntu.sources': '',
+      'etc/cloud/templates/sources.list.ubuntu.deb822.tmpl': '## template:jinja\nTypes: deb\nURIs: {{mirror}}\n',
+      'etc/apt/apt-mirrors.txt': 'http://us-east-1.ec2.archive.ubuntu.com/ubuntu/\tpriority:1\n',
+    });
+    try {
+      expect(r.repair().status).toBe(0);
+      const written = r.read('etc/apt/sources.list.d/ubuntu.sources')!;
+      expect(written).toContain('URIs: mirror+file:/etc/apt/apt-mirrors.txt');
+      expect(written).toContain('Suites: resolute resolute-updates resolute-backports resolute-security');
+      expect(written).toContain('Components: main universe restricted multiverse');
+    } finally { r.done(); }
+  });
+
+  it('leaves a healthy runner\'s Ubuntu sources alone', () => {
+    const r = runner({ 'etc/os-release': osRelease, 'etc/apt/sources.list.d/ubuntu.sources': configured });
+    try {
+      const run = r.repair();
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('');
+      expect(r.read('etc/apt/sources.list.d/ubuntu.sources')).toBe(configured);
+    } finally { r.done(); }
+  });
+
+  it('runs a failed apt install again, and gives up with its exit code', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apt-retry-'));
+    const count = path.join(dir, 'count');
+    const flaky = (failures: number) => spawnSync(path.join(action, 'retry.sh'),
+      ['bash', '-c', `n=$(($(cat ${count} 2>/dev/null || echo 0) + 1)); echo $n > ${count}; [ $n -gt ${failures} ] || exit 100`],
+      { env: { ...process.env, APT_RETRY_DELAYS: '0 0' }, encoding: 'utf8' });
+    try {
+      expect(flaky(2).status).toBe(0);
+      expect(fs.readFileSync(count, 'utf8').trim()).toBe('3');
+      fs.rmSync(count);
+      expect(flaky(5).status).toBe(100);
+      expect(fs.readFileSync(count, 'utf8').trim()).toBe('3');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('repairs the sources before every apt step, and every apt install retries', () => {
+    let checked = 0;
+    for (const file of fs.readdirSync(path.join(repoRoot, '.github', 'workflows')).filter((name) => /\.ya?ml$/.test(name))) {
+      const workflow = parse(fs.readFileSync(path.join(repoRoot, '.github', 'workflows', file), 'utf8'));
+      for (const [name, job] of Object.entries<any>(workflow.jobs)) {
+        const steps: Array<{ uses?: string; run?: string }> = job.steps ?? [];
+        const repaired = steps.findIndex((step) => step.uses === './.github/actions/apt-sources');
+        steps.forEach((step, index) => {
+          if (!/apt-get (update|install)|playwright install(-deps| --with-deps)/.test(step.run ?? '')) return;
+          expect(repaired, `${file} ${name}: ${step.run}`).toBeGreaterThanOrEqual(0);
+          expect(index, `${file} ${name}: ${step.run}`).toBeGreaterThan(repaired);
+          expect(step.run, `${file} ${name}`).toContain('.github/actions/apt-sources/retry.sh');
+          checked++;
+        });
+      }
+    }
+    expect(checked).toBeGreaterThanOrEqual(4);
   });
 });
