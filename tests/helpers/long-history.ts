@@ -43,7 +43,7 @@ export function longTaskStubs({ replyBytes = 2_000, worldRepos = 3 } = {}) {
     prepareAgentTurn: async () => ({ accountPool: 0 }), accountPoolSize: async () => 0,
     agentUsesHostCapacity: async () => false,
     runAgentTurn: async () => ({ output: prose(`Reply ${turns++}`, replyBytes), providerCompleted: true }),
-    pendingServiceConnections: async () => 0, buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
+    pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null, buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
     suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},
     pendingResourceCandidates: async () => 0, unsavedResourceCandidates: async () => [],
   };

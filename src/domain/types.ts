@@ -2286,12 +2286,14 @@ export interface TaskView {
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
      * `merge` an authority the task lacks; `ci` a CI failure landing could
-     * not settle by itself (Retry CI is Confirm, or send it to the agent).
+     * not settle by itself (Retry CI is Confirm, or send it to the agent);
+     * `request` a request listed under Needs you by itself (turning on a
+     * person's browsing relay), which its wait does not list again.
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | 'request' | AccountWaitReason;
     /** `github`: the task repairing the failure this wait is about. */
     repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
