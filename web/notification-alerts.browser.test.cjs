@@ -32,7 +32,7 @@ const code = [
   ...['urgencyRank', 'inboxUnreadCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals',
     'announceInbox', 'inboxTitle', 'showVisualNotification', 'showSystemNotification', 'syncNotificationAlerts', 'updateBell',
     'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'inboxState'].map(fn),
-  'function refreshForMeCounts() {}', 'function syncDocumentTitle() {}', 'function readAsksOnScreen() {}', 'function refreshListQuietly() {}',
+  'function refreshForMeCounts() {}', 'function syncDocumentTitle() {}', 'function readAsksOnScreen() {}', 'async function checkMissedAlert() {}', 'function refreshListQuietly() {}',
 ].join('\n');
 
 (async () => {

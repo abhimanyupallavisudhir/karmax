@@ -463,3 +463,61 @@ it('turns push on for this device from the notification settings, asking permiss
     await plain.context.close();
   }
 }, 120_000);
+
+// #1456: an agent asked its owner critically and nothing rang (no device had
+// push on). The next time they open tavya, one banner says so, with push on
+// this device a tap away; dismissed or acted on, it does not come back.
+it('tells the person, once, that an urgent ask could not alert them, with push here one tap away', async () => {
+  const { user, organization } = await g.owner({ name: 'Abe', email: 'abe@example.test', password: PASSWORD, organization: 'Alerts' });
+  const project = (await g.store.listProjects()).find((entry) => entry.organizationId === organization.id)
+    ?? await g.store.createProject('Store listing', {}, organization.id);
+  const ask = async (title: string) => {
+    const task = await g.store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: title }, createdBy: { kind: 'user', userId: user.id } });
+    await g.store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Open g.co/verify on your phone now', urgency: 'critical' } });
+    return task;
+  };
+  const first = await ask('Publish the browser extension');
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.85', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: false, push: true });
+  try {
+    await signIn(context, g.url, 'abe@example.test', PASSWORD);
+    const banner = page.locator('#alert-banner');
+    await step('the banner names the ask, and offers push here', async () => {
+      await page.goto(`${g.url}/`);
+      await banner.waitFor();
+      expect(await banner.innerText()).toMatch(/asked you urgently, and nothing could alert you: no device of yours has push on\./);
+      expect(await banner.locator('a').first().getAttribute('href')).toContain(String((await g.store.getTask(first.id))?.num ?? ''));
+      await shot(page, 'urgent-ask-not-alerted', '#alert-banner');
+    });
+    await step('Turn on push here registers this device, and the banner goes', async () => {
+      await banner.getByRole('button', { name: 'Turn on push here' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
+      await expect.poll(() => banner.count()).toBe(0);
+      expect(await g.store.missedAlert(user.id, organization.id)).toBeUndefined();
+    });
+    await step('with a device, a new critical ask pushes and shows no banner', async () => {
+      await ask('Verify the store account');
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(500);
+      expect(await banner.count()).toBe(0);
+    });
+    await step('without one again, the next miss shows it again; dismissed, it stays gone', async () => {
+      for (const device of await g.store.listPushSubscriptions(user.id)) await g.store.deletePushSubscription(user.id, device.id);
+      await ask('Pay the registration fee');
+      await page.reload();
+      await banner.waitFor();
+      await banner.getByRole('button', { name: 'Dismiss' }).click();
+      await expect.poll(() => g.store.missedAlert(user.id, organization.id)).toBeUndefined();
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(500);
+      expect(await banner.count()).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});

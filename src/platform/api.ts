@@ -64,6 +64,7 @@ import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSo
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
+import { reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
@@ -7663,8 +7664,8 @@ export class KarmaxApi {
       const audience = args.audience;
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
         ...(args.urgency ? { urgency: args.urgency } : {}) });
-      return { ...(task.lastView as TaskView), asked: posted.notified,
-        note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.` } as TaskView;
+      return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
+        note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
     // A task agent escalates its own task's requests, and those its sub-tasks
     // routed to it (it is their default audience).
@@ -7748,6 +7749,9 @@ export class KarmaxApi {
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
+    const people = audience.filter((selector) => !selector.startsWith('avatar:'));
+    const reach = people.length ? await this.alertReaches(task, people, event.payload.urgency) : undefined;
+    if (reach) held = { ...held, reached: reach.reached, ...(reach.note ? { note: reach.note } : {}) } as TaskView;
     // After the escalation, so its approvals are the people's ask (one actionable row per task).
     if (passing?.count) await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
     if (task.parentTaskId && caller.taskId === taskId) await this.noteInParent(task, audience, detail);
@@ -11422,7 +11426,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
     onBehalfOf?: string;
-  }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink }> {
+  }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink; reached?: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'message_agent', { projectId: task.projectId, taskId }));
@@ -11522,14 +11526,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (avatars.length) await this.dispatchAvatarResponders(token, task, avatars, text, speakerKey ?? MAIN_AGENT);
     // Speaking in a task answers whatever mentioned you there.
     if (userId) (await this.deps.store.dischargeMentions(taskId, userId));
-    return { ...(message ? { message } : {}), notified: people };
+    const reach = humans.length ? await this.alertReaches(task, humans, normalizeUrgency(input.urgency, DEFAULT_URGENCY.mentioned)) : undefined;
+    return { ...(message ? { message } : {}), notified: people, ...reach };
+  }
+
+  /** Who an ask reaches, and through what: one line per person ("Ada: push to
+   * 2 devices", "…nothing can alert them…"), and a note when nobody can be
+   * interrupted (wiki features/push-and-voice § Who an ask can alert). */
+  private async alertReaches(task: TaskRecord, selectors: string[], urgency: Urgency): Promise<{ reached: string[]; note?: string }> {
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
+    if (!organizationId) return { reached: [] };
+    const users = (await this.deps.store.humanAudience(task.id, selectors));
+    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency)));
+    const note = unreachableNote(reaches);
+    return { reached: reaches.map(reachLine), ...(note ? { note } : {}) };
   }
 
   /** `notify`: a task's agent tells or calls people and agents without ending
    * its turn — people are notified now, agents are called when it ends.
    * `agents` calls new agents in (each the next `agent-N`, called after `to`);
    * the returned message's `to` names the keys they were given. */
-  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[] }> {
+  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
     const caller = (await this.require(token, 'notify'));
     if (!caller.taskId || caller.taskId === '*') throw new ValidationError('notify is for a task agent; use POST /api/tasks/:id/messages');
     assertMessageForms(String(args.message ?? ''));

@@ -6516,7 +6516,9 @@ async function loadInbox(changed) {
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it.
   readAsksOnScreen();
-  announceInbox(inboxArrivals(seen, S.inbox));
+  const arrivals = inboxArrivals(seen, S.inbox);
+  announceInbox(arrivals);
+  checkMissedAlert(arrivals).catch(() => {});
   updateBell();
   // Nobody looking: the sidebar and the list are read when they are (automatic).
   refreshForMeCounts();
@@ -7602,6 +7604,51 @@ function wireVerificationBanner() {
   $('#verify-dismiss')?.addEventListener('click', () => { S.verifyBannerDismissed = true; $('#verify-banner')?.remove(); });
 }
 
+// ── an urgent ask nothing could ring ───────────────────────────────────────
+// The first high or critical ask that could not alert the person (no device
+// with push on, no email): a one-time banner with push on this device one tap
+// away (wiki features/push-and-voice § Who an ask can alert). The server keeps
+// it until they dismiss it or a device of theirs gets push.
+let missedAlertDue = true;
+async function checkMissedAlert(arrivals = []) {
+  if (arrivals.some((item) => item.urgency === 'high' || item.urgency === 'critical')) missedAlertDue = true;
+  if (!missedAlertDue || $('#alert-banner') || !$('#app .body') || !S.organizations?.length) return;
+  missedAlertDue = false;
+  for (const organization of S.organizations || []) {
+    const answer = await api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(organization.id)}`).catch(() => null);
+    if (answer?.missed && !$('#alert-banner')) return showMissedAlert(answer.missed);
+  }
+}
+function missedAlertHtml(missed) {
+  const route = inboxItemRoute(missed);
+  const ask = missed.task?.num ? `#${missed.task.num}` : 'An agent';
+  const what = route ? `<a data-spa href="${esc(route)}">${esc(ask)}</a>` : esc(ask);
+  const here = pushSupported();
+  return `<div class="verify-banner alert-banner" id="alert-banner" role="status">
+    <span>${what} asked you urgently, and nothing could alert you: no device of yours has push on.</span>
+    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Urgent asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>` : ''}
+    <a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>
+    <button class="verify-dismiss" id="alert-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
+  </div>`;
+}
+function showMissedAlert(missed) {
+  const body = $('#app .body');
+  if (!body || $('#alert-banner')) return;
+  body.insertAdjacentHTML('beforebegin', missedAlertHtml(missed));
+  const close = () => $('#alert-banner')?.remove();
+  $('#alert-settings')?.addEventListener('click', close);
+  $('#alert-dismiss')?.addEventListener('click', () => {
+    close();
+    api(`/api/inbox/unalerted?organizationId=${encodeURIComponent(missed.organizationId)}`, { method: 'DELETE' }).catch(() => {});
+  });
+  const button = $('#alert-push-here');
+  button?.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await enablePush(); close(); toast('Push is on for this device.'); }
+    catch (error) { toast(error.message, true); button.disabled = false; }
+  });
+}
+
 // Mirrors BRAND_ICONS in src/domain/brand.ts — each id is a directory under web/brand/.
 const BRAND_ICON_CHOICES = [
   { id: 'diamond', label: 'Diamond' },
@@ -7911,6 +7958,7 @@ function renderShell() {
   $('#rail-help').addEventListener('click', openHelp);
   $('#key-echo').addEventListener('animationend', () => echoKeys('')); // faded out
   wireVerificationBanner();
+  checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
     $('#rail')?.classList.remove('mobile-open');
     $('#rail-scrim')?.classList.remove('visible');

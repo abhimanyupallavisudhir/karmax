@@ -155,6 +155,7 @@ test('the inbox changing re-reads the list on screen, and reads what arrived abo
     api: async () => response, urgencyRank: () => 1, inboxArrivals: (seen, items) => (seen ? items.filter((item) => item.unread && !seen.has(item.id)) : []),
     announceInbox: (items) => calls.push(`announce ${items.map((item) => item.id).join(',')}`), updateBell: () => {}, refreshForMeCounts: () => {},
     scheduleHomeRefresh: () => calls.push('bell page'), refreshListQuietly: () => calls.push('list'),
+    checkMissedAlert: async () => {},
     readAsksOnScreen: () => { calls.push('read on screen'); if (ctx.S.selected) for (const item of ctx.S.inbox) if (item.taskId === ctx.S.selected) item.unread = false; } });
   vm.runInContext(`${fn('loadInbox')}\n${fn('inboxState')}`, ctx);
   await ctx.loadInbox();
