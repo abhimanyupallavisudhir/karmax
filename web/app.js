@@ -24700,7 +24700,7 @@ function insightComputeTile(data, tile) {
   if (!c || !(c.totals.activeSeconds || c.totals.diskGbHours || c.previous.activeSeconds || c.credit)) return '';
   const time = insDuration(c.totals.activeSeconds * 1000);
   if (!c.money) return tile('Compute', 'Time machines ran for your tasks', time, insDelta(c.totals.activeSeconds, c.previous.activeSeconds, data.days));
-  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed compute is charged to your credit at ${c.multiplier}× list.`,
+  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed computers are charged to your credit at ${c.multiplier}× list.`,
     insMoney(c.totals.listMicros), insDelta(c.totals.listMicros, c.previous.listMicros, data.days),
     c.totals.chargedMicros ? `${insMoney(c.totals.chargedMicros)} charged` : `${time} machine`);
 }
@@ -24991,7 +24991,7 @@ function insightComputeHtml(data) {
   return `<section class="card ins-card ins-compute"><div class="ins-card-h"><span>Compute</span>${seg}</div>
     <table class="ins-table"><thead><tr><th><span class="sr-only">${esc(by)}</span></th><th class="num ins-time-col" title="Time machines ran">Machine</th>
       ${c.money ? '<th class="num" title="What the provider bills, at its list price">List</th>' : ''}
-      ${charged ? `<th class="num" title="Charged to your compute credit: managed compute at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
+      ${charged ? `<th class="num" title="Charged to your credit: managed computers at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
     <tbody>${body}</tbody></table></section>`;
 }
 
@@ -25143,7 +25143,7 @@ function insightCreditHtml(data) {
       axis: [[0, date(0)], [days - 1, date(days - 1)]],
       tip: (i) => `<div class="ins-tip-h">${esc(date(i))}</div>${i <= today ? insTipRow('Charged so far', insMoney(spent[i]), 'var(--accent)')
         : insTipRow('At this pace', insMoney(projection[i]), 'var(--accent)')}${insTipRow('Credit', insMoney(total))}` })}
-    <div class="ins-foot" title="Managed compute is charged at ${data.compute.multiplier}× the provider's list price; your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
+    <div class="ins-foot" title="Managed computers are charged at ${data.compute.multiplier}× the provider's list price; models, images, speech and apps at cost plus fees. Your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
 }
 
 // Where provider "Any" put this organization's computers, and why.
@@ -38076,7 +38076,7 @@ function openModelGatewayDialog(gateway, onSaved) {
       <label class="form-row"><span>API key</span><input class="gateway-key" type="password" autocomplete="off" placeholder="${gateway?.keyConfigured ? 'Saved · leave blank to keep' : 'Key the gateway accepts'}"></label>
       <label class="form-row"><span>Models ${policyTip('As Claude Code or Codex names them, comma-separated')}</span>
         <input class="gateway-models" value="${esc((gateway?.models || []).join(', '))}" placeholder="claude-opus-5-5, claude-haiku-5-5, gpt-6.1-sol"></label>
-      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price; organizations pay this × their compute markup')}</span>
+      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price: what this gateway costs you. Organizations pay it plus payment fees')}</span>
         <input class="gateway-price" type="number" min="0.01" max="100" step="0.01" value="${esc(String(gateway?.priceMultiplier ?? 1))}"></label>
       <label class="switch"><input class="toggle gateway-enabled" type="checkbox" ${gateway?.enabled ? 'checked' : ''}>Offer to organizations</label></div>
     <div class="modal-actions">${gateway ? '<button class="btn danger gateway-delete" type="button">Delete</button>' : ''}<span class="label-row-fill"></span><button class="btn gateway-cancel" type="button">Cancel</button><button class="btn primary gateway-save" type="button">Save</button></div></div>`;
@@ -38630,7 +38630,7 @@ function planBillingMarkup(e, state) {
       <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
     ${giftRows}
-    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
+    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge for this organization's computers. Models and what agents buy stay at cost plus fees, or this if lower. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
@@ -41080,7 +41080,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour), and for the AI models agents use through ${esc(siteName())} and what they buy through it (images, video, speech, apps), at what ${esc(siteName())} pays for them plus payment fees. The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
