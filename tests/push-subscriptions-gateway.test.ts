@@ -135,6 +135,34 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { pushUrgencies: { urgent: true } })).status).toBe(400);
   });
 
+  // #1456: a critical ask that could ring nothing is told to the person once,
+  // until they dismiss it or a device of theirs gets push.
+  it('tells a person once that an urgent ask could not alert them', async () => {
+    const org = (await store.listOrganizations('alice'))[0]!;
+    const route = `/api/inbox/unalerted?organizationId=${org.id}`;
+    // Carol has no device (Bob has one from above).
+    await store.setOrganizationMembership(org.id, 'carol', 'member');
+    tokenFor.carol = await personToken('carol', org.id);
+    expect(routeCapability('GET', '/api/inbox/unalerted')).toBe('inbox:read');
+    expect(routeCapability('DELETE', '/api/inbox/unalerted')).toBe('inbox:write');
+    expect(await call('carol', 'GET', route)).toEqual({ status: 200, body: { missed: null } });
+    expect((await call('bob', 'GET', route)).body).toEqual({ missed: null });
+    const project = await store.createProject('Alerts', {}, org.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Verify the phone', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'carol' } });
+    await store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Open the link now', urgency: 'critical' } });
+    const shown = await call('carol', 'GET', route);
+    expect(shown.body.missed).toMatchObject({ urgency: 'critical', taskId: task.id, organizationId: org.id,
+      task: { id: task.id, title: 'Verify the phone' } });
+    // Only theirs, and only a person's.
+    expect((await call('alice', 'GET', route)).body).toEqual({ missed: null });
+    expect((await call('robot', 'GET', route)).status).toBe(403);
+    expect(await call('carol', 'DELETE', route)).toEqual({ status: 200, body: { missed: null } });
+    expect((await call('carol', 'GET', route)).body).toEqual({ missed: null });
+    expect(PLATFORM_API_CATALOG.identityRequirements.humanSubject).toContain('GET|DELETE /api/inbox/unalerted');
+  });
+
   it('registers a phone app only once the installation has a Firebase key, and never reads its token back', async () => {
     const meta = async () => ((await (await fetch(`${base}/api/meta`)).json()) as { nativePush?: boolean }).nativePush;
     const phone = { kind: 'fcm', token: 'f'.repeat(40) + ':APA91b-alice', platform: 'android', label: 'tavya on Android' };

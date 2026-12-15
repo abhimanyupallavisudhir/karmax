@@ -5305,6 +5305,22 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
       }
+      // The first urgent ask that could not interrupt this person, while still
+      // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
+      if (p === '/api/inbox/unalerted') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
+        if (method === 'GET') {
+          const missed = await store.missedAlert(subject.userId, requestedScope.organizationId);
+          const task = missed && (await store.taskHeaders([missed.taskId])).get(missed.taskId);
+          return this.json(res, 200, { missed: missed ? { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId,
+            taskId: missed.taskId, ...(task ? { task } : {}) } : null });
+        }
+        if (method === 'DELETE') {
+          await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
+          return this.json(res, 200, { missed: null });
+        }
+      }
       if (p === '/api/inbox/preferences') {
         const subject = requireHumanSubject(callerIdentity);
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });

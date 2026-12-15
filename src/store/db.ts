@@ -28,6 +28,7 @@ import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { alerts, missedAlertKey, missedAlertPrefix, readMissedAlert, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
@@ -457,6 +458,9 @@ export class Store {
    db!: SqlDatabase;
    hosted!: boolean;
   private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
+  /** The channels this installation delivers (main.ts: the dispatcher's adapters).
+   * Unset (tests, scripts): every channel a person turned on is taken to deliver. */
+  deliveryChannels?: ReadonlySet<DeliveryChannel>;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
@@ -6611,13 +6615,62 @@ export class Store {
     at: number, options: { email?: boolean; delayMs?: number } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
-    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email)) channels.push('email');
-    if (preferences.slack) channels.push('slack');
+    // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
+    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
+    if (preferences.slack && this.delivers('slack')) channels.push('slack');
     if ((preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency])
       && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
     for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
       (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
       .run(newId('delivery'), inboxId, channel, at + (options.delayMs ?? 0), at));
+    // A level the person wants to be interrupted for, and nothing that can: kept
+    // (the first time) for the console's one-time tip (GET /api/inbox/unalerted).
+    // Not for a notice that emails by itself (it may well have reached them).
+    const interrupts = channels.some((channel) => channel === 'push' || (channel !== 'browser' && this.delivers(channel)));
+    if (options.email !== false && (preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency]) && !interrupts) {
+      const row = (await this.db.prepare('SELECT taskId FROM inbox WHERE id=?').get(inboxId)) as { taskId?: string } | undefined;
+      const missed: MissedAlert = { at, urgency, organizationId: preferences.organizationId, inboxId, taskId: String(row?.taskId ?? '') };
+      (await this.db.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)')
+        .run(missedAlertKey(preferences.organizationId, userId), JSON.stringify(missed)));
+    }
+  }
+
+  /** Deliver an inbox row again, at `urgency`: it asks anew or louder. What is
+   * still pending or being sent stays (one per channel); what went out goes again. */
+  private async redeliver(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency, at: number): Promise<void> {
+    (await this.db.prepare("DELETE FROM delivery_outbox WHERE inboxId=? AND state NOT IN ('pending', 'sending')").run(inboxId));
+    (await this.queueDeliveries(inboxId, userId, preferences, urgency, at));
+  }
+
+  private delivers(channel: DeliveryChannel): boolean {
+    return !this.deliveryChannels || this.deliveryChannels.has(channel);
+  }
+
+  /** What can interrupt a person for an ask at `urgency` in an organization,
+   * now: the devices it would be pushed to, and email (wiki features/push-and-voice). */
+  async alertReach(userId: string, organizationId: string, urgency: Urgency): Promise<AlertReach> {
+    const preferences = (await this.getDeliveryPreferences(userId, organizationId));
+    const wanted = preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency];
+    const devices = this.delivers('push') ? Number(((await this.db.prepare('SELECT COUNT(*) n FROM push_subscriptions WHERE userId=?')
+      .get(userId)) as { n?: number | string } | undefined)?.n ?? 0) : 0;
+    const name = (await this.userDisplayName(userId));
+    return { userId, ...(name ? { name } : {}), urgency, wanted, devices, pushDevices: wanted ? devices : 0,
+      email: this.delivers('email') && !!(preferences.emailUrgencies?.[urgency] ?? preferences.email) };
+  }
+
+  /** The first urgent ask that could not interrupt this person, while it still
+   * could not (nothing reaches them at its level now) and they have not dismissed it. */
+  async missedAlert(userId: string, organizationId: string): Promise<MissedAlert | undefined> {
+    const missed = readMissedAlert((await this.kvGet(missedAlertKey(organizationId, userId))));
+    if (!missed || missed.seenAt) return undefined;
+    return alerts((await this.alertReach(userId, organizationId, missed.urgency))) ? undefined : missed;
+  }
+
+  /** The person has seen the tip: it is not shown again until a device of theirs gets push and loses it. */
+  async dismissMissedAlert(userId: string, organizationId: string, now = Date.now()): Promise<void> {
+    const key = missedAlertKey(organizationId, userId);
+    const missed = readMissedAlert((await this.kvGet(key)));
+    if (missed && !missed.seenAt) (await this.kvSet(key, JSON.stringify({ ...missed, seenAt: now })));
   }
 
   /** Subscribe a device to a person's pushes. An endpoint (a browser), an
@@ -6644,6 +6697,8 @@ export class Store {
       }
       if (existing) (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(existing.id));
       const id = newId('push');
+      // A device that can ring them: should every device go, the next ask nothing can ring is worth a tip again.
+      (await this.kvDeletePrefix(missedAlertPrefix(userId)));
       (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform));
       return (await this.pushSubscription(id))!;
@@ -7015,13 +7070,17 @@ export class Store {
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
-      const existing = (await this.db.prepare('SELECT id FROM inbox WHERE userId=? AND taskId=? AND kind=?')
-        .get(userId, task.id, kind)) as any;
+      const existing = (await this.db.prepare('SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND kind=?')
+        .get(userId, task.id, kind)) as { id: string; urgency: number | string } | undefined;
+      const louder = (row: { urgency: number | string }) => !!requested && urgencyRank(requested) > Number(row.urgency);
       if (existing && kind === 'mentioned') {
         // Another message to them: unread again, still an ask if either was, and
         // new — it arrives now, so For me and the bell put it with today's.
         (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=CASE WHEN ?=1 THEN 1 ELSE actionable END, unread=1, readAt=NULL, createdAt=?${requested ? ', urgency=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ev.ts, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // …and a new notification: an ask said again alerts again (#1456 asked twice).
+        if (actionable) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts));
         continue;
       }
       if (existing) {
@@ -7029,12 +7088,24 @@ export class Store {
         // and read state alone: a repeat is not a new notification.
         (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // Unless it got louder: an escalation's urgency comes on `task.escalated`,
+        // after the lifecycle tick that listed it at the kind's default (normal,
+        // which pushes nothing by default), so a critical escalate_to_human rang no device (#1456).
+        if (actionable && louder(existing)) (await this.redeliver(existing.id, userId, preferences, requested!, ev.ts));
         continue;
       }
       if (kind === 'mentioned') {
         // A mention never displaces a stronger ask on the same task: the person is
-        // already asked to look at it.
-        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, task.id))) continue;
+        // already asked to look at it. A louder mention raises that ask instead.
+        const stronger = (await this.db.prepare("SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'")
+          .get(userId, task.id)) as { id: string; urgency: number | string } | undefined;
+        if (stronger) {
+          if (actionable && louder(stronger)) {
+            (await this.db.prepare('UPDATE inbox SET urgency=?, unread=1, readAt=NULL WHERE id=?').run(urgencyRank(requested!), stronger.id));
+            (await this.redeliver(stronger.id, userId, preferences, requested!, ev.ts));
+          }
+          continue;
+        }
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
       } else if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned')", [userId, task.id]));
