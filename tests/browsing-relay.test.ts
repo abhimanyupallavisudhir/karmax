@@ -7,7 +7,7 @@ import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { destinationAddresses, isPublicAddress, Mux, parseLanAllow, Throttle, encodeFrame, decodeFrame, FRAME, normalizeCaps, WINDOW } from '../src/relay/tunnel.mjs';
 import { siteOf } from '../src/relay/world-proxy.mjs';
-import { chooseRelay, pickComputer, relayBackText, relayDropText, relayStatusText, relaySwitchText, type RelayComputer } from '../src/domain/browsing-relay.js';
+import { chooseRelay, pickComputer, relayBackText, sameNetwork, relayDropText, relayStatusText, relaySwitchText, type RelayComputer } from '../src/domain/browsing-relay.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
 
 describe('which addresses a relay reaches', () => {
@@ -261,6 +261,32 @@ describe('which of a person’s computers carries a task (standby relays, #1481)
     expect(chooseRelay({ person: 'ada', candidates: [own, bobs], boundOwner: 'ada' })).toEqual({ owner: 'ada', via: 'own', others: ['bob'] });
     // An approval the agent asked for is its own choice, not a failover.
     expect(chooseRelay({ person: 'ada', candidates: [own, bobs], boundOwner: 'ada', grantedOwner: 'bob' })).toMatchObject({ owner: 'bob', via: 'granted' });
+  });
+
+  it('one network: IPv4 exactly, a mapped IPv4 as its plain form, IPv6 by its /64 (privacy addresses differ per machine and rotate)', () => {
+    expect(sameNetwork('198.51.100.7', '198.51.100.7')).toBe(true);
+    expect(sameNetwork('198.51.100.7', '198.51.100.8')).toBe(false);
+    expect(sameNetwork('::ffff:198.51.100.7', '198.51.100.7')).toBe(true);
+    expect(sameNetwork('::FFFF:198.51.100.7', '0:0:0:0:0:ffff:c633:6407')).toBe(true);
+    expect(sameNetwork('::ffff:198.51.100.7', '198.51.100.8')).toBe(false);
+    // Two machines on one home network: one /64, different interface ids.
+    expect(sameNetwork('2001:db8:1:2:a1b2:c3ff:fe4d:5e6f', '2001:db8:1:2::5')).toBe(true);
+    expect(sameNetwork('2001:0db8:0001:0002::1', '[2001:db8:1:2:ffff::9%eth0]')).toBe(true);
+    // Another /64 is another place, even under the same /48.
+    expect(sameNetwork('2001:db8:1:2::5', '2001:db8:1:3::5')).toBe(false);
+    expect(sameNetwork('2001:db8:1:2::5', '198.51.100.7')).toBe(false);
+    // An address tavya could not read compares as it is.
+    expect(sameNetwork('', '')).toBe(true);
+    expect(sameNetwork('unknown', '198.51.100.7')).toBe(false);
+  });
+
+  it('the choice compares networks: the installed relay beside the laptop on IPv6, a same-/64 standby first', () => {
+    const laptop6: RelayComputer = { id: 'laptop', service: false, ip: '2001:db8:1:2:a1b2:c3ff:fe4d:5e6f', since: 300 };
+    const server6: RelayComputer = { id: 'server', service: true, ip: '2001:db8:1:2::5', since: 100 };
+    const cafe6: RelayComputer = { id: 'cafe', service: false, ip: '2001:db8:9:9::1', since: 50 };
+    expect(pickComputer([laptop6, server6])?.id).toBe('server');
+    expect(pickComputer([cafe6, server6], { relay: 'gone', ip: '2001:db8:1:2:dead::1' })?.id).toBe('server');
+    expect(pickComputer([cafe6, laptop6], { relay: 'gone', ip: '::ffff:198.51.100.7' })?.id).toBe('laptop');
   });
 
   it('what agents are told', () => {

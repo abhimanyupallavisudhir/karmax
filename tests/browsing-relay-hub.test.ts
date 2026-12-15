@@ -92,7 +92,7 @@ function relay(url: string, user: string, extra: Partial<Parameters<typeof start
   const events: any[] = [];
   const { from: localAddress = '127.0.0.2', ip, ...rest } = extra;
   extra = rest;
-  const handle = startRelay({ url: `${url.replace('http', 'ws')}/ws/relay?user=${user}${ip ? `&ip=${ip}` : ''}`, headers: async () => ({}), label: `${user}’s laptop`,
+  const handle = startRelay({ url: `${url.replace('http', 'ws')}/ws/relay?user=${user}${ip ? `&ip=${encodeURIComponent(ip)}` : ''}`, headers: async () => ({}), label: `${user}’s laptop`,
     lan: ports.map((port) => `${SITE}:${port}`), lookup, connect: (address, port) => net.connect({ host: address, port, localAddress }),
     onEvent: (event) => events.push(event), ...extra });
   cleanup.push(() => handle.stop());
@@ -339,24 +339,45 @@ describe('browsing through a person’s computer', () => {
     expect(told).toHaveLength(1);
   });
 
-  it('a switch on the same public address is silent: one log line, no notice', async () => {
+  it.each([
+    ['the same IPv4 address', '198.51.100.7', '198.51.100.7'],
+    ['one home network’s /64 (privacy addresses differ per machine)', '2001:db8:1:2:a1b2:c3ff:fe4d:5e6f', '2001:db8:1:2::5'],
+    ['an IPv4-mapped address and its plain form', '::ffff:198.51.100.7', '198.51.100.7'],
+  ])('a switch on the same network is silent: one log line, no notice — %s', async (_name, laptopIp, desktopIp) => {
     const store = fakeStore();
     const { url, told, sleep, hub } = await hubServer(store);
     const sitePort = await site();
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     cleanup.push(() => info.mockRestore());
-    const laptop = relay(url, 'ada', { label: 'ThinkPad', ip: '198.51.100.7' });
+    const laptop = relay(url, 'ada', { label: 'ThinkPad', ip: laptopIp });
     await until(() => laptop.handle.status().status === 'online');
     const { port, p } = await proxy(url, 't1', 'always');
     await until(() => p.status().relay.state === 'online');
     expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
-    const desktop = relay(url, 'ada', { label: 'desktop', ip: '198.51.100.7', from: '127.0.0.3' });
+    const desktop = relay(url, 'ada', { label: 'desktop', ip: desktopIp, from: '127.0.0.3' });
     await until(() => desktop.handle.status().status === 'online');
     sleep('ada', 0);
     await until(async () => from(await socksGet(port, SITE, sitePort)) === '127.0.0.3', 3000);
     await hub.settle();
     expect(told).toEqual([]);
-    expect(info.mock.calls.map((c) => String(c[0]))).toContainEqual(expect.stringMatching(/task t1: “ThinkPad” → “desktop” \(same address\)/));
+    expect(info.mock.calls.map((c) => String(c[0]))).toContainEqual(expect.stringMatching(/task t1: “ThinkPad” → “desktop” \(same network\)/));
+  });
+
+  it('a switch to another /64 is a move: the agent is told', async () => {
+    const store = fakeStore();
+    const { url, told, sleep, hub } = await hubServer(store);
+    const sitePort = await site();
+    const laptop = relay(url, 'ada', { label: 'ThinkPad', ip: '2001:db8:1:2::7' });
+    await until(() => laptop.handle.status().status === 'online');
+    const { port, p } = await proxy(url, 't1', 'always');
+    await until(() => p.status().relay.state === 'online');
+    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
+    const office = relay(url, 'ada', { label: 'office', ip: '2001:db8:1:3::7', from: '127.0.0.3' });
+    await until(() => office.handle.status().status === 'online');
+    sleep('ada', 0);
+    await until(async () => from(await socksGet(port, SITE, sitePort)) === '127.0.0.3', 3000);
+    await hub.settle();
+    expect(told).toEqual([expect.objectContaining({ taskId: 't1', text: expect.stringContaining('sites may treat the session as moved') })]);
   });
 
   it('a new session prefers the installed relay on the same network, else the most recently online', async () => {

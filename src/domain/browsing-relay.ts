@@ -104,6 +104,52 @@ export interface RelayComputer {
   label?: string;
 }
 
+/**
+ * Whether two addresses tavya sees relays from are one network, as sites see
+ * it: IPv4 exactly (an IPv4-mapped IPv6 address as its plain form), IPv6 by
+ * its /64. Machines on one home network share the /64 while their privacy
+ * addresses differ and rotate daily. An address it cannot read compares as it is.
+ */
+export function sameNetwork(a: string, b: string): boolean {
+  return networkOf(a) === networkOf(b);
+}
+
+function networkOf(address: string): string {
+  const text = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+  if (isIpv4(text)) return text;
+  const groups = ipv6Groups(text);
+  if (!groups) return address;
+  // ::ffff:a.b.c.d (IPv4-mapped): the IPv4 address itself.
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff)
+    return [groups[6]! >> 8, groups[6]! & 255, groups[7]! >> 8, groups[7]! & 255].join('.');
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`;
+}
+
+function isIpv4(text: string): boolean {
+  const parts = text.split('.');
+  return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+/** An IPv6 address's eight 16-bit groups, or undefined. */
+function ipv6Groups(address: string): number[] | undefined {
+  let text = address;
+  // A dotted IPv4 tail (::ffff:198.51.100.7) is the last two groups.
+  const tail = text.slice(text.lastIndexOf(':') + 1);
+  if (tail.includes('.')) {
+    if (!isIpv4(tail)) return undefined;
+    const [a, b, c, d] = tail.split('.').map(Number) as [number, number, number, number];
+    text = `${text.slice(0, text.length - tail.length)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return undefined;
+  const parse = (part: string) => (part ? part.split(':') : []).map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  const [head, back] = [parse(halves[0]!), halves.length === 2 ? parse(halves[1]!) : []];
+  const missing = 8 - head.length - back.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return undefined;
+  const groups = [...head, ...Array.from({ length: halves.length === 2 ? missing : 0 }, () => 0), ...back];
+  return groups.some((g) => Number.isNaN(g)) ? undefined : groups;
+}
+
 /** Which computer a task's browsing went through last: it stays there while that computer is online. */
 export interface RelayBinding { owner: string; relay: string; ip: string; label?: string; at: number; used: number }
 
@@ -112,16 +158,16 @@ export interface RelayBinding { owner: string; relay: string; ip: string; label?
  * features/browsing-relay § Several computers):
  * 1. sticky: the one it already uses, while it is online — a switch changes
  *    the address sites see, so a computer coming back never takes a session over;
- * 2. that one gone: another on the same public IP, if any (sites see no change);
+ * 2. that one gone: another on the same network (sameNetwork), if any (sites see no change);
  * 3. else (and for a new session) the most recently online, except that an
- *    installed one wins over an interactive one on the same public IP.
+ *    installed one wins over an interactive one on the same network.
  */
 export function pickComputer(online: readonly RelayComputer[], bound?: Pick<RelayBinding, 'relay' | 'ip'>): RelayComputer | undefined {
   if (!online.length) return undefined;
   if (bound) {
     const same = online.find((computer) => computer.id === bound.relay);
     if (same) return same;
-    const sameIp = online.filter((computer) => computer.ip === bound.ip);
+    const sameIp = online.filter((computer) => sameNetwork(computer.ip, bound.ip));
     if (sameIp.length) return preferred(sameIp);
   }
   return preferred(online);
@@ -130,7 +176,7 @@ export function pickComputer(online: readonly RelayComputer[], bound?: Pick<Rela
 function preferred(list: readonly RelayComputer[]): RelayComputer {
   const newest = (items: readonly RelayComputer[]) => items.reduce((a, b) => (b.since > a.since ? b : a));
   const latest = newest(list);
-  const installed = list.filter((computer) => computer.service && computer.ip === latest.ip);
+  const installed = list.filter((computer) => computer.service && sameNetwork(computer.ip, latest.ip));
   return installed.length ? newest(installed) : latest;
 }
 

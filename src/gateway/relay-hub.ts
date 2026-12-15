@@ -26,7 +26,7 @@ import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../re
 import type { Store } from '../store/db.js';
 import type { TokenAuthority } from '../platform/tokens.js';
 import { chooseRelay, pickComputer, relayBackText, relayDropText, relayStatusText, relaySwitchText, type RelayBinding, type RelayCandidate,
-  type RelayComputer, type RelayDropCause, type RelayState } from '../domain/browsing-relay.js';
+  sameNetwork, type RelayComputer, type RelayDropCause, type RelayState } from '../domain/browsing-relay.js';
 import { flushRelayLog, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests, relaySettings, saveRelayBinding,
   saveRelayDrop, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
 
@@ -196,10 +196,10 @@ export class RelayHub {
     const mine = this.relays.get(conn.userId) ?? new Map<string, RelayConn>();
     this.relays.set(conn.userId, mine);
     const wasOnline = mine.size > 0;
-    // The same process reconnecting, or the same relay restarted (same name, address and kind): the newer one wins.
+    // The same process reconnecting, or the same relay restarted (same name, network and kind): the newer one wins.
     // An installed relay and an interactive one on the same machine both stay (the installed one is preferred).
     const previous = [...mine.values()].filter((other) => other.id === conn.id
-      || (other.label === conn.label && other.ip === conn.ip && other.service === conn.service));
+      || (other.label === conn.label && sameNetwork(other.ip, conn.ip) && other.service === conn.service));
     for (const old of previous) {
       mine.delete(old.id);
       old.retired = true;
@@ -210,7 +210,7 @@ export class RelayHub {
       this.sendControl(conn.ws, { type: 'welcome', owner: owner ?? undefined });
     });
     void this.queue(async () => {
-      // The same machine under a new process: its tasks stay with it, unnoticed (same name, same address).
+      // The same machine under a new process: its tasks stay with it, unnoticed (same name, same network).
       for (const old of previous.filter((o) => o.id !== conn.id)) await this.rebindAll(old, conn);
       await this.returned(conn, wasOnline);
     });
@@ -261,7 +261,7 @@ export class RelayHub {
   /**
    * Bind a task's browsing to a computer. Moving from another computer of the
    * same person changes what sites see when its address differs: the agent is
-   * told so; on the same address it is one log line.
+   * told so; on the same network (sameNetwork: the same /64 for IPv6) it is one log line.
    */
   private async bind(taskId: string, prior: RelayBinding | undefined, to: RelayConn): Promise<RelayBinding> {
     const now = this.now();
@@ -276,10 +276,10 @@ export class RelayHub {
     await saveRelayBinding(this.deps.store, taskId, next);
     for (const conn of this.tasks) if (conn.taskId === taskId) conn.binding = next;
     if (prior && prior.owner === to.userId) {
-      if (prior.ip !== to.ip) {
+      if (!sameNetwork(prior.ip, to.ip)) {
         const ownerName = (await this.deps.store.userDisplayName(to.userId)) ?? undefined;
         await this.tell(taskId, relaySwitchText({ ...(ownerName ? { ownerName } : {}), ...(prior.label ? { from: prior.label } : {}), to: to.label, ipChanged: true }), false);
-      } else console.info(`[relay] task ${taskId}: “${prior.label ?? prior.relay}” → “${to.label}” (same address)`);
+      } else console.info(`[relay] task ${taskId}: “${prior.label ?? prior.relay}” → “${to.label}” (same network)`);
     }
     return next;
   }
@@ -349,7 +349,7 @@ export class RelayHub {
       const bound = binding?.owner === conn.userId ? binding : undefined;
       const next = pickComputer(computers, bound);
       const text = relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
-        ipChanged: !!bound && !!next && next.ip !== bound.ip, waited });
+        ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited });
       await this.tell(taskId, text, waited);
     };
     const waiting = new Set<string>();
