@@ -148,16 +148,19 @@ describe('public landing page', () => {
   it('shows what has been built with it, then where other agents stop, each pictured in the visitor\'s look', async () => {
     const ui = await landing();
     const { page } = ui;
-    expect(await page.locator('main h2').allInnerTexts()).toEqual(['Built with tavya.io', 'Where other agents stop', 'How it compares', 'Safe to hand over', 'Questions', 'Hand off the whole project.']);
+    expect(await page.locator('main h2').allInnerTexts()).toEqual(['Built with tavya.io', 'How it compares', 'Where other agents stop', 'Safe to hand over', 'Questions', 'Hand off the whole project.']);
     // The hero's second button goes to the proof, and that section is there to go to (web/site.js landing.explore).
     const explore = page.locator('#landing-explore');
     expect([await explore.innerText(), await explore.getAttribute('href')]).toEqual(['See what’s built with it', '#built-with-tavya']);
     expect(await page.locator('#built-with-tavya h2').innerText()).toBe('Built with tavya.io');
     // Four real things, each with its picture; those that live elsewhere link there.
     const built = page.locator('.lp-built-card');
-    expect(await built.locator('h3').evaluateAll((titles) => titles.map((title: any) => title.textContent.replace(/\s+/g, ' ').trim()))).toEqual(['tavya.io itself ↗', 'Pramāṇa ↗', 'OversightArena ↗', 'This film, Drive & Photos']);
+    expect(await built.locator('h3').evaluateAll((titles) => titles.map((title: any) => title.textContent.replace(/\s+/g, ' ').trim()))).toEqual(['tavya.io itself ↗', 'Pramāṇa ↗', 'This video', 'Drive & Photos']);
     expect(await built.locator('> a').evaluateAll((links) => links.map((link: any) => link.getAttribute('href')))).toEqual([
-      'https://github.com/abhimanyupallavisudhir/karmax', 'https://indike.org/pramana', 'https://github.com/abhimanyupallavisudhir/so-arena']);
+      'https://github.com/abhimanyupallavisudhir/karmax', 'https://indike.org/pramana']);
+    // The same four, in the same order, as the launch film's closing gallery.
+    expect(await built.locator('img').evaluateAll((images) => images.map((img: any) => img.getAttribute('src')))).toEqual(
+      ['tavya', 'pramana', 'video', 'photos'].map((name) => `/media/landing/built-${name}.webp`));
     expect(await built.locator('p').first().innerText()).toMatch(/commits and 1,400\+ tasks/);
     for (const image of await built.locator('img').all()) {
       await image.scrollIntoViewIfNeeded();
@@ -165,10 +168,10 @@ describe('public landing page', () => {
       expect((await image.getAttribute('alt'))!.length).toBeGreaterThan(20);
     }
     // Five capabilities in alternating rows, none of them the old task steps or the bare autonomy switch.
-    expect(await page.locator('.lp-cap .lp-kicker').allInnerTexts()).toEqual(['Cross-model teams', 'Real-world agency', 'Beyond Git', 'Shared memory & autonomy', 'Teams']);
-    expect(await page.locator('.lp-cap h3').allInnerTexts()).toEqual(['Every model in one thread — checking each other’s work.',
-      'Real logins, a mailbox, your browser, and a budgeted card.', 'Like Google Drive — except agents run straight on it.',
-      'Agents that coordinate, remember, and run on autopilot.', 'Built for teams. One permission model for people and agents.']);
+    expect(await page.locator('.lp-cap .lp-kicker').allInnerTexts()).toEqual(['Real-world agency', 'Beyond Git', 'Shared memory & autonomy', 'Cross-model teams', 'Teams']);
+    expect(await page.locator('.lp-cap h3').allInnerTexts()).toEqual(['Real logins, a mailbox, your browser, and a budgeted card.',
+      'Like Google Drive — except agents run straight on it.', 'Agents that coordinate, remember, and run on autopilot.',
+      'Every model in one thread — checking each other’s work.', 'Built for teams. One permission model for people and agents.']);
     const sides = await page.locator('.lp-cap').evaluateAll((rows) => rows.map((row: any) => row.querySelector('.lp-cap-text').getBoundingClientRect().left < row.querySelector('.lp-figure').getBoundingClientRect().left));
     expect(sides).toEqual([true, false, true, false, true]);
     // Each automation says when it runs: an event, another task, a schedule.
@@ -224,8 +227,8 @@ describe('public landing page', () => {
     expect(await page.locator('.lp-quote').count()).toBe(0);
     expect(await page.locator('.landing-page').innerText()).not.toContain('no one has a moat');
     expect(await page.locator('.landing-page').innerText()).not.toContain('addictive toy');
-    const order = await page.evaluate(() => [...document.querySelectorAll('.lp-built, .lp-caps, .lp-compare, .lp-trust, .lp-answers, .lp-end')].map((el) => el.className.split(' ')[0]));
-    expect(order).toEqual(['lp-built', 'lp-caps', 'lp-compare', 'lp-trust', 'lp-answers', 'lp-end']);
+    const order = await page.evaluate(() => [...document.querySelectorAll('.lp-built, .lp-compare, .lp-caps, .lp-trust, .lp-answers, .lp-end')].map((el) => el.className.split(' ')[0]));
+    expect(order).toEqual(['lp-built', 'lp-compare', 'lp-caps', 'lp-trust', 'lp-answers', 'lp-end']);
     // Without a free trial, the hero promises none.
     const plain = await landing();
     expect(await plain.page.locator('.lp-meta').innerText()).toBe('Open source (AGPL-3.0) · Self-host or managed cloud');
@@ -233,7 +236,7 @@ describe('public landing page', () => {
     await ui.close();
   });
 
-  it('sets itself beside the alternatives in grouped rows: green ✓, amber ◐ for a narrower version, red ✕', async () => {
+  it('sets itself beside the alternatives in grouped rows: green ✓, amber ◐ for a weaker form, red ✕', async () => {
     const ui = await landing();
     const { page } = ui;
     const table = page.locator('.lp-compare table');
@@ -253,24 +256,24 @@ describe('public landing page', () => {
     const tones = (label: string) => row(label).evaluateAll((cells) => cells.map((cell: any) => cell.className.replace(' note', '')));
     // A label is read with its tone; the mark is for the eye.
     const read = (label: string) => row(label).evaluateAll((cells) => cells.map((cell: any) => (cell.querySelector('[aria-label]')?.getAttribute('aria-label') ?? cell.querySelector('.cmp-badge').textContent.replace(/^[✓◐✕]/, '').replace(/\s+/g, ' ')).trim()));
-    expect(await shown('Open source')).toEqual(['✓', '✕', '◐ CLI only', '✕', '✕', '✓']);
-    expect(await tones('Open source')).toEqual(['yes', 'no', 'partial', 'no', 'no', 'yes']);
-    expect(await read('Open source')).toEqual(['Yes', 'No', 'Partly: CLI only', 'No', 'No', 'Yes']);
+    expect(await shown('Open source')).toEqual(['✓', '✕', '✕ CLI only', '✕', '✕', '✓']);
+    expect(await tones('Open source')).toEqual(['yes', 'no', 'no', 'no', 'no', 'yes']);
+    expect(await read('Open source')).toEqual(['Yes', 'No', 'No: CLI only', 'No', 'No', 'Yes']);
     expect(await shown('Shared team workspaces & roles')).toEqual(['✓', '✕ personal only', '✕ personal only', '✓', '✓', '✓']);
     expect(await read('Shared team workspaces & roles')).toEqual(['Yes', 'No: personal only', 'No: personal only', 'Yes', 'Yes', 'Yes']);
     expect(await shown('Choose any model & harness')).toEqual(['✓', '✕ Claude only', '✕ OpenAI only', '◐ fixed harness', '◐ fixed harness', '✓']);
     expect(await tones('Choose any model & harness')).toEqual(['yes', 'no', 'no', 'partial', 'partial', 'yes']);
-    expect(await shown('Built-in image, video & speech generation')).toEqual(['✓', '✕', '◐ images only', '✕', '✕', '✕']);
-    expect(await shown('.env & key files put back in place')).toEqual(['✓', '◐ env vars only', '◐ env vars only', '◐ env vars only', '◐ env vars only', '◐ local only']);
+    expect(await shown('Built-in image, video & speech generation')).toEqual(['✓', '✕', '✕ images only', '✕', '✕', '✕']);
+    expect(await shown('.env & key files put back in place')).toEqual(['✓', '◐ env vars only', '◐ env vars only', '◐ env vars only', '◐ env vars only', '✕ local only']);
     expect(await shown('Versioned large files, datasets & databases')).toEqual(['✓', '◐ no versions', '✕', '✕', '✕', '✕']);
-    expect(await shown('Shared project & org wikis for agent memory')).toEqual(['✓', '◐ personal only', '✕', '◐ personal only', '✕', '◐ alpha plugin']);
-    expect(await shown('Blind-use vault + 1Password / Bitwarden / pass')).toEqual(['✓', '✕', '◐ no blind-use', '◐ no blind-use', '✕', '◐ BYO service']);
-    expect(await shown('Agent mailbox (create & verify accounts)')).toEqual(['✓', '✕', '✕', '✕', '✕', '◐ BYO service']);
-    expect(await shown('Payment cards with task budgets & approval')).toEqual(['✓', '✕', '◐ asks each time', '✕', '✕', '✕']);
+    expect(await shown('Shared project & org wikis for agent memory')).toEqual(['✓', '✕ personal only', '✕', '✕ personal only', '✕', '✕ alpha plugin']);
+    expect(await shown('Blind-use vault + 1Password / Bitwarden / pass')).toEqual(['✓', '✕', '◐ no blind-use', '◐ no blind-use', '✕', '✕ BYO service']);
+    expect(await shown('Agent mailbox (create & verify accounts)')).toEqual(['✓', '✕', '✕', '✕', '✕', '✕ BYO service']);
+    expect(await shown('Payment cards with task budgets & approval')).toEqual(['✓', '✕', '✕ asks each time', '✕', '✕', '✕']);
     expect(await shown('Your own browser & residential IP relay')).toEqual(['✓', '◐ extension only', '✕', '✕', '✕', '✕']);
-    expect(await shown('Cross-model review & inter-agent collaboration')).toEqual(['✓', '◐ Claude only', '◐ OpenAI only', '◐ Devin only', '◐ Bugbot only', '✓']);
-    expect(await shown('End-to-end autonomy (deps, approvals & merge)')).toEqual(['✓', '◐ you merge', '◐ you review', '◐ no auto-merge', '◐ no task deps', '◐ no PR landing']);
-    expect(await shown('Hosted, crash-proof cloud runs')).toEqual(['✓', '✓', '✓', '✓', '✓', '◐ waitlist; local']);
+    expect(await shown('Cross-model review & inter-agent collaboration')).toEqual(['✓', '✕ Claude only', '✕ OpenAI only', '✕ Devin only', '✕ Bugbot only', '✓']);
+    expect(await shown('End-to-end autonomy (deps, approvals & merge)')).toEqual(['✓', '✕ you merge', '✕ you review', '✕ no auto-merge', '✕ no task deps', '✕ no PR landing']);
+    expect(await shown('Hosted, crash-proof cloud runs')).toEqual(['✓', '✓', '✓', '✓', '✓', '✕ waitlist; local']);
     const labels = await table.locator('tbody th[scope="row"]').allInnerTexts();
     expect(labels).not.toContain('Bring your own cloud account');
     expect(labels.join(' ')).not.toMatch(/Temporal|Full autonomy/);

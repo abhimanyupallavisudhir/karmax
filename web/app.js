@@ -40911,8 +40911,8 @@ const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).match
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
 const LANDING_SHOT_SIZES = { 'fan-out': [319, 367], vault: [960, 420], models: [650, 357], files: [742, 304] };
-// The Built-with pictures: stills of the launch film's closing gallery, the paper and Pramāṇa's page (their pixel sizes).
-const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], research: [1540, 640], photos: [752, 310] };
+// The Built-with pictures, as the launch film's closing gallery shows them: its stills and Pramāṇa's page (their pixel sizes).
+const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], video: [752, 312], photos: [752, 310] };
 
 // Shared grouped comparison table for the landing page and /compare: green ✓, amber ◐, red ✕.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
@@ -41034,6 +41034,8 @@ function renderLanding() {
         </ul>
       </section>
 
+      ${comparison}
+
       <section class="lp-caps" aria-labelledby="lp-caps-title">
         <h2 id="lp-caps-title">${esc(capTitle)}</h2>
         ${capabilities.map(([name, label, title, line, points, alt]) => `
@@ -41047,8 +41049,6 @@ function renderLanding() {
           ${figure(name, alt)}
         </article>`).join('')}
       </section>
-
-      ${comparison}
 
       <section class="lp-trust" aria-labelledby="lp-trust-title">
         <h2 id="lp-trust-title">${esc(trustTitle)}</h2>

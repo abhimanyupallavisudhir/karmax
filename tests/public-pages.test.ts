@@ -104,8 +104,8 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const { landing, compare } = publicSite(web);
     expect(page.body).toContain(`<h2>${compare.title}</h2>`);
     expect(page.body).toContain('<th><a href="/compare/claude-code">Claude Code</a></th>');
-    // Three tones: yes, partly (a narrower version) and no, each with its label.
-    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>partly: CLI only</td>');
+    // Three tones: yes, partly (a weaker form) and no, each with its label.
+    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>no: CLI only</td>');
     expect(page.body).toContain('<tr><th>Choose any model &amp; harness</th><td>yes</td><td>no: Claude only</td><td>no: OpenAI only</td><td>partly: fixed harness</td>');
     expect(page.body).not.toContain('Bring your own cloud account');
     expect(page.body).toContain('<th colspan="7">Real-world agency</th>');
@@ -133,7 +133,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(hub.body).not.toContain('{{comparison}}');
     expect(hub.body).toMatch(/<th[^>]*><a href="\/compare\/devin"[^>]*>Devin<\/a><\/th>/);
     expect(hub.body).toContain('Git hosts');
-    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | ◐ asks each time | ✕ | ✕ | ✕ |');
+    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | ✕ asks each time | ✕ | ✕ | ✕ |');
     expect((await get('/legal/security')).body).not.toMatch(/this draft/i);
     // Every comparison says where tavya is ahead, and where the other is.
     expect(hub.body).toMatch(/<h2[^>]*>Where tavya is ahead<\/h2>/);

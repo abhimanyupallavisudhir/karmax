@@ -50,17 +50,13 @@
         'https://github.com/abhimanyupallavisudhir/karmax', 'tavya’s own task list: finished tasks such as “Upgrade Codex to 0.177.3”'],
       ['pramana', 'Pramāṇa', 'A 600-million-word corpus of Indian literature, with a Lab for exploring it. By @real_mahalingam.',
         'https://indike.org/pramana', 'Pramāṇa’s home page: Indian literature and primary sources, 602M words in 95 languages'],
-      ['research', 'OversightArena', 'A full empirical ML paper: 5 oversight protocols, multi-agent experiments, 18 figures.',
-        'https://github.com/abhimanyupallavisudhir/so-arena', 'A page of the so-arena paper: four charts of debate and consultancy under optimization'],
-      ['photos', 'This film, Drive & Photos', 'The film above was scripted, voiced, rendered and checked by agents; personal albums are sorted straight in Files.',
+      ['video', 'This video', 'The launch film above: scripted, voiced, rendered and checked by tavya agents.',
+        '', 'The launch film’s first step, “Don’t babysit it all day.”, in a Review player for tavya-launch.mp4'],
+      ['photos', 'Drive & Photos', 'Personal albums sorted by an agent, straight in Files.',
         '', 'An agent’s message under three photos: sorted 35 photos into 6 albums, removed 2 exact duplicates'],
     ]],
     // Where other agents stop: [name, label, title, line, points, picture's description].
     capabilities: ['Where other agents stop', [
-      ['models', 'Cross-model teams', 'Every model in one thread — checking each other’s work.',
-        'Claude Code, Codex and open models through OpenCode work side by side, on your plan or an API key.',
-        ['@-call another agent into any task', 'A second model catches the edge cases — and the eager agreement — the first one missed', 'Gemini, DeepSeek, Kimi and more, with effort per task'],
-        'The model picker: Claude, Codex and OpenCode models in one list'],
       ['vault', 'Real-world agency', 'Real logins, a mailbox, your browser, and a budgeted card.',
         'Agents sign up, sign in and pay — only with what you allow.',
         ['Logins they use without seeing, or read live from 1Password and Bitwarden', 'Their own mailbox for confirmation emails', 'Your browser and home connection for sites that block the cloud', 'A card with a budget per task; anything over it waits for you'],
@@ -73,6 +69,10 @@
         'Big jobs fan out to sub-tasks, each with its own agent. Work starts itself.',
         ['An Authorizer approves requests within your policy and budget', 'Project and organization wikis: shared memory in Git', 'Tasks that start on a schedule, an event or another task finishing'],
         'A task’s five sub-tasks, each done by its own agent'],
+      ['models', 'Cross-model teams', 'Every model in one thread — checking each other’s work.',
+        'Claude Code, Codex and open models through OpenCode work side by side, on your plan or an API key.',
+        ['@-call another agent into any task', 'A second model catches the edge cases — and the eager agreement — the first one missed', 'Gemini, DeepSeek, Kimi and more, with effort per task'],
+        'The model picker: Claude, Codex and OpenCode models in one list'],
       ['team', 'Teams', 'Built for teams. One permission model for people and agents.',
         'Share projects, tasks and reviews with your team.',
         ['An agent never has more access than the person who started it', 'Take access away and running agents lose it at once', 'Personal logins and cards stay yours to approve', 'Open source (AGPL-3.0): self-host it, or use ours'],
@@ -143,33 +143,33 @@
   };
 
   // How tavya compares, on the landing and on /compare: grouped rows in three tones.
-  // 'yes' is green ✓; ['partial', 'text'] is amber: a weaker or narrower version of it
-  // (e.g. 'env vars only', 'Claude only' for review within one vendor); 'no' is red ✕, and a
-  // bare string is a red shortfall: what it offers falls short of the row (e.g. 'personal only'
-  // for team workspaces). ['yes', 'text'] is a green ✓ with a qualifier.
+  // 'yes' is green ✓; ['partial', 'text'] is amber: most of it, in a weaker form (owner's
+  // list, 2026-12-15: 'fixed harness', 'env vars only', 'no versions', 'no blind-use',
+  // 'extension only'); 'no' is red ✕, and a bare string is a red shortfall: what it offers
+  // falls short of the row (e.g. 'personal only'). ['yes', 'text'] is a green ✓ with a qualifier.
   const partial = (text) => ['partial', text];
   const compareGroups = [
     ['Models & teams', [
       ['Shared team workspaces & roles', { tavya: 'yes', claude: 'personal only', codex: 'personal only', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
       ['Choose any model & harness', { tavya: 'yes', claude: 'Claude only', codex: 'OpenAI only', devin: partial('fixed harness'), cursor: partial('fixed harness'), paperclip: 'yes' }],
-      ['Built-in image, video & speech generation', { tavya: 'yes', claude: 'no', codex: partial('images only'), devin: 'no', cursor: 'no', paperclip: 'no' }],
+      ['Built-in image, video & speech generation', { tavya: 'yes', claude: 'no', codex: 'images only', devin: 'no', cursor: 'no', paperclip: 'no' }],
     ]],
     ['Beyond Git', [
-      ['.env & key files put back in place', { tavya: 'yes', claude: partial('env vars only'), codex: partial('env vars only'), devin: partial('env vars only'), cursor: partial('env vars only'), paperclip: partial('local only') }],
+      ['.env & key files put back in place', { tavya: 'yes', claude: partial('env vars only'), codex: partial('env vars only'), devin: partial('env vars only'), cursor: partial('env vars only'), paperclip: 'local only' }],
       ['Versioned large files, datasets & databases', { tavya: 'yes', claude: partial('no versions'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
-      ['Shared project & org wikis for agent memory', { tavya: 'yes', claude: partial('personal only'), codex: 'no', devin: partial('personal only'), cursor: 'no', paperclip: partial('alpha plugin') }],
+      ['Shared project & org wikis for agent memory', { tavya: 'yes', claude: 'personal only', codex: 'no', devin: 'personal only', cursor: 'no', paperclip: 'alpha plugin' }],
     ]],
     ['Real-world agency', [
-      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no blind-use'), cursor: 'no', paperclip: partial('BYO service') }],
-      ['Agent mailbox (create & verify accounts)', { tavya: 'yes', claude: 'no', codex: 'no', devin: 'no', cursor: 'no', paperclip: partial('BYO service') }],
-      ['Payment cards with task budgets & approval', { tavya: 'yes', claude: 'no', codex: partial('asks each time'), devin: 'no', cursor: 'no', paperclip: 'no' }],
+      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no blind-use'), cursor: 'no', paperclip: 'BYO service' }],
+      ['Agent mailbox (create & verify accounts)', { tavya: 'yes', claude: 'no', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'BYO service' }],
+      ['Payment cards with task budgets & approval', { tavya: 'yes', claude: 'no', codex: 'asks each time', devin: 'no', cursor: 'no', paperclip: 'no' }],
       ['Your own browser & residential IP relay', { tavya: 'yes', claude: partial('extension only'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
     ]],
     ['Autonomy & infrastructure', [
-      ['Cross-model review & inter-agent collaboration', { tavya: 'yes', claude: partial('Claude only'), codex: partial('OpenAI only'), devin: partial('Devin only'), cursor: partial('Bugbot only'), paperclip: 'yes' }],
-      ['End-to-end autonomy (deps, approvals & merge)', { tavya: 'yes', claude: partial('you merge'), codex: partial('you review'), devin: partial('no auto-merge'), cursor: partial('no task deps'), paperclip: partial('no PR landing') }],
-      ['Hosted, crash-proof cloud runs', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: partial('waitlist; local') }],
-      ['Open source', { tavya: 'yes', claude: 'no', codex: partial('CLI only'), devin: 'no', cursor: 'no', paperclip: 'yes' }],
+      ['Cross-model review & inter-agent collaboration', { tavya: 'yes', claude: 'Claude only', codex: 'OpenAI only', devin: 'Devin only', cursor: 'Bugbot only', paperclip: 'yes' }],
+      ['End-to-end autonomy (deps, approvals & merge)', { tavya: 'yes', claude: 'you merge', codex: 'you review', devin: 'no auto-merge', cursor: 'no task deps', paperclip: 'no PR landing' }],
+      ['Hosted, crash-proof cloud runs', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'waitlist; local' }],
+      ['Open source', { tavya: 'yes', claude: 'no', codex: 'CLI only', devin: 'no', cursor: 'no', paperclip: 'yes' }],
     ]],
   ];
   const compare = { title: 'How it compares', asOf: 'December 2026',
@@ -188,9 +188,9 @@
     rows: compareGroups.flatMap(([, rows]) => rows),
     // What /compare adds, including where others are ahead.
     more: [
-      ['Git hosts', { tavya: partial('GitHub, tavya'), claude: partial('GitHub only'), codex: ['yes', 'GitHub, GitLab'], devin: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], cursor: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], paperclip: ['yes', 'any'] }],
+      ['Git hosts', { tavya: 'GitHub, tavya', claude: 'GitHub only', codex: ['yes', 'GitHub, GitLab'], devin: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], cursor: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], paperclip: ['yes', 'any'] }],
       ['Included in a plan you may already have', { tavya: 'no', claude: ['yes', 'Claude plans'], codex: ['yes', 'ChatGPT plans'], devin: 'no', cursor: ['yes', 'Cursor plans'], paperclip: ['yes', 'free self-host'] }],
-      ['Desktop & phone apps', { tavya: partial('desktop; phone web'), claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: partial('web only') }],
+      ['Desktop & phone apps', { tavya: 'desktop; phone web', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'web only' }],
     ] };
 
   // Normalize a comparison cell to { tone: 'yes' | 'partial' | 'no' | 'limit', text?: string }.

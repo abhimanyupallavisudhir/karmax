@@ -261,11 +261,11 @@ function landingBody(ctx: PublicPageContext): string {
 <p><a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a></p>
 <h2 id="built-with-tavya">${esc(builtTitle)}</h2>
 <ul>${built.map(([, title, line, href]) => `<li><b>${href ? `<a href="${esc(href)}">${esc(title)}</a>` : esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
+${comparison}
 <h2>${esc(capTitle)}</h2>
 ${capabilities.map(([name, label, title, line, points]) => `<h3>${esc(label)}: ${esc(title)}</h3>
 <p>${esc(line)}</p>
 <ul>${points.map((point) => `<li>${esc(point)}</li>`).join('')}${name === 'fan-out' ? landing.automations.map(([what, when]) => `<li>${esc(what)}, ${esc(when)}</li>`).join('') : ''}</ul>`).join('\n')}
-${comparison}
 <h2>${esc(trustTitle)}</h2>
 <ul>${trust.map(([title, line]) => `<li><b>${esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
 <p><a href="/legal/security">Security</a></p>
