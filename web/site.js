@@ -13,6 +13,7 @@
     page('/docs/computers', 'docs/computers.md', 'Cloud computers', 'Docs', '2026-12-13'),
     page('/docs/chat-bots', 'docs/chat-bots.md', 'Chat bots', 'Docs', '2026-10-27'),
     page('/docs/cli', 'docs/cli.md', 'tavya CLI', 'Docs', '2026-10-18'),
+    page('/docs/browser-extension', 'docs/browser-extension.md', 'Agents in your own browser', 'Docs', '2026-12-15', 'Browser extension'),
     page('/docs/glossary', 'docs/glossary.md', 'Glossary', 'Docs', '2026-12-13'),
     page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-12-13', 'Claude Code in the cloud'),
     page('/docs/parallel-agents', 'docs/parallel-agents.md', 'Run many agents in parallel', 'Guides', '2026-11-14', 'Parallel agents'),
