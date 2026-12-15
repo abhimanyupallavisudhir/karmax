@@ -51,7 +51,7 @@ import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
-import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
+import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
@@ -66,7 +66,7 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import { ConflictError } from '../platform/errors.js';
+import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -126,7 +126,7 @@ import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
-import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
+import { createFileShare, FILE_LINKS_OFF, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
@@ -3323,7 +3323,7 @@ export class Gateway {
         }
         let share = (await currentShare(store, taskId, role));
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public conversation sharing is disabled by organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(SHARING_OFF);
           const view = await api.getTaskView(token, taskId);
           const transcript = view?.transcripts?.find(t => t.role === role);
           const messages = transcript?.messages ?? (role === 'do' ? view?.messages : undefined);
@@ -6688,7 +6688,7 @@ export class Gateway {
         }
         let share = await currentFileShare(store, projectId, filePath);
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
           const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
           try {
             share = await createFileShare(store, projectId, filePath, actorPrincipal(callerIdentity.actor), async () => {
@@ -6696,6 +6696,8 @@ export class Gateway {
               return { pins, kind: node.kind };
             });
           } catch (error) {
+            // An error that names its own status (links switched off meanwhile: 409) is answered as such.
+            if (errorStatus(error, 0)) throw error;
             const message = error instanceof Error ? error.message : String(error);
             return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
           }

@@ -251,6 +251,16 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
     expect(signals).toEqual([`agent-queue:${ownOrg.id}`]);
   });
 
+  /** Switched off is not denied: no grant changes it, so it is 409 feature_off,
+   * never a 403 an agent answers by asking for a grant, nor a 500. */
+  it('refuses installing a workflow where installation is off as feature_off', async () => {
+    const admin = (await tokens.mintPrincipal('user:a', ['*'])).token;
+    const off = { status: 409, code: 'feature_off' };
+    await expect(api.installWorkflow(admin, { url: 'https://example.com/w.git' })).rejects.toMatchObject(off);
+    const hostedApi = new KarmaxApi({ store, client: {} as any, taskQueue: 'karmax', tokens, contentDir, worlds: new WorldRegistry(), hosted: true });
+    await expect(hostedApi.installWorkflow(admin, { url: 'https://example.com/w.git' })).rejects.toMatchObject(off);
+  });
+
   /** A merge-queue domain spans projects; an unscoped read leaked their ids. */
   it('filters the merge queue to the token’s project when none is named', async () => {
     const ours = (await store.createTask({ projectId: mine, title: 'Ours', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } as any }));

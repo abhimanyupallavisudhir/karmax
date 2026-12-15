@@ -164,7 +164,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
-import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -10552,7 +10552,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async taskTiming(token: string, taskId: string) {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
-    if (!(await timingEnabled(this.deps.store))) throw new Error('Timing is disabled for this installation');
+    if (!(await timingEnabled(this.deps.store))) throw new FeatureOffError('Timing is off for this installation');
     return timingReport((await this.deps.store.eventsOfType(taskId, 'timing')).map(e => e.payload as unknown as import('../timing/index.js').TimingRow));
   }
 
@@ -14337,8 +14337,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    */
   async installWorkflow(token: string, args: { url: string; ref?: string; name?: string }, organizationId = 'org_personal'): Promise<{ name: string; version: string }> {
     (await this.require(token, 'install_workflow', { organizationId }));
-    if (this.deps.hosted) throw new CapabilityError('External workflow code is disabled in hosted deployments');
-    if (!this.deps.workflows) throw new Error('workflow installation is not enabled on this server');
+    if (this.deps.hosted) throw new FeatureOffError('External workflow code is off in hosted deployments');
+    if (!this.deps.workflows) throw new FeatureOffError('workflow installation is not enabled on this server');
     return this.deps.workflows.install(args, organizationId);
   }
 }
