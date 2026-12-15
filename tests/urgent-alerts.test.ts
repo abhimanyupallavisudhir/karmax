@@ -113,14 +113,14 @@ describe.each(storeBackends)('urgent asks alert the person ($name)', ({ open }) 
     const missed = await f.store.missedAlert('owner', f.organization.id);
     expect(missed).toMatchObject({ urgency: 'critical', taskId: f.task.id, organizationId: f.organization.id });
     // What the session carries (any organization), so the console's boot asks nothing more.
-    expect(await f.store.firstMissedAlert('owner')).toEqual(missed);
+    expect(await f.store.missedAlertAnywhere('owner')).toEqual(missed);
     // The first one is kept (one tip, about the first).
     await f.mention('high');
     expect((await f.store.missedAlert('owner', f.organization.id))?.at).toBe(missed!.at);
     // Dismissed: not shown again.
     await f.store.dismissMissedAlert('owner', f.organization.id);
     expect(await f.store.missedAlert('owner', f.organization.id)).toBeUndefined();
-    expect(await f.store.firstMissedAlert('owner')).toBeUndefined();
+    expect(await f.store.missedAlertAnywhere('owner')).toBeUndefined();
     await f.resume();
     await f.mention('critical');
     expect(await f.inbox()).toEqual([expect.objectContaining({ kind: 'mentioned', urgency: 'critical' })]);

@@ -6698,13 +6698,17 @@ export class Store {
     return alerts((await this.alertReach(userId, organizationId, missed.urgency))) ? undefined : missed;
   }
 
-  /** The person's earliest such tip in any organization (read with their session, so a console's boot asks nothing more). */
-  async firstMissedAlert(userId: string): Promise<MissedAlert | undefined> {
-    const pending = (await this.kvEntries(missedAlertPrefix(userId))).map((entry) => readMissedAlert(entry.value))
-      .filter((missed): missed is MissedAlert => !!missed && !missed.seenAt).sort((a, b) => a.at - b.at);
-    for (const missed of pending)
-      if (!alerts((await this.alertReach(userId, missed.organizationId, missed.urgency)))) return missed;
-    return undefined;
+  /** The same, in whichever of the person's organizations has one (the oldest). */
+  async missedAlertAnywhere(userId: string): Promise<MissedAlert | undefined> {
+    const found: MissedAlert[] = [];
+    for (const entry of (await this.kvEntries(missedAlertPrefix(userId)))) {
+      const missed = readMissedAlert(entry.value);
+      if (missed && !missed.seenAt) {
+        const shown = (await this.missedAlert(userId, missed.organizationId));
+        if (shown) found.push(shown);
+      }
+    }
+    return found.sort((a, b) => a.at - b.at)[0];
   }
 
   /** The person has seen the tip: it is not shown again until a device of theirs gets push and loses it. */

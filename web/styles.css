@@ -1837,19 +1837,26 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-compose .followup-input { font-size: 16px; line-height: 1.5; max-height: none; overflow: hidden; }
 .ck-end > .tp-foot { border-top: 0; padding: 12px 0 0; background: none; }
 .ck-end > .tp-foot > .tp-foot-inner { max-width: none; padding: 0; }
-/* ↓ Latest: stuck to the thread's bottom while its end is out of view (wireConversationEnd). */
-.ck-latest-dock { position: sticky; bottom: 16px; height: 0; z-index: 4; pointer-events: none; }
+/* Back to the end — Write a message, or ↓ Latest (wireConversationEnd): stuck to the
+   thread's bottom while its end is out of view, beside the reading column's
+   bottom-right where the pane leaves room (covering no text), else at the pane's
+   right edge. It fades and rises in place: the dock is 0 tall, so nothing moves. */
+.ck-latest-dock { position: sticky; bottom: -12px; height: 0; z-index: 4; pointer-events: none; }
 .ck-latest {
-  position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); pointer-events: auto;
-  display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid var(--line-strong); border-radius: 50%;
+  position: absolute; bottom: 0; right: max(0px, calc((100% - var(--read-width)) / 2 - 56px)); pointer-events: auto;
+  display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 1px solid var(--line-strong); border-radius: 50%;
   background: var(--surface); color: var(--ink-2); box-shadow: var(--shadow); cursor: pointer;
+  transition: opacity .16s ease, transform .16s ease, background-color .12s, color .12s;
 }
-.ck-latest[hidden] { display: none; }
+.ck-latest[hidden] { display: grid; opacity: 0; visibility: hidden; transform: translateY(8px) scale(.9); pointer-events: none;
+  transition: opacity .16s ease, transform .16s ease, visibility 0s linear .16s; }
 .ck-latest:hover { color: var(--ink); background: var(--surface-2); }
+.ck-latest:active { transform: scale(.94); }
 .ck-latest:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ck-latest svg { display: block; }
 .ck-latest.unread { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
-.ck-latest.unread::after { content: ''; position: absolute; top: 0; right: 0; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
+.ck-latest.unread::after { content: ''; position: absolute; top: 0; right: 0; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
+@media (prefers-reduced-motion: reduce) { .ck-latest, .ck-latest[hidden] { transition: none; } }
 .ck-term { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 12px 20px 16px; min-height: 0; }
 .ck-term .term-screen { flex: 1; height: auto; max-height: none; outline: none; }
 .ck-term .empty { margin: auto; }
@@ -3481,6 +3488,9 @@ html[data-theme="dark"] .github-signin-btn:active,
      with no resize grip (it grows as you type), no keyboard digits. */
   .ck-thread { padding: 16px 16px max(16px, env(safe-area-inset-bottom)); }
   .ck-end { margin-top: 20px; }
+  /* Sticky insets count from inside the thread's padding, which already clears the home indicator. */
+  .ck-latest-dock { bottom: 0; }
+  .ck-latest { width: 44px; height: 44px; } /* a thumb's target */
   .ck-compose .prompt-field textarea.followup-input { resize: none; }
   .btn .kbd { display: none; }
   .tp-body[data-tab="checkin"] + .tp-foot { padding-bottom: 8px; }

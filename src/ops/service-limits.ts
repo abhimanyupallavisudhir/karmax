@@ -18,6 +18,7 @@ import type { GitConnection } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { WorkerHeap } from '../temporal/worker-process.js';
 import { readReconciliation } from '../store/object-reconciliation.js';
+import { DIRECT_SAVES_METER } from '../world/resource-edge.js';
 import { INCLUDED_MODEL_MANAGEMENT_HANDLE } from '../agent/included-model.js';
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
@@ -49,11 +50,13 @@ const GB = 1024 ** 3;
 export const SERVICE_CATALOG: ServiceSpec[] = [
   { id: 'cloudflare-workers', name: 'Cloudflare Workers', plan: 'Free',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/workers/plans', label: 'Upgrade' },
-    tip: 'Project data is saved and restored through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves and restores fail until midnight UTC. Workers Paid is $5/month.',
+    tip: 'Project data is saved through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves go through tavya itself, more slowly, until midnight UTC. Workers Paid is $5/month.',
     connect: 'Add a Cloudflare API token that can read account analytics.',
     status: 'https://www.cloudflarestatus.com',
     meters: [{ id: 'cloudflare-workers.requests', label: 'Requests today', unit: 'count', window: 'day', source: 'api', limit: 100_000,
-      tip: 'Requests to your Workers since midnight UTC, from Cloudflare’s analytics.' }] },
+      tip: 'Requests to your Workers since midnight UTC, from Cloudflare’s analytics.' },
+    { id: 'cloudflare-workers.direct-saves', label: 'Saves past Workers today', unit: 'count', window: 'day', source: 'count',
+      tip: 'Saves sent straight to tavya since midnight UTC because Workers refused them or was down. They still work, more slowly.' }] },
   { id: 'cloudflare-r2', name: 'Cloudflare R2', plan: 'Free allowance',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/r2/overview', label: 'Billing' },
     tip: 'Project data is stored in R2. Past the free allowance R2 charges the card on the account; nothing stops working.',
@@ -483,7 +486,11 @@ export class ServiceLimitsService {
       return resolved;
     };
     return {
-      'cloudflare-workers': async (fetcher) => cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() }),
+      'cloudflare-workers': async (fetcher) => {
+        const usage = await cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() });
+        const direct = await store.serviceUsageSince(DIRECT_SAVES_METER, day);
+        return { ...usage, readings: { ...usage.readings, 'cloudflare-workers.direct-saves': { used: direct } } };
+      },
       'cloudflare-r2': async (fetcher) => cloudflareR2Usage({ fetch: fetcher, now, ...await cloudflare() }),
       'managed-storage': async () => {
         const report = await readReconciliation(store);

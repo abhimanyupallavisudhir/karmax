@@ -7,7 +7,6 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
-import type { MissedAlert } from '../domain/alert-reach.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
@@ -2548,10 +2547,11 @@ export class Gateway {
           }
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
+          const missedAlert = await this.missedAlertView(current.user.id);
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
           preferences: (await this.deps.store.userPreferences(current.user.id)),
-          // The first urgent ask nothing could ring (any organization): the console's banner, with no request of its own at boot.
-          unalerted: (await this.missedAlertShown(await this.deps.store.firstMissedAlert(current.user.id))),
+          // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
+          ...(missedAlert ? { missedAlert } : {}),
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -5310,10 +5310,11 @@ export class Gateway {
       }
       // The first urgent ask that could not interrupt this person, while still
       // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
+      // Without organizationId: whichever of the person's organizations has one.
       if (p === '/api/inbox/unalerted') {
         const subject = requireHumanSubject(callerIdentity);
+        if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
-        if (method === 'GET') return this.json(res, 200, { missed: (await this.missedAlertShown(await store.missedAlert(subject.userId, requestedScope.organizationId))) });
         if (method === 'DELETE') {
           await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
           return this.json(res, 200, { missed: null });
@@ -12178,13 +12179,6 @@ export class Gateway {
 
   /** Unlike the static asset shell, the installable-app name follows the live
    * installation setting. Icons keep their stable setting-resolved URLs. */
-  /** A missed alert as the console shows it: with its task's header. */
-  private async missedAlertShown(missed: MissedAlert | undefined) {
-    if (!missed) return null;
-    const task = (await this.deps.store.taskHeaders([missed.taskId])).get(missed.taskId);
-    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
-  }
-
   private async webManifest(res: http.ServerResponse) {
     const name = (await this.siteName);
     const body = JSON.stringify({
@@ -14577,6 +14571,16 @@ export class Gateway {
   /** Bind the pre-OAuth affirmative click to the identity returned by the social
    * provider. The opaque, short-lived HttpOnly cookie contains no policy data or
    * user identifier; the server consumes its hashed one-time record here. */
+  /** The first urgent ask that could not alert this person, as the console shows it
+   * (wiki features/push-and-voice § Who an ask can alert): in one organization, or any. */
+  private async missedAlertView(userId: string, organizationId?: string) {
+    const store = this.deps.store;
+    const missed = organizationId ? await store.missedAlert(userId, organizationId) : await store.missedAlertAnywhere(userId);
+    if (!missed) return null;
+    const task = (await store.taskHeaders([missed.taskId])).get(missed.taskId);
+    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
+  }
+
   private async consumeSignupPolicyAcceptance(req: http.IncomingMessage, userId: string, email: string): Promise<void> {
     const cookie = String(req.headers.cookie ?? '').split(';').map((part) => part.trim())
       .find((part) => part.startsWith('krmax_policy_acceptance='));
