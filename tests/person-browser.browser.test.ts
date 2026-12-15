@@ -33,9 +33,11 @@ const PAGES: Record<string, string> = {
   'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
     <button onclick="document.title='Added'">Add to cart</button>
     <form action="/order" method="post"><button>Place order</button></form>
-    <a href="http://blocked.test:PORT/">Partner</a> <a href="/invoice.bin" download>Invoice</a>
+    <a href="http://blocked.test:PORT/">Partner</a> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,
   'shop.test/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  'shop.test/terms': '<!doctype html><title>Terms</title><h1>Terms</h1>',
+  'news.test/': '<!doctype html><title>News</title><h1>news</h1>',
   'blocked.test/': '<!doctype html><title>Blocked</title><h1>should never load in an agent tab</h1>',
   'mybank.test/': '<!doctype html><title>Bank</title><h1>bank</h1>',
   'mine.test/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
@@ -205,7 +207,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(snapshot.snapshot).toMatch(/<untrusted-data source="page of shop\.test in Ada’s browser">/);
   expect(snapshot.snapshot).toContain('secret-page-text-7Q');
   const uid = (name: string) => snapshot.snapshot.match(new RegExp(`uid=(\\d+) (?:button|link|textbox) "${name}"`))?.[1];
-  for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Note']) expect(uid(name), name).toBeTruthy();
+  for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Terms', 'Note']) expect(uid(name), name).toBeTruthy();
   const groups = await inExtension<any[]>('chrome.tabGroups.query({})');
   expect(groups.map((g) => [g.title, g.color])).toEqual([[`tavya #${task.num}`, 'yellow']]);
   const agentTabs = await inExtension<any[]>(`chrome.tabs.query({ groupId: ${groups[0].id} })`);
@@ -221,6 +223,25 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(filled).toMatchObject({ status: 'done', filled: 1 });
   // While it works, the extension has a debugger on the agent's tab and nothing else.
   expect(await extensionAttached()).toEqual([agentTabs[0].id]);
+
+  // A tab the agent's page opens (a link to a new tab) is the agent's, in its group; a tab the person opens in that
+  // window is theirs, though Chrome names the agent's tab its opener too: never grouped, attached or blocked.
+  const [terms] = await turn(tool({ action: 'click', uid: uid('Terms') }));
+  expect(terms.status).toBe('done');
+  const agentTab = (title: string) => inExtension<any>(`Promise.all([chrome.tabs.query({ groupId: ${groups[0].id} }), chrome.storage.session.get('agents')])
+    .then(([tabs, { agents }]) => tabs.filter((t) => agents.tabs[t.id]).length)`).then((count) => [title, count]);
+  await expect.poll(() => agentTab('Terms')).toEqual(['Terms', 2]);
+  await inExtension(`chrome.windows.update(${agentTabs[0].windowId}, { focused: true })`);
+  const beside = await context.newPage();
+  const besideTab = (await inExtension<any[]>('chrome.tabs.query({ active: true, lastFocusedWindow: true })'))[0];
+  expect(besideTab.openerTabId, 'Chrome names the agent’s tab the opener').toBeDefined();
+  await beside.waitForTimeout(1500);
+  await beside.goto(`http://news.test:${sitePort}/`);
+  expect(await beside.title()).toBe('News');
+  expect(await agentTab('News')).toEqual(['News', 2]);
+  expect((await inExtension<any>(`chrome.storage.session.get('agents')`)).agents.tabs[besideTab.id]).toBeUndefined();
+  expect((await extensionAttached()).includes(besideTab.id)).toBe(false);
+  await beside.close();
 
   // 3. "Place order" buys: refused until the person approves it on its card. Declined, it did not happen.
   const order = tool({ action: 'click', uid: uid('Place order') });
