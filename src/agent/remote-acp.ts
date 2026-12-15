@@ -7,14 +7,18 @@ import type { Provider } from '../domain/types.js';
 import type { World } from '../world/types.js';
 import { mapBatches } from '../util/async-batch.js';
 import { timed } from '../timing/index.js';
-import { karmaxHome } from '../config/paths.js';
 import { BRAND } from '../domain/brand.js';
-import { atomicPrivateWrite } from './codex-history-files.js';
 import type { ControlFrame } from './control-bridge.js';
 import type { ToolSchema } from './tools.js';
 import { acpSessionDigestFile, installMemoryGuard, isControlPlaneAuth, prepareRemoteAcpHome, remoteAcpHomeRelative,
   remoteAuthProjection, validAcpSessionId, type RemoteAcpHome } from './remote-process.js';
-import { fileSessions, sandboxLoginFiles, sessionFiles, validSessionFilesExport } from './acp-harnesses.js';
+import { fileSessions, sandboxLoginFiles, sessionFiles } from './acp-harnesses.js';
+import { openStoredSessionCompressed, saveSession, SessionTooLarge, sessionLimitBytes, storedSession, storedSessionDigest,
+  validSessionExport, type StoredSession } from './session-store.js';
+import { readWorldStream, writeWorldStream } from '../world/stream-to-world.js';
+import { SessionSaveFailure } from './session-notice.js';
+
+export { SessionSaveFailure };
 import { openCodeDependencyMark } from './opencode-dependencies.js';
 import { FREEHAND_REMOTE_ASSETS, freehandAssets } from './freehand-install.js';
 
@@ -41,7 +45,7 @@ import { FREEHAND_REMOTE_ASSETS, freehandAssets } from './freehand-install.js';
  * Session history: OpenCode keeps sessions in SQLite under its data home,
  * which lives in the world's `.karmax-injection/` (never checkpointed). After
  * every turn the session is exported (`opencode export`) to the host
- * (`$KARMAX_HOME/agent-sessions/<provider>/<id>.json`); a sandbox that lacks
+ * (`$KARMAX_HOME/agent-sessions/<provider>/`, session-store.ts); a sandbox that lacks
  * it (a restored or new world, a fork into another world) imports it before
  * the harness starts, keeping its id (`opencode import`), so a retried turn,
  * a resumed task and a fork all continue the same native session. Kimi Code
@@ -65,6 +69,9 @@ const relaySource = () => fs.readFileSync(fileURLToPath(new URL('./acp-relay.mjs
 const controlSource = () => fs.readFileSync(fileURLToPath(new URL('./control-mcp.mjs', import.meta.url)));
 const sessionFilesSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)));
 const SESSION_FILES_SCRIPT = `${REMOTE_TOOLS}/acp-session-files.mjs`;
+/** Compresses, hashes and measures an export in one pass, and unpacks an import (session-store.ts). */
+const sessionPackSource = () => fs.readFileSync(fileURLToPath(new URL('./acp-session-pack.mjs', import.meta.url)));
+const SESSION_PACK_SCRIPT = `${REMOTE_TOOLS}/acp-session-pack.mjs`;
 const attachmentsPluginSource = () => fs.readFileSync(fileURLToPath(OPENCODE_ATTACHMENTS_PLUGIN));
 /** tavya's OpenCode plugin (`opencode-stall-guard.mjs`): a model request the
  * provider leaves silent through its retry ends the turn (task #1243). */
@@ -74,31 +81,15 @@ const OPENCODE_PLUGINS = [
   { relative: `${REMOTE_TOOLS}/opencode-attachments.mjs`, source: attachmentsPluginSource },
   { relative: `${REMOTE_TOOLS}/opencode-stall-guard.mjs`, source: () => fs.readFileSync(fileURLToPath(OPENCODE_STALL_GUARD_PLUGIN)) },
 ];
-/** The largest session export the host takes from a sandbox. */
-const EXPORT_BYTES = 256 * 1024 * 1024;
-
-const sha256 = (content: Buffer) => crypto.createHash('sha256').update(content).digest('hex');
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/** Where the host keeps a session's latest export. */
-export function hostAcpSessionFile(provider: Provider, session: string): string {
-  if (!validAcpSessionId(session)) throw new Error('invalid ACP session id');
-  return path.join(karmaxHome(), 'agent-sessions', provider, `${session}.json`);
-}
-
-export function readHostAcpSession(provider: Provider, session: string): Buffer | undefined {
-  try { return fs.readFileSync(hostAcpSessionFile(provider, session)); } catch { return undefined; }
-}
 
 /** An export the sandbox produced, accepted only as the session it claims to
  * be: `opencode export` prints `{ info: { id }, messages: [...] }`; a
- * file-session harness's is its session's files (acp-harnesses.ts). */
+ * file-session harness's is its session's files (acp-harnesses.ts). For
+ * content already in memory; a whole session is checked as it streams
+ * (session-store.ts). */
 export function validAcpExport(content: Buffer, session: string, provider: Provider = 'opencode'): boolean {
-  if (provider !== 'opencode') return validSessionFilesExport(provider, content, session);
-  try {
-    const parsed = JSON.parse(content.toString('utf8'));
-    return parsed?.info?.id === session && Array.isArray(parsed.messages);
-  } catch { return false; }
+  return validSessionExport(provider, content, session);
 }
 
 /** The files of an OpenCode login home the sandbox receives: the credential
@@ -185,6 +176,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     { relative: `${turnRelative}/system-prompt.md`, content: Buffer.from(opts.systemPrompt) },
     ...(opts.controlTools ? [{ relative: `${turnRelative}/control-tools.json`, content: Buffer.from(JSON.stringify(opts.controlTools)) }] : []),
     ...(fileSessions(opts.provider) ? [{ relative: SESSION_FILES_SCRIPT, content: sessionFilesSource() }] : []),
+    { relative: SESSION_PACK_SCRIPT, content: sessionPackSource() },
     // What the launcher installs Freehand from (freehand-install.ts).
     ...(opts.provider === 'freehand' ? freehandAssets().map((asset) => ({ relative: `${FREEHAND_REMOTE_ASSETS}/${asset.name}`, content: asset.content })) : []),
     ...homeFiles(opts.provider, opts.localHome).map((file) => ({
@@ -192,24 +184,31 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
       content: isControlPlaneAuth(opts.provider, file.relative) ? remoteAuthProjection(opts.provider, file.relative, file.content) : file.content,
     })),
   ];
-  // A session the sandbox does not hold as the host last stored it.
+  // A session the sandbox does not hold as the host last stored it. Only the
+  // copy's meta is read here (a copy from before it is hashed by streaming):
+  // never its body, which can be hundreds of MB (pramana#231).
   let prelude: string | undefined;
+  let imported: { relative: string; stored: StoredSession } | undefined;
   if (opts.session && validAcpSessionId(opts.session)) {
-    const stored = readHostAcpSession(opts.provider, opts.session);
-    if (stored && validAcpExport(stored, opts.session, opts.provider) && sha256(stored) !== home.sessionDigest) {
+    const stored = storedSession(opts.provider, opts.session);
+    if (stored && await storedSessionDigest(stored) !== home.sessionDigest) {
+      const node = quote(path.posix.join(home.runtimeBin, 'node'));
+      const compressed = path.posix.join(home.absolute, 'karmax-import', `${opts.session}.json.gz`);
       const importFile = path.posix.join(home.absolute, 'karmax-import', `${opts.session}.json`);
-      uploads.push({ relative: `${relative}/karmax-import/${opts.session}.json`, content: stored });
+      imported = { relative: `${relative}/karmax-import/${opts.session}.json.gz`, stored };
+      const unpack = `${node} ${quote(path.posix.join(world.handle.root, SESSION_PACK_SCRIPT))} unpack ${quote(compressed)} ${quote(importFile)}`;
       // A sandbox that still holds the session (newer than the host's copy,
       // after an interrupted turn) keeps it: an import never replaces it.
       const files = sessionFiles(opts.provider, opts.session);
-      const imported = files
-        ? `${quote(path.posix.join(home.runtimeBin, 'node'))} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} import ${quote(home.absolute)} ${quote(opts.session)} ${quote(JSON.stringify(files))} ${quote(importFile)}`
+      const load = files
+        ? `${node} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} import ${quote(home.absolute)} ${quote(opts.session)} ${quote(JSON.stringify(files))} ${quote(importFile)}`
         : `{ "$bin" export ${quote(opts.session)} >/dev/null 2>&1 || "$bin" import ${quote(importFile)} >/dev/null; }`;
-      prelude = `${imported} || echo '${BRAND}: could not import the session' >&2; rm -f -- ${quote(importFile)}`;
+      prelude = `{ ${unpack} && ${load}; } || echo '${BRAND}: could not import the session' >&2; rm -f -- ${quote(importFile)} ${quote(compressed)}`;
     }
   }
   await Promise.all([
     timed('bootstrap.seed-files', () => mapBatches(uploads, (file) => write(file.relative, file.content))),
+    ...(imported ? [timed('bootstrap.seed-session', () => writeWorldStream(world, imported!.relative, openStoredSessionCompressed(imported!.stored)))] : []),
     installMemoryGuard(world).catch(() => undefined),
   ]);
   const node = path.posix.join(home.runtimeBin, 'node');
@@ -234,40 +233,56 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
 
 /** Export a session from the sandbox and keep it on the host. Runs after the
  * harness has stopped. Never throws: like `syncRemoteAgentHomeBestEffort`, a
- * lost export must not replace a verified turn result (AD-11); it is reported. */
+ * lost export must not replace a verified turn result (AD-11); it is reported.
+ *
+ * The sandbox compresses, hashes and measures the export in one pass
+ * (`acp-session-pack.mjs`); the host streams the compressed file to its disk
+ * and checks it there (session-store.ts), holding none of it in memory. An
+ * export the host already holds (same sha256) is not sent again. */
 export async function exportRemoteAcpSession(world: World, provider: Provider, home: RemoteAcpHome, session: string,
-  opts: { cwd: string; env: Record<string, string> }): Promise<Error | undefined> {
+  opts: { cwd: string; env: Record<string, string> }): Promise<SessionSaveFailure | undefined> {
+  const relative = `${home.relative}/karmax-export/${session}.json.gz`;
+  const absolute = path.posix.join(world.handle.root, relative);
   try {
     if (!validAcpSessionId(session)) throw new Error('invalid ACP session id');
-    const relative = `${home.relative}/karmax-export/${session}.json`;
-    const absolute = path.posix.join(world.handle.root, relative);
+    const node = quote(path.posix.join(home.runtimeBin, 'node'));
+    const pack = `${node} ${quote(path.posix.join(world.handle.root, SESSION_PACK_SCRIPT))} pack ${quote(absolute)} ${sessionLimitBytes()}`;
     const files = sessionFiles(provider, session);
+    const plain = `${absolute.slice(0, -'.gz'.length)}`;
     const script = [
-      'set -e',
+      'set -eo pipefail',
       `mkdir -p ${quote(path.posix.dirname(absolute))}`,
       ...(files ? [
-        `${quote(path.posix.join(home.runtimeBin, 'node'))} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} export ${quote(home.absolute)} ${quote(session)} ${quote(JSON.stringify(files))} ${quote(absolute)}`,
+        `${node} ${quote(path.posix.join(world.handle.root, SESSION_FILES_SCRIPT))} export ${quote(home.absolute)} ${quote(session)} ${quote(JSON.stringify(files))} ${quote(plain)}`,
+        `${pack} < ${quote(plain)}; rm -f -- ${quote(plain)}`,
       ] : [
         `bin=$(cat ${quote(path.posix.join(home.absolute, 'karmax-agent-bin'))})`,
-        `"$bin" export ${quote(session)} > ${quote(`${absolute}.tmp`)} 2>/dev/null`,
-        `mv -f ${quote(`${absolute}.tmp`)} ${quote(absolute)}`,
+        // To a file, not a pipe: a CLI that exits right after writing loses
+        // what a pipe had not yet taken (a file write is synchronous).
+        `"$bin" export ${quote(session)} > ${quote(plain)} 2>/dev/null`,
+        `${pack} < ${quote(plain)}; rm -f -- ${quote(plain)}`,
       ]),
-      `wc -c < ${quote(absolute)}`,
     ].join('\n');
-    const exported = await world.exec('bash', ['-c', script], { cwd: opts.cwd, env: opts.env, timeoutMs: 120_000 });
+    const exported = await world.exec('bash', ['-c', script], { cwd: opts.cwd, env: opts.env, timeoutMs: 15 * 60_000 });
     if (exported.code !== 0) throw new Error(`could not export the ${provider} session: ${(exported.stderr || exported.stdout).slice(-400)}`);
-    const size = Number(exported.stdout.trim().split('\n').pop());
-    if (!Number.isSafeInteger(size) || size > EXPORT_BYTES) throw new Error(`the ${provider} session export is too large`);
-    const content = await world.readFileBuffer(relative);
-    if (content.length !== size || !validAcpExport(content, session, provider))
-      throw new Error(`the ${provider} session export is not session ${session}`);
-    atomicPrivateWrite(hostAcpSessionFile(provider, session), content);
+    let packed: { sha256?: string; bytes?: number; gzBytes?: number; over?: boolean };
+    try { packed = JSON.parse(exported.stdout.trim().split('\n').pop() ?? ''); } catch { packed = {}; }
+    if (packed.over && Number.isSafeInteger(packed.bytes))
+      throw new SessionTooLarge(packed.bytes!, sessionLimitBytes());
+    if (!/^[0-9a-f]{64}$/.test(packed.sha256 ?? '') || !Number.isSafeInteger(packed.bytes) || !Number.isSafeInteger(packed.gzBytes))
+      throw new Error(`the ${provider} session export did not say what it holds`);
+    // Unchanged since the host's copy: nothing to send.
+    if (storedSession(provider, session)?.sha256 !== packed.sha256)
+      await saveSession(provider, session, readWorldStream(world, relative, { size: packed.gzBytes }),
+        { compressed: true, expect: { sha256: packed.sha256!, bytes: packed.bytes! } });
     // Only now does the sandbox claim to hold what the host holds.
     const digest = acpSessionDigestFile(home.absolute, session);
-    await world.exec('bash', ['-c', `mkdir -p ${quote(path.posix.dirname(digest))} && printf '%s' ${quote(sha256(content))} > ${quote(digest)} && rm -f -- ${quote(absolute)}`]);
+    await world.exec('bash', ['-c', `mkdir -p ${quote(path.posix.dirname(digest))} && printf '%s' ${quote(packed.sha256!)} > ${quote(digest)}`]);
     return undefined;
   } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
+    return SessionSaveFailure.from(error, provider, session);
+  } finally {
+    await world.exec('rm', ['-f', '--', absolute, `${absolute}.tmp`, absolute.slice(0, -'.gz'.length)]).catch(() => undefined);
   }
 }
 

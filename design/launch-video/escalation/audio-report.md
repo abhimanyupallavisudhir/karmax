@@ -95,7 +95,7 @@ for the voice and −35.7 LUFS for the folded-down score, a 19.6 dB difference.
 | End card fully visible | 90.381 |
 | End | 93.161 |
 
-## Delivery checks
+## Original delivery checks before the handle update
 
 The master keeps the stereo track lossless in ALAC. The web copies encode it
 once to 96 kb/s AAC with 0.13 dB gain. The public credit window runs from
@@ -114,3 +114,20 @@ is clear over the score, with a short pause before “and a card.”
 OCR sampled both MP4s every 0.25 s. Only the public Pramāṇa credit was
 allowed in the grid window. I checked the three tile views at 85.90, 87.56
 and 89.23 s and the highlighted confirmation at 32.70 s in both encodes.
+
+## Pramāṇa credit update
+
+The caption was rendered over the previous web cuts to retain the exact screenshots
+and transitions. Before compression, every pixel outside the caption rectangle matched
+the previous cut. Only the two 250-frame groups containing the grid were re-encoded
+in each film. All other decoded frames, including Step 4 and the poster frame, match.
+The AAC packets and timestamps are identical to the previous delivery.
+
+| Web cut | Bytes | SSIM over 500 frames vs. lossless caption edit | Full SSIM vs. previous cut | LUFS | dBTP |
+|---|---:|---:|---:|---:|---:|
+| 1920×1080 | 9,440,260 | 0.998623 | 0.999661 | −14.00 | −1.73 |
+| 1080×1350 | 9,426,096 | 0.996870 | 0.999458 | −14.00 | −1.73 |
+
+The quarter-second OCR sweep found zero banned hits in 373 frames per cut.
+The full handle matched the credit rule only during the grid. The standalone
+name still failed the privacy check, as did the handle outside that window.

@@ -1714,6 +1714,10 @@ export interface AgentActivity {
   detail?: string;
   /** A sub-agent the harness runs did it, not the task's agent: never part of its answer. */
   bySubagent?: true;
+  /** One line: `detail` is shown as its tooltip, not as Details (session-notice.ts). */
+  compact?: true;
+  /** A step the console offers beside it: turning on Long-running (session-notice.ts). */
+  suggest?: 'long-running';
 }
 
 /**
