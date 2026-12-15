@@ -12,6 +12,7 @@ import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
+import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -26,7 +27,8 @@ export type RawRequest =
   | { kind: 'repository-access'; request: RepositoryAccessRequest }
   | { kind: 'spend'; request: SpendRequestRow }
   | { kind: 'elicitation'; request: McpElicitation }
-  | { kind: 'relay'; request: RelayRequest };
+  | { kind: 'relay'; request: RelayRequest }
+  | { kind: 'environment'; request: EnvironmentChange };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
 export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
@@ -142,6 +144,17 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     await push({ kind: 'relay', id: request.id, title, ...(request.why ? { why: request.why } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'relay', request });
+  }
+  // An environment change asking for approval (wiki features/project-environment); one riding with Review is the Review's.
+  const cancelled = (await store.getTask(taskId).catch(() => undefined))?.lastView?.status === 'cancelled';
+  for (const change of await read(() => taskEnvironmentChanges(store, taskId))) {
+    if (change.via !== 'approval' || change.organizationId !== organizationId) continue;
+    const open = change.status === 'pending' && !cancelled;
+    await push({ kind: 'environment', id: change.id, title: `Change ${changedFieldsWords(change)} in the project's environment`,
+      why: [change.why, environmentDiffMarkdown(change)].filter(Boolean).join('\n\n'),
+      state: open ? (change.dismissed ? 'closed' : 'open') : change.status === 'applied' || change.status === 'declined' ? 'done' : 'closed',
+      ...decided(change.resolution ? { ...change.resolution, action: change.resolution.action === 'decline' ? 'deny' : 'apply' } : undefined),
+      createdAt: change.createdAt }, { kind: 'environment', request: change });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
 }

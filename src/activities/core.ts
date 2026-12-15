@@ -6875,6 +6875,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(error.guide ? { details: [{ guide: error.guide }] } : {}) });
         throw providerUnavailable(error);
       } finally { clearInterval(pulse); }
+      // The environment change that rode with this Review, unless excluded (wiki features/project-environment).
+      // Applying is recorded once: a retried attempt finds it applied.
+      const { settleReviewedEnvironmentChanges } = await import('../platform/environment-changes.js');
+      await settleReviewedEnvironmentChanges(store, taskId, deps.providerConnections as import('../world/environment-build-start.js').BuildConnections | undefined);
     },
 
     /** Bring into a parent's world what its sub-tasks handed it: their

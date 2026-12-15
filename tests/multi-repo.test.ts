@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { WorktreeProvider } from '../src/world/worktree.js';
 import { finalizeMerge } from '../src/world/merge.js';
 import { worldRepos } from '../src/world/types.js';
-import { assemblePrompt } from '../src/agent/prompt.js';
+import { PROPOSE_ENVIRONMENT, assemblePrompt } from '../src/agent/prompt.js';
 import { git, gitOrThrow, currentBranch, ensureIdentity } from '../src/world/git.js';
 
 /**
@@ -249,5 +249,14 @@ describe('prompt assembly surfaces the multi-repo layout', () => {
     const bare = assemblePrompt({ profile: profile(), role: 'do', task, world: { ...world, meta: { projectId: 'p' } } });
     expect(bare).not.toContain('They are not run for you');
     expect(bare).toContain('This project has no install commands in Project Settings → Environment');
+    // A missing step is proposed for approval with the tool, in the field it belongs in (wiki features/project-environment),
+    // never left in the final response for a person to copy into the settings (property-rights #3).
+    for (const prompt of [out, bare, assemblePrompt({ profile: profile(), role: 'do', task, world: { ...world, generation: 1,
+      meta: { ...world.meta, readyImage: { generation: 1, installed: ['only'] } } } })]) {
+      expect(prompt).toContain(PROPOSE_ENVIRONMENT);
+      expect(prompt).not.toMatch(/in your final response,? as the exact command|suggest the exact command/);
+    }
+    expect(PROPOSE_ENVIRONMENT).toMatch(/propose_environment_change.*never ask a person to edit the settings/);
+    expect(PROPOSE_ENVIRONMENT).toMatch(/Setup for system-level steps.*Install for steps that need a repository's checkout.*Boot for what must run each time a computer starts/);
   });
 });

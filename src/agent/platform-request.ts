@@ -49,7 +49,10 @@ export function platformResponseLimit(path: string): number {
  */
 export function platformRequestTimeout(method: string, path: string): number {
   // A person's browser may ask them first, and waits for them as an app's question does.
-  return method === 'POST' && (/^\/api\/connections\/[^/]+\/execute$/.test(path) || path === '/api/person-browser') ? 360_000 : 30_000;
+  if (method === 'POST' && (/^\/api\/connections\/[^/]+\/execute$/.test(path) || path === '/api/person-browser')) return 360_000;
+  // An environment change runs each command it adds in the task's world first (up to 30 minutes each).
+  if (method === 'POST' && path === '/api/agent/environment-changes') return 3 * 3_600_000;
+  return 30_000;
 }
 
 /** How long a download from the gateway may take: a clip the gateway itself fetches from its provider (up to 5 minutes). */

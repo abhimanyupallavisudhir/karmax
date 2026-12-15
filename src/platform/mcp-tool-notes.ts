@@ -103,6 +103,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   refresh_upstream: changes('Fetch the upstream branch', { idempotent: true, openWorld: true }),
   verify_resource_revision: reads('Verify a version of project data'),
   propose_project_resource: changes('Propose project data'),
+  propose_environment_change: changes('Propose an environment change'),
   list_github_actions_runs: reads('List GitHub Actions runs', { openWorld: true }),
   list_github_actions_workflows: reads('List GitHub Actions workflows', { openWorld: true }),
   inspect_github_actions_run: reads('Inspect a GitHub Actions run', { openWorld: true }),

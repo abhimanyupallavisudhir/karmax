@@ -596,6 +596,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/(?:secrets|services|environment)(?:\/|$)/.test(p))
     return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/resources/.test(p)) return read ? 'task:read' : 'task:review:execute';
+  // A task's environment changes (wiki features/project-environment): who may exclude, apply or decline one is decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/environment-changes(?:\/[^/]+\/(?:selection|apply|decline))?$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/resource-candidates/.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
@@ -644,6 +646,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // The github tool decides each call itself, by repository and route (src/platform/github-rest.ts).
   if (p === '/api/agent/github/request' || p === '/api/agent/github/release-asset') return 'project:read';
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
+  if (p === '/api/agent/environment-changes') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   // A task takes back a question or request it asked (withdraw_ask).
@@ -6033,8 +6036,7 @@ export class Gateway {
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
           transferGeneration: (await store.kvGet(`project-transfer-current:${project.id}`)) ?? '' };
-        const { ProjectEnvironment, proposeEnvironment, beginEnvironmentBuild, finishEnvironmentBuild,
-          recoverEnvironmentBuild, environmentBuildRevision, environmentBuildIsActive, recordEnvironmentBuilder,
+        const { ProjectEnvironment, proposeEnvironment, recoverEnvironmentBuild, environmentBuildRevision,
         } = await import('../store/project-environment.js');
         const environments = new ProjectEnvironment(store);
         const sub = projectEnvironment[2];
@@ -6097,37 +6099,11 @@ export class Gateway {
             return this.json(res, 200, { recovered: true });
           }
           if (method === 'POST' && sub === 'build') {
-            const spec = (await environments.spec(project.id));
-            if (!spec) return this.json(res, 400, { error: 'accept or configure an environment proposal first' });
             const body = await this.body(req);
-            const executionConfig = (await store.effectiveProjectConfig(project));
-            let provider = String(body.provider ?? executionConfig.worldProvider ?? 'worktree');
-            // "Any": build for the computer it tries first among those that
-            // bake environments (E2B, Daytona); a VM world runs setup live.
-            if (provider === 'any') {
-              const reach = (await this.deps.providerConnections?.reachable(project.organizationId ?? 'org_personal')) ?? [];
-              const ordered = [...reach].sort((a, b) => Number(!!a.managed) - Number(!!b.managed));
-              const chosen = ordered.find((view) => view.features.environmentBuilds) ?? ordered[0];
-              if (!chosen) return this.json(res, 400, { error: 'connect a computer in Settings → Computers first' });
-              provider = chosen.provider;
-            }
-            const digest = environments.digest(spec);
-            const connection = ['e2b', 'daytona'].includes(provider)
-              ? (await this.deps.providerConnections?.resolve(project.organizationId, provider)) : undefined;
-            const { buildEnvironment } = await import('../world/environment-build.js');
-            const attempt = await beginEnvironmentBuild(store, project.id, buildScope, provider, digest);
-            void buildEnvironment({ provider, projectId: project.id, digest, spec, buildId: attempt.buildId,
-              resources: (await store.effectiveProjectConfig(project)).resources,
-              onBuilderCreated: id => recordEnvironmentBuilder(store, attempt, id),
-              assertActive: async () => { if (!await environmentBuildIsActive(store, attempt)) throw new Error('Environment build was invalidated.'); },
-              ...(connection ? { connection: { apiKey: connection.apiKey,
-                apiUrl: (connection.config as any)?.apiUrl, target: (connection.config as any)?.target,
-                template: (connection.config as any)?.template } } : {}) })
-              .then((result) => finishEnvironmentBuild(store, attempt, { ref: result.ref, ...(result.base ? { base: result.base } : {}), status: 'ready' }),
-                (error) => finishEnvironmentBuild(store, attempt,
-                  { status: 'failed', error: String(error instanceof Error ? error.message : error).slice(0, 800) }))
-              .catch(error => console.error('Failed to persist environment build completion', error));
-            return this.json(res, 202, { building: { provider, digest } });
+            const { startEnvironmentBuild } = await import('../world/environment-build-start.js');
+            const building = await startEnvironmentBuild(store, project, this.deps.providerConnections,
+              body.provider === undefined ? undefined : String(body.provider));
+            return this.json(res, 202, { building });
           }
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -6533,6 +6509,17 @@ export class Gateway {
           await this.deps.resources.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!);
           return this.json(res, 200, { discarded: true });
         } catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      const taskEnvironmentChange = p.match(/^\/api\/tasks\/([^/]+)\/environment-changes(?:\/([^/]+)\/(selection|apply|decline))?$/);
+      if (taskEnvironmentChange && ((method === 'GET' && !taskEnvironmentChange[2])
+        || (taskEnvironmentChange[3] === 'selection' && method === 'PUT') || (['apply', 'decline'].includes(taskEnvironmentChange[3] ?? '') && method === 'POST'))) {
+        try {
+          const [, taskId, changeId, action] = taskEnvironmentChange;
+          if (!changeId) return this.json(res, 200, await api.listEnvironmentChanges(token, taskId!));
+          const body = await this.body(req);
+          if (action === 'selection') return this.json(res, 200, await api.setEnvironmentChangeExcluded(token, taskId!, changeId, body.excluded));
+          return this.json(res, 200, await api.decideEnvironmentChange(token, taskId!, changeId, action as 'apply' | 'decline', { dismiss: body.dismiss === true }));
+        } catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
       const taskResourceCandidate = p.match(/^\/api\/tasks\/([^/]+)\/resource-candidates\/([^/]+)\/(adopt|discard)$/);
       if (taskResourceCandidate && method === 'POST') {
@@ -8174,6 +8161,11 @@ export class Gateway {
         try { return this.json(res, 200, await api.proposeProjectResource(token, b as any)); }
         catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      if (p === '/api/agent/environment-changes' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await api.proposeEnvironmentChange(token, b)); }
+        catch (error) { return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) }); }
       }
       if (p === '/api/agent/escalate' && method === 'POST') {
         const b = await this.body(req);
@@ -14816,7 +14808,7 @@ export class Gateway {
     // These endpoints operate on the authenticated calling task. Collaboration
     // additionally authorizes its target in the service after parsing the body.
     const callingTaskRoute = p === '/api/agent/git/publish'
-      || p === '/api/agent/resource-candidates' || p === '/api/agent/collaboration/request'
+      || p === '/api/agent/resource-candidates' || p === '/api/agent/environment-changes' || p === '/api/agent/collaboration/request'
       || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p);
     const scope = callingTaskRoute && authRecord.taskId && authRecord.taskId !== '*'
       ? { ...requestedScope, taskId: authRecord.taskId } : requestedScope;

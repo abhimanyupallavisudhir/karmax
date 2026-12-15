@@ -278,12 +278,12 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested', 'relay.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
-  'spend.approval-resolved', 'relay.approval-resolved'];
+  'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -7085,6 +7085,11 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
+    } else if (ev.type === 'environment.approval-requested') {
+      // An environment change (wiki features/project-environment): the people its task's Authorizer
+      // names who may change the project's settings, else the project's maintainers.
+      kind = 'approval-requested'; actionable = true;
+      users = await this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
     } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
       // A payment on a person's card, or browsing through a person's computer,
       // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).

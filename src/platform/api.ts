@@ -129,6 +129,9 @@ import { AuthorizationRequests, type AuthorizationRequest } from './authorizatio
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { untrustedBlock } from '../domain/untrusted.js';
+import { applyEnvironmentChange, changedFieldsWords, changesNothing, editedFields, environmentChange, environmentDiffMarkdown, formatDuration,
+  newCommands, normalizeEdit, recordEnvironmentChange, saveEnvironmentChange, taskEnvironmentChanges, type EnvironmentCheck } from './environment-changes.js';
+import { ProjectEnvironment } from '../store/project-environment.js';
 import { McpElicitations, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
 import { computerlessModelNeed } from '../agent/computerless.js';
@@ -361,6 +364,8 @@ function unwrapCause(e: unknown): string {
 
 /** How long to wait on a live workflow query before falling back to the snapshot. */
 const QUERY_TIMEOUT_MS = 3000;
+/** How long one command an environment change adds may run while it is checked (wiki features/project-environment). */
+export const ENVIRONMENT_CHECK_TIMEOUT_MS = 30 * 60_000;
 
 /**
  * How long to wait for the durable engine to *accept* a new workflow before we
@@ -1203,6 +1208,168 @@ export class KarmaxApi {
     try { await (await this.workflowHandle(taskId)).signal(SIG.resourceResolved); }
     catch (error) { if (!(error instanceof WorkflowNotFoundError)) throw error; }
     return result;
+  }
+
+  // ── environment changes an agent proposes (wiki features/project-environment) ──
+
+  /**
+   * `propose_environment_change`: the calling task proposes an edit to its
+   * project's Setup, Install and/or Boot commands. Every command the edit
+   * adds runs now in the task's own world, as the recipe would run it (Install
+   * in its repository's checkout); its exit code and duration are recorded,
+   * and one that fails refuses the proposal. An agent holding
+   * project:settings:write proposes too: the recipe runs in every future task.
+   * It rides with the task's Review (applied on Confirm unless excluded), or,
+   * for a task that will not reach Review soon (`now`, a long-running task, a
+   * workflow whose Review applies none, a task past Review), asks the task's
+   * Authorizer, who applies or declines it.
+   */
+  async proposeEnvironmentChange(token: string, input: { setup?: unknown; install?: unknown; boot?: unknown; why?: unknown; now?: unknown }) {
+    const caller = await this.requireCallingTask(token, 'propose_environment_change');
+    if (!caller.taskId || caller.taskId === '*') throw new CapabilityError('propose_environment_change requires a task-agent token');
+    const task = await this.deps.store.getTask(caller.taskId);
+    if (!task) throw new NotFoundError('calling task not found');
+    const project = await this.deps.store.getProject(task.projectId);
+    if (!project) throw new NotFoundError('calling task project is unavailable');
+    const organizationId = project.organizationId ?? 'org_personal';
+    const edit = normalizeEdit(input);
+    if (!edit.setup && !edit.install && !edit.boot) throw new ValidationError('name at least one of setup, install or boot');
+    const why = typeof input.why === 'string' && input.why.trim() ? input.why.trim().slice(0, 2000) : undefined;
+    const environments = new ProjectEnvironment(this.deps.store);
+    const spec = await environments.spec(project.id);
+    if (changesNothing(spec, edit)) throw new ValidationError('the recipe already has exactly these commands');
+    const handle = (await this.deps.store.currentWorld(task.id)) as WorldHandle | undefined;
+    const added = newCommands(spec, edit);
+    const checks: EnvironmentCheck[] = [];
+    if (added.length) {
+      if (!handle) throw new ValidationError('this task has no computer to run the new commands in');
+      const access = await this.openCollaborationWorld(task.id, handle);
+      try {
+        const repos = worldRepos(access.world.handle);
+        for (const name of Object.keys(edit.install ?? {}))
+          if (!repos.some((repo) => repo.name === name))
+            throw new ValidationError(`install: no repository "${name}" here; its repositories: ${repos.map((repo) => repo.name).join(', ') || 'none'}`);
+        for (const command of added) {
+          const cwd = command.repository ? repos.find((repo) => repo.name === command.repository)!.root : undefined;
+          const started = Date.now();
+          const result = await access.world.exec('bash', ['-lc', command.command], { ...(cwd ? { cwd } : {}), timeoutMs: ENVIRONMENT_CHECK_TIMEOUT_MS });
+          const durationMs = Date.now() - started;
+          if (result.code !== 0) {
+            const output = `${result.stderr || ''}${result.stdout ? `\n${result.stdout}` : ''}`.trim().slice(-1500);
+            throw new ValidationError(`\`${command.command}\`${cwd ? ` (in ${command.repository})` : ''} exited ${result.code} after ${formatDuration(durationMs)}`
+              + `${output ? `:\n${output}` : ''}\nNothing was proposed: fix it and propose again.`);
+          }
+          checks.push({ field: command.field, ...(command.repository ? { repository: command.repository } : {}), command: command.command,
+            exitCode: result.code, durationMs, ranAt: started });
+        }
+      } finally { await access.release(); }
+    }
+    const via = this.environmentChangeVia(task, input.now === true);
+    let audience: string[] | undefined;
+    let authorizerRoute: unknown;
+    if (via === 'approval') ({ audience, authorizerRoute } = await this.environmentChangeAudience(task, organizationId));
+    const { change, superseded } = await recordEnvironmentChange(this.deps.store, { taskId: task.id, projectId: project.id, organizationId,
+      change: edit, before: editedFields(spec, edit), checks, ...(why ? { why } : {}), via,
+      ...(audience ? { audience } : {}), ...(authorizerRoute ? { authorizerRoute } : {}) });
+    for (const prior of superseded) if (prior.via === 'approval')
+      await this.emitTaskEvent({ taskId: task.id, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId: prior.id, action: 'superseded' } });
+    await this.deps.store.appendAudit({ principalId: `task:${task.id}`, action: 'environment:change-propose', scopeKey: `project:${project.id}`,
+      detail: { changeId: change.id, via, change: edit, checks } });
+    if (via === 'approval') {
+      const ask = `Change ${changedFieldsWords(change)} in the project's environment`;
+      await this.emitTaskEvent({ taskId: task.id, type: 'environment.approval-requested', ts: Date.now(),
+        payload: { requestId: change.id, audience, ask } });
+    } else await this.emitTaskEvent({ taskId: task.id, type: 'environment.change-proposed', ts: Date.now(), payload: { changeId: change.id } });
+    return { id: change.id, via, checks: checks.map(({ command, exitCode, durationMs }) => ({ command, exitCode, durationMs })),
+      message: via === 'review'
+        ? 'Proposed with your Review: it is applied when the Review is confirmed, unless the reviewer excludes it.'
+        : `Asked ${audience?.length === 1 && audience[0] === '@maintainers' ? 'the project\'s maintainers' : 'this task\'s Authorizer'} to apply it; one click applies it.` };
+  }
+
+  /** Where a new environment change goes: with the task's Review, when that Review is still ahead and applies it on Confirm. */
+  private environmentChangeVia(task: TaskRecord, now: boolean): 'review' | 'approval' {
+    if (now || longRunningOn(task.params as Record<string, unknown> | undefined)) return 'approval';
+    const view = task.lastView;
+    if (view && (['done', 'cancelled'].includes(view.status) || ['merge', 'done'].includes(String(view.stage)))) return 'approval';
+    const [major, minor] = task.workflowVersion.split('.').map(Number);
+    const reviewMinor = task.workflow === 'software-dev' || task.workflow === 'goal' ? 19 : task.workflow === 'just-do' ? 5 : undefined;
+    const reviewApplies = reviewMinor !== undefined && Number.isFinite(major) && Number.isFinite(minor)
+      && (major! > 1 || (major === 1 && minor! >= reviewMinor));
+    // A pull request shipped from another task (software-dev ≥ 1.30) settles no data of its own.
+    if (!reviewApplies || (task.workflow !== 'just-do' && minor! >= 30 && (task.params as { shippedFrom?: unknown } | undefined)?.shippedFrom)) return 'approval';
+    return 'review';
+  }
+
+  /** Who an environment change asks (wiki features/task-authorizer): the people its Authorizer names who may change
+   *  the project's settings; when none of them may, the project's maintainers. Never automatic, never an agent. */
+  private async environmentChangeAudience(task: TaskRecord, organizationId: string): Promise<{ audience: string[]; authorizerRoute?: AuthorizerRoute }> {
+    const authorization = this.deps.authorization;
+    const field = await this.taskAuthorizer(task).catch(() => undefined);
+    if (!field || !authorization) return { audience: ['@maintainers'] };
+    const nominees = await authorizerNominees(this.deps.store, task, field);
+    const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
+      allows(await authorization.capabilities(`user:${userId}`, task.projectId, organizationId), 'project:settings:write'));
+    // `person` undefined: "Approve all I hold" never applies an environment change.
+    const routed = await this.routeByAuthorizer(field, { ...nominees, tasks: [], avatars: [] }, { users, tasks: [], avatars: [] }, undefined, organizationId);
+    if (routed.route.fallback) return { audience: ['@maintainers'], authorizerRoute: routed.route };
+    return { audience: routed.route.asked, authorizerRoute: routed.route };
+  }
+
+  private async emitTaskEvent(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) {
+    const seq = await this.deps.store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+  }
+
+  /** `GET /api/tasks/:id/environment-changes`: a task's environment changes, each with its diff. */
+  async listEnvironmentChanges(token: string, taskId: string) {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'get_task', { projectId: task.projectId, taskId });
+    return (await taskEnvironmentChanges(this.deps.store, taskId)).map((change) => ({ ...change, diff: environmentDiffMarkdown(change) }));
+  }
+
+  /** `PUT /api/tasks/:id/environment-changes/:changeId/selection {excluded}`: leave a Review's change out of its Confirm, or back in. */
+  async setEnvironmentChangeExcluded(token: string, taskId: string, changeId: string, excluded: unknown) {
+    if (typeof excluded !== 'boolean') throw new ValidationError('excluded must be a boolean');
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.require(token, 'exclude_environment_change', { projectId: task.projectId, taskId });
+    const change = await environmentChange(this.deps.store, taskId, changeId);
+    if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
+    if (change.via !== 'review') throw new ValidationError('this change asks for approval: apply or decline it instead');
+    if (change.status !== 'pending' || task.lastView?.state?.applyingResources)
+      throw new ConflictError('this change can only be included or excluded before its Review is confirmed');
+    return saveEnvironmentChange(this.deps.store, { ...change, excluded, updatedAt: Date.now() });
+  }
+
+  /**
+   * `POST /api/tasks/:id/environment-changes/:changeId/apply` | `/decline {dismiss?}`:
+   * a change that asked for approval. Whoever may change the project's
+   * settings decides, except the proposing task itself. Ignore (`dismiss`)
+   * stops it asking anyone; it stays answerable.
+   */
+  async decideEnvironmentChange(token: string, taskId: string, changeId: string, action: 'apply' | 'decline', options: { dismiss?: boolean } = {}) {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const change = await environmentChange(this.deps.store, taskId, changeId);
+    if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
+    const caller = await this.require(token, 'decide_environment_change', { projectId: task.projectId });
+    if (caller.taskId === taskId) throw new CapabilityError('A task does not decide its own environment change: a person, or whoever its Authorizer names, does');
+    if (change.via !== 'approval') throw new ValidationError('this change rides with its task\'s Review: Confirm applies it, Exclude leaves it out');
+    if (change.status !== 'pending') return change;
+    if (task.lastView?.status === 'cancelled') throw new ConflictError('its task was cancelled, so its environment change is not applied');
+    const by = decidingPrincipal(caller);
+    if (action === 'decline' && options.dismiss) {
+      const next = await saveEnvironmentChange(this.deps.store, { ...change, dismissed: true, updatedAt: Date.now() });
+      await this.emitTaskEvent({ taskId, type: 'environment.approval-dismissed', ts: Date.now(), payload: { requestId: change.id, by } });
+      return next;
+    }
+    const now = Date.now();
+    const next = action === 'apply'
+      ? await applyEnvironmentChange(this.deps.store, change, by, this.deps.providerConnections)
+      : await saveEnvironmentChange(this.deps.store, { ...change, status: 'declined', updatedAt: now, resolution: { action: 'decline', by, at: now } });
+    await this.emitTaskEvent({ taskId, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId: change.id, action, by } });
+    return next;
   }
 
   // ── another task's files (wiki features/task-files) ─────────────────────────
@@ -5429,6 +5596,17 @@ export class KarmaxApi {
               ...(requester ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/allow`, body: { always: true } }, tip: `${possessive(requester)} tasks use it from now on, without asking` }] : []),
               { label: 'Decline', route: { method: 'POST', path: `${route}/deny`, body: {} } }] } : {}) };
       }
+      case 'environment': {
+        // Whoever may change the project's settings, never the proposing task itself (wiki features/project-environment).
+        const may = reader.taskId !== raw.request.taskId && await check('project:settings:write', { projectId: task.projectId });
+        const route = `/api/tasks/${encodeURIComponent(raw.request.taskId)}/environment-changes/${encodeURIComponent(raw.request.id)}`;
+        const asked = may ? [] : await this.deps.store.humanAudience(task.id, raw.request.audience ?? ['@maintainers']);
+        const waitingOn = may ? undefined : (await this.authz.names(asked.map((id) => `user:${id}`))) ?? 'someone who may change the project\'s settings';
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
+          ...(may ? { dismissRoute: { method: 'POST', path: `${route}/decline`, body: { dismiss: true } },
+            actions: [{ label: 'Apply', primary: true, route: { method: 'POST', path: `${route}/apply`, body: {} }, tip: 'Every new task gets it' },
+              { label: 'Decline', route: { method: 'POST', path: `${route}/decline`, body: {} } }] } : {}) };
+      }
     }
   }
 
@@ -5625,6 +5803,14 @@ export class KarmaxApi {
           await this.deps.store.appendAudit({ principalId: by, action: 'payment.request.withdrawn', scopeKey: `project:${task.projectId}`,
             detail: { requestId, taskId, reason } });
           await emit({ taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId, status: 'canceled', reason } });
+        }
+        break;
+      }
+      case 'environment': {
+        const change = await environmentChange(this.deps.store, taskId, requestId);
+        if (change?.status === 'pending') {
+          await saveEnvironmentChange(this.deps.store, { ...change, status: 'withdrawn', updatedAt: Date.now(), withdrawn: { by, reason } });
+          await emit({ taskId, type: 'environment.approval-resolved', ts: Date.now(), payload: { requestId, action: 'withdraw', by, reason } });
         }
         break;
       }
