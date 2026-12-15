@@ -251,12 +251,30 @@ describe('events in the console', () => {
     // Below the usual task list (or its empty state), never above it.
     expect(await page.locator('* + .store-recs').count()).toBe(1);
     expect(await page.locator('.store-recs + *').count()).toBe(0);
-    // Only what can run now; the rest wait in the store, and the GitHub they lack is said once.
+    // Every entry the project has not taken: what can run now first, then the
+    // rest, each in the store's own order and each saying what it lacks.
+    const token = (await tokens.mintPrincipal('user:test', ['*'], project.id)).token;
+    const listing = (await api.listTaskStore(token, project.id)).filter((item) => !item.installed?.length && !item.task.params?.avatar);
+    const ready = listing.filter((item) => !item.missing?.length).map((item) => item.id);
+    const waiting = listing.filter((item) => item.missing?.length).map((item) => item.id);
+    expect(ready).toEqual(['project-wiki', 'tag-tasks']);
+    expect(waiting.length).toBe(6);
     expect(await recs.locator('[data-store-task]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-store-task'))))
-      .toEqual(['project-wiki', 'tag-tasks']);
-    expect(await recs.locator('.store-recs-more').innerText()).toMatch(/^6 more in the Task store\s*·\s*Connect GitHub$/);
-    expect(await recs.locator('.store-recs-more a', { hasText: 'Connect GitHub' }).getAttribute('href')).toBe('/personal/factory/settings#project');
-    expect(await recs.textContent()).not.toContain('Needs GitHub');
+      .toEqual([...ready, ...waiting]);
+    expect(await recs.textContent()).not.toContain('more in the Task store');
+    expect(await recs.locator('.store-recs-more').count()).toBe(0);
+    // A row that needs GitHub says so, and that is where to connect it; its
+    // Install cannot work yet.
+    const needsGithub = recs.locator('.store-row[data-store-task="build-planned-issues"]');
+    const need = needsGithub.locator('a.store-need');
+    expect(await need.textContent()).toBe('Needs GitHub');
+    expect(await need.getAttribute('href')).toBe('/personal/factory/settings#project-git');
+    expect(await need.getAttribute('title')).toBe('Connect a GitHub repository to this project first');
+    const run = needsGithub.locator('[data-store-run]');
+    expect(await run.textContent()).toBe('Install');
+    expect(await run.isDisabled()).toBe(true);
+    // A ready row keeps its one click.
+    expect(await recs.locator('.store-row[data-store-task="project-wiki"] [data-store-run]').isDisabled()).toBe(false);
     if (process.env.KARMAX_SCREENSHOT_DIR) await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-recommended.png') });
     await recs.locator('#store-recs-dismiss').click();
     expect(await recs.count()).toBe(0);
@@ -270,6 +288,9 @@ describe('events in the console', () => {
     await store.updateUserPreferences('me', { undismiss: [`task-store:${project.id}`] });
     await elsewhere.page.reload();
     await elsewhere.page.locator('.store-recs').waitFor();
+    // What a row lacks is one click from where it is fixed.
+    await elsewhere.page.locator('.store-recs .store-row[data-store-task="build-planned-issues"] a.store-need').click();
+    await expect.poll(() => elsewhere.page.url()).toMatch(/\/personal\/factory\/settings#project-git$/);
     expect(errors).toEqual([]);
     expect(elsewhere.errors).toEqual([]);
   });
