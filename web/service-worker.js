@@ -84,6 +84,8 @@ self.addEventListener('push', (event) => {
     data: { url: sameOrigin(message.url) },
     icon: '/brand/icon-192.png',
     requireInteraction: message.urgency === 'critical',
+    // The same ask again (asked anew, or louder) alerts again instead of silently replacing its notification.
+    renotify: !!message.tag && (message.urgency === 'high' || message.urgency === 'critical'),
   }));
 });
 

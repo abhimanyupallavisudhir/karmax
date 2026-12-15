@@ -2547,8 +2547,11 @@ export class Gateway {
           }
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
+          const missedAlert = await this.missedAlertView(current.user.id);
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
           preferences: (await this.deps.store.userPreferences(current.user.id)),
+          // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
+          ...(missedAlert ? { missedAlert } : {}),
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -5304,6 +5307,18 @@ export class Gateway {
         const subject = requireHumanSubject(callerIdentity);
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
+      }
+      // The first urgent ask that could not interrupt this person, while still
+      // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
+      // Without organizationId: whichever of the person's organizations has one.
+      if (p === '/api/inbox/unalerted') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
+        if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
+        if (method === 'DELETE') {
+          await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
+          return this.json(res, 200, { missed: null });
+        }
       }
       if (p === '/api/inbox/preferences') {
         const subject = requireHumanSubject(callerIdentity);
@@ -14556,6 +14571,16 @@ export class Gateway {
   /** Bind the pre-OAuth affirmative click to the identity returned by the social
    * provider. The opaque, short-lived HttpOnly cookie contains no policy data or
    * user identifier; the server consumes its hashed one-time record here. */
+  /** The first urgent ask that could not alert this person, as the console shows it
+   * (wiki features/push-and-voice § Who an ask can alert): in one organization, or any. */
+  private async missedAlertView(userId: string, organizationId?: string) {
+    const store = this.deps.store;
+    const missed = organizationId ? await store.missedAlert(userId, organizationId) : await store.missedAlertAnywhere(userId);
+    if (!missed) return null;
+    const task = (await store.taskHeaders([missed.taskId])).get(missed.taskId);
+    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
+  }
+
   private async consumeSignupPolicyAcceptance(req: http.IncomingMessage, userId: string, email: string): Promise<void> {
     const cookie = String(req.headers.cookie ?? '').split(';').map((part) => part.trim())
       .find((part) => part.startsWith('krmax_policy_acceptance='));
