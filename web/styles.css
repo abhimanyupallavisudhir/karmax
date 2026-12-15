@@ -3869,6 +3869,7 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
+.push-last-send.warn { color: var(--danger); }
 .attach-file-button:focus,
 .attach-file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
 /* The prompt's clean bottom row: the "wiki context" field — no border, just a

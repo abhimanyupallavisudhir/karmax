@@ -6514,7 +6514,7 @@ async function loadInbox(changed) {
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
+  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -35865,15 +35865,41 @@ async function appSignIn() {
   if (keepsToken && answer.deviceToken) await signIn.saveDeviceToken({ token: answer.deviceToken }).catch(() => {});
   return boot();
 }
+// Who answered a push: the push service as people know it (the push log, wiki features/push-and-voice § Push log).
+function pushServiceName(service) {
+  const host = String(service || '');
+  if (host === 'Firebase' || /(^|\.)(googleapis|google)\.com$/.test(host)) return 'Google';
+  if (/(^|\.)push\.apple\.com$/.test(host)) return 'Apple';
+  if (/(^|\.)push\.services\.mozilla\.com$/.test(host)) return 'Mozilla';
+  if (/(^|\.)notify\.windows\.com$/.test(host)) return 'Microsoft';
+  return host === 'desktop app' ? 'the app' : host || 'the push service';
+}
+// What became of a push, in a few words: "taken by Google", "refused (403)".
+function pushOutcomeText(send) {
+  const by = pushServiceName(send.service);
+  if (send.outcome === 'accepted') return send.service === 'desktop app' ? 'shown by the app' : `taken by ${by}`;
+  if (send.outcome === 'gone') return `${by} no longer knows it`;
+  if (send.outcome === 'skipped') return 'app not running';
+  return `${send.outcome === 'refused' ? 'refused' : 'failed'}${send.status ? ` (${send.status})` : ''}`;
+}
+// A device's last push: when, and what its push service did with it; the tooltip says what "taken" means.
+function pushLastSendHtml(device) {
+  const send = device.lastSend;
+  if (!send) return device.lastPushedAt ? `Last alert ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`;
+  const tip = send.outcome === 'accepted' && send.service !== 'desktop app'
+    ? `${pushServiceName(send.service)} took the alert for this device. If it didn’t show, check the device’s notification settings for ${siteName()} and its browser.`
+    : send.detail || pushOutcomeText(send);
+  return `<span class="push-last-send${send.outcome === 'accepted' ? '' : ' warn'}" title="${esc(tip)}">${send.test ? 'Test alert' : 'Last alert'} ${esc(fmtAgo(send.at))} · ${esc(pushOutcomeText(send))}</span>`;
+}
 function pushDevicesHtml(devices, current, blocked = false) {
   const others = devices.filter((device) => device.id !== current?.id);
   return `<div class="setting-row" id="push-device-row">
       <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
-      <span class="setting-value"></span>
+      <span class="setting-value setting-muted">${current?.lastSend ? pushLastSendHtml(current) : ''}</span>
       <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
-      <span class="setting-value setting-muted">${device.lastPushedAt ? `Last push ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`}</span>
+      <span class="setting-value setting-muted">${pushLastSendHtml(device)}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop push to ${esc(device.label || 'this device')}" title="Stop push to ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
     </div>`).join('')}`;
 }
@@ -35940,9 +35966,17 @@ function setNotifyPref(level, behaviour, on) {
 }
 // Announce new asks and priority increases after the first list; opening the
 // app must never replay the backlog as a burst of notifications.
+// A row seen before arrives again when it got louder, or was asked anew (a newer
+// createdAt: #1494's second SMS code, as critical as the first, showed nothing).
 function inboxArrivals(previous, items) {
-  return previous ? items.filter((item) => item.unread && (!previous.has(item.id)
-    || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
+  return previous ? items.filter((item) => {
+    if (!item.unread) return false;
+    if (!previous.has(item.id)) return true;
+    const seen = previous instanceof Map ? previous.get(item.id) : undefined;
+    if (seen === undefined) return false;
+    return typeof seen === 'number' ? urgencyRank(item.urgency) > seen
+      : urgencyRank(item.urgency) > seen.rank || Number(item.createdAt || 0) > seen.at;
+  }) : [];
 }
 // `here`: asks about the task on screen (read as they arrived): no system popup
 // over the page they are on (the in-app alert shows in its place), and their
@@ -36653,7 +36687,7 @@ function notificationsCard() {
         <span class="urgency-chip ${level}">${level.charAt(0).toUpperCase() + level.slice(1)}</span>
         ${behaviours.map((behaviour) => { const server = SERVER_BEHAVIOURS.includes(behaviour.key); return `<span><input type="checkbox" data-notify="${level}:${behaviour.key}"
           aria-label="${behaviour.label} for ${level} urgency" ${behaviour.key === 'email' && !emailReady ? `title="${esc(headTip.email)}"` : ''} ${(server ? serverValue(behaviour.key, level) : prefs[level][behaviour.key]) ? 'checked' : ''} ${server && (behaviour.key === 'email' && !emailReady || S.deliveryPreferences?.organizationId !== S.organizationId) ? 'disabled' : ''}/></span>`; }).join('')}
-        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification">Test</button></span>
+        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification here, and to your devices if Push is on">Test</button></span>
       </div>`).join('')}
     </div>
     <div class="setting-rows ruled">
@@ -36717,17 +36751,30 @@ function wireNotificationsCard() {
     if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
       Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
-  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', () => {
+  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', async () => {
     const level = button.dataset.notifyTest;
     const behaviour = notifyPrefs()[level];
     if (behaviour.visual) showVisualNotification({ id: `test-${level}`, urgency: level, kind: 'escalated', task: { title: `Test ${level} notification` } });
     if (behaviour.sound) playNotificationSound(level);
     const shown = behaviour.notify && showSystemNotification({ id: `test-${level}`, urgency: level,
       kind: 'escalated', task: { title: `Test ${level} notification` } });
-    toast(behaviour.notify && !shown
-      ? 'Allow notifications in this browser to see the popup.'
-      : behaviour.notify || behaviour.sound || behaviour.visual ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
-    behaviour.notify && !shown);
+    // Pushed at this level: every device of theirs rings too, and says what its push service did
+    // (#1494: FCM took two alerts that neither device showed). Its popup here replaces the one above (same tag).
+    let sent = [];
+    if ($('#main').querySelector(`[data-notify="${level}:push"]`)?.checked) {
+      button.disabled = true;
+      try { sent = (await api('/api/user/push-test', { method: 'POST', body: JSON.stringify({ urgency: level }) })).sent; }
+      catch (error) { if (error.status !== 409) return toast(error.message, true); }
+      finally { button.disabled = false; }
+      wirePushDevices().catch(() => {});
+    }
+    const failed = sent.filter((send) => send.outcome !== 'accepted');
+    const here = behaviour.notify || behaviour.sound || behaviour.visual;
+    toast(failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.`
+      : behaviour.notify && !shown && !sent.length ? 'Allow notifications in this browser to see the popup.'
+      : sent.length ? `Sent a ${level} notification${here ? ' here and' : ''} to ${sent.length} device${sent.length === 1 ? '' : 's'}.`
+      : here ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
+    failed.length > 0 || (behaviour.notify && !shown && !sent.length));
   }));
   $('#notify-permission')?.addEventListener('click', async () => {
     try { await Notification.requestPermission(); } catch {}

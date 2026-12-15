@@ -105,6 +105,20 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.close();
     });
 
+    it("counts only a person's answer: a message from the task it reports to answers nothing (#1494)", async () => {
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Verify the Google account');
+      await f.view(t.id, {}, f.at(NOW - DAY));
+      await f.ask(t.id, 'Google has just texted a 6-digit code. Reply with it now.', f.at(NOW - DAY + MIN));
+      // The CEO's note about a port clash wakes the task mid-ask: not an answer.
+      await f.say(t.id, 'task:task_ceo', 'Port 9222 is taken by #1492: use 9223.', f.at(NOW - DAY + 2 * MIN));
+      await f.ledger.project();
+      expect(await f.touches()).toEqual([]);
+      await f.say(t.id, OWNER, '482913', f.at(NOW - DAY + 10 * MIN));
+      await f.ledger.project();
+      expect(await f.touches()).toEqual([expect.objectContaining({ kind: 'question', userId: OWNER, raisedAt: NOW - DAY + MIN, answeredAt: NOW - DAY + 10 * MIN })]);
+    });
+
     it('counts a question re-asked unanswered as one touch from its first ask; one asked again after an answer is avoidable (#1190)', async () => {
       const f = await seed();
       const t = await f.task(f.web.id, 'Ship iOS');

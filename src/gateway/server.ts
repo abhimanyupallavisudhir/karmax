@@ -288,6 +288,8 @@ export interface GatewayDeps {
   nativePush?: import('../collaboration/native-push.js').NativePush;
   /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
   desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
+  /** A test alert to each of a person's devices, and each push service's answer (PushDeliveryAdapter.test). */
+  pushTest?: (userId: string, urgency: import('../domain/types.js').Urgency) => Promise<import('../domain/types.js').PushSend[]>;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
@@ -379,7 +381,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
-  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
@@ -5351,6 +5353,24 @@ export class Gateway {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
       }
+      // The push log (7 days): each push to each of the person's devices and what its push service answered.
+      if (p === '/api/user/push-sends' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const device = url.searchParams.get('device') ?? undefined;
+        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
+          ...(device ? { deviceId: device } : {}) }));
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      if (p === '/api/user/push-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const sent = await this.deps.pushTest(subject.userId, urgency as import('../domain/types.js').Urgency);
+        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
+        return this.json(res, 200, { sent });
+      }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
@@ -5363,7 +5383,7 @@ export class Gateway {
           return browser;
         };
         if (!pushSubscription[1] && method === 'GET')
-          return this.json(res, 200, (await store.listPushSubscriptions(subject.userId)).map(shown));
+          return this.json(res, 200, (await store.listPushDevices(subject.userId)).map(shown));
         if (!pushSubscription[1] && method === 'POST') {
           const b = await this.body(req);
           if (b.label !== undefined && typeof b.label !== 'string') return this.json(res, 400, { error: 'label must be text' });

@@ -368,11 +368,12 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
+  const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+    log: (line) => console.warn(`[push] ${line}`) });
   const deliveryAdapters = {
     browser: new BrowserDeliveryAdapter(),
-    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
-      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
-      log: (line) => console.warn(`[push] ${line}`) }),
+    push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
   };
@@ -523,6 +524,7 @@ async function main() {
     // Exactly the channels wired into the DeliveryDispatcher above, so the console
     // can disable a switch it cannot honour instead of reporting a false "saved".
     pushKeys,
+    pushTest: (userId: string, urgency: import('./domain/types.js').Urgency) => pushDelivery.test(userId, urgency),
     nativePush,
     desktopPush,
     deliveryChannels: [

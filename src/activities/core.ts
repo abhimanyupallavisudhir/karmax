@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { askReachNoticeKey } from '../domain/alert-reach.js';
 import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
@@ -4939,6 +4940,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const last = messages.length - 1;
           messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
           await store.kvDelete(formNoticeKey);
+        }
+      }
+      // Who its last escalate_to_human reached, and through what: that call stopped
+      // its turn before it could read the result (src/domain/alert-reach.ts askReachNotice).
+      const reachNoticeKey = askReachNoticeKey(args.taskId, speaker);
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(reachNoticeKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+          await store.kvDelete(reachNoticeKey);
         }
       }
       // What people changed on the task's to-do list since the agent was last

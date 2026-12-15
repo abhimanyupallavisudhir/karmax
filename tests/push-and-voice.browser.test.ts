@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
-import { vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway;
@@ -72,7 +72,12 @@ function fakeBrowser({ speech, push }: { speech: boolean; push: boolean }) {
 
 beforeAll(async () => {
   browser = await launchChromium();
-  g = await hostedGateway(({ broker }) => ({ pushKeys: vaultVapidKeys(broker), deliveryChannels: ['browser', 'push'] }));
+  g = await hostedGateway(({ store, broker }) => {
+    // The push services, faked: Google takes every message; Apple refuses ours (a bad VAPID JWT).
+    const fetcher = (async (url: string) => new Response(null, { status: url.includes('apple') ? 403 : 201 })) as unknown as typeof fetch;
+    const push = new PushDeliveryAdapter({ store, keys: vaultVapidKeys(broker), fetcher, publicUrl: 'https://tavya.example', siteName: async () => 'tavya' });
+    return { pushKeys: vaultVapidKeys(broker), deliveryChannels: ['browser', 'push'], pushTest: (userId: string, urgency: 'low' | 'normal' | 'high' | 'critical') => push.test(userId, urgency) };
+  });
 }, 60_000);
 afterAll(async () => { await g?.close(); await browser?.close(); });
 
@@ -430,6 +435,35 @@ it('turns push on for this device from the notification settings, asking permiss
       // Her other devices are listed under this one, each removable.
       await expect.poll(() => card.locator('.push-device .setting-label').allInnerTexts()).toEqual(['Chrome on Android']);
       await shot(page, 'push-settings', '#notifications');
+    });
+
+    // #1494: FCM took an alert for each of the owner's devices; neither showed it, and nothing said so.
+    await step('each device says what its last alert did, and a level\'s Test rings them all', async () => {
+      await g.store.recordPushSends(user.id, [{ deviceId: phone.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+        { at: Date.now() - 120_000, inboxId: 'inbox_x', taskId: 'task_x' });
+      const mac = await g.store.savePushSubscription(user.id, { endpoint: 'https://web.push.apple.com/bea-mac',
+        keys: { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' },
+        label: 'Safari on Mac' });
+      expect((await consoleRequest<any[]>(context, g.url, 'GET', '/api/user/push-subscriptions')).find((device) => device.id === phone.id)?.lastSend)
+        .toMatchObject({ outcome: 'accepted', service: 'fcm.googleapis.com', status: 201 });
+      const phoneRow = card.locator('.push-device', { hasText: 'Chrome on Android' });
+      // A level's Test rings its devices too, where that level is pushed.
+      const test = card.locator('[data-notify-test="critical"]');
+      expect(await test.getAttribute('title')).toBe('Send a test critical notification here, and to your devices if Push is on');
+      await test.click();
+      await page.locator('.toast', { hasText: 'Not sent to Safari on Mac (refused (403)).' }).waitFor();
+      await expect.poll(() => phoneRow.locator('.push-last-send').innerText()).toMatch(/^Test alert .+ · taken by Google$/);
+      expect(await phoneRow.locator('.push-last-send').getAttribute('title')).toMatch(/Google took the alert for this device\. If it didn’t show, check/);
+      const macRow = card.locator('.push-device', { hasText: 'Safari on Mac' });
+      await expect.poll(() => macRow.locator('.push-last-send.warn').innerText()).toMatch(/^Test alert .+ · refused \(403\)$/);
+      expect((await g.store.listPushSends(user.id)).filter((send) => send.test).map((send) => send.outcome).sort()).toEqual(['accepted', 'accepted', 'refused']);
+      if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications'); }
+      // A level not pushed tests this browser alone.
+      await card.locator('[data-notify-test="low"]').click();
+      await page.locator('.toast', { hasText: 'low notifications are silent.' }).waitFor();
+      expect((await g.store.listPushSends(user.id)).filter((send) => send.test)).toHaveLength(3);
+      await card.getByRole('button', { name: 'Stop push to Safari on Mac' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(mac.id);
     });
 
     await step('another device can be removed from here', async () => {

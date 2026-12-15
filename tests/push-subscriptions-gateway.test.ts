@@ -61,6 +61,8 @@ describe('push subscriptions through the gateway', () => {
       client: {} as any, api: {} as any, taskQueue: 'test', staticDir: home,
       agentInfo: { provider: 'mock', reason: 'push test' }, worlds: new WorldRegistry(),
       pushKeys: async () => vapid, nativePush, deliveryChannels: ['browser', 'push'],
+      pushTest: async (userId: string) => (await store.listPushSubscriptions(userId)).map((device) =>
+        ({ deviceId: device.id, kind: device.kind, label: device.label, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })),
     } as any);
     const running = await gateway.listen(await findFreePortFrom(48_700));
     base = running.url;
@@ -112,6 +114,29 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${added.body.id}`)).status).toBe(200);
     expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body).toEqual([]);
     expect((await call('bob', 'GET', '/api/user/push-subscriptions')).body).toHaveLength(1);
+  });
+
+  // #1494: what each push service answered, and a test alert people send themselves.
+  it('shows each person their own push log and sends their own test alert', async () => {
+    for (const [method, route] of [['GET', '/api/user/push-sends'], ['POST', '/api/user/push-test']])
+      expect(routeCapability(method!, route!), `${method} ${route}`).toBe('none');
+    expect(PLATFORM_API_CATALOG.identityRequirements.humanSubject).toContain('POST /api/user/push-test');
+    expect(await call('alice', 'POST', '/api/user/push-test')).toEqual({ status: 409, body: { error: expect.stringMatching(/No device of yours has push on/) } });
+    const device = (await call('alice', 'POST', '/api/user/push-subscriptions',
+      { endpoint: 'https://fcm.googleapis.com/fcm/send/alice-laptop', keys, label: 'Chrome on Linux' })).body;
+    await store.recordPushSends('alice', [{ deviceId: device.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+      { at: Date.now(), inboxId: 'inbox_1', taskId: 'task_1' });
+    expect((await call('alice', 'POST', '/api/user/push-test', { urgency: 'urgent' })).status).toBe(400);
+    const tested = await call('alice', 'POST', '/api/user/push-test', { urgency: 'high' });
+    expect(tested).toEqual({ status: 200, body: { sent: [expect.objectContaining({ deviceId: device.id, label: 'Chrome on Linux', outcome: 'accepted' })] } });
+    const log = await call('alice', 'GET', `/api/user/push-sends?device=${device.id}`);
+    expect(log.body).toEqual([expect.objectContaining({ deviceId: device.id, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201, taskId: 'task_1' })]);
+    expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body.find((entry: any) => entry.id === device.id).lastSend)
+      .toMatchObject({ outcome: 'accepted', status: 201 });
+    expect((await call('bob', 'GET', '/api/user/push-sends')).body).toEqual([]);
+    expect((await call('robot', 'GET', '/api/user/push-sends')).status).toBe(403);
+    expect((await call('robot', 'POST', '/api/user/push-test')).status).toBe(403);
+    expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${device.id}`)).status).toBe(200);
   });
 
   it('needs a person, and a real push service endpoint with well-formed keys', async () => {
