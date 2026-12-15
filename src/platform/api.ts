@@ -66,7 +66,7 @@ import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSo
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
-import { reachLine, unreachableNote } from '../domain/alert-reach.js';
+import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
@@ -7648,18 +7648,37 @@ export class KarmaxApi {
     args = { ...args, audience: canonicalSelectors(args.audience) };
     // A form nobody would be shown is refused here, saying why (wiki features/message-forms).
     assertMessageForms(String(args.message ?? ''));
-    // The question it replaces: checked first, closed once this one is asked (as of now, so it points at this one).
-    const replacing = args.replaces ? Date.now() : undefined;
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { check: true });
-    const asked = await this.escalateToHumanAsked(token, caller, args);
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { at: replacing });
-    return asked;
+    // The question it replaces: checked first, closed (as of now, so it points at this one)
+    // once this one is valid, before the escalation stops the asking agent's turn and its
+    // token with it: nothing after asking may still need it (#1494: #1456's `replaces` at
+    // 20:39 was never recorded).
+    // A replaced question stays open until the one replacing it is asked (conversationAsks).
+    // A reworded copy is the same ask to the person's devices: it keeps the one it replaces' ring key.
+    const replaces = args.replaces;
+    if (replaces) await this.withdrawAsk(token, replaces, { replaced: true }, { check: true });
+    const ringAsk = replaces ? await this.replacedAskRingKey(caller, replaces) : undefined;
+    return this.escalateToHumanAsked(token, caller, { ...args, ...(ringAsk ? { ringAsk } : {}),
+      ...(replaces ? { beforeAsking: async () => { await this.withdrawAsk(token, replaces, { replaced: true }, { at: Date.now() }); } } : {}) });
+  }
+
+  /** The ring key (askRingKey) of the question an escalation replaces: its own escalation's, else its words'. */
+  private async replacedAskRingKey(caller: ScopedToken, itemId: string): Promise<string | undefined> {
+    const taskId = caller.taskId !== '*' ? caller.taskId : undefined;
+    const messageId = /^(?:form|question):(.+?)(?::\d+)?$/.exec(itemId)?.[1];
+    if (!taskId || !messageId) return undefined;
+    const view = await this.deps.store.taskSnapshotAsync(taskId).catch(() => undefined);
+    const text = view?.messages?.find((message) => message.id === messageId)?.text;
+    if (typeof text !== 'string') return undefined;
+    const escalation = (await this.deps.store.eventsOfType(taskId, 'task.escalated')).findLast((event) => event.payload?.detail === text);
+    return typeof escalation?.payload?.ask === 'string' && escalation.payload.ask ? escalation.payload.ask : askRingKey(text);
   }
 
   private async escalateToHumanAsked(
     token: string,
     caller: ScopedToken,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; ringAsk?: string;
+      /** Run once the ask is valid, before anything stops the asking turn (and its token). */
+      beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
     const taskId = args.taskId ?? (caller.taskId !== '*' ? caller.taskId : undefined);
     if (!taskId) throw new Error('taskId is required for a non-task caller');
@@ -7719,6 +7738,7 @@ export class KarmaxApi {
     const detail = String(args.message ?? '').trim();
     if (!detail) throw new Error('message is required');
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
+    await args.beforeAsking?.();
 
     let held: TaskView;
     if (!redirect && passing?.count) {
@@ -7754,13 +7774,18 @@ export class KarmaxApi {
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated) },
+        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
     const people = audience.filter((selector) => !selector.startsWith('avatar:'));
     const reach = people.length ? await this.alertReaches(task, people, event.payload.urgency) : undefined;
     if (reach) held = { ...held, reached: reach.reached, ...(reach.note ? { note: reach.note } : {}) } as TaskView;
+    // The asking agent's turn stopped inside this call, so it never reads this result:
+    // what reached whom is told on its next turn (runAgentTurn's reach notice).
+    if (reach?.reached.length && caller.taskId === taskId)
+      await this.deps.store.kvSet(askReachNoticeKey(taskId, caller.participant ?? caller.role ?? MAIN_AGENT),
+        askReachNotice(event.ts, reach.reached, reach.note)).catch(() => undefined);
     // After the escalation, so its approvals are the people's ask (one actionable row per task).
     if (passing?.count) await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
     if (task.parentTaskId && caller.taskId === taskId) await this.noteInParent(task, audience, detail);
@@ -11601,7 +11626,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
     if (!organizationId) return { reached: [] };
     const users = (await this.deps.store.humanAudience(task.id, selectors));
-    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency)));
+    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency, task.id)));
     const note = unreachableNote(reaches);
     return { reached: reaches.map(reachLine), ...(note ? { note } : {}) };
   }
@@ -11653,6 +11678,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   async messageAgent(token: string, taskId: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(noTaskMessage(taskId));
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
@@ -11975,7 +12001,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
     // collaboration) carry payloads whose absence wedges the receiver.
-    if (!scopedTask) throw new NotFoundError(`no task ${taskId}`);
+    if (!scopedTask) throw new NotFoundError(noTaskMessage(taskId));
     if (!PUBLIC_TASK_SIGNALS.has(signal)
       && !scopedTask.lastView?.actions?.some((action) => action.kind === 'signal' && action.name === signal))
       throw new ValidationError(`signal "${signal}" cannot be sent to a task`);
@@ -14596,4 +14622,11 @@ function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
 /** The saved copies an item's attachments name (wiki features/task-status § Attachments). */
 function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): string[] {
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
+}
+
+/** "no task X", and for a #number what to pass instead (#1494: "2" meant the CEO, #2 of another project). */
+export function noTaskMessage(taskId: string): string {
+  return /^#?\d+$/.test(String(taskId).trim())
+    ? `no task ${taskId}: task_id takes a task's id (task_…), not its #number. find_task(project_id, number) gives the id (for a task in another project, pass that project's id)`
+    : `no task ${taskId}`;
 }
