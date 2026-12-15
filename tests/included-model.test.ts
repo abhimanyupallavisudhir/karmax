@@ -225,6 +225,33 @@ describe('the organization\'s OpenRouter key', () => {
     expect(keys.get('hash1')!.limit).toBe(1.5); // $3 left at tavya's prices
   });
 
+  it('at cost (#1484): its limit is the credit left ÷ 1.1722, and each sweep lowers it as the credit falls', async () => {
+    const f = await fixture();
+    await f.store.startPassThroughPricing(T - 1000);
+    await startComputeTrial(f.store, f.organization.id, 'owner', T); // $5 of credit: $4.2654 at OpenRouter's prices
+    await includedModelKey(f.store, f.broker, f.organization.id, T + 1000);
+    expect(keys.get('hash1')!.limit).toBe(4.2654);
+    // $1 at OpenRouter is $1.172222 of credit; the next turn's limit is unchanged.
+    f.spend(1);
+    expect(await syncIncludedModelUsage(f.store, f.broker, f.organization.id, { taskId: 'task_1' }, T + 2000)).toBe(1_000_000);
+    expect((await computeCredit(f.store, f.organization.id, T + 2000)).usedMicros).toBe(1_172_222);
+    expect(keys.get('hash1')!.limit).toBe(4.2654);
+    // A computer on the same credit spends $1 at list ($2 of credit): the next sweep lowers the key to what is left,
+    // $1 + ($5 − $1.17 − $2) ÷ 1.1722 = $2.5592, with no turn starting.
+    await f.store.recordUsage({ id: 'usage:aws:1', organizationId: f.organization.id, provider: 'aws', kind: 'world.active',
+      quantity: 3600, unit: 'second', costMicros: 1_000_000, startedAt: T + 2000, endedAt: T + 3000, fundingSource: 'managed' });
+    await syncIncludedModelUsage(f.store, f.broker, f.organization.id, undefined, T + 4000);
+    expect(keys.get('hash1')!.limit).toBe(2.5592);
+    // Credit going up does not raise it between turns; the next turn does.
+    await f.store.createComputeTopUp({ id: 'topup_1', organizationId: f.organization.id, creditMicros: 10_000_000, amountCents: 1_000,
+      subscriptionId: 'sub_1', requestedAt: T + 4000 });
+    await f.store.updateComputeTopUp('topup_1', { state: 'paid', settledAt: T + 5000 });
+    await syncIncludedModelUsage(f.store, f.broker, f.organization.id, undefined, T + 6000);
+    expect(keys.get('hash1')!.limit).toBe(2.5592);
+    await includedModelKey(f.store, f.broker, f.organization.id, T + 7000);
+    expect(keys.get('hash1')!.limit).toBe(11.09); // $1 + ($15 − $1.17 − $2) ÷ 1.1722
+  });
+
   it('is deleted at OpenRouter with its organization', async () => {
     const f = await fixture();
     await startComputeTrial(f.store, f.organization.id, 'owner', T);

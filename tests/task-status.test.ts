@@ -14,7 +14,7 @@ import { TaskTodos } from '../src/platform/task-todos.js';
 import { apiOps } from '../src/platform/mcp.js';
 import { updateTodos } from '../src/platform/todo-tool.js';
 import { STATUS_GUIDE, assemblePrompt } from '../src/agent/prompt.js';
-import { STATUS_ARCHIVE_AFTER_MS, seenState, settledByTaskEnd, sourceMessage, statusSection, type TodoItem, type TodoRow } from '../src/domain/todos.js';
+import { STATUS_ARCHIVE_AFTER_MS, seenState, settledByTaskEnd, sourceMessage, statusReplyTarget, statusSection, type TodoItem, type TodoRow } from '../src/domain/todos.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 /**
@@ -67,22 +67,41 @@ describe('Status rules', () => {
     expect(() => statusSection('later')).toThrow(/section must be/);
   });
 
-  it('is seen per mark since its last change; a change after that is "Updated"; two weeks seen, it is archived', () => {
+  it('is seen per mark; an edit after it is "Updated" but stays seen unless the reader follows it; two weeks seen, it is archived', () => {
     const now = 2_000_000_000;
     expect(seenState(at({}), undefined, now)).toEqual({ unseen: true, updated: false, archived: false });
     expect(seenState(at({}), { at: 20 }, now)).toEqual({ unseen: false, updated: false, seenAt: 20, archived: true });
     expect(seenState(at({}), { at: now - 1000 }, now)).toMatchObject({ unseen: false, archived: false });
-    expect(seenState(at({ changedAt: 30 }), { at: 20 }, now)).toEqual({ unseen: true, updated: true, archived: false });
+    // Seen, then edited: still seen (the agent's reply is the news), tagged Updated.
+    expect(seenState(at({ changedAt: 30 }), { at: 20 }, now)).toEqual({ unseen: false, updated: true, seenAt: 20, archived: true });
+    expect(seenState(at({ changedAt: now - 10 }), { at: now - 20 }, now)).toEqual({ unseen: false, updated: true, seenAt: now - 20, archived: false });
+    // Followed (they replied to it): a change after the mark is new to them again; one before it is not.
+    expect(seenState(at({ changedAt: 30 }), { at: 20, follow: true }, now)).toEqual({ unseen: true, updated: true, archived: false });
+    expect(seenState(at({ changedAt: 10 }), { at: now - 20, follow: true }, now)).toMatchObject({ unseen: false, updated: false, seenAt: now - 20 });
     // Work is seen only once finished; Needs you never.
     expect(seenState(at({ section: 'work', status: 'working' }), undefined, now)).toMatchObject({ unseen: false });
     expect(seenState(at({ section: 'work', status: 'done' }), undefined, now)).toMatchObject({ unseen: true });
     expect(seenState(at({ section: 'you' }), undefined, now)).toEqual({ unseen: false, updated: false, archived: false });
-    // Put away: archived for that reader at once; back as Updated when it changes.
-    expect(seenState(at({ section: 'work', status: 'working' }), { at: now, putAway: true }, now)).toMatchObject({ putAway: true, archived: true });
-    expect(seenState(at({ changedAt: now + 1 }), { at: now, putAway: true }, now + 2)).toMatchObject({ unseen: true, updated: true, archived: false });
-    // Items finished before seen marks existed count as seen by everyone.
-    expect(seenState(at({ section: 'work', status: 'done', seenAllAt: 10 }), undefined, now)).toMatchObject({ unseen: false, seenAt: 10 });
+    // Put away: archived for that reader at once, and still when it changes (Updated)…
+    expect(seenState(at({}), { at: now, putAway: true }, now)).toMatchObject({ putAway: true, archived: true });
+    expect(seenState(at({ changedAt: now + 1 }), { at: now, putAway: true }, now + 2)).toEqual({ unseen: false, updated: true, seenAt: now, putAway: true, archived: true });
+    // …unless they follow it: then a change brings it back.
+    expect(seenState(at({ changedAt: now + 1 }), { at: now, putAway: true, follow: true }, now + 2)).toEqual({ unseen: true, updated: true, archived: false });
+    // Finished work put away, reopened: it shows while it is open; finished again, it is away again.
+    expect(seenState(at({ section: 'work', status: 'working', changedAt: now + 1 }), { at: now, putAway: true }, now + 2)).toEqual({ unseen: false, updated: false, archived: false });
+    expect(seenState(at({ section: 'work', status: 'done', changedAt: now + 3 }), { at: now, putAway: true }, now + 4)).toMatchObject({ unseen: false, putAway: true, archived: true, updated: true });
+    // Items finished before seen marks existed count as seen by everyone, edited since or not.
+    expect(seenState(at({ section: 'work', status: 'done', seenAllAt: 10 }), undefined, now)).toMatchObject({ unseen: false, seenAt: 10, updated: false });
+    expect(seenState(at({ section: 'work', status: 'done', seenAllAt: 5 }), undefined, now)).toMatchObject({ unseen: false, seenAt: 5, updated: true });
     expect(STATUS_ARCHIVE_AFTER_MS).toBe(14 * 24 * 3600 * 1000);
+  });
+
+  it('reads the item a reply quotes', () => {
+    expect(statusReplyTarget('> Re: Status · answers · q-db — Which database?\n> Postgres\n\nWhy?')).toEqual({ section: 'answers', id: 'q-db' });
+    expect(statusReplyTarget('> Re: Status · info · plan — The plan')).toEqual({ section: 'info', id: 'plan' });
+    expect(statusReplyTarget('Re: Status · answers · q-db — x')).toBeUndefined();
+    expect(statusReplyTarget('hello\n> Re: Status · answers · q-db — x')).toBeUndefined();
+    expect(statusReplyTarget(undefined)).toBeUndefined();
   });
 
   it('comes from the agent\'s first message at or after it was written', () => {
@@ -168,7 +187,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect(audit.some((entry) => entry.action === 'todo.updated' && entry.detail?.status === 'dropped' && entry.detail?.note === 'The theme already has it')).toBe(true);
   });
 
-  it('is seen per person; a change makes it new again ("Updated"); a reorder does not; mark all; Archive after two weeks', async () => {
+  it('is seen per person; an edit leaves it seen, tagged "Updated"; a reorder is no change; mark all; Archive after two weeks', async () => {
     const f = await fixture(open);
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', section: 'answers', body: 'Postgres.' });
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'plan', title: 'The plan', section: 'info', body: 'Step 1.' });
@@ -185,11 +204,15 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
     await new Promise((resolve) => setTimeout(resolve, 5));
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', body: 'SQLite locally, Postgres hosted.' });
-    expect(await f.item(f.owner, 'q1')).toMatchObject({ unseen: true, updated: true, body: 'SQLite locally, Postgres hosted.' });
+    expect(await f.item(f.owner, 'q1')).toMatchObject({ updated: true, seenAt: expect.any(Number), body: 'SQLite locally, Postgres hosted.' });
+    expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
+    // Marking it again clears Updated.
+    await f.api.markTodosSeen(f.owner, f.task.id, ['q1']);
+    expect((await f.item(f.owner, 'q1'))?.updated).toBeUndefined();
     // Finished work can be seen; Mark all as seen is all of a section's ids.
     await f.api.updateTodo(f.agentToken, f.task.id, 'build', { status: 'done' });
     const unseen = (await f.api.listTodos(f.owner, f.task.id)).items.filter((entry) => entry.unseen).map((entry) => entry.id).sort();
-    expect(unseen).toEqual(['build', 'plan', 'q1']);
+    expect(unseen).toEqual(['build', 'plan']);
     await f.api.markTodosSeen(f.owner, f.task.id, unseen);
     expect((await f.api.listTodos(f.owner, f.task.id)).unseen).toBe(0);
     await f.api.markTodosSeen(f.owner, f.task.id, ['plan'], false);
@@ -222,11 +245,78 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', title: 'Add the DNS record', section: 'you', body: 'TXT record.' });
     await expect(f.api.dismissTodo(f.viewer, f.task.id, 'dns')).rejects.toThrow();
     await f.api.dismissTodo(f.viewer, f.task.id, 'note');
-    // Put away, then changed: back, as Updated.
+    // Put away, then changed: still away, in the Archive, tagged Updated.
     await new Promise((resolve) => setTimeout(resolve, 5));
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'note', title: 'The plan', body: 'Changed.' });
-    expect(await f.item(f.dev, 'note')).toMatchObject({ unseen: true, updated: true });
-    expect((await f.item(f.dev, 'note'))?.archived).toBeUndefined();
+    expect(await f.item(f.dev, 'note')).toMatchObject({ putAway: true, archived: true, updated: true });
+    expect((await f.item(f.dev, 'note'))?.unseen).toBeUndefined();
+    // Open work is not put away: it shows while it is open.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'build', title: 'Build it', status: 'working' });
+    await expect(f.api.dismissTodo(f.dev, f.task.id, 'build')).rejects.toThrow(/not finished yet/);
+  });
+
+  it('keeps seen and put away through the agent\'s edits, unless the reader replied to the item since; a seen mark never takes back a put away', async () => {
+    const f = await fixture(open);
+    const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const reply = (token: string, id: string, title: string, text: string, section = 'answers') =>
+      f.api.signalTask(token, f.task.id, 'followUp', `> Re: Status · ${section} · ${id} — ${title}\n> excerpt\n\n${text}`);
+    const count = async (token: string) => (await f.api.searchTasks(token, f.project.id, '')).statusUnseen?.[f.task.id];
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'seen', title: 'Seen one', section: 'answers', body: 'v1' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'away', title: 'Put away one', section: 'answers', body: 'v1' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'asked', title: 'Asked about', section: 'answers', body: 'v1' });
+    await f.api.markTodosSeen(f.owner, f.task.id, ['seen', 'asked']);
+    await f.api.dismissTodo(f.owner, f.task.id, 'away');
+    expect(await count(f.owner)).toBeUndefined();
+    // The owner replies to one of them (Re: Status).
+    await later();
+    await reply(f.owner, 'asked', 'Asked about', 'Why?');
+    expect(await f.item(f.owner, 'asked')).toMatchObject({ seenAt: expect.any(Number) });
+    expect((await f.item(f.owner, 'asked'))?.unseen).toBeUndefined();
+    // The agent rewrites all three.
+    await later();
+    for (const id of ['seen', 'away', 'asked']) await f.api.addTodo(f.agentToken, f.task.id, { id, title: (await f.item(f.agentToken, id))!.title, body: 'v2' });
+    expect(await f.item(f.owner, 'seen')).toMatchObject({ updated: true, seenAt: expect.any(Number) });
+    expect((await f.item(f.owner, 'seen'))?.unseen).toBeUndefined();
+    expect(await f.item(f.owner, 'away')).toMatchObject({ updated: true, putAway: true, archived: true });
+    expect((await f.item(f.owner, 'away'))?.unseen).toBeUndefined();
+    // Only the one they replied to is new to them, on the card and in lists.
+    expect(await f.item(f.owner, 'asked')).toMatchObject({ unseen: true, updated: true });
+    expect((await f.api.listTodos(f.owner, f.task.id)).unseen).toBe(1);
+    expect(await count(f.owner)).toBe(1);
+    // Marking it ends following: the next edit leaves it seen.
+    await f.api.markTodosSeen(f.owner, f.task.id, ['asked']);
+    expect(await count(f.owner)).toBeUndefined();
+    await later();
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'asked', title: 'Asked about', body: 'v3' });
+    expect(await f.item(f.owner, 'asked')).toMatchObject({ updated: true });
+    expect((await f.item(f.owner, 'asked'))?.unseen).toBeUndefined();
+    expect(await count(f.owner)).toBeUndefined();
+    // A reply to a put-away item follows it too: its next change brings it back from the Archive.
+    await reply(f.owner, 'away', 'Put away one', 'One more thing.');
+    expect(await f.item(f.owner, 'away')).toMatchObject({ putAway: true, archived: true });
+    await later();
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'away', title: 'Put away one', body: 'v3' });
+    expect(await f.item(f.owner, 'away')).toMatchObject({ unseen: true, updated: true });
+    expect((await f.item(f.owner, 'away'))?.archived).toBeUndefined();
+    // Marked seen then, it is put away again: a seen mark never takes back a put away.
+    await f.api.markTodosSeen(f.owner, f.task.id, ['away']);
+    expect(await f.item(f.owner, 'away')).toMatchObject({ putAway: true, archived: true });
+    expect((await f.store.statusSeenMarks(f.task.id, 'owner')).get('away')).toMatchObject({ putAway: true });
+    expect((await f.store.statusSeenMarks(f.task.id, 'owner')).get('away')?.follow).toBeUndefined();
+    // Only "Mark as new" takes it back.
+    await f.api.markTodosSeen(f.owner, f.task.id, ['away'], false);
+    expect(await f.item(f.owner, 'away')).toMatchObject({ unseen: true });
+    expect((await f.item(f.owner, 'away'))?.putAway).toBeUndefined();
+    // Following is per person, and only by people: the developer's marks are their own.
+    expect(await f.item(f.dev, 'seen')).toMatchObject({ unseen: true });
+    // A reply to a Needs-you step, a deleted item or an unknown id follows nothing; a plain message neither.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dpa', title: 'Sign the DPA', section: 'you', body: 'In DocuSign.' });
+    await reply(f.owner, 'dpa', 'Sign the DPA', 'Done?', 'you');
+    await reply(f.owner, 'nope', 'Nothing', 'Hm');
+    await f.api.signalTask(f.owner, f.task.id, 'followUp', 'Just a message about seen.');
+    const marks = await f.store.statusSeenMarks(f.task.id, 'owner');
+    expect([...marks.keys()].sort()).toEqual(['asked', 'seen']);
+    expect([...marks.values()].some((mark) => mark.follow)).toBe(false);
   });
 
   it('links each item to the agent message it came from, and keeps the agent\'s Now line while the task\'s state stands', async () => {

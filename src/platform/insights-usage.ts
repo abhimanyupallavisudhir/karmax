@@ -1,5 +1,5 @@
 import type { Store } from '../store/db.js';
-import { type ComputePriceChange, STORAGE_PACK, usageChargeMicros } from '../domain/entitlements.js';
+import { type CreditPricing, passThroughPrices, STORAGE_PACK, usageChargeMicros } from '../domain/entitlements.js';
 import type { AccountPool } from '../domain/computer-limits.js';
 import { usageCostUsd } from '../scheduling/costs.js';
 import {
@@ -74,7 +74,7 @@ export type ComputeFundingKind = 'managed' | 'own';
 export interface ComputeMoney {
   /** What the provider bills at list price (USD micros). */
   listMicros: number;
-  /** What managed compute charged to the organization's credit (list × multiplier). */
+  /** What managed computers charged to the organization's credit (list × multiplier). */
   chargedMicros: number;
   /** Machine time (world.active), seconds. */
   activeSeconds: number;
@@ -85,7 +85,10 @@ export interface ComputeMoney {
 export interface ComputeBreakdownRow extends ComputeMoney { key: string; label: string; funding?: ComputeFundingKind; projectId?: string; num?: number }
 
 export interface ComputeInsights {
+  /** × list on the organization's managed computers now. */
   multiplier: number;
+  /** × what the provider charged on everything else the credit pays for, now. */
+  passThroughMultipliers: { openrouter: number; other: number };
   totals: ComputeMoney & { managed: ComputeMoney; own: ComputeMoney };
   previous: ComputeMoney;
   daily: Array<ComputeMoney & { byProvider: Record<string, number>; byFunding: Record<ComputeFundingKind, number>;
@@ -183,10 +186,11 @@ export function machineSizeLabel(metadata: Record<string, any>): string {
 interface UsageRow { organizationId: string; projectId: string | null; taskId: string | null; provider: string; kind: string;
   quantity: number; costMicros: number; fundingSource: string; metadata: Record<string, any>; startedAt: number; endedAt: number }
 
-async function computeRows(store: Store, organizationId: string | null, from: number, to: number, managedOnly = false): Promise<UsageRow[]> {
+async function computeRows(store: Store, organizationId: string | null, from: number, to: number, managedOnly = false,
+  withPassThrough = false): Promise<UsageRow[]> {
   const rows = (await store.db.prepare(`SELECT organizationId, projectId, taskId, provider, kind, quantity, costMicros,
       fundingSource, metadata, startedAt, endedAt FROM usage_events
-    WHERE kind IN ('world.active','world.disk')${organizationId ? ' AND organizationId=?' : ''}${managedOnly ? " AND fundingSource='managed'" : ''}
+    WHERE kind IN ('world.active','world.disk'${withPassThrough ? ",'agent.cost'" : ''})${organizationId ? ' AND organizationId=?' : ''}${managedOnly ? " AND fundingSource='managed'" : ''}
       AND startedAt<? AND (endedAt>? OR startedAt>=?)`)
     .all(...(organizationId ? [organizationId] : []), to, from, from)) as Array<Record<string, unknown>>;
   return rows.map((row) => ({ organizationId: String(row.organizationId), projectId: row.projectId == null ? null : String(row.projectId),
@@ -197,7 +201,7 @@ async function computeRows(store: Store, organizationId: string | null, from: nu
 
 /** One row's measures, scaled by the share of it that falls in a bucket
  * ([from, to)); managed compute charged at the organization's price then. */
-function measure(row: UsageRow, share: number, prices: readonly ComputePriceChange[], from: number, to: number): ComputeMoney {
+function measure(row: UsageRow, share: number, prices: CreditPricing, from: number, to: number): ComputeMoney {
   const managed = row.fundingSource === 'managed';
   const listMicros = row.costMicros * share;
   const seconds = row.quantity * share;
@@ -219,7 +223,7 @@ export async function computeInsights(store: Store, organizationId: string, wind
   budgets?: Array<{ provider: string; pool?: AccountPool }>;
 }): Promise<ComputeInsights> {
   const rows = await computeRows(store, organizationId, window.previousFrom, window.now + 1);
-  const prices = await store.computePriceChanges(organizationId);
+  const prices = await store.creditPricing(organizationId);
   const totals = { ...emptyMoney(), managed: emptyMoney(), own: emptyMoney() };
   const previous = emptyMoney();
   const daily = Array.from({ length: window.days }, () => ({ ...emptyMoney(), byProvider: {} as Record<string, number>,
@@ -273,6 +277,7 @@ export async function computeInsights(store: Store, organizationId: string, wind
     .sort((a, b) => b.listMicros - a.listMicros || b.activeSeconds - a.activeSeconds).slice(0, limit);
   const result: ComputeInsights = {
     multiplier: await store.computePriceMultiplier(organizationId, window.now),
+    passThroughMultipliers: passThroughPrices(prices, window.now),
     totals: { ...roundMoney(totals), managed: roundMoney(totals.managed), own: roundMoney(totals.own) },
     previous: roundMoney(previous),
     daily: daily.map((day) => ({ ...roundMoney(day), byProvider: roundValues(day.byProvider), byFunding: roundValues(day.byFunding),
@@ -302,8 +307,9 @@ async function creditView(store: Store, organizationId: string, now: number): Pr
   const daysInMonth = Math.round((credit.to - credit.from) / DAY);
   const today = Math.min(daysInMonth - 1, Math.floor((now - credit.from) / DAY));
   const perDay = Array.from({ length: today + 1 }, () => 0);
-  const prices = await store.computePriceChanges(organizationId);
-  for (const row of await computeRows(store, organizationId, credit.from, credit.to, true)) {
+  const prices = await store.creditPricing(organizationId);
+  // Everything the credit paid for: computers and what it bought at cost.
+  for (const row of await computeRows(store, organizationId, credit.from, credit.to, true, true)) {
     const start = Math.max(row.startedAt, credit.from), end = Math.min(row.endedAt, credit.to);
     const duration = row.endedAt - row.startedAt;
     if (!(duration > 0)) { const index = Math.floor((row.startedAt - credit.from) / DAY); if (perDay[index] !== undefined) perDay[index] += usageChargeMicros(prices, row); continue; }
