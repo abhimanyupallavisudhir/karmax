@@ -176,7 +176,7 @@ describe('review artifact viewer', () => {
     };
     let shellKeydown: (event: any) => void;
     const context = vm.createContext({
-      document: { activeElement: null, createElement: () => dialog, querySelector: () => null,
+      document: { activeElement: null, createElement: () => dialog, querySelector: () => null, getElementById: () => null,
         body: { appendChild: vi.fn() },
         addEventListener: (_name: string, handler: (event: any) => void) => { shellKeydown = handler; } },
       URL: { createObjectURL: () => 'blob:test' }, esc: (s: string) => s, ICON: new Proxy({}, { get: () => '' }),
@@ -188,7 +188,8 @@ describe('review artifact viewer', () => {
     vm.runInContext(source + '\n' + app.slice(app.indexOf('function closeTopOverlay()'),
       app.indexOf('// -- the dispatcher')) + '\n' + app.slice(app.indexOf('function bindKeys()'),
       app.indexOf('// -- the ⌘K palette')), context);
-    for (const name of ['setConversationFullscreen', 'takesTypedKeys']) {
+    // Esc first puts away an empty message box pinned where the reader is (none here).
+    for (const name of ['setConversationFullscreen', 'takesTypedKeys', 'composerPinned', 'pinnedComposerEmpty', 'unpinEmptyComposer']) {
       const start = app.indexOf(`function ${name}(`);
       vm.runInContext(app.slice(start, app.indexOf('\n}', start) + 2), context);
     }
