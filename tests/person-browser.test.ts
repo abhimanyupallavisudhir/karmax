@@ -12,7 +12,7 @@ import { approxSite, siteAccess } from '../browser-extension/lib/policy.js';
 import { classifyAction } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris } from '../src/auth/browser-extension-ids.js';
-import { extensionFiles, zip } from '../src/gateway/extension-download.js';
+import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
@@ -139,10 +139,20 @@ describe('the extension', () => {
     expect(archive.readUInt32LE(archive.length - 22)).toBe(0x06054b50);
     expect(zip(extensionFiles()).equals(archive)).toBe(true);
   });
+  it('packages for the stores: at the zip’s root, and without the key (a store gives its listing an ID of its own)', () => {
+    const files = storeFiles();
+    expect(files.map((file) => file.name)).toEqual(extensionFiles().map((file) => file.name.replace(/^tavya-extension\//, '')));
+    const packaged = JSON.parse(files.find((file) => file.name === 'manifest.json')!.data.toString('utf8'));
+    expect(packaged).not.toHaveProperty('key');
+    const source = JSON.parse(fs.readFileSync(path.resolve('browser-extension/manifest.json'), 'utf8'));
+    expect({ ...packaged, key: source.key }).toEqual(source);
+  });
   it('its store listing fits the stores’ limits', () => {
     const listing = fs.readFileSync(path.resolve('browser-extension/store/listing.md'), 'utf8');
-    for (const [, field, limit] of listing.matchAll(/^### (.+) \((\d+)\)$/gm)) {
-      const block = listing.slice(listing.indexOf(`### ${field} (${limit})`)).match(/```\n([\s\S]*?)\n```/)![1]!;
+    const fields = [...listing.matchAll(/^(#{3,4}) (.+) \((\d+)\)$/gm)];
+    expect(fields.length, "name, summary, description, single purpose and ten permission justifications").toBeGreaterThanOrEqual(14);
+    for (const [heading, , field, limit] of fields) {
+      const block = listing.slice(listing.indexOf(heading)).match(/```\n([\s\S]*?)\n```/)![1]!;
       expect([...block].length, field).toBeLessThanOrEqual(Number(limit));
     }
   });
