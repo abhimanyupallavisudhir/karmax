@@ -374,6 +374,31 @@ and the model-id regex. Record types now come from real sessions.
   panagent's tests passed, with its native Claude test on 2.1.347, and all six
   2.1.347 sessions the live runs wrote convert without a warning. The
   watcher's `--dry-run` reports Claude Code current.
+- Live check after landing (6e985339 deployed 08:48 UTC by Promote #1353):
+  nothing newly fails. Promote #1353 logged `Update complete at 6e985339…`
+  and replayed all 549 running workflows. Its smoke check passed, including a
+  real Claude task. Live `claude` #39 (`claude-permission`, 2 passed) and
+  `agent` #40 (1 passed) matched #33–#34. `claude` #39 printed no SDK warning
+  other than `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`, so no settings-delivery
+  `DeprecationWarning`. `e2b` #44 passed 9 plus `ready-image-live` 1, as #37
+  did. #41–#43 had failed only because trycloudflare refused GitHub's runner
+  a quick tunnel (429): `ready-image-live` each time, and
+  `resource-on-demand-live` in #41. This task paused through the deploy, and
+  its first production turn after it, on the stale E2B template, ran SDK
+  0.3.347 and Claude Code 2.1.347 from `~/.npm/_npx/…/claude-code`, while the
+  template's Codex stayed at 0.153.4. Its argv has `--await-initialize` and a new
+  `--initialize-fields=settings`, and has neither `--settings` nor
+  `--mcp-config`. The 0.3.332 turn before the deploy still had
+  `--settings {"hooks":{"SessionStart":…}}`. Bash saw every project secret,
+  and Claude Code's own environment has none of them, so the `SessionStart`
+  hook from initialize ran on a remote world. `karmax_control`
+  (`my_authorization` and the Actions calls) and the browser MCP (`new_page`,
+  `evaluate_script` on tavya.io) worked. The session converted without a
+  warning in panagent and in the vendored copy. It has 336 records from
+  2.1.332 and 47 from 2.1.347, including 11 `api-request-route` records and the
+  known `isolation-latch` from the resumes. Every `api-request-route` record
+  reads `{provider: "unrecorded", credential: "unrecorded"}`, where panagent's
+  test uses `anthropic` / `login`.
 
 ## December 12, 2026 Codex upgrade audit
 
