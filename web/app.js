@@ -20754,13 +20754,13 @@ function todoMarkHtml(item, where) {
 // or dropped line, and its mark-seen tick.
 function statusTagsHtml(item, where) {
   const tags = [];
-  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
+  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you marked it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
   // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
-  if (item.unseen && statusSeeable(item))
+  if ((item.unseen || item.updated) && statusSeeable(item))
     tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
   return tags.join('');
 }
@@ -21248,7 +21248,7 @@ async function dismissTodo(v, item) {
   // A card item of its own: a step put aside for everyone, anything else put away for the reader.
   if (!todoIsDerived(item)) {
     const step = itemSection(item) === 'you';
-    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, seenAt: Date.now() });
+    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, updated: false, seenAt: Date.now() });
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(item.id)}/dismiss`, { method: 'POST', body: '{}' });
       toast(step ? 'Not now' : 'Put away');
@@ -21487,9 +21487,9 @@ function statusTabItemHtml(v, item, state) {
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
-    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. Back if it changes.';
+    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
   const mayDismiss = derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway;
+    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item);
   const dismiss = mayDismiss
     ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
@@ -21505,7 +21505,7 @@ function statusTabItemHtml(v, item, state) {
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
       ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
-    const seen = statusSeeable(item) ? (item.unseen
+    const seen = statusSeeable(item) ? (item.unseen || item.updated
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
