@@ -32,6 +32,9 @@ function panel() {
 function setup(api) {
   let wrap = panel();
   const inventory = panel();
+  // The Review's environment change (wiki features/project-environment) is read beside the resources: none here.
+  const resources = api;
+  api = (url, options) => String(url).includes('/environment-changes') ? Promise.resolve([]) : resources(url, options);
   const context = vm.createContext({ api, resourceReviewCache: new Map(), resourceInventoryCache: new Map(), resourceChoiceWrites: new Map(), asyncElementRenderEpoch: new WeakMap(),
     document: { getElementById: (id) => id === 'review-resource-inventory' ? inventory : wrap }, esc: String, formatBytes: String, policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`, ...require('../tests/helpers/console-glossary.cjs')((text) => `<button class="info-dot" title="${text}">ⓘ</button>`), confirm: () => true, toast: () => {},
     S: {}, ICON: {}, siteNameMarkup: () => 'Karmax', siteName: () => 'Karmax', markdownEnabled: () => false, mathjaxEnabled: () => true, renderAgentMessageBody: String, renderWaitDetail: String, explainMessageAffordance: () => '',

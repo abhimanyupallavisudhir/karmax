@@ -898,6 +898,8 @@ async function main() {
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
     // An Authorizer's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
     await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Authorizer calls:', error));
+    // Environment changes a restart caught mid-check or mid-build (src/platform/environment-change-checks.ts).
+    await api.followEnvironmentChanges().catch((error) => console.warn('  • Could not follow environment changes:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -916,7 +918,10 @@ async function main() {
       // stay pending with nobody asked (#1208). After reconciling, which
       // settles a decide task that failed without publishing.
       .then(() => api.settleAvatarCalls())
-      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error));
+      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error))
+      // A confirmed environment change whose checks passed, a build that ended (in the worker, or by Build now).
+      .then(() => api.followEnvironmentChanges())
+      .then(() => undefined, (error) => console.warn('  • Could not follow environment changes:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 

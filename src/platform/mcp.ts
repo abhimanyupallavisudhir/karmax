@@ -986,6 +986,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
           : { kind: 'environment', name: a.targetEnvironment! },
     }));
   }));
+  server.registerTool('propose_environment_change', {
+    description: "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+    inputSchema: {
+      setup: z.array(z.string()).optional().describe('The whole new Setup list.'),
+      install: z.record(z.string(), z.array(z.string())).optional().describe('Per repository name, its whole new Install list ([] removes it).'),
+      boot: z.array(z.string()).optional().describe('The whole new Boot list.'),
+      why: z.string().optional().describe('One or two sentences for the reviewer: what needs it.'),
+      now: z.boolean().optional().describe('Ask for approval now instead of with your Review.'),
+    },
+  }, async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/agent/environment-changes', a))));
   // Vault credentials (wiki plans/PLAN-passwords) — thin wrappers over the gateway's
   // /api/vault surface so the pull model is first-class, not buried behind
   // platform_request. Available on the gateway-backed bridge; the in-process
