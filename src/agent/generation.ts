@@ -9,8 +9,8 @@
  * one (its own OpenRouter account), else the organization's key on tavya's
  * OpenRouter account — the included model's key (src/agent/included-model.ts),
  * whose limit follows the credit. What that key spends is read back and booked
- * as `agent.cost` on the credit, so a generation costs what OpenRouter charged
- * × the organization's compute multiplier, like the included model.
+ * as `agent.cost` on the credit, so a generation costs what its provider
+ * charged × passThroughMultiplier (at cost plus fees), like the included model.
  *
  * Quote, hold, settle: before anything runs, what it can cost at most is
  * worked out from OpenRouter's price lists (generation-price.ts). A request
