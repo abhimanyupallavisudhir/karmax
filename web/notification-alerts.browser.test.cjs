@@ -136,6 +136,15 @@ const code = [
     await serve([]);
     await page.evaluate(() => loadInbox());
     assert.deepEqual(await alerts(), [], 'answered: it goes');
+    // A high ask on screen, default settings (a system popup, no in-app alert,
+    // no sound): the in-app alert shows in the popup's place.
+    await serve([{ ...ask('pick-region', 'high'), taskId: 'verify' }]);
+    await page.evaluate(() => loadInbox());
+    assert.deepEqual(await alerts(), ['pick-region'], 'a high ask on screen shows in the app');
+    assert.deepEqual(await openPopups(), [], 'and no system popup over the page');
+    assert.deepEqual(await page.evaluate(() => sounds), ['critical'], 'high stays silent by default');
+    await page.evaluate(() => loadInbox());
+    assert.deepEqual(await alerts(), ['pick-region'], 'it stays though read');
     console.log('Notification alert checks passed (resolve, read here, read elsewhere, open, dismiss, restate, urgent on screen).');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exit(1); });

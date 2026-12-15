@@ -35807,14 +35807,16 @@ function inboxArrivals(previous, items) {
     || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
 }
 // `here`: asks about the task on screen (read as they arrived): no system popup
-// over the page they are on, and their in-app alert stays until dismissed or answered.
+// over the page they are on (the in-app alert shows in its place), and their
+// in-app alert stays until dismissed or answered.
 function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
     const behaviour = prefs[item.urgency] || prefs.normal;
     if (behaviour.notify && !here.has(item.id)) showSystemNotification(item);
-    if (behaviour.visual) { if (here.has(item.id)) alertsHere.add(item.id); showVisualNotification(item); }
+    // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
+    if (behaviour.visual || (behaviour.notify && here.has(item.id))) { if (here.has(item.id)) alertsHere.add(item.id); showVisualNotification(item); }
     // One sound per batch. `items` is urgency-ordered, so the first level that
     // asks for a sound is the loudest one that arrived — five asks landing
     // together are a single event to the person hearing it.
