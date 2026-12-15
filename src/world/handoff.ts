@@ -318,10 +318,15 @@ export class WorldHandoffService {
     const clone = ['set -eu', `mkdir -p ${sh(workspace)}`, `cd ${sh(workspace)}`];
     const update = ['set -eu', `cd ${sh(workspace)}`];
     for (const repository of repositories) {
-      clone.push(`git clone --branch ${sh(repository.branch)} --single-branch ${sh(repository.sshUrl)} ${sh(repository.name)}`);
-      update.push(`git -C ${sh(repository.name)} fetch origin ${sh(repository.branch)}`,
-        `git -C ${sh(repository.name)} switch ${sh(repository.branch)}`,
-        `git -C ${sh(repository.name)} merge --ff-only ${sh(`origin/${repository.branch}`)}`);
+      const name = sh(repository.name);
+      // A repository with no commits yet (a task just made it) is an empty checkout on its branch.
+      clone.push(`git clone --branch ${sh(repository.branch)} --single-branch ${sh(repository.sshUrl)} ${name}`
+        + ` || { test -z "$(git ls-remote --heads ${sh(repository.sshUrl)})" && git clone -q ${sh(repository.sshUrl)} ${name}`
+        + ` && git -C ${name} symbolic-ref HEAD ${sh(`refs/heads/${repository.branch}`)}; }`);
+      update.push(`if git -C ${name} fetch origin ${sh(repository.branch)}; then`,
+        `  git -C ${name} switch ${sh(repository.branch)}`,
+        `  git -C ${name} merge --ff-only ${sh(`origin/${repository.branch}`)}`,
+        `else test -z "$(git -C ${name} ls-remote --heads origin)"; fi`);
     }
     return { projectId, name: project.name, workspace, repositories,
       cloneScript: clone.join('\n'), updateScript: update.join('\n') };
