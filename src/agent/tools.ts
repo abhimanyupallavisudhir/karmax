@@ -442,7 +442,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id; merchant in request_spend must be the checkout domain.',
+      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id within 30 minutes of the grant (or of its approval, however late that came); merchant in request_spend must be the checkout domain.',
     parameters: {
       type: 'object',
       properties: {
