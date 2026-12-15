@@ -442,20 +442,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id; merchant in request_spend must be the checkout domain.',
+      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Use the returned request_id; merchant in request_spend must be the checkout domain.'
+      + ' The number and CVC are typed into the page, never given to you, then masked (masked: true): screenshots show dots and snapshots leave those fields out. Never read the filled fields\' values (e.g. with evaluate_script), and when masked is false take no screenshot of the form: either would put the card in your context.'
+      + ' A separate year field gets two digits when it takes two (maxlength 2, YY). @tab stays on the box a checkout moves focus to by itself once a field is complete.'
+      + ' Only text inputs are filled: choose dropdowns (country, a month/year select) and type a state/region, which the card does not carry, with your browser tools.',
     parameters: {
       type: 'object',
       properties: {
         request_id: { type: 'string' },
         number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field with the browser tool.' },
-        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing.' },
+        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing (not when the checkout already moved focus on).' },
         expiry_selector: { type: 'string', description: 'Combined MM/YY field. Use this or both month/year selectors. @tab advances once from the prior field.' },
         exp_month_selector: { type: 'string' },
         exp_year_selector: { type: 'string' },
         line1_selector: { type: 'string', description: 'Optional billing street field; filled only when the card carries a billing address.' },
         city_selector: { type: 'string', description: 'Optional billing city field.' },
         postal_code_selector: { type: 'string', description: 'Optional billing postal/ZIP field.' },
-        country_selector: { type: 'string', description: 'Optional billing country field.' },
+        country_selector: { type: 'string', description: 'Optional billing country text field (a country dropdown is not filled).' },
       },
       required: ['request_id', 'number_selector', 'cvc_selector'],
     },

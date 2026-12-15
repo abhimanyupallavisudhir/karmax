@@ -13,6 +13,10 @@ export interface FakePage {
   type?: string;
   /** List the target without a webSocketDebuggerUrl. */
   noSocket?: boolean;
+  /** Field selector → its HTML attributes (maxlength trims typed text, as in a browser). */
+  attributes?: Record<string, Record<string, string>>;
+  /** Fields that move focus to the next by themselves once typed into, as many checkouts do. */
+  advance?: string[];
 }
 
 export interface FakeBrowserCall { page: number; method: string; params?: any }
@@ -35,6 +39,7 @@ export async function fakeBrowser(pages: FakePage[], opts: {
   const state = pages.map((page) => ({
     focus: page.fields?.length ? 0 : -1,
     values: Object.fromEntries((page.fields ?? []).map((field) => [field, ''])) as Record<string, string>,
+    masked: new Set<string>(),
   }));
   const sockets = new Set<WebSocket>();
   let closed = 0;
@@ -70,6 +75,8 @@ export async function fakeBrowser(pages: FakePage[], opts: {
     calls,
     /** Field selector → typed text, for page `index`. */
     values: (index = 0) => ({ ...state[index]!.values }),
+    /** Fields masked after the fill, for page `index`. */
+    masked: (index = 0) => [...state[index]!.masked],
     get openSockets() { return sockets.size; },
     get closedSockets() { return closed; },
     close: () => new Promise<void>((resolve) => {
@@ -80,8 +87,12 @@ export async function fakeBrowser(pages: FakePage[], opts: {
   };
 }
 
-function answer(page: FakePage, tab: { focus: number; values: Record<string, string> }, method: string, params: any): unknown {
+function answer(page: FakePage, tab: { focus: number; values: Record<string, string>; masked: Set<string> }, method: string, params: any): unknown {
   const fields = page.fields ?? [];
+  // Remote objects and DOM nodes stand for fields by their index.
+  const fieldOf = (objectId: unknown) => Number(String(objectId).replace('field:', ''));
+  if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+  if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
   if (method === 'Runtime.evaluate') {
     if (params.expression === 'location.origin') return { result: { value: page.origin ?? new URL(page.url).origin } };
     // The focus-by-selector expression fill.ts and card-fill.ts send.
@@ -91,14 +102,30 @@ function answer(page: FakePage, tab: { focus: number; values: Record<string, str
       if (found >= 0) tab.focus = found;
       return { result: { value: found >= 0 } };
     }
+    // FOCUSED_ELEMENT: the field holding focus, as a remote object.
+    if (String(params.expression).includes('activeElement'))
+      return { result: tab.focus >= 0 ? { type: 'object', objectId: `field:${tab.focus}` } : { type: 'object', subtype: 'null', value: null } };
     return { result: {} };
+  }
+  if (method === 'DOM.describeNode') {
+    const index = fieldOf(params.objectId);
+    return { node: { backendNodeId: index + 1, nodeName: 'INPUT', attributes: Object.entries(page.attributes?.[fields[index]!] ?? {}).flat() } };
+  }
+  if (method === 'DOM.resolveNode') return { object: { objectId: `field:${params.backendNodeId - 1}` } };
+  if (method === 'Runtime.callFunctionOn') {
+    tab.masked.add(fields[fieldOf(params.objectId)]!);
+    return {};
   }
   if (method === 'Input.dispatchKeyEvent' && params.key === 'Tab' && params.type === 'keyDown') {
     if (fields.length) tab.focus = (tab.focus + 1) % fields.length;
     return {};
   }
   if (method === 'Input.insertText') {
-    if (tab.focus >= 0) tab.values[fields[tab.focus]!] += String(params.text);
+    if (tab.focus < 0) return {};
+    const field = fields[tab.focus]!;
+    const max = Number(page.attributes?.[field]?.maxlength ?? Infinity);
+    tab.values[field] = (tab.values[field] + String(params.text)).slice(0, max);
+    if (page.advance?.includes(field)) tab.focus = (tab.focus + 1) % fields.length;
     return {};
   }
   return {};

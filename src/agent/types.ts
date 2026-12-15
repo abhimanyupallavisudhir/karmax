@@ -84,7 +84,7 @@ export interface PlatformToolContext {
   fillPaymentCard?(args: {
     requestId: string;
     selectors: import('../autonomy/card-fill.js').CardFillSelectors;
-  }): Promise<{ filled: true; origin: string }>;
+  }): Promise<{ filled: true; origin: string; masked: boolean }>;
   /** Call the capability-checked karmax gateway under this turn's scoped token. */
   platformRequest?(method: string, path: string, body?: unknown): Promise<unknown>;
   /** GET a file the gateway serves as bytes (a generated video), as a stream: no JSON answer limit applies. */
