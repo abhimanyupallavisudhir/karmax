@@ -70,7 +70,7 @@ try {
         report.toolEvents = toolEvents;
         if (!report.checks.browserReply)
             throw new Error('Browser completion marker mismatch');
-        const title = await world.exec('node', ['-e', "fetch('http://127.0.0.1:9222/json/list').then(r=>r.json()).then(p=>{if(!p.some(x=>x.title==='tavya-latency-probe'))process.exit(1)})"]);
+        const title = await world.exec('node', ['-e', "fetch('http://127.0.0.1:19222/json/list').then(r=>r.json()).then(p=>{if(!p.some(x=>x.title==='tavya-latency-probe'))process.exit(1)})"]);
         report.checks.browserTitle = title.code === 0;
         if (title.code !== 0)
             throw new Error('Browser title was not independently verified');

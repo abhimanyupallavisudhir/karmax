@@ -217,16 +217,38 @@ export class AgentToolsUnavailable extends Error {
   }
 }
 
-/** What the agent is told when its turn starts without some of its tools. */
-export function toolsUnavailableNotice(names: readonly string[]): string {
-  return `[${BRAND} notice] These tools didn't start this turn, so they are unavailable: ${names.join(', ')}. `
-    + 'Carry on without them; they are started again next turn.';
+/** A tool that cannot start for a reason no retry changes, which its own
+ * check named before the agent started (the browser launcher's preflight:
+ * another process holds tavya's browser port or profile). The turn starts
+ * without it at once, telling the agent `reason`, instead of failing and
+ * being retried as `AgentToolsUnavailable` (#1456: 7 restarts in an hour). */
+export class AgentToolBlocked extends Error {
+  constructor(readonly server: string, readonly reason: string) {
+    super(`${server} cannot start: ${reason}`);
+    this.name = 'AgentToolBlocked';
+  }
+}
+
+/** Why each tool that did not start is missing, when its check could tell (AgentToolBlocked). */
+export type ToolReasons = Readonly<Record<string, string>>;
+
+/** What the agent is told when its turn starts without some of its tools: one line each, with why and what to do when known. */
+export function toolsUnavailableNotice(names: readonly string[], reasons: ToolReasons = {}): string {
+  const blocked = names.filter((name) => reasons[name]);
+  const other = names.filter((name) => !reasons[name]);
+  return [
+    ...blocked.map((name) => `[${BRAND} notice] ${name} is unavailable this turn: ${reasons[name]}. It starts again next turn once that is done.`),
+    ...(other.length ? [`[${BRAND} notice] These tools didn't start this turn, so they are unavailable: ${other.join(', ')}. `
+      + 'Carry on without them; they are started again next turn.'] : []),
+  ].join('\n');
 }
 
 /** The conversation's note that a turn started without some of its tools. */
-export function toolsUnavailableActivity(names: readonly string[]) {
+export function toolsUnavailableActivity(names: readonly string[], reasons: ToolReasons = {}) {
+  const why = names.map((name) => reasons[name]).filter(Boolean);
   return { id: 'tools-unavailable', kind: 'status' as const, phase: 'completed' as const,
-    title: `Started without ${names.join(', ')}`, detail: "These tools didn't start; the agent carries on without them." };
+    title: `Started without ${names.join(', ')}`,
+    detail: why.length ? `${why.join('; ')}.` : "These tools didn't start; the agent carries on without them." };
 }
 
 /** A turn ran on the nearest model its login offers because the login does

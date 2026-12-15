@@ -25500,6 +25500,10 @@ function operationsHtml(m) {
     <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
   const d = (c, better) => insDelta(c.now, c.prev, days, better);
   const topCause = r.setupByCause.find((cause) => cause.now);
+  // Why agent turns restarted (metrics restartsByCause), in a tooltip's words.
+  const RESTART_CAUSE_WORDS = { deploy: 'tavya updates', restart: 'tavya restarts', 'failure:tools': 'tools didn’t start',
+    'failure:auth': 'sign-in refused', 'failure:sandbox': 'computer failed', 'failure:other': 'other failures',
+    'failure:unknown': 'failures (kind not recorded)', unknown: 'not recorded' };
   const CAUSE_SHORT = { credit: 'out of credit', capacity: 'no computer free', disk: 'disk full', clone: 'clone failed', branch: 'branch missing',
     restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
   const failures = ci.failures;
@@ -25511,7 +25515,8 @@ function operationsHtml(m) {
       t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
     tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
       t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
-    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert',
+    tile('Restarts', `Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert${
+      (r.restartsByCause || []).some((c) => c.now) ? `. Why: ${r.restartsByCause.filter((c) => c.now).map((c) => `${insNum(c.now)} ${RESTART_CAUSE_WORDS[c.cause] || c.cause}`).join(', ')}` : ''}`,
       pct(r.restartRate.now), d(r.restartRate, 'down'),
       `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns${r.deployRestarts?.now ? `, ${insNum(r.deployRestarts.now)} at deploys` : ''}`,
       series(m.daily.series.restarts)),

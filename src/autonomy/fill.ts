@@ -12,7 +12,7 @@ import { openPage } from './cdp.js';
  */
 
 export interface CdpFillArgs {
-  /** DevTools endpoint, e.g. http://127.0.0.1:9222 — loopback only. */
+  /** DevTools endpoint, e.g. http://127.0.0.1:19222 — loopback only. */
   cdpUrl: string;
   /** CSS selector of the input to fill. */
   selector: string;
