@@ -3338,6 +3338,9 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .docs-page strong { color:var(--l-ink); font-weight:600; }
 .docs-page a { color:var(--l-accent); text-decoration:underline; text-decoration-color:color-mix(in srgb, var(--l-accent) 40%, transparent); text-underline-offset:2px; }
 .docs-page a:hover { text-decoration-color:currentColor; }
+/* /about's founder portrait: a small rounded photo beside the line that names them, never the column's width. */
+:is(.docs-page, .prerendered) img[src$="/media/founder.jpg"] { float:left; width:96px; height:auto; aspect-ratio:216 / 256; margin:5px 18px 4px 0; border-radius:14px; object-fit:cover; box-shadow:0 0 0 1px var(--l-line, rgb(0 0 0 / .1)); }
+:is(.docs-page, .prerendered) p:has(> img[src$="/media/founder.jpg"]) { display:flow-root; }
 .docs-page .md-inline { padding:1px 5px; border-radius:5px; background:var(--l-surface-2); color:var(--l-ink); font:.86em var(--font-mono); white-space:nowrap; }
 .docs-code { position:relative; margin:4px 0 16px; }
 /* Commands read best on a dark block in either theme; in dark it sits a step above the page. */

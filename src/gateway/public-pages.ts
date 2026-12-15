@@ -132,6 +132,8 @@ export interface Site {
     groups: Array<[string, CompareRow[]]>; rows: CompareRow[]; more: CompareRow[] };
   source: string;
   sameAs: string[];
+  /** tavya.io's founder: `image` is a path on this site; `sameAs` are their own profiles. */
+  founder: { name: string; image: string; sameAs: string[] };
 }
 
 interface SiteScript extends Site {
@@ -290,8 +292,12 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
     const offers = ctx.launch.pricingCatalog.map((plan) => ({ '@type': 'Offer', name: plan.name,
       price: (plan.monthlyBasePriceCents / 100).toFixed(2), priceCurrency: plan.currency.toUpperCase(), url: `${ctx.origin}/pricing` }));
     // Who makes it and where else it lives: what tells this tavya from the other things of that name.
-    const founder = ctx.launch.operator?.name ? { founder: { '@type': 'Person', name: ctx.launch.operator.name } } : {};
-    const sameAs = site === BRAND ? { sameAs: publicSite(ctx.staticDir).sameAs } : {};
+    // tavya.io names its founder, their face and their own profiles (on /about); another installation names its operator.
+    const brand = site === BRAND ? publicSite(ctx.staticDir) : undefined;
+    const founder = brand ? { founder: { '@type': 'Person', '@id': `${ctx.origin}/about#founder`, name: brand.founder.name, url: `${ctx.origin}/about`,
+      image: `${ctx.origin}${brand.founder.image}`, sameAs: brand.founder.sameAs } }
+      : ctx.launch.operator?.name ? { founder: { '@type': 'Person', name: ctx.launch.operator.name } } : {};
+    const sameAs = brand ? { sameAs: brand.sameAs } : {};
     return {
       path: '/', title: `${site} — ${LANDING_TAGLINE}`, name: `${site} — ${LANDING_TAGLINE}`, description,
       body: landingBody(ctx),
