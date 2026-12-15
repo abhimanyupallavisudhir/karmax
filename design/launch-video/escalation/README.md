@@ -107,8 +107,9 @@ Authorizer's decision record, durations; `../workspace/README.md`). Added here:
 ## Privacy
 
 What must never be shown is listed in the private wiki page `ops/launch-video`, and `ocr-sweep.py`
-checks for all of it (plus the owner's surname). The one exception is the owner's on-screen credit
-on the Pramāṇa slide. `render.cjs` records that slide's time window, and `--render` allows that
+checks for all of it (plus the owner's surname). The one exception is the Pramāṇa attribution, including the
+full handle `@real_mahalingam` beside the [Twitter bird](https://github.com/simple-icons/simple-icons/blob/9.21.0/icons/twitter.svg).
+`render.cjs` records that slide's time window, and `--render` allows that
 credit there and nowhere else. The AGPL stamp names no repository URL, because the URL carries the
 owner's surname.
 

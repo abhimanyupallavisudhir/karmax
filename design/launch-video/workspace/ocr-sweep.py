@@ -6,7 +6,7 @@ owner's surname, and every pattern of the private wiki's list (ops/launch-video,
 when that page is checked out beside karmax).
 --render RENDER.json (the escalation cut's render.cjs output) names windows where a private name is on
 screen on purpose (the Pramāṇa slide credits its author): there, and only there, a hit on that credit
-(Pramāṇa, Niṣāda, indike.org) is allowed and listed as such.
+(Pramāṇa, Niṣāda, @real_mahalingam, indike.org) is allowed and listed as such.
 Usage: ocr-sweep.py FILM.mp4|DIR [STEP=0.25] [JOBS=4] [--render RENDER.json]"""
 import concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 args = [a for a in sys.argv[1:]]
@@ -17,7 +17,7 @@ BANNED = [r'no file changes|file changes detected|fail(ed|ure)|cancel(l)?ed|avat
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from private import TERMS  # noqa: E402
 BANNED += TERMS
-CREDIT = re.compile(r'pram[aā]+[nṇ]a|ni[sṣ][aā]+da|indike', re.I)
+CREDIT = re.compile(r'pram[aā]+[nṇ]a|ni[sṣ][aā]+da|indike|(?<!\w)@real_mahalingam\b', re.I)
 BANNED = re.compile('|'.join(f'(?:{t})' for t in BANNED + [CREDIT.pattern]), re.I)
 ALLOW = [(w['from'], w['to']) for w in (render or {}).get('allow', [])]
 src = args[0]; step = float(args[1]) if len(args) > 1 else 0.25; jobs = int(args[2]) if len(args) > 2 else 4
