@@ -1,7 +1,6 @@
 /**
  * Environment changes an agent proposes (wiki features/project-environment):
- * the exact Setup / Install / Boot edit to the project's recipe, with each new
- * command's run in the proposing task's world (exit code, duration). An agent
+ * the exact Setup / Install / Boot edit to the project's recipe. An agent
  * never edits the recipe itself, even one holding project:settings:write: the
  * recipe runs in every future task, often as `curl | sh`, so a person (or
  * whoever confirms the Review) always sees it first.
@@ -14,8 +13,17 @@
  *   coordinating work, or its workflow has no Review that applies it) asks its
  *   Authorizer (wiki features/task-authorizer): Apply or Decline on the request.
  *
- * Kept in kv under `environment-change:<taskId>:<id>`. A task has at most one
- * pending change: proposing again replaces it (superseded).
+ * Checked before it can be applied: proposing records it at once (`checking`),
+ * and tavya re-runs the Install and Boot commands it adds in the proposing
+ * task's computer in the background (src/platform/environment-change-checks.ts).
+ * Only a `passed` change is ever applied. Setup is not re-run there: the
+ * build that applying starts is its check, followed onto the record.
+ *
+ * Kept in kv under `environment-change:<taskId>:<id>`; one still needing
+ * tavya's follow-up (checking, confirmed while checking, a failure to tell,
+ * a build to follow) is also listed under `environment-change-open:`, which
+ * the boot and the reconcile sweep read. A task has at most one pending
+ * change: proposing again replaces it (superseded).
  */
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../store/db.js';
@@ -30,8 +38,25 @@ export type EnvironmentField = 'setup' | 'install' | 'boot';
  *  `install` per repository, an empty list removes that repository's commands). */
 export interface EnvironmentEdit { setup?: string[]; install?: Record<string, string[]>; boot?: string[] }
 
-/** One new command, run in the proposing task's world before it was proposed. */
-export interface EnvironmentCheck { field: EnvironmentField; repository?: string; command: string; exitCode: number; durationMs: number; ranAt: number }
+/** One command the change adds to Install or Boot, re-run in the proposing task's computer; no result yet while checking. */
+export interface EnvironmentCheck {
+  field: EnvironmentField; repository?: string; command: string;
+  exitCode?: number; durationMs?: number; ranAt?: number;
+  /** The end of its output, when it failed. */
+  output?: string;
+}
+
+/** `checking` until every check ran; `not-checked` when they could not run (the computer gone, tavya restarted twice mid-check). */
+export type EnvironmentCheckState = 'checking' | 'passed' | 'failed' | 'not-checked';
+
+/** The image build applying a change started (Setup's check): followed from the project's build record. */
+export interface EnvironmentChangeBuild {
+  provider: string; digest: string; buildId?: string;
+  state: 'building' | 'ready' | 'failed';
+  error?: string;
+  /** A failure was told to the proposing task and to whoever applied it. */
+  reported?: boolean;
+}
 
 export interface EnvironmentChange {
   id: string;
@@ -42,6 +67,16 @@ export interface EnvironmentChange {
   /** The named fields as the recipe had them when proposed: the diff's left side. */
   before: EnvironmentEdit;
   checks: EnvironmentCheck[];
+  checkState: EnvironmentCheckState;
+  /** Why it failed or was not checked, in a line. */
+  checkNote?: string;
+  /** Check runs started: a restart mid-check runs the rest again, once. */
+  checkAttempts?: number;
+  /** The run that may write results (a newer one replaces it), and when it last said it is alive. */
+  checkRun?: string;
+  checkBeat?: number;
+  /** A failed or unchecked change was told to the proposing task. */
+  told?: boolean;
   why?: string;
   via: 'review' | 'approval';
   status: 'pending' | 'applied' | 'declined' | 'superseded' | 'withdrawn';
@@ -55,16 +90,21 @@ export interface EnvironmentChange {
   createdAt: number;
   updatedAt: number;
   resolution?: { action: 'apply' | 'decline'; by: string; at: number };
-  /** What applying did: the recipe's new build digest, the build it started (or why none), and
-   *  whether the recipe had changed since and the edit was merged into it. */
-  applied?: { merged?: boolean; build?: { provider: string; digest: string }; buildError?: string };
+  /** Review: confirmed before its checks passed; applied when they pass. */
+  confirmed?: { by: string; at: number };
+  /** Why a Confirm did not apply it (yet). */
+  held?: string;
+  /** What applying did: whether the recipe had changed since and the edit was merged into it, and the build it started. */
+  applied?: { merged?: boolean; build?: EnvironmentChangeBuild };
   withdrawn?: { by: string; reason: string };
 }
 
 export const ENVIRONMENT_CHANGE_PREFIX = 'environment-change:';
+export const OPEN_ENVIRONMENT_CHANGE_PREFIX = 'environment-change-open:';
 const key = (taskId: string, id: string) => `${ENVIRONMENT_CHANGE_PREFIX}${taskId}:${id}`;
+const openKey = (taskId: string, id: string) => `${OPEN_ENVIRONMENT_CHANGE_PREFIX}${taskId}:${id}`;
 
-type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvEntries'>;
+type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvEntries' | 'kvDelete' | 'transaction' | 'lock'>;
 
 export const MAX_COMMANDS = 40;
 export const MAX_COMMAND_LENGTH = 4000;
@@ -166,63 +206,177 @@ export async function taskEnvironmentChanges(store: Pick<Store, 'kvEntries'>, ta
   return out.sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export async function saveEnvironmentChange(store: Pick<Store, 'kvSet'>, change: EnvironmentChange): Promise<EnvironmentChange> {
+/** Whether tavya still has something to do for it: run its checks, tell of a failure, apply it once
+ *  checked, or follow the build it started. */
+export function needsFollowUp(change: EnvironmentChange): boolean {
+  if (change.status === 'pending') return change.checkState === 'checking'
+    || (change.checkState === 'passed' && !!change.confirmed && !change.excluded)
+    || ((change.checkState === 'failed' || change.checkState === 'not-checked') && !change.told);
+  const build = change.status === 'applied' ? change.applied?.build : undefined;
+  return !!build && (build.state === 'building' || (build.state === 'failed' && !build.reported));
+}
+
+export async function saveEnvironmentChange(store: Pick<Store, 'kvSet' | 'kvDelete'>, change: EnvironmentChange): Promise<EnvironmentChange> {
   await store.kvSet(key(change.taskId, change.id), JSON.stringify(change));
+  if (needsFollowUp(change)) await store.kvSet(openKey(change.taskId, change.id), '1');
+  else await store.kvDelete(openKey(change.taskId, change.id));
   return change;
 }
 
-/** Record a new pending change; the task's earlier pending one is superseded by it. */
-export async function recordEnvironmentChange(store: Kv, input: Omit<EnvironmentChange, 'id' | 'status' | 'createdAt' | 'updatedAt'>)
+/** Read-modify-write one change under its lock; `edit` returns undefined to leave it as it is. */
+export async function updateEnvironmentChange(store: Kv, taskId: string, id: string,
+  edit: (change: EnvironmentChange) => EnvironmentChange | undefined): Promise<EnvironmentChange | undefined> {
+  return store.transaction(async () => {
+    await store.lock(key(taskId, id));
+    const current = await environmentChange(store, taskId, id);
+    const next = current ? edit(current) : undefined;
+    return next ? saveEnvironmentChange(store, { ...next, updatedAt: Date.now() }) : undefined;
+  });
+}
+
+/** Every change tavya still has something to do for (needsFollowUp). */
+export async function openEnvironmentChanges(store: Pick<Store, 'kvEntries' | 'kvGet' | 'kvDelete'>): Promise<EnvironmentChange[]> {
+  const out: EnvironmentChange[] = [];
+  for (const { key: entry } of await store.kvEntries(OPEN_ENVIRONMENT_CHANGE_PREFIX)) {
+    const [taskId, id] = entry.slice(OPEN_ENVIRONMENT_CHANGE_PREFIX.length).split(':');
+    const change = taskId && id ? await environmentChange(store, taskId, id) : undefined;
+    if (change && needsFollowUp(change)) out.push(change);
+    else await store.kvDelete(entry);
+  }
+  return out;
+}
+
+/** Record a new pending change; the task's earlier pending one is superseded by it. With no Install or Boot
+ *  command to re-run it is checked at once (Setup's check is its build). */
+export async function recordEnvironmentChange(store: Kv, input: Omit<EnvironmentChange, 'id' | 'status' | 'createdAt' | 'updatedAt' | 'checkState'>)
   : Promise<{ change: EnvironmentChange; superseded: EnvironmentChange[] }> {
   const now = Date.now();
   const superseded: EnvironmentChange[] = [];
   for (const prior of await taskEnvironmentChanges(store, input.taskId)) {
     if (prior.status !== 'pending') continue;
-    superseded.push(await saveEnvironmentChange(store, { ...prior, status: 'superseded', updatedAt: now }));
+    const next = await updateEnvironmentChange(store, prior.taskId, prior.id, (current) =>
+      current.status === 'pending' ? { ...current, status: 'superseded' } : undefined);
+    if (next) superseded.push(next);
   }
-  const change: EnvironmentChange = { ...input, id: `env_${randomUUID().replace(/-/g, '').slice(0, 20)}`, status: 'pending', createdAt: now, updatedAt: now };
+  const change: EnvironmentChange = { ...input, id: `env_${randomUUID().replace(/-/g, '').slice(0, 20)}`, status: 'pending',
+    checkState: input.checks.length ? 'checking' : 'passed', createdAt: now, updatedAt: now };
   return { change: await saveEnvironmentChange(store, change), superseded };
 }
 
 // ── applying ──
 
+/** Why a change cannot be applied yet, or undefined when it can (it is pending and its checks passed). */
+export function notApplicable(change: EnvironmentChange): string | undefined {
+  if (change.status !== 'pending') return `it is ${change.status}`;
+  if (change.checkState === 'checking') return 'its checks are still running';
+  if (change.checkState === 'failed') return `a check failed${change.checkNote ? `: ${change.checkNote}` : ''}`;
+  if (change.checkState === 'not-checked') return `its commands could not be checked${change.checkNote ? ` (${change.checkNote})` : ''}`;
+  return undefined;
+}
+
 /**
- * Apply a pending change: PATCH the recipe (only the fields it names), and
- * start a build where the project's computer bakes setup into an image and
- * the build's recipe changed. A build that cannot start is recorded, never
- * thrown: the recipe is applied, and Build now retries it.
+ * Apply a pending change whose checks passed: PATCH the recipe (only the
+ * fields it names) under the change's lock, so it is applied once, then start
+ * a build where the project's computer bakes setup into an image and the
+ * build's recipe changed. That build is Setup's check: its outcome is followed
+ * onto the record (followEnvironmentBuild), `onBuildFinished` hears when it
+ * ends. A build that cannot start is recorded as failed, never thrown: the
+ * recipe is applied, and Build now retries it.
  */
 export async function applyEnvironmentChange(store: Store, change: EnvironmentChange, by: string,
-  connections?: BuildConnections): Promise<EnvironmentChange> {
-  if (change.status !== 'pending') return change;
+  options: { connections?: BuildConnections; onBuildFinished?: (change: EnvironmentChange) => void } = {}): Promise<EnvironmentChange> {
   const environments = new ProjectEnvironment(store);
-  const before = await environments.spec(change.projectId);
-  const { patch, merged } = patchFor(change, before);
-  const after = await environments.patchSpec(change.projectId, patch);
-  const applied: EnvironmentChange['applied'] = merged ? { merged } : {};
-  const project = await store.getProject(change.projectId);
-  if (project && environments.digest(after) !== environments.digest(before ?? {}) && (after.setup?.length || after.image || after.includeDocker)) {
+  const done = await store.transaction(async () => {
+    await store.lock(key(change.taskId, change.id));
+    const current = await environmentChange(store, change.taskId, change.id);
+    if (!current || notApplicable(current)) return { change: current ?? change };
+    const before = await environments.spec(current.projectId);
+    const { patch, merged } = patchFor(current, before);
+    const after = await environments.patchSpec(current.projectId, patch);
+    const now = Date.now();
+    const { held: _held, ...rest } = current;
+    const next = await saveEnvironmentChange(store, { ...rest, status: 'applied', updatedAt: now,
+      resolution: { action: 'apply', by, at: now }, applied: merged ? { merged } : {} });
+    return { change: next, before, after, patch };
+  });
+  if (!done.after) return done.change;
+  let next = done.change;
+  const project = await store.getProject(next.projectId);
+  const digest = environments.digest(done.after);
+  if (project && digest !== environments.digest(done.before ?? {}) && (done.after.setup?.length || done.after.image || done.after.includeDocker)) {
+    let build: EnvironmentChangeBuild | undefined;
     try {
-      const provider = await buildProvider(store, project, connections);
-      if (BUILDING_PROVIDERS.has(provider)) applied.build = await startEnvironmentBuild(store, project, connections, provider);
-    } catch (error) { applied.buildError = error instanceof Error ? error.message : String(error); }
+      const provider = await buildProvider(store, project, options.connections);
+      if (BUILDING_PROVIDERS.has(provider)) {
+        try {
+          const started = await startEnvironmentBuild(store, project, options.connections, provider, async () => {
+            const followed = await followEnvironmentBuild(store, next).catch(() => undefined);
+            if (followed) options.onBuildFinished?.(followed);
+          });
+          build = { provider, digest: started.digest, buildId: started.buildId, state: 'building' };
+        } catch (error) {
+          build = { provider, digest, state: 'failed', error: error instanceof Error ? error.message : String(error) };
+          // Already building this recipe (Build now): follow that build instead.
+          const record = (await environments.builds(project.id)).find((candidate) => candidate.provider === provider && candidate.digest === digest);
+          if (record?.status === 'building') build = { provider, digest, ...(record.buildId ? { buildId: record.buildId } : {}), state: 'building' };
+        }
+      }
+    } catch (error) {
+      build = { provider: 'unknown', digest, state: 'failed', error: error instanceof Error ? error.message : String(error) };
+    }
+    if (build) {
+      const withBuild = build;
+      next = (await updateEnvironmentChange(store, next.taskId, next.id, (current) =>
+        current.applied?.build ? undefined : { ...current, applied: { ...current.applied, build: withBuild } })) ?? next;
+      if (build.state === 'failed') options.onBuildFinished?.(next);
+    }
   }
-  const now = Date.now();
-  const next = await saveEnvironmentChange(store, { ...change, status: 'applied', updatedAt: now,
-    resolution: { action: 'apply', by, at: now }, applied });
-  await store.appendAudit({ principalId: by, action: 'environment:change-apply', scopeKey: `project:${change.projectId}`,
-    detail: { changeId: change.id, taskId: change.taskId, patch, ...applied } });
+  await store.appendAudit({ principalId: by, action: 'environment:change-apply', scopeKey: `project:${next.projectId}`,
+    detail: { changeId: next.id, taskId: next.taskId, patch: done.patch, ...next.applied } });
   return next;
 }
 
-/** On a confirmed Review: apply the task's pending Review change unless it was excluded. */
+/** An applied change's build, as the project's build record for its recipe now says (a Build now retry included). */
+export async function followEnvironmentBuild(store: Store, change: EnvironmentChange): Promise<EnvironmentChange | undefined> {
+  const build = change.applied?.build;
+  if (!build || build.state !== 'building') return environmentChange(store, change.taskId, change.id);
+  const record = (await new ProjectEnvironment(store).builds(change.projectId))
+    .find((candidate) => candidate.provider === build.provider && candidate.digest === build.digest);
+  if (!record || record.status === 'building') return environmentChange(store, change.taskId, change.id);
+  return updateEnvironmentChange(store, change.taskId, change.id, (current) => {
+    const now = current.applied?.build;
+    if (!now || now.state !== 'building') return undefined;
+    return { ...current, applied: { ...current.applied, build: { ...now, ...(record.buildId ? { buildId: record.buildId } : {}),
+      state: record.status === 'ready' ? 'ready' : 'failed', ...(record.status === 'failed' && record.error ? { error: String(record.error) } : {}) } } };
+  });
+}
+
+/** Who confirmed a task's Review: the person who pressed Confirm, else the principal that did (an agent Reviewer). */
+async function reviewConfirmer(store: Store, taskId: string): Promise<string> {
+  const events = await store.eventsOfType(taskId, 'task.transition-requested');
+  const confirm = [...events].reverse().find((event) => event.payload?.signal === 'confirm');
+  const payload = confirm?.payload as { person?: unknown; by?: unknown } | undefined;
+  return String(payload?.person ?? payload?.by ?? `task:${taskId}:review`);
+}
+
+/**
+ * On a confirmed Review: apply the task's pending Review change unless it was
+ * excluded, once its checks passed. One still checking is confirmed: it is
+ * applied when they pass (the Confirm approved its diff; only tavya's check
+ * was missing). One whose checks failed, or could not run, stays pending and
+ * unapplied; the proposing agent was told, and proposing again replaces it.
+ */
 export async function settleReviewedEnvironmentChanges(store: Store, taskId: string, connections?: BuildConnections): Promise<EnvironmentChange[]> {
-  const applied: EnvironmentChange[] = [];
+  const settled: EnvironmentChange[] = [];
   for (const change of await taskEnvironmentChanges(store, taskId)) {
     if (change.status !== 'pending' || change.via !== 'review' || change.excluded) continue;
-    applied.push(await applyEnvironmentChange(store, change, `task:${taskId}:review`, connections));
+    const by = await reviewConfirmer(store, taskId);
+    if (change.checkState === 'passed') { settled.push(await applyEnvironmentChange(store, change, by, { connections })); continue; }
+    const held = change.checkState === 'checking' ? 'Applies once its checks pass.' : `Not applied: ${notApplicable(change)}.`;
+    settled.push((await updateEnvironmentChange(store, taskId, change.id, (current) => current.status !== 'pending' ? undefined
+      : { ...current, held, ...(current.checkState === 'checking' ? { confirmed: { by, at: Date.now() } } : {}) })) ?? change);
   }
-  return applied;
+  return settled;
 }
 
 // ── words ──
@@ -240,7 +394,7 @@ export function changedFieldsWords(change: Pick<EnvironmentChange, 'change'>): s
 }
 
 /** The change as a diff per field ("- " removed, "+ " added, "  " kept), and each new command's run. */
-export function environmentDiffMarkdown(change: Pick<EnvironmentChange, 'change' | 'before' | 'checks'>): string {
+export function environmentDiffMarkdown(change: Pick<EnvironmentChange, 'change' | 'before' | 'checks'> & Partial<Pick<EnvironmentChange, 'checkState'>>): string {
   const blocks: string[] = [];
   const diff = (title: string, before: readonly string[] = [], after: readonly string[] = []) => {
     const lines = [...before.filter((command) => !after.includes(command)).map((command) => `- ${command}`),
@@ -250,8 +404,11 @@ export function environmentDiffMarkdown(change: Pick<EnvironmentChange, 'change'
   if (change.change.setup) diff(FIELD_NAMES.setup, change.before.setup, change.change.setup);
   for (const [name, commands] of Object.entries(change.change.install ?? {})) diff(`Install in ${name}`, change.before.install?.[name], commands);
   if (change.change.boot) diff(FIELD_NAMES.boot, change.before.boot, change.change.boot);
-  if (change.checks.length) blocks.push(`Ran in the task's computer:\n${change.checks.map((check) =>
-    `- ${check.exitCode === 0 ? '✓' : '✗'} \`${check.command.length > 120 ? `${check.command.slice(0, 117)}…` : check.command}\` · ${formatDuration(check.durationMs)}`).join('\n')}`);
+  if (change.checks.length) blocks.push(`Checked in the task's computer:\n${change.checks.map((check) => {
+    const command = `\`${check.command.length > 120 ? `${check.command.slice(0, 117)}…` : check.command}\``;
+    if (check.exitCode === undefined) return `- ${change.checkState === 'checking' ? '… ' : '– '}${command}${change.checkState === 'checking' ? '' : ' · not run'}`;
+    return `- ${check.exitCode === 0 ? '✓' : '✗'} ${command} · ${check.exitCode === 0 ? '' : `exit ${check.exitCode} · `}${formatDuration(check.durationMs ?? 0)}`;
+  }).join('\n')}`);
   return blocks.join('\n\n');
 }
 

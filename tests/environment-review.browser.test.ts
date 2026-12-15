@@ -7,7 +7,8 @@ const evaluate = (page: Page, source: string) => page.evaluate(source => (global
 /**
  * The Review of a task that proposed an environment change (wiki
  * features/project-environment): an Environment row above Data, its diff and
- * the commands it ran, and Exclude, which the Confirm then leaves it out of.
+ * its checks (Checking… while tavya re-runs its new commands, then ✓ or ✗),
+ * and Exclude, which the Confirm then leaves it out of.
  */
 it('shows the environment change in Review, with its diff, and Exclude saves the choice', async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
@@ -17,16 +18,16 @@ it('shows the environment change in Review, with its diff, and Exclude saves the
     page.on('pageerror', error => errors.push(error.message));
     const choices: any[] = [];
     let excluded = false;
-    const change = () => ({ id: 'env_1', taskId: 't', via: 'review', status: 'pending', excluded,
+    let checked = false;
+    const change = () => ({ id: 'env_1', taskId: 't', via: 'review', status: 'pending', excluded, checkState: checked ? 'passed' : 'checking',
       change: { setup: ['apt-get install -y texlive-luatex', 'curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y'],
         install: { 'property-rights': ['lake exe cache get'] } },
       before: { setup: ['apt-get install -y texlive-luatex'], install: { 'property-rights': [] } },
-      checks: [{ field: 'setup', command: 'curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y', exitCode: 0, durationMs: 41_000 },
-        { field: 'install', repository: 'property-rights', command: 'lake exe cache get', exitCode: 0, durationMs: 95_000 }],
+      checks: [{ field: 'install', repository: 'property-rights', command: 'lake exe cache get', ...(checked ? { exitCode: 0, durationMs: 95_000 } : {}) }],
       why: 'The paper needs Lean and its Mathlib cache.',
       diff: '**Setup**\n\n```diff\n  apt-get install -y texlive-luatex\n+ curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y\n```\n\n'
-        + '**Install in property-rights**\n\n```diff\n+ lake exe cache get\n```\n\nRan in the task\'s computer:\n'
-        + '- ✓ `curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y` · 41 s\n- ✓ `lake exe cache get` · 2 min' });
+        + '**Install in property-rights**\n\n```diff\n+ lake exe cache get\n```\n\nChecked in the task\'s computer:\n'
+        + (checked ? '- ✓ `lake exe cache get` · 2 min' : '- … `lake exe cache get`') });
     await page.route('http://review.test/**', route => {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
@@ -50,7 +51,14 @@ it('shows the environment change in Review, with its diff, and Exclude saves the
     const row = page.locator('.environment-review .resource-review-row');
     await expect.poll(() => row.count()).toBe(1);
     expect(await row.locator('b').textContent()).toBe('Setup and Install in property-rights');
-    expect(await row.textContent()).toContain('2 new commands ran ✓');
+    // While tavya re-runs its new command: Checking…, why in its tooltip.
+    expect(await row.locator('.environment-check').textContent()).toBe('Checking…');
+    expect(await row.locator('.environment-check').getAttribute('title')).toBe('Re-running 1 new command in the task’s computer');
+    if (process.env.KARMAX_SCREENSHOT) await page.screenshot({ path: process.env.KARMAX_SCREENSHOT.replace(/\.png$/, '-checking.png'), fullPage: true });
+    // The check passes: the page re-reads it on the change's event.
+    checked = true;
+    await evaluate(page, `environmentReviewCache.delete('t'); wireResourceReview(window.v, true)`);
+    await expect.poll(() => row.locator('.environment-check').textContent()).toBe('✓ 1 new command checked');
     expect(await page.locator('.environment-diff').getAttribute('open')).not.toBeNull();
     const diff = await page.locator('.environment-diff').textContent();
     expect(diff).toContain('+ curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y');

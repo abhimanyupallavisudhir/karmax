@@ -128,7 +128,8 @@ export type TodoAskKind = DecisionKind;
 /** A call that acts on a derived item, through the ask's own route. */
 export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body?: Record<string, unknown> }
 /** An answer offered on a derived item: its label and the call it makes. */
-export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string }
+/** `disabled`: shown, not usable yet; `tip` says why. */
+export interface TodoAction { label: string; route: TodoRoute; primary?: boolean; tip?: string; disabled?: boolean }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
 export interface TodoItemView extends TodoItem {

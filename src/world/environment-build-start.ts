@@ -31,9 +31,10 @@ export async function buildProvider(store: Store, project: Project, connections:
   return chosen.provider;
 }
 
-/** Start building the recipe as it is now; returns at once with what is being built. */
+/** Start building the recipe as it is now; returns at once with what is being built. `onFinished`
+ * runs once its record says ready or failed (in this process: a restart mid-build leaves the record building). */
 export async function startEnvironmentBuild(store: Store, project: Project, connections: BuildConnections | undefined,
-  asked?: string): Promise<{ provider: string; digest: string }> {
+  asked?: string, onFinished?: () => Promise<void> | void): Promise<{ provider: string; digest: string; buildId: string }> {
   const { ProjectEnvironment, beginEnvironmentBuild, finishEnvironmentBuild, environmentBuildIsActive, recordEnvironmentBuilder }
     = await import('../store/project-environment.js');
   const environments = new ProjectEnvironment(store);
@@ -55,6 +56,7 @@ export async function startEnvironmentBuild(store: Store, project: Project, conn
     .then((result) => finishEnvironmentBuild(store, attempt, { ref: result.ref, ...(result.base ? { base: result.base } : {}), status: 'ready' }),
       (error) => finishEnvironmentBuild(store, attempt,
         { status: 'failed', error: String(error instanceof Error ? error.message : error).slice(0, 800) }))
+    .then(() => onFinished?.())
     .catch((error) => console.error('Failed to persist environment build completion', error));
-  return { provider, digest };
+  return { provider, digest, buildId: attempt.buildId };
 }

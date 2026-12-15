@@ -237,7 +237,7 @@ async function seedEveryKind(f: Awaited<ReturnType<typeof fixture>>, kind: Decis
     // An environment change asking for approval (wiki features/project-environment): whoever may change the project's settings.
     case 'environment': return void await f.store.kvSet(`environment-change:${taskId}:env_1`, JSON.stringify({ id: 'env_1', taskId, projectId: f.project.id,
       organizationId: org, change: { setup: ['apt-get install -y texlive'] }, before: { setup: [] },
-      checks: [{ field: 'setup', command: 'apt-get install -y texlive', exitCode: 0, durationMs: 4000, ranAt: now }],
+      checks: [], checkState: 'passed',
       via: 'approval', status: 'pending', audience: ['@creator'], createdAt: now, updatedAt: now }));
     case 'review': case 'review-named': return;
   }

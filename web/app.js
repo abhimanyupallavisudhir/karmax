@@ -6557,7 +6557,7 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
       'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
-      'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed',
+      'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-updated',
       'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
@@ -7084,6 +7084,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
   // An environment change asking for approval (wiki features/project-environment), and one riding with Review.
   'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-proposed',
+  'environment.change-updated',
   // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
@@ -16460,11 +16461,21 @@ function loadEnvironmentReview(v, force = false) {
 }
 function environmentReviewHtml(v, change) {
   const fields = environmentChangeFields(change);
-  const ran = change.checks.length ? `${change.checks.length} new command${change.checks.length === 1 ? '' : 's'} ran ✓` : 'Removes commands only';
-  const frozen = !!v.state?.applyingResources;
-  return `<div class="resource-review-heading"><b>Environment</b> ${policyTip('Every new task’s computer is made with it. Applied on confirmation unless excluded.')}</div>
-    <div class="resource-review-list environment-review" data-environment-change="${esc(change.id)}"><div class="resource-review-row"><div class="resource-review-name"><b>${esc(fields)}</b><span class="task-sub">${esc(ran)}</span></div><div class="resource-review-controls"><span class="task-sub resource-selection-state">${change.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm environment-exclude" aria-pressed="${!!change.excluded}" ${frozen ? 'disabled' : ''}>${change.excluded ? 'Include' : 'Exclude'}</button></div></div>
+  const [checked, why] = environmentCheckState(change);
+  const frozen = !!v.state?.applyingResources || !!change.confirmed;
+  return `<div class="resource-review-heading"><b>Environment</b> ${policyTip('Every new task’s computer is made with it. Applied on confirmation unless excluded, once its new commands pass their check.')}</div>
+    <div class="resource-review-list environment-review" data-environment-change="${esc(change.id)}"><div class="resource-review-row"><div class="resource-review-name"><b>${esc(fields)}</b><span class="task-sub environment-check environment-check-${esc(change.checkState)}"${why ? ` title="${esc(why)}"` : ''}>${esc(checked)}</span>${change.held ? `<span class="task-sub">${esc(change.held)}</span>` : ''}</div><div class="resource-review-controls"><span class="task-sub resource-selection-state">${change.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm environment-exclude" aria-pressed="${!!change.excluded}" ${frozen ? 'disabled' : ''}>${change.excluded ? 'Include' : 'Exclude'}</button></div></div>
     <details class="environment-diff" open><summary>Changes</summary><div class="md">${renderMessageBody([change.why, change.diff].filter(Boolean).join('\n\n'))}</div></details></div>`;
+}
+// Its check, in a word or two, and why (a tooltip): tavya re-runs the Install and Boot commands it adds; Setup's check is its build.
+function environmentCheckState(change) {
+  const count = change.checks.length;
+  const commands = `${count} new command${count === 1 ? '' : 's'}`;
+  if (change.checkState === 'checking') return ['Checking…', `Re-running ${commands} in the task’s computer`];
+  if (change.checkState === 'failed') return ['✗ Check failed', change.checkNote || ''];
+  if (change.checkState === 'not-checked') return ['Not checked', change.checkNote || ''];
+  if (count) return [`✓ ${commands} checked`, ''];
+  return change.change.setup ? ['Setup: checked by its build', 'The image build applying it is its check'] : ['Removes commands only', ''];
 }
 // "Setup and Install in app": the fields a change names.
 function environmentChangeFields(change) {
@@ -21547,7 +21558,10 @@ function statusTabItemHtml(v, item, state) {
     // A question's answer is its Reply (below), like any item's.
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
-      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+      ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
+        // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
+        ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
+        : `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
