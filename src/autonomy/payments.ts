@@ -1628,11 +1628,10 @@ export class BudgetService {
    */
   private async giveFrom(organizationId: string, giver: string, amount: number, currency: string, target: string, dryRun = false): Promise<void> {
     const pool = approvalPool(giver);
-    if (!pool || pool === approvalPool(target)) {
-      if (pool && pool === approvalPool(target)) throw new ValidationError('You can’t top up your own approval budget.');
-      return;
-    }
+    if (!pool) return;
+    // The money's owner gives freely, and may set their own budget (it limits only what is approved for them automatically).
     if (await this.approvalExempt(giver, organizationId)) return;
+    if (pool === approvalPool(target)) throw new ValidationError('You can’t top up your own approval budget.');
     const state = await this.poolState(organizationId, pool);
     if (state.left === null) return;
     const targetPool = approvalPool(target)!;
