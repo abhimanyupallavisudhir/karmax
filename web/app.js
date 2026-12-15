@@ -35727,6 +35727,10 @@ const consoleReady = new Promise((resolve) => { markConsoleReady = resolve; });
 async function wireNativeApp() {
   if (nativeAppWired || !nativeApp()) return;
   nativeAppWired = true;
+  // The desktop app rings for asks from sign-in on, unless the person turned it off here (started
+  // before anything is awaited, so Profile's switch, painted later, waits for it).
+  if (desktopShell() && pushSupported() && !desktopPushState().off) registeringPush(enableDesktopPush());
+  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) registeringPush(startNativePush(nativePlugin('PushNotifications')));
   await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
   await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
   // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
@@ -35738,11 +35742,7 @@ async function wireNativeApp() {
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') consoleReady.then(() => receiveShare()); });
   }
   syncAppBadge(forMeTotal());
-  // The desktop app rings for asks from sign-in on, unless the person turned it off here.
-  if (desktopShell()) {
-    if (pushSupported() && !desktopPushState().off) await enableDesktopPush().catch(() => {});
-    return;
-  }
+  if (desktopShell()) return;
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   await push.addListener('pushNotificationActionPerformed', ({ notification }) => openPushedUrl(notification?.data?.url));
@@ -35750,12 +35750,23 @@ async function wireNativeApp() {
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
   });
-  if (!S.meta?.nativePush) return;
+}
+// At each start: a phone with push on registers again (a rotated token replaces its row);
+// one never registered registers if the phone already allows it (Android before 13), else is asked once.
+async function startNativePush(push) {
   const permission = (await push.checkPermissions()).receive;
-  if (nativePushDeviceId()) { if (permission === 'granted') await enableNativePush().catch(() => {}); return; }
-  // Never registered on this phone: already allowed (Android before 13), it just registers; else ask, once.
-  if (permission === 'granted') await enableNativePush().catch(() => {});
+  if (nativePushDeviceId()) { if (permission === 'granted') await enableNativePush(); return; }
+  if (permission === 'granted') await enableNativePush();
   else if (permission !== 'denied' && !nativePushAsked()) consoleReady.then(() => offerNativePush()).catch(() => {});
+}
+
+// A registration the app makes by itself (at sign-in, at start): Profile's switch
+// waits for it, so it never shows "off" for a device about to be on, and a tap
+// then would turn off what the person never turned off.
+let pushRegistering = null;
+function registeringPush(promise) {
+  const settled = pushRegistering = promise.catch(() => {}).finally(() => { if (pushRegistering === settled) pushRegistering = null; });
+  return settled;
 }
 
 // The phone app's one ask (after sign-in): why, then the system's own prompt.
@@ -35863,6 +35874,7 @@ async function wirePushDevices() {
   if (!slot || !pushSupported()) return;
   let devices = [];
   const paint = async () => {
+    await pushRegistering;
     devices = await api('/api/user/push-subscriptions');
     const current = await thisPushDevice(devices).catch(() => null);
     const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
