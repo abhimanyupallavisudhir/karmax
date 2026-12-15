@@ -3024,6 +3024,8 @@ html[data-theme="dark"] .legal-shell { color-scheme: dark; }
 .lp-hero { width: var(--lp-wide); margin: 0 auto; padding: 72px 0 0; text-align: center; }
 .lp-hero h1 { max-width: 19ch; margin: 0 auto; font-size: clamp(38px, 5.6vw, 66px); line-height: 1.04; font-weight: 680; letter-spacing: -.035em;
   font-variation-settings: "opsz" 32; font-optical-sizing: none; text-wrap: balance; }
+/* "best", in the launch film's gold: italic, and still 3:1 as large text on the page in every look. */
+.lp-hero h1 em { font-style: italic; color: light-dark(#94650c, #e9b44c); }
 .lp-lede { max-width: 38em; margin: 20px auto 26px; color: var(--l-ink-2); font-size: clamp(17px, 2vw, 19px); line-height: 1.55; text-wrap: pretty; }
 .lp-film { position: relative; max-width: 960px; margin: 44px auto 0; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 6px); background: #0d0c13; box-shadow: var(--l-frame-shadow); overflow: hidden; }
 .lp-film video { display: block; width: 100%; height: auto; }
@@ -3034,41 +3036,62 @@ html[data-theme="dark"] .legal-shell { color-scheme: dark; }
 .lp-sound svg { width: 15px; height: 15px; fill: currentColor; }
 .lp-sound small { color: #5c5c6b; font-size: var(--fs-13); font-weight: 500; font-variant-numeric: tabular-nums; }
 
-/* Sections: a plain heading, then their parts on the page's own surface. */
-.lp-steps, .lp-features { width: var(--lp-wide); margin: 0 auto; padding: 120px 0 0; }
-.lp-steps > h2, .lp-features > h2 { margin-bottom: 36px; font-size: clamp(28px, 3.4vw, 38px); line-height: 1.1; font-weight: 680; letter-spacing: -.03em; text-align: center; }
-.lp-steps ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; counter-reset: step; }
-.lp-step { display: flex; flex-direction: column; counter-increment: step; }
-.lp-step h3::before { content: counter(step); display: inline-grid; place-items: center; width: 24px; height: 24px; margin-right: 10px; border-radius: 999px;
-  background: var(--l-surface-2); color: var(--l-ink-2); font-size: var(--fs-13); font-weight: 650; vertical-align: 2px; }
-.lp-step h3, .lp-feature h3 { font-size: 19px; font-weight: 650; letter-spacing: -.015em; }
-.lp-step p, .lp-feature p, .lp-feature li { margin-top: 8px; color: var(--l-ink-2); font-size: var(--fs-15); line-height: 1.55; }
-.lp-feature ul { margin-top: 6px; }
-.lp-feature li { position: relative; margin-top: 4px; padding-left: 16px; }
-.lp-feature li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 5px; height: 5px; border-radius: 50%; background: var(--l-ink-3); }
-.lp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
-/* The autonomous company: the one band across the page, its two parts larger than the features. */
-.lp-auto { margin-top: 120px; padding: 96px max(24px, calc((100% - 1120px) / 2)); background: var(--l-surface-2); border-block: 1px solid var(--l-line); text-align: center; }
-.lp-auto h2 { font-size: clamp(32px, 4.4vw, 52px); line-height: 1.05; font-weight: 680; letter-spacing: -.035em; font-variation-settings: "opsz" 32; font-optical-sizing: none; }
-.lp-auto h2 em, .lp-hero h1 em { font-style: italic; }
-.lp-auto-lede { max-width: 34em; margin: 18px auto 44px; color: var(--l-ink-2); font-size: clamp(17px, 2vw, 19px); line-height: 1.55; text-wrap: pretty; }
-.lp-auto-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; text-align: left; }
-.lp-auto-card { display: flex; flex-direction: column; padding: 28px 28px 0; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 6px); background: var(--l-surface); box-shadow: var(--l-frame-shadow); overflow: hidden; }
-.lp-auto-card h3 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
-.lp-auto-card p { margin-top: 8px; color: var(--l-ink-2); font-size: var(--fs-15); line-height: 1.55; }
-.lp-auto-card .lp-shot { flex: 1 0 auto; margin: 22px -1px -1px; border-radius: var(--r) var(--r) 0 0; }
-.lp-automations { width: 100%; display: grid; gap: 8px; padding-bottom: 14px; }
-.lp-automations li { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title chip" "when chip"; align-items: center; gap: 2px 12px;
-  padding: 11px 14px; border: 1px solid var(--l-line); border-radius: var(--r); background: var(--l-surface); box-shadow: var(--l-frame-shadow); }
+/* Sections: a plain heading, centred, then their parts on the page's own surface. */
+.lp-built, .lp-caps, .lp-trust { width: var(--lp-wide); margin: 0 auto; padding: 120px 0 0; }
+.lp-built > h2, .lp-caps > h2, .lp-trust > h2 { margin-bottom: 36px; font-size: clamp(28px, 3.4vw, 38px); line-height: 1.1; font-weight: 680; letter-spacing: -.03em; text-align: center; }
+#built-with-tavya, #compare { scroll-margin-top: 72px; }
+
+/* Built with tavya: four real things, as the launch film's closing gallery shows them. */
+.lp-built-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.lp-built-card > a, .lp-built-card > div { display: flex; color: inherit; flex-direction: column; height: 100%; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px);
+  background: var(--l-surface); overflow: hidden; transition: border-color .15s ease, box-shadow .15s ease; }
+.lp-built-card > a:hover { border-color: var(--l-line-strong); box-shadow: var(--l-frame-shadow); }
+.lp-built-card > a:focus-visible { border-radius: calc(var(--r) + 4px); }
+.lp-built-art { aspect-ratio: 12 / 5; border-bottom: 1px solid var(--l-line); background: #fff; overflow: hidden; }
+.lp-built-art img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: left top; }
+.lp-built-card[data-name="photos"] .lp-built-art img { object-position: center top; }
+/* Paper-white captures, a little quieter on a dark page. */
+html[data-theme="dark"] .lp-built-art img { filter: brightness(.9); }
+@media (prefers-color-scheme: dark) { html:not([data-theme="light"]) .lp-built-art img { filter: brightness(.9); } }
+.lp-built-card h3 { display: flex; align-items: baseline; gap: 6px; padding: 18px 22px 0; font-size: 19px; font-weight: 650; letter-spacing: -.015em; }
+.lp-built-card p { padding: 6px 22px 20px; color: var(--l-ink-2); font-size: var(--fs-15); line-height: 1.5; text-wrap: pretty; }
+.lp-out { color: var(--l-ink-3); font-size: 15px; font-weight: 500; transition: transform .15s ease, color .15s ease; }
+.lp-built-card > a:hover .lp-out { color: var(--l-ink); transform: translate(2px, -2px); }
+
+/* Where other agents stop: one row each, words beside their picture, sides alternating. */
+.lp-cap { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: center; gap: 64px; padding: 44px 0; }
+.lp-cap:nth-of-type(even) { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.lp-cap:nth-of-type(even) .lp-cap-text { order: 2; }
+.lp-kicker { color: var(--l-accent); font-size: var(--fs-14); font-weight: 650; letter-spacing: -.005em; }
+.lp-cap h3 { margin-top: 8px; font-size: clamp(24px, 2.6vw, 30px); line-height: 1.15; font-weight: 680; letter-spacing: -.028em; text-wrap: balance; }
+.lp-cap-text > p:not(.lp-kicker) { margin-top: 14px; color: var(--l-ink-2); font-size: 17px; line-height: 1.55; text-wrap: pretty; }
+.lp-points { margin-top: 18px; display: grid; gap: 8px; }
+.lp-points li { position: relative; padding-left: 22px; color: var(--l-ink-2); font-size: var(--fs-15); line-height: 1.5; text-wrap: pretty; }
+.lp-points li::before { content: ""; position: absolute; left: 3px; top: .5em; width: 9px; height: 5px; border-left: 1.6px solid var(--l-merged); border-bottom: 1.6px solid var(--l-merged); transform: rotate(-45deg); }
+.lp-figure { display: grid; gap: 12px; margin: 0; min-width: 0; }
+.lp-figure[data-name="fan-out"] { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; }
+/* A part drawn with the console's pieces: a card on the page, like the console's own. */
+.lp-thread, .lp-moments, .lp-team, .lp-automations { display: grid; gap: 8px; }
+.lp-thread li, .lp-moments li, .lp-team li, .lp-automations li { padding: 12px 14px; border: 1px solid var(--l-line); border-radius: var(--r); background: var(--l-surface); box-shadow: var(--l-frame-shadow); }
+.lp-thread b { display: flex; align-items: center; gap: 8px; font-size: var(--fs-14); font-weight: 650; }
+.lp-thread p { margin-top: 4px; color: var(--l-ink-2); font-size: var(--fs-14); line-height: 1.5; }
+.lp-harness { width: 8px; height: 8px; border-radius: 50%; background: var(--l-ink-3); }
+.lp-harness[data-harness="claude"] { background: light-dark(#d9773f, #e8915f); }
+.lp-harness[data-harness="codex"] { background: light-dark(#5b5bd6, #8b8bf0); }
+.lp-moments li, .lp-team li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+.lp-moments svg { width: 20px; height: 20px; color: var(--l-ink-2); }
+.lp-moments b, .lp-team b { display: block; overflow: hidden; font-size: var(--fs-14); font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.lp-moments small, .lp-team small { display: block; color: var(--l-ink-3); font-size: var(--fs-13); }
+.lp-moments i { padding: 2px 9px; border-radius: 999px; background: light-dark(#eefaf2, #122a1d); color: light-dark(#146c36, #86efac); font-size: var(--fs-12); font-style: normal; font-weight: 650; white-space: nowrap; }
+.lp-team { padding: 18px; border: 1px solid var(--l-line); border-radius: var(--r); background: var(--l-surface-2); }
+.lp-team > li > i { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--l-accent-weak); color: var(--l-accent); font-size: var(--fs-13); font-style: normal; font-weight: 700; }
+.lp-team em { padding: 2px 10px; border: 1px solid var(--l-line); border-radius: 999px; color: var(--l-ink-2); font-size: var(--fs-12); font-style: normal; font-weight: 600; white-space: nowrap; }
+.lp-automations li { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title chip" "when chip"; align-items: center; gap: 2px 12px; padding: 11px 14px; }
 .lp-automations b { grid-area: title; overflow: hidden; font-size: var(--fs-14); font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
 .lp-automations span { grid-area: when; color: var(--l-ink-3); font-size: var(--fs-13); }
 .lp-automations i { grid-area: chip; padding: 1px 8px; border-radius: 999px; background: var(--l-surface-2); color: var(--l-ink-2); font-size: var(--fs-12); font-style: normal; font-weight: 600; }
-.lp-feature { display: flex; flex-direction: column; padding: 22px 22px 0; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px); background: var(--l-surface); overflow: hidden; }
 /* A screenshot: the console's own screen, fitted cleanly inside its frame so nothing important clips off the edge. */
-.lp-shot { position: relative; margin-top: 18px; padding: 14px; border: 1px solid var(--l-line); border-radius: var(--r); background: var(--l-surface-2); overflow: hidden; }
-.lp-step .lp-shot { flex: 1 0 auto; box-shadow: var(--l-frame-shadow); }
-/* A card's picture fills what its words leave, so a row's pictures end together. */
-.lp-feature .lp-shot { flex: 1 0 auto; margin: 18px -1px -1px; padding: 16px 16px 14px; border-radius: var(--r) var(--r) 0 0; }
+.lp-shot { position: relative; padding: 14px; border: 1px solid var(--l-line); border-radius: var(--r); background: var(--l-surface-2); overflow: hidden; }
 .lp-shot img { width: 100%; max-width: min(100%, calc(var(--w) * 1px)); height: auto; margin: 0 auto;
   border: 1px solid var(--l-line); border-radius: 8px; box-shadow: var(--l-frame-shadow); }
 .lp-shot img.lp-light { display: block; }
@@ -3081,19 +3104,23 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
   html:not([data-theme="light"]) .lp-shot img.lp-light, html:not([data-theme="light"]) .lp-light { display: none; }
 }
 
-/* The end: the mark, the brand's line, the one thing to do. */
-/* What people say: three quotes, a step off the page, before the end. */
-.lp-quotes { width: var(--lp-wide); margin: 0 auto; padding: 120px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
-.lp-quote { display: flex; flex-direction: column; margin: 0; padding: 26px 26px 22px; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px); background: var(--l-surface); }
-.lp-quote blockquote { margin: 0; font-size: 19px; font-weight: 550; line-height: 1.45; letter-spacing: -.012em; text-wrap: pretty; }
-.lp-quote blockquote::before { content: "“"; display: block; height: 26px; color: var(--l-ink-3); font: 700 44px/1 Georgia, serif; }
-.lp-quote figcaption { margin-top: auto; padding-top: 16px; color: var(--l-ink-3); font-size: var(--fs-14); font-weight: 600; }
-.lp-quote figcaption::before { content: "— "; }
-/* How it compares: grouped rows, green ✓, red ✕, and crisp colour-coded shortfall pills.
+
+/* Safe to hand over: three short reasons in a row, then where to read more. */
+.lp-trust > h2 { margin-bottom: 28px; }
+.lp-trust ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px); background: var(--l-surface); }
+.lp-trust li { padding: 22px 24px; }
+.lp-trust li + li { border-left: 1px solid var(--l-line); }
+.lp-trust h3 { font-size: 17px; font-weight: 650; letter-spacing: -.012em; }
+.lp-trust li p { margin-top: 6px; color: var(--l-ink-2); font-size: var(--fs-15); line-height: 1.5; text-wrap: pretty; }
+.lp-trust-foot { margin-top: 14px; text-align: center; font-size: var(--fs-14); }
+.lp-trust-foot a { color: var(--l-accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--l-accent) 40%, transparent); text-underline-offset: 2px; }
+.lp-trust-foot a:hover { text-decoration-color: currentColor; }
+
+/* How it compares: grouped rows, green ✓, amber ◐ and red ✕, labelled where a word says more.
    Shared between the landing (.lp-compare) and /compare (.docs-compare). */
 .lp-compare { width: var(--lp-wide); margin: 0 auto; padding: 120px 0 0; }
 .lp-compare > h2, .lp-answers > h2 { margin-bottom: 36px; font-size: clamp(28px, 3.4vw, 38px); line-height: 1.1; font-weight: 680; letter-spacing: -.03em; text-align: center; }
-.lp-compare-scroll { overflow-x: auto; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px); background: var(--l-surface); }
+.lp-compare-scroll { position: relative; overflow-x: auto; border: 1px solid var(--l-line); border-radius: calc(var(--r) + 4px); background: var(--l-surface); }
 .docs-compare { margin: 16px 0 20px; }
 .lp-compare-scroll table { width: 100%; min-width: 820px; border-collapse: collapse; font-size: var(--fs-14); }
 .lp-compare-scroll th, .lp-compare-scroll td { padding: 12px 12px; border-bottom: 1px solid var(--l-line); text-align: center; vertical-align: middle; }
@@ -3108,13 +3135,18 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .lp-compare-scroll td:nth-child(2), .lp-compare-scroll thead th:nth-child(2) { background: light-dark(#f4fbf6, #13211a); }
 .lp-compare-scroll td.yes { color: light-dark(#157a3c, #4ade80); font-size: 17px; font-weight: 750; }
 .lp-compare-scroll td.no { color: light-dark(#b91c1c, #f87171); font-size: 15px; font-weight: 700; }
-.lp-compare-scroll td.limit, .lp-compare-scroll td.note { font-size: 12.5px; font-weight: 550; line-height: 1.25; }
+.lp-compare-scroll td.note { font-size: 12.5px; font-weight: 550; line-height: 1.25; }
 .lp-compare-scroll .cmp-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
-.lp-compare-scroll td.limit .cmp-badge { background: light-dark(#fef2f2, #2b1718); color: light-dark(#991b1b, #fca5a5); border: 1px solid light-dark(#fecaca, #5c2629); }
-.lp-compare-scroll td.yes.note .cmp-badge { background: light-dark(#eefaf2, #122a1d); color: light-dark(#146c36, #86efac); border: 1px solid light-dark(#bbf7d0, #1f5135); }
-.lp-compare-scroll td.no.note .cmp-badge { background: light-dark(#fef2f2, #2b1718); color: light-dark(#991b1b, #fca5a5); border: 1px solid light-dark(#fecaca, #5c2629); }
 .lp-compare-scroll .cmp-badge i { font-style: normal; font-weight: 750; }
-.lp-compare-foot { margin-top: 14px; color: var(--l-ink-3); font-size: var(--fs-14); text-align: center; }
+/* Three tones, each its own pill and mark (✓ ◐ ✕), so colour is never the only sign. AA in every look. */
+.lp-compare-scroll td.yes.note .cmp-badge { background: light-dark(#eefaf2, #122a1d); color: light-dark(#146c36, #86efac); border: 1px solid light-dark(#bbf7d0, #1f5135); }
+.lp-compare-scroll td.partial .cmp-badge { background: light-dark(#fff6e5, #2b2111); color: light-dark(#8a4a00, #fcc66a); border: 1px solid light-dark(#f6d9a4, #5b4319); }
+.lp-compare-scroll td.no.note .cmp-badge { background: light-dark(#fef2f2, #2b1718); color: light-dark(#991b1b, #fca5a5); border: 1px solid light-dark(#fecaca, #5c2629); }
+.lp-compare-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 18px; margin-top: 14px; color: var(--l-ink-3); font-size: var(--fs-14); }
+.cmp-legend { display: inline-flex; gap: 14px; font-weight: 600; }
+.cmp-legend .yes { color: light-dark(#157a3c, #4ade80); }
+.cmp-legend .partial { color: light-dark(#8a4a00, #fcc66a); }
+.cmp-legend .no { color: light-dark(#b91c1c, #f87171); }
 .lp-compare-foot a, .lp-answer a { color: var(--l-accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--l-accent) 40%, transparent); text-underline-offset: 2px; }
 .lp-compare-foot a:hover, .lp-answer a:hover { text-decoration-color: currentColor; }
 
@@ -3140,15 +3172,16 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .landing-footer { width: var(--lp-wide); min-height: 88px; margin: 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px;
   border-top: 1px solid var(--l-line); color: var(--l-ink-3); font-size: 14px; }
 .landing-footer p { margin: 0 auto 0 0; }
+.landing-footer p i { color: var(--l-ink-2); font-style: normal; font-weight: 600; }
 .landing-footer a { color: var(--l-ink-2); }
 .landing-footer .landing-brand .mark { width: 20px; height: 20px; border-radius: 5px; }
 .landing-footer .landing-brand span { font-size: 16px; }
 
 @media (max-width: 960px) {
-  .lp-quotes { grid-template-columns: minmax(0, 1fr); }
-  .lp-auto-grid { grid-template-columns: minmax(0, 1fr); }
-  .lp-steps ol, .lp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lp-step:last-child { grid-column: 1 / -1; }
+  .lp-cap { grid-template-columns: minmax(0, 1fr); gap: 28px; padding: 36px 0; }
+  .lp-cap:nth-of-type(even) { grid-template-columns: minmax(0, 1fr); }
+  .lp-cap:nth-of-type(even) .lp-cap-text { order: 0; }
+  .lp-cap-text { max-width: 40em; }
 }
 @media (max-width: 640px) {
   .landing-page { --lp-wide: calc(100% - 24px); }
@@ -3158,14 +3191,19 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
   .landing-menu { display: block; margin-left: 2px; }
   .landing-menu summary { width: 36px; height: 36px; }
   .landing-sign-in { margin-left: 0; }
-  .landing-sign-in, .landing-start { min-height: 36px; padding: 0 11px; font-size: 13.5px; }
+  .landing-nav .landing-sign-in, .landing-nav .landing-start { min-height: 36px; padding: 0 11px; font-size: 13.5px; }
   .lp-hero { padding-top: 56px; }
   .lp-film { margin-top: 36px; border-radius: var(--r); }
   .lp-sound { bottom: 10px; min-height: 36px; font-size: 14px; }
   .lp-sound small { display: none; }
-  .lp-steps ol, .lp-grid { grid-template-columns: minmax(0, 1fr); }
-  .lp-steps, .lp-features, .lp-compare, .lp-answers { padding-top: 80px; }
-  .lp-compare > h2, .lp-answers > h2 { margin-bottom: 24px; }
+  .lp-built, .lp-caps, .lp-trust, .lp-compare, .lp-answers { padding-top: 80px; }
+  .lp-built > h2, .lp-caps > h2, .lp-trust > h2, .lp-compare > h2, .lp-answers > h2 { margin-bottom: 24px; }
+  .lp-built-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .lp-built-card h3 { padding: 16px 18px 0; }
+  .lp-built-card p { padding: 6px 18px 18px; }
+  .lp-figure[data-name="fan-out"] { grid-template-columns: minmax(0, 1fr); }
+  .lp-trust ul { grid-template-columns: minmax(0, 1fr); }
+  .lp-trust li + li { border-left: 0; border-top: 1px solid var(--l-line); }
   .lp-compare-scroll tbody th[scope="row"] { min-width: 170px; }
   .lp-end { padding: 96px 0 80px; }
   .landing-footer { padding: 20px 0; }

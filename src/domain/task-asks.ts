@@ -282,7 +282,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const said = waitSaid ? lastAgent!.text : wait.detail!;
     const hasForm = formFences(said).length > 0;
     // A request the task waits on is listed as itself; its wait says the same thing again.
-    const covered = wait.reason === 'authorization' && opts.requestsOpen;
+    const covered = (wait.reason === 'authorization' || wait.reason === 'request') && opts.requestsOpen;
     const listed = waitSaid && kept.some((ask) => ask.id === `question:${lastAgent!.id}`);
     if (!hasForm && !covered && !listed) {
       kept.push({ id: waitSaid ? `question:${lastAgent!.id}` : 'question:wait', kind: wait.reason === 'error' ? 'attention' : 'question',

@@ -545,6 +545,11 @@ const PR_ESCALATION_MESSAGE_TO_DO = 'software-dev-pr-escalation-message-to-do-v1
  * (#1114: an OpenCode model reasoned up to its output cap, which OpenCode
  * 1.18.35 reports as an ordinary end_turn). */
 const SILENT_TURN_RETRY = 'software-dev-silent-turn-retry-v1';
+/** A Do turn that leaves a "Turn on browsing through your computer" step open
+ * waits for that computer to come online (the hub settles the step and
+ * messages the agent), not on the task's Responder, which cannot turn on
+ * someone's computer (#1481: #1456's agent asked "reply 'on'" in prose). */
+const RELAY_ONLINE_WAIT = 'relay-online-wait-v1';
 /** What tavya tells an agent whose turn ended without a reply. */
 export const SILENT_TURN_NOTE = 'Your turn ended without a reply, so nobody saw an answer. Reply now: answer the last message, or say what you did and what is left. Don\'t redo the work.';
 /** What the person sees when it ended without one again. */
@@ -7297,6 +7302,26 @@ Inspect the complete current diff and specifically compare its delta from the re
         const epoch = checkedEpoch;
         if (patched('service-connections-signal-wait-v1')) await waitServing(() => cancelled || mainUnread() || connectionEpoch !== epoch);
         else await condition(() => cancelled || msgs.length > seen, '30 seconds');
+        openPrInert = false;
+        checkedEpoch = connectionEpoch;
+      }
+      if (cancelled) return await abort();
+      if (mainUnread()) { status = 'active'; waitingFor = undefined; continue; }
+    }
+
+    // A step only a person can take on their own computer (turning their
+    // browsing relay on): the task waits on it, never on a Responder, and
+    // resumes by itself when the relay comes online (the hub's message) or
+    // the step is put aside or withdrawn (connectionsChanged).
+    if (patched(RELAY_ONLINE_WAIT)) {
+      let checkedEpoch = connectionEpoch;
+      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && !mainUnread(); ask = await core.pendingRelayAsk(taskId)) {
+        status = 'waiting';
+        waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
+        openPrInert = true;
+        await publish();
+        const epoch = checkedEpoch;
+        await waitServing(() => cancelled || mainUnread() || connectionEpoch !== epoch);
         openPrInert = false;
         checkedEpoch = connectionEpoch;
       }

@@ -56,7 +56,7 @@ it(`bounds the history of a ${TURNS}-turn task`, async () => {
       // Each turn asks (pause with needs_input), so the task waits for the next follow-up (#1119).
       return { output: reply(turns++), providerCompleted: true, wait: { needsInput: {} } };
     },
-    pendingServiceConnections: async () => 0, buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
+    pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null, buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
     suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},
   });
   const workflowId = 'history-bounds-long';

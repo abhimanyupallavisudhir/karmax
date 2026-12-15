@@ -41,7 +41,7 @@ const common: StubActivities = {
   publishView: async () => 'fence', parkWaitingWorld: async () => {},
   recordEvent: async () => {}, createWorld: async () => world, prepareAgentTurn: async () => ({ accountPool: 0 }),
   accountPoolSize: async () => 0,
-  agentUsesHostCapacity: async () => false, pendingServiceConnections: async () => 0,
+  agentUsesHostCapacity: async () => false, pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null,
   buildReview: async () => ({ summary: 'fixture', changedFiles: [] }), checkProposal: async () => ({ ready: true }),
   suspendWorldForRecovery: async () => {}, closePrs: async () => prs, destroyWorld: async () => {},
   // Before #1153 it returned nothing; a history recorded then holds no count.

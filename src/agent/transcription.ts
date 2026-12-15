@@ -19,7 +19,7 @@ import { BRAND } from '../domain/brand.js';
 import { computeChargeMicros } from '../domain/entitlements.js';
 import { ComputeCreditExhausted, computeCredit, holdGeneration } from '../world/managed-compute.js';
 import { GenerationRequestError, GenerationUnavailable, generationKey, openRouterFailure, settleGeneration, type GenerationDeps } from './generation.js';
-import { openRouterApiBase } from './included-model.js';
+import { openRouterApiBase, openRouterMultiplier } from './included-model.js';
 
 /** Chosen by measurement (scripts/speech-eval, 2026-11-28; wiki
  * features/push-and-voice § Which model): of 14 OpenRouter transcription models
@@ -175,7 +175,7 @@ export async function transcriptionReadiness(deps: GenerationDeps, organizationI
   if (funding !== 'credit' || !deps.store.hosted) return { ready: true };
   const credit = await computeCredit(deps.store, organizationId);
   if (credit.availableMicros == null) return { ready: true };
-  const charge = computeChargeMicros(await phraseQuoteMicros(), await deps.store.computePriceMultiplier(organizationId));
+  const charge = computeChargeMicros(await phraseQuoteMicros(), await openRouterMultiplier(deps.store, organizationId));
   return credit.availableMicros >= charge ? { ready: true } : { ready: false, reason: 'credit' };
 }
 

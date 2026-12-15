@@ -78,4 +78,8 @@ export function startRelay(options: {
   connect?: (address: string, port: number) => Socket;
   WebSocket?: typeof globalThis.WebSocket;
   now?: () => number;
+  /** This relay process's id (default: a new one); tavya keeps a task's browsing on one computer by it. */
+  instance?: string;
+  /** Installed as a service (`tavya relay --install`): tavya prefers it over an interactive relay on the same network. */
+  service?: boolean;
 }): RelayHandle;

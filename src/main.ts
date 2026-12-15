@@ -703,6 +703,16 @@ async function main() {
     historyTimer.unref();
     startupJobs.push(() => historyTimer.run());
   }
+  // Everything but tavya's computers is charged at cost from this release's
+  // first boot on (task #1484): recorded once, said at every boot.
+  {
+    const { COMPUTE_PRICE_MULTIPLIER, passThroughMultiplier } = await import('./domain/entitlements.js');
+    const rates = { openrouter: passThroughMultiplier('openrouter'), other: passThroughMultiplier(''), computers: COMPUTE_PRICE_MULTIPLIER };
+    const { since, recorded } = await store.startPassThroughPricing(Date.now(), rates);
+    const x = (n: number) => `×${Math.round(n * 10_000) / 10_000}`;
+    console.log(`  • Pricing: models, generation, dictation and app tools at cost + fees since ${new Date(since).toISOString()}`
+      + `${recorded ? ' (from this boot)' : ''} (OpenRouter ${x(rates.openrouter)}, other ${x(rates.other)}); computers ${x(rates.computers)}`);
+  }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),
   // close settled months of top-up credit and prune old holds.
