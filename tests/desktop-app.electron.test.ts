@@ -91,6 +91,29 @@ describe.skipIf(!runnable)('the desktop app', () => {
       'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 
+  it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
+    const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
+    const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { window.open('/profile', '_blank', 'noopener'); })]);
+    await child.waitForLoadState('domcontentloaded');
+    expect(child.url()).toBe(`${g.url}/profile`);
+    expect(await child.evaluate(() => (globalThis as any).Capacitor?.isNativePlatform())).toBe(true);
+    const shown = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
+    expect(shown).toHaveLength(2);
+    const opened = shown.find((w) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
+    expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
+    expect(opened.menu).toBe(true);
+    // Its menu's Close Window closes it; the main window stays.
+    await app.evaluate(({ BrowserWindow, Menu }) => {
+      const other = BrowserWindow.getAllWindows().find((w: any) => w.webContents.getURL().endsWith('/profile'))!;
+      other.focus();
+      const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
+      const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
+      if (close) close.click(); else other.close();
+    });
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+  });
+
   it('shows the For-me count the console reports in the tray', async () => {
     await page.evaluate(() => (globalThis as any).Capacitor.Plugins.TavyaDesktop.setBadge({ count: 3 }));
     expect(await app.evaluate(() => (globalThis as any).tavyaDesktop.tray())).toMatchObject({ tooltip: 'tavya · 3 for you', forMe: 3,

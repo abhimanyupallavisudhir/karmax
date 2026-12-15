@@ -396,8 +396,10 @@ a { color: var(--accent); text-decoration: none; }
 /* The shortcut echo: the keys for what you just did, fading after a moment
    (held while hovered; a pending chord prefix holds until it resolves). It
    floats at the window's top right, over whatever page is open. */
+/* The window's top right: the key echo, and the new-tab chip at the edge. */
+.key-dock { position: fixed; top: 12px; right: 16px; z-index: 60; display: flex; align-items: center; gap: 6px; pointer-events: none; }
+.key-dock > * { pointer-events: auto; }
 .key-echo {
-  position: fixed; top: 12px; right: 16px; z-index: 60;
   font-family: var(--font-mono); font-size: var(--fs-12); line-height: 1.5; white-space: nowrap;
   color: var(--ink-2); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
   box-shadow: var(--shadow);
@@ -408,6 +410,16 @@ a { color: var(--accent); text-decoration: none; }
 .key-echo:hover { animation-play-state: paused; }
 @keyframes key-echo-fade { 0%, 75% { opacity: 1; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .key-echo { animation-timing-function: step-end; } }
+/* A tapped Shift: the next shortcut opens in a new tab; locked (⇧ ⇧): all do. */
+.newtab-chip {
+  display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  font-family: var(--font-mono); font-size: var(--fs-12); line-height: 1.5; white-space: nowrap;
+  color: var(--accent); background: var(--accent-weak); border: 1px dashed var(--accent); border-radius: 6px; padding: 2px 8px;
+  box-shadow: var(--shadow);
+}
+.newtab-chip[hidden] { display: none; }
+.newtab-chip.locked { color: var(--accent-ink); background: var(--accent); border-style: solid; }
+.newtab-chip svg { width: 12px; height: 12px; }
 
 .body { flex: 1; min-height: 0; display: grid; grid-template-columns: 232px 1fr; overflow: hidden; }
 /* Folding the rail (its ⇤ button on a wide screen): the column closes smoothly
@@ -3446,7 +3458,7 @@ html[data-theme="dark"] .github-signin-btn:active,
   .mobile-bar { display:flex; gap: 8px; padding-left:max(10px, env(safe-area-inset-left)); padding-right:max(10px, env(safe-area-inset-right)); }
   .tab-wide { display:none; }
   .tab-narrow { display:inline; }
-  #rail-help, .key-echo { display:none; } /* no keyboard to list or echo shortcuts for */
+  #rail-help, .key-dock { display:none; } /* no keyboard to list or echo shortcuts for */
   .rail-collapse { display:none; }
   .body { grid-template-columns: 1fr; }
   .rail {

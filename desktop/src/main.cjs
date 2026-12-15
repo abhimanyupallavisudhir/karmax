@@ -22,6 +22,7 @@ const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
 const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
+const { cascadedBounds } = require('./windows.cjs');
 
 const MAC = process.platform === 'darwin';
 const LINUX = process.platform === 'linux';
@@ -143,7 +144,12 @@ function start() {
       contents.on('will-navigate', guard);
       contents.on('will-redirect', guard);
       contents.setWindowOpenHandler(({ url }) => {
-        if (fromConsole(url) || url === 'about:blank' || url.startsWith(`blob:${ORIGIN}/`))
+        // A console page opened in a new tab (a tapped Shift before a shortcut, a
+        // Ctrl/⌘-click) is another tavya window on that page: the console's own
+        // window options and bridge, the opener's size, a step down and right.
+        if (fromConsole(url)) return { action: 'allow', overrideBrowserWindowOptions: {
+          ...consoleWindowOptions(), ...cascadedBounds(BrowserWindow.fromWebContents(contents)?.getNormalBounds()) } };
+        if (url === 'about:blank' || url.startsWith(`blob:${ORIGIN}/`))
           return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}) } };
         openExternal(url);
         return { action: 'deny' };
@@ -152,19 +158,24 @@ function start() {
     });
 
     // ── the window ──
+    // Every window showing the console: the main one and those it opens.
+    const consoleWindowOptions = () => ({
+      minWidth: 380, minHeight: 480, title: 'tavya', autoHideMenuBar: true,
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff',
+      ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
+        navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
+      },
+    });
     const createWindow = (initialPath) => {
       const bounds = settings.get('bounds', {});
       win = new BrowserWindow({
+        ...consoleWindowOptions(),
         width: bounds.width || 1280, height: bounds.height || 840,
         ...(Number.isFinite(bounds.x) && Number.isFinite(bounds.y) ? { x: bounds.x, y: bounds.y } : {}),
-        minWidth: 380, minHeight: 480, show: false, title: 'tavya', autoHideMenuBar: true,
-        backgroundColor: nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff',
-        ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
-        webPreferences: {
-          preload: path.join(__dirname, 'preload.cjs'),
-          contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
-          navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
-        },
+        show: false,
       });
       if (bounds.maximized) win.maximize();
       const startHidden = launchAtLogin.openedAtLogin() && !initialPath;
@@ -329,18 +340,24 @@ function start() {
     }
     function appMenu() {
       return Menu.buildFromTemplate([
-        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: () => win?.hide() },
+        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: () => closeFocusedWindow() },
           { label: 'Quit', accelerator: 'Control+Q', click: () => { quitting = true; app.quit(); } }] }]),
         { role: 'editMenu' },
         { label: 'View', submenu: [
-          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: () => win?.webContents.navigationHistory.goBack() },
-          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: () => win?.webContents.navigationHistory.goForward() },
+          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: () => focusedConsole()?.navigationHistory.goBack() },
+          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: () => focusedConsole()?.navigationHistory.goForward() },
           { type: 'separator' },
           { role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' },
           { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
         ] },
         { role: 'windowMenu' },
       ]);
+    }
+    // The menu acts on the window in front: the main one hides (it lives on in the tray), another closes.
+    function focusedConsole() { return (BrowserWindow.getFocusedWindow() || win)?.webContents; }
+    function closeFocusedWindow() {
+      const focused = BrowserWindow.getFocusedWindow();
+      if (!focused || focused === win) win?.hide(); else focused.close();
     }
     function refreshMenus() { tray?.setContextMenu(trayMenu()); }
 
