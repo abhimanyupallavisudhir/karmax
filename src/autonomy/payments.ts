@@ -1759,7 +1759,7 @@ export class BudgetService {
       const drawn = Math.max(0, Number(request.amount) - Number(request.covered ?? 0));
       const base = { amount: -drawn, currency: String(request.currency), requestId: String(request.id), taskId: String(request.taskId),
         ...(request.resolvedBy ? { by: String(request.resolvedBy) } : {}), status: String(request.status) };
-      draws.push({ ...base, at: Number(request.createdAt), kind: 'draw' });
+      draws.push({ ...base, at: Number(request.approvedAt ?? request.createdAt), kind: 'draw' });
       const status = String(request.status);
       const live = ['authorizing', 'consumed', 'settled'].includes(status) || (status === 'authorized' && Number(request.expiresAt) > now);
       if (!live && drawn > 0) draws.push({ ...base, amount: drawn, at: Number(request.updatedAt), kind: 'refund' });

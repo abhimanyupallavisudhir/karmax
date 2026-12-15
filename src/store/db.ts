@@ -1929,6 +1929,7 @@ export class Store {
     // Whose approval budget an approval drew on, and how much of it the requester's own budget covered.
     if (!spendCols.some((c) => c.name === 'approvalPool')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN approvalPool TEXT'));
     if (!spendCols.some((c) => c.name === 'covered')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN covered INTEGER'));
+    if (!spendCols.some((c) => c.name === 'approvedAt')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN approvedAt INTEGER'));
     (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_payment_requests_pool ON payment_spend_requests(approvalPool, organizationId) WHERE approvalPool IS NOT NULL'));
     (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_approval_budget_ledger ON approval_budget_ledger(organizationId, principal, createdAt)'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_provider_external ON cards(provider, externalId) WHERE externalId IS NOT NULL'));
@@ -12424,12 +12425,12 @@ export class Store {
   }
   /** Record whose approval budget an approval drew on (and what the requester's own budget covered). */
   async setPaymentSpendRequestDraw(id: string, pool: string | null, covered: number | null): Promise<void> {
-    (await this.db.prepare('UPDATE payment_spend_requests SET approvalPool=?, covered=? WHERE id=?').run(pool, covered, id));
+    (await this.db.prepare('UPDATE payment_spend_requests SET approvalPool=?, covered=?, approvedAt=? WHERE id=?').run(pool, covered, pool ? Date.now() : null, id));
   }
   /** Requests that drew on a pool, newest first: the draws and refunds of its audit trail. */
   async approvalDrawRequests(organizationId: string, pools: string[], limit = 100): Promise<Array<Record<string, unknown>>> {
     if (!pools.length) return [];
-    return (await this.db.prepare(`SELECT id, taskId, amount, currency, covered, approvalPool, status, resolvedBy, createdAt, updatedAt, expiresAt
+    return (await this.db.prepare(`SELECT id, taskId, amount, currency, covered, approvalPool, status, resolvedBy, createdAt, updatedAt, expiresAt, approvedAt
       FROM payment_spend_requests WHERE organizationId=? AND approvalPool IN (${pools.map(() => '?').join(',')})
       ORDER BY updatedAt DESC LIMIT ?`).all(organizationId, ...pools, limit)) as Array<Record<string, unknown>>;
   }

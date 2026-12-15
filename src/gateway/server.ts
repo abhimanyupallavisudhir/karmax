@@ -13088,7 +13088,7 @@ export class Gateway {
       const routed = await this.deps.api!.routeApprovalShortfall(request, card, result.approvalShort);
       await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
       return { status: 409, body: { error: `${routed.text}. It still waits${routed.audience.length ? ' and was passed on to whoever can top that budget up' : ''}.`,
-        result, shortfall: result.approvalShort } };
+        status: result.status, requestId: request.id, approvalShort: result.approvalShort } };
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
