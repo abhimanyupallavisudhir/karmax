@@ -88,6 +88,12 @@ describe('public pages for search engines and link previews (hosted)', () => {
     // Who makes it and where else it lives tell this tavya from the others of that name.
     const organization = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'Organization');
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
+    // Its founder is a person with a face and profiles of their own: the profiles are theirs, not the product's.
+    expect(organization.founder).toEqual({ '@type': 'Person', '@id': `${base}/about#founder`, name: 'Abhimanyu Pallavi Sudhir', url: `${base}/about`,
+      image: `${base}/media/founder.jpg`, sameAs: ['https://x.com/abhimanyupasu/', 'https://www.youtube.com/@abhimanyupallavisudhir6007', 'https://github.com/abhimanyupallavisudhir'] });
+    expect(organization.sameAs).not.toContain('https://x.com/abhimanyupasu/');
+    const portrait = await get('/media/founder.jpg');
+    expect([portrait.status, portrait.headers['content-type']]).toEqual([200, 'image/jpeg']);
     expect(organization.description).toContain('Run Claude Code, Codex, and open models together.');
     // Inter downloads with the page, so the landing never paints a fallback face first.
     expect(page.body).toContain('<link rel="preload" href="/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin />');
@@ -146,7 +152,13 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const devin = await get('/compare/devin');
     expect([devin.status, title(devin.body), canonical(devin.body)]).toEqual([200, 'tavya vs Devin · tavya', `${base}/compare/devin`]);
     expect(title((await get('/about')).body)).toBe('About tavya · tavya');
-    expect((await get('/about')).body).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    const about = (await get('/about')).body;
+    expect(about).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    // Who makes it: a face and the founder's own profiles.
+    expect(about).toContain(`<img src="${base}/media/founder.jpg" alt="Abhimanyu Pallavi Sudhir"`);
+    for (const profile of ['https://x.com/abhimanyupasu/', 'https://www.youtube.com/@abhimanyupallavisudhir6007', 'https://github.com/abhimanyupallavisudhir']) {
+      expect(about).toContain(`href="${profile}"`);
+    }
     expect(title((await get('/changelog')).body)).toBe('Changelog · tavya');
     const missing = await get('/compare/no-such-product');
     expect([missing.status, missing.headers['x-robots-tag']]).toEqual([404, 'noindex']);
