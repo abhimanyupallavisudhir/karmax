@@ -1173,9 +1173,11 @@ export class Gateway {
       const taskProject = await store.taskProjectIdAsync(record.taskId);
       if (taskProject && await store.projectOrganizationAsync(taskProject) === organizationId) return true;
     }
-    // Anything granted there (a token is minted for the scope it names, with the caller's capabilities in it).
-    if (record.caps.length > 0 && (record.organizationId === organizationId
-      || (record.projectId && record.projectId !== '*' && await store.projectOrganizationAsync(record.projectId) === organizationId))) return true;
+    // A token minted there: an agent's or tavya's own always; a person's session (minted
+    // for whatever scope a request names) only with something granted there.
+    const mintedThere = record.organizationId === organizationId
+      || (!!record.projectId && record.projectId !== '*' && await store.projectOrganizationAsync(record.projectId) === organizationId);
+    if (mintedThere && (record.kind !== 'human' || record.caps.length > 0)) return true;
     return this.authz.can(token, 'organization:read', { organizationId });
   }
 

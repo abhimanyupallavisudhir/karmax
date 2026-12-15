@@ -2588,7 +2588,8 @@ esac
     const foreign = (await h.tokens.mint({ taskId: 'task_mail', profileId: 'do', principal: 'user:test',
       organizationId: 'org_other', ceiling: ['credential:read'], grantorCaps: ['credential:read'] }));
     const denied = await fetch(`${base}/api/organizations/${orgId}/agent-mail`, { headers: { authorization: `Bearer ${foreign.token}` } });
-    expect(denied.status).toBe(403);
+    // Outside the organization: not even told it exists (wiki features/public-projects).
+    expect(denied.status).toBe(404);
   });
 
   it('mailbox provider: connect a domain in Settings (no env var) and addresses adopt it', async () => {
