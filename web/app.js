@@ -237,6 +237,7 @@ const ICON = {
   previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
   dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  compose: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
   arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
@@ -14577,45 +14578,84 @@ function captureConversationScroll(thread) {
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
-// ↓ (Latest): offered while the end of the conversation — the latest, the
-// message box, the actions — is out of view, and marked when something arrived
-// since; it goes back there. Wired once per thread, painted on every render.
+// One button back to the end of the conversation — the latest, the message box,
+// the actions: offered while that end is out of view (an IntersectionObserver
+// on it, not a scroll handler), marked when something arrived since. Where the
+// box takes a message it is "Write a message": the thread glides down and the
+// box takes focus with its draft as it was; else it is ↓ Latest. Wired once per
+// thread, painted on every render.
 function wireConversationEnd(thread, arrived) {
   const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
   if (!button) return;
   if (!thread.endWired) {
     thread.endWired = true;
-    let frame = 0;
-    thread.addEventListener('scroll', () => {
-      if (!frame) frame = requestAnimationFrame(() => { frame = 0; paintConversationEnd(thread); });
-    }, { passive: true });
+    // Away: no part of the end shows above the thread's last 24px.
+    if (typeof IntersectionObserver === 'function') thread.endObserver = new IntersectionObserver((entries) => {
+      const entry = entries.filter((e) => e.target === thread.endTarget).at(-1);
+      if (!entry) return;
+      thread.endAway = !entry.isIntersecting;
+      paintConversationEnd(thread);
+    }, { root: thread, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays above it.
     if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
       const active = document.activeElement;
       if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
-      paintConversationEnd(thread);
     }).observe(thread);
     thread.addEventListener('click', (event) => {
-      if (!event.target.closest('.ck-latest')) return;
-      thread.scrollTop = thread.scrollHeight;
-      paintConversationEnd(thread);
+      if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
     });
   }
+  // A render may draw the end anew: watch the one on the page.
+  const end = thread.querySelector(':scope > .ck-end');
+  if (thread.endObserver && end !== thread.endTarget) {
+    if (thread.endTarget) thread.endObserver.unobserve(thread.endTarget);
+    thread.endTarget = end;
+    if (end) thread.endObserver.observe(end);
+  }
   paintConversationEnd(thread, arrived);
+}
+function conversationEndAway(thread) {
+  if (thread.endObserver && thread.endTarget) return thread.endAway ?? false;
+  const end = thread.querySelector(':scope > .ck-end');
+  return end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
+    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+}
+function conversationComposer(thread) {
+  return thread.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
   const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
   if (!button) return;
-  const end = thread.querySelector(':scope > .ck-end');
-  const away = end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
-    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  const away = conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
   if (button.hidden !== !away) button.hidden = !away;
   button.classList.toggle('unread', !!thread.unseenOutput);
-  const label = thread.unseenOutput ? 'New messages' : 'Latest';
+  const write = !!conversationComposer(thread);
+  if (button.dataset.kind !== (write ? 'write' : 'latest')) {
+    button.dataset.kind = write ? 'write' : 'latest';
+    button.innerHTML = write ? ICON.compose : ICON.arrowDown;
+  }
+  const label = write ? commandHint(thread.unseenOutput ? 'New messages · Write a message' : 'Write a message', 'task.followUp')
+    : thread.unseenOutput ? 'New messages' : 'Latest';
   if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
+}
+// Down to the end (instantly for a reader who asked for less motion), and into
+// the message box, its draft and caret as they were: a caret never placed goes
+// after the draft. The box is focused quietly, so nothing cuts the glide short.
+function goToConversationEnd(thread) {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  thread.scrollTo({ top: thread.scrollHeight, behavior: still ? 'auto' : 'smooth' });
+  const input = conversationComposer(thread);
+  if (input) {
+    input.quietFocus = true;
+    input.focus({ preventScroll: true });
+    input.quietFocus = false;
+    if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
+  }
+  thread.unseenOutput = false;
+  paintConversationEnd(thread);
 }
 function lastConversationKey(thread) {
   const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
@@ -17379,7 +17419,7 @@ function conversationPane(v, t) {
     : '';
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
-  // the whole height, and ↓ (wireConversationEnd) brings them back.
+  // the whole height, and one button (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
     <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
