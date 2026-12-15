@@ -11,8 +11,8 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { approxSite, siteAccess } from '../browser-extension/lib/policy.js';
 import { classifyAction } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
-import { extensionIdFromKey, bundledExtensionId, browserRedirectUris } from '../src/auth/browser-extension-ids.js';
-import { extensionFiles, zip } from '../src/gateway/extension-download.js';
+import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
+import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
@@ -118,10 +118,11 @@ describe('what asks first', () => {
 });
 
 describe('the extension', () => {
-  it('has one ID wherever it is loaded from, and only that ID can sign in', () => {
+  it('signs in only as itself: the copy from tavya.io/download (its ID from its key) and the stores’ listed copies', () => {
     expect(bundledExtensionId()).toBe(extensionIdFromKey((manifest as { key: string }).key));
     expect(bundledExtensionId()).toMatch(/^[a-p]{32}$/);
-    expect(browserRedirectUris()).toEqual([`https://${bundledExtensionId()}.chromiumapp.org/signed-in`]);
+    expect(STORE_EXTENSION_IDS.chrome).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
+    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome].map((id) => `https://${id}.chromiumapp.org/signed-in`));
   });
   it('asks for no permission to read the person’s tabs, history, bookmarks, passwords or pages', () => {
     const permissions = (manifest as { permissions: string[] }).permissions;
@@ -139,12 +140,25 @@ describe('the extension', () => {
     expect(archive.readUInt32LE(archive.length - 22)).toBe(0x06054b50);
     expect(zip(extensionFiles()).equals(archive)).toBe(true);
   });
+  it('packages for the stores: at the zip’s root, and without the key (a store gives its listing an ID of its own)', () => {
+    const files = storeFiles();
+    expect(files.map((file) => file.name)).toEqual(extensionFiles().map((file) => file.name.replace(/^tavya-extension\//, '')));
+    const packaged = JSON.parse(files.find((file) => file.name === 'manifest.json')!.data.toString('utf8'));
+    expect(packaged).not.toHaveProperty('key');
+    const source = JSON.parse(fs.readFileSync(path.resolve('browser-extension/manifest.json'), 'utf8'));
+    expect({ ...packaged, key: source.key }).toEqual(source);
+  });
   it('its store listing fits the stores’ limits', () => {
     const listing = fs.readFileSync(path.resolve('browser-extension/store/listing.md'), 'utf8');
-    for (const [, field, limit] of listing.matchAll(/^### (.+) \((\d+)\)$/gm)) {
-      const block = listing.slice(listing.indexOf(`### ${field} (${limit})`)).match(/```\n([\s\S]*?)\n```/)![1]!;
+    const fields = [...listing.matchAll(/^(#{3,4}) (.+) \((\d+)\)$/gm)];
+    expect(fields.length, "name, summary, description, single purpose and ten permission justifications").toBeGreaterThanOrEqual(14);
+    for (const [heading, , field, limit] of fields) {
+      const block = listing.slice(listing.indexOf(heading)).match(/```\n([\s\S]*?)\n```/)![1]!;
       expect([...block].length, field).toBeLessThanOrEqual(Number(limit));
     }
+    // The store shows the manifest's description as the listing's summary and refuses an upload over 132.
+    const summary = listing.slice(listing.indexOf('### Summary')).match(/```\n([\s\S]*?)\n```/)![1]!;
+    expect(manifest.description).toBe(summary);
   });
   it('knows every action the tool offers', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/background.js'), 'utf8');
@@ -298,7 +312,29 @@ describe('sites and actions', () => {
     expect(f.sent.map((s) => s.approved)).toEqual([undefined, { kind: 'purchase', label: 'Place order', site: 'example.com' }]);
     // Once: the next one asks again (and, unanswered, tells the agent to wait).
     expect(await f.run(own.id, 'click', { uid: '7' })).toMatchObject({ status: 'waiting' });
-    expect((await f.service.log('ada')).map((e) => e.outcome)).toEqual(expect.arrayContaining(['approved', 'asked']));
+    expect((await f.service.log('ada')).map((e) => [e.action, e.target, e.outcome])).toEqual([['click', 'Place order', 'asked'], ['click', 'Place order', 'approved']]);
+  });
+  it('the log has one row per action: an ask’s row becomes its answer’s, named as its card named it', async () => {
+    const f = await fixture();
+    const own = await f.task('ada');
+    f.respondWith((command) => command.name === 'new_page' ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', site: 'example.com' } }
+      : command.name === 'take_snapshot' ? { ok: true, data: { page_id: 1, site: 'example.com', snapshot: '' } }
+      : command.args.uid === '15' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Add to basket' } }
+      : command.approved ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Place order' } }
+      : { ok: false, error: 'asks', code: 'needs_approval', kind: 'purchase', label: 'Place order', site: 'example.com' });
+    // The site's card: the agent is told to wait, then repeats new_page once it is answered.
+    expect(await f.run(own.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'waiting' });
+    await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'accept');
+    expect(await f.run(own.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'done' });
+    await f.run(own.id, 'take_snapshot', {});
+    await f.run(own.id, 'click', { uid: '15' });
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'waiting' });
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'waiting' });
+    const rows = async () => (await f.service.log('ada')).reverse().map((e) => [e.action, e.target ?? '', e.outcome].join(' '));
+    expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order asked']);
+    await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'accept');
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'done' });
+    expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order approved']);
   });
   it('on a site where the person chose so, their Authorizer decides actions — never sites or sharing', async () => {
     const f = await fixture();

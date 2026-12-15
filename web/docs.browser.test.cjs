@@ -46,7 +46,7 @@ const site = globalThis.KarmaxSite;
     assert.equal(await page.locator('.docs-page h1').textContent(), 'Getting started');
     assert.ok(!requests.includes('GET /api/session'), 'a public page does not read (and so provision) a session');
     assert.deepEqual(await nav(), [
-      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'], ['Glossary', '/docs/glossary'],
+      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'], ['Browser extension', '/docs/browser-extension'], ['Glossary', '/docs/glossary'],
       ['Claude Code in the cloud', '/docs/claude-code-in-the-cloud'], ['Parallel agents', '/docs/parallel-agents'], ['Schedules and events', '/docs/scheduled-tasks'],
       ['Agent review', '/docs/agent-review'], ['Agent payments', '/docs/agent-payments'], ['Files Git ignores', '/docs/ignored-files'], ['Self-hosting', '/docs/self-hosting'],
       ['Compare', '/compare'],
