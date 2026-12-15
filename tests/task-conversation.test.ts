@@ -7,7 +7,7 @@ import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { WorldRegistry } from '../src/world/registry.js';
-import { hostAcpSessionFile } from '../src/agent/remote-acp.js';
+import { legacySessionFile } from '../src/agent/session-store.js';
 
 /**
  * GET /api/tasks/:id/conversation (the get_conversation tool, the share
@@ -78,7 +78,7 @@ describe("an OpenCode agent's conversation", () => {
     expect((await f.get(`/api/tasks/${created.id}/sessions`)).json.do).toEqual({ id: session, provider: 'opencode', model: 'openai/gpt-5.4-mini' });
     expect((await f.get(`/api/tasks/${created.id}/conversation.jsonl`)).status).toBe(404);
 
-    const file = hostAcpSessionFile('opencode', session);
+    const file = legacySessionFile('opencode', session);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ info: { id: session }, messages: [{ info: { id: 'msg_1', role: 'user' }, parts: [] }] }));
     expect((await f.get(`/api/tasks/${created.id}/sessions`)).json.do)

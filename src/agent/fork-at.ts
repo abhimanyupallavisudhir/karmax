@@ -11,11 +11,11 @@ import { worldRepos, worldRepoSource, type World } from '../world/types.js';
 import { cutClaudeTranscript } from './claude-history.js';
 import { cutMessagesSession, isMessagesSession, lastMessagesPoint } from './messages-session.js';
 import { prepareCodexHistory, selectCodexHistoryCopy, validCodexSessionId } from './codex-history.js';
-import { atomicPrivateWrite, localCodexCopies, localCodexFiles, publishLocalCodexHistory } from './codex-history-files.js';
+import { localCodexCopies, localCodexFiles, publishLocalCodexHistory } from './codex-history-files.js';
 import { claudeCwdSlug, findProviderSession } from './fork.js';
 import { localProviderCli } from './provider-cli.js';
 import { acpHomeEnv } from './provider-registry.js';
-import { hostAcpSessionFile, readHostAcpSession } from './remote-acp.js';
+import { formatSize, readStoredSession, saveSessionContent, SESSION_CUT_BYTES, storedSession } from './session-store.js';
 import { validAcpSessionId } from './remote-process.js';
 import { SessionCutError, cutOpenCodeSession, cutSessionId, lastSessionPoint } from './session-cut.js';
 
@@ -83,8 +83,10 @@ export function currentSessionPoint(provider: Provider, session: string, home: s
   if (provider === 'claude' && isMessagesSession(session)) return lastMessagesPoint(session);
   try {
     if (provider === 'opencode') {
-      const stored = readHostAcpSession(provider, session);
-      return stored && pointIn(stored);
+      // The copy's meta, never its body (it can be hundreds of MB): the ids of
+      // its last turn and of its last message, recorded as it was saved.
+      const stored = storedSession(provider, session);
+      return stored?.tail?.includes(said) ? stored.lastPoint : undefined;
     }
     const file = provider === 'claude' ? findProviderSession({ provider, session, srcHome: home ?? path.join(os.homedir(), '.claude') })
       : provider === 'codex' && validCodexSessionId(session)
@@ -180,12 +182,18 @@ async function cutInto(opts: { provider: Provider; session: string; srcHome?: st
   // A cloud world's sessions are kept as exports. In a world on this machine
   // OpenCode keeps them in a database of its own; a cloud turn's control plane
   // holds none, and never runs an agent's program to look.
-  const exported = readHostAcpSession('opencode', opts.session)
-    ?? (opts.remote ? undefined : await exportLocalOpenCodeSession(opts.srcHome, opts.session));
+  // The cut rewrites the session's ids, so it reads the session whole: only
+  // up to SESSION_CUT_BYTES. A fork from the latest point reads nothing here.
+  const stored = storedSession('opencode', opts.session);
+  if (stored && stored.bytes > SESSION_CUT_BYTES)
+    throw new SessionCutError(`its session is ${formatSize(stored.bytes)}, too large to fork at an earlier point (at most ${formatSize(SESSION_CUT_BYTES)}); `
+      + 'fork it as a new task from its latest point instead, which works at any size');
+  const exported = stored ? await readStoredSession(stored, SESSION_CUT_BYTES)
+    : opts.remote ? undefined : await exportLocalOpenCodeSession(opts.srcHome, opts.session);
   if (!exported) return undefined;
   const cut = cutOpenCodeSession(exported, opts);
   if (opts.remote) {
-    atomicPrivateWrite(hostAcpSessionFile('opencode', cut.session), cut.content);
+    await saveSessionContent('opencode', cut.session, cut.content);
     return cut.session;
   }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-session-'));

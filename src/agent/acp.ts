@@ -43,6 +43,7 @@ import { withTimeout } from '../util/timeout.js';
 import { briefed, messagesToDeliver } from './history.js';
 import { acpPromptBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
+import { sessionSaveNotice } from './session-notice.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
 import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
@@ -221,6 +222,13 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
     // an unattended Temporal activity with no user present to answer.
     permission: { '*': 'allow' },
     autoupdate: false,
+    // No filesystem snapshots (pramana#231): they feed only OpenCode's own
+    // undo and its per-message `summary.diffs`, which tavya never uses, and
+    // they are most of what a long session weighs (150 of its 274 MB were
+    // patches of generated files), besides a `git add` of the whole worktree
+    // at every step. Tool diffs, ACP diff content, tokens and costs do not
+    // depend on them. Wiki features/remote-acp-agents § Sessions.
+    snapshot: false,
     // OpenCode's documented agent configuration gives Karmax's role prompt real
     // system-prompt semantics and enforces the same iteration budget exposed by
     // AgentProfile.maxTurns. Both stay process-local in CONFIG_CONTENT.
@@ -1197,9 +1205,7 @@ export class AcpAdapter implements AgentAdapter {
       // world can continue it — whatever this turn's outcome (remote-acp.ts).
       if (remoteTurn && sessionId && !remoteProcess?.lost) {
         const failure = await exportRemoteAcpSession(runtimeWorld, this.provider, remoteTurn.home, sessionId, { cwd, env: remoteEnv! });
-        if (failure) ctx.emitActivity({ id: 'acp-session-export', kind: 'status', phase: 'failed',
-          title: 'Could not save the agent session for a later turn',
-          ...(activityDetail(failure.message) ? { detail: activityDetail(failure.message) } : {}) });
+        if (failure) ctx.emitActivity({ id: 'acp-session-export', kind: 'status', ...sessionSaveNotice(failure) });
       }
       await release();
       // Only now: stopping a sandbox agent and exporting its session can take

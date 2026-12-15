@@ -17412,6 +17412,8 @@ function wireEarlierMessages(thread) {
     if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
     const forkAt = event.target.closest('.msg-fork');
     if (forkAt) return void openForkMenu(forkAt);
+    const longRunning = event.target.closest('[data-long-running-on]');
+    if (longRunning) { longRunning.disabled = true; if (S.view?.taskId) setLongRunning(S.view, true); return; }
     const button = event.target.closest('[data-earlier-steps]') || unread;
     if (button) loadEarlierSteps(button.dataset.earlierSteps);
   });
@@ -18873,6 +18875,16 @@ function renderConversationEntry(entry, v = S.view) {
     return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
+  // One line (a session not backed up): the rest in its tooltip, and the step
+  // it suggests beside it while it can still be taken.
+  if (a.compact) {
+    const suggest = a.suggest === 'long-running' && !entry.inherited && !v.longRunning && (v.editableParams || []).includes('longRunning')
+      ? '<button type="button" class="btn tool sm" data-long-running-on title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on">Turn on Long-running</button>' : '';
+    return `<div class="agent-activity compact ${esc(a.kind)} ${esc(a.phase)}">
+    <span class="activity-icon" aria-hidden="true">${icons[a.kind] || '·'}</span>
+    <div class="activity-body"><div class="activity-head">${entry.speaker && entry.speaker !== 'do' ? `<span class="activity-speaker">${esc(speaker)}</span>` : ''}<span class="activity-title">${esc(a.title)}</span>${a.detail ? policyTip(a.detail) : ''}${suggest}${conversationTimeHtml(entry.ts)}</div></div>
+  </div>`;
+  }
   const detail = a.detail
     ? `<details class="activity-detail"><summary>Details</summary><pre>${esc(a.detail)}</pre></details>`
     : '';

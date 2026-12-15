@@ -74,3 +74,32 @@ export async function writeLocalFileStream(file: string, chunks: AsyncIterable<U
     throw error;
   }
 }
+
+/**
+ * A world's file as a stream, holding at most one 16 MiB piece in memory: the
+ * world's own stream where it has one, else (Daytona) piece by piece, each
+ * copied beside the file with `dd` and read whole.
+ */
+export async function* readWorldStream(world: World, relPath: string, options: { pieceBytes?: number; size?: number } = {}): AsyncGenerator<Buffer> {
+  if (world.readFileStream) { yield* world.readFileStream(relPath); return; }
+  const pieceBytes = options.pieceBytes ?? PIECE_BYTES;
+  const target = worldRelativePath(relPath);
+  let size = options.size;
+  if (size === undefined) {
+    const stat = await world.exec('stat', ['-L', '-c', '%s', '--', target], { cwd: world.handle.root });
+    size = Number(stat.stdout.trim());
+    if (stat.code !== 0 || !Number.isSafeInteger(size)) throw new Error(stat.stderr.trim() || `cannot read ${target}`);
+  }
+  if (size <= pieceBytes) { yield await world.readFileBuffer(target); return; }
+  const piece = path.posix.join(path.posix.dirname(target), `.${path.posix.basename(target)}.${crypto.randomBytes(6).toString('hex')}.piece`);
+  try {
+    for (let offset = 0; offset < size; offset += pieceBytes) {
+      const copied = await world.exec('dd', [`if=${target}`, `of=${piece}`, 'iflag=skip_bytes,count_bytes', `skip=${offset}`,
+        `count=${Math.min(pieceBytes, size - offset)}`, 'status=none'], { cwd: world.handle.root });
+      if (copied.code !== 0) throw new Error(copied.stderr.trim() || `cannot read ${target}`);
+      yield await world.readFileBuffer(piece);
+    }
+  } finally {
+    await world.exec('rm', ['-f', '--', piece], { cwd: world.handle.root }).catch(() => undefined);
+  }
+}

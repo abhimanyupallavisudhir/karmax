@@ -1,6 +1,8 @@
 import type { HistoryArchive } from '../agent/history-archive.js';
 import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
+import { Readable as NodeReadable } from 'node:stream';
+import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
@@ -89,7 +91,7 @@ import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolve
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
 import { forkedAgent } from '../domain/forks.js';
-import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { openStoredSession, storedSession } from '../agent/session-store.js';
 import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
@@ -748,14 +750,19 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
 /** An OpenCode agent's session, which is kept as its export (a cloud world's)
  * or in this machine's own OpenCode: `opencode import` takes it as it is. */
 async function storedOpenCodeSession(store: Store, taskId: string, role: string):
-  Promise<{ id: string; available: boolean; read: () => Promise<Buffer | undefined> } | undefined> {
+  Promise<{ id: string; available: boolean; read: () => Promise<{ bytes: number; chunks: AsyncIterable<Buffer> } | undefined> } | undefined> {
   const id = (await store.kvGet(`session:${taskId}:${role}`)) || undefined;
   let meta: { provider?: string; home?: string } = {};
   try { meta = JSON.parse((await store.kvGet(`sessionmeta:${taskId}:${role}`)) ?? '{}'); } catch { /* legacy metadata */ }
   if (!id || meta.provider !== 'opencode' || !validAcpSessionId(id)) return undefined;
-  const kept = fs.existsSync(hostAcpSessionFile('opencode', id));
-  return { id, available: kept || !store.hosted,
-    read: async () => readHostAcpSession('opencode', id) ?? (store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id)) };
+  const kept = storedSession('opencode', id);
+  return { id, available: !!kept || !store.hosted,
+    // Streamed: a session can be hundreds of MB (session-store.ts).
+    read: async () => {
+      if (kept) return { bytes: kept.bytes, chunks: openStoredSession(kept) };
+      const local = store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id);
+      return local ? { bytes: local.length, chunks: (async function* () { yield local; })() } : undefined;
+    } };
 }
 
 function requestHeaders(headers: Record<string, string | string[] | undefined>): Headers {
@@ -8648,9 +8655,20 @@ export class Gateway {
           const openCode = boundId ? undefined : await storedOpenCodeSession(store, taskId, requestedRole);
           const openCodeData = await openCode?.read();
           if (openCode && openCodeData) {
-            data = openCodeData;
-            filename = `opencode-${openCode.id}.json`;
-            source = 'native';
+            // Masked as it streams: masking keeps every byte where it is, so the length is known.
+            const scrubber = await (await this.taskSecrets(taskId)).refresh();
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'content-disposition': `attachment; filename="opencode-${openCode.id}.json"`,
+              'content-length': String(openCodeData.bytes),
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'x-karmax-conversation-source': 'native',
+              'x-karmax-cell': this.deps.cellId ?? 'local',
+            });
+            try { await streamPipeline(NodeReadable.from(scrubber.maskStream(openCodeData.chunks)), res); }
+            catch { res.destroy(); }
+            return;
           } else if (boundId) {
             const exported = await readCodexConversationExport(objects, taskId, requestedRole, boundId, store);
             ({ data, filename, source, warnings } = exported);
