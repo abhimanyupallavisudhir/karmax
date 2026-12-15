@@ -6358,3 +6358,4 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .ab-row-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ab-topup { display: flex; gap: 6px; margin-top: 8px; }
 .ab-topup-amount { flex: 1; min-width: 0; }
+.authz-member-row > .ab-slot { margin-top: 9px; }
