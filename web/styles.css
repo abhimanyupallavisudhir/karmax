@@ -6329,3 +6329,32 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .agent-activity.compact .btn.sm { padding: 1px 8px; font-size: var(--fs-11); }
 .agent-activity.compact .activity-title { flex: 0 1 auto; white-space: normal; overflow: visible; text-overflow: clip; }
 .agent-activity.compact .activity-head > :is(.info-dot, .btn) { flex: none; }
+
+/* ── Approval budgets: what an approver has left to approve spending (wiki features/approval-budgets) ── */
+.ab-slot:empty { display: none; }
+.ab-slot { display: inline-flex; vertical-align: middle; margin-left: 4px; }
+.ab-pill {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px; border: 0; cursor: pointer;
+  font: 600 var(--fs-11)/18px var(--font-mono); font-variant-numeric: tabular-nums; letter-spacing: 0; white-space: nowrap;
+  background: var(--surface-2); color: var(--ink-2);
+}
+.ab-pill[data-tone="ok"] { background: var(--merged-weak); color: var(--merged); }
+.ab-pill[data-tone="low"] { background: var(--working-weak); color: var(--working); }
+.ab-pill[data-tone="out"] { background: var(--danger-weak); color: var(--danger); }
+.ab-pill:hover { filter: brightness(.96); }
+.ab-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ab-pill.ab-add { background: transparent; color: var(--ink-3, var(--ink-2)); border: 1px dashed var(--line); font-weight: 500; }
+.ab-pop {
+  position: absolute; z-index: 1000; width: min(320px, calc(100vw - 16px)); padding: 10px 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 9px; box-shadow: var(--shadow); font-size: var(--fs-12);
+}
+.ab-pop-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ab-pop-head .ab-pill { cursor: default; }
+.ab-trail { max-height: 220px; overflow: auto; border-top: 1px solid var(--line); padding-top: 6px; }
+.ab-row { display: grid; grid-template-columns: 48px 64px 1fr; gap: 6px; padding: 2px 0; color: var(--ink-2); }
+.ab-row-day { color: var(--ink-3, var(--ink-2)); }
+.ab-row-amount { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-align: right; }
+.ab-row[data-kind="draw"] .ab-row-amount { color: var(--danger); }
+.ab-row-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ab-topup { display: flex; gap: 6px; margin-top: 8px; }
+.ab-topup-amount { flex: 1; min-width: 0; }

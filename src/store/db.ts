@@ -12394,7 +12394,7 @@ export class Store {
     const row = (await this.db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount FROM payment_spend_requests
       WHERE taskId IN (${ids.map(() => '?').join(',')}) AND (status IN ('authorizing','consumed','settled')
         OR (status='authorized' AND expiresAt>?))${currency ? ' AND LOWER(currency)=?' : ''}${participant ? " AND COALESCE(participant, 'do')=?" : ''}`)
-      .get(...ids, now, ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as any;
+      .get(...ids, now, ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as { amount?: unknown } | undefined;
     // What these tasks' agents approved for others beyond the others' budgets
     // counts as their own spend (wiki features/approval-budgets): an agent's
     // pool is its budget. An agent's own budget counts only its own payments.
@@ -12419,7 +12419,7 @@ export class Store {
         ${opts.organizationId ? ' AND organizationId=?' : ''}${opts.currency ? ' AND LOWER(currency)=?' : ''}
         ${exclude.length ? ` AND taskId NOT IN (${exclude.map(() => '?').join(',')})` : ''}`)
       .get(...pools, opts.now ?? Date.now(), ...(opts.organizationId ? [opts.organizationId] : []),
-        ...(opts.currency ? [opts.currency] : []), ...exclude)) as any;
+        ...(opts.currency ? [opts.currency] : []), ...exclude)) as { drawn?: unknown } | undefined;
     return Number(row?.drawn ?? 0);
   }
   /** Record whose approval budget an approval drew on (and what the requester's own budget covered). */
@@ -12427,20 +12427,20 @@ export class Store {
     (await this.db.prepare('UPDATE payment_spend_requests SET approvalPool=?, covered=? WHERE id=?').run(pool, covered, id));
   }
   /** Requests that drew on a pool, newest first: the draws and refunds of its audit trail. */
-  async approvalDrawRequests(organizationId: string, pools: string[], limit = 100): Promise<any[]> {
+  async approvalDrawRequests(organizationId: string, pools: string[], limit = 100): Promise<Array<Record<string, unknown>>> {
     if (!pools.length) return [];
     return (await this.db.prepare(`SELECT id, taskId, amount, currency, covered, approvalPool, status, resolvedBy, createdAt, updatedAt, expiresAt
       FROM payment_spend_requests WHERE organizationId=? AND approvalPool IN (${pools.map(() => '?').join(',')})
-      ORDER BY updatedAt DESC LIMIT ?`).all(organizationId, ...pools, limit)) as any[];
+      ORDER BY updatedAt DESC LIMIT ?`).all(organizationId, ...pools, limit)) as Array<Record<string, unknown>>;
   }
   async getApprovalBudget(organizationId: string, principal: string): Promise<ApprovalBudgetRow | undefined> {
-    const row = (await this.db.prepare('SELECT * FROM approval_budgets WHERE organizationId=? AND principal=?').get(organizationId, principal)) as any;
+    const row = (await this.db.prepare('SELECT * FROM approval_budgets WHERE organizationId=? AND principal=?').get(organizationId, principal)) as Record<string, unknown> | undefined;
     return row ? { organizationId: String(row.organizationId), principal: String(row.principal), currency: String(row.currency),
       granted: row.granted === null || row.granted === undefined ? null : Number(row.granted), original: Number(row.original),
       toppedUpAt: Number(row.toppedUpAt), ...(row.toppedUpBy ? { toppedUpBy: String(row.toppedUpBy) } : {}) } : undefined;
   }
   async listApprovalBudgets(organizationId: string): Promise<ApprovalBudgetRow[]> {
-    const rows = (await this.db.prepare('SELECT principal FROM approval_budgets WHERE organizationId=? ORDER BY principal').all(organizationId)) as any[];
+    const rows = (await this.db.prepare('SELECT principal FROM approval_budgets WHERE organizationId=? ORDER BY principal').all(organizationId)) as Array<{ principal: string }>;
     const out: ApprovalBudgetRow[] = [];
     for (const row of rows) { const budget = await this.getApprovalBudget(organizationId, String(row.principal)); if (budget) out.push(budget); }
     return out;
@@ -12463,7 +12463,7 @@ export class Store {
   }
   async approvalLedger(organizationId: string, principal: string, limit = 100): Promise<ApprovalLedgerEntry[]> {
     const rows = (await this.db.prepare(`SELECT * FROM approval_budget_ledger WHERE organizationId=? AND principal=?
-      ORDER BY createdAt DESC, id DESC LIMIT ?`).all(organizationId, principal, limit)) as any[];
+      ORDER BY createdAt DESC, id DESC LIMIT ?`).all(organizationId, principal, limit)) as Array<Record<string, unknown>>;
     return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), principal: String(row.principal),
       kind: String(row.kind) as ApprovalLedgerEntry['kind'], amount: Number(row.amount), currency: String(row.currency),
       ...(row.byPrincipal ? { by: String(row.byPrincipal) } : {}), ...(row.counterpart ? { counterpart: String(row.counterpart) } : {}),

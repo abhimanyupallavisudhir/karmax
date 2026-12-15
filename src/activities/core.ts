@@ -5455,7 +5455,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // features/personal-items § Cards, features/task-authorizer).
                   if (outcome.status === 'needs_approval' && outcome.requestId && token) {
                     const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
-                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as any;
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { approvedAutomatically?: boolean; result?: Partial<typeof outcome> & { status?: string } } | undefined;
                     // Approved at once under its person's "Approve all I hold", within their approval budget.
                     if (routed?.approvedAutomatically && routed.result?.status === 'granted')
                       return { ...outcome, ...routed.result, reason: 'approved automatically, within its person’s approval budget' };

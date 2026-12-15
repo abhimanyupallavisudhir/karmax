@@ -13275,7 +13275,7 @@ export class Gateway {
       .approve(request.id, `user:${userId}`, false, { automatic: true }).catch(() => undefined);
     if (result?.status !== 'granted') return undefined;
     const at = Date.now();
-    const route = { ...(JSON.parse(await store.kvGet(`spend-authorizer-route:${request.id}`) ?? 'null') ?? {}), auto: { userId, at } };
+    const route = { ...JSON.parse(await store.kvGet(`spend-authorizer-route:${request.id}`) ?? 'null'), auto: { userId, at } };
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
     const amount = `${(request.amount / 100).toFixed(2)} ${String(request.currency).toUpperCase()}`;
     await api.noteAutoApproval({ kind: 'spend', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId: request.organizationId,

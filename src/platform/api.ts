@@ -6330,7 +6330,7 @@ export class KarmaxApi {
     const naming = taskNaming(task.titleManual === false ? undefined : task.title, base, task, (await this.titleForkSource(base)));
     if (naming.triggers) base.triggers = naming.triggers;
     // A budget raised is given from the editor's approval budget when limited (wiki features/approval-budgets).
-    const budgetChanged = !forkOf && params.paymentPolicy !== undefined && !samePaymentPolicy(params.paymentPolicy, (task.params as any).paymentPolicy);
+    const budgetChanged = !forkOf && params.paymentPolicy !== undefined && !samePaymentPolicy(params.paymentPolicy, task.params.paymentPolicy);
     const nextPolicy = params.paymentPolicy;
     const write = async (params: Record<string, unknown>) => {
       const save = async () => {
