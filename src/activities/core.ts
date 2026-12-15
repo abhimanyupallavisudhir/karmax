@@ -173,8 +173,7 @@ import { openTaskRequests } from '../platform/settled-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
-import { fillViaCdp } from '../autonomy/fill.js';
-import { fillCardInWorld, BILLING_FIELDS } from '../autonomy/card-fill.js';
+import { fillCardInWorld, fillCardViaCdp } from '../autonomy/card-fill.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { ConfigHomeManager, tokenToInject } from '../autonomy/config-homes.js';
 import { findProviderSession, materializeFork } from '../agent/fork.js';
@@ -5487,38 +5486,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // The page now holds the card; keep its number out of what is archived.
                   secrets.add(details.number);
                   (await recordSecretRefs(store, args.taskId, [cardRef(card.id)]));
-                  const expected = [domain];
-                  let origin: string;
-                  if (isRemoteAgentWorld(world)) {
-                    origin = (await fillCardInWorld(world, {
-                      cdpUrl, domain, selectors: fill.selectors, details,
-                    })).origin;
-                  } else {
-                    origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.number,
-                      text: details.number, expectDomains: expected })).origin;
-                    const month = String(details.expMonth).padStart(2, '0');
-                    if (fill.selectors.expiry) {
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expiry,
-                        text: `${month}/${String(details.expYear).slice(-2)}`, expectDomains: expected })).origin;
-                    } else {
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expMonth!,
-                        text: month, expectDomains: expected })).origin;
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expYear!,
-                        text: String(details.expYear), expectDomains: expected })).origin;
-                    }
-                    origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.cvc,
-                      text: details.cvc, expectDomains: expected })).origin;
-                    // Billing fields, where the card carries one and the form asks.
-                    for (const field of BILLING_FIELDS) {
-                      const selector = fill.selectors[field];
-                      const value = details.billing?.[field];
-                      if (selector && value) origin = (await fillViaCdp({ cdpUrl,
-                        selector, text: value, expectDomains: expected })).origin;
-                    }
-                  }
+                  // In the world's own browser when the agent runs there, else in the host browser it launched.
+                  const { origin, masked } = isRemoteAgentWorld(world)
+                    ? await fillCardInWorld(world, { cdpUrl, domain, selectors: fill.selectors, details })
+                    : await fillCardViaCdp({ cdpUrl, domain, selectors: fill.selectors, details });
                   (await store.appendAudit({ principalId: `task:${args.taskId}`, action: 'payment.card.filled',
                     detail: { taskId: args.taskId, requestId: request.id, cardId: card.id, origin } }));
-                  return { filled: true as const, origin };
+                  return { filled: true as const, origin, masked };
                 },
               }
             : {}),
