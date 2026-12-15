@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Pool } from 'pg';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { asyncLocalStorage, Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { restartCause, restartLabel } from '../src/domain/turn-admission.js';
@@ -165,5 +169,34 @@ describe('what kind of failure a turn restarted after', () => {
         { id: 'turn:attempt:2', restartCause: 'failure', restartFailure: 'auth' },
         { id: 'turn:attempt:3', restartCause: 'deploy', restartFailure: null }]);
     } finally { await store.close(); }
+  });
+});
+
+// The kind is a new column of usage_admissions, which metrics reads on both backends: a database from before it
+// (every production one) gains it at boot, keeps its rows, and then stores the kind.
+const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+const admin = postgresUrl ? new Pool({ connectionString: postgresUrl }) : undefined;
+afterAll(async () => { await admin?.end(); });
+describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('the restart kind column on an existing %s database', (backend) => {
+  it('is added at boot, keeping the rows there', async () => {
+    let target = postgresUrl!;
+    if (backend === 'postgres') await admin!.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
+    else target = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-restart-kind-')), 'karmax.db');
+    const admission = (project: { id: string; organizationId?: string }, taskId: string) =>
+      ({ organizationId: project.organizationId!, projectId: project.id, taskId, provider: 'anthropic', fundingSource: 'customer' as const });
+    // A database as the release before left it: no restartFailure, a restart already recorded.
+    const before = await Store.create(target, { hosted: true });
+    const project = await before.createProject('Restarts');
+    const task = await before.createTask({ projectId: project.id, title: 'Work', workflow: 'just-do', workflowVersion: '1.0.0', params: {} as any });
+    await before.admitAgentUsage({ ...admission(project, task.id), id: 'old:attempt:2', retryOf: ['old'], restartCause: 'failure' });
+    await before.db.exec('ALTER TABLE usage_admissions DROP COLUMN restartFailure');
+    await before.close();
+    const after = await Store.create(target, { hosted: true });
+    try {
+      await after.admitAgentUsage({ ...admission(project, task.id), id: 'new:attempt:2', retryOf: ['new'], restartCause: 'failure', restartFailure: 'tools' });
+      expect(await after.db.prepare('SELECT id, restartCause, restartFailure FROM usage_admissions ORDER BY id').all()).toEqual([
+        { id: 'new:attempt:2', restartCause: 'failure', restartFailure: 'tools' },
+        { id: 'old:attempt:2', restartCause: 'failure', restartFailure: null }]);
+    } finally { await after.close(); }
   });
 });
