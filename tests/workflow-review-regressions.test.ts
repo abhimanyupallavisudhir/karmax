@@ -277,6 +277,37 @@ it.each([['just-do', justDoV1_7], ['software-dev', softwareDevV1_26]] as const)(
     expect(waited).toBe(true);
   });
 
+it.each([['just-do', justDoV1_7], ['software-dev', softwareDevV1_26]] as const)(
+  '#1481: %s waits on a step to turn on a person\'s browsing relay, never asking its Responder, and goes on when it is answered', async (_name, workflow) => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    let open = true;
+    wf.activities.pendingRelayAsk = vi.fn(async () => open ? { detail: 'Turn on browsing through your computer: the tavya app\'s switch, or `tavya relay`.' } : null);
+    let turns = 0;
+    wf.activities.runAgentTurn.mockImplementation(async ({ role }: any) => {
+      // A Responder asked would be the bug: it cannot turn on someone's computer.
+      expect(role).not.toBe('responder');
+      turns++;
+      return {};
+    });
+    let waited = 0;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (waited++ === 0) {
+        expect(view.waitingFor).toEqual({ kind: 'human', reason: 'request', detail: expect.stringContaining('Turn on browsing through your computer') });
+        expect(wf.timeout).toBeUndefined();
+        // Put aside (or withdrawn): the wait checks again (connectionsChanged).
+        open = false;
+        wf.handlers.get('connectionsChanged')!();
+        return;
+      }
+      wf.handlers.get('cancel')!();
+    };
+    await workflow({ ...input, responder: { kind: 'agent' } });
+    expect(waited).toBeGreaterThanOrEqual(1);
+    expect(wf.activities.pendingRelayAsk).toHaveBeenCalledTimes(2);
+    expect(turns).toBe(1);
+  });
+
 it('WF-4: recovered conversations are not copied into every agent task input', async () => {
   wf.activities.accountPoolSize.mockResolvedValue(0);
   let taskInput: any;

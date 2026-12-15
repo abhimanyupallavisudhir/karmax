@@ -15,6 +15,7 @@ function taskNumber(row: TaskNumberRow): TaskNumber {
 export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
+import { scrubSecrets } from '../platform/error-reports.js';
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
 import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
 import { STORE_TASKS } from '../domain/task-store.js';
@@ -28,6 +29,7 @@ import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
@@ -90,6 +92,8 @@ import {
   DeliveryChannel,
   PushSubscriptionInput,
   PushSubscriptionRecord,
+  PushSend,
+  PushSendRecord,
   Urgency,
   OrganizationIdentityPolicy,
   WorldCheckpoint,
@@ -119,7 +123,10 @@ import {
   COMPUTE_PACK,
   COMPUTE_PRICE_MULTIPLIER,
   computeChargeMicros,
+  computeMultiplierAt,
   type ComputePriceChange,
+  type CreditPricing,
+  creditMultiplierAt,
   EntitlementError,
   isHostedPlanId,
   organizationEntitlements,
@@ -131,10 +138,10 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import type { RestartCause } from '../domain/turn-admission.js';
+import type { RestartCause, RestartFailure } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
-import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
   boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
@@ -457,6 +464,12 @@ export class Store {
    db!: SqlDatabase;
    hosted!: boolean;
   private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
+  /** The channels this installation delivers (main.ts: the dispatcher's adapters).
+   * Unset (tests, scripts): every channel a person turned on is taken to deliver. */
+  deliveryChannels?: ReadonlySet<DeliveryChannel>;
+  /** Whether a desktop app's device is connected now (main.ts: its live /ws
+   * sockets). Unset: every desktop device is taken to be reachable. */
+  desktopOnline?: (deviceId: string) => boolean;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
@@ -1192,7 +1205,7 @@ export class Store {
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
         state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
-        restartCause TEXT
+        restartCause TEXT, restartFailure TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1295,6 +1308,27 @@ export class Store {
         kind TEXT NOT NULL DEFAULT 'web', platform TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(userId);
+      -- The last ring (push, email, Slack) each person got about each task, and
+      -- which ask it was about, so the same ask rings at most once in
+      -- RING_INTERVAL_MS (another ask after RING_FLOOR_MS) unless it got louder;
+      -- a held ring is sent when the hold ends (\`at\` may be ahead). Neither the
+      -- outbox nor the inbox keeps it: a repeat deletes the rows that went out
+      -- and a superseding ask replaces the inbox row. Pruned after a day.
+      CREATE TABLE IF NOT EXISTS alert_rings (
+        userId TEXT NOT NULL, taskId TEXT NOT NULL, at INTEGER NOT NULL, urgency INTEGER NOT NULL, ask TEXT,
+        PRIMARY KEY (userId, taskId)
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_rings_at ON alert_rings(at);
+      -- Each push to each device and what its push service answered (wiki
+      -- features/push-and-voice § Push log): kept 7 days, so "it never rang" can
+      -- be told apart from "the push service took it". Erased with the person.
+      CREATE TABLE IF NOT EXISTS push_sends (
+        id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
+        inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
+        service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
+      CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
       CREATE TABLE IF NOT EXISTS organization_identity_policy (
         organizationId TEXT PRIMARY KEY, oidcProviderId TEXT, verifiedDomains TEXT NOT NULL,
         enforceSso INTEGER NOT NULL, scimTokenId TEXT, scimTokenHash TEXT, updatedAt INTEGER NOT NULL
@@ -1479,7 +1513,7 @@ export class Store {
       -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
-      -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
+      -- reader sees changed: one who marked it before sees it Updated), \`sourceAt\` (when the agent wrote
       -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
       -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself),
       -- \`attachments\` (JSON: what the agent attached, files by their saved copy, § Attachments).
@@ -1492,9 +1526,10 @@ export class Store {
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
-      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves. Short ids only in the key.
+      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves, \`follow\` 1 when they
+      -- replied to it since (its changes are news to them again). Short ids only in the key.
       CREATE TABLE IF NOT EXISTS task_status_seen (
-        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0,
+        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0, follow INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (taskId, userId, itemId)
       );
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
@@ -1758,6 +1793,9 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
+    const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
+    if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
     // To-do items got a title and a markdown body (wiki features/task-status):
     // an item from before keeps its text as its title, a long one is split.
     const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
@@ -1782,6 +1820,9 @@ export class Store {
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
     // What the agent attached to an item (wiki features/task-status § Attachments).
     if (!todoCols.some(column => column.name === 'attachments')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN attachments TEXT');
+    // A reader who replied to an item follows it (wiki features/task-status § Seen).
+    const seenCols = await this.db.prepare('PRAGMA table_info(task_status_seen)').all() as { name: string }[];
+    if (!seenCols.some(column => column.name === 'follow')) await this.db.exec('ALTER TABLE task_status_seen ADD COLUMN follow INTEGER NOT NULL DEFAULT 0');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -1919,6 +1960,9 @@ export class Store {
     // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
     if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
+    // For a `failure` restart, what kind (src/domain/turn-admission.ts RestartFailure); older rows have none.
+    if (!usageAdmissionCols.some((c) => c.name === 'restartFailure'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartFailure TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -3103,6 +3147,39 @@ export class Store {
   /** The multiplier on the organization's compute at `at`. */
   async computePriceMultiplier(organizationId: string, at = Date.now()): Promise<number> {
     return (await this.computePrice(organizationId, at)).multiplier;
+  }
+
+  /** When this installation began charging everything but its computers at
+   * cost (passThroughMultiplier): the first boot of that release, recorded
+   * once (startPassThroughPricing). Null before it: every charge at the
+   * organization's compute multiplier, as before. Never changes once set. */
+  async passThroughSince(): Promise<number | null> {
+    if (this.passThroughSinceCache != null) return this.passThroughSinceCache;
+    const value = Number(await this.kvGet(PASS_THROUGH_SINCE_KEY));
+    if (Number.isFinite(value) && value > 0) this.passThroughSinceCache = value;
+    return this.passThroughSinceCache;
+  }
+  private passThroughSinceCache: number | null = null;
+
+  /** Record the cut-over to at-cost pass-through at `at`, once: a later boot
+   * keeps the first. Audited when it is recorded. Returns when it took effect
+   * and whether this call recorded it. */
+  async startPassThroughPricing(at = Date.now(), detail: Record<string, unknown> = {}): Promise<{ since: number; recorded: boolean }> {
+    const recorded = await this.kvClaim(PASS_THROUGH_SINCE_KEY, String(Math.round(at)));
+    if (recorded) await this.appendAudit({ ts: at, principalId: 'system:boot', action: 'pricing.pass-through', detail: { since: Math.round(at), ...detail } });
+    this.passThroughSinceCache = null;
+    return { since: (await this.passThroughSince())!, recorded };
+  }
+
+  /** The prices of every organization (or one) charges are computed at. */
+  async creditPricingByOrganization(organizationId?: string): Promise<{ since: number | null; pricing: (organizationId: string) => CreditPricing }> {
+    const [changes, since] = await Promise.all([this.computePriceChangesByOrganization(organizationId), this.passThroughSince()]);
+    return { since, pricing: (id) => ({ changes: changes.get(id) ?? [], passThroughSince: since }) };
+  }
+
+  /** The organization's prices charges are computed at. */
+  async creditPricing(organizationId: string): Promise<CreditPricing> {
+    return (await this.creditPricingByOrganization(organizationId)).pricing(organizationId);
   }
 
   /** Mark the organization's compute up by `markupPercent` from `at` on (null:
@@ -5841,6 +5918,8 @@ export class Store {
     if (['done', 'cancelled', 'failed'].includes(view.status))
       (await this.db.prepare('INSERT OR IGNORE INTO kv(k,v) VALUES (?,?)').run(`retention:settled:${taskId}`, String(Date.now())));
     else (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:settled:${taskId}`));
+    // An answer to a question asked of people, given while the task works on, changes no lifecycle state.
+    (await this.dischargeAnsweredEscalations(taskId));
     const lifecycle = lifecycleEventPayload(view);
     if (options?.lifecycleEvent !== false
       && (!prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle))) {
@@ -6319,9 +6398,18 @@ export class Store {
   async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     for (const item of items) {
-      if (item.kind !== 'approval-requested' || item.subject) continue;
-      const ask = (await this.eventBySeq(item.taskId, item.eventSeq))?.payload?.ask;
-      if (typeof ask === 'string' && ask) out.set(item.id, ask);
+      if (item.subject || !['approval-requested', 'escalated', 'mentioned'].includes(item.kind)) continue;
+      const event = (await this.eventBySeq(item.taskId, item.eventSeq));
+      if (item.kind === 'approval-requested') {
+        const ask = event?.payload?.ask;
+        if (typeof ask === 'string' && ask) out.set(item.id, ask);
+        continue;
+      }
+      // A question or a message to them: its first line (what a push, a popup and the row say; #1494).
+      const said = event?.type === 'task.escalated' ? event.payload?.detail : event?.type === 'task.mentioned' ? event.payload?.text
+        : event?.type === 'view.updated' && event.payload?.waitingFor === 'human' ? event.payload?.waitingDetail : undefined;
+      const line = typeof said === 'string' ? askFirstLine(scrubSecrets(said)) : '';
+      if (line) out.set(item.id, line);
     }
     return out;
   }
@@ -6337,9 +6425,9 @@ export class Store {
    * count. Reads by the (userId, …) indexes.
    */
   async attentionAsks(userId: string, organizationId: string): Promise<Map<string, AttentionAsk>> {
-    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt FROM inbox WHERE userId=? AND organizationId=?
+    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt, urgency FROM inbox WHERE userId=? AND organizationId=?
       AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL ORDER BY urgency DESC, createdAt DESC`)
-      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number }>;
+      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
     // A pull request's ask is its task's (SPEC §11.1): it is the task that waits on them.
     const headers = await this.taskHeaders(rows.map((row) => String(row.taskId)));
     const out = new Map<string, AttentionAsk>();
@@ -6351,6 +6439,8 @@ export class Store {
       const ask = out.get(taskId) ?? out.set(taskId, { kinds: [], at: 0 }).get(taskId)!;
       ask.kinds.push(kind);
       ask.at = Math.max(ask.at, Number(row.createdAt));
+      const urgency = Number(row.urgency);
+      if (Number.isFinite(urgency)) ask.urgency = Math.max(ask.urgency ?? urgency, urgency);
       if (header?.pullRequest) (ask.pullRequests ??= []).push({ checkout: header.pullRequest.checkout, kind });
       else (own.get(taskId) ?? own.set(taskId, new Set()).get(taskId)!).add(kind);
     }
@@ -6608,16 +6698,117 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean; delayMs?: number } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
-    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email)) channels.push('email');
-    if (preferences.slack) channels.push('slack');
+    // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
+    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
+    if (preferences.slack && this.delivers('slack')) channels.push('slack');
     if ((preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency])
       && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
-    for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
-      (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
-      .run(newId('delivery'), inboxId, channel, at + (options.delayMs ?? 0), at));
+    const taskId = String(((await this.db.prepare('SELECT taskId FROM inbox WHERE id=?').get(inboxId)) as { taskId?: string } | undefined)?.taskId ?? '');
+    // Whether anything could have interrupted them, before a repeat is held back.
+    const interrupts = channels.some((channel) => channel !== 'browser' && channel !== 'push' && this.delivers(channel))
+      || (channels.includes('push') && (await this.reachablePushDevices(userId)) > 0);
+    // When the rings go: the same ask once in RING_INTERVAL_MS, another after RING_FLOOR_MS, louder at once
+    // (ringTime); a held ring waits in the outbox and goes when its hold ends, unless its ask is closed first
+    // (its row, and so its deliveries, deleted). The inbox row itself updates at once (browser).
+    let ringAt = at + (options.delayMs ?? 0);
+    if (interrupts && taskId) {
+      const rank = urgencyRank(urgency);
+      const last = (await this.db.prepare('SELECT at, urgency, ask FROM alert_rings WHERE userId=? AND taskId=?').get(userId, taskId)) as
+        { at: number | string; urgency: number | string; ask?: string | null } | undefined;
+      ringAt = ringTime(last && { at: Number(last.at), urgency: Number(last.urgency), ...(last.ask ? { ask: String(last.ask) } : {}) },
+        rank, ringAt, options.ask);
+      // A ring of this row already waiting goes first: this one joins it (one ring, at the earlier time).
+      const waiting = (await this.db.prepare(`SELECT MIN(nextAt) nextAt FROM delivery_outbox WHERE inboxId=? AND state='pending'
+        AND channel<>'browser'`).get(inboxId)) as { nextAt?: number | string | null } | undefined;
+      if (waiting?.nextAt != null) ringAt = Math.min(ringAt, Number(waiting.nextAt));
+      (await this.db.prepare('DELETE FROM alert_rings WHERE at<?').run(ringAt - 86_400_000));
+      (await this.db.prepare(`INSERT INTO alert_rings (userId, taskId, at, urgency, ask) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (userId, taskId) DO UPDATE SET at=excluded.at, urgency=excluded.urgency, ask=excluded.ask`).run(userId, taskId, ringAt, rank, options.ask ?? null));
+    }
+    for (const channel of channels) {
+      const nextAt = channel === 'browser' ? at + (options.delayMs ?? 0) : ringAt;
+      // One pending delivery per row and channel: one held already waits, and goes at the earlier time.
+      const pending = (await this.db.prepare("SELECT id, nextAt FROM delivery_outbox WHERE inboxId=? AND channel=? AND state='pending'")
+        .get(inboxId, channel)) as { id: string; nextAt: number | string } | undefined;
+      if (pending) {
+        if (Number(pending.nextAt) > nextAt) (await this.db.prepare('UPDATE delivery_outbox SET nextAt=? WHERE id=?').run(nextAt, pending.id));
+        continue;
+      }
+      (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
+        (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
+        .run(newId('delivery'), inboxId, channel, nextAt, at));
+    }
+    // A level the person wants to be interrupted for, and nothing that can: kept
+    // (the first time) for the console's one-time tip (GET /api/inbox/unalerted).
+    // Not for a notice that emails by itself (it may well have reached them).
+    if (options.email !== false && (preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency]) && !interrupts) {
+      const missed: MissedAlert = { at, urgency, organizationId: preferences.organizationId, inboxId, taskId };
+      (await this.db.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)')
+        .run(missedAlertKey(preferences.organizationId, userId), JSON.stringify(missed)));
+    }
+  }
+
+  /** Deliver an inbox row again, at `urgency`: it asks anew or louder. What is
+   * still pending or being sent stays (one per channel); what went out goes again. */
+  private async redeliver(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency, at: number, ask?: string): Promise<void> {
+    (await this.db.prepare("DELETE FROM delivery_outbox WHERE inboxId=? AND state NOT IN ('pending', 'sending')").run(inboxId));
+    (await this.queueDeliveries(inboxId, userId, preferences, urgency, at, ask ? { ask } : {}));
+  }
+
+  /** A person's push devices that can ring now: a desktop app only while it runs. */
+  private async reachablePushDevices(userId: string): Promise<number> {
+    return ((await this.db.prepare('SELECT id, kind FROM push_subscriptions WHERE userId=?').all(userId)) as Array<{ id: string; kind: string }>)
+      .filter((device) => device.kind !== 'desktop' || !this.desktopOnline || this.desktopOnline(String(device.id))).length;
+  }
+
+  private delivers(channel: DeliveryChannel): boolean {
+    return !this.deliveryChannels || this.deliveryChannels.has(channel);
+  }
+
+  /** What can interrupt a person for an ask at `urgency` in an organization,
+   * now: the devices it would be pushed to, and email (wiki features/push-and-voice). */
+  async alertReach(userId: string, organizationId: string, urgency: Urgency, taskId?: string, now = Date.now()): Promise<AlertReach> {
+    const preferences = (await this.getDeliveryPreferences(userId, organizationId));
+    const wanted = preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency];
+    const devices = this.delivers('push') ? (await this.reachablePushDevices(userId)) : 0;
+    const name = (await this.userDisplayName(userId));
+    // A ring about this task held back (ringTime): when it goes.
+    const held = taskId ? (await this.db.prepare(`SELECT MIN(d.nextAt) nextAt FROM delivery_outbox d JOIN inbox i ON i.id=d.inboxId
+      WHERE i.userId=? AND i.taskId=? AND d.state='pending' AND d.channel<>'browser'`).get(userId, taskId)) as { nextAt?: number | string | null } | undefined : undefined;
+    const heldUntil = held?.nextAt != null && Number(held.nextAt) > now + 1_000 ? Number(held.nextAt) : undefined;
+    return { userId, ...(name ? { name } : {}), urgency, wanted, devices, pushDevices: wanted ? devices : 0,
+      email: this.delivers('email') && !!(preferences.emailUrgencies?.[urgency] ?? preferences.email), ...(heldUntil ? { heldUntil } : {}) };
+  }
+
+  /** The first urgent ask that could not interrupt this person, while it still
+   * could not (nothing reaches them at its level now) and they have not dismissed it. */
+  async missedAlert(userId: string, organizationId: string): Promise<MissedAlert | undefined> {
+    const missed = readMissedAlert((await this.kvGet(missedAlertKey(organizationId, userId))));
+    if (!missed || missed.seenAt) return undefined;
+    return alerts((await this.alertReach(userId, organizationId, missed.urgency))) ? undefined : missed;
+  }
+
+  /** The same, in whichever of the person's organizations has one (the oldest). */
+  async missedAlertAnywhere(userId: string): Promise<MissedAlert | undefined> {
+    const found: MissedAlert[] = [];
+    for (const entry of (await this.kvEntries(missedAlertPrefix(userId)))) {
+      const missed = readMissedAlert(entry.value);
+      if (missed && !missed.seenAt) {
+        const shown = (await this.missedAlert(userId, missed.organizationId));
+        if (shown) found.push(shown);
+      }
+    }
+    return found.sort((a, b) => a.at - b.at)[0];
+  }
+
+  /** The person has seen the tip: it is not shown again until a device of theirs gets push and loses it. */
+  async dismissMissedAlert(userId: string, organizationId: string, now = Date.now()): Promise<void> {
+    const key = missedAlertKey(organizationId, userId);
+    const missed = readMissedAlert((await this.kvGet(key)));
+    if (missed && !missed.seenAt) (await this.kvSet(key, JSON.stringify({ ...missed, seenAt: now })));
   }
 
   /** Subscribe a device to a person's pushes. An endpoint (a browser), an
@@ -6633,8 +6824,11 @@ export class Store {
     const platform = input.kind === 'fcm' ? input.platform : null;
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
-      if (input.kind === 'fcm' && input.replaces)
-        (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?').run(input.replaces, userId, address));
+      if (input.kind === 'fcm' && input.replaces) {
+        const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?')
+          .get(input.replaces, userId, address)) as PushSubscriptionRow | undefined;
+        if (replaced) (await this.removePushDevice(replaced, 'its token rotated', now));
+      }
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
       if (existing && String(existing.userId) === userId) {
@@ -6642,12 +6836,32 @@ export class Store {
           .run(p256dh, auth, label, kind, platform, existing.id));
         return (await this.pushSubscription(String(existing.id)))!;
       }
-      if (existing) (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(existing.id));
+      if (existing) (await this.removePushDevice((await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?')
+        .get(existing.id)) as PushSubscriptionRow, 'another person signed in on it', now));
       const id = newId('push');
+      // A device that can ring them: should every device go, the next ask nothing can ring is worth a tip again.
+      (await this.kvDeletePrefix(missedAlertPrefix(userId)));
       (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform));
+      (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind, ...(platform ? { platform } : {}), ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
+  }
+
+  /** Every device added or removed leaves an audit row, scoped to its person
+   * (`user:<id>`, erased with their account): who had which device, and why it went. */
+  private async auditPushDevice(userId: string, principalId: string, action: 'push-device.added' | 'push-device.removed',
+    detail: Record<string, unknown>, now: number): Promise<void> {
+    (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)')
+      .run(now, principalId, action, `user:${userId}`, JSON.stringify(detail)));
+  }
+
+  private async removePushDevice(row: PushSubscriptionRow, reason: string, now: number, principalId = 'system:push'): Promise<PushSubscriptionRecord> {
+    (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(row.id));
+    const device = rowToPushSubscription(row);
+    (await this.auditPushDevice(device.userId, principalId, 'push-device.removed',
+      { device: device.id, kind: device.kind, ...(device.label ? { label: device.label } : {}), reason }, now));
+    return device;
   }
 
   private async pushSubscription(id: string): Promise<PushSubscriptionRecord | undefined> {
@@ -6661,14 +6875,58 @@ export class Store {
       .map(rowToPushSubscription);
   }
 
-  /** Remove one of the person's own devices; false if they have none by that id. */
-  async deletePushSubscription(userId: string, id: string): Promise<boolean> {
-    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE id=? AND userId=?').run(id, userId)).changes) > 0;
+  /** How long the push log keeps a send (push_sends). */
+  static readonly PUSH_LOG_MS = 7 * 86_400_000;
+
+  /** Keep what each push service answered (the push log, wiki features/push-and-voice § Push log); older than 7 days goes. */
+  async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean }): Promise<void> {
+    if (!sends.length) return;
+    return this.db.transaction(async () => {
+      (await this.db.prepare('DELETE FROM push_sends WHERE at<?').run(about.at - Store.PUSH_LOG_MS));
+      for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('pushsend'), userId, send.deviceId, about.at, about.inboxId ?? null, about.taskId ?? null,
+          about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null));
+    });
   }
 
-  /** A push service said the subscription is gone (404/410): forget it. */
-  async expirePushSubscription(id: string): Promise<void> {
-    (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(id));
+  /** A person's push log, newest first (7 days). */
+  async listPushSends(userId: string, opts: { limit?: number; deviceId?: string } = {}): Promise<PushSendRecord[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
+      Array<Record<'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test', string | number | null>>;
+    return rows.map((row) => ({ deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
+      ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
+      ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
+      ...(Number(row.test) ? { test: true } : {}) }));
+  }
+
+  /** Each of a person's devices with its last send (the push log). */
+  async listPushDevices(userId: string): Promise<PushSubscriptionRecord[]> {
+    const devices = (await this.listPushSubscriptions(userId));
+    const sends = (await this.listPushSends(userId, { limit: 500 }));
+    return devices.map((device) => {
+      const last = sends.find((send) => send.deviceId === device.id);
+      return last ? { ...device, lastSend: last } : device;
+    });
+  }
+
+  /** Remove one of the person's own devices; false if they have none by that id. */
+  async deletePushSubscription(userId: string, id: string, now = Date.now()): Promise<boolean> {
+    return this.db.transaction(async () => {
+      const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=?').get(id, userId)) as PushSubscriptionRow | undefined;
+      if (!row) return false;
+      (await this.removePushDevice(row, 'turned off by them', now, `user:${userId}`));
+      return true;
+    });
+  }
+
+  /** A send failed for good (the push service says the device is gone, or its
+   * token is not one): forget the device, audited with `reason`. The removed device, if it was still there. */
+  async expirePushSubscription(id: string, reason: string, now = Date.now()): Promise<PushSubscriptionRecord | undefined> {
+    return this.db.transaction(async () => {
+      const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?').get(id)) as PushSubscriptionRow | undefined;
+      return row ? this.removePushDevice(row, reason, now) : undefined;
+    });
   }
 
   async markPushed(id: string, at = Date.now()): Promise<void> {
@@ -6833,6 +7091,87 @@ export class Store {
   }
 
   /**
+   * Whether the task has a question open that its agent asked of people by
+   * name (escalate_to_human): the same derivation as its Status card
+   * (conversationAsks, with its closures, "Not now"s and the tasks it reports
+   * to), so the person's Inbox row and the card open and close together. A
+   * question stays open while the task works on, woken by another message or
+   * a restarted turn (#1494: #1456's critical asks left the owner's Inbox 9 s
+   * and 63 s after they were asked, while the card still listed them).
+   */
+  async personAsksOpen(taskId: string): Promise<boolean> {
+    // Everything the answer depends on except the conversation itself, which is named by its
+    // revision (conversationRef) or, stored inline, its length: a save that changes none of it
+    // (most saves while an ask is open) reuses the last answer instead of parsing the whole
+    // conversation again (≈29 ms for 5,000 messages / 3 MB, measured for #1494).
+    const head = (await this.db.prepare(`SELECT lastView, conversationRef, LENGTH(conversation) conversationLength, parentTaskId, createdBy
+      FROM tasks WHERE id=?`).get(taskId)) as { lastView?: string; conversationRef?: string | null; conversationLength?: number | string | null;
+        parentTaskId?: string | null; createdBy?: string | null } | undefined;
+    if (!head?.lastView) return false;
+    let status: Partial<TaskView> & { messages?: unknown[] };
+    try { status = JSON.parse(head.lastView); } catch { return false; }
+    if (!status.status || ['done', 'cancelled'].includes(status.status)) return false;
+    const closures = (await this.kvGet(askClosuresKey(taskId)));
+    const dismissals = (await this.kvGet(askDismissalsKey(taskId)));
+    const key = JSON.stringify([status.status, status.waitingFor ?? null, head.conversationRef ?? null, Number(head.conversationLength ?? 0),
+      status.messages?.length ?? null, closures ?? null, dismissals ?? null, head.parentTaskId ?? null, head.createdBy ?? null]);
+    const cached = this.personAsksMemo.get(taskId);
+    if (cached?.key === key) return cached.open;
+    const row = (await this.db.prepare('SELECT conversation FROM tasks WHERE id=?').get(taskId)) as { conversation?: string | null } | undefined;
+    let view: TaskView;
+    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return false; }
+    const parse = (raw: string | undefined) => { try { return raw ? JSON.parse(raw) as unknown : undefined; } catch { return undefined; } };
+    const record = parse(closures);
+    let creator: { kind?: string; taskId?: string } = {};
+    try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
+    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
+      .filter((id): id is string => !!id && id !== taskId);
+    const openFrom = readAsksOpenFrom(record);
+    const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
+      { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
+      readAskDismissals(parse(dismissals)).items);
+    const open = asks.some((ask) => ask.people && askOpen(ask));
+    // A few hundred tasks with a person's ask open at once at most; the oldest entry goes first.
+    this.personAsksMemo.delete(taskId);
+    this.personAsksMemo.set(taskId, { key, open });
+    if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
+    return open;
+  }
+  /** personAsksOpen's last answer per task, and the inputs it was derived from. */
+  private readonly personAsksMemo = new Map<string, { key: string; open: boolean }>();
+
+  /** Whether anyone has a task's escalation row (idx_inbox_task): the cheap check before deriving its asks. */
+  private async hasEscalationRow(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='escalated' AND subject IS NULL LIMIT 1").get(taskId));
+  }
+
+  /** A task held on a person by its state: Needs input from people, or escalated (not to its parent). */
+  private async heldOnPerson(taskId: string): Promise<boolean> {
+    const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.status') status FROM tasks WHERE id=?`).get(taskId)) as { stage?: string | null; waiting?: string | null; status?: string | null } | undefined;
+    if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return false;
+    return state.waiting === 'human' || (state.stage === 'escalated' && state.waiting !== 'parent');
+  }
+
+  /**
+   * Drop a task's escalation rows once nothing holds it on a person: not its
+   * state, and no question asked of people still open (answered, withdrawn,
+   * replaced or put aside). Called whenever its conversation or its asks
+   * change — an answer to a question asked while the task kept working
+   * changes no lifecycle state, so no `view.updated` comes with it.
+   */
+  private async dischargeAnsweredEscalations(taskId: string): Promise<void> {
+    if (!(await this.hasEscalationRow(taskId))) return;
+    if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return;
+    // A login only a person can restore is an ask of its own (raiseHold).
+    const wait = (await this.db.prepare(`SELECT json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.detail') detail,
+      json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt FROM tasks WHERE id=?`).get(taskId)) as
+      { waiting?: string | null; detail?: string | null; resetAt?: number | null } | undefined;
+    if (wait && accountWaitNeedsPerson({ kind: wait.waiting, detail: wait.detail, earliestResetAt: wait.resetAt })) return;
+    (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [taskId]));
+  }
+
+  /**
    * An inbox row is a LIVE ask (or the task's latest outcome), never a copy of
    * the event log. Three invariants keep the panel readable, and every one of
    * them is a bug this replaced:
@@ -6889,8 +7228,13 @@ export class Store {
     else if (ev.type === 'view.updated') {
       // The task is live again, so its last outcome has stopped being news — and
       // any ask it had parked on is answered unless it is STILL on a human.
+      // A question it asked of people by name stays theirs while it is open, whatever woke the task
+      // (a message, a restarted turn): its row goes when the question is answered or closed.
+      // Its conversation is derived only when there is a row to keep (an indexed probe): nearly every
+      // view.updated is a task with none, and the derivation reads and parses its whole conversation.
       const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
-        : loginWait ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
+        : loginWait || ((await this.hasEscalationRow(task.id)) && (await this.personAsksOpen(task.id)))
+          ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
@@ -6908,6 +7252,7 @@ export class Store {
     // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
     if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      else (await this.dischargeAnsweredEscalations(task.id));
       return;
     }
     if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
@@ -7012,29 +7357,58 @@ export class Store {
     // demoting an agent's "critical" back to the kind's default on the next tick.
     const requested = coordinatorFailed ? 'critical' as const
       : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
+    // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
+    const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
+      : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
+      : ev.type === 'view.updated' && ev.payload.waitingFor === 'human' ? askRingKey(ev.payload.waitingDetail) : undefined;
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
-      const existing = (await this.db.prepare('SELECT id FROM inbox WHERE userId=? AND taskId=? AND kind=?')
-        .get(userId, task.id, kind)) as any;
+      const existing = (await this.db.prepare('SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND kind=?')
+        .get(userId, task.id, kind)) as { id: string; urgency: number | string } | undefined;
+      const louder = (row: { urgency: number | string }) => !!requested && urgencyRank(requested) > Number(row.urgency);
       if (existing && kind === 'mentioned') {
         // Another message to them: unread again, still an ask if either was, and
         // new — it arrives now, so For me and the bell put it with today's.
         (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=CASE WHEN ?=1 THEN 1 ELSE actionable END, unread=1, readAt=NULL, createdAt=?${requested ? ', urgency=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ev.ts, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // …and a new notification: an ask said again alerts again (#1456 asked twice).
+        if (actionable) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts, ringAsk));
         continue;
       }
       if (existing) {
         // The same ask, restated. Point it at the newest event but leave its age
-        // and read state alone: a repeat is not a new notification.
-        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''} WHERE id=?`)
-          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // and read state alone: a repeat is not a new notification. Louder, it is
+        // one: unread again, so a page that read it as it arrived (the task on
+        // screen, its lifecycle tick at the kind's default) announces it at its
+        // real level (#1494).
+        // An agent asking (escalate_to_human) is a new ask even where its task's row is
+        // still listed for an open earlier one: new, unread, and it rings (ringTime holds it
+        // if the person was just rung about this task).
+        const asked = actionable && ev.type === 'task.escalated';
+        const raised = actionable && (asked || louder(existing));
+        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
+          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));
+        // Unless it got louder: an escalation's urgency comes on `task.escalated`,
+        // after the lifecycle tick that listed it at the kind's default (normal,
+        // which pushes nothing by default), so a critical escalate_to_human rang no device (#1456).
+        if (raised) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY[kind], ev.ts, ringAsk));
         continue;
       }
       if (kind === 'mentioned') {
         // A mention never displaces a stronger ask on the same task: the person is
-        // already asked to look at it.
-        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, task.id))) continue;
+        // already asked to look at it. A louder mention raises that ask instead.
+        const stronger = (await this.db.prepare("SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'")
+          .get(userId, task.id)) as { id: string; urgency: number | string } | undefined;
+        if (stronger) {
+          if (actionable && louder(stronger)) {
+            (await this.db.prepare('UPDATE inbox SET urgency=?, unread=1, readAt=NULL WHERE id=?').run(urgencyRank(requested!), stronger.id));
+            (await this.redeliver(stronger.id, userId, preferences, requested!, ev.ts, ringAsk));
+          }
+          continue;
+        }
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
       } else if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned')", [userId, task.id]));
@@ -7044,7 +7418,8 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt, { delayMs: alertDelayMs }));
+      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
+        { delayMs: alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}) }));
     }
   
     });
@@ -7078,7 +7453,8 @@ export class Store {
         AND (COALESCE(json_extract(t.lastView, '$.stage'), '') <> 'escalated'
           OR COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') = 'parent')`).all()) as
       Array<{ taskId: string; waiting?: string | null; detail?: string | null; resetAt?: number | null }>;
-    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt }))
+    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt })
+      && !(await this.personAsksOpen(String(row.taskId))))
       dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
@@ -7557,24 +7933,40 @@ export class Store {
 
   /** One reader's seen marks on a task's Status card (wiki features/task-status § Seen). */
   async statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>> {
-    const rows = (await this.db.prepare('SELECT itemId, at, putAway FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number }>;
-    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}) }]));
+    const rows = (await this.db.prepare('SELECT itemId, at, putAway, follow FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number; follow: number }>;
+    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}), ...(Number(row.follow) ? { follow: true } : {}) }]));
   }
 
-  /** Mark items seen (or put away) by one reader, or — `at` undefined — unseen again. */
+  /**
+   * Mark items seen (or put away) by one reader, or — `at` undefined — unseen
+   * again. Marking ends following (a reply's); a plain seen mark never takes
+   * back a put away: only unseen again (no mark) does.
+   */
   async setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void> {
     await this.db.transaction(async () => {
       for (const itemId of itemIds) {
         if (!mark) { (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId=? AND userId=? AND itemId=?').run(taskId, userId, itemId)); continue; }
-        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway) VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, putAway=excluded.putAway`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
+        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, ?, 0)
+          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=0,
+            putAway=CASE WHEN task_status_seen.putAway = 1 THEN 1 ELSE excluded.putAway END`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
       }
     });
   }
 
   /**
+   * A reader replied to an item at `at`: they have read it as it is then, and
+   * follow it — its changes after that are news to them until they mark it
+   * again. A put away stays (until it changes, when following brings it back).
+   */
+  async followStatusItem(taskId: string, userId: string, itemId: string, at: number): Promise<void> {
+    (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, 0, 1)
+      ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=1`).run(taskId, userId, itemId, at));
+  }
+
+  /**
    * How many items of each task's Status card are new to `userId` (Answers,
-   * Info and finished work they have not seen since it last changed), for
+   * Info and finished work they never marked, or follow and that changed
+   * since: the rule of seenState in src/domain/todos.ts), for
    * the tasks of these projects that have any. One read for a whole list.
    */
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
@@ -7584,8 +7976,7 @@ export class Store {
         LEFT JOIN task_status_seen s ON s.taskId = td.taskId AND s.userId = ? AND s.itemId = td.id
       WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL
         AND (td.section IN ('answers', 'info') OR (td.section = 'work' AND td.status IN ('done', 'dropped')))
-        AND (s.at IS NULL OR s.at < COALESCE(td.changedAt, td.updatedAt))
-        AND (td.seenAllAt IS NULL OR td.seenAllAt < COALESCE(td.changedAt, td.updatedAt))
+        AND ((s.at IS NULL AND td.seenAllAt IS NULL) OR (s.follow = 1 AND s.at < COALESCE(td.changedAt, td.updatedAt)))
       GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
     return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
   }
@@ -10729,7 +11120,9 @@ export class Store {
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
     now?: number; retryOf?: string | string[];
     /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
-    restartCause?: RestartCause }): Promise<{ reused: boolean }> {
+    restartCause?: RestartCause;
+    /** With restartCause `failure`: what kind of failure ended the attempt before. */
+    restartFailure?: RestartFailure }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -10796,9 +11189,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause, restartFailure) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now, input.restartCause ?? null));
+          input.fundingSource, 0, now, input.restartCause ?? null, input.restartCause === 'failure' ? input.restartFailure ?? null : null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
@@ -10852,7 +11245,7 @@ export class Store {
       WHERE fundingSource='managed' AND kind IN ('world.active','world.disk','agent.cost')${organizationId ? ' AND organizationId=?' : ''}
         AND startedAt<? AND ((endedAt>startedAt AND endedAt>?) OR (endedAt<=startedAt AND startedAt>=?))`)
       .all(...(organizationId ? [organizationId] : []), to, from, from)) as Array<Record<string, unknown>>;
-    const prices = await this.computePriceChangesByOrganization(organizationId);
+    const { pricing } = await this.creditPricingByOrganization(organizationId);
     const totals = new Map<string, { organizationId: string; provider: string; costMicros: number; chargedMicros: number; seconds: number }>();
     for (const row of rows) {
       const startedAt = Number(row.startedAt), endedAt = Number(row.endedAt), duration = endedAt - startedAt;
@@ -10860,9 +11253,10 @@ export class Store {
       const key = `${row.organizationId}\u0000${row.provider}`;
       const entry = totals.get(key) ?? { organizationId: String(row.organizationId), provider: String(row.provider), costMicros: 0, chargedMicros: 0, seconds: 0 };
       entry.costMicros += Number(row.costMicros) * share;
-      // What tavya charges for it: at the organization's price when it ran.
-      entry.chargedMicros += usageChargeMicros(prices.get(String(row.organizationId)) ?? [],
-        { costMicros: Number(row.costMicros), startedAt, endedAt }, from, to);
+      // What tavya charges for it: computers at the organization's price when
+      // they ran, everything else at cost from the cut-over.
+      entry.chargedMicros += usageChargeMicros(pricing(String(row.organizationId)),
+        { costMicros: Number(row.costMicros), startedAt, endedAt, kind: String(row.kind), provider: String(row.provider) }, from, to);
       if (row.kind === 'world.active') entry.seconds += Number(row.quantity) * share;
       totals.set(key, entry);
     }
@@ -10902,12 +11296,36 @@ export class Store {
    * released as actual usage arrives, and stops counting `COMPUTE_HOLD_SETTLE_MS`
    * after it ends whatever the provider reported. In provider cost micros. */
   async computeHeldCostMicros(organizationId: string, now = Date.now(), exceptId?: string): Promise<number> {
+    return Math.round((await this.heldHolds(organizationId, now, exceptId)).reduce((total, hold) => total + hold.costMicros, 0));
+  }
+
+  /** What the organization's holds reserve now at tavya's prices: a
+   * computer's at its compute multiplier, a lump sum (a generation, a
+   * dictated phrase, a paid tool call: holdSpend) at its provider's
+   * pass-through price, as each will be charged once booked. */
+  async computeHeldChargeMicros(organizationId: string, now = Date.now(), exceptId?: string, pricing?: CreditPricing): Promise<number> {
+    const holds = await this.heldHolds(organizationId, now, exceptId);
+    if (!holds.length) return 0;
+    const prices = pricing ?? await this.creditPricing(organizationId);
+    // Provider cost summed per price, then charged: a computer-only sum charges as it always did.
+    const byMultiplier = new Map<number, number>();
+    for (const hold of holds) {
+      const multiplier = creditMultiplierAt(prices, hold, now);
+      byMultiplier.set(multiplier, (byMultiplier.get(multiplier) ?? 0) + hold.costMicros);
+    }
+    return [...byMultiplier].reduce((total, [multiplier, cost]) => total + computeChargeMicros(Math.round(cost), multiplier), 0);
+  }
+
+  /** The holds still reserving, each with the provider cost it reserves and
+   * the kind of usage it stands in for. */
+  private async heldHolds(organizationId: string, now: number, exceptId?: string): Promise<Array<{ costMicros: number; kind: string; provider: string }>> {
     const holds = (await this.db.prepare(`SELECT * FROM compute_holds WHERE organizationId=?
       AND COALESCE(closedAt, endsAt)>?${exceptId ? ' AND id<>?' : ''}`)
       .all(organizationId, now - COMPUTE_HOLD_SETTLE_MS, ...(exceptId ? [exceptId] : []))) as Array<Record<string, unknown>>;
-    if (!holds.length) return 0;
+    if (!holds.length) return [];
     const booked = (await this.computeBookedUntil(organizationId, [...new Set(holds.map((hold) => String(hold.taskId ?? '')))]));
-    return Math.round(holds.reduce((total, hold) => total + heldCost(hold, booked.get(String(hold.taskId ?? '')), now), 0));
+    return holds.map((hold) => ({ costMicros: heldCost(hold, booked.get(String(hold.taskId ?? '')), now), provider: String(hold.provider),
+      kind: hold.amountMicros != null ? 'agent.cost' : 'world.active' }));
   }
 
   /** When the provider's booked managed usage of each task ends, per kind. */
@@ -10940,14 +11358,15 @@ export class Store {
       if (existing && existing.organizationId !== input.organizationId) throw new Error('compute hold belongs to another organization');
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const multiplier = computeMultiplierAt(pricing.changes, now);
       const startedAt = existing ? Number(existing.startedAt) : now;
       const row = { ...existing, ...input, startedAt, endsAt: now, closedAt: null };
       const booked = (await this.computeBookedUntil(input.organizationId, [input.taskId ?? ''])).get(input.taskId ?? '');
       // What this work has run since its last booked usage is owed whatever happens next.
       const owed = heldCost(row, booked, now);
-      const free = creditMicros - used - computeChargeMicros(held + owed, multiplier);
+      const free = creditMicros - used - held - computeChargeMicros(owed, multiplier);
       const perMs = computeChargeMicros(input.activeMicrosPerHour + input.diskMicrosPerHour, multiplier) / 3_600_000;
       const fits = perMs > 0 ? now + Math.max(0, free) / perMs : Infinity;
       const endsAt = Math.floor(Math.min(input.until, fits));
@@ -10975,9 +11394,10 @@ export class Store {
       (await this.db.lock(`usage:${input.organizationId}`));
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
-      if (creditMicros - used - computeChargeMicros(held + input.amountMicros, multiplier) < 0) return false;
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const charge = computeChargeMicros(input.amountMicros, creditMultiplierAt(pricing, { kind: 'agent.cost', provider: input.provider }, now));
+      if (creditMicros - used - held - charge < 0) return false;
       // A lump hold names no task for computeBookedUntil: a task's machine
       // usage must not release it; only closing it does.
       (await this.db.prepare(`INSERT INTO compute_holds (id, organizationId, taskId, worldId, provider, purpose,
@@ -12789,8 +13209,10 @@ export class Store {
 
   /** A person's push devices are forgotten (web, phone, desktop): a device
    * signed out everywhere receives no more of their notifications. */
-  async deletePushSubscriptionsOf(userId: string): Promise<number> {
-    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
+  async deletePushSubscriptionsOf(userId: string, now = Date.now()): Promise<number> {
+    const rows = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE userId=?').all(userId)) as PushSubscriptionRow[];
+    for (const row of rows) (await this.removePushDevice(row, 'signed out everywhere', now, `user:${userId}`));
+    return rows.length;
   }
 
   /** Every task whose params' JSON contains `text` (a task id, a key), for a
@@ -13663,6 +14085,9 @@ function heldCost(hold: Record<string, unknown>, booked: { active: number; disk:
   const span = (bookedUntil = 0) => Math.max(0, end - Math.max(start, bookedUntil)) / 3_600_000;
   return Number(hold.activeMicrosPerHour) * span(booked?.active) + Number(hold.diskMicrosPerHour) * span(booked?.disk);
 }
+
+/** kv: when pass-through spend began to be charged at cost (Store.passThroughSince). */
+const PASS_THROUGH_SINCE_KEY = 'pricing:pass-through-since';
 
 function monthWindow(now: number): { from: number; to: number } {
   const date = new Date(now);

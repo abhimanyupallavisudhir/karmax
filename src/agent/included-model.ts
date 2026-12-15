@@ -2,9 +2,9 @@
  * tavya's included model (wiki features/included-model): an OpenCode model
  * tavya pays for, so a new organization can run tasks before it connects a
  * login or key of its own. What it uses is charged to the same credit as
- * tavya's computers (the plan's, packs, top-ups and the free trial), at
- * COMPUTE_PRICE_MULTIPLIER (or the organization's own markup) × what the
- * model's provider charged.
+ * tavya's computers (the plan's, packs, top-ups and the free trial), at cost:
+ * what OpenRouter charged × passThroughMultiplier('openrouter') (its purchase
+ * fee and Paddle's), or the organization's own compute multiplier when lower.
  *
  * It runs on OpenRouter. The operator saves an OpenRouter management key; each
  * organization gets its own OpenRouter key from it, whose spending limit
@@ -17,7 +17,7 @@
  */
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
-import { COMPUTE_PRICE_MULTIPLIER, computeChargeMicros } from '../domain/entitlements.js';
+import { computeChargeMicros, creditMultiplierAt } from '../domain/entitlements.js';
 import type { AgentProfile } from '../domain/types.js';
 import { EFFORTS, type Effort } from './effort.js';
 import type { Store } from '../store/db.js';
@@ -224,10 +224,15 @@ async function record(store: Store, organizationId: string): Promise<KeyRecord |
   try { return JSON.parse((await store.kvGet(keyRecord(organizationId))) ?? 'null') ?? undefined; } catch { return undefined; }
 }
 
+/** The multiplier OpenRouter spend on the organization's credit is charged at now. */
+export async function openRouterMultiplier(store: Store, organizationId: string, now = Date.now()): Promise<number> {
+  return creditMultiplierAt(await store.creditPricing(organizationId), { kind: 'agent.cost', provider: 'openrouter' }, now);
+}
+
 /** The most the organization's key may have spent, in USD at OpenRouter's
  * prices: what it spent so far plus what its credit has left (at tavya's
  * prices, `multiplier` × OpenRouter's). */
-function limitFor(usageUsd: number, availableMicros: number, multiplier = COMPUTE_PRICE_MULTIPLIER): number {
+export function limitFor(usageUsd: number, availableMicros: number, multiplier: number): number {
   return Math.floor((usageUsd + Math.max(0, availableMicros) / multiplier / 1e6) * 10_000) / 10_000;
 }
 
@@ -255,7 +260,7 @@ export async function includedModelKey(store: Store, broker: CredentialBroker, o
   if (short && credit.availableMicros != null && credit.availableMicros < short.neededMicros)
     throw await modelRequestUnaffordable(store, organizationId, short.neededMicros, now);
   if (short) await store.kvDelete(shortRecord(organizationId));
-  const multiplier = await store.computePriceMultiplier(organizationId, now);
+  const multiplier = await openRouterMultiplier(store, organizationId, now);
   const available = await keyRoom(store, organizationId, credit.availableMicros, multiplier, now) ?? Number.MAX_SAFE_INTEGER;
   let existing = await record(store, organizationId);
   if (existing && !(await broker.hasHandle(keyHandle(organizationId)))) existing = undefined;
@@ -292,8 +297,17 @@ async function bookUsage(store: Store, organizationId: string, usageUsd: number,
 }
 
 /** Read what the organization's key has spent and book what is new, to
- * `task` when a turn on it just ended; with no credit left, close the key's
- * limit at what it has spent. Returns the micros booked. */
+ * `task` when a turn on it just ended; then lower the key's limit to what the
+ * credit has left whenever that fell (closing it at what it has spent once
+ * none is left). Returns the micros booked.
+ *
+ * Why lower and not only close (task #1484, from #1488's production replay):
+ * OpenRouter holds a key to its limit (over 11 closed keys, past it by at most
+ * $0.0001), and no booking ever left the credit below zero — but a limit set
+ * at a turn's start stayed while the credit fell for other reasons (computers
+ * on the same credit; credit taken back, as org-J's seven monthly packs were
+ * after they were spent: all of its $24.73 past the credit). At cost there is
+ * no margin to absorb that, so each sweep brings the limit down with it. */
 export async function syncIncludedModelUsage(store: Store, broker: CredentialBroker, organizationId: string,
   task?: { taskId: string; projectId?: string }, now = Date.now()): Promise<number> {
   const existing = await record(store, organizationId);
@@ -301,10 +315,10 @@ export async function syncIncludedModelUsage(store: Store, broker: CredentialBro
   const current = (await openRouter(broker, 'GET', `/keys/${existing.hash}`))?.data ?? {};
   const usageUsd = Number(current.usage) || 0;
   const booked = await bookUsage(store, organizationId, usageUsd, now, task);
-  const available = await keyRoom(store, organizationId, (await computeCredit(store, organizationId, now)).availableMicros,
-    await store.computePriceMultiplier(organizationId, now), now);
-  if (available != null && available <= 0 && existing.limitUsd !== limitFor(usageUsd, 0)) {
-    const limitUsd = limitFor(usageUsd, 0);
+  const multiplier = await openRouterMultiplier(store, organizationId, now);
+  const available = await keyRoom(store, organizationId, (await computeCredit(store, organizationId, now)).availableMicros, multiplier, now);
+  const limitUsd = available == null ? undefined : limitFor(usageUsd, available, multiplier);
+  if (limitUsd !== undefined && (existing.limitUsd === undefined || limitUsd < existing.limitUsd)) {
     await openRouter(broker, 'PATCH', `/keys/${existing.hash}`, { limit: limitUsd });
     await store.kvSet(keyRecord(organizationId), JSON.stringify({ ...existing, limitUsd } satisfies KeyRecord));
   }

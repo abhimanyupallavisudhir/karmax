@@ -12,6 +12,7 @@ import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
+import { relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
@@ -50,6 +51,7 @@ import {
   SIG_CANCEL_ACCOUNT,
   SIG_PRIORITIZE,
   SIG_REORDER,
+  QRY_QUEUE,
   SIG_SET_AGENT_CAPACITY,
   QRY_AGENT_QUEUE,
   QRY_ACCOUNT_TASK_LEASES,
@@ -63,7 +65,8 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
+import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
@@ -162,7 +165,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
-import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -434,25 +437,26 @@ function calledAgentFields(params: Record<string, unknown>): ValueMap {
 }
 
 /**
- * Reject a queue reorder aimed at a domain this task does not hold — reorders
- * signal-with-start the domain's coordinator, so an unchecked domain lets any
- * task create and poke a coordinator for any string.
- *
- * A multi-repo task takes ONE merge slot PER REPO, so the check has to be
- * against the whole set. Views published before software-dev@1.9.0 / merge-only
- * @1.5.0 carry only `mergeDomain` — the *first* domain — so for those the set
- * is derived from the task's world and target exactly as the workflow derives
- * it (mergeQueueDomains), plus the recorded singular. A task with neither has
- * never queued and holds no domain.
+ * The merge-queue domains a task's view says it may be queued in: where to
+ * look when a reorder names no domain, or names one the task is not in. Only a
+ * hint — the coordinators are the fact (`KarmaxApi.mergeQueueSlot`). A view
+ * names them in several ways, by version: `mergeDomains` (every slot held,
+ * software-dev >= 1.10; under a GitHub fallback landing only those already
+ * granted, none while the task waits), `mergeDomain` (the first), the world's
+ * repositories with the target (mergeQueueDomains, as the workflow derives
+ * them), and a GitHub landing's participants (`github:<slug>:<target>`).
  */
-function assertInMergeDomain(task: TaskRecord, domain: string): void {
+function mergeQueueCandidates(task: TaskRecord): string[] {
   const view = task.lastView;
-  const state = view?.state as { mergeDomain?: unknown; mergeDomains?: unknown } | undefined;
-  const held = Array.isArray(state?.mergeDomains) ? (state!.mergeDomains as string[]) : [
-    ...(typeof state?.mergeDomain === 'string' ? [state.mergeDomain] : []),
-    ...(view?.targetBranch ? mergeQueueDomains(view.world, view.targetBranch, task.projectId) : []),
-  ];
-  if (!held.includes(domain)) throw new Error('task is not in that merge queue domain');
+  const state = view?.state as { mergeDomain?: unknown; mergeDomains?: unknown; recoveryWorld?: WorldHandleRef } | undefined;
+  const world = view?.world ?? state?.recoveryWorld;
+  const target = view?.targetBranch ?? world?.target;
+  return [...new Set([
+    ...(Array.isArray(state?.mergeDomains) ? state.mergeDomains : []),
+    state?.mergeDomain,
+    ...Object.values(view?.landing?.participants ?? {}).map((participant) => participant?.domain),
+    ...(target && world ? mergeQueueDomains(world, target, task.projectId) : []),
+  ].filter((domain): domain is string => typeof domain === 'string' && domain.length > 0))];
 }
 
 
@@ -5419,6 +5423,10 @@ export class KarmaxApi {
         const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
         const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
         const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
+        // Turning it on is done on that computer: nothing to click, only Ignore.
+        if (raw.request.want === 'online') return { mayDecide: decider === 'owner',
+          ...(decider === 'owner' ? {} : { waitingOn: (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner' }),
+          ...(decider === 'owner' ? { dismissRoute: { method: 'POST' as const, path: `${route}/deny`, body: { dismiss: true } } } : {}) };
         const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `${route}/deny`, body: { dismiss: true } },
@@ -5629,6 +5637,8 @@ export class KarmaxApi {
         const withdrawn = await withdrawRelayRequest(this.deps.store, requestId, by, reason);
         if (withdrawn) await emit({ taskId, type: 'relay.approval-resolved', ts: Date.now(),
           payload: { requestId, ownerUserId: withdrawn.owner, action: 'withdraw', by, reason } });
+        // A wait on it (software-dev RELAY_ONLINE_WAIT) checks again.
+        if (withdrawn?.want === 'online') await this.connectionsChanged(taskId).catch(() => undefined);
         break;
       }
       default:
@@ -7638,18 +7648,37 @@ export class KarmaxApi {
     args = { ...args, audience: canonicalSelectors(args.audience) };
     // A form nobody would be shown is refused here, saying why (wiki features/message-forms).
     assertMessageForms(String(args.message ?? ''));
-    // The question it replaces: checked first, closed once this one is asked (as of now, so it points at this one).
-    const replacing = args.replaces ? Date.now() : undefined;
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { check: true });
-    const asked = await this.escalateToHumanAsked(token, caller, args);
-    if (args.replaces) await this.withdrawAsk(token, args.replaces, { replaced: true }, { at: replacing });
-    return asked;
+    // The question it replaces: checked first, closed (as of now, so it points at this one)
+    // once this one is valid, before the escalation stops the asking agent's turn and its
+    // token with it: nothing after asking may still need it (#1494: #1456's `replaces` at
+    // 20:39 was never recorded).
+    // A replaced question stays open until the one replacing it is asked (conversationAsks).
+    // A reworded copy is the same ask to the person's devices: it keeps the one it replaces' ring key.
+    const replaces = args.replaces;
+    if (replaces) await this.withdrawAsk(token, replaces, { replaced: true }, { check: true });
+    const ringAsk = replaces ? await this.replacedAskRingKey(caller, replaces) : undefined;
+    return this.escalateToHumanAsked(token, caller, { ...args, ...(ringAsk ? { ringAsk } : {}),
+      ...(replaces ? { beforeAsking: async () => { await this.withdrawAsk(token, replaces, { replaced: true }, { at: Date.now() }); } } : {}) });
+  }
+
+  /** The ring key (askRingKey) of the question an escalation replaces: its own escalation's, else its words'. */
+  private async replacedAskRingKey(caller: ScopedToken, itemId: string): Promise<string | undefined> {
+    const taskId = caller.taskId !== '*' ? caller.taskId : undefined;
+    const messageId = /^(?:form|question):(.+?)(?::\d+)?$/.exec(itemId)?.[1];
+    if (!taskId || !messageId) return undefined;
+    const view = await this.deps.store.taskSnapshotAsync(taskId).catch(() => undefined);
+    const text = view?.messages?.find((message) => message.id === messageId)?.text;
+    if (typeof text !== 'string') return undefined;
+    const escalation = (await this.deps.store.eventsOfType(taskId, 'task.escalated')).findLast((event) => event.payload?.detail === text);
+    return typeof escalation?.payload?.ask === 'string' && escalation.payload.ask ? escalation.payload.ask : askRingKey(text);
   }
 
   private async escalateToHumanAsked(
     token: string,
     caller: ScopedToken,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; ringAsk?: string;
+      /** Run once the ask is valid, before anything stops the asking turn (and its token). */
+      beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
     const taskId = args.taskId ?? (caller.taskId !== '*' ? caller.taskId : undefined);
     if (!taskId) throw new Error('taskId is required for a non-task caller');
@@ -7663,8 +7692,8 @@ export class KarmaxApi {
       const audience = args.audience;
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
         ...(args.urgency ? { urgency: args.urgency } : {}) });
-      return { ...(task.lastView as TaskView), asked: posted.notified,
-        note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.` } as TaskView;
+      return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
+        note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
     // A task agent escalates its own task's requests, and those its sub-tasks
     // routed to it (it is their default audience).
@@ -7709,6 +7738,7 @@ export class KarmaxApi {
     const detail = String(args.message ?? '').trim();
     if (!detail) throw new Error('message is required');
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
+    await args.beforeAsking?.();
 
     let held: TaskView;
     if (!redirect && passing?.count) {
@@ -7744,10 +7774,18 @@ export class KarmaxApi {
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated) },
+        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
+    const people = audience.filter((selector) => !selector.startsWith('avatar:'));
+    const reach = people.length ? await this.alertReaches(task, people, event.payload.urgency) : undefined;
+    if (reach) held = { ...held, reached: reach.reached, ...(reach.note ? { note: reach.note } : {}) } as TaskView;
+    // The asking agent's turn stopped inside this call, so it never reads this result:
+    // what reached whom is told on its next turn (runAgentTurn's reach notice).
+    if (reach?.reached.length && caller.taskId === taskId)
+      await this.deps.store.kvSet(askReachNoticeKey(taskId, caller.participant ?? caller.role ?? MAIN_AGENT),
+        askReachNotice(event.ts, reach.reached, reach.note)).catch(() => undefined);
     // After the escalation, so its approvals are the people's ask (one actionable row per task).
     if (passing?.count) await this.passOnSubTaskAsks(token, task, passing, audience, { taskId: caller.taskId, note: detail, at: Date.now() });
     if (task.parentTaskId && caller.taskId === taskId) await this.noteInParent(task, audience, detail);
@@ -8164,7 +8202,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * when it asks before their tasks use it, or another member's visible one.
    * The ask goes to its owner alone (and their Authorizer, when they let it decide).
    */
-  async requestRelay(taskId: string, args: { owner?: string; why?: string }): Promise<{ status: 'allowed' | 'pending'; requestId?: string; message: string }> {
+  async requestRelay(taskId: string, args: { owner?: string; why?: string; online?: (userId: string) => boolean }):
+    Promise<{ status: 'allowed' | 'pending'; requestId?: string; message: string; online?: boolean }> {
     const store = this.deps.store;
     const task = await store.getTask(taskId);
     if (!task) throw new NotFoundError(`task ${taskId} not found`);
@@ -8180,8 +8219,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const { sharing } = await relaySettings(store, owner);
     if (!sharingShows(sharing, owner, person)) throw new NotFoundError(`${ownerName ? possessive(ownerName) : 'That'} relay is not one this task can ask for`);
     const granted = (await relayGrant(store, taskId))?.owner === owner;
-    if (granted || sharingAllows(sharing, owner, person, 'use'))
-      return { status: 'allowed', message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task.` };
+    if (granted || sharingAllows(sharing, owner, person, 'use')) {
+      const online = args.online?.(owner) ?? true;
+      if (online) return { status: 'allowed', online, message: `${ownerName ? possessive(ownerName) : 'The'} computer already serves this task, and is online.` };
+      // Allowed but offline: ask its owner to turn it on (wiki features/browsing-relay § Asking for it). It ticks itself when it comes online.
+      return this.askRelayOnline(taskId, { task, organizationId, owner, person, ownerName, why: args.why });
+    }
     const { request, created } = await openRelayRequest(store, { taskId, projectId: task.projectId, organizationId, owner, requester: person,
       ...(args.why ? { why: args.why } : {}) });
     if (created) {
@@ -8207,6 +8250,48 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
       message: `Asked ${owner === person ? 'the task’s person' : ownerName ?? 'its owner'} to let this task browse through their computer; it starts once they allow it.` };
   }
 
+  /** A "Turn on browsing through your computer" step for the relay's owner: theirs alone to do, it ticks itself when the relay comes online. */
+  private async askRelayOnline(taskId: string, args: { task: TaskRecord; organizationId: string; owner: string; person: string; ownerName?: string; why?: string }):
+    Promise<{ status: 'pending'; requestId: string; message: string; online: false }> {
+    const store = this.deps.store;
+    const { request, created } = await openRelayRequest(store, { taskId, projectId: args.task.projectId, organizationId: args.organizationId,
+      owner: args.owner, requester: args.person, want: 'online', ...(args.why ? { why: args.why } : {}) });
+    if (created) {
+      const ask = relayOnlineTitle(args.owner === args.person ? undefined : args.ownerName);
+      const event = { taskId, type: 'relay.approval-requested', ts: Date.now(),
+        payload: { requestId: request.id, ownerUserId: args.owner, audience: [`user:${args.owner}`], ask, want: 'online' } };
+      const seq = await store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+    }
+    const whose = args.owner === args.person ? 'the task’s person' : args.ownerName ?? 'its owner';
+    return { status: 'pending', requestId: request.id, online: false,
+      message: `${args.owner === args.person ? 'Their' : `${args.ownerName ? possessive(args.ownerName) : 'That'}`} computer is offline. Asked ${whose} to turn it on: `
+        + 'the step ticks itself and this task resumes by itself the moment it is online. End your turn now (or pause with minutes to give up after a while); do not ask again in a message.' };
+  }
+
+  /** The relay's owner turned it on: the ask's event (its inbox item goes, open pages re-read). */
+  async relayAskSettled(request: RelayRequest): Promise<void> {
+    const event = { taskId: request.taskId, type: 'relay.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, ownerUserId: request.owner, action: 'online', by: `user:${request.owner}` } };
+    const seq = await this.deps.store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+  }
+
+  /**
+   * What the browsing relay tells a task's agent (its relay dropped, moved or
+   * is back; wiki features/browsing-relay § Telling agents): mid-turn, at once;
+   * `wake` (it waits on the relay), now, waking it in Do; otherwise a note on
+   * its next turn, never a wake of its own.
+   */
+  async relayNotice(taskId: string, text: string, opts: { wake: boolean }): Promise<void> {
+    const task = await this.deps.store.getTask(taskId);
+    const view = task?.lastView;
+    if (!task || ['done', 'cancelled', 'failed'].includes(view?.status ?? '')) return;
+    const working = view?.stage === 'do' && view.agentTurn?.state === 'running';
+    if ((working || (opts.wake && view?.stage === 'do')) && (await this.resumeAfterCredentialDecision(taskId, text)).resumed) return;
+    await this.todos.addAskNotice(taskId, text);
+  }
+
   /** The owner's (or their Authorizer's) answer to a relay request: this task, always this person's tasks, no, or Ignore. */
   async decideRelayRequest(caller: ScopedToken, id: string, action: 'task' | 'always' | 'deny' | 'dismiss', reason?: unknown): Promise<RelayRequest> {
     const store = this.deps.store;
@@ -8217,6 +8302,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (decider !== 'owner' && !(decider === 'avatar' && sharing.decides === 'avatar' && action !== 'dismiss'))
       throw new CapabilityError(await ownerOnlyText(store, request.owner, 'computer', 'browsing through'));
     if (request.status !== 'pending') return request;
+    if (request.want === 'online' && action !== 'dismiss')
+      throw new ValidationError('This step ticks itself when your computer’s relay comes online: turn it on in the tavya app, or run `tavya relay`.');
     const by = decidingPrincipal(caller);
     const next = await resolveRelayRequest(store, request, action, by);
     // The Authorizer called in for it: what it decided, and its one sentence, on the card (avatar-decisions.ts).
@@ -8227,6 +8314,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const event = { taskId: request.taskId, type, ts: Date.now(), payload: { requestId: id, ownerUserId: request.owner, action, by } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
+    if (request.want === 'online') {
+      // Put aside: a task waiting on it resumes its agent (never slides to Review); otherwise the agent reads it next turn.
+      const who = (await store.userDisplayName(request.owner)) ?? 'The person';
+      await this.relayNotice(request.taskId, `${who} put aside "${relayOnlineTitle()}" without turning it on. Carry on without their computer, or ask again later if you still need it.`, { wake: true });
+      await this.connectionsChanged(request.taskId).catch(() => undefined);
+    }
     return next;
   }
 
@@ -10546,7 +10639,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async taskTiming(token: string, taskId: string) {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'list_events', { projectId: task?.projectId, taskId }));
-    if (!(await timingEnabled(this.deps.store))) throw new Error('Timing is disabled for this installation');
+    if (!(await timingEnabled(this.deps.store))) throw new FeatureOffError('Timing is off for this installation');
     return timingReport((await this.deps.store.eventsOfType(taskId, 'timing')).map(e => e.payload as unknown as import('../timing/index.js').TimingRow));
   }
 
@@ -10839,10 +10932,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   /** Evaluate one query across already-authorized projects — an organization's,
    *  or every organization's: one sort and grouping over all of them, then a
-   *  page of the result. */
+   *  page of the result. `everywhere` (the Inbox, GET /api/search) is about the
+   *  person, not an organization: no CEO leads it or is for them by itself, so
+   *  someone who can reach many organizations sees only what asks them. */
   async searchAuthorizedOrganization(projects: Project[], query: string | TaskQuery, principalId: string,
-    page: { limit?: number; offset?: number } = {}, now = Date.now()) {
-    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, 'organization');
+    page: { limit?: number; offset?: number } = {}, now = Date.now(), options: { everywhere?: boolean } = {}) {
+    const { result, tags } = await this.evaluateProjects(projects, query, principalId, now, options.everywhere ? 'none' : 'organization');
     return {
       ...pageOfResult(result, page),
       projects: projects.map((project) => ({ id: project.id, name: project.name, slug: slugify(project.name), organizationId: project.organizationId ?? 'org_personal' })),
@@ -10858,10 +10953,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * explicit; every other query uses the compact projection.
    */
   /** `ceos`: which CEOs lead the list and are always in For me — each
-   *  project's own (`project`), or only the organization's (`organization`, so
-   *  an organization's lists are not one CEO per project). */
+   *  project's own (`project`), only the organization's (`organization`, so
+   *  an organization's lists are not one CEO per project), or none (`none`: the
+   *  Inbox, where a CEO is listed only when it asks the person something). */
   private async evaluateProjects(projects: Project[], query: string | TaskQuery, principalId: string, now: number,
-    ceos: 'project' | 'organization'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
+    ceos: 'project' | 'organization' | 'none'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
     const q: TaskQuery = typeof query === 'string' ? parseQuery(query) : query ?? {};
     const needsConversation = q.filters?.some((clause) =>
       clause.field === 'conversation' || clause.field === 'says') ?? false;
@@ -10910,7 +11006,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
     }
-    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || project.coordinator)
+    ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || (ceos === 'organization' && project.coordinator))
       .map((project) => this.deps.store.kvGet(CEO_KEY(project.id))))).filter((id): id is string => !!id && !id.startsWith('creating:')));
     const candidates = attentionCandidates(q, ctx);
     // A CEO is for everyone: read it even when nothing in it waits on them.
@@ -11422,7 +11518,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
     onBehalfOf?: string;
-  }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink }> {
+  }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink; reached?: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'message_agent', { projectId: task.projectId, taskId }));
@@ -11522,14 +11618,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (avatars.length) await this.dispatchAvatarResponders(token, task, avatars, text, speakerKey ?? MAIN_AGENT);
     // Speaking in a task answers whatever mentioned you there.
     if (userId) (await this.deps.store.dischargeMentions(taskId, userId));
-    return { ...(message ? { message } : {}), notified: people };
+    const reach = humans.length ? await this.alertReaches(task, humans, normalizeUrgency(input.urgency, DEFAULT_URGENCY.mentioned)) : undefined;
+    return { ...(message ? { message } : {}), notified: people, ...reach };
+  }
+
+  /** Who an ask reaches, and through what: one line per person ("Ada: push to
+   * 2 devices", "…nothing can alert them…"), and a note when nobody can be
+   * interrupted (wiki features/push-and-voice § Who an ask can alert). */
+  private async alertReaches(task: TaskRecord, selectors: string[], urgency: Urgency): Promise<{ reached: string[]; note?: string }> {
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId;
+    if (!organizationId) return { reached: [] };
+    const users = (await this.deps.store.humanAudience(task.id, selectors));
+    const reaches = await Promise.all(users.map((user) => this.deps.store.alertReach(user, organizationId, urgency, task.id)));
+    const note = unreachableNote(reaches);
+    return { reached: reaches.map(reachLine), ...(note ? { note } : {}) };
   }
 
   /** `notify`: a task's agent tells or calls people and agents without ending
    * its turn — people are notified now, agents are called when it ends.
    * `agents` calls new agents in (each the next `agent-N`, called after `to`);
    * the returned message's `to` names the keys they were given. */
-  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[] }> {
+  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
     const caller = (await this.require(token, 'notify'));
     if (!caller.taskId || caller.taskId === '*') throw new ValidationError('notify is for a task agent; use POST /api/tasks/:id/messages');
     assertMessageForms(String(args.message ?? ''));
@@ -11572,6 +11681,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   async messageAgent(token: string, taskId: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(noTaskMessage(taskId));
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
@@ -11894,7 +12004,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
     // collaboration) carry payloads whose absence wedges the receiver.
-    if (!scopedTask) throw new NotFoundError(`no task ${taskId}`);
+    if (!scopedTask) throw new NotFoundError(noTaskMessage(taskId));
     if (!PUBLIC_TASK_SIGNALS.has(signal)
       && !scopedTask.lastView?.actions?.some((action) => action.kind === 'signal' && action.name === signal))
       throw new ValidationError(`signal "${signal}" cannot be sent to a task`);
@@ -12305,6 +12415,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       (await this.writePending(task.id, [...queue, { message, role: conversation, by: caller.principal, ...authority }]));
       return { queued: { ...message, queued: true as const } };
     });
+    // A person's reply to a Status item (its quote at the head): they follow
+    // that item from now on (wiki features/task-status § Seen). Their message
+    // matters more than the mark: a failure to record it never refuses it.
+    const replier = speakingUser(caller);
+    if (replier) await this.todos.followReply(task.id, replier, message.text, message.ts).catch(() => undefined);
     if ('send' in decided) return this.dispatchFollowUp(decided.send, role, message, receivedAt);
     // It may have become ready while this was written.
     void this.flushPendingMessages(task.id);
@@ -13192,38 +13307,71 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }
   }
 
-  async reorderQueue(token: string, domain: string, taskId: string): Promise<void> {
+  /** Move a waiting task to the front of a merge queue. `domain` may be left
+   * out: it is then the one queue the task waits in. */
+  async reorderQueue(token: string, domain: string | undefined, taskId: string): Promise<void> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'reorder_queue', { projectId: task.projectId, taskId }));
-    assertInMergeDomain(task, domain);
-    await this.deps.client.workflow.signalWithStart(MERGE_QUEUE_WORKFLOW, {
-      workflowId: mergeQueueId(domain),
-      taskQueue: this.deps.taskQueue,
-      args: [{ domain }],
-      signal: SIG_PRIORITIZE,
-      signalArgs: [{ taskId }],
-    });
+    const slot = await this.mergeQueueSlot(task, domain);
+    if (!slot.waiting) return; // it holds the slot: already first
+    await this.deps.client.workflow.getHandle(mergeQueueId(slot.domain)).signal(SIG_PRIORITIZE, { taskId });
   }
 
   /**
    * Reposition a queued task (drag-and-drop / move-to-bottom): place `taskId`
    * immediately before `beforeTaskId`, or at the end when no anchor is given.
    */
-  async moveQueueItem(token: string, domain: string, taskId: string, beforeTaskId?: string): Promise<void> {
+  async moveQueueItem(token: string, domain: string | undefined, taskId: string, beforeTaskId?: string): Promise<void> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'reorder_queue', { projectId: task.projectId, taskId }));
-    assertInMergeDomain(task, domain);
     if (beforeTaskId && (await this.deps.store.getTask(beforeTaskId))?.projectId !== task.projectId)
-      throw new Error('cannot reorder across project authorization boundaries');
-    await this.deps.client.workflow.signalWithStart(MERGE_QUEUE_WORKFLOW, {
-      workflowId: mergeQueueId(domain),
-      taskQueue: this.deps.taskQueue,
-      args: [{ domain }],
-      signal: SIG_REORDER,
-      signalArgs: [{ taskId, beforeTaskId }],
-    });
+      throw new CapabilityError('cannot reorder across project authorization boundaries');
+    const slot = await this.mergeQueueSlot(task, domain);
+    if (!slot.waiting) return; // the merging task keeps its slot
+    await this.deps.client.workflow.getHandle(mergeQueueId(slot.domain)).signal(SIG_REORDER, { taskId, beforeTaskId });
+  }
+
+  /**
+   * Where `task` is in a merge queue, asked of the queue's coordinator — the
+   * one fact; a task view lags it and, under a GitHub fallback landing, lists
+   * no domain while the task waits (tavya-error 74182cbb9ce13d59). Never starts
+   * a coordinator, so a reorder cannot create one for an arbitrary string
+   * (PL-5). A domain the task is not in is the caller's mistake: a 409 naming
+   * the queues it does wait in. With no domain, the one it waits in.
+   */
+  private async mergeQueueSlot(task: TaskRecord, domain: string | undefined): Promise<{ domain: string; waiting: boolean }> {
+    const membership = async (candidate: string): Promise<'waiting' | 'merging' | undefined> => {
+      let view: { queue?: unknown; current?: unknown };
+      try {
+        view = (await this.deps.client.workflow.getHandle(mergeQueueId(candidate)).query(QRY_QUEUE)) as typeof view;
+      } catch (error) {
+        if (error instanceof WorkflowNotFoundError) return undefined;
+        throw error;
+      }
+      if (view?.current === task.id) return 'merging';
+      return Array.isArray(view?.queue) && view.queue.includes(task.id) ? 'waiting' : undefined;
+    };
+    if (domain) {
+      const found = await membership(domain);
+      if (found) return { domain, waiting: found === 'waiting' };
+    }
+    // Only to name where the task is: a candidate whose coordinator cannot answer is skipped.
+    const named = (await Promise.all(mergeQueueCandidates(task).filter((candidate) => candidate !== domain)
+      .map(async (candidate) => ({ candidate, found: await membership(candidate).catch(() => undefined) }))))
+      .filter((entry) => entry.found);
+    const list = (entries: typeof named) => entries.map((entry) => `"${entry.candidate}"`).join(', ');
+    if (!domain) {
+      const waiting = named.filter((entry) => entry.found === 'waiting');
+      if (waiting.length === 1) return { domain: waiting[0]!.candidate, waiting: true };
+      if (waiting.length > 1)
+        throw new ValidationError(`task ${task.id} waits in several merge queues (${list(waiting)}): name one as domain`);
+      if (named.length) return { domain: named[0]!.candidate, waiting: false }; // merging: already first
+    }
+    throw new ConflictError(domain
+      ? `task ${task.id} is not in merge queue "${domain}"; ${named.length ? `it is in ${list(named)}` : 'it is not waiting in any merge queue'}`
+      : `task ${task.id} is not waiting in any merge queue`);
   }
 
   async queueView(token: string, domain: string, projectId?: string): Promise<{ queue: string[]; current?: string }> {
@@ -14156,7 +14304,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     args: { projectId: string; title: string; repo: string; branch: string; target: string },
   ): Promise<TaskRecord> {
     const caller = (await this.require(token, 'edit_workflow', { projectId: args.projectId }));
-    if (this.deps.hosted) throw new CapabilityError('Workflow code editing is disabled in hosted deployments; built-ins change only with a platform release');
+    if (this.deps.hosted) throw new FeatureOffError('Workflow code editing is disabled in hosted deployments; built-ins change only with a platform release');
     const project = (await this.deps.store.getProject(args.projectId));
     if (!project) throw new NotFoundError(`no project ${args.projectId}`);
     const mergeOnly = MANIFESTS.find((m) => m.name === 'merge-only');
@@ -14285,8 +14433,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    */
   async installWorkflow(token: string, args: { url: string; ref?: string; name?: string }, organizationId = 'org_personal'): Promise<{ name: string; version: string }> {
     (await this.require(token, 'install_workflow', { organizationId }));
-    if (this.deps.hosted) throw new CapabilityError('External workflow code is disabled in hosted deployments');
-    if (!this.deps.workflows) throw new Error('workflow installation is not enabled on this server');
+    if (this.deps.hosted) throw new FeatureOffError('External workflow code is disabled in hosted deployments');
+    if (!this.deps.workflows) throw new FeatureOffError('workflow installation is not enabled on this server');
     return this.deps.workflows.install(args, organizationId);
   }
 }
@@ -14477,4 +14625,11 @@ function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
 /** The saved copies an item's attachments name (wiki features/task-status § Attachments). */
 function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): string[] {
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
+}
+
+/** "no task X", and for a #number what to pass instead (#1494: "2" meant the CEO, #2 of another project). */
+export function noTaskMessage(taskId: string): string {
+  return /^#?\d+$/.test(String(taskId).trim())
+    ? `no task ${taskId}: task_id takes a task's id (task_…), not its #number. find_task(project_id, number) gives the id (for a task in another project, pass that project's id)`
+    : `no task ${taskId}`;
 }

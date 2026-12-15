@@ -72,6 +72,8 @@ const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
 /** A turn stopped because its model made no progress asks its creator, and
  * Retry or a message continues it (agent/no-progress.ts); it failed the task before. */
 const NO_PROGRESS_ASKS = 'just-do-no-progress-asks-v1';
+/** A turn that leaves a step to turn on a person's browsing relay open waits for it to come online (software-dev's RELAY_ONLINE_WAIT). */
+const RELAY_ONLINE_WAIT = 'relay-online-wait-v1';
 // Bounded-retry coordinator proxy. Temporal's default is `maximumAttempts: 0` =
 // UNLIMITED, so a deterministically failing requestAgentSlot / leaseAccount would
 // retry every ~100 s forever and freeze the task with no path to a human. Retry
@@ -571,6 +573,20 @@ async function justDoImpl(
         const epoch = checkedEpoch;
         if (patched('service-connections-signal-wait-v1')) await condition(() => cancelled || msgs.length > seen || connectionEpoch !== epoch);
         else await condition(() => cancelled || msgs.length > seen, '30 seconds');
+        checkedEpoch = connectionEpoch;
+      }
+      if (cancelled) break;
+      if (msgs.length > seen) { status = 'active'; waitingFor = undefined; continue; }
+    }
+    // Turning on a person's browsing relay: only they can (wiki features/browsing-relay).
+    if (patched(RELAY_ONLINE_WAIT)) {
+      let checkedEpoch = connectionEpoch;
+      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && msgs.length === seen; ask = await core.pendingRelayAsk(taskId)) {
+        status = 'waiting';
+        waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
+        await publish();
+        const epoch = checkedEpoch;
+        await condition(() => cancelled || msgs.length > seen || connectionEpoch !== epoch);
         checkedEpoch = connectionEpoch;
       }
       if (cancelled) break;

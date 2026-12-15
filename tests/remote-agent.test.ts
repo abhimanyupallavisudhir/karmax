@@ -298,7 +298,7 @@ describe('remote subscription agents', () => {
       fs.mkdirSync(stubs); fs.mkdirSync(home, { recursive: true });
       const count = path.join(root, 'installs');
       const cli = { broken: 'echo "Error: claude native binary not installed." >&2; exit 1',
-        working: 'case "$1" in --version) echo "2.1.332 (Claude Code)" ;; *) echo "agent args=$*" ;; esac' };
+        working: 'case "$1" in --version) echo "2.1.347 (Claude Code)" ;; *) echo "agent args=$*" ;; esac' };
       fs.writeFileSync(path.join(stubs, 'npx'), [
         '#!/bin/sh',
         `n=$(( $(cat ${count} 2>/dev/null || echo 0) + 1 )); echo $n > ${count}`,
@@ -360,7 +360,7 @@ describe('remote subscription agents', () => {
           write: async () => {}, resize: async () => {}, close: async () => {} });
         world.exec = async () => ({ code: 0, stdout: '', stderr: '' });
         const child = new RemoteSpawnedProcess(world, 'command', '/workspace', {}, undefined, '/home/agent-stderr.log',
-          undefined, undefined, '@anthropic-ai/claude-code@2.1.332');
+          undefined, undefined, '@anthropic-ai/claude-code@2.1.347');
         const exited = new Promise((resolve) => child.once('exit', resolve));
         await Promise.resolve();
         exit(code);
@@ -369,7 +369,7 @@ describe('remote subscription agents', () => {
       };
       const unavailable = await ending(REMOTE_CLI_UNAVAILABLE);
       expect(unavailable).toBeInstanceOf(RemoteAgentCliUnavailable);
-      expect(unavailable?.message).toBe('Could not start @anthropic-ai/claude-code@2.1.332 in the sandbox: it did not run after 3 fresh installs '
+      expect(unavailable?.message).toBe('Could not start @anthropic-ai/claude-code@2.1.347 in the sandbox: it did not run after 3 fresh installs '
         + '(npm skips a native binary it fails to download). Retry installs it again.');
       expect(await ending(1)).toBeUndefined();
     });
@@ -655,6 +655,33 @@ describe('remote subscription agents', () => {
       },
     });
     expect(world.files.get('.karmax-injection/agent/chrome-cdp-launcher.mjs')?.toString()).toContain('--remote-debugging-port');
+  });
+
+  // #1456: the agent's own Chrome in a job held the browser's port. The
+  // launcher's preflight names that before the agent starts, so the turn goes
+  // on without the browser at once (not as a failure retried), saying why.
+  it('leaves out a browser its launcher\'s preflight says cannot start, with the reason', async () => {
+    localHome = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-remote-browser-blocked-'));
+    fs.writeFileSync(path.join(localHome, '.claude.json'), JSON.stringify({ mcpServers: {
+      'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] },
+    } }));
+    const world = fakeWorld(false, true);
+    const exec = world.exec.bind(world);
+    const preflights: Array<{ command: string; env?: Record<string, string> }> = [];
+    world.exec = async (command, args, options) => {
+      if (!options?.env?.KARMAX_CDP_PREFLIGHT) return exec(command, args, options);
+      preflights.push({ command: [command, ...args].join(' '), env: options.env });
+      return { code: 0, stderr: '', stdout: `${JSON.stringify({ blocked: { reason: 'port',
+        message: 'port 19222, which your browser tools\' browser uses, is held by your job job-18f48038 (chrome, pid 46128): stop it (stop_job) or start your own browser on another port' } })}\n` };
+    };
+    const seeded = await seedRemoteAgentHome(world, 'claude', localHome);
+    expect(seeded.browserMcp).toBeUndefined();
+    expect(seeded.unavailableTools).toEqual(['chrome-devtools']);
+    expect(seeded.unavailableReasons?.['chrome-devtools']).toContain('held by your job job-18f48038');
+    // The very launcher the agent would run, with its environment.
+    expect(preflights).toEqual([{ command: `${seeded.runtimeBin}/node /workspace/.karmax-injection/agent/chrome-cdp-launcher.mjs`,
+      env: expect.objectContaining({ KARMAX_CDP_PORT: '19222', KARMAX_CDP_KEEP_ALIVE: '1',
+        KARMAX_CDP_USER_DATA_DIR: '/workspace/.karmax-injection/agent/browser-profile', KARMAX_CDP_PREFLIGHT: '1' }) }]);
   });
 
   // A person signs into a site for the agent through a desktop world's noVNC

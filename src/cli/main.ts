@@ -125,7 +125,7 @@ const OPTIONS = {
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
   info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
-  'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
+  'allow-lan': { type: 'string', multiple: true }, install: { type: 'boolean' }, uninstall: { type: 'boolean' }, service: { type: 'boolean' }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -174,7 +174,8 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
-    case 'relay': return relay(await api(), args, out, flags);
+    // Installing signs the service in on its own: the person's sign-in is not needed for it.
+    case 'relay': return relay(flags.install || flags.uninstall ? plainApi() : await api(), args, out, flags);
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,

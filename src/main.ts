@@ -56,7 +56,7 @@ import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-rest
 import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconciler.js';
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
-import type { KarmaxEvent } from './domain/types.js';
+import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
 const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
@@ -368,14 +368,19 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
-  const delivery = new DeliveryDispatcher(store, {
+  const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+    log: (line) => console.warn(`[push] ${line}`) });
+  const deliveryAdapters = {
     browser: new BrowserDeliveryAdapter(),
-    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
-      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
-      log: (line) => console.warn(`[push] ${line}`) }),
+    push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
-  }, async (id) => {
+  };
+  // What can reach a person is what these deliver (Store.alertReach; nothing queued for a channel without one).
+  store.deliveryChannels = new Set(Object.keys(deliveryAdapters) as DeliveryChannel[]);
+  store.desktopOnline = (deviceId) => desktopPush.connected(deviceId) > 0;
+  const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
   });
@@ -519,6 +524,7 @@ async function main() {
     // Exactly the channels wired into the DeliveryDispatcher above, so the console
     // can disable a switch it cannot honour instead of reporting a false "saved".
     pushKeys,
+    pushTest: (userId: string, urgency: import('./domain/types.js').Urgency) => pushDelivery.test(userId, urgency),
     nativePush,
     desktopPush,
     deliveryChannels: [
@@ -698,6 +704,16 @@ async function main() {
     }, 3600_000);
     historyTimer.unref();
     startupJobs.push(() => historyTimer.run());
+  }
+  // Everything but tavya's computers is charged at cost from this release's
+  // first boot on (task #1484): recorded once, said at every boot.
+  {
+    const { COMPUTE_PRICE_MULTIPLIER, passThroughMultiplier } = await import('./domain/entitlements.js');
+    const rates = { openrouter: passThroughMultiplier('openrouter'), other: passThroughMultiplier(''), computers: COMPUTE_PRICE_MULTIPLIER };
+    const { since, recorded } = await store.startPassThroughPricing(Date.now(), rates);
+    const x = (n: number) => `×${Math.round(n * 10_000) / 10_000}`;
+    console.log(`  • Pricing: models, generation, dictation and app tools at cost + fees since ${new Date(since).toISOString()}`
+      + `${recorded ? ' (from this boot)' : ''} (OpenRouter ${x(rates.openrouter)}, other ${x(rates.other)}); computers ${x(rates.computers)}`);
   }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),

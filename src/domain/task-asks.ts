@@ -18,7 +18,9 @@ export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'don
   | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
-    asker?: string };
+    asker?: string;
+    /** Asked of people by name (`asksPeople`): only a person answers it, and while it is open their Inbox lists it. */
+    people?: true };
 
 /** Questions a person put aside ("Not now"), by their item's id. */
 export type AskDismissals = Record<string, { by: string; at: number; byLabel?: string }>;
@@ -173,9 +175,11 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
   const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to'>> = [...messages];
   const waitSaid = !!wait && !!lastAgent && sameText(lastAgent.text, wait.detail!);
   if (wait && !waitSaid) entries.push({ id: 'wait', role: 'agent', text: wait.detail!, ts: Number.MAX_SAFE_INTEGER,
-    ...(wait.participant && wait.participant !== MAIN_AGENT ? { author: wait.participant } : {}) });
+    ...(wait.participant && wait.participant !== MAIN_AGENT ? { author: wait.participant } : {}),
+    ...(wait.kind === 'human' && wait.audience?.length ? { to: wait.audience } : {}) });
 
-  type Open = { ask: TodoAsk; form?: MessageForm; identity: string; at: number; asker: string };
+  // `people`: asked of people by name (escalate_to_human's audience): only a person answers it.
+  type Open = { ask: TodoAsk; form?: MessageForm; identity: string; at: number; asker: string; people: boolean };
   // Asked before `openFrom`: the earlier rule (superseded; any message a person's).
   const earlierRule = (o: Open) => o.ask.createdAt < openFrom;
   const asks: TodoAsk[] = [];
@@ -200,7 +204,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     open = open.filter(still);
     moot = moot.filter((o) => still(o) || (asks.push(o.ask), false));
   };
-  const add = (ask: TodoAsk, identity: string, at: number, form?: MessageForm) => {
+  const add = (ask: TodoAsk, identity: string, at: number, people: boolean, form?: MessageForm) => {
     // Asked again: every earlier copy nobody answered gives its place to this one.
     for (const earlier of open.filter((o) => o.identity === identity)) {
       earlier.ask.replaced = { by: ask.id, at: ask.createdAt };
@@ -211,8 +215,9 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       moot.splice(moot.indexOf(earlier), 1);
       asks.push(earlier.ask);
     }
+    if (people) ask.people = true;
     asks.push(ask);
-    open.push({ ask, identity, at, asker: ask.asker ?? MAIN_AGENT, ...(form ? { form } : {}) });
+    open.push({ ask, identity, at, asker: ask.asker ?? MAIN_AGENT, people, ...(form ? { form } : {}) });
   };
   const answer = (o: Open, entry: Pick<Message, 'ts' | 'author' | 'authorLabel'>, by?: { by: string; label?: string }) => {
     Object.assign(o.ask, { done: true, doneAt: entry.ts, ...(by ? { doneBy: by.by } : entry.author ? { doneBy: entry.author } : {}),
@@ -225,15 +230,18 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     if (origin === 'person') {
       // An answer closes the latest form nobody answered that it reads as the answer to (as the console
       // reads it, superseded ones too: one answered is never replaced); any reply answers a question in prose.
-      const speaks = answers(entry);
-      const match = [...open, ...moot].filter((o) => o.form && (speaks || earlierRule(o)) && answersForm(o.form, entry.text))
+      // A question asked of people by name is theirs to answer: never a task's, not even the one it
+      // reports to (#1494: the CEO's note about a port closed #1456's critical SMS-code form).
+      const fromTask = !!entry.author?.startsWith('task:');
+      const speaks = (o: Open) => answers(entry) && !(fromTask && o.people);
+      const match = [...open, ...moot].filter((o) => o.form && (speaks(o) || earlierRule(o)) && answersForm(o.form, entry.text))
         .sort((a, b) => a.at - b.at).at(-1);
       if (match && moot.includes(match)) { moot.splice(moot.indexOf(match), 1); return; }
       // The task it reports to answers in words, not by filling the form in: its
-      // message to the agent that asked answers that agent's latest open form (#1391).
+      // message to the agent that asked answers that agent's latest open form (#1391) that it was asked.
       const routeAnswer = !match && !!entry.author && answering.has(entry.author)
-        ? open.filter((o) => o.form && addressedTo(entry, o.asker)).at(-1) : undefined;
-      const answered = match ? [match] : [...open.filter((o) => !o.form && (speaks || earlierRule(o))), ...routeAnswer ? [routeAnswer] : []];
+        ? open.filter((o) => o.form && !o.people && addressedTo(entry, o.asker)).at(-1) : undefined;
+      const answered = match ? [match] : [...open.filter((o) => !o.form && (speaks(o) || earlierRule(o))), ...routeAnswer ? [routeAnswer] : []];
       for (const o of answered) answer(o, entry);
       // A reply the agents then answered supersedes whatever was still open before it.
       return;
@@ -258,6 +266,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const current = !!wait && (entry.id === 'wait' || (waitSaid && entry.id === lastAgent!.id));
     const text = String(entry.text).replace(/\r\n?/g, '\n');
     const prose = text.replace(/```[^\n]*\n[\s\S]*?```/g, '').trim();
+    const people = asksPeople(entry);
     let forms = 0;
     formFences(text).forEach((fence, index) => {
       const parsed = parseForm(fence.source);
@@ -267,12 +276,12 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
         form: fence.source, ...(entry.id !== 'wait' ? { messageId: entry.id } : {}), done: false, ...(current ? { wait: true } : {}),
         createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts };
       if (prose) ask.body = prose;
-      add(ask, formIdentity(parsed.form), at, parsed.form);
+      add(ask, formIdentity(parsed.form), at, people, parsed.form);
     });
     // A question in prose its asker marked (a needs_input pause, escalate_to_human): open after its wait, too.
     if (!forms && entry.asks && prose) {
       add({ id: `question:${entry.id}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: askTitle(text) || 'Answer the question', body: text.trim(),
-        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts }, textIdentity(text), at);
+        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts }, textIdentity(text), at, people);
     }
   });
   closeUntil(Number.POSITIVE_INFINITY, !!wait && !settled);
@@ -282,7 +291,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const said = waitSaid ? lastAgent!.text : wait.detail!;
     const hasForm = formFences(said).length > 0;
     // A request the task waits on is listed as itself; its wait says the same thing again.
-    const covered = wait.reason === 'authorization' && opts.requestsOpen;
+    const covered = (wait.reason === 'authorization' || wait.reason === 'request') && opts.requestsOpen;
     const listed = waitSaid && kept.some((ask) => ask.id === `question:${lastAgent!.id}`);
     if (!hasForm && !covered && !listed) {
       kept.push({ id: waitSaid ? `question:${lastAgent!.id}` : 'question:wait', kind: wait.reason === 'error' ? 'attention' : 'question',
@@ -310,6 +319,11 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
   }
   // A closed ask is not the one waited on, whatever its wait says.
   return kept.map((ask) => (ask.replaced || ask.withdrawn) && ask.wait ? (({ wait: _wait, ...rest }) => rest)(ask) : ask);
+}
+
+/** An agent's message asked of people by name (escalate_to_human's audience, `@creator`, `user:…`), not of an agent or a task. */
+export function asksPeople(message: Pick<Message, 'to'>): boolean {
+  return (message.to ?? []).some((selector) => !/^(?:agent|task|avatar|task-agent):/.test(String(selector)));
 }
 
 /** Whether a derived ask is still open: not answered, put aside, replaced or withdrawn. */

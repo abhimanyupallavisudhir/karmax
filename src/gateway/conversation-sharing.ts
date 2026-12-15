@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 import type { Message } from '../domain/types.js';
+import { FeatureOffError, NotFoundError } from '../platform/errors.js';
+
+/** A conversation share refused because its organization or project switched sharing off. */
+export const SHARING_OFF = 'Public conversation sharing is off in organization or project settings';
 
 export async function sharingPolicy(store: Store, projectId: string) {
   const project = (await store.getProject(projectId));
@@ -35,7 +39,8 @@ export async function createShare(store: Store, taskId: string, role: string, me
   // One public share per conversation: the index is rewritten under its lock.
   (await store.lock(`kv:${indexKey(taskId, role)}`));
   const task = (await store.getTask(taskId));
-  if (!task || !(await sharingPolicy(store, task.projectId)).effective) throw new Error('Public conversation sharing is disabled');
+  if (!task) throw new NotFoundError(`no task ${taskId}`);
+  if (!(await sharingPolicy(store, task.projectId)).effective) throw new FeatureOffError(SHARING_OFF);
   const existing = (await currentShare(store, taskId, role));
   if (existing) return existing;
   const share: ConversationShare = { id: crypto.randomBytes(32).toString('base64url'), taskId,

@@ -83,8 +83,15 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
     const agent = (await h.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', participant: 'do', principal: 'user:a',
       projectId: p.id, ceiling: ['*'], grantorCaps: ['*'] })).token;
-    await h.api.notify(agent, { to: ['user:b'], message: 'Deploy window starts at 3.' });
+    // The agent is told who it reached and through what, not just the selectors it named (#1456).
+    const told = await h.api.notify(agent, { to: ['user:b'], message: 'Deploy window starts at 3.', urgency: 'critical' });
+    expect(told).toMatchObject({ notified: ['user:b'], reached: [expect.stringMatching(/: nothing can alert them \(no device of theirs has push on; email off\)/)],
+      note: expect.stringMatching(/No device can alert them now/) });
     await expect.poll(() => inbox('b', task.id), { timeout: 10_000 }).toContainEqual({ kind: 'mentioned', actionable: true });
+    await h.store.savePushSubscription('b', { endpoint: 'https://fcm.googleapis.com/fcm/send/bea', keys: { p256dh: 'k', auth: 'a' } });
+    const pushed = await h.api.notify(agent, { to: ['user:b'], message: 'Starting now.', urgency: 'critical' });
+    expect(pushed.reached).toEqual([expect.stringMatching(/: push to 1 device$/)]);
+    expect(pushed.note).toBeUndefined();
     await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.text === 'Deploy window starts at 3.'), { timeout: 10_000 })
       .toMatchObject({ role: 'agent', author: 'do', to: ['user:b'] });
   });

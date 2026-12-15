@@ -4,8 +4,8 @@ import type { AttentionAsk } from '../src/domain/types.js';
 import { evaluateQuery, fieldCatalogue, forClauseValues, attentionCandidates, SearchTask } from '../src/domain/search.js';
 
 // `for:<person>` is the "what needs this person" view: the tasks with a live ask
-// routed to them (the inbox projection, handed in as `attention`) plus their own
-// drafts. `project:` scopes the organization-wide list. Both are pure: the API
+// routed to them (the inbox projection, handed in as `attention`), most urgent
+// first. Never their drafts: a draft asks nothing (`is:my-draft`, #1495). `project:` scopes the organization-wide list. Both are pure: the API
 // resolves people and projects and passes them in.
 const NOW = Date.UTC(2026, 9, 6);
 
@@ -43,15 +43,29 @@ describe('for: — what needs a person', () => {
     expect(fieldCatalogue().some((f) => f.key === 'for')).toBe(true);
   });
 
-  it('me = the caller: live asks routed to them plus their own drafts', () => {
-    expect(ids('for:me')).toEqual(['child-asks-me', 'my-draft', 'review-me']);
+  it('me = the caller: the live asks routed to them, never their drafts (#1495)', () => {
+    expect(ids('for:me')).toEqual(['child-asks-me', 'review-me']);
+  });
+
+  it('is:my-draft = the caller\'s own drafts: not someone else\'s, a CEO the platform made, or one held for approval', () => {
+    const more = [...tasks,
+      task('platform-ceo', { params: { draft: true, coordinator: { wakeHours: 24 }, _authorization: { principal: 'system:ceo' } }, createdBy: { kind: 'user', userId: alice }, lastView: undefined }),
+      task('held', { params: { draft: true, _awaitingApproval: true }, createdBy: { kind: 'user', userId: alice } })];
+    const run = (q: string, extra = {}) => evaluateQuery(more, parseQuery(q), { ...ctx, ...extra }).tasks.map((t) => t.id).sort();
+    expect(run('is:my-draft')).toEqual(['my-draft']);
+    expect(run('is:my-draft', { userId: bob })).toEqual(['bobs-draft']);
+    expect(run('is:my-draft', { userId: undefined })).toEqual([]);
+    // For me says how many there are, for the Drafts chip beside it; other lists do not.
+    expect(evaluateQuery(more, parseQuery('for:me'), ctx).drafts).toBe(1);
+    expect(evaluateQuery(more, parseQuery('for:bob'), ctx).drafts).toBeUndefined();
+    expect(evaluateQuery(more, parseQuery('is:my-draft'), ctx).drafts).toBeUndefined();
   });
 
   it('resolves names, emails (case-insensitive) and user:<id>', () => {
-    expect(ids('for:Bob')).toEqual(['bobs-draft', 'input-bob', 'review-me']);
-    expect(ids('for:BOB@example.com')).toEqual(['bobs-draft', 'input-bob', 'review-me']);
-    expect(ids(`for:user:${bob}`)).toEqual(['bobs-draft', 'input-bob', 'review-me']);
-    expect(ids('for:me,bob')).toEqual(['bobs-draft', 'child-asks-me', 'input-bob', 'my-draft', 'review-me']);
+    expect(ids('for:Bob')).toEqual(['input-bob', 'review-me']);
+    expect(ids('for:BOB@example.com')).toEqual(['input-bob', 'review-me']);
+    expect(ids(`for:user:${bob}`)).toEqual(['input-bob', 'review-me']);
+    expect(ids('for:me,bob')).toEqual(['child-asks-me', 'input-bob', 'review-me']);
   });
 
   it('the CEOs a list is about are always for whoever sees it, and lead it whatever the sort (wiki features/coordinator § CEOs)', () => {
@@ -81,16 +95,16 @@ describe('for: — what needs a person', () => {
   it('an unknown person, or me without a signed-in user, matches nothing', () => {
     expect(ids('for:nobody')).toEqual([]);
     expect(ids('for:me', { userId: undefined })).toEqual([]);
-    expect(ids('for:me', { attention: undefined })).toEqual(['my-draft']);
+    expect(ids('for:me', { attention: undefined })).toEqual([]);
   });
 
   it('negates like other fields', () => {
-    expect(ids('-for:me')).toEqual(['agent-busy', 'bobs-draft', 'input-bob']);
+    expect(ids('-for:me')).toEqual(['agent-busy', 'bobs-draft', 'input-bob', 'my-draft']);
   });
 
   it('explains each row with the reasons of the people asked about', () => {
     const result = evaluateQuery(tasks, parseQuery('for:me'), ctx);
-    expect(result.reasons).toEqual({ 'review-me': ['review-requested'], 'child-asks-me': ['escalated'], 'my-draft': ['draft'] });
+    expect(result.reasons).toEqual({ 'review-me': ['review-requested'], 'child-asks-me': ['escalated'] });
     expect(evaluateQuery(tasks, parseQuery('-for:me'), ctx).reasons).toBeUndefined();
     expect(evaluateQuery(tasks, parseQuery(''), ctx).reasons).toBeUndefined();
   });
@@ -150,7 +164,7 @@ describe('is:folded — sub-tasks and runs folded under their parent, unless the
   it('makes For me a filter of Active', () => {
     const active = new Set(listed('-is:archived -is:folded'));
     const forMe = listed('for:me -is:archived');
-    expect(forMe).toEqual(['child-asks-me', 'my-draft', 'review-me', 'run-asks-me']);
+    expect(forMe).toEqual(['child-asks-me', 'review-me', 'run-asks-me']);
     expect(forMe.filter((id) => !active.has(id))).toEqual([]);
   });
 
@@ -179,12 +193,27 @@ describe('for: — order', () => {
 
   it('puts the task that most recently came to the person first', () => {
     // A mention on a task whose status has not moved still brings it to the top.
-    expect(order('for:me')).toEqual(['mentioned-just-now', 'input-recently', 'my-draft', 'reviewed-long-ago']);
+    expect(order('for:me')).toEqual(['mentioned-just-now', 'input-recently', 'reviewed-long-ago']);
+  });
+
+  it('puts the loudest ask first — critical, high, then normal and low — each by time (#1495)', () => {
+    const loud = new Map([[alice, new Map<string, AttentionAsk>([
+      ['reviewed-long-ago', { kinds: ['review-requested'], at: NOW - 5 * HOUR, urgency: 3 }],
+      ['mentioned-just-now', { kinds: ['mentioned'], at: NOW - 60e3, urgency: 0 }],
+      ['input-recently', { kinds: ['escalated'], at: NOW - HOUR, urgency: 2 }],
+      ['my-draft', { kinds: ['needs-you'], at: NOW - 2 * HOUR }],
+    ])]]);
+    const result = evaluateQuery(listed, parseQuery('for:me'), { ...ctx, attention: loud });
+    expect(result.tasks.map((t) => t.id)).toEqual(['reviewed-long-ago', 'input-recently', 'my-draft', 'mentioned-just-now']);
+    // Each row says how loudly it asks; one with no level of its own (a Needs-you step) is normal.
+    expect(result.urgency).toEqual({ 'reviewed-long-ago': 'critical', 'input-recently': 'high', 'my-draft': 'normal', 'mentioned-just-now': 'low' });
+    // An explicit sort still wins.
+    expect(evaluateQuery(listed, parseQuery('for:me sort:updated-desc'), { ...ctx, attention: loud }).tasks[0]!.id).toBe('mentioned-just-now');
   });
 
   it('says when each row came to them, so a list can show it', () => {
     expect(evaluateQuery(listed, parseQuery('for:me'), { ...ctx, attention: asks }).updated).toEqual({
-      'mentioned-just-now': NOW - 60e3, 'input-recently': NOW - HOUR, 'my-draft': NOW - 2 * HOUR, 'reviewed-long-ago': NOW - 5 * HOUR,
+      'mentioned-just-now': NOW - 60e3, 'input-recently': NOW - HOUR, 'reviewed-long-ago': NOW - 5 * HOUR,
     });
     expect(evaluateQuery(listed, parseQuery(''), { ...ctx, attention: asks }).updated).toBeUndefined();
   });

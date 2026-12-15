@@ -246,6 +246,53 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
     } finally { await f.store.close(); }
   });
 
+  // #1494: an ask FCM accepted for two devices showed on neither, and nothing said what the push service answered.
+  it('logs what each push service answered, per device, and shows each device its last one', async () => {
+    const f = await fixture();
+    try {
+      const phone = browserKeys(), laptop = browserKeys();
+      const phoneUrl = 'https://fcm.googleapis.com/fcm/send/phone', laptopUrl = 'https://web.push.apple.com/laptop';
+      const p = await f.store.savePushSubscription('owner', { endpoint: phoneUrl, keys: phone.keys, label: 'Chrome on Android' });
+      const l = await f.store.savePushSubscription('owner', { endpoint: laptopUrl, keys: laptop.keys, label: 'Safari on Mac' });
+      f.answers.set(laptopUrl, 403); // Apple's BadJwtToken: our VAPID, the device kept
+      const task = await f.ask('critical', 'Send the SMS code');
+      await f.dispatcher.drain();
+      const log = await f.store.listPushSends('owner');
+      expect(log).toEqual(expect.arrayContaining([
+        expect.objectContaining({ deviceId: p.id, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201, taskId: task.id }),
+        expect.objectContaining({ deviceId: l.id, service: 'web.push.apple.com', outcome: 'refused', status: 403, taskId: task.id }),
+      ]));
+      expect(log.every((send) => send.inboxId && !send.test)).toBe(true);
+      const devices = await f.store.listPushDevices('owner');
+      expect(devices.find((device) => device.id === l.id)?.lastSend).toMatchObject({ outcome: 'refused', status: 403 });
+      expect(await f.store.listPushSends('owner', { deviceId: p.id })).toHaveLength(1);
+      expect(await f.store.listPushSends('other')).toEqual([]);
+    } finally { await f.store.close(); }
+  });
+
+  it('sends a test alert at a level to each device at once, and logs it as a test', async () => {
+    const f = await fixture();
+    try {
+      const push = new PushDeliveryAdapter({ store: f.store, keys: async () => f.vapid, publicUrl: 'https://tavya.example', siteName: async () => 'tavya',
+        fetcher: (async (url: string, init: RequestInit) => { f.sent.push({ url, headers: init.headers as Record<string, string>, body: Buffer.from(init.body as Uint8Array) });
+          return new Response(null, { status: 201 }); }) as unknown as typeof fetch });
+      expect(await push.test('owner')).toEqual([]);
+      const phone = browserKeys();
+      const device = await f.store.savePushSubscription('owner', { endpoint: 'https://fcm.googleapis.com/fcm/send/p', keys: phone.keys, label: 'Phone' });
+      const sent = await push.test('owner');
+      expect(sent).toEqual([expect.objectContaining({ deviceId: device.id, label: 'Phone', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })]);
+      expect(f.sent[0]!.headers).toMatchObject({ urgency: 'high' });
+      const message = JSON.parse(decrypt(f.sent[0]!.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
+      expect(message).toMatchObject({ title: 'Test critical notification', body: 'tavya: alerts reach this device.', urgency: 'critical',
+        url: '/profile#notifications', tag: 'test-critical' });
+      // A level's own test: pushed at that level.
+      await push.test('owner', 'normal');
+      expect(f.sent[1]!.headers).toMatchObject({ urgency: 'normal' });
+      expect((await f.store.listPushSends('owner')).map((send) => [send.deviceId, send.test, send.outcome]))
+        .toEqual([[device.id, true, 'accepted'], [device.id, true, 'accepted']]);
+    } finally { await f.store.close(); }
+  });
+
   it('moves a browser\'s subscription to whoever subscribes it last', async () => {
     const f = await fixture();
     try {

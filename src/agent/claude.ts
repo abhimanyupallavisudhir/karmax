@@ -523,8 +523,8 @@ export class ClaudeAdapter implements AgentAdapter {
       Object.assign(configuredMcp, remoteHome.browserMcp ?? {});
     }
     // A retry that goes on without the login's browser says so.
-    if (remoteHome?.unavailableTools?.length) await ctx.emitActivity?.(toolsUnavailableActivity(remoteHome.unavailableTools));
-    const unavailableNotice = remoteHome?.unavailableTools?.length ? `\n\n${toolsUnavailableNotice(remoteHome.unavailableTools)}` : '';
+    if (remoteHome?.unavailableTools?.length) await ctx.emitActivity?.(toolsUnavailableActivity(remoteHome.unavailableTools, remoteHome.unavailableReasons));
+    const unavailableNotice = remoteHome?.unavailableTools?.length ? `\n\n${toolsUnavailableNotice(remoteHome.unavailableTools, remoteHome.unavailableReasons)}` : '';
     const { forwardEnv: _forwardEnv, ...platform } = platformMcpSpec(
       process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505',
     );
@@ -842,6 +842,7 @@ export class ClaudeAdapter implements AgentAdapter {
         ...(surface.builtIns ? { tools: surface.builtIns } : {}),
         strictMcpConfig: true,
         mcpServersDelivery: CLAUDE_MCP_DELIVERY,
+        settingsDelivery: CLAUDE_SETTINGS_DELIVERY,
         extraArgs: CLAUDE_EXTRA_ARGS,
         env,
         // Spawn the agent harness ourselves (same call the SDK makes internally:
@@ -1391,6 +1392,15 @@ export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-m
  * stdin, which needs a Claude Code at least as new as the SDK's own: remote worlds
  * run exactly that version (`installedClaudeCodeVersion`). */
 export const CLAUDE_MCP_DELIVERY = 'initialize' as const;
+
+/** How the SDK hands Claude Code inline `settings` (tavya's work-environment
+ * `SessionStart` hook). By default (`argv`) they go on its command line as
+ * `--settings`; SDK 0.3.345 deprecated leaving that unset for a host that spawns
+ * Claude Code itself (one `DeprecationWarning` per process), and a later SDK
+ * switches the default. `initialize` sends them over stdin, like the MCP servers,
+ * and needs Claude Code 2.1.327 or newer: remote worlds run the SDK's own. Never
+ * add `--settings` to `CLAUDE_EXTRA_ARGS`: Claude Code refuses it beside these. */
+export const CLAUDE_SETTINGS_DELIVERY = 'initialize' as const;
 
 /** Read a config home's MCP servers so strict SDK isolation can preserve its
  * browser/user servers while replacing the on-disk karmax entry for this turn. */

@@ -106,6 +106,8 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     for (let i = 0; i < 300 && !(await told()); i++) await new Promise((r) => setTimeout(r, 100));
     await new Promise((r) => setTimeout(r, 1000));
     expect(await told()).toBe(1);
+    // The fill window opens at this approval, not at the ask (#1456).
+    expect(JSON.stringify(await get(`/api/tasks/${t.id}/conversation`))).toContain('reserved for 30 minutes from this approval');
   }, 60_000);
 
   it('raises the task budget through HTTP and resumes the earliest payment without a separate approval', async () => {

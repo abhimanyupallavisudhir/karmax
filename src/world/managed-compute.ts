@@ -1,6 +1,6 @@
 import { ProviderCapacityFull } from '../agent/limits.js';
 import { BRAND } from '../domain/brand.js';
-import { COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros, prepaidExpiry } from '../domain/entitlements.js';
+import { COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros, creditMultiplierAt, prepaidExpiry } from '../domain/entitlements.js';
 import { machineSize, providerDefaults, type AccountPool } from '../domain/computer-limits.js';
 import { flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond } from './fly.js';
 import { agent37ComputeDollarsPerHour, agent37DiskDollarsPerHour } from './agent37.js';
@@ -13,7 +13,8 @@ import { accountRoom } from './account-room.js';
  * run on the installation's (src/world/connections.ts MANAGED_COMPUTE), and
  * what they use is charged to the organization's monthly compute credit at
  * tavya's prices (COMPUTE_PRICE_MULTIPLIER × the provider's own, or the
- * organization's own markup from when the operator set it). Wiki
+ * organization's own markup from when the operator set it; what else the
+ * credit pays for, at cost: passThroughMultiplier). Wiki
  * features/managed-compute. */
 
 /** This month's compute is spent (or the plan has none). Like a provider limit
@@ -124,8 +125,7 @@ export async function computeCredit(store: Store, organizationId: string, now = 
   const creditMicros = entitlements.computeCreditMicros;
   const topUpMicros = creditMicros == null ? 0 : (await topUpBalance(store, organizationId, creditMicros, now));
   const trial = creditMicros == null ? undefined : await trialCredit(store, organizationId, month, now);
-  const heldMicros = creditMicros == null ? 0 : computeChargeMicros(await store.computeHeldCostMicros(organizationId, now),
-    await store.computePriceMultiplier(organizationId, now));
+  const heldMicros = creditMicros == null ? 0 : await store.computeHeldChargeMicros(organizationId, now);
   const usedMicros = costs.reduce((total, row) => total + row.chargedMicros, 0);
   return { ...month, creditMicros, topUpMicros, ...(trial ? { trial } : {}), usedMicros, heldMicros,
     availableMicros: creditMicros == null ? null : creditMicros + topUpMicros + (trial?.monthMicros ?? 0) - usedMicros - heldMicros, costMicros,
@@ -321,7 +321,7 @@ export async function prepaidCredit(store: Store, organizationId: string, allowa
   // What is left now: this month's use beyond its own credit, less what the
   // expired purchases covered, drawn from the live ones in spend order.
   const usedNow = await usedBetween(store, organizationId, month.from, month.to);
-  const heldNow = computeChargeMicros(await store.computeHeldCostMicros(organizationId, now), await store.computePriceMultiplier(organizationId, now));
+  const heldNow = await store.computeHeldChargeMicros(organizationId, now);
   const trialNow = await trialCredit(store, organizationId, month, now);
   let over = Math.max(0, usedNow + heldNow - allowanceMicros - (trialNow?.monthMicros ?? 0) - coveredByExpired);
   const left = new Map<string, number>();
@@ -451,7 +451,8 @@ export async function holdGeneration(store: Store, request: { id: string; organi
   if (await store.holdSpend({ id: request.id, organizationId: request.organizationId, ...(request.taskId ? { taskId: request.taskId } : {}),
     provider: request.provider ?? 'openrouter', amountMicros: request.costMicros, until: request.until }, creditMicros, now)) return true;
   const credit = await computeCredit(store, request.organizationId, now);
-  const charge = computeChargeMicros(request.costMicros, await store.computePriceMultiplier(request.organizationId, now));
+  const charge = computeChargeMicros(request.costMicros, creditMultiplierAt(await store.creditPricing(request.organizationId),
+    { kind: 'agent.cost', provider: request.provider ?? 'openrouter' }, now));
   throw new ComputeCreditExhausted(`Out of credits: ${request.what} would cost up to ${dollars(charge)} of ${BRAND} credits; `
     + `${dollars(Math.max(0, credit.availableMicros ?? 0))} is left. Choose a cheaper model, a shorter or smaller one, `
     + `or add credits or turn on auto top-up in Plan & billing (${await creditsUrl(store, request.organizationId)}).`);

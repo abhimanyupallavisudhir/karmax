@@ -201,6 +201,13 @@ describe('Claude Agent SDK terminal outcome contract', () => {
     expect(sdkState.options.mcpServersDelivery).toBe('initialize');
   });
 
+  it('sends its settings (the work-environment hook) in the initialize request, not on the harness command line', async () => {
+    sdkState.messages = [{ type: 'result', subtype: 'success', is_error: false, session_id: 's1', stop_reason: 'end_turn' }];
+    await new ClaudeAdapter().runTurn({ ...input, secretEnv: { DATABASE_URL: 'postgres://task-db' } }, ctx);
+    expect(sdkState.options.settings.hooks.SessionStart).toHaveLength(1);
+    expect(sdkState.options.settingsDelivery).toBe('initialize');
+  });
+
   it('keeps project secrets out of the harness while preserving Tavya control env', async () => {
     sdkState.messages = [{ type: 'result', subtype: 'success', is_error: false, session_id: 's1', stop_reason: 'end_turn' }];
     await new ClaudeAdapter().runTurn({

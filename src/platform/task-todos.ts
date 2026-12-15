@@ -2,7 +2,7 @@ import { newId } from '../util/id.js';
 import { ValidationError, NotFoundError, CapabilityError } from './errors.js';
 import {
   OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
-  sectionOwner, sortTodos, sourceMessage, statusLine, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
+  sectionOwner, sortTodos, sourceMessage, statusLine, statusReplyTarget, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
   type SeenMark, type StatusAttachment, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
   type WorkStatus,
 } from '../domain/todos.js';
@@ -22,6 +22,7 @@ export interface TodoStore {
   orderTodos(taskId: string, order: (live: TodoRow[]) => string[]): Promise<TodoRow[]>;
   statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>>;
   setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void>;
+  followStatusItem(taskId: string, userId: string, itemId: string, at: number): Promise<void>;
   changeTodo(taskId: string, id: string, change: (current: TodoRow | undefined, live: TodoRow[]) => TodoRow | undefined | null): Promise<TodoRow | undefined>;
   takeTodoNotices(taskId: string): Promise<TodoRow[]>;
   reviewAsksFor(userId: string, taskIds: string[]): Promise<string[]>;
@@ -263,16 +264,34 @@ export class TaskTodos {
   }
 
   /**
+   * A person's message replied to an item of the card (its quote names it,
+   * statusReplyTarget): they follow it from now on — its changes are news to
+   * them again until they mark it once more (wiki features/task-status § Seen).
+   * Needs-you steps are done or not for everyone: nothing to follow.
+   */
+  async followReply(taskId: string, userId: string, text: unknown, at: number): Promise<string | undefined> {
+    const target = statusReplyTarget(text);
+    if (!target || target.section === 'you') return undefined;
+    const row = (await this.store.todoRows(taskId)).find((candidate) => candidate.id === target.id);
+    if (!row || row.deletedAt || row.section === 'you') return undefined;
+    await this.store.followStatusItem(taskId, userId, row.id, at);
+    return row.id;
+  }
+
+  /**
    * Dismiss an item of the card's own (wiki features/task-status § Dismiss):
    * a Needs-you step is put aside for everyone (shared, like its tick) and
    * the agent is told; anything else is put away for this person only — it
-   * goes to their Archive, and comes back if it changes.
+   * goes to their Archive and stays there when it changes, unless they
+   * follow it (they replied to it since). Open work is not put away: it shows
+   * while it is open.
    */
   async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ shared: boolean; item: TodoItemView }> {
     const current = (await this.store.todoRows(taskId)).find((row) => row.id === id);
     if (!current) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
     if (current.section !== 'you') {
       if (!caller.userId) throw new ValidationError('only a person puts an item away: it is put away for them alone');
+      if (!seeable(current)) throw new ValidationError(`"${current.title}" is not finished yet: only done (or dropped) work is put away`);
       await this.store.setStatusSeen(taskId, caller.userId, [id], { at: this.now(), putAway: true });
       return { shared: false, item: await this.view(current, caller, { marks: await this.store.statusSeenMarks(taskId, caller.userId) }) };
     }
@@ -300,7 +319,7 @@ export class TaskTodos {
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
         { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
           ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
-      .map(({ asker, ...ask }): TodoAsk => {
+      .map(({ asker, people: _people, ...ask }): TodoAsk => {
         if (!askOpen(ask)) return ask;
         // The wait's own question: whom it waits on. The main agent's other
         // questions, while its agent Responder answers it: the Responder's (#1391).

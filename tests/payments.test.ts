@@ -79,6 +79,33 @@ describe('BudgetService over the mock rail', () => {
     await expect(budget.claimFill(ctx, result.requestId!)).rejects.toThrow(/active/);
   });
 
+  it('counts the 30-minute fill window from approval, not from the request (#1456)', async () => {
+    const card = await provider.provisionCard({ scope: 'project', scopeId: projectId, label: 'Late', cap: 1000 });
+    await provider.fund(card.id, 1000);
+    (await store.setSettings(projectId, 'payments', { budget: 0 }));
+    const task = await store.createTask({ projectId, title: 'late approval', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: '', _authorization: { capabilities: ['use-card:*'] } } });
+    const ctx = { projectId, taskId: task.id, capabilities: ['use-card:*'] };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const asked = await budget.request(ctx, { amount: 500, merchant: 'shop.example.com', why: 'late' });
+      expect(asked.status).toBe('needs_approval');
+      // Waiting for a person: nothing to fill yet, however long it waits.
+      await expect(budget.claimFill(ctx, asked.requestId!)).rejects.toThrow(/active/);
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      await expect(budget.claimFill(ctx, asked.requestId!)).rejects.toThrow(/active/);
+      // Approved three hours after the ask: the window opens now.
+      expect((await budget.approve(asked.requestId!, 'user:owner')).status).toBe('granted');
+      vi.setSystemTime(Date.now() + 29 * 60_000);
+      expect((await budget.claimFill(ctx, asked.requestId!)).domain).toBe('shop.example.com');
+      // …and closes 30 minutes after the approval.
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await expect(budget.claimFill(ctx, asked.requestId!)).rejects.toThrow(/active/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('refuses public suffixes as checkout domains (AU-4)', async () => {
     const card = await provider.provisionCard({ scope: 'project', scopeId: projectId, label: 'Fill', cap: 1000 });
     await provider.fund(card.id, 1000);

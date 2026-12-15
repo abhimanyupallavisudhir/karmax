@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
-import type { InboxItem, NativePushDevice } from '../domain/types.js';
+import type { InboxItem, NativePushDevice, PushSend, PushSubscriptionRecord } from '../domain/types.js';
 import type { NativePush } from './native-push.js';
 import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
@@ -117,54 +117,100 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     } catch { return 'mailto:webpush@localhost'; }
   }
 
+  /** A device whose sends fail for good: removed, with its reason in the log and the audit log. */
+  private async expire(device: { id: string; kind: string; label?: string }, reason: string): Promise<void> {
+    const removed = await this.options.store.expirePushSubscription(device.id, reason);
+    if (removed) this.options.log?.(`removed ${device.kind} device ${device.id}${device.label ? ` (${device.label})` : ''}: ${reason}`);
+  }
+
   async deliver(envelope: DeliveryEnvelope): Promise<void> {
-    const { store, native, desktop } = this.options;
-    const all = await store.listPushSubscriptions(envelope.inbox.userId);
-    const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
-    // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
-    const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
-    const devices = [...all.filter((device) => device.kind === 'web'), ...desktops,
-      ...(phones.length && native && await native.available() ? phones : [])];
+    const { store } = this.options;
+    const devices = await this.devices(envelope.inbox.userId);
     if (!devices.length) return;
     const organization = await store.getOrganization(envelope.inbox.organizationId);
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
     const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName() });
+    const sends = await this.send(envelope.inbox.userId, devices, message, { inboxId: envelope.inbox.id, taskId: envelope.inbox.taskId });
+    const retryable = sends.filter((send) => send.outcome === 'retry').map((send) => `${send.deviceId}: ${send.detail ?? send.status}`);
+    if (!sends.some((send) => send.outcome === 'accepted') && retryable.length) throw new Error(`push delivery failed: ${retryable.join('; ')}`);
+  }
+
+  /**
+   * A test alert (Profile → Notifications, a level's Test; `POST /api/user/push-test`):
+   * one at `urgency` to each of the person's devices now, outside any inbox row,
+   * and what each push service answered, so people check their own setup. Its
+   * tag is the console's own test popup's, so on the device testing it is one.
+   */
+  async test(userId: string, urgency: InboxItem['urgency'] = 'critical'): Promise<PushSend[]> {
+    const devices = await this.devices(userId);
+    if (!devices.length) return [];
+    const message: PushMessage = { title: `Test ${urgency} notification`, body: `${await this.options.siteName()}: alerts reach this device.`,
+      url: '/profile#notifications', tag: `test-${urgency}`, urgency };
+    return this.send(userId, devices, message, { test: true });
+  }
+
+  /** The person's devices a push can reach now: browsers, a running desktop app, phones once Firebase is set up. */
+  private async devices(userId: string): Promise<PushSubscriptionRecord[]> {
+    const { store, native, desktop } = this.options;
+    const all = await store.listPushSubscriptions(userId);
+    const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
+    // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
+    const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
+    return [...all.filter((device) => device.kind === 'web'), ...desktops,
+      ...(phones.length && native && await native.available() ? phones : [])];
+  }
+
+  /** One message to each device; each answer is kept in the push log (`push_sends`, 7 days). */
+  private async send(userId: string, devices: PushSubscriptionRecord[], message: PushMessage,
+    about: { inboxId?: string; taskId?: string; test?: boolean }): Promise<PushSend[]> {
+    const { store, native, desktop } = this.options;
     const payload = JSON.stringify(message);
     const vapid = devices.some((device) => device.kind === 'web') ? await this.options.keys() : undefined;
     // A Topic lets a push service replace a message it still holds for an offline device.
-    const topic = crypto.createHash('sha256').update(envelope.inbox.id).digest('base64url').slice(0, 32);
-    let delivered = 0;
-    const retryable: string[] = [];
-    await Promise.all(devices.map(async (device) => {
+    const topic = crypto.createHash('sha256').update(message.tag).digest('base64url').slice(0, 32);
+    const sends = await Promise.all(devices.map(async (device): Promise<PushSend> => {
+      const sent = (service: string, outcome: PushSend['outcome'], status?: number, detail?: string): PushSend =>
+        ({ deviceId: device.id, kind: device.kind, ...(device.label ? { label: device.label } : {}), service, outcome,
+          ...(status !== undefined ? { status } : {}), ...(detail ? { detail: detail.slice(0, 300) } : {}) });
       try {
         if (device.kind === 'desktop') {
-          if (desktop!.send(envelope.inbox.userId, device.id, message)) { delivered++; await store.markPushed(device.id); }
-          return;
+          if (!desktop!.send(userId, device.id, message)) return sent('desktop app', 'skipped', undefined, 'the app is not running');
+          await store.markPushed(device.id);
+          return sent('desktop app', 'accepted');
         }
         if (device.kind === 'fcm') {
           const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS);
           if (outcome === 'sent') {
-            delivered++;
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.
             if (device.platform === 'android') await native!.refresh(device.token).catch(() => undefined);
+            return sent('Firebase', 'accepted');
           }
-          else if (outcome === 'gone') await store.expirePushSubscription(device.id);
-          else if (outcome === 'retry') retryable.push(`${device.id}: ${detail}`);
-          return;
+          if (outcome === 'gone') { await this.expire(device, `FCM ${detail}`); return sent('Firebase', 'gone', undefined, detail); }
+          return sent('Firebase', outcome, undefined, detail);
         }
-        if (device.kind !== 'web') return;
-        const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: PUSH_URGENCY[envelope.inbox.urgency],
+        const service = pushServiceHost(device.endpoint);
+        const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: PUSH_URGENCY[message.urgency],
           ttlSeconds: PUSH_TTL_SECONDS, topic, fetcher: this.options.fetcher });
-        if (status >= 200 && status < 300) { delivered++; await store.markPushed(device.id); return; }
-        if (status === 404 || status === 410) { await store.expirePushSubscription(device.id); return; }
-        if (status === 429 || status >= 500) { retryable.push(`${device.id}: ${status}`); return; }
-        // 400/403/413: this request will not succeed by repeating it (a key mismatch after a lost VAPID key, a malformed subscription).
-        this.options.log?.(`push to ${device.id} refused with ${status}`);
+        if (status >= 200 && status < 300) { await store.markPushed(device.id); return sent(service, 'accepted', status); }
+        if (status === 404 || status === 410) { await this.expire(device, `push service ${status}`); return sent(service, 'gone', status); }
+        if (status === 429 || status >= 500) return sent(service, 'retry', status);
+        // 400/403/413: this request will not succeed by repeating it, but the device may be fine: a 403 is our
+        // VAPID JWT or key (Apple's BadJwtToken), a 413 our payload. Kept, so the operator's fix reaches it.
+        this.options.log?.(`push to ${device.id} refused with ${status}; kept`);
+        return sent(service, 'refused', status);
       } catch (error) {
-        retryable.push(`${device.id}: ${error instanceof Error ? error.message : String(error)}`);
+        const service = device.kind === 'web' ? pushServiceHost(device.endpoint) : device.kind === 'fcm' ? 'Firebase' : 'desktop app';
+        return sent(service, 'retry', undefined, error instanceof Error ? error.message : String(error));
       }
     }));
-    if (!delivered && retryable.length) throw new Error(`push delivery failed: ${retryable.join('; ')}`);
+    await store.recordPushSends(userId, sends, { ...about, at: Date.now() }).catch((error) =>
+      this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
+    return sends;
   }
+}
+
+/** A push service's host, as people know it (fcm.googleapis.com, web.push.apple.com, updates.push.services.mozilla.com). */
+export function pushServiceHost(endpoint: string): string {
+  try { return new URL(endpoint).hostname; } catch { return 'unknown'; }
 }

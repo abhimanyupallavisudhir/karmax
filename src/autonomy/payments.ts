@@ -1185,7 +1185,9 @@ export class BudgetService {
       const request = await this.store.getPaymentSpendRequest(requestId);
       if (!request || request.taskId !== ctx.taskId || request.projectId !== ctx.projectId
         || !['authorized', 'settled'].includes(request.status)
-        || request.expiresAt <= Date.now() || request.createdAt + 30 * 60_000 <= Date.now()
+        // expiresAt is 30 minutes from when it became usable: its grant, or its
+        // approval however late that came (#1456), never from when it was asked.
+        || request.expiresAt <= Date.now()
         || (request.participant ?? MAIN_AGENT) !== (ctx.participant ?? MAIN_AGENT))
         throw new Error('payment request is not an active reservation for this task');
       if (!(await this.reaches(ctx, request.cardId)))

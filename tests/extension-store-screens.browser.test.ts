@@ -5,15 +5,16 @@
 // (Ada), never real data.
 //
 // Without KARMAX_SHOTS it walks every scene once and checks it rendered. With it:
-//   KARMAX_SHOTS=browser-extension/store/screenshots xvfb-run -a -s '-screen 0 1280x800x24' \
+//   KARMAX_SHOTS=browser-extension/store/screenshots xvfb-run -a -s '-screen 0 1400x900x24' \
 //     npx vitest run tests/extension-store-screens.browser.test.ts
 // The first scene is the whole browser window (its tab group and the popup),
 // so it needs a display (Xvfb) and ImageMagick's `import`; the others are pages.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
+import https from 'node:https';
 import { execFileSync } from 'node:child_process';
+import { createHash, createPublicKey } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { chromium, type BrowserContext, type Page, type Worker } from 'playwright';
 import { bootHarness, type Harness } from './helpers/harness.js';
@@ -23,6 +24,10 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { bundledExtensionId } from '../src/auth/browser-extension-ids.js';
 import { newId } from '../src/util/id.js';
 
+// Page-side code below runs in the browser; the test project has no DOM types.
+declare const document: any;
+declare const getComputedStyle: any, innerHeight: number;
+
 const EXTENSION = path.resolve('browser-extension');
 const OUT = process.env.KARMAX_SHOTS ? path.resolve(process.env.KARMAX_SHOTS) : '';
 const WINDOW = !!OUT && !!process.env.DISPLAY;
@@ -30,7 +35,7 @@ const SIZE = { width: 1280, height: 800 };
 const SHOP = 'papercorner.example';
 
 let h: Harness, gateway: Awaited<ReturnType<Harness['startGateway']>>, identity: IdentityService;
-let context: BrowserContext, worker: Worker, site: http.Server, sitePort = 0, url = '', cookie = '';
+let context: BrowserContext, worker: Worker, site: https.Server, sitePort = 0, url = '', cookie = '';
 let profile = '', script = '';
 const previous = { gateway: process.env.KARMAX_GATEWAY_URL, script: process.env.KARMAX_MOCK_SCRIPT };
 
@@ -39,13 +44,14 @@ const SHOP_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><t
   body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #1f2933; background: #fbfaf7; }
   header { display: flex; align-items: center; gap: 24px; padding: 18px 48px; background: #1d4d4f; color: #fff; }
   header b { font-size: 22px; letter-spacing: .5px; } header span { opacity: .8; }
-  main { display: grid; grid-template-columns: 360px 1fr; gap: 48px; padding: 40px 48px; }
-  .pic { height: 300px; border-radius: 12px; background: linear-gradient(135deg, #fff 0 60%, #e8e4da 60%); box-shadow: 0 2px 12px #0002; display: grid; place-items: center; font-size: 64px; color: #9aa5b1; }
-  h1 { margin: 0 0 8px; font-size: 30px; } .price { font-size: 26px; color: #1d4d4f; font-weight: 700; margin: 12px 0; }
+  /* Left of where the extension's popup opens, so the product and its buttons stay in sight beside it. */
+  main { display: grid; grid-template-columns: 240px 440px; gap: 40px; padding: 36px 48px; }
+  .pic { height: 260px; border-radius: 12px; background: linear-gradient(135deg, #fff 0 60%, #e8e4da 60%); box-shadow: 0 2px 12px #0002; display: grid; place-items: center; font-size: 64px; color: #9aa5b1; }
+  h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.25; } .price { font-size: 26px; color: #1d4d4f; font-weight: 700; margin: 12px 0; }
   label { display: block; margin: 16px 0 6px; } input { font: inherit; padding: 8px 10px; width: 80px; border: 1px solid #cbd2d9; border-radius: 6px; }
   button { font: inherit; font-weight: 600; padding: 12px 22px; border-radius: 8px; border: 0; margin: 18px 12px 0 0; cursor: pointer; }
   .add { background: #e4f0ef; color: #1d4d4f; } .order { background: #1d4d4f; color: #fff; }
-  .cart { margin-top: 24px; padding: 14px 18px; border: 1px solid #e4e7eb; border-radius: 10px; background: #fff; width: 420px; }
+  .cart { margin-top: 24px; padding: 14px 18px; border: 1px solid #e4e7eb; border-radius: 10px; background: #fff; }
 </style></head><body>
 <header><b>Paper Corner</b><span>Office supplies, delivered tomorrow</span></header>
 <main><div class="pic">A4</div><div>
@@ -58,7 +64,15 @@ const SHOP_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><t
 </div></main></body></html>`;
 
 beforeAll(async () => {
-  site = http.createServer((req, res) => {
+  // The shop over HTTPS on its own name, as a real one is: a throwaway certificate the browser trusts by its key
+  // (--ignore-certificate-errors-spki-list), port 443 mapped to the server's (--host-resolver-rules), so the
+  // address bar reads papercorner.example with neither a port nor "Not secure".
+  const certs = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-cert-'));
+  const [key, cert] = [path.join(certs, 'key.pem'), path.join(certs, 'cert.pem')];
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2', '-subj', `/CN=${SHOP}`,
+    '-addext', `subjectAltName=DNS:${SHOP}`, '-keyout', key, '-out', cert], { stdio: 'ignore' });
+  const spki = createHash('sha256').update(createPublicKey(fs.readFileSync(key)).export({ type: 'spki', format: 'der' })).digest('base64');
+  site = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
     const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
     if (host !== SHOP) { res.writeHead(404); return void res.end(); }
     const body = req.url === '/order' ? '<!doctype html><title>Order placed · Paper Corner</title><h1>Thank you — order placed</h1>' : SHOP_PAGE;
@@ -67,6 +81,7 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
   sitePort = (site.address() as { port: number }).port;
+  fs.rmSync(certs, { recursive: true, force: true });
 
   script = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-shots-')), 'script.json');
   fs.writeFileSync(script, '[]');
@@ -87,10 +102,10 @@ beforeAll(async () => {
   cookie = setup.headers.get('set-cookie')!.match(/better-auth\.session_token=[^;]+/)![0];
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-profile-'));
-  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: !WINDOW, viewport: SIZE,
+  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: !WINDOW, viewport: SIZE, timezoneId: morning(),
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
-      `--host-resolver-rules=MAP ${SHOP} 127.0.0.1`, '--hide-crash-restore-bubble', '--no-default-browser-check', '--window-position=0,0', `--window-size=${SIZE.width},${SIZE.height}`] });
+      `--host-resolver-rules=MAP ${SHOP}:443 127.0.0.1:${sitePort}`, `--ignore-certificate-errors-spki-list=${spki}`, '--hide-crash-restore-bubble', '--no-default-browser-check', '--window-position=0,0', `--window-size=${SIZE.width},${SIZE.height}`] });
   context.setDefaultTimeout(20_000);
   worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const [name, value] = cookie.split('=');
@@ -110,6 +125,13 @@ afterAll(async () => {
   }
 });
 
+/** A time zone where it is mid-morning now, so the pictures' clocks read like a working day. */
+function morning(): string {
+  let offset = (10 - new Date().getUTCHours() + 24) % 24;
+  if (offset > 14) offset -= 24;
+  return offset >= 0 ? `Etc/GMT-${offset}` : `Etc/GMT+${-offset}`;
+}
+
 const api = async (method: string, route: string, body?: unknown) => {
   const response = await fetch(`${url}${route}`, { method, headers: { cookie, origin: url, 'content-type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -119,11 +141,27 @@ const api = async (method: string, route: string, body?: unknown) => {
 };
 const inExtension = <T>(fn: string): Promise<T> => worker.evaluate(fn) as Promise<T>;
 const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+const BROWSER_WORDS: Record<string, string> = { new_page: 'opened', take_snapshot: 'read', click: 'clicked' };
 const saved: string[] = [];
+/**
+ * The console enlarged, so it reads at the store's thumbnail size: `width` CSS pixels (1024: a quarter larger, a
+ * multiple of 8 so both sides are whole) shot at the scale that makes them 1280×800.
+ */
+async function enlarged(page: Page, width = 1024) {
+  const height = width * SIZE.height / SIZE.width;
+  await page.setViewportSize({ width, height });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: SIZE.width / width, mobile: false });
+  // Playwright's own screenshot would shoot at its scale (1), so these are shot by Chrome directly.
+  shooters.set(page, async () => Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+}
+const shooters = new WeakMap<Page, () => Promise<Buffer>>();
 async function save(page: Page, name: string) {
   if (!OUT) return;
   fs.mkdirSync(OUT, { recursive: true });
-  await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+  const shoot = shooters.get(page);
+  if (shoot) fs.writeFileSync(path.join(OUT, `${name}.png`), await shoot());
+  else await page.screenshot({ path: path.join(OUT, `${name}.png`) });
   saved.push(name);
 }
 
@@ -146,7 +184,7 @@ it('shoots the store screenshots', async () => {
   const repo = await h.makeRepo(newId('office'));
   const project = await h.store.createProject('Office', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
-  const shop = `http://${SHOP}:${sitePort}/`;
+  const shop = `https://${SHOP}/`;
   // The agent's script: open the shop and put the paper in the basket; then, asked, place the order (the click asks
   // first). The page's element ids are fixed by SHOP_PAGE (checked by the purchase in the log at the end).
   const [ADD, ORDER] = ['15', '17'];
@@ -167,23 +205,47 @@ it('shoots the store screenshots', async () => {
     await expect.poll(async () => (found = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 60_000 }).toBe(true);
     return found;
   };
-  const taskPage = async () => {
+  /**
+   * The task page with its card, scrolled so the message containing `from` starts the view (nothing cut off above),
+   * cropped above the message box: at a readable size the box can't show whole as well, and half a box looks broken.
+   */
+  const taskPage = async (from: string) => {
     const page = await context.newPage();
     await page.setViewportSize(SIZE);
     const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
     const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
     await page.goto(`${url}/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${task.num}`);
     await page.locator('.browser-ask').first().waitFor();
+    await enlarged(page);
     // The conversation and its card, full width: the details rail folded away.
     if (await page.locator('#tp-rail-toggle[aria-expanded="true"]').count()) { await page.locator('#tp-rail-toggle').click(); await page.mouse.move(640, 790); }
-    await page.locator('.browser-ask').first().scrollIntoViewIfNeeded();
-    await page.waitForTimeout(500);
+    // Unrelated to the picture: tavya's offer to set up push alerts (a person dismisses it the same way).
+    if (await page.locator('#alert-dismiss').count()) { await page.locator('#alert-dismiss').click(); await page.mouse.move(100, 600); }
+    // The agent's steps folded (one line, as once it has finished), and no echo of the rail's shortcut key.
+    await page.evaluate(() => {
+      for (const fold of document.querySelectorAll('details[open] > summary.fold-head')) (fold as any).click();
+      document.getElementById('key-echo')?.remove();
+      document.activeElement?.blur();
+    });
+    const fit = await page.locator('.msg', { hasText: from }).last().evaluate((element: any) => {
+      const thread = document.getElementById('ck-thread');
+      thread.scrollTop += element.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16;
+      // The crop: everything from the message box down keeps its place, unseen.
+      document.querySelector('#ck-thread > .ck-end').style.visibility = 'hidden';
+      const asks = thread.querySelector('.browser-ask').closest('.msg').getBoundingClientRect();
+      return { page: document.scrollingElement.scrollHeight - innerHeight, top: element.getBoundingClientRect().top - thread.getBoundingClientRect().top,
+        asks: innerHeight - asks.bottom };
+    });
+    expect(fit.page, 'the console fits the window').toBeLessThanOrEqual(0);
+    expect(fit.top, 'the first message starts whole').toBeGreaterThanOrEqual(12);
+    expect(fit.asks, 'the approval card ends inside the picture').toBeGreaterThanOrEqual(12);
+    await page.waitForTimeout(1000);
     return page;
   };
 
   // 1. The site card: a new site asks the person first.
   const siteCard = await card(new RegExp(SHOP.replace('.', '\\.')));
-  let page = await taskPage();
+  let page = await taskPage('Order a box of A4');
   await save(page, '2-allow-site');
   await page.close();
   await api('POST', `/api/tasks/${task.id}/elicitations/${siteCard.id}`, { action: 'accept' });
@@ -206,7 +268,7 @@ it('shoots the store screenshots', async () => {
   // 3. A consequential click waits for the person: "Place order" buys.
   await message('Yes, place the order.');
   const orderCard = await card(/Place order/);
-  page = await taskPage();
+  page = await taskPage('Shall I place the order?');
   await save(page, '3-ask-before-buying');
   await page.close();
   await api('POST', `/api/tasks/${task.id}/elicitations/${orderCard.id}`, { action: 'accept' });
@@ -219,10 +281,51 @@ it('shoots the store screenshots', async () => {
   const log = page.locator('details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();
-  // The Browser section at the top: the browser, who may use it, the sites and the log open.
-  await page.locator('[data-personal="browser"]').evaluate((element: any) => element.scrollIntoView({ block: 'start' }));
+  // Only the Browser section (the browser, who may use it, the sites and the log open), enlarged to fill the picture:
+  // its box padded to the picture's shape, rendered at the scale that makes that box 1280 pixels wide.
+  const section = page.locator('[data-personal="browser"]');
+  await section.evaluate((element: any) => element.scrollIntoView({ block: 'center' }));
+  // Nothing else shows: everything around it is hidden (keeping its place, so the section stays on its white card).
+  await section.evaluate((element: any) => {
+    let card = element;
+    while (card && getComputedStyle(card).backgroundColor === 'rgba(0, 0, 0, 0)') card = card.parentElement;
+    const paper = card ? getComputedStyle(card).backgroundColor : '#fff';
+    for (let node = element; node.parentElement && node !== document.documentElement; node = node.parentElement) {
+      for (const sibling of node.parentElement.children) if (sibling !== node) sibling.style.visibility = 'hidden';
+      // Nor the edges of the cards it sits in, which the picture's frame would cut through: all on its own card's paper.
+      Object.assign(node.parentElement.style, { borderColor: 'transparent', boxShadow: 'none', outline: 'none', background: paper });
+    }
+  });
+  await page.mouse.move(0, 0);
+  const pad = 12;
+  // The section narrowed until, padded, it has the picture's shape, so it fills the frame top to bottom (no empty bands).
+  const narrowed = await section.evaluate((element: any, { pad, ratio }: { pad: number; ratio: number }) => {
+    for (let width = element.getBoundingClientRect().width; width > 560; width -= 4) {
+      element.style.width = `${width}px`;
+      const box = element.getBoundingClientRect();
+      if ((box.width + 2 * pad) / (box.height + 2 * pad) <= ratio) return true;
+    }
+    return false;
+  }, { pad, ratio: SIZE.width / SIZE.height });
+  expect(narrowed, 'the Browser section takes the picture’s shape').toBe(true);
+  await section.evaluate((element: any) => element.scrollIntoView({ block: 'center' }));
+  expect((await log.locator('.browser-log-row > span').allInnerTexts()).filter((text) => text && text !== 'Approved'), 'what picture 4 shows of the log')
+    .toEqual(['clicked “Place order” on papercorner.example', 'clicked on papercorner.example', 'read papercorner.example', 'opened papercorner.example']);
+  const box = (await section.boundingBox())!;
+  const width = Math.max(box.width + 2 * pad, (box.height + 2 * pad) * SIZE.width / SIZE.height);
+  const clip = { x: box.x + box.width / 2 - width / 2, y: box.y + box.height / 2 - width * SIZE.height / SIZE.width / 2, width, height: width * SIZE.height / SIZE.width };
+  expect(clip.y, 'the Browser section fits the window').toBeGreaterThanOrEqual(0);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: SIZE.width, height: SIZE.height, deviceScaleFactor: SIZE.width / width, mobile: false });
   await page.waitForTimeout(400);
-  await save(page, '4-sites-and-activity');
+  if (OUT) {
+    fs.mkdirSync(OUT, { recursive: true });
+    const file = path.join(OUT, '4-sites-and-activity.png');
+    await page.screenshot({ path: file, clip });
+    // The scale rounds to a pixel either way: exactly the store's size.
+    execFileSync('convert', [file, '-resize', `${SIZE.width}x${SIZE.height}!`, file]);
+    saved.push('4-sites-and-activity');
+  }
   await page.close();
 
   // The small promo tile (440×280): tavya's mark and what the extension is for.
@@ -242,7 +345,9 @@ it('shoots the store screenshots', async () => {
   await page.close();
 
   const entries = (await api('GET', '/api/user/browser')).log;
-  expect(entries.some((e: any) => e.site === SHOP && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);
+  // One row per action, as picture 4 shows it: each ask's row became its answer's.
+  expect(entries.filter((e: any) => e.taskId === task.id).reverse().map((e: any) => [BROWSER_WORDS[e.action] ?? e.action, e.target ?? '', e.outcome].join(' ').replace(/ +/g, ' ')))
+    .toEqual(['opened done', 'read done', 'clicked done', 'clicked Place order approved']);
   if (OUT) for (const name of saved) {
     const size = execFileSync('identify', ['-format', '%wx%h', path.join(OUT, `${name}.png`)]).toString();
     expect(size, name).toBe(`${SIZE.width}x${SIZE.height}`);

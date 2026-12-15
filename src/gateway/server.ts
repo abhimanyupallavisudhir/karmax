@@ -51,7 +51,7 @@ import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
-import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
+import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
@@ -66,7 +66,7 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import { ConflictError } from '../platform/errors.js';
+import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -126,7 +126,7 @@ import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
-import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
+import { createFileShare, FILE_LINKS_OFF, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
@@ -288,6 +288,8 @@ export interface GatewayDeps {
   nativePush?: import('../collaboration/native-push.js').NativePush;
   /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
   desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
+  /** A test alert to each of a person's devices, and each push service's answer (PushDeliveryAdapter.test). */
+  pushTest?: (userId: string, urgency: import('../domain/types.js').Urgency) => Promise<import('../domain/types.js').PushSend[]>;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
@@ -379,7 +381,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
-  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
@@ -2023,7 +2025,10 @@ export class Gateway {
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
+    const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
+        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
@@ -2048,7 +2053,7 @@ export class Gateway {
             ws.on('error', () => {});
             if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
-              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay', clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
@@ -2547,8 +2552,11 @@ export class Gateway {
           }
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
+          const missedAlert = await this.missedAlertView(current.user.id);
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
           preferences: (await this.deps.store.userPreferences(current.user.id)),
+          // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
+          ...(missedAlert ? { missedAlert } : {}),
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -3320,7 +3328,7 @@ export class Gateway {
         }
         let share = (await currentShare(store, taskId, role));
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public conversation sharing is disabled by organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(SHARING_OFF);
           const view = await api.getTaskView(token, taskId);
           const transcript = view?.transcripts?.find(t => t.role === role);
           const messages = transcript?.messages ?? (role === 'do' ? view?.messages : undefined);
@@ -5305,6 +5313,18 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
       }
+      // The first urgent ask that could not interrupt this person, while still
+      // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
+      // Without organizationId: whichever of the person's organizations has one.
+      if (p === '/api/inbox/unalerted') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
+        if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
+        if (method === 'DELETE') {
+          await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
+          return this.json(res, 200, { missed: null });
+        }
+      }
       if (p === '/api/inbox/preferences') {
         const subject = requireHumanSubject(callerIdentity);
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
@@ -5333,6 +5353,24 @@ export class Gateway {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
       }
+      // The push log (7 days): each push to each of the person's devices and what its push service answered.
+      if (p === '/api/user/push-sends' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const device = url.searchParams.get('device') ?? undefined;
+        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
+          ...(device ? { deviceId: device } : {}) }));
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      if (p === '/api/user/push-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const sent = await this.deps.pushTest(subject.userId, urgency as import('../domain/types.js').Urgency);
+        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
+        return this.json(res, 200, { sent });
+      }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
         const subject = requireHumanSubject(callerIdentity);
@@ -5345,7 +5383,7 @@ export class Gateway {
           return browser;
         };
         if (!pushSubscription[1] && method === 'GET')
-          return this.json(res, 200, (await store.listPushSubscriptions(subject.userId)).map(shown));
+          return this.json(res, 200, (await store.listPushDevices(subject.userId)).map(shown));
         if (!pushSubscription[1] && method === 'POST') {
           const b = await this.body(req);
           if (b.label !== undefined && typeof b.label !== 'string') return this.json(res, 400, { error: 'label must be text' });
@@ -6673,7 +6711,7 @@ export class Gateway {
         }
         let share = await currentFileShare(store, projectId, filePath);
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
           const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
           try {
             share = await createFileShare(store, projectId, filePath, actorPrincipal(callerIdentity.actor), async () => {
@@ -6681,6 +6719,8 @@ export class Gateway {
               return { pins, kind: node.kind };
             });
           } catch (error) {
+            // An error that names its own status (links switched off meanwhile: 409) is answered as such.
+            if (errorStatus(error, 0)) throw error;
             const message = error instanceof Error ? error.message : String(error);
             return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
           }
@@ -8954,12 +8994,12 @@ export class Gateway {
       }
       if (p === '/api/queue/prioritize' && method === 'POST') {
         const b = await this.body(req);
-        await api.reorderQueue(token, b.domain, b.taskId);
+        await api.reorderQueue(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/queue/move' && method === 'POST') {
         const b = await this.body(req);
-        await api.moveQueueItem(token, b.domain, b.taskId, b.beforeTaskId || undefined);
+        await api.moveQueueItem(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId, b.beforeTaskId || undefined);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/agent-queue' && method === 'GET') {
@@ -13061,7 +13101,7 @@ export class Gateway {
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
-      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request.`;
+      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request: it is reserved for 30 minutes from this approval.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
@@ -13235,8 +13275,8 @@ export class Gateway {
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {
-        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
-          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' && body.owner !== 'person' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined, online: (userId) => this.relayHub?.relayStatus(userId).online ?? false });
         void this.relayHub?.recheckAll(taskId);
         return this.json(res, 200, answer);
       } catch (error) { return failed(error); }
@@ -13279,7 +13319,8 @@ export class Gateway {
       const t = await taskOf(entry.taskId);
       return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
     }));
-    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+    // Approvals only: a step to turn it on is done on the computer, and ticks itself.
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed && !r.want)
       .map(async (r) => {
         const num = (await taskOf(r.taskId))?.num;
         return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
@@ -14310,7 +14351,7 @@ export class Gateway {
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
-    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page, Date.now(), { everywhere: true }));
   }
 
   /** A project's task list: `q` evaluated over the project, a page of it when
@@ -14556,6 +14597,16 @@ export class Gateway {
   /** Bind the pre-OAuth affirmative click to the identity returned by the social
    * provider. The opaque, short-lived HttpOnly cookie contains no policy data or
    * user identifier; the server consumes its hashed one-time record here. */
+  /** The first urgent ask that could not alert this person, as the console shows it
+   * (wiki features/push-and-voice § Who an ask can alert): in one organization, or any. */
+  private async missedAlertView(userId: string, organizationId?: string) {
+    const store = this.deps.store;
+    const missed = organizationId ? await store.missedAlert(userId, organizationId) : await store.missedAlertAnywhere(userId);
+    if (!missed) return null;
+    const task = (await store.taskHeaders([missed.taskId])).get(missed.taskId);
+    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
+  }
+
   private async consumeSignupPolicyAcceptance(req: http.IncomingMessage, userId: string, email: string): Promise<void> {
     const cookie = String(req.headers.cookie ?? '').split(';').map((part) => part.trim())
       .find((part) => part.startsWith('krmax_policy_acceptance='));

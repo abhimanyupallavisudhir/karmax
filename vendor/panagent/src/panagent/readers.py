@@ -109,6 +109,8 @@ def read_claude_code(text: str, *, source_uri: str | None = None, **_: Any) -> d
                 # Claude Code 2.1.300+ records each API request beside the conversation.
                 "api-request",
                 "api-request-blob",
+                # Claude Code 2.1.337+: which provider and credential served the requests.
+                "api-request-route",
                 "api-request-shape",
                 "atis-latch",
                 "attachment",

@@ -239,10 +239,12 @@ export class AccountErasureService {
       const db = this.store.db, principal = `user:${userId}`;
       for (const org of await this.store.listOrganizations(userId)) await this.store.removeOrganizationMembership(org.id, userId);
       await db.prepare('DELETE FROM delivery_outbox WHERE inboxId IN (SELECT id FROM inbox WHERE userId=?)').run(userId);
-      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
+      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'push_sends', 'alert_rings', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
         await db.prepare(`DELETE FROM ${table} WHERE userId=?`).run(userId);
       for (const table of ['project_memberships', 'task_subscribers']) await db.prepare(`DELETE FROM ${table} WHERE principalKey=?`).run(principal);
       await db.prepare('DELETE FROM principal_grants WHERE principalId=?').run(principal);
+      // Which devices they had (labels like "Chrome on Android") and why each went: theirs alone, kept for nothing else.
+      await db.prepare("DELETE FROM audit_log WHERE scopeKey=? AND action IN ('push-device.added', 'push-device.removed')").run(principal);
       await db.prepare('UPDATE preview_leases SET revokedAt=? WHERE createdBy IN (?,?)').run(Date.now(), userId, principal);
       // Every task's permission to act for them is revoked, keeping nothing of
       // them but that it was (a tombstone naming its task: never restored).
