@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -197,13 +198,31 @@ describe('default CDP endpoint', () => {
   // URL from the environment or the agent (AU-14/AU-32).
   beforeEach(() => { vi.resetModules(); });
 
-  it('is the loopback port 9222 unless configured', async () => {
+  // tavya's own port, never Chrome's conventional 9222, which agents' own browsers take by habit (#1456).
+  it('is the loopback port 19222 unless configured', async () => {
     vi.stubEnv('KARMAX_CDP_PORT', '');
     const defaults = await import('../src/autonomy/cdp-endpoint.js');
     const { WORLD_CDP_URL } = await import('../src/autonomy/task-browser.js');
-    expect(defaults.DEFAULT_CDP_PORT).toBe(9222);
-    expect(WORLD_CDP_URL).toBe('http://127.0.0.1:9222');
+    expect(defaults.DEFAULT_CDP_PORT).toBe(19222);
+    expect(WORLD_CDP_URL).toBe('http://127.0.0.1:19222');
     expect(() => assertLoopback(WORLD_CDP_URL)).not.toThrow();
+    // The agent is told so, with the port its browser tools use.
+    expect(defaults.BROWSER_PORT_NOTE).toContain('port 19222 of this computer');
+  });
+
+  // One port: the scripts that run in a world without importing it (the launcher,
+  // the fill helper) default to the same number, and the launcher is given it.
+  it('is the one default every consumer uses', async () => {
+    vi.stubEnv('KARMAX_CDP_PORT', '');
+    const { DEFAULT_CDP_PORT } = await import('../src/autonomy/cdp-endpoint.js');
+    const source = (file: string) => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+    expect(source('autonomy/chrome-cdp-launcher.mjs')).toContain(`const PORT = Number(process.env.KARMAX_CDP_PORT) || ${DEFAULT_CDP_PORT};`);
+    expect(source('autonomy/cdp-fill.mjs')).toContain(`process.env.KARMAX_CDP_PORT || ${DEFAULT_CDP_PORT}}`);
+    expect(source('agent/remote-process.ts')).toContain('KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT)');
+    expect(source('autonomy/config-homes.ts')).toContain('KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT)');
+    for (const file of ['autonomy/chrome-cdp-launcher.mjs', 'autonomy/cdp-fill.mjs', 'autonomy/cdp-endpoint.ts', 'autonomy/task-browser.ts',
+      'autonomy/world-fill.ts', 'agent/remote-process.ts', 'autonomy/config-homes.ts'])
+      expect(source(file)).not.toMatch(/(?:\|\||:|=)\s*['"`]?9222\b/);
   });
 
   it('follows KARMAX_CDP_PORT', async () => {
@@ -217,6 +236,6 @@ describe('default CDP endpoint', () => {
   it('ignores a KARMAX_CDP_PORT that is not a number', async () => {
     vi.stubEnv('KARMAX_CDP_PORT', 'chrome');
     const defaults = await import('../src/autonomy/cdp-endpoint.js');
-    expect(defaults.DEFAULT_CDP_PORT).toBe(9222);
+    expect(defaults.DEFAULT_CDP_PORT).toBe(19222);
   });
 });

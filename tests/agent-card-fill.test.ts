@@ -58,7 +58,7 @@ it.each([
       task: { projectId: project.id, title: task.title, prompt: '', project: {}, workflow: 'just-do' } as any });
     expect(fillCardInWorld).toHaveBeenCalledTimes(inWorld ? 1 : 0);
     expect(fillViaCdp).toHaveBeenCalledTimes(inWorld ? 0 : 3);
-    for (const [, call] of fillCardInWorld.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:9222');
+    for (const [, call] of fillCardInWorld.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:19222');
     for (const [call] of fillViaCdp.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:45999');
     expect(ownBrowser.mock.calls).toEqual(inWorld ? [] : [[task.id]]);
   } finally {

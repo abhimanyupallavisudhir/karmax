@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { asyncLocalStorage, Context } from '@temporalio/activity';
-import { restartCause } from '../src/domain/turn-admission.js';
-import { attemptRestartCause, type AttemptProcess } from '../src/activities/attempt-process.js';
+import { ApplicationFailure } from '@temporalio/common';
+import { restartCause, restartLabel } from '../src/domain/turn-admission.js';
+import { attemptRestart, attemptRestartCause, failureKind, recordAttemptFailure, type AttemptProcess } from '../src/activities/attempt-process.js';
+import { AgentToolsUnavailable, NetworkEdgeBlock, ProviderFailure, ProviderOutage } from '../src/agent/limits.js';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { Store } from '../src/store/db.js';
@@ -94,5 +96,74 @@ describe('why a turn restarted', () => {
       expect(warn.mock.calls.filter(([text]) => String(text).includes('restart cause'))).toHaveLength(1);
       await world.destroy();
     } finally { warn.mockRestore(); await store.close(); }
+  });
+});
+
+// Incident restarts:organization:1797367439227 (2026-12-15): 8 restarts in 81 attempts, every one "failure",
+// and only the tasks' histories said which were a revoked sign-in, a sandbox E2B could not place, or a browser
+// port another process held. Each failure now records its kind for the attempt that resumes it.
+describe('what kind of failure a turn restarted after', () => {
+  const infra = (error: Error) => ApplicationFailure.create({ message: error.message, type: 'agent-infra', nonRetryable: false, cause: error });
+
+  it('reads the kind from the failure and its causes, as production reported them', () => {
+    // #1456, 19:48–20:45: its browser's port was held by the agent's own Chrome.
+    expect(failureKind(infra(new AgentToolsUnavailable([{ name: 'chrome-devtools', status: 'failed' }])))).toBe('tools');
+    // #1480, 19:07: the login was revoked.
+    expect(failureKind(infra(new ProviderOutage('API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}')))).toBe('auth');
+    expect(failureKind(ApplicationFailure.create({ message: 'refused', type: 'agent-limit', nonRetryable: true,
+      details: [{ kind: 'credential' }] }))).toBe('auth');
+    expect(failureKind(infra(new ProviderFailure('refused', { kind: 'credential' } as any)))).toBe('auth');
+    // #1456, 19:12: E2B could not place the sandbox.
+    expect(failureKind(ApplicationFailure.create({ message: '504: Failed to place sandbox', type: 'world-infra', nonRetryable: false }))).toBe('sandbox');
+    expect(failureKind(infra(new Error('Sandbox is probably not running anymore')))).toBe('sandbox');
+    // A network edge's block page says "Failed to authenticate" too, and is no sign-in.
+    expect(failureKind(infra(new NetworkEdgeBlock('claude', 'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare')))).toBe('other');
+    expect(failureKind(infra(new Error('Agent exited with code 1')))).toBe('other');
+    expect(failureKind(undefined)).toBe('other');
+  });
+
+  it('keeps it on the record of the process that failed, for the next attempt', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      expect(await attemptRestart(store, 'turn', 1, OLD)).toEqual({});
+      await recordAttemptFailure(store, 'turn', infra(new AgentToolsUnavailable([{ name: 'chrome-devtools', status: 'failed' }])), OLD);
+      expect(await attemptRestart(store, 'turn', 2, OLD)).toEqual({ cause: 'failure', failure: 'tools' });
+      // That attempt is recorded afresh: a failure with no kind recorded (a lost heartbeat) is "other".
+      expect(await attemptRestart(store, 'turn', 3, OLD)).toEqual({ cause: 'failure', failure: 'other' });
+      // Another process's record is not this one's to label; a deploy says what ended it.
+      await recordAttemptFailure(store, 'turn', new Error('OAuth token revoked'), NEW_RELEASE);
+      expect(await attemptRestart(store, 'turn', 4, NEW_RELEASE)).toEqual({ cause: 'deploy' });
+      await recordAttemptFailure(store, 'turn', new Error('OAuth token revoked'), NEW_RELEASE);
+      expect(await attemptRestart(store, 'turn', 5, NEW_RELEASE)).toEqual({ cause: 'failure', failure: 'auth' });
+      // Nothing to label without a turn, and a store that fails is no reason to fail the turn.
+      await recordAttemptFailure(store, undefined, new Error('x'));
+      await expect(recordAttemptFailure({ kvGet: async () => { throw new Error('down'); }, kvSet: async () => undefined }, 'turn', new Error('x'))).resolves.toBeUndefined();
+    } finally { await store.close(); }
+  });
+
+  it('labels a restart as the metrics count it', () => {
+    expect(restartLabel(null, null)).toBeUndefined();
+    expect(restartLabel('deploy', null)).toBe('deploy');
+    expect(restartLabel('restart', 'tools')).toBe('restart');
+    expect(restartLabel('failure', 'sandbox')).toBe('failure:sandbox');
+    // A failure before the kinds were kept, or one this release does not know.
+    expect(restartLabel('failure', null)).toBe('failure:unknown');
+    expect(restartLabel('failure', 'gremlins')).toBe('failure:unknown');
+  });
+
+  it('keeps the kind on the attempt’s admission, only for a failure', async () => {
+    const store = await Store.create(':memory:');
+    try {
+      const project = await store.createProject('Restarts');
+      const task = await store.createTask({ projectId: project.id, title: 'Work', workflow: 'just-do', workflowVersion: '1.0.0', params: {} as any });
+      const admission = { organizationId: project.organizationId!, projectId: project.id, taskId: task.id, provider: 'anthropic', fundingSource: 'customer' as const };
+      await store.admitAgentUsage({ ...admission, id: 'turn' });
+      await store.admitAgentUsage({ ...admission, id: 'turn:attempt:2', retryOf: ['turn'], restartCause: 'failure', restartFailure: 'auth' });
+      await store.admitAgentUsage({ ...admission, id: 'turn:attempt:3', retryOf: ['turn', 'turn:attempt:2'], restartCause: 'deploy', restartFailure: 'tools' });
+      const rows = await store.db.prepare('SELECT id, restartCause, restartFailure FROM usage_admissions ORDER BY id').all();
+      expect(rows).toEqual([{ id: 'turn', restartCause: null, restartFailure: null },
+        { id: 'turn:attempt:2', restartCause: 'failure', restartFailure: 'auth' },
+        { id: 'turn:attempt:3', restartCause: 'deploy', restartFailure: null }]);
+    } finally { await store.close(); }
   });
 });
