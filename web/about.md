@@ -14,7 +14,7 @@ Every piece of work is a task on a list. A task gets its own agent (Claude Code,
 
 ## Who makes it
 
-![Abhimanyu Pallavi Sudhir]({{origin}}/media/founder.jpg) Abhimanyu Pallavi Sudhir founded tavya and builds it. Find Abhimanyu on [X](https://x.com/abhimanyupasu/), [YouTube](https://www.youtube.com/@abhimanyupallavisudhir6007) and [GitHub](https://github.com/abhimanyupallavisudhir).
+![Abhimanyu Pallavi Sudhir]({{origin}}/media/founder.jpg) Abhimanyu Pallavi Sudhir founded tavya and builds it. Find Abhimanyu on [X](https://x.com/abhimanyupasu/), [GitHub](https://github.com/abhimanyupallavisudhir) and [LessWrong](https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir).
 
 ## Built with itself
 

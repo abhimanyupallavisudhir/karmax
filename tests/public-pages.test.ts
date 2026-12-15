@@ -90,8 +90,9 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
     // Its founder is a person with a face and profiles of their own: the profiles are theirs, not the product's.
     expect(organization.founder).toEqual({ '@type': 'Person', '@id': `${base}/about#founder`, name: 'Abhimanyu Pallavi Sudhir', url: `${base}/about`,
-      image: `${base}/media/founder.jpg`, sameAs: ['https://x.com/abhimanyupasu/', 'https://www.youtube.com/@abhimanyupallavisudhir6007', 'https://github.com/abhimanyupallavisudhir'] });
+      image: `${base}/media/founder.jpg`, sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] });
     expect(organization.sameAs).not.toContain('https://x.com/abhimanyupasu/');
+    expect(page.body).not.toContain('youtube.com');
     const portrait = await get('/media/founder.jpg');
     expect([portrait.status, portrait.headers['content-type']]).toEqual([200, 'image/jpeg']);
     expect(organization.description).toContain('Run Claude Code, Codex, and open models together.');
@@ -156,9 +157,10 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(about).toContain(`<code class="md-inline">${base}/mcp</code>`);
     // Who makes it: a face and the founder's own profiles.
     expect(about).toContain(`<img src="${base}/media/founder.jpg" alt="Abhimanyu Pallavi Sudhir"`);
-    for (const profile of ['https://x.com/abhimanyupasu/', 'https://www.youtube.com/@abhimanyupallavisudhir6007', 'https://github.com/abhimanyupallavisudhir']) {
+    for (const profile of ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir']) {
       expect(about).toContain(`href="${profile}"`);
     }
+    expect(about).not.toContain('youtube.com');
     expect(title((await get('/changelog')).body)).toBe('Changelog · tavya');
     const missing = await get('/compare/no-such-product');
     expect([missing.status, missing.headers['x-robots-tag']]).toEqual([404, 'noindex']);

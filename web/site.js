@@ -309,6 +309,6 @@
   const sameAs = [source, 'https://www.npmjs.com/package/@tavya/cli', 'https://registry.modelcontextprotocol.io/v0/servers?search=io.tavya/tavya'];
   // Who makes it (schema.org founder, and /about's "Who makes it"): their own profiles, not the product's.
   const founder = { name: 'Abhimanyu Pallavi Sudhir', image: '/media/founder.jpg',
-    sameAs: ['https://x.com/abhimanyupasu/', 'https://www.youtube.com/@abhimanyupallavisudhir6007', 'https://github.com/abhimanyupallavisudhir'] };
+    sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] };
   root.KarmaxSite = { pages, landing, compare, compareCell, compareMark, comparisonTable, answers, glossary, glossaryList, source, sameAs, founder };
 })(typeof globalThis === 'object' ? globalThis : this);
