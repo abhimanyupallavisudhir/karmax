@@ -370,6 +370,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // task's field are checked by the API (the person approved for, or who may edit the task).
   if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)) return 'none';
   if (/^\/api\/organizations\/[^/]+\/auto-approve$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  // Approval budgets (wiki features/approval-budgets): every member reads the pills; the handler asks payment authority to top one up, and payment:read (or being it) for its history.
+  if (/^\/api\/organizations\/[^/]+\/approval-budgets(?:\/[^/]+(?:\/top-up)?)?$/.test(p)) return read ? 'organization:read' : 'none';
   if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
@@ -11210,6 +11212,8 @@ export class Gateway {
       if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)
         || /^\/api\/organizations\/[^/]+\/auto-approve$/.test(p))
         return this.autoApproveRoute(req, res, method, p, url, callerIdentity, token);
+      const approvalBudget = p.match(/^\/api\/organizations\/([^/]+)\/approval-budgets(?:\/([^/]+)(\/top-up)?)?$/);
+      if (approvalBudget) return this.approvalBudgetRoute(req, res, method, url, token, approvalBudget);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
@@ -13071,11 +13075,20 @@ export class Gateway {
     let result;
     try {
       // Either answers a request already decided with its outcome, changing nothing.
+      // An approval draws on the approver's approval budget (wiki features/approval-budgets):
+      // an Authorizer's fork draws on the Authorizer's.
       result = decision === 'deny' ? await budget.deny(request.id, principal)
-        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true });
+        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller) });
     } catch (error) {
       if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
       throw error;
+    }
+    // Past what is left of it: refused for this approver, still waiting, and asked of whoever can top them up.
+    if (result.approvalShort && card) {
+      const routed = await this.deps.api!.routeApprovalShortfall(request, card, result.approvalShort);
+      await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
+      return { status: 409, body: { error: `${routed.text}. It still waits${routed.audience.length ? ' and was passed on to whoever can top that budget up' : ''}.`,
+        result, shortfall: result.approvalShort } };
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
@@ -13184,6 +13197,14 @@ export class Gateway {
       if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
       await store.kvSet(key, String(Date.now()));
       const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
+      // approved at once as its person; refused, it is announced and waits for them.
+      if (routed?.auto) {
+        const approved = await this.autoApproveSpend(request, card, routed.auto);
+        if (approved) return { status: 200, body: { routed: true, approvedAutomatically: true, result: approved } };
+        const audience = await this.deps.api!.announceSpend(request, card, routed.authorizerRoute, [`user:${routed.auto}`]);
+        return { status: 200, body: { routed: true, audience, authorizerRoute: routed.authorizerRoute } };
+      }
       return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
     }
     if (!card.scopeId) return { status: 200, body: { routed: false } };
@@ -13194,6 +13215,74 @@ export class Gateway {
     if (gone) return { status: 200, body: { routed: false, status: gone.status, reason: gone.reason } };
     const routed = await this.routeToOwner(request, card);
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
+  }
+
+  /**
+   * Approval budgets (wiki features/approval-budgets):
+   * - `GET /api/organizations/:id/approval-budgets?principals=user:a,avatar:b`: each one's pill (left,
+   *   original, tone, topped up when and by whom; `unlimited` shows none);
+   * - `GET …/approval-budgets/:principal`: its pill and audit trail (it, or payment:read);
+   * - `POST …/approval-budgets/:principal/top-up {amount}`: payment authority over it; from the giver's own pool when limited;
+   * - `DELETE …/approval-budgets/:principal`: a person's budget removed (unlimited again).
+   */
+  private async approvalBudgetRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL, token: string, match: RegExpMatchArray) {
+    const api = this.deps.api!;
+    const organizationId = decodeURIComponent(match[1]!);
+    const principal = match[2] ? decodeURIComponent(match[2]) : undefined;
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
+      { error: error instanceof Error ? error.message : String(error) });
+    try {
+      if (!principal) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
+        const principals = (url.searchParams.get('principals') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+        return this.json(res, 200, await api.approvalBudgets(token, organizationId, principals));
+      }
+      if (match[3]) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+        const body = await this.body(req);
+        const view = await api.topUpApprovalBudget(token, organizationId, principal, body.amount);
+        return this.json(res, 200, view);
+      }
+      if (method === 'GET') return this.json(res, 200, await api.approvalBudgetTrail(token, organizationId, principal));
+      if (method === 'DELETE') return this.json(res, 200, await api.removeApprovalBudget(token, organizationId, principal));
+      return this.json(res, 405, { error: 'GET or DELETE' });
+    } catch (error) { return failed(error); }
+  }
+
+  /**
+   * A spend approved under `userId`'s "Approve all I hold" (wiki
+   * features/approval-budgets § Approve all I hold): re-checked now, then
+   * approved as they would, drawing on the approval budget someone set them —
+   * never past it, Owners included. Recorded as theirs, listed with Revoke, and
+   * the task is told. Undefined when it did not approve.
+   */
+  private async autoApproveSpend(request: any, card: import('../autonomy/payments.js').Card, userId: string) {
+    const api = this.deps.api!;
+    const store = this.deps.store;
+    const task = await store.getTask(request.taskId);
+    if (!task || !this.deps.paymentRegistry && !this.deps.payments) return undefined;
+    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId))) return undefined;
+    const token = await api.autoApproverToken(userId, task, request.organizationId);
+    if (!token) return undefined;
+    try {
+      const caller = await this.deps.tokens.verify(token);
+      const judged = caller && await this.authz.authorize(await this.authz.principalOf(caller, token), { kind: 'decide-request', type: 'spend',
+        verb: 'approve', organizationId: request.organizationId, request, card } as never);
+      if (!judged?.allow) return undefined;
+    } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const result = await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!)
+      .approve(request.id, `user:${userId}`, false, { automatic: true }).catch(() => undefined);
+    if (result?.status !== 'granted') return undefined;
+    const at = Date.now();
+    const route = { ...(JSON.parse(await store.kvGet(`spend-authorizer-route:${request.id}`) ?? 'null') ?? {}), auto: { userId, at } };
+    await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
+    const amount = `${(request.amount / 100).toFixed(2)} ${String(request.currency).toUpperCase()}`;
+    await api.noteAutoApproval({ kind: 'spend', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId: request.organizationId,
+      userId, at, what: `pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”` });
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: at,
+      payload: { requestId: request.id, status: result.status, by: `user:${userId}`, automatic: true } });
+    return result;
   }
 
   /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */

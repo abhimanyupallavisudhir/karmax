@@ -369,6 +369,21 @@ type EventRow = { seq: number; type: string; taskId: string; ts: number; payload
 const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
   ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
 
+/** A pool's row (wiki features/approval-budgets). `granted` is a person's: what they
+ * were given in all (left = granted − live draws); null on an agent's row, whose pool
+ * is its task budget. `original` is what was left right after the last top-up. */
+export interface ApprovalBudgetRow {
+  organizationId: string; principal: string; currency: string; granted: number | null;
+  original: number; toppedUpAt: number; toppedUpBy?: string;
+}
+export interface ApprovalLedgerEntry {
+  id: string; organizationId: string; principal: string;
+  /** top-up (+, from `counterpart` when an agent or budgeted person gave it), give (−, to `counterpart`),
+   *  set (a budget set from unlimited), unlimited (budget removed), budget (a task budget edit), migration. */
+  kind: 'top-up' | 'give' | 'set' | 'unlimited' | 'budget' | 'migration';
+  amount: number; currency: string; by?: string; counterpart?: string; note?: string; createdAt: number;
+}
+
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
   transaction<T>(operation: () => Promise<T>): Promise<T> {
@@ -1386,6 +1401,22 @@ export class Store {
         providerAuthorizationId TEXT, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         expiresAt INTEGER NOT NULL, resolvedBy TEXT, participant TEXT
       );
+      -- Approval budgets (wiki features/approval-budgets): a person's pool to
+      -- approve spending beyond requesters' budgets (an agent's pool is its task
+      -- budget; its row holds only what the colour is measured against).
+      -- granted NULL: an agent's row, or a person's before any budget.
+      CREATE TABLE IF NOT EXISTS approval_budgets (
+        organizationId TEXT NOT NULL, principal TEXT NOT NULL, currency TEXT NOT NULL,
+        granted INTEGER, original INTEGER NOT NULL, toppedUpAt INTEGER NOT NULL, toppedUpBy TEXT,
+        PRIMARY KEY (organizationId, principal)
+      );
+      -- Its audit trail: every top-up, give, take-back and budget set (draws and
+      -- refunds are read from the spend requests themselves).
+      CREATE TABLE IF NOT EXISTS approval_budget_ledger (
+        id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL,
+        amount INTEGER NOT NULL, currency TEXT NOT NULL, byPrincipal TEXT, counterpart TEXT,
+        note TEXT, createdAt INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS payment_transactions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT,
         taskId TEXT, cardId TEXT, spendRequestId TEXT, provider TEXT NOT NULL,
@@ -1895,6 +1926,11 @@ export class Store {
     // Which of the task's agents asked: an agent's own budget counts only its spend.
     const spendCols = (await this.db.prepare('PRAGMA table_info(payment_spend_requests)').all()) as { name: string }[];
     if (!spendCols.some((c) => c.name === 'participant')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN participant TEXT'));
+    // Whose approval budget an approval drew on, and how much of it the requester's own budget covered.
+    if (!spendCols.some((c) => c.name === 'approvalPool')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN approvalPool TEXT'));
+    if (!spendCols.some((c) => c.name === 'covered')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN covered INTEGER'));
+    (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_payment_requests_pool ON payment_spend_requests(approvalPool, organizationId) WHERE approvalPool IS NOT NULL'));
+    (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_approval_budget_ledger ON approval_budget_ledger(organizationId, principal, createdAt)'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_provider_external ON cards(provider, externalId) WHERE externalId IS NOT NULL'));
     // One inbox row per (user, task, kind): a notification is a LIVE ask, not a
     // copy of the event log. Older builds keyed rows by EVENT, so a task sitting
@@ -12054,7 +12090,7 @@ export class Store {
     const nested = this.db.inTransaction();
     if (!nested) (await this.db.exec('BEGIN IMMEDIATE'));
     try {
-      if (this.db.dialect === 'postgres') (await this.db.exec('LOCK TABLE cards, payment_spend_requests IN SHARE ROW EXCLUSIVE MODE'));
+      if (this.db.dialect === 'postgres') (await this.db.exec('LOCK TABLE cards, payment_spend_requests, approval_budgets IN SHARE ROW EXCLUSIVE MODE'));
       const result = await fn();
       if (!nested) (await this.db.exec('COMMIT'));
       return result;
@@ -12354,13 +12390,84 @@ export class Store {
 
     (await this.expirePaymentSpendRequests());
     const ids = family ? (await this.paymentBudgetFamily(taskId)).taskIds : [taskId];
+    const now = Date.now();
     const row = (await this.db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount FROM payment_spend_requests
       WHERE taskId IN (${ids.map(() => '?').join(',')}) AND (status IN ('authorizing','consumed','settled')
         OR (status='authorized' AND expiresAt>?))${currency ? ' AND LOWER(currency)=?' : ''}${participant ? " AND COALESCE(participant, 'do')=?" : ''}`)
-      .get(...ids, Date.now(), ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as any;
-    return Number(row?.amount ?? 0);
+      .get(...ids, now, ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as any;
+    // What these tasks' agents approved for others beyond the others' budgets
+    // counts as their own spend (wiki features/approval-budgets): an agent's
+    // pool is its budget. An agent's own budget counts only its own payments.
+    const drawn = participant ? 0 : (await this.approvalDraws(ids.map((id) => `task:${id}`), { excludeTaskIds: ids, currency, now }));
+    return Number(row?.amount ?? 0) + drawn;
   
     });
+  }
+  /**
+   * What approvals drew on these approval pools and still hold: the part of
+   * each live request (reserved, authorized and unexpired, consumed, settled)
+   * beyond what its requester's own budget covered. A request cancelled,
+   * denied or expired drops out, and a lower charge shrinks it first, so a
+   * draw is refunded by the same predicate that releases spend.
+   */
+  async approvalDraws(pools: string[], opts: { organizationId?: string; excludeTaskIds?: string[]; currency?: string; now?: number } = {}): Promise<number> {
+    if (!pools.length) return 0;
+    const exclude = opts.excludeTaskIds ?? [];
+    const row = (await this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN amount > COALESCE(covered, 0) THEN amount - COALESCE(covered, 0) ELSE 0 END), 0) AS drawn
+      FROM payment_spend_requests WHERE approvalPool IN (${pools.map(() => '?').join(',')})
+        AND (status IN ('authorizing','consumed','settled') OR (status='authorized' AND expiresAt>?))
+        ${opts.organizationId ? ' AND organizationId=?' : ''}${opts.currency ? ' AND LOWER(currency)=?' : ''}
+        ${exclude.length ? ` AND taskId NOT IN (${exclude.map(() => '?').join(',')})` : ''}`)
+      .get(...pools, opts.now ?? Date.now(), ...(opts.organizationId ? [opts.organizationId] : []),
+        ...(opts.currency ? [opts.currency] : []), ...exclude)) as any;
+    return Number(row?.drawn ?? 0);
+  }
+  /** Record whose approval budget an approval drew on (and what the requester's own budget covered). */
+  async setPaymentSpendRequestDraw(id: string, pool: string | null, covered: number | null): Promise<void> {
+    (await this.db.prepare('UPDATE payment_spend_requests SET approvalPool=?, covered=? WHERE id=?').run(pool, covered, id));
+  }
+  /** Requests that drew on a pool, newest first: the draws and refunds of its audit trail. */
+  async approvalDrawRequests(organizationId: string, pools: string[], limit = 100): Promise<any[]> {
+    if (!pools.length) return [];
+    return (await this.db.prepare(`SELECT id, taskId, amount, currency, covered, approvalPool, status, resolvedBy, createdAt, updatedAt, expiresAt
+      FROM payment_spend_requests WHERE organizationId=? AND approvalPool IN (${pools.map(() => '?').join(',')})
+      ORDER BY updatedAt DESC LIMIT ?`).all(organizationId, ...pools, limit)) as any[];
+  }
+  async getApprovalBudget(organizationId: string, principal: string): Promise<ApprovalBudgetRow | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM approval_budgets WHERE organizationId=? AND principal=?').get(organizationId, principal)) as any;
+    return row ? { organizationId: String(row.organizationId), principal: String(row.principal), currency: String(row.currency),
+      granted: row.granted === null || row.granted === undefined ? null : Number(row.granted), original: Number(row.original),
+      toppedUpAt: Number(row.toppedUpAt), ...(row.toppedUpBy ? { toppedUpBy: String(row.toppedUpBy) } : {}) } : undefined;
+  }
+  async listApprovalBudgets(organizationId: string): Promise<ApprovalBudgetRow[]> {
+    const rows = (await this.db.prepare('SELECT principal FROM approval_budgets WHERE organizationId=? ORDER BY principal').all(organizationId)) as any[];
+    const out: ApprovalBudgetRow[] = [];
+    for (const row of rows) { const budget = await this.getApprovalBudget(organizationId, String(row.principal)); if (budget) out.push(budget); }
+    return out;
+  }
+  async putApprovalBudget(row: ApprovalBudgetRow): Promise<void> {
+    (await this.db.prepare(`INSERT INTO approval_budgets (organizationId, principal, currency, granted, original, toppedUpAt, toppedUpBy)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(organizationId, principal) DO UPDATE SET currency=excluded.currency,
+      granted=excluded.granted, original=excluded.original, toppedUpAt=excluded.toppedUpAt, toppedUpBy=excluded.toppedUpBy`)
+      .run(row.organizationId, row.principal, row.currency, row.granted, row.original, row.toppedUpAt, row.toppedUpBy ?? null));
+  }
+  async deleteApprovalBudget(organizationId: string, principal: string): Promise<void> {
+    (await this.db.prepare('DELETE FROM approval_budgets WHERE organizationId=? AND principal=?').run(organizationId, principal));
+  }
+  async appendApprovalLedger(entry: Omit<ApprovalLedgerEntry, 'id' | 'createdAt'> & { createdAt?: number }): Promise<ApprovalLedgerEntry> {
+    const full: ApprovalLedgerEntry = { ...entry, id: newId('apl'), createdAt: entry.createdAt ?? Date.now() };
+    (await this.db.prepare(`INSERT INTO approval_budget_ledger (id, organizationId, principal, kind, amount, currency, byPrincipal, counterpart, note, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(full.id, full.organizationId, full.principal, full.kind, full.amount, full.currency,
+      full.by ?? null, full.counterpart ?? null, full.note ?? null, full.createdAt));
+    return full;
+  }
+  async approvalLedger(organizationId: string, principal: string, limit = 100): Promise<ApprovalLedgerEntry[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM approval_budget_ledger WHERE organizationId=? AND principal=?
+      ORDER BY createdAt DESC, id DESC LIMIT ?`).all(organizationId, principal, limit)) as any[];
+    return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), principal: String(row.principal),
+      kind: String(row.kind) as ApprovalLedgerEntry['kind'], amount: Number(row.amount), currency: String(row.currency),
+      ...(row.byPrincipal ? { by: String(row.byPrincipal) } : {}), ...(row.counterpart ? { counterpart: String(row.counterpart) } : {}),
+      ...(row.note ? { note: String(row.note) } : {}), createdAt: Number(row.createdAt) }));
   }
   async cardPaymentSpent(cardId: string, railOnly = false): Promise<number> {
     return this.db.transaction(async () => {
