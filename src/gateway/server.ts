@@ -2023,7 +2023,10 @@ export class Gateway {
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
+    const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
+        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
@@ -2048,7 +2051,7 @@ export class Gateway {
             ws.on('error', () => {});
             if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
-              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay', clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
@@ -13252,8 +13255,8 @@ export class Gateway {
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {
-        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
-          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' && body.owner !== 'person' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined, online: (userId) => this.relayHub?.relayStatus(userId).online ?? false });
         void this.relayHub?.recheckAll(taskId);
         return this.json(res, 200, answer);
       } catch (error) { return failed(error); }
@@ -13296,7 +13299,8 @@ export class Gateway {
       const t = await taskOf(entry.taskId);
       return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
     }));
-    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+    // Approvals only: a step to turn it on is done on the computer, and ticks itself.
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed && !r.want)
       .map(async (r) => {
         const num = (await taskOf(r.taskId))?.num;
         return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),

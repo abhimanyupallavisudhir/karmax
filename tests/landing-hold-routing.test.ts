@@ -36,7 +36,7 @@ describe('landing holds go to the agent the task answers to (real Temporal, stub
       recordEvent: async () => {}, parkWaitingWorld: async () => {},
       restoreChildTasks: async () => [], createWorld: async () => world,
       prepareAgentTurn: async () => ({ accountPool: 0 }), accountPoolSize: async () => 0, agentUsesHostCapacity: async () => false,
-      releaseTaskRun: async () => 'unpinned', adoptTaskRun: async () => true, pendingServiceConnections: async () => 0,
+      releaseTaskRun: async () => 'unpinned', adoptTaskRun: async () => true, pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null,
       buildReview: async () => ({ summary: 'fixture', changedFiles: [] }), checkProposal: async () => ({ ready: true }),
       suspendWorldForRecovery: async () => {}, closePrs: async () => prs, destroyWorld: async () => {},
       openPr: async () => prs, proposeUpstream: async () => ({ prs, pending: [] }),

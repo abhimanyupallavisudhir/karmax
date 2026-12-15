@@ -40,7 +40,7 @@ it('prepares one leased turn with one Starting agent publication', async () => {
     activities: {
       ...preparation,
       publishView: async (_id: string, view: any) => { views.push(view); return 'fence'; }, parkWaitingWorld: async () => {},
-      recordEvent: async () => {}, pendingServiceConnections: async () => [], restoreChildTasks: async () => [], accountPoolSize: async () => 1,
+      recordEvent: async () => {}, pendingServiceConnections: async () => [], pendingRelayAsk: async () => null, restoreChildTasks: async () => [], accountPoolSize: async () => 1,
       resolveProvider: async () => 'claude', resolveCredentialOrder: async () => ['fixture'],
       leaseAccount: async (_id: string, turnId: string) => {
         await client.workflow.getHandle(taskId).signal('accountGranted', { turnId, accountId: 'fixture', configHome: '/fixture', credentialKind: 'login' });

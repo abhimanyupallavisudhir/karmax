@@ -17,7 +17,7 @@ it('schedules world setup with a backstop start-to-close and a one-minute heartb
       throw new Error('enough');
     },
     parkWaitingWorld: async () => {}, prepareAgentTurn: async () => ({ accountPool: 0 }), agentUsesHostCapacity: async () => false,
-    pendingServiceConnections: async () => 0, suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},
+    pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null, suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},
   });
   const workflowId = 'world-setup-timeout';
   try {

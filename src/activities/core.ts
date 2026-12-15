@@ -6808,6 +6808,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         .map((row) => row.title);
     },
 
+    /** A step the task's person (or another relay's owner) must take to turn
+     * their browsing relay on (wiki features/browsing-relay § Asking for it):
+     * the wait's words, or null when none holds the task. */
+    async pendingRelayAsk(taskId: string): Promise<{ detail: string } | null> {
+      const { pendingOnlineAsks } = await import('../platform/relays.js');
+      const [ask] = await pendingOnlineAsks(store, taskId);
+      if (!ask) return null;
+      const { relayOnlineTitle } = await import('../domain/browsing-relay.js');
+      const name = ask.owner === ask.requester ? undefined : (await store.userDisplayName(ask.owner)) ?? undefined;
+      return { detail: `${relayOnlineTitle(name)}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
+    },
+
     async pendingServiceConnections(taskId: string): Promise<number> {
       return (await store.kvEntries('service-connection:')).filter(row => {
         const c = JSON.parse(row.value);
