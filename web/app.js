@@ -14652,23 +14652,27 @@ function captureConversationScroll(thread) {
   // The message box, the thread's end, holds still while someone writes in it
   // (output arriving above pushes the conversation up, not the caret away) and
   // while it is all that shows.
+  // Pinned, the box shows but the end is not in its place: the reader's row holds.
   const end = thread.querySelector(':scope > .ck-end');
-  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const endShown = !!end && !composerPinned(thread) && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
   const writing = endShown && end.contains(document.activeElement);
   const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
     .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
-// One button back to the end of the conversation — the latest, the message box,
-// the actions: offered while that end is out of view (an IntersectionObserver
-// on it, not a scroll handler), marked when something arrived since. Where the
-// box takes a message it is "Write a message": the thread glides down and the
-// box takes focus with its draft as it was; else it is ↓ Latest. Wired once per
-// thread, painted on every render.
+// Read back up a conversation, its end — the latest, the message box, the
+// actions — is out of view (an IntersectionObserver on it, not a scroll
+// handler), and two buttons float at the thread's bottom: Reply here opens the
+// message box where you are, and ↓ Latest goes down to the end, marked when
+// something arrived since. Wired once per thread, painted on every render.
+//
+// Reply here pins the box (pinComposer): the one message box, not a copy, made
+// sticky to the bottom of the thread, so you keep reading and scrolling while
+// you write. Scrolled down to where it belongs, it is there already: sticky
+// lets go of it in its own place, and the pin ends (wiki features/task-page).
 function wireConversationEnd(thread, arrived) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
+  if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
   if (!thread.endWired) {
     thread.endWired = true;
     // Away: no part of the end shows above the thread's last 24px.
@@ -14679,13 +14683,25 @@ function wireConversationEnd(thread, arrived) {
       paintConversationEnd(thread);
     }, { root: thread, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
-    // to the visual viewport): the caret of the box being written in stays above it.
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
-    }).observe(thread);
+    // to the visual viewport): the caret of the box being written in stays
+    // above it — a pinned box is above it already, the thread fit to what shows.
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        const active = document.activeElement;
+        if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+        if (composerPinned(thread)) measurePinnedComposer(thread);
+      }).observe(thread);
+      // The pinned box grows as it is written in: ↓ Latest stays above it.
+      thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
+    }
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+    }, { passive: true });
     thread.addEventListener('click', (event) => {
-      if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      if (event.target.closest('.ck-reply')) pinComposer(thread);
+      else if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      else if (event.target.closest('.ck-unpin')) unpinComposer(thread);
     });
   }
   // A render may draw the end anew: watch the one on the page.
@@ -14694,6 +14710,16 @@ function wireConversationEnd(thread, arrived) {
     if (thread.endTarget) thread.endObserver.unobserve(thread.endTarget);
     thread.endTarget = end;
     if (end) thread.endObserver.observe(end);
+  }
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (thread.composeObserver && compose !== thread.composeTarget) {
+    if (thread.composeTarget) thread.composeObserver.unobserve(thread.composeTarget);
+    thread.composeTarget = compose;
+    if (compose) thread.composeObserver.observe(compose);
+  }
+  if (composerPinned(thread)) {
+    if (!conversationComposer(thread)) unpinComposer(thread, false);
+    else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
   }
   paintConversationEnd(thread, arrived);
 }
@@ -14704,40 +14730,117 @@ function conversationEndAway(thread) {
     : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
 }
 function conversationComposer(thread) {
-  return thread.querySelector(':scope > .ck-end .followup-input:not([disabled])');
+  return thread?.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
-  const away = conversationEndAway(thread);
+  const latest = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!latest) return;
+  const reply = thread.querySelector(':scope > .ck-latest-dock > .ck-reply');
+  const pinned = composerPinned(thread);
+  // Pinned, the box shows but its place, the end, does not.
+  const away = pinned || conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
-  if (button.hidden !== !away) button.hidden = !away;
-  button.classList.toggle('unread', !!thread.unseenOutput);
-  const write = !!conversationComposer(thread);
-  if (button.dataset.kind !== (write ? 'write' : 'latest')) {
-    button.dataset.kind = write ? 'write' : 'latest';
-    button.innerHTML = write ? ICON.compose : ICON.arrowDown;
+  if (latest.hidden !== !away) latest.hidden = !away;
+  latest.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
+  if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  if (reply) {
+    const offered = away && !pinned && !!conversationComposer(thread);
+    if (reply.hidden !== !offered) reply.hidden = !offered;
+    const hint = commandHint('Reply here', 'task.followUp');
+    if (reply.title !== hint) { reply.title = hint; reply.setAttribute('aria-label', hint); }
   }
-  const label = write ? commandHint(thread.unseenOutput ? 'New messages · Write a message' : 'Write a message', 'task.followUp')
-    : thread.unseenOutput ? 'New messages' : 'Latest';
-  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
 }
-// Down to the end (instantly for a reader who asked for less motion), and into
-// the message box, its draft and caret as they were: a caret never placed goes
-// after the draft. The box is focused quietly, so nothing cuts the glide short.
+// ↓ Latest: down to the end (instantly for a reader who asked for less motion).
+// A pinned box rides down with it and settles in its place.
 function goToConversationEnd(thread) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   thread.scrollTo({ top: thread.scrollHeight, behavior: still ? 'auto' : 'smooth' });
-  const input = conversationComposer(thread);
-  if (input) {
-    input.quietFocus = true;
-    input.focus({ preventScroll: true });
-    input.quietFocus = false;
-    if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
-  }
   thread.unseenOutput = false;
   paintConversationEnd(thread);
+}
+
+// ── The message box, pinned where you read ───────────────────────────────────
+// Pinned, the end of the thread is `position: sticky` to the thread's bottom,
+// its inset set so the box itself sits on the bottom edge and the actions under
+// it hang below, out of sight (styles.css .ck-thread.pinned). Nothing is copied
+// and nothing moves in the page: the draft, caret, attachments and recipient
+// chip are the box's own. The state lives on the thread, which every repaint
+// keeps (patchConversationEnd).
+function composerPinned(thread) {
+  return !!thread?.classList.contains('pinned');
+}
+function pinComposer(thread) {
+  const input = conversationComposer(thread);
+  if (!input) return false;
+  thread.classList.add('pinned');
+  measurePinnedComposer(thread);
+  // Quietly: a focus would otherwise bring the box's place into view.
+  input.quietFocus = true;
+  input.focus({ preventScroll: true });
+  input.quietFocus = false;
+  if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
+  keepCaretInBox(input);
+  paintConversationEnd(thread);
+  return true;
+}
+// `refocus`: the keyboard goes back to the page — the box is out of sight now.
+function unpinComposer(thread, refocus = true) {
+  if (!composerPinned(thread)) return;
+  thread.classList.remove('pinned');
+  const end = thread.querySelector(':scope > .ck-end');
+  // Back in its place, the end is away or not now, not when the observer next reports.
+  if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
+  if (refocus && end?.contains(document.activeElement)) {
+    document.activeElement.blur();
+    thread.focus({ preventScroll: true });
+  }
+  paintConversationEnd(thread);
+}
+// Esc, or ✕: an empty pinned box goes away. One being written stays until it
+// is sent or scrolled home.
+function unpinEmptyComposer() {
+  const thread = document.getElementById('ck-thread');
+  if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
+  unpinComposer(thread);
+  return true;
+}
+function pinnedComposerEmpty(thread) {
+  const box = thread.querySelector(':scope > .ck-end .followup-box');
+  const input = box?.querySelector('.followup-input');
+  return !!input && !input.value.trim() && !box.querySelector('.img-chip, .file-chip');
+}
+// Home: the end is no longer held up off its place (its top is where the
+// thread above it ends), so it is in its place, and the pin ends unseen.
+function mergePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const above = end?.previousElementSibling;
+  if (!above) return;
+  const place = above.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(end).marginTop) || 0);
+  if (end.getBoundingClientRect().top >= place - 1) unpinComposer(thread, false);
+}
+// What the pinned box's CSS needs: how far the end reaches below the box (the
+// actions, which hang out of sight), the thread's bottom padding (a sticky
+// inset counts from inside it), the box's height (↓ Latest floats above it)
+// and the thread's height (the box grows to 40% of it, then scrolls).
+function measurePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (!compose) return;
+  const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
+  set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
+  set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
+  set('--pin-box', compose.offsetHeight);
+  set('--pin-room', thread.clientHeight);
+}
+// The pinned box scrolls inside once it is as tall as it may be: its caret stays in it.
+function keepCaretInBox(ta) {
+  if (ta.scrollHeight <= ta.clientHeight) return;
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = caretOffset(ta);
+  if (top + line > ta.scrollTop + ta.clientHeight) ta.scrollTop = top + line - ta.clientHeight + (parseFloat(getComputedStyle(ta).paddingBottom) || 0);
+  else if (top < ta.scrollTop) ta.scrollTop = top;
 }
 function lastConversationKey(thread) {
   const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
@@ -14766,6 +14869,8 @@ function settleConversation(thread, fresh, before) {
   // A new answer while the task is open (not the one it opened on), once.
   const spoken = S.spokenAnswers || (S.spokenAnswers = {});
   if (last && target !== last.key && spoken[key] !== target) { spoken[key] = target; readAloud(answer); }
+  // Writing in the pinned box, the reader is reading where they are: the answer waits, marked on ↓ Latest.
+  if (!fresh && composerPinned(thread)) { landings[key] = { key: target, top: thread.scrollTop }; return; }
   const untouched = !!last && !!before && Math.abs(before.top - last.top) < 2;
   if (!fresh && (target === last?.key || !(before?.atBottom || untouched))) return;
   const question = thread.querySelector('[data-land-question]');
@@ -17490,7 +17595,7 @@ function conversationPane(v, t) {
   const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+    ? `<div class="ck-compose"><button type="button" class="ck-unpin" title="Close" aria-label="Close">${ICON.dismiss}</button><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
         field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
@@ -17501,9 +17606,10 @@ function conversationPane(v, t) {
     : '';
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
-  // the whole height, and one button (wireConversationEnd) brings them back.
+  // the whole height. Read back, Reply here opens the box where you are, and
+  // ↓ Latest goes back down (wireConversationEnd).
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -22778,11 +22884,13 @@ function wireFollowupSizing(ta, key) {
       // shrinks the box; the thread keeps its place while the box is measured.
       const thread = ta.closest('#ck-thread');
       const scrollTop = thread?.scrollTop;
+      const inner = ta.scrollTop;
       ta.style.height = 'auto';
       const border = ta.offsetHeight - ta.clientHeight;
       ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = 0;
+      // Pinned, the box stops growing at 40% of the thread and scrolls inside (keepCaretInBox).
+      ta.scrollTop = composerPinned(thread) ? inner : 0;
       if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
@@ -22815,6 +22923,8 @@ function wireFollowupSizing(ta, key) {
 function revealCaret(ta) {
   const thread = ta.closest('#ck-thread');
   if (!thread) return;
+  // A pinned box is on screen wherever the thread is: the reader's place stays.
+  if (composerPinned(thread)) { keepCaretInBox(ta); return; }
   const view = thread.getBoundingClientRect();
   // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
   const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
@@ -23443,13 +23553,14 @@ function followContinuation(v, result) {
 }
 // Put a sent reply on screen at once — even if this browser's event WebSocket
 // is reconnecting; the durable WS copy is de-duplicated by conversationEntries
-// once it lands — then show the end of the conversation and refresh.
-function showSentReply(v, role, result, repaint = true) {
+// once it lands — then show the end of the conversation and refresh. `stay`:
+// sent from the box pinned where the reader is, they stay there (↓ Latest marks it).
+function showSentReply(v, role, result, repaint = true, stay = false) {
   if (result?.message && !S.taskEvents.some((event) => event.type === 'conversation.message' && event.payload?.message?.id === result.message.id)) {
     S.taskEvents.push({ type: 'conversation.message', taskId: v.taskId, ts: result.message.ts, payload: { role: result.role || role, message: result.message } });
   }
   if (!repaint) return;
-  S.conversationSent = `${v.taskId}/${role}`;
+  if (!stay) S.conversationSent = `${v.taskId}/${role}`;
   renderTaskPage();
   setTimeout(refreshTask, 250);
   setTimeout(refreshTasks, 400);
@@ -23495,6 +23606,9 @@ function wireFollowups(v) {
       if (btn.disabled) return;
       btn.disabled = true;
       box.setAttribute('aria-busy', 'true');
+      // Sent from the box pinned where the reader is: they stay where they are.
+      const pinnedThread = () => { const thread = box.closest('#ck-thread') || document.getElementById('ck-thread'); return composerPinned(thread) ? thread : null; };
+      const stay = !!pinnedThread();
       // Attachments still uploading go with this message: Send shows it is waiting for them.
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
@@ -23557,7 +23671,9 @@ function wireFollowups(v) {
         if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
         toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
           ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
-        showSentReply(v, role, null);
+        const pinned = pinnedThread();
+        if (pinned) unpinComposer(pinned);
+        showSentReply(v, role, null, true, stay);
       } catch (e) { toast(e.message, true); }
       finally {
         if (waiting) finishActionFeedback(waiting, sent);
@@ -40293,8 +40409,16 @@ function openActionForm(a) {
 
 // Focus the selected conversation's follow-up box — the box lives per-agent on
 // the Check-in tab, so switch there first if another tab is showing.
+// f: into the message box — read back up the conversation, opened where you are (Reply here).
 function focusFollowup() {
   if (S.taskTab !== 'checkin') setTaskTab('checkin');
+  const thread = document.getElementById('ck-thread');
+  const input = conversationComposer(thread);
+  if (input && (composerPinned(thread) || conversationEndAway(thread))) {
+    if (composerPinned(thread)) input.focus({ preventScroll: true });
+    else pinComposer(thread);
+    return;
+  }
   document.querySelector('.followup-input:not([disabled])')?.focus();
 }
 
@@ -40605,6 +40729,12 @@ function bindKeys() {
     // close themselves, so Esc must not also pop whatever lies beneath them.
     const dialogOpen = !!document.querySelector('body > .modal-overlay');
     const overlayOpen = dialogOpen || $('#overlay-root').childElementCount > 0 || $('#modal-root').childElementCount > 0;
+    // Esc puts an empty pinned message box away (one being written stays).
+    if (e.key === 'Escape' && !overlayOpen && unpinEmptyComposer()) {
+      e.preventDefault();
+      resetChord();
+      return;
+    }
     if (e.key === 'Escape' && !overlayOpen && $('.ck-fullscreen')) {
       e.preventDefault();
       resetChord();
