@@ -40898,37 +40898,33 @@ function openPublicAuth(path, render) {
 
 // ── public landing ───────────────────────────────────────────────────────────
 // The landing wears the console's look (light or dark, default or classic), like
-// Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
-// visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
+// Docs and Pricing: the line and the launch film, what has been built with tavya, where
+// other agents stop (each pictured by the console in the visitor's look: screenshots in
+// web/media/landing/<name>-light|dark.webp from design/landing-v3, and parts drawn with the
+// console's own pieces), how it compares, why it is safe, the questions, the last word.
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
 const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
-// Its words (how a task goes, the autonomous company, what every task gets, how it
-// compares, what people say, the questions) are web/site.js's, which the gateway reads too.
+// Its words are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
+const LANDING_SHOT_SIZES = { 'fan-out': [319, 367], vault: [960, 420], models: [650, 357], files: [742, 304] };
+// The Built-with pictures: stills of the launch film's closing gallery, the paper and Pramāṇa's page (their pixel sizes).
+const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], research: [1540, 640], photos: [752, 310] };
 
-// Shared grouped comparison table for the landing page and /compare.
+// Shared grouped comparison table for the landing page and /compare: green ✓, amber ◐, red ✕.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
-  const { compare, compareCell } = globalThis.KarmaxSite;
+  const { compare, compareCell, compareMark } = globalThis.KarmaxSite;
   const colSpan = compare.products.length + 1;
+  // What each tone says to a screen reader, before a label.
+  const spoken = { yes: 'Yes', partial: 'Partly', no: 'No', limit: 'No' };
   const compared = (value) => {
-    const parsed = compareCell(value);
-    if (parsed.tone === 'yes') {
-      return parsed.text
-        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
-    }
-    if (parsed.tone === 'no') {
-      return parsed.text
-        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="no"><span aria-label="No">✕</span></td>';
-    }
-    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+    const { tone, text } = compareCell(value);
+    const cls = tone === 'limit' ? 'no' : tone;
+    if (!text) return `<td class="${cls}"><span aria-label="${spoken[tone]}">${compareMark[tone]}</span></td>`;
+    return `<td class="${cls} note"><span class="cmp-badge"><i aria-hidden="true">${compareMark[tone]}</i> <span class="sr-only">${spoken[tone]}: </span>${esc(text)}</span></td>`;
   };
   const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
   const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
@@ -40937,35 +40933,54 @@ function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMa
     <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
   </table>`;
 }
+// The three tones, in words, under a comparison.
+function compareLegend() {
+  return '<span class="cmp-legend" aria-hidden="true"><span class="yes">✓ Yes</span><span class="partial">◐ Partly</span><span class="no">✕ No</span></span>';
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
   const { landing, compare, source } = globalThis.KarmaxSite;
   const film = landingFilmCut();
-  const [stepsTitle, steps] = landing.steps;
-  const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
-  const [featuresTitle, features] = landing.features;
-  // A heading whose last words are the point: "Build the *autonomous company*".
-  const pointed = (title, words) => esc(title).replace(new RegExp(`${words}$`), `<em>${words}</em>`);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [exploreLabel, exploreHref] = landing.explore;
   // A screenshot in the visitor's look: the light and dark one, CSS shows one.
   const shot = (name, alt) => {
     const [width, height] = LANDING_SHOT_SIZES[name];
-    return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    return `<div class="lp-shot">${['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('')}</div>`;
   };
-  const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const icon = (paths) => `<svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+  const icons = { mail: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="m3 5.5 7 5 7-5"/>'),
+    card: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M2.5 8.5h15M5.5 12.5h3"/>') };
+  // The parts each picture adds to its screenshot, drawn with the console's pieces.
+  const parts = {
+    models: () => `<ol class="lp-thread">${landing.thread.map(([harness, name, text]) => `<li><b><i class="lp-harness" data-harness="${harness}"></i>${esc(name)}</b><p>${esc(text)}</p></li>`).join('')}</ol>`,
+    vault: () => `<ul class="lp-moments">${landing.agency.map(([kind, title, detail, outcome]) => `<li>${icons[kind]}<span><b>${esc(title)}</b><small>${esc(detail)}</small></span><i>${esc(outcome)}</i></li>`).join('')}</ul>`,
+    'fan-out': () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`,
+  };
+  const figure = (name, alt) => name === 'team'
+    ? `<figure class="lp-figure" aria-label="${esc(alt)}"><ul class="lp-team">${landing.team.map(([initials, who, level, note]) => `<li><i aria-hidden="true">${esc(initials)}</i><span><b>${esc(who)}</b>${note ? `<small>${esc(note)}</small>` : ''}</span><em>${esc(level)}</em></li>`).join('')}</ul></figure>`
+    : `<figure class="lp-figure" data-name="${name}">${shot(name, alt)}${parts[name]?.() || ''}</figure>`;
+  const builtArt = (name, alt) => {
+    const [width, height] = LANDING_BUILT_SIZES[name];
+    return `<img src="/media/landing/built-${name}.webp" alt="${esc(alt)}" width="${width}" height="${height}" loading="lazy" decoding="async">`;
+  };
+  const comparison = compare.groups.length ? `<section class="lp-compare" id="compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
         <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
-        <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
+        <p class="lp-compare-foot">${compareLegend()}<span>${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></span></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
-  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
-    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
+  const heroMeta = ['Open source (AGPL-3.0)',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free trial for ${trial.trialDays} days, no card needed`] : []), 'Self-host or managed cloud'].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
+  const external = '<span class="lp-out" aria-hidden="true">↗</span>';
   installPublicLinks();
   document.body.classList.add('landing-active');
   document.title = `${siteName()} — the best agent workspace for all your work`;
@@ -40979,7 +40994,7 @@ function renderLanding() {
         <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
-        <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <a class="landing-start" id="landing-start" href="/signup">Start free</a>
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
@@ -40996,9 +41011,10 @@ function renderLanding() {
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
         <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
-        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
+        <p class="lp-lede">${esc(landing.lede)}</p>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
+          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" id="landing-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
         </div>
         <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
@@ -41008,35 +41024,37 @@ function renderLanding() {
         </figure>
       </section>
 
-      <section class="lp-steps" aria-labelledby="lp-steps-title">
-        <h2 id="lp-steps-title">${esc(stepsTitle)}</h2>
-        <ol>${steps.map(([name, title, line, alt]) => `
-          <li class="lp-step"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot">${shot(name, alt)}</figure></li>`).join('')}
-        </ol>
+      <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
+        <h2 id="lp-built-title">${esc(builtTitle)}</h2>
+        <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          return `
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+        }).join('')}
+        </ul>
       </section>
 
-      <section class="lp-auto" aria-labelledby="lp-auto-title">
-        <h2 id="lp-auto-title">${pointed(autonomyTitle, 'autonomous company')}</h2>
-        <p class="lp-auto-lede">${esc(autonomyLine)}</p>
-        <div class="lp-auto-grid">${autonomy.map(([name, title, line, alt]) => `
-          <article class="lp-auto-card"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot"${name === 'automations' ? ` aria-label="${esc(alt)}"` : ''}>${name === 'automations' ? automations() : shot(name, alt)}</figure></article>`).join('')}
-        </div>
-      </section>
-
-      <section class="lp-features" aria-labelledby="lp-features-title">
-        <h2 id="lp-features-title">${esc(featuresTitle)}</h2>
-        <div class="lp-grid">${features.map(([name, title, line, alt]) => `
-          <article class="lp-feature"><h3>${esc(title)}</h3>
+      <section class="lp-caps" aria-labelledby="lp-caps-title">
+        <h2 id="lp-caps-title">${esc(capTitle)}</h2>
+        ${capabilities.map(([name, label, title, line, points, alt]) => `
+        <article class="lp-cap" data-name="${name}">
+          <div class="lp-cap-text">
+            <p class="lp-kicker">${esc(label)}</p>
+            <h3>${esc(title)}</h3>
             <p>${esc(line)}</p>
-            <figure class="lp-shot"${name === 'fan-out' ? ' data-anchor="center"' : ''}>${shot(name, alt)}</figure></article>`).join('')}
-        </div>
+            <ul class="lp-points">${points.map((point) => `<li>${esc(point)}</li>`).join('')}</ul>
+          </div>
+          ${figure(name, alt)}
+        </article>`).join('')}
       </section>
 
       ${comparison}
 
-      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
-        <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>` : ''}
+      <section class="lp-trust" aria-labelledby="lp-trust-title">
+        <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
+        <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
+        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+      </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
@@ -41047,15 +41065,16 @@ function renderLanding() {
 
       <section class="lp-end" aria-labelledby="lp-end-title">
         <div class="lp-end-mark" aria-hidden="true">${brandMark()}</div>
-        <h2 id="lp-end-title">Just do things.</h2>
+        <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Get started with ${site}</a>
-          <a class="lp-ghost" href="/pricing">See pricing</a>
+          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p>Just do things.</p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);

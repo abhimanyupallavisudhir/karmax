@@ -3,7 +3,8 @@
 // 2× and cropped to the part that tells its story. Run through record.sh, which restores
 // the clone and starts it:
 //   DIRECTOR=../landing-v3/shoot.cjs bash design/launch-video/record.sh /tmp/landing-shots
-// then `node design/landing-v3/encode.cjs /tmp/landing-shots` writes the .webp files.
+// then `bash design/landing-v3/encode.sh /tmp/landing-shots` writes the .webp files. The landing shows
+// fan-out, vault, models and files; its "Built with tavya.io" stills come from built.cjs.
 const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
