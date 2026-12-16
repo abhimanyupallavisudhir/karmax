@@ -29,7 +29,8 @@ export interface PlatformToolContext {
   /** Spawn a child task the parent manages (branches off + merges back into the
    *  parent's world branch; the parent is its confirmer, SPEC §5.2/§5.3). A
    *  `draft` is saved at once, not started, and its task id returned. */
-  createSubTask(t: SubTaskRequest): void | string | Promise<void | string>;
+  /** A draft returns its task `id`; either says what the child gets of each data resource (`dataChoices`). */
+  createSubTask(t: SubTaskRequest): void | SubTaskCreated | Promise<void | SubTaskCreated>;
   /** Parent-agent ONLY: answer a child that raised to you (open_pr/comment/retry/
    *  cancel; `confirm` is a replay-compatible alias). */
   respondToSubTask(r: SubTaskResponse): void | Promise<void>;
@@ -354,3 +355,5 @@ export interface TurnResult {
 }
 
 export type { AgentProfile, AgentRole, Provider, Message, ReviewInfo };
+
+export interface SubTaskCreated { id?: string; dataChoices?: string[] }

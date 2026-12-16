@@ -1,4 +1,5 @@
 import type { HistoryArchive } from '../agent/history-archive.js';
+import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
 import { Readable as NodeReadable } from 'node:stream';
@@ -6393,6 +6394,8 @@ export class Gateway {
         if (method === 'GET') return this.json(res, 200, (await __asyncCollections.map((await store.listResourceAttachments(project.id, true))
           .filter((resource) => !stagedResourceCandidate(resource)), async (resource) => ({
           ...redactResource(resource),
+          // Whether a task chooses how much of it it gets (the task form's Data rows).
+          ...(choosableResource(resource) ? { choosable: true } : {}),
           revision: resource.currentRevisionId ? redactResourceRevision((await store.getResourceRevision(resource.currentRevisionId))) : undefined,
         }))));
         if (method === 'POST') {
@@ -16148,10 +16151,21 @@ function stagedResourceCandidate(resource: ResourceAttachment): boolean {
   return resource.enabled === false && resource.source.candidate === true;
 }
 
-function redactResourceRevision(revision: ResourceRevision | undefined): Omit<ResourceRevision, 'sealedRef'> | undefined {
+/** A revision without its storage reference; an on-demand one's top-level
+ * parts (name, bytes, files: what a task can choose, wiki
+ * features/resource-storage § A task chooses its data) stay. */
+function redactResourceRevision(revision: ResourceRevision | undefined): (Omit<ResourceRevision, 'sealedRef'>
+  & { parts?: Array<{ name: string; bytes: number; files: number }> }) | undefined {
   if (!revision) return undefined;
-  const { sealedRef: _sealedRef, ...safe } = revision;
-  return safe;
+  const { sealedRef, ...safe } = revision;
+  let parts: Array<{ name: string; bytes: number; files: number }> | undefined;
+  try {
+    const stored = JSON.parse(sealedRef) as { parts?: Record<string, { bytes?: number; files?: number }> };
+    if (stored?.parts && typeof stored.parts === 'object') parts = Object.entries(stored.parts)
+      .map(([name, part]) => ({ name, bytes: Number(part?.bytes) || 0, files: Number(part?.files) || 0 }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch { /* not JSON: a legacy reference, no parts */ }
+  return parts ? { ...safe, parts } : safe;
 }
 
 function normalizeResourceTarget(value: unknown, driver: string, name: string): ResourceTarget {

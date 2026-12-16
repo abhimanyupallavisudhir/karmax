@@ -107,6 +107,7 @@ async function fixture(options: FakeOptions & { flag?: boolean; connection?: boo
       return world.handle;
     },
     async release() {},
+    dataSizer: () => ({ parts: async () => undefined, pathBytes: async () => 0 }),
     async materializeImage(_projectId: string, world: World) { imageWorkdirs.push(world.handle.workdir); return { res_1: { revisionId: 'rev_1', target: 'data', bytes: 10 } }; },
   };
   const readyImages = new ReadyImages({ store, worlds, now: () => now, home: 'testhome', resources });

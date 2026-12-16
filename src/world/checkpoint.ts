@@ -107,6 +107,11 @@ export class WorldCheckpointService {
   }
   private chunks: ChunkedCheckpointStore;
 
+  /** How data sizing reads a restored task's choice and what it held (data-disk.ts). */
+  private dataOptions(taskId: string): { taskId: string; sizer?: import('./data-disk.js').DataSizer } {
+    return { taskId, ...(this.resources ? { sizer: this.resources.dataSizer() } : {}) };
+  }
+
   /** A checkpoint's saved files, read on the host without its world (the
    * Files page and the wiki show a parked task this way): the manifest's
    * entries, and one entry's verified bytes. */
@@ -322,7 +327,7 @@ export class WorldCheckpointService {
   async restoreWhereTaskRuns(checkpointId: string, handle: WorldHandle): Promise<WorldHandle> {
     // People see the restore, not "Starting agent" (restoring.ts).
     const checkpoint = await this.store.getWorldCheckpoint(checkpointId).catch(() => undefined);
-    const data = checkpoint ? await setupDataNeed(this.store, checkpoint.projectId, checkpointRevisions(checkpoint)).catch(() => undefined) : undefined;
+    const data = checkpoint ? await setupDataNeed(this.store, checkpoint.projectId, checkpointRevisions(checkpoint), this.dataOptions(handle.id)).catch(() => undefined) : undefined;
     const current = ((await this.store.currentWorld(handle.id).catch(() => undefined)) ?? handle) as WorldHandleRef;
     await markRestoring(this.store, handle.id, current.generation ?? 1, data?.bytes).catch(() => undefined);
     const told = (type: string, payload: Record<string, unknown> = {}) =>
@@ -414,7 +419,7 @@ export class WorldCheckpointService {
     const config = sized.config;
     const organizationId = project.organizationId;
     const tavyaNeed = await reachesTavya(this.store, checkpoint!.projectId);
-    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
+    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!), this.dataOptions(checkpoint!.worldId));
     const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
     // Auto's sizes (its world's own) never keep it off an account that allows less: that one gives its most.
     const autoNeeds = { ...more, ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
@@ -457,7 +462,7 @@ export class WorldCheckpointService {
     const sized = await sizedTaskConfig(this.store, project, taskId);
     const config = sized.config;
     if (config.maxPriceMicrosPerHour == null) return;
-    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!));
+    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!), this.dataOptions(checkpoint!.worldId));
     const above = await this.router.aboveCeiling(project.organizationId, provider, config,
       { ...(dataNeed ? { holdsData: dataNeed } : {}), ...(sized.auto ? { auto: sized.auto.dimensions } : {}) });
     if (above) throw above;
@@ -540,7 +545,7 @@ export class WorldCheckpointService {
     const remote = this.worlds.get(selected).capabilities?.remote === true;
     // A disk that holds the project data it restores (data-disk.ts), as createWorld asks.
     const revisions = checkpointRevisions(checkpoint);
-    const dataNeed = remote ? await setupDataNeed(this.store, checkpoint.projectId, revisions) : undefined;
+    const dataNeed = remote ? await setupDataNeed(this.store, checkpoint.projectId, revisions, this.dataOptions(checkpoint.worldId)) : undefined;
     const diskGb = diskHolding(selected, executionConfig.resources?.diskGb, dataNeed?.diskGb);
     const resources = diskGb === executionConfig.resources?.diskGb ? executionConfig.resources : { ...executionConfig.resources, diskGb };
     const environment = (await selectProjectEnvironment(this.store, checkpoint.projectId, selected,

@@ -133,7 +133,7 @@ it('destroys an unpublished world if cancellation arrives during resource restor
   const world = { handle: { id: task.id, kind: 'e2b', root: '/fixture', branch: 'task', base: 'main', generation: 1 }, destroy };
   const worlds = new WorldRegistry();
   worlds.register({ kind: 'e2b', capabilities: { remote: true }, create: async () => world } as any);
-  const resources = { materialize: vi.fn(async (...args: any[]) => {
+  const resources = { dataSizer: () => ({ parts: async () => undefined, pathBytes: async () => 0 }), materialize: vi.fn(async (...args: any[]) => {
     // The restore's signal follows the activity's cancellation (through setup's clock).
     const signal = args[5].signal as AbortSignal;
     expect(signal.aborted).toBe(false);

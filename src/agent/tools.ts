@@ -24,6 +24,7 @@ import {
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
+import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
@@ -192,14 +193,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_sub_task',
     description:
       'Delegate to a child task. It branches off your current work and merges back into YOUR branch (not main), and YOU are its confirmer: when it reaches Review or gets stuck it will raise to you (surfaced as a message) and you answer with respond_to_sub_task. It starts when your current turn ends, and first saves this task\'s writable project data for it to start from: stop anything writing into it (a server, a job, an open SQLite database) before you call it, or the save fails and no sub-task is created. You manage your children to completion before you finish. '
-      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
+      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields, the computer and its data (`params.data`, below) can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
       + 'With `draft: true` it is saved now and not started, and its task id returned: start it later with queue_task (people can also start it from your Sub-tasks). It then branches off your work as it is at that moment. Plan many sub-tasks as drafts and start them in batches when they should not all run at once (e.g. a cloud provider\'s machine limits).',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         prompt: { type: 'string' },
-        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do) and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
+        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do), "computer" and "data" for the child, as in create_task; omit to run your agent on a computer like yours. ' + TASK_DATA_TOOL_TEXT },
         draft: { type: 'boolean', description: 'Save it without starting it; start it later with queue_task.' },
       },
       required: ['title', 'prompt'],
@@ -761,7 +762,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
-        params: { type: 'object', description: 'Full task-form field values for the workflow. Agent fields are "agent_do", "agent_responder", "agent_confirm", … (the form\'s agent:do, agent:responder, …; either spelling, the colon-free one for models that cannot write a colon in a key). Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
+        params: { type: 'object', description: 'Full task-form field values for the workflow. Agent fields are "agent_do", "agent_responder", "agent_confirm", … (the form\'s agent:do, agent:responder, …; either spelling, the colon-free one for models that cannot write a colon in a key). Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist. ' + TASK_DATA_TOOL_TEXT },
         authorization: {
           type: 'object',
           properties: {
@@ -1623,11 +1624,13 @@ export function platformToolHandlers(
     },
     async create_sub_task(args) {
       const draft = args?.draft === true;
-      const id = await ctx.createSubTask({ title: String(args?.title ?? 'sub-task'), prompt: String(args?.prompt ?? ''),
+      const created = await ctx.createSubTask({ title: String(args?.title ?? 'sub-task'), prompt: String(args?.prompt ?? ''),
         ...(args?.params !== undefined ? { params: args.params } : {}), ...(draft ? { draft } : {}) });
-      return draft
+      const id = created?.id;
+      const data = created?.dataChoices?.length ? `\nData it gets:\n${created.dataChoices.map((line) => `- ${line}`).join('\n')}` : '';
+      return (draft
         ? `draft sub-task ${id} saved, not started: start it with queue_task("${id}") (you are its confirmer)`
-        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)';
+        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)') + data;
     },
     async queue_task(args) {
       const id = String(args?.task_id ?? '');
