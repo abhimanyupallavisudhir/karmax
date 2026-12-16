@@ -30,3 +30,21 @@
   .shared-main { padding: 28px 14px 48px; }
   .shared-thread { gap: 22px; }
 }
+
+/* A shared live preview (share.<preview domain>/p/<id>): the header, a thin bar, then the app, framed from its own host. */
+.preview-share-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; }
+.preview-share-bar { display: flex; flex: none; align-items: center; gap: 8px; height: 36px; padding-inline: 24px; border-bottom: 1px solid var(--line);
+  background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-13); }
+.preview-share-bar b { min-width: 0; overflow: hidden; color: var(--ink); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.preview-share-bar .spacer { flex: 1; }
+.preview-share-bar a { display: inline-flex; flex: none; align-items: center; gap: 5px; color: var(--ink-2); text-decoration: none; }
+.preview-share-bar a:hover { color: var(--ink); }
+.preview-share-state { display: inline-flex; flex: none; align-items: center; gap: 6px; color: var(--ink-3); font: 11px/1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.preview-share-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+.preview-share-state.live i { background: #2fa36b; }
+.preview-share-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
+.preview-share-page .shared-main { overflow: auto; }
+@media (max-width: 600px) {
+  .preview-share-bar { padding-inline: 14px; }
+  .preview-share-label { display: none; }
+}

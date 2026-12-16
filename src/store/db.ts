@@ -8584,6 +8584,10 @@ export class Store {
       const sharePrefix = `conversation-share-index:${taskId}:`;
       for (const share of (await this.kvEntries(sharePrefix))) (await exact.run(`conversation-share:${share.value}`));
       await this.kvDeletePrefix(sharePrefix);
+      // Its Review's public links (wiki features/share-review-info).
+      const reviewSharePrefix = `review-share-index:${taskId}:`;
+      for (const share of (await this.kvEntries(reviewSharePrefix))) (await exact.run(`review-share:${share.value}`));
+      await this.kvDeletePrefix(reviewSharePrefix);
       for (const key of [`task-agents:${taskId}`, `confirm-transcript:${taskId}`, `spent:${taskId}`, `credpolicy:task:${taskId}`,
         `permission:grant:${taskId}`, `pending-review:${taskId}`, `review-artifacts:${taskId}`, `resource-review:${taskId}`,
         `fork-checkpoint:${taskId}`, `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
