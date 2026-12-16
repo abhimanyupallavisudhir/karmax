@@ -56,7 +56,7 @@ import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, pub
 import { PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
@@ -1747,6 +1747,9 @@ export class Gateway {
         ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
+        // Composio cannot connect the app at all: no retry helps (personal-website #9).
+        : c.status === 'expired' && c.unavailable
+        ? `${c.label} can’t be connected: ${c.unavailable} Its card says so; asking for the same app again would not help. ${OTHER_ROUTES} Continue without it, or tell the person what it needs.`
         : c.reconnects
         ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
         : unfinished
