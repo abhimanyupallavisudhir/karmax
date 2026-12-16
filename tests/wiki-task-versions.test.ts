@@ -158,7 +158,7 @@ describe("a task's version of the project wiki", () => {
     expect((await f.http(`/wiki/page?path=x&task=${queued.num}`)).body.error).toBe(`Task #${queued.num} has no Memory changes; showing main`);
 
     // No such task, no such attempt, a malformed branch, a page the version lacks.
-    expect(await f.http('/wiki/page?path=x&task=999')).toEqual({ status: 404, body: { error: 'There is no task #999 in this project' } });
+    expect(await f.http('/wiki/page?path=x&task=999')).toEqual({ status: 404, body: { error: expect.stringMatching(/^There is no task #999 in project [\w-]+\.$/) } });
     expect((await f.http(`/wiki/page?path=x&task=${queued.num}&attempt=3`)).body.error).toBe(`Task #${queued.num} has no attempt 3`);
     expect((await f.http('/wiki/page?path=x&task=1&attempt=zero')).status).toBe(400);
     expect(await f.http('/wiki/page?path=x&branch=-bad..name')).toEqual({ status: 400, body: { error: '"-bad..name" is not a branch name' } });
@@ -213,7 +213,7 @@ describe("a task's version of the project wiki", () => {
     const searchedMcp: any = await client.callTool({ name: 'search_wiki', arguments: { scope: 'project', id: f.project.id, query: 'per-model', task: String(task.num) } });
     expect(JSON.parse(searchedMcp.content[0].text).hits.map((hit: any) => hit.file)).toEqual([`${PAGE}/SKILL.md`]);
     const missing: any = await client.callTool({ name: 'read_wiki', arguments: { scope: 'project', id: f.project.id, path: PAGE, task: '999' } });
-    expect(missing).toMatchObject({ isError: true, content: [{ text: 'error (HTTP 404): There is no task #999 in this project' }] });
+    expect(missing).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/^error \(HTTP 404\): There is no task #999 in project [\w-]+\.$/) }] });
   });
 });
 

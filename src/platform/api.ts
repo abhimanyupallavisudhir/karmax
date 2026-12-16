@@ -175,6 +175,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { slug } from '../cli/refs.js';
 import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
@@ -14485,7 +14486,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!named) {
         const asked = /^#?\d+$/.test(key.trim()) ? `#${key.trim().replace(/^#/, '')}` : key.trim();
         throw new NotFoundError(attempt !== undefined && await projectTaskByKey(this.deps.store, id, key)
-          ? `Task ${asked} has no attempt ${attempt}` : `There is no task ${asked} in this project`);
+          ? `Task ${asked} has no attempt ${attempt}`
+          // A wiki version is of this project's tasks: named as the resolver names the project (task-ref.ts).
+          : `There is no task ${asked} in project ${slug((await this.deps.store.getProject(id))?.name ?? id)}.`);
       }
       rest.taskId = named.id;
     }

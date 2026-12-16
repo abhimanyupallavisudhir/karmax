@@ -15743,10 +15743,11 @@ export class Gateway {
   }
   private async body(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
     // Its limit by name: a body cut at it is not "invalid JSON", nor an upload.
+    // Still an AttachmentError, so a route that says more about its own limit (generate) can.
     const value = await this.rawBody(req, maxBytes).catch((error: unknown) => {
       if (!(error instanceof AttachmentError)) throw error;
       const size = maxBytes % (1024 * 1024) ? `${maxBytes} bytes` : `${maxBytes / 1024 / 1024} MiB`;
-      throw Object.assign(new Error(`the request body is larger than ${size}, the most a JSON request may carry`), { status: 413 });
+      throw Object.assign(new AttachmentError(`the request body is larger than ${size}, the most a JSON request may carry`), { status: 413 });
     });
     if (!value.length) return {};
     let parsed: unknown;
