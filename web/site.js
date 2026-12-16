@@ -41,9 +41,8 @@
   // The landing (web/app.js renderLanding; src/gateway/public-pages.ts says the same for readers that run no script).
   const landing = {
     lede: 'Run Claude Code, Codex, and open models together. Give them your files, logins, and a budget — not your keys.',
-    // The hero's second button: [label, where]. When the live showcase opens, this one line becomes
-    // ['Explore a live project', '/tavya-demo/showcase'].
-    explore: ['See what’s built with it', '#built-with-tavya'],
+    // The hero's second button and the closing one: [label, where] — the public, read-only showcase project.
+    explore: ['Explore a live project', '/tavya-demo/showcase'],
     // What has been built with tavya (the launch film's closing gallery):
     // [picture (web/media/landing/built-<name>.webp), title, line, link or '', the picture's description].
     built: ['Built with tavya.io', [

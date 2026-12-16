@@ -273,7 +273,7 @@ ${capabilities.map(([name, label, title, line, points]) => `<h3>${esc(label)}: $
 <p><a href="/legal/security">Security</a></p>
 ${answers.length ? `<h2>${esc(answersTitle)}</h2>\n${answers.map(([question, answer]) => `<h3>${esc(question)}</h3>\n${renderMarkdown(ctx.staticDir, answer)}`).join('\n')}` : ''}
 <h2>${esc(landing.close)}</h2>
-<p><a href="/signup">Start free</a> · <a href="/pricing">See pricing</a> · <a href="${esc(publicSite(ctx.staticDir).source)}">GitHub</a> · <a href="/login">Sign in</a></p>
+<p><a href="/signup">Start free</a> · <a href="${esc(exploreHref)}">${esc(exploreLabel)}</a> · <a href="/pricing">See pricing</a> · <a href="${esc(publicSite(ctx.staticDir).source)}">GitHub</a> · <a href="/login">Sign in</a></p>
 <p><i>-tavya</i> (Sanskrit): that which is to be done.</p>`;
 }
 
