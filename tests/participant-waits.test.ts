@@ -265,9 +265,12 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
       await expect.poll(async () => said(await child.query('view'), 'agent-1').some((m: any) => m.text.includes('heard last: eu-west')), { timeout: 30_000 }).toBe(true);
       const answered: any = await child.query('view');
       expect(answered.messages.find((m: any) => m.text === 'eu-west')).toMatchObject({ role: 'user', to: ['agent:agent-1'] });
-      // Not the child's main agent, still on its own pause.
+      // Not the child's main agent, still on its own pause. While Agent 1
+      // works the task shows it working, and its reply streams into the view
+      // before its turn ends: the pause it interrupted is restored at the end.
       expect(said(answered, 'do')).toHaveLength(childMainTurns);
-      expect(answered.waitingFor?.kind).toBe('timer');
+      await expect.poll(async () => ((await child.query('view')) as any).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+      expect(said(await child.query('view'), 'do')).toHaveLength(childMainTurns);
 
       // The parent's own called-in agent waits for the sub-task, and hears when it ends.
       await parent.executeUpdate('updateParams', { args: [{ 'agent:agent-1': { provider: 'mock', prompt: '@heardlast' } }] });

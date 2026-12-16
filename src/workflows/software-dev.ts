@@ -22,7 +22,6 @@ import {
   ParentClosePolicy,
   log,
   patched,
-  makeContinueAsNewFunc,
   allHandlersFinished,
   type ChildWorkflowHandle,
 } from '@temporalio/workflow';
@@ -86,6 +85,7 @@ import { mergeQueueDomains, releaseWorldOnCompletion, remotePolicyOf, remoteWorl
   landingAuthorityOf, samePosition, MERGE_POLL, reviewCheckouts, approveAll, worldRepos, landedNote } from './contract.js';
 import type { AgentWait, CheckoutApprovals, ParticipantWait, RaiseType } from './contract.js';
 import { SIG, SIG_AGENT_TURN_STATE, TASK_WORKFLOW_TASK_TIMEOUT } from './names.js';
+import { continueAsNewWithTaskTimeout } from './continue-as-new.js';
 import { agentTurnId } from './turn-id.js';
 import { taskBranch } from '../domain/brand.js';
 import { withChangedFiles } from '../domain/changed-files.js';
@@ -6617,7 +6617,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       if (cancelled) break;
       const conversation = publishConversation.acknowledges(buildView());
       // The timeout is given again so a run started before it was set gains it.
-      if (conversation) return makeContinueAsNewFunc<typeof softwareDev>({ workflowTaskTimeout: TASK_WORKFLOW_TASK_TIMEOUT })(
+      if (conversation) return continueAsNewWithTaskTimeout<typeof softwareDev>(
         continuationInput(conversation, pin === 'released'));
       await publish();
     }
@@ -8164,6 +8164,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       await runCancellable(async () => {
         landingWatcher = await startChild(githubLandingWatch, {
           workflowId: `${workflowInfo().workflowId}/landing-watch/${landingWatchSequence++}`,
+          workflowTaskTimeout: TASK_WORKFLOW_TASK_TIMEOUT,
           args: [{ world: world!, previous, authority: configuredLandingAuthority, pollMs }],
           parentClosePolicy: ParentClosePolicy.TERMINATE,
         });
@@ -8190,6 +8191,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     void scope.run(async () => {
       const watcher = await startChild(mergeQueueWatch, {
         workflowId: `${workflowInfo().workflowId}/merge-queue-watch/${workflowInfo().runId}/${mergeQueueWatches++}`,
+        workflowTaskTimeout: TASK_WORKFLOW_TASK_TIMEOUT,
         args: [{ domain, taskId, previous, pollMs: MERGE_POLL }],
         parentClosePolicy: ParentClosePolicy.TERMINATE,
       });

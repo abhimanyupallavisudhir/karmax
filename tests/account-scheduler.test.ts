@@ -9,6 +9,11 @@ vi.mock('@temporalio/workflow', async (original) => ({
   proxyActivities: () => ({ isTaskAlive: async () => true, planAccountGrants: (...args: any[]) => state.plan(...args) }),
   getExternalWorkflowHandle: (taskId: string) => ({ signal: (...args: any[]) => state.signal(taskId, ...args) }),
   continueAsNew: (...args: any[]) => state.rotate(...args),
+  makeContinueAsNewFunc: (options: { workflowTaskTimeout?: string }) => (...args: any[]) => {
+    // Every rotation gives the next run the workflow-task timeout (tavya-error 96e3847f19e1b000).
+    if (options.workflowTaskTimeout !== '60s') throw new Error('continued without the workflow-task timeout');
+    return state.rotate(...args);
+  },
   sleep: () => new Promise(() => {}),
   condition: (...args: any[]) => state.condition(...args),
   patched: (id: string) => state.patches.has(id),

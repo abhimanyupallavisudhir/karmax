@@ -4,7 +4,6 @@ import {
   defineQuery,
   setHandler,
   condition,
-  continueAsNew,
   getExternalWorkflowHandle,
   proxyActivities,
   sleep,
@@ -12,6 +11,7 @@ import {
   workflowInfo,
   patched,
 } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from '../workflows/continue-as-new.js';
 import {
   SIG_LEASE_ACCOUNT,
   SIG_CANCEL_ACCOUNT,
@@ -596,7 +596,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       continuingAsNew = true;
       // A credential change still owed to parked requests must survive the
       // rotation, or they would keep waiting on their stale allow-lists.
-      await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0, historyPolicyVersion: 2,
+      await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0, historyPolicyVersion: 2,
         ...(relistRequested && queue.length ? { relistRequested: true as const } : {}) } });
     }
   }
@@ -618,7 +618,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       await condition(() => queue.length > 0 || processed >= CONTINUE_AFTER);
       if (processed >= CONTINUE_AFTER && queue.length === 0 && !accounts.some((a) => a.status === 'exhausted')) {
         continuingAsNew = true;
-        await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, processed: 0 } });
+        await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, processed: 0 } });
       }
     } else {
       // Account reset instants are carried into the new run as ordinary state, so
@@ -632,7 +632,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
         // `granted` must survive rotation: dropping it would resurrect the leak it
         // exists to close (`inUse` would stay charged with no record of who owes it).
         continuingAsNew = true;
-        await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0 } });
+        await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0 } });
       }
     }
 
