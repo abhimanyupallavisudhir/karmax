@@ -31,6 +31,12 @@
   "movedSessions": {
     "_comment": "Sites likely to turn away a sign-in handed to a task's computer (wiki features/browser-extension § Sign-in handover): they tie a session to its device or address (Google's device-bound sessions, Microsoft's token protection, Apple's trusted devices, Meta's and LinkedIn's new-location checks, banks and payments). The extension says so before the person gives one; sites that turned a restored sign-in away are learned on top (kv handover:site:<site>). A site here or under it matches, and so does any site in one of `categories`.",
     "domains": ["google.com", "youtube.com", "gmail.com", "microsoft.com", "microsoftonline.com", "live.com", "office.com", "outlook.com", "apple.com", "icloud.com", "facebook.com", "instagram.com", "whatsapp.com", "linkedin.com"],
-    "categories": ["banking", "payments", "government", "passwords"]
+    "categories": ["banking", "payments", "government", "passwords"],
+    "refused": {
+      "_comment": "Sites whose sign-in is never given to an agent, because moving it cannot work and harms the person: Google ties its sign-in to the browser it was made in, signs out the copy and often the person's own browser too (personal-website #9 and #1456, 2026-12). Read by the extension (lib/policy.js refusedSignIn, before anything is copied) and the server (src/platform/sign-in-handover.ts, which refuses older extensions). An entry covers its subdomains; `patterns` are host regular expressions (google.<country>).",
+      "reason": "Google signs out a sign-in moved to another browser, and may sign you out here too.",
+      "domains": ["google.com", "accounts.google.com", "youtube.com", "gmail.com", "blogger.com", "blogspot.com"],
+      "patterns": ["(^|\\.)google\\.(co\\.|com\\.)?[a-z]{2,3}$"]
+    }
   }
 }

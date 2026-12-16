@@ -29,11 +29,11 @@ const until = async (check: () => boolean | Promise<boolean>, ms = 8000, what = 
 };
 
 /** A relay signed in with `headers` (a bearer, or the browser's cookie as the desktop app without a keychain). */
-function relay(headers: (opts?: { renew?: boolean }) => Promise<Record<string, string>>) {
+function relay(headers: (opts?: { renew?: boolean }) => Promise<Record<string, string>>, extra: Partial<Parameters<typeof startRelay>[0]> = {}) {
   const events: any[] = [];
   const url = new URL('/ws/relay', f.g.url);
   url.protocol = 'ws:';
-  const handle = startRelay({ url: url.href, headers, label: 'ThinkPad', onEvent: (event) => events.push(event) });
+  const handle = startRelay({ url: url.href, headers, label: 'ThinkPad', onEvent: (event) => events.push(event), ...extra });
   cleanup.push(() => handle.stop());
   return { handle, events, statuses: () => events.filter((e) => e.type === 'status').map((e) => e.status) };
 }
@@ -136,6 +136,52 @@ describe('a relay’s sign-in re-check', () => {
     expect(statuses()).not.toContain('refused');
     expect(current).not.toBe(login.access_token);
   }, 30_000);
+});
+
+describe('a deploy', () => {
+  it('a relay comes through a whole deploy (closed for the restart, dropped while tavya is down, undecided while it warms up) and never spends its renewal on it', async () => {
+    const login = await f.deviceLogin({}, 'deploy laptop');
+    let renewals = 0;
+    // `random: () => 0`: every wait is the backoff's floor (0.5 s), so the test sees each phase without waiting out real jitter.
+    const { handle, statuses, events } = relay(async ({ renew } = {}) => {
+      if (renew) renewals++;
+      return { authorization: `Bearer ${login.access_token}` };
+    }, { random: () => 0 });
+    await until(() => handle.status().status === 'online', 8000, 'online');
+    const gateway = (f.g.gateway as any);
+    const ready = gateway.deps.runtimeReady;
+    const store = f.g.store;
+    const kvGet = store.kvGet.bind(store);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    cleanup.push(() => { gateway.deps.runtimeReady = ready; store.kvGet = kvGet; warn.mockRestore(); });
+    const undecided = () => warn.mock.calls.filter(([line]) => String(line).startsWith('[relay] could not admit a relay socket')).length;
+
+    // 1. The old process stops: RelayHub.close tells every relay tavya is restarting (1001); 2. the new one is not ready
+    // yet, so its upgrades are dropped (as Caddy's 502 while nothing listens).
+    let dropped = 0;
+    gateway.deps.runtimeReady = () => { dropped++; return false; };
+    for (const conn of (hub() as any).relays.get(f.user.id).values()) { conn.endedBy = 'restarting'; conn.ws.close(1001, 'tavya is restarting'); }
+    await until(() => handle.status().status === 'offline', 8000, 'offline');
+    expect(events.filter((e) => e.type === 'status' && e.status === 'offline')[0].detail).toBe('tavya is restarting; reconnecting.');
+    // (Here nothing answers in its place, so the relay's 15-s handshake watchdog ends that try; behind Caddy it is a 502 at once.)
+    await until(() => dropped >= 1, 15_000, 'a try while tavya is down');
+    // 3. Up, but its database is not answering yet: the relay's sign-in cannot be read, twice in a row. Before, each was a
+    // 4401 "sign in again": the first spent the renewal, the second stopped the relay for good (exit 3 in the CLI).
+    store.kvGet = (async (key: string) => {
+      if (key.startsWith('app-token:') || key.startsWith('app-grant:')) throw new Error('the database system is starting up');
+      return kvGet(key);
+    }) as typeof store.kvGet;
+    gateway.deps.runtimeReady = ready;
+    await until(() => undecided() >= 2, 30_000, 'two undecided admissions');
+    expect(handle.status().status).toBe('offline');
+    expect(events.filter((e) => e.type === 'status' && e.status === 'offline').map((e) => e.detail)).toContain('tavya asked to try again shortly; reconnecting.');
+    // 4. Ready: back online, the same sign-in, no renewal spent, never refused.
+    store.kvGet = kvGet;
+    await until(() => handle.status().status === 'online', 15_000, 'online after the deploy');
+    expect(renewals).toBe(0);
+    expect(statuses()).not.toContain('refused');
+    expect(statuses().filter((s) => s === 'online')).toHaveLength(2);
+  }, 60_000);
 });
 
 describe('`tavya relay` (the CLI process)', () => {

@@ -25,7 +25,8 @@
  *
  * Uses only Node built-ins and the files shipped beside it: cdp-fill.mjs (its
  * CDP client: the default E2B template's Node 20 has no global WebSocket),
- * session.mjs and seal.mjs (browser-extension/lib, shared with the extension).
+ * session.mjs and seal.mjs (browser-extension/lib, shared with the extension)
+ * and relay-route.mjs (routing the site through the person's computer).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,6 +39,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const { wsClient, findPage, assertLoopback } = await import('./cdp-fill.mjs');
 const { restoreWith, cookieBelongs, domainMatches, rejectedAfterRestore, sessionState, inIsolatedWorld } = await import('./session.mjs');
 const { newRecipientKey, keyId, open } = await import('./seal.mjs');
+const { routeThroughRelay } = await import('./relay-route.mjs');
 
 const KEY_FILE = path.join(here, 'key.json');
 const SIGN_OUTS = path.join(here, 'sign-outs.json');
@@ -82,16 +84,6 @@ async function settled(call) {
     if (ready === 'complete' || Date.now() > until) return href ?? '';
     await wait(200);
   }
-}
-
-/** Route the site's connections through the person's computer (src/relay/world-proxy.mjs `/route`). */
-async function routeThroughRelay(site, port) {
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/route`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ site, through: 'relay' }), signal: AbortSignal.timeout(5_000) });
-    const answer = await response.json().catch(() => ({}));
-    return { routed: response.ok, ...(answer?.relay?.state ? { relay: answer.relay.state } : {}), ...(answer?.note ? { note: String(answer.note) } : {}) };
-  } catch { return { routed: false, relay: 'no proxy' }; }
 }
 
 async function restore() {

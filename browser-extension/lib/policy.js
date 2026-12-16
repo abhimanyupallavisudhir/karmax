@@ -86,3 +86,18 @@ export function siteRule(policy, key) {
   const rule = policy?.sites?.[key];
   return { access: rule?.access ?? 'ask', approvals: rule?.approvals === 'avatar' ? 'avatar' : 'me', downloads: rule?.downloads === true, uploads: rule?.uploads === true };
 }
+
+/**
+ * Is a sign-in to this host never given to an agent (sites.json
+ * `movedSessions.refused`: Google)? Its one-line reason, else undefined. The
+ * extension checks before it copies anything and the server refuses it
+ * anyway (older extensions), with the same words.
+ */
+export function refusedSignIn(sites, host) {
+  const refused = sites?.movedSessions?.refused;
+  const name = String(host ?? '').toLowerCase().replace(/\.$/, '');
+  if (!refused || !name) return undefined;
+  const hit = (refused.domains ?? []).some((domain) => covers(domain, name))
+    || (refused.patterns ?? []).some((pattern) => new RegExp(pattern).test(name));
+  return hit ? String(refused.reason) : undefined;
+}

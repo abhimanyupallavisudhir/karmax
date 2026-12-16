@@ -1,5 +1,5 @@
 export interface SiteCategoryInfo { label: string; domains?: string[]; suffixes?: string[]; words?: string[] }
-export interface SensitiveSites { categories: Record<string, SiteCategoryInfo> }
+export interface SensitiveSites { categories: Record<string, SiteCategoryInfo>; movedSessions?: { domains: string[]; categories: string[]; refused?: { reason: string; domains?: string[]; patterns?: string[] } } }
 export interface SitePolicyRule { access: 'allowed' | 'blocked'; approvals?: 'me' | 'avatar'; downloads?: boolean; uploads?: boolean; by?: string; at?: number }
 export interface SitePolicy { sites?: Record<string, SitePolicyRule>; otherSites?: 'ask' | 'allow' }
 export interface SiteAccess { access: 'allowed' | 'blocked' | 'ask'; site: string; rule?: string; category?: string; label?: string; why?: string }
@@ -11,3 +11,4 @@ export function sensitive(sites: SensitiveSites, host: string, siteOf?: (host: s
 export function siteAccess(sites: SensitiveSites, policy: SitePolicy | undefined, url: string,
   options?: { consoleHosts?: string[]; siteOf?: (host: string) => string | null | undefined }): SiteAccess;
 export function siteRule(policy: SitePolicy | undefined, key: string): { access: 'allowed' | 'blocked' | 'ask'; approvals: 'me' | 'avatar'; downloads: boolean; uploads: boolean };
+export function refusedSignIn(sites: SensitiveSites, host: string): string | undefined;
