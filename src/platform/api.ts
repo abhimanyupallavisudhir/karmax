@@ -109,7 +109,7 @@ import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizat
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
-import { authorizerNominees, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, recordAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
+import { authorizerNominees, autoApprovalApplies, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -127,6 +127,7 @@ import { secretScope, TaskSecrets } from '../autonomy/task-secrets.js';
 import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type AuthorizationService, type EffectiveAuthorization } from './authorization.js';
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, taskRepositoryAccessRequests, withdrawRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
+import { repositoryAccessGrants } from '../integrations/project-github-access.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { confirmLayersOf } from '../domain/confirm.js';
@@ -3664,7 +3665,8 @@ export class KarmaxApi {
    * the task. A permission's capabilities leave the task (unless another of
    * its grants still gives them) and the projects it added are taken off it; a
    * vault item allowed for the task is no longer; a held task's authorization
-   * stops it acting for its person, as Revoke on its Authorization row does.
+   * stops it acting for its person, as Revoke on its Authorization row does;
+   * GitHub access to a repository is taken off the account it was given to.
    */
   async revokeAutoApproval(token: string, requestId: string): Promise<AutoApproval> {
     const record = await autoApprovalOf(this.deps.store, requestId);
@@ -3702,6 +3704,10 @@ export class KarmaxApi {
         return !request || ['authorized', 'canceled', 'expired', 'denied'].includes(request.status);
       });
       if (!done) throw new ConflictError('It was already paid, so it can no longer be revoked.');
+    } else if (record.kind === 'repository-access') {
+      // The collaborator it added leaves the repository, unless a project's mirrored access gives it too.
+      await this.repositoryAccess().revokeAutomatic({ organizationId: record.organizationId, requestId, by, at: Date.now(),
+        stillGiven: async (repositoryId, login) => !!(await repositoryAccessGrants(this.deps.store, repositoryId))[login.toLowerCase()] });
     } else if (task) {
       const stored = task.params?._authorization as { delegationId?: string } | undefined;
       if (stored?.delegationId) {
@@ -9134,14 +9140,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
   /** Whether `userId`'s "Approve all I hold" still applies to `task` now: they opted in, the
    *  organization allows it, and the task acts for them. Read at every request. */
   async autoApprovalStillApplies(task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
-    return (await autoApprovesNow(this.deps.store, userId, organizationId)) && (await this.deps.store.taskPersonUserId(task.id)) === userId;
+    return autoApprovalApplies(this.deps.store, task, userId, organizationId);
   }
 
   /** Keep an automatic approval: the person's list, and the audit log. No notification. */
   async noteAutoApproval(record: AutoApproval): Promise<void> {
-    await recordAutoApproval(this.deps.store, record);
-    await this.deps.store.appendAudit({ principalId: `user:${record.userId}`, action: 'request.auto-approved',
-      scopeKey: `project:${record.projectId}`, detail: { kind: record.kind, requestId: record.requestId, taskId: record.taskId } });
+    await noteAutoApproval(this.deps.store, record);
   }
 
   /** Whether `caller`, a turn acting as an Authorizer, is the main agent of a task
