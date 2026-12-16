@@ -7720,6 +7720,12 @@ const BRAND_ICON_CHOICES = [
  * available on landing, sign-in, setup and authenticated screens alike. */
 function siteName() { return S.meta?.siteName || 'tavya'; }
 function siteNameMarkup() { return esc(siteName()); }
+/** The wordmark beside the mark: tavya's own reads as its address, "tavya.io",
+ * the ".io" a quieter tone; an installation renamed by its admin shows its name. */
+function wordmarkMarkup() {
+  const name = siteName();
+  return name === 'tavya' ? 'tavya<span class="wordmark-tld">.io</span>' : esc(name);
+}
 
 function applyDocumentBrand() {
   applySkin(S.meta?.skin);
@@ -7967,7 +7973,7 @@ function renderShell() {
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
-          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${siteNameMarkup()}</span></a>
+          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${wordmarkMarkup()}</span></a>
           <button class="rail-icon rail-collapse" id="rail-collapse" type="button" aria-controls="rail" aria-label="Hide sidebar" title="Hide sidebar">${ICON.panel}</button>
         </div>
         <div class="rail-top">
@@ -36057,7 +36063,7 @@ function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
@@ -41361,7 +41367,7 @@ function renderPublicShell(current, content) {
   document.body.classList.remove('landing-active');
   installPublicLinks();
   const link = (href, label) => `<a href="${href}" data-public${href === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
-  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${siteNameMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
+  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${wordmarkMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
     <div class="docs-layout"><nav class="docs-nav" aria-label="Documentation">
       ${['Docs', 'Guides'].map((group) => `<div class="docs-nav-group"><span>${group}</span>${sitePages().filter((page) => page.group === group).map((page) => link(page.path, page.label)).join('')}</div>`).join('')}
       <div class="docs-nav-group">${link('/compare', 'Compare')}${current.startsWith('/compare') ? `<div class="docs-nav-sub">${sitePages()
@@ -41644,7 +41650,7 @@ function renderLanding() {
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
-      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${site}</span></a>
+      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${wordmarkMarkup()}</span></a>
       <nav class="landing-nav-actions" aria-label="Site">
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
@@ -41655,6 +41661,7 @@ function renderLanding() {
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
+            <a href="/login" class="landing-menu-sign-in">Sign in</a>
             <a href="/docs" data-public>Docs</a>
             <a href="/pricing" data-public>Pricing</a>
             <a href="/download" data-public>Download</a>
@@ -41731,7 +41738,7 @@ function renderLanding() {
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${wordmarkMarkup()}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);
@@ -41790,7 +41797,7 @@ function renderAuth(intent) {
     + (S.sso ? `<button class="btn" id="sso-btn" type="button"${S.sso.unavailable ? ' disabled title="Company sign-in is temporarily unavailable. Try again in a few minutes."' : ''}>Continue with company SSO</button>` : '');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card auth-card">
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
     ${S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
     ${social ? `<div class="auth-social">${social}</div><div class="auth-err" id="social-err" role="alert">${S.signInError ? esc(S.signInError) : ''}</div><div class="auth-or"><span>or</span></div>` : ''}
@@ -42707,11 +42714,11 @@ function grantClientChip(client) {
 function grantFrame(inner) {
   document.body.classList.remove('landing-active');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card grant-card">
-    <div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>${inner}</div></div>`;
+    <div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>${inner}</div></div>`;
 }
 
 function grantDone(title, text) {
-  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>
+  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <h1 class="grant-title">${esc(title)}</h1><p class="task-sub">${esc(text)}</p><a class="btn" href="/">Open ${siteNameMarkup()}</a>`;
 }
 
