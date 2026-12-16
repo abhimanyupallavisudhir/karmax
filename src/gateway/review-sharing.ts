@@ -184,7 +184,7 @@ export function runningPreview(executions: ExecutionRecord[], label: string, gen
 
 /** Whether a lease is a preview link's (and whose). */
 export function leaseShareId(lease: Pick<PreviewLease, 'createdBy'>): string | undefined {
-  return lease.createdBy.startsWith(SHARED_LEASE_CREATOR) ? lease.createdBy.slice(SHARED_LEASE_CREATOR.length) : undefined;
+  return lease.createdBy?.startsWith(SHARED_LEASE_CREATOR) ? lease.createdBy.slice(SHARED_LEASE_CREATOR.length) : undefined;
 }
 
 /**
