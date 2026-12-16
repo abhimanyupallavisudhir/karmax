@@ -36,7 +36,7 @@ global.projectBase = () => '/personal/app';
 
 global.taskUrl = (id, record) => `/personal/app/tasks/${record?.num ?? id}`;
 
-for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
+for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
 
 let pass = 0;
 let fail = 0;
@@ -96,16 +96,20 @@ const permissionRows = permissionRequestRows([permission]);
 ok(permissionRows.replace(/&#39;/g, "'").includes("Let #12's agent view and edit global settings?"),
   'permission request row asks what it grants, in words');
 ok(permissionRows.includes('title="Permissions: settings:read, settings:write"'), 'every permission is in its tooltip');
-ok(permissionRows.includes('@team:operators') && permissionRows.includes('configure outbound email'),
-  'permission request row explains its audience and reason');
+ok(permissionRows.includes('<div class="request-decider">Decided by: you</div>') && permissionRows.includes('configure outbound email'),
+  'permission request row says who decides it (the reader) and why it was asked');
+// A server too old to say who decides: the card names whom it was sent to.
+const unrouted = permissionRequestRows([{ ...permission, mayApprove: undefined, mayDeny: undefined }]);
+ok(!unrouted.includes('request-decider') && unrouted.includes('Requested from @team:operators'),
+  'without a decider, the row names the audience it was sent to');
 ok(permissionRows.includes('data-preq-act="approve"') && permissionRows.includes('data-preq-act="deny"'),
   'permission request row exposes approve and deny decisions');
 // Task #1093: a reader who may not decide sees whom it waits on, never a button the gateway would refuse.
 const notMine = permissionRequestRows([{ ...permission, mayApprove: false, mayDeny: false, waitingOn: 'Ada Owner or Grace Admin' }]);
-ok(!notMine.includes('data-preq-act=') && notMine.includes('Waiting on Ada Owner or Grace Admin'),
+ok(!notMine.includes('data-preq-act=') && notMine.includes('Decided by: Ada Owner or Grace Admin') && !notMine.includes('Waiting on'),
   'a permission request the reader cannot decide names who can, without Allow or Deny');
 const denyOnly = permissionRequestRows([{ ...permission, mayApprove: false, mayDeny: true, waitingOn: 'Ada Owner' }]);
-ok(!denyOnly.includes('data-preq-act="approve"') && denyOnly.includes('data-preq-act="deny"') && denyOnly.includes('Waiting on Ada Owner'),
+ok(!denyOnly.includes('data-preq-act="approve"') && denyOnly.includes('data-preq-act="deny"') && denyOnly.includes('Decided by: Ada Owner'),
   'one it was routed to who cannot grant it may still deny it');
 const holder = permissionRequestRows([{ ...permission, mayApprove: true, mayDeny: true }]);
 ok(holder.includes('data-preq-act="approve"') && !holder.includes('Waiting on'), 'anyone who may decide it gets Allow');

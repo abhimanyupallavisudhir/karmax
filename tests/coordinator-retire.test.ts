@@ -165,7 +165,7 @@ describe('retiring a permanent co-ordinator', () => {
     // At once, before its run publishes the cancellation: the draft boot would make.
     const next = (await projectCeo(f.store, f.site.id))!;
     expect(next.id).not.toBe(f.ceo.id);
-    expect(next).toMatchObject({ title: 'CEO (Project Co-ordinator)', params: { draft: true, coordinator: { wakeHours: 24 } },
+    expect(next).toMatchObject({ title: 'Project CEO', params: { draft: true, coordinator: { wakeHours: 24 } },
       createdBy: { kind: 'user', userId: 'ana' } });
 
     // Its run settles cancelled; Restore brings it back as the CEO, and the draft goes.

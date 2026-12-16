@@ -8,7 +8,7 @@ tavya does not issue or fund cards. You save one you already hold: a virtual car
 
 ## Add a card
 
-In the organization's **Settings → Passwords & payments**, under **Saved cards**, open **Add card**:
+In the organization's **Settings → Vault & payments**, under **Saved cards**, open **Add card**:
 
 1. Fill in **Card name**, **Limit (USD)**, **Card number**, **Expiry**, **CVC** and the **Billing address**.
 2. Under **Merchant restrictions**, **Allowed domains** limits the card to the sites you list.
@@ -29,18 +29,18 @@ New tasks start from **Task defaults** in the organization's or project's settin
 
 1. The agent asks to spend an amount on a card at a site, and says why.
 2. Within the budget, the amount is reserved and the agent goes on.
-3. Above the budget, the task waits. Press **Approve spend** or **Deny spend** on the task, or **Approve** or **Deny** under **Spend requests** in **Settings → Passwords & payments**. Raising the task's budget far enough also approves it.
+3. Above the budget, the task waits. Press **Approve spend** or **Deny spend** on the task, or **Approve** or **Deny** under **Spend requests** in **Settings → Vault & payments**. Raising the task's budget far enough also approves it.
 4. tavya fills the card into the checkout form in the agent's browser. The number and CVC never enter the conversation. The fill works only on the site the agent named.
 
 A payment larger than what is left of the card's limit waits too. A site outside the card's **Allowed domains** is refused.
 
 ## The record
 
-**Settings → Passwords & payments** lists open **Spend requests** and, under **Payment activity**, each payment's amount, site, status and time. tavya also records each fill with its task and site. This is what agents reserved; your bank's statement says what was charged.
+**Settings → Vault & payments** lists open **Spend requests** and, under **Payment activity**, each payment's amount, site, status and time. tavya also records each fill with its task and site. This is what agents reserved; your bank's statement says what was charged.
 
 ## Logins for the site
 
-To pay, an agent often has to sign in. Add the login under **Passwords** in the same settings, then pick it with **Vault credentials** in the task form. Each login has two settings:
+To pay, an agent often has to sign in. Add the login under **Vault** in the same settings, then pick it with **Vault** in the task form. Each login has two settings:
 
 - **Blind use** (**Automatic** or **Ask**): the agent types the password into the sign-in form without seeing it.
 - **Agent sees** (**Ask**, **Automatic** or **Never**): the password is handed to the agent, so it travels to the model provider.

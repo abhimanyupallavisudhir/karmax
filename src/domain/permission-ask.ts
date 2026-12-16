@@ -128,8 +128,8 @@ export function authorizationAsk(input: AuthorizationAskInput): Pick<PermissionA
   const grants = [...new Set(input.credentials ?? [])];
   // A tag, a domain or `*` covers any number of items: never counted as one.
   const broad = grants.filter((grant) => !grant.startsWith('use-credential:item:'));
-  const credentials = !grants.length ? '' : ` with ${broad.includes('use-credential:*') ? 'every vault credential'
-    : broad.length ? 'vault credentials' : grants.length === 1 ? 'a vault credential' : `${grants.length} vault credentials`}`;
+  const credentials = !grants.length ? '' : ` with ${broad.includes('use-credential:*') ? 'every vault item'
+    : broad.length ? 'vault items' : grants.length === 1 ? 'a vault item' : `${grants.length} vault items`}`;
   const access = `${level ? ` as ${level}` : ''}${where()}${credentials}`;
   const question = !input.start ? `Let ${input.agent} act${access}?`
     : input.start.by ? `Let ${input.start.by} start ${input.task}${access}?` : `Start ${input.task}${access}?`;

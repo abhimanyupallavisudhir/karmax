@@ -134,9 +134,30 @@ describe('organization task list', () => {
       // Ana's one For me task is in App (her draft asks nothing); the rest is never sent.
       const { status, body } = await f.call(f.ana, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
       expect(status).toBe(200);
-      expect(body).toEqual({ total: 1, counts: { [f.app.id]: 1 } });
+      expect(body).toEqual({ total: 1, counts: { [f.app.id]: 1 }, organizations: { [f.org.id]: 1 } });
       // Every row counts, beyond one page of them.
       expect((await f.call(f.ana, f.org.id, 'q=&countBy=project&limit=1')).body.counts).toEqual({ [f.web.id]: 1, [f.app.id]: 2 });
+    } finally { await f.store.close(); }
+  });
+
+  /** CC-4: the bell, the sidebar and the app badge count For me by one rule. */
+  it('counts For me in every organization by the sidebar\'s rule, so the bell is the sidebar totals added up', async () => {
+    const f = await fixture();
+    try {
+      const owner = { user: 'Olu', userId: 'owner', email: 'olu@example.com', apiToken: 'session' };
+      // Olu is mentioned in the other organization too.
+      await f.store.appendEvent({ taskId: f.t5.id, type: 'task.mentioned', ts: Date.now(), payload: { principal: { kind: 'user', userId: 'owner' } } });
+      const query = `q=${encodeURIComponent('for:me -is:archived')}&countBy=project`;
+      const everywhere = await f.everywhere(owner, query);
+      expect(everywhere.status).toBe(200);
+      expect(everywhere.body.tasks).toBeUndefined();
+      const acme = (await f.call(owner, f.org.id, query)).body;
+      const other = (await f.call(owner, f.other.id, query)).body;
+      expect(other.total).toBe(1);
+      expect(everywhere.body.total).toBe(acme.total + other.total);
+      expect(everywhere.body.organizations).toEqual({ ...acme.organizations, ...other.organizations });
+      // Ana reaches only Acme: her bell is her Acme sidebar total.
+      expect((await f.everywhere(f.ana, query)).body.total).toBe((await f.call(f.ana, f.org.id, query)).body.total);
     } finally { await f.store.close(); }
   });
 

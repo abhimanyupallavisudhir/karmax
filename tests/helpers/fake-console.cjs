@@ -45,7 +45,7 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
   const requests = [], sockets = [];
   const organization = { id: project.organizationId, name: 'Organization', slug: 'org' };
   const byId = (p, suffix = '') => tasks.find((task) => p === `/api/tasks/${task.id}${suffix}`);
-  const defaults = (p) => {
+  const defaults = (p, url) => {
     if (p === '/api/meta') return { siteName: 'Fixture', hostLocal: true, consoleRevision: 'one', agent: { provider: 'mock' }, worldProviders: [], messageForms: messageFormPolicy() };
     if (p === '/api/launch') return {};
     if (p === '/api/session') return { authenticated: true, user: { id: 'u', name: 'Tester' } };
@@ -63,6 +63,8 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
     if (p.endsWith('/defaults')) return { effective: {}, inherited: {} };
     if (p === `/api/projects/${project.id}/tasks`) return tasks;
     if (p === `/api/projects/${project.id}/search`) return { tasks, total: tasks.length };
+    // For me's count-only search over every organization (refreshForMeCounts): nothing waits unless a test says so.
+    if (p === '/api/search' && url?.searchParams.get('countBy') === 'project') return { total: 0, counts: {}, organizations: {} };
     if (p === '/api/search') return { tasks, total: tasks.length, offset: 0, limit: 200, tags: [], projects: [{ id: project.id, name: project.name, organizationId: project.organizationId }] };
     if (byId(p)) return taskView(byId(p));
     if (p.endsWith('/sessions')) return {};
@@ -98,7 +100,7 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
     }
     requests.push(`${request.method()} ${p}`);
     let data = await api(p, request, url);
-    if (data === undefined) data = defaults(p);
+    if (data === undefined) data = defaults(p, url);
     // A fixture's events are few: the page reads them as a window with none left out.
     if (url.searchParams.has('steps') && Array.isArray(data)) data = wholeStepWindow(data);
     return data?.[REPLY] ? route.fulfill({ status: data.status, json: data.json, ...(data.headers ? { headers: { 'content-type': 'application/json', ...data.headers } } : {}) }) : route.fulfill({ json: data });

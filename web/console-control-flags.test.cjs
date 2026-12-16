@@ -97,7 +97,7 @@ assert.strictEqual(mcpOwnerQuery({ id: 'mcp_1', organizationId: 'org_1', project
   assert.match(extractFn('mcpPickerHtml'), /class="mcp-custom" hidden/, 'Add custom MCP starts hidden');
   assert.match(picker, /mayRequest\('POST', `\/api\/mcp\$\{query\}`\)/);
   assert.match(picker, /mayAdd = results\[2\]\.status === 'fulfilled' && results\[2\]\.value === true/);
-  assert.match(picker, /if \(!mayAdd\) registry\.length = 0/, 'no Install rows without it');
+  assert.match(picker, /const installable = mayAdd \? servers : \[\]/, 'no Install rows without it');
   assert.match(picker, /mcpOwnerQuery\(c, query\)/, 'Disconnect goes to the server\'s own settings');
   // The older settings flags too (vault items, password managers, a project's connections and its answer
   // policy): every read is `=== true` / `!== true`, never `=== false` / `!== false` (the server always sends them).

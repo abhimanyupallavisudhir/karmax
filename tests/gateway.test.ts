@@ -1871,7 +1871,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       const all: any = await fetch(`${base}/api/projects/${project.id}/tasks`, { headers: auth() }).then((r) => r.json());
       // Every project also has its CEO, a draft whose prompt is its role (wiki features/coordinator § Role prompt).
       expect(all.filter((task: any) => task.params?.coordinator).map((task: any) => ({ title: task.title, draft: task.params.draft, prompt: task.params.prompt })))
-        .toEqual([{ title: 'CEO (Project Co-ordinator)', draft: true, prompt: coordinatorRolePrompt('project') }]);
+        .toEqual([{ title: 'Project CEO', draft: true, prompt: coordinatorRolePrompt('project') }]);
       const tasks = all.filter((task: any) => !task.params?.coordinator);
       expect(tasks.map((task: any) => ({ title: task.title, template: task.params?.template, armed: task.params?.triggerState,
         confirm: task.params?.confirm })), `new project via ${path}`)

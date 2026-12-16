@@ -14,7 +14,7 @@ const slice = (from: string, to: string) => {
   vm.runInContext(app.slice(start, app.indexOf(to, start)), context);
 };
 slice('function decidedByHtml(', 'function wireAuthorizationRequestActions(');
-slice('function connectionRows(', '/** Distinct names for a person');
+slice('const CONNECTION_DECIDER_WHY', '/** Distinct names for a person');
 slice('function approvalHistoryLink(', '// The shell, last in the rail');
 slice('function inboxEventChanges(', 'let inboxRefreshTimer');
 
@@ -73,7 +73,7 @@ describe('ignored approval rows', () => {
   });
 
   it('counts every pending request, ignored ones too, on the rail link', () => {
-    expect(context.approvalHistoryLink({ pendingDecisions: 3, approvalRequests: 1 })).toMatch(/Approval requests\s*<span class="rail-link-count"[^>]*>3<\/span>/);
+    expect(context.approvalHistoryLink({ pendingDecisions: 3, approvalRequests: 1 })).toMatch(/Requests\s*<span class="rail-link-count"[^>]*>3<\/span>/);
     expect(context.approvalHistoryLink({})).not.toContain('rail-link-count');
   });
 });

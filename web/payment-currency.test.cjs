@@ -19,8 +19,9 @@ function extractFn(name) {
 
 global.esc = (value) => String(value ?? '').replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[char]);
 eval(src.match(/^const usd = .*$/m)[0].replace('const usd', 'global.usd'));
+eval(src.match(/^const SPEND_DECIDER_WHY = .*$/m)[0].replace('const SPEND_DECIDER_WHY', 'global.SPEND_DECIDER_WHY'));
 eval(src.match(/^const PAYMENT_STATUS_LABELS = [\s\S]*?};$/m)[0].replace('const PAYMENT_STATUS_LABELS', 'global.PAYMENT_STATUS_LABELS'));
-for (const name of ['currencyDigits', 'money', 'toMinorUnits', 'fromMinorUnits', 'paymentStatusLabel', 'spendRequestRow', 'readTaskPayments', 'mayApproveRequest', 'waitingOnHtml']) eval(`global.${name} = ${extractFn(name)}`);
+for (const name of ['currencyDigits', 'money', 'toMinorUnits', 'fromMinorUnits', 'paymentStatusLabel', 'spendRequestRow', 'readTaskPayments', 'mayApproveRequest', 'waitingOnHtml', 'deciderLineHtml', 'policyTip']) eval(`global.${name} = ${extractFn(name)}`);
 
 let pass = 0;
 let fail = 0;
@@ -41,7 +42,11 @@ ok(spendRequestRow({ id: 'r2', amount: 250, status: 'pending_approval' }).includ
 // Its Approve/Deny only for whoever the server says may decide it (the permission engine); else whom it waits on.
 ok(row.includes('data-payapprove="r1"'), 'a request its reader may decide offers Approve');
 const waiting = spendRequestRow({ id: 'r3', amount: 250, status: 'pending_approval', mayApprove: false, waitingOn: 'Ada Owner' });
-ok(!waiting.includes('data-payapprove') && waiting.includes('Waiting on Ada Owner'), 'a request its reader may not decide says whom it waits on');
+ok(!waiting.includes('data-payapprove') && waiting.includes('<div class="request-decider">Decided by: Ada Owner <button')
+  && waiting.includes(`title="${esc(SPEND_DECIDER_WHY)}"`) && !waiting.includes('Waiting on'), 'a request its reader may not decide says who decides it, and why in its ⓘ');
+ok(row.includes('Decided by: you'), 'one its reader may decide says it is theirs');
+// A spend that needs funding is past its decision: it says whom it waits on, beside its missing buttons.
+ok(spendRequestRow({ id: 'r4', amount: 250, status: 'needs_funding', mayApprove: false, waitingOn: 'Ada Owner' }).includes('Waiting on Ada Owner'), 'a spend to fund names whom it waits on');
 
 const box = { dataset: { policy: JSON.stringify({ cardIds: ['c1'] }) }, querySelector: (selector) => selector === '.payment-budget'
   ? { value: '1000', checkValidity: () => true } : { value: 'jpy' } };

@@ -1558,7 +1558,7 @@ describe('creating repositories in a connected account', () => {
 
     const neither = await fixture('Organization', 'acme', { installationRefuses: true });
     await expect(neither.service.createRepository(neither.connection.id, 'no-github-user', { name: 'corruption-detector' }))
-      .rejects.toMatchObject({ status: 403, message: "tavya's GitHub app can't create repositories in acme yet. An owner of acme needs to approve its permissions on GitHub (Organization settings → Resources → GitHub shows the update)." });
+      .rejects.toMatchObject({ status: 403, message: "tavya's GitHub app can't create repositories in acme yet. An owner of acme needs to approve its permissions on GitHub (Organization settings → Infrastructure → GitHub shows the update)." });
     await neither.close();
   });
 });

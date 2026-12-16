@@ -32,16 +32,16 @@ An agent that works for days (a **long-running** task) also keeps its own **work
 
 Agents work with real accounts, within limits you set:
 
-- **Passwords**: logins, saved browser sessions and passkeys from the vault, or from a connected password manager.
-- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, under **Settings → Passwords & payments**) and add items from it. tavya reads an item from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, so it can be hidden from the conversation. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
+- **The vault**: logins, keys, saved browser sessions and passkeys, stored encrypted or read from a connected password manager.
+- **Your 1Password or Bitwarden, live**: link one on **Profile → Personal** (or, for the team, under **Settings → Vault & payments**) and add items from it. tavya reads an item from the password manager only when a task uses it, and keeps it only until that task ends, encrypted, so it can be hidden from the conversation. 1Password needs a *service account* token (1Password → Developer → Service accounts) that can read only the vaults tavya should see. Bitwarden needs a *Secrets Manager machine account* access token, with read access to only the projects tavya should see, and your Bitwarden organization ID (in the Secrets Manager address, `…/sm/<ID>`).
 - **Payments**: cards with a budget per task; spending above it waits for approval.
-- **Apps**: connected services (GitHub, Slack, Google…) through MCP or Composio.
+- **Apps**: connected services (GitHub, Slack, Google…), each through its official MCP server where it has one, else Composio.
 
 You choose which of these each task may use.
 
 ## Authorization
 
-People and agents follow the same rules. Each has a level (Viewer, Developer, Project maintainer, Administrator, Super-administrator) in a project or organization. A task's agents never get more than the person who started it. When an agent needs more, someone who can grant it gets a request. Everything you can do in the console, an agent can do through the API and MCP.
+People and agents follow the same rules. Each has a role (Viewer, Developer, Project maintainer, Administrator, Super-administrator, or a custom one) in a project or organization. A task's agents never get more than the person who started it. When an agent needs more, it asks: every access request says who decides it, and why. Everything you can do in the console, an agent can do through the API and MCP.
 
 ## Plans and storage
 

@@ -102,14 +102,14 @@ export async function seedOwnerInbox(g: HostedGateway, options: { organizations?
   return {
     owner, password, organization: { id: organization.id, slug: organization.slug }, drafts, ceos,
     expected: [
-      { kind: 'task', id: asking.id, label: 'Needs input', urgency: 'critical' },
+      { kind: 'task', id: asking.id, label: 'Needs you: an answer', urgency: 'critical' },
       { kind: 'notice', id: noticeId(`credential:login:${organization.id}:claude:manyu`), label: 'Signed out — sign in again', urgency: 'critical' },
       { kind: 'notice', id: noticeId('service-limit:cloudflare-r2.storage:95:2026-12-15'), label: 'Cloudflare R2 at 95% of its limit — upgrade now', urgency: 'critical' },
       { kind: 'notice', id: noticeId('service-limit:e2b.sandboxes:80:2026-12'), label: 'E2B at 80% of its limit', urgency: 'high' },
-      { kind: 'task', id: video.id, label: 'Needs review', urgency: 'normal' },
-      { kind: 'task', id: views.id, label: 'Needs review', urgency: 'normal' },
-      { kind: 'task', id: promotion.id, label: 'Needs review', urgency: 'normal' },
-      { kind: 'task', id: question.id, label: 'Needs input', urgency: 'normal' },
+      { kind: 'task', id: video.id, label: 'Needs you: review', urgency: 'normal' },
+      { kind: 'task', id: views.id, label: 'Needs you: review', urgency: 'normal' },
+      { kind: 'task', id: promotion.id, label: 'Needs you: review', urgency: 'normal' },
+      { kind: 'task', id: question.id, label: 'Needs you: an answer', urgency: 'normal' },
     ],
   };
 }

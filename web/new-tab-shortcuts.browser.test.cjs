@@ -161,7 +161,7 @@ runNewTabShortcuts('new-tab shortcuts', async ({ page, shots, chip, tap, doubleT
   await page.locator('#pal-in').waitFor();
   await page.waitForTimeout(2300);
   assert.equal(await chipState(), 'armed', 'the palette holds the tap while you choose');
-  await page.keyboard.type('Go to inbox');
+  await page.keyboard.type('Go to For me');
   await page.keyboard.press('Enter');
   assert.deepEqual((await opened()).map((args) => new URL(args[0]).pathname), ['/inbox'], 'tap, ⌘K, pick: a new tab');
   assert.equal(await chipState(), '');

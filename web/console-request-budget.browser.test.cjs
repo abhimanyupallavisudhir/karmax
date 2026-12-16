@@ -54,6 +54,7 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       else if (p.endsWith('/defaults') || p.startsWith('/api/defaults/')) data = { effective: {}, inherited: {} };
       else if ((m = p.match(/^\/api\/projects\/(\w+)\/tasks$/))) data = tasks[m[1]] || [];
       else if ((m = p.match(/^\/api\/projects\/(\w+)\/search$/))) data = { tasks: tasks[m[1]] || [], total: (tasks[m[1]] || []).length };
+      else if (p === '/api/search' && countOnly) data = { total: 0, counts: {}, organizations: {} };
       else if ((m = p.match(/^\/api\/organizations\/(\w+)\/search$/))) {
         const listed = projects.filter(project => project.organizationId === m[1]).flatMap(project => tasks[project.id] || []);
         data = { tasks: listed, total: listed.length, offset: 0, limit: 200, projects: [], tags: [] };
@@ -188,14 +189,15 @@ const report = process.env.REQUEST_BUDGET_REPORT === '1';
       };
       // 25: the default view reads the project's task store, in parallel, for its
       // recommendations (none once dismissed).
-      // 26: the sidebar's For me counts are one count-only search, sent alongside
-      // the rest (no extra round trip in sequence).
+      // 26: the sidebar's For me counts are one count-only search over every
+      // organization, sent alongside the rest (no extra round trip in sequence).
       // 4 round trips: a project's list (its tasks, tags, views and search) is
       // read alongside the organization's reads, not after them (task #1091).
       budget('boot', 26, 4);
       budget('boot (other organization)', 26, 4);
       budget('boot (home)', 26, 5);
-      assert.equal(results.boot.counts['GET /api/organizations/o/search?countBy=project'], 1, 'the sidebar counts For me once');
+      assert.equal(results.boot.counts['GET /api/search?countBy=project'], 1, 'the sidebar counts For me once');
+      assert.equal(results.boot.counts['GET /api/organizations/o/search?countBy=project'], undefined, 'the For me count is one search over every organization, not one per organization');
       assert.equal(results.boot.counts['GET /api/projects/p/task-store'], 1, 'the default view reads the task store once');
       assert.equal(results.boot.counts['GET /api/user/preferences'], undefined, 'preferences come with the session');
       assert.equal(results['boot (home)'].counts['GET /api/organizations/o/search'], 1, 'the home searches its organization once');

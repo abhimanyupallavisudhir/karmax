@@ -62,6 +62,17 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
         return inbox[url.searchParams.get('organizationId')].filter((item) => ids.includes(item.id)).map((item) => ({ ...item, unread: false }));
       }
       if (p === '/api/organizations/o/search') { searches.push(`o:${url.searchParams.get('q')}`); return evaluate(url.searchParams.get('q') || '', ['p', 'q']); }
+      // For me's count: one count-only search over every organization, by project and organization.
+      if (p === '/api/search' && url.searchParams.get('countBy') === 'project') {
+        const { tasks: listed } = evaluate(url.searchParams.get('q') || '', ['p', 'q', 'r']);
+        const counts = {}, byOrganization = {};
+        for (const t of listed) {
+          counts[t.projectId] = (counts[t.projectId] || 0) + 1;
+          const organizationId = projects.find((project) => project.id === t.projectId).organizationId;
+          byOrganization[organizationId] = (byOrganization[organizationId] || 0) + 1;
+        }
+        return { total: listed.length, counts, organizations: byOrganization };
+      }
       if (p === '/api/search') { searches.push(`all:${url.searchParams.get('q')}`); return evaluate(url.searchParams.get('q') || '', ['p', 'q', 'r']); }
       if (p === '/api/search/fields') return [{ key: 'for', label: 'For', type: 'text' }, { key: 'project', label: 'Project', type: 'text', groupable: true }];
       const create = p.match(/^\/api\/projects\/([pqr])\/tasks$/);
@@ -145,7 +156,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.ok(!(await page.locator('[data-id="t3"]').evaluate((el) => el.classList.contains('unread'))));
     const notice = page.locator('.inbox-row[data-inbox="i4"]');
     assert.match(await notice.innerText(), /claude:ops/, 'asks that are not tasks are listed too');
-    assert.equal(await page.locator('#bell-badge').innerText(), '2');
+    // One count rule (CC-4): the bell is every organization's For me — its tasks
+    // (t1 in Organization, t3 in Side Gig) and its open notices (i4) — read or not.
+    assert.equal(await page.locator('#bell-badge').innerText(), '3', 'the bell counts the tasks for you in every organization and the notices');
+    assert.equal(await page.locator('#bell').getAttribute('aria-label'), 'For me, 3');
+    // The sidebar's Home counts its own organization's: t1 only.
+    assert.equal(await page.locator('#rail-home .count').innerText(), '1', 'Home counts what waits in its organization');
     if (shots) await page.screenshot({ path: path.join(shots, 'for-you.png') });
 
     // Every query works here; Active is one click away.
@@ -156,13 +172,18 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.deepEqual(await rows(), ['t1', 't2', 't3']);
     assert.equal(await page.locator('.inbox-row[data-inbox="i4"]').count(), 0, 'notices belong to For me');
 
-    // Opening a task reads its asks.
+    // Opening a task reads its asks: read only unbolds its row, the task still waits on you.
     await page.goto('http://console.test/inbox');
     await page.locator('[data-id="t1"]').waitFor();
     await page.locator('[data-id="t1"] .row-link').click();
     await page.waitForFunction(() => location.pathname === '/org/website/tasks/1');
-    await page.waitForFunction(() => document.querySelector('#bell-badge')?.innerText === '1');
+    for (let i = 0; i < 40 && !patched.length; i++) await page.waitForTimeout(50);
     assert.deepEqual(patched, ['i1']);
+    assert.equal(await page.locator('#bell-badge').innerText(), '3', 'reading an ask does not change what waits on you');
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/inbox');
+    await page.locator('[data-id="t1"]').waitFor();
+    assert.ok(!(await page.locator('[data-id="t1"]').evaluate((el) => el.classList.contains('unread'))), 'once read, its row is no longer bold');
 
     // The old organization-scoped address still lands here.
     await page.goto('http://console.test/org/inbox/review-requested');
