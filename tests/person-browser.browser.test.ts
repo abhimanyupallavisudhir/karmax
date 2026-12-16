@@ -69,7 +69,7 @@ beforeAll(async () => {
   userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-profile-'));
-  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 },
+  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 }, locale: 'en-US',
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
       '--host-resolver-rules=MAP *.test 127.0.0.1'] });
@@ -288,6 +288,23 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   // 8. Stop, from the popup: every agent command is refused, the server knows, the badge shows it.
   const panel = await popup();
+  // Its sections opened: a site's switches sit beside it, and each activity time fits on one line
+  // (a 12-hour "03:41 PM" wrapped in a 38-pixel column; the first site row lost its switches' columns).
+  await panel.locator('#sites-panel summary').click();
+  await panel.locator('#log-panel summary').click();
+  // Browser-side code as a string, like inExtension: the tests' tsconfig has no DOM types.
+  const layout = await panel.evaluate<{ rows: number[]; times: number[] }>(`(() => {
+    const middle = (element) => { const box = element.getBoundingClientRect(); return Math.round(box.top + box.height / 2); };
+    const lines = (element) => element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight);
+    return {
+      rows: [...document.querySelectorAll('#sites .row')].map((row) => new Set([...row.children].map(middle)).size),
+      times: [...document.querySelectorAll('#log time')].map((time) => Math.round(lines(time))),
+    };
+  })()`);
+  expect(layout.rows.length).toBeGreaterThan(0);
+  expect(layout.rows.every((centres) => centres === 1)).toBe(true);
+  expect(layout.times.length).toBeGreaterThan(0);
+  expect(layout.times.every((count) => count === 1)).toBe(true);
   await shot(panel, 'popup-working');
   await panel.locator('#stop').click();
   await panel.locator('#resume').waitFor();
@@ -323,3 +340,21 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(JSON.stringify(local.log)).not.toContain('gift wrap');
   await h.client.workflow.getHandle(task.id).cancel();
 }, 600_000);
+
+it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
+  const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);
+  expect(auth?.refresh).toBeTruthy();
+  const page = await popup();
+  await page.locator('#sign-out').click();
+  // chrome.storage ignores a key set to undefined: signing out once left the tokens, so the popup stayed signed in.
+  await page.locator('#sign-in').waitFor({ state: 'visible' });
+  expect(await inExtension<object>(`chrome.storage.local.get(['auth', 'user'])`)).toEqual({});
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.filter((b: any) => b.online)).toEqual([]);
+  const refreshed = await fetch(`${url}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: 'tavya-browser', grant_type: 'refresh_token', refresh_token: auth.refresh }) });
+  expect(refreshed.status).toBe(400);
+  await page.reload();
+  await page.locator('#sign-in').waitFor({ state: 'visible' });
+  expect(await page.locator('#sign-out').isVisible()).toBe(false);
+  await page.close();
+}, 60_000);
