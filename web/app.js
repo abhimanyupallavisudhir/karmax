@@ -33935,6 +33935,12 @@ function connectionRows(connections, inTask = false) {
     const projects = S.projects.filter(p => p.organizationId === c.organizationId);
     const open = ['requested', 'connecting'].includes(c.status);
     const attemptError = c.attempt?.error && (unfinished || c.status === 'requested') ? c.attempt.error : '';
+    // No sign-in can work for this app (Composio lacks it): the reason, and nothing to click.
+    if (c.unavailable && c.status === 'expired') return `<div class="approval-request" data-connection="${esc(c.id)}">
+      <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Retrying won’t help. The agent was told.">can’t connect</span></div>
+        ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
+        <p class="task-sub connection-attempt-error connection-unavailable">${esc(c.unavailable)}</p>
+      </div></div>`;
     if (unfinished) return `<div class="approval-request" data-connection="${esc(c.id)}">
       <div class="approval-request-main"><div class="approval-request-title">${esc(c.label)} <span class="chip" title="Nobody finished signing in. Try again; the task waits for it.">${esc(status)}</span>${avatarDecisionHtml(c.avatarDecision)}</div>
         ${c.why && inTask ? `<p class="task-sub">${esc(c.why)}</p>` : ''}
@@ -34181,7 +34187,11 @@ function wireConnectionActions(root, organizationId, refresh, query) {
         if (action === 'dismiss') toast('Request ignored');
         await refresh();
       }
-    } catch (e) { popup?.close(); toast(e.message, true); }
+    } catch (e) {
+      popup?.close(); toast(e.message, true);
+      // A Connect that can never work leaves its card saying why (can’t connect).
+      if (action === 'connect') await refresh().catch(() => {});
+    }
     finally { button.disabled = false; }
   }));
 }
