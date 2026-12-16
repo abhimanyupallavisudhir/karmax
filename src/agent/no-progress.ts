@@ -50,23 +50,67 @@ export interface NoProgressState {
   since: number;
   /** Model responses since then that did nothing. */
   responses: number;
+  /** Times since then that the model provider failed the turn, which the
+   * workflow waited out and continued (providerFailed), and the last one's words. */
+  failures?: number;
+  failure?: string;
 }
+
+/** The longest provider's words kept in the journal and quoted. */
+const FAILURE_WORDS = 160;
 
 /** A turn stopped because its model kept answering without doing anything.
  * Classified `agent-stalled` (core.ts classifyTurnError): the task stops for a
  * person, without a Resolve turn, and Retry continues the session. */
 export class AgentMadeNoProgress extends Error {
-  constructor(readonly responses: number, readonly idleMs: number, readonly detail?: string) {
-    super(detail ?? noProgressMessage(responses, idleMs));
+  constructor(readonly responses: number, readonly idleMs: number, readonly detail?: string,
+    failures?: Pick<NoProgressState, 'failures' | 'failure'>) {
+    super(detail ?? noProgressMessage(responses, idleMs, failures));
     this.name = 'AgentMadeNoProgress';
   }
 }
 
-/** What a person reads: what happened, that nothing ran, what Retry does. */
-export function noProgressMessage(responses: number, idleMs: number): string {
+const words = (text: string) => text.trim().replace(/[.\s]+$/, '');
+
+/** What a person reads: what happened, that nothing ran, what Retry does. A
+ * provider that failed the turn meanwhile is named: the responses that "said
+ * nothing" were most likely its failed requests (tavya-error 11c5deeebf770b26). */
+export function noProgressMessage(responses: number, idleMs: number, { failures, failure }: Pick<NoProgressState, 'failures' | 'failure'> = {}): string {
   const minutes = Math.max(1, Math.round(idleMs / 60_000));
+  const provider = failures
+    ? `, while its model provider failed ${failures} ${failures === 1 ? 'time' : 'times'}${failure && words(failure) ? ` (${words(failure)})` : ''}`
+    : '';
   return `The agent made no progress for ${minutes} minutes: ${responses} model responses in a row finished no tool call `
-    + `and said nothing, so ${BRAND} stopped its turn. Retry continues where it left off; if it happens again, choose another model.`;
+    + `and said nothing${provider}, so ${BRAND} stopped its turn. Retry continues where it left off; if it happens again, choose another model.`;
+}
+
+/** The count once the model provider failed the turn, which the workflow waits
+ * out and continues: undefined when the turn was moving (nothing journaled). */
+export function providerFailed(state: NoProgressState | undefined, reason?: string): NoProgressState | undefined {
+  if (!state) return undefined;
+  const { failure: _previous, ...rest } = state;
+  const failure = reason?.trim().slice(0, FAILURE_WORDS);
+  return { ...rest, failures: (state.failures ?? 0) + 1, ...(failure ? { failure } : {}) };
+}
+
+/**
+ * What the model reads first when its turn is continued after a provider
+ * failure that came while its responses did nothing. Told only that the
+ * provider "was unavailable", a model plans the very step whose requests keep
+ * failing again (tavya-error 11c5deeebf770b26: OpenRouter dropped each Gemini
+ * request ~150 s into planning one large script, five times a turn, for 35
+ * minutes; pramana #227: ~16 minutes of thought per request). Shorter
+ * responses are the one thing the model can change, and they succeeded in the
+ * same session. Undefined when the turn was moving.
+ */
+export function providerFailureNote(state: NoProgressState | undefined, now = Date.now()): string | undefined {
+  if (!state || state.responses <= 0) return undefined;
+  const minutes = Math.max(1, Math.round((now - state.since) / 60_000));
+  const failures = (state.failures ?? 0) > 1 ? ` and ${state.failures} provider failures` : '';
+  return `Your last ${state.responses} responses, over ${minutes} minutes${failures}, ran no tool and said nothing before the provider failed, `
+    + 'so none of what you planned has happened. The provider may be failing on long responses: do not plan it all again in one response. '
+    + 'Think less before you act, and take one small step per response: a short command, or a long file written in parts '
+    + '(create it with the first part, then add the rest).';
 }
 
 /** A tool call that finished, or words said: the turn moved. */
@@ -95,20 +139,25 @@ export function noProgressGuard(restored: NoProgressState | undefined, now = Dat
   const maxMs = limits.ms ?? NO_PROGRESS_MS;
   let since = restored?.since ?? now;
   let responses = restored?.responses ?? 0;
+  let failures = restored?.failures ?? 0;
+  let failure = restored?.failure;
   return {
     observe(activity, at = Date.now()) {
       if (isProgress(activity)) {
         const journaled = responses >= JOURNAL_FROM;
         since = at;
         responses = 0;
+        failures = 0;
+        failure = undefined;
         return journaled ? { save: true } : {};
       }
       if (!isEmptyResponse(activity)) return {};
       responses++;
-      if (responses >= maxResponses && at - since >= maxMs) return { save: true, fired: new AgentMadeNoProgress(responses, at - since) };
+      if (responses >= maxResponses && at - since >= maxMs)
+        return { save: true, fired: new AgentMadeNoProgress(responses, at - since, undefined, { failures, failure }) };
       return responses >= JOURNAL_FROM ? { save: true } : {};
     },
-    state: () => (responses > 0 ? { since, responses } : undefined),
+    state: () => (responses > 0 ? { since, responses, ...(failures ? { failures } : {}), ...(failure ? { failure } : {}) } : undefined),
   };
 }
 

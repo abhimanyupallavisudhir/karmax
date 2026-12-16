@@ -281,6 +281,10 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     journalSaves = journalSaves.then(() => deps.journal!.save(snapshot)).catch(() => {});
     return journalSaves;
   };
+  // A count carried into this turn (a continued turn's starts in another
+  // journal) is saved at once: a turn its provider fails again before the next
+  // response must not lose it, nor the failures it counts.
+  if (restored.noProgress) void journal();
   // Adapters copy `input` (e.g. to resume after a credential refresh), so live
   // secrets are one record shared by every copy and updated in place.
   const liveSecretEnv = deps.pullSecretEnv ? { ...input.secretEnv } : undefined;

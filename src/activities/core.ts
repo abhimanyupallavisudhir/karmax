@@ -88,7 +88,7 @@ import {
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
-import { AgentMadeNoProgress } from '../agent/no-progress.js';
+import { AgentMadeNoProgress, providerFailed, providerFailureNote } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
 import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
@@ -3961,9 +3961,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const reason = stopped.reason === 'provider' || stopped.reason === 'no-progress' ? stopped.reason : 'compute';
           // A person chose to go on: the guard counts afresh.
           if (reason === 'no-progress' && restoredJournal) delete restoredJournal.noProgress;
+          // The provider failed while the model's responses did nothing: the
+          // guard counts the failure, and the model is told its plan never ran
+          // (tavya-error 11c5deeebf770b26), else it plans the same step again.
+          if (reason === 'provider' && restoredJournal?.noProgress)
+            restoredJournal.noProgress = providerFailed(restoredJournal.noProgress, stopped.detail);
+          const stalledNote = reason === 'provider' ? providerFailureNote(restoredJournal?.noProgress) : undefined;
           messages = [{ id: `${reason}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
             text: reason === 'provider'
-              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${stalledNote ? `${stalledNote} ` : ''}${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
               : reason === 'no-progress'
                 ? `(${BRAND} stopped this turn: ${stopped.detail?.replace(/\s*Retry continues[\s\S]*$/, '') ?? 'your responses did nothing for a long time.'} A person chose to continue it. `
                   + 'Do not repeat what did not work: if a tool call kept failing, put any long text in a file first and make the call short. '

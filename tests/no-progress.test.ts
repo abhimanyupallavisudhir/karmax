@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentMadeNoProgress, NO_PROGRESS_MS, NO_PROGRESS_RESPONSES, lostResponsesMessage, noProgressGuard } from '../src/agent/no-progress.js';
+import { AgentMadeNoProgress, NO_PROGRESS_MS, NO_PROGRESS_RESPONSES, lostResponsesMessage, noProgressGuard, providerFailureNote } from '../src/agent/no-progress.js';
 import stallGuard from '../src/agent/opencode-stall-guard.mjs';
 
 /**
@@ -57,6 +57,28 @@ describe('the no-progress rule', () => {
   it('goes on from a journaled count: a restarted attempt does not start over', () => {
     const guard = noProgressGuard({ since: 0, responses: NO_PROGRESS_RESPONSES - 1 }, 5 * 60 * MIN);
     expect(guard.observe(thought(1), 5 * 60 * MIN).fired).toBeInstanceOf(AgentMadeNoProgress);
+  });
+
+  it('keeps the provider failures counted since the last progress, and forgets them on progress', () => {
+    const guard = noProgressGuard({ since: 0, responses: 5, failures: 2, failure: '502 Network connection lost.' }, 20 * MIN);
+    expect(guard.state()).toEqual({ since: 0, responses: 5, failures: 2, failure: '502 Network connection lost.' });
+    for (let n = 6; n < NO_PROGRESS_RESPONSES; n++) guard.observe(thought(n), 30 * MIN);
+    expect(guard.observe(thought(10), 40 * MIN).fired!.message).toBe('The agent made no progress for 40 minutes: 10 model responses in a row '
+      + 'finished no tool call and said nothing, while its model provider failed 2 times (502 Network connection lost), so tavya stopped its turn. '
+      + 'Retry continues where it left off; if it happens again, choose another model.');
+    const moved = noProgressGuard({ since: 0, responses: 5, failures: 2, failure: 'x' }, 20 * MIN);
+    moved.observe(tool, 21 * MIN);
+    for (let n = 1; n <= 3; n++) moved.observe(thought(n), 22 * MIN);
+    expect(moved.state()).toEqual({ since: 21 * MIN, responses: 3 });
+  });
+
+  it('words the continuation after a provider failure from the count', () => {
+    expect(providerFailureNote(undefined, 0)).toBeUndefined();
+    expect(providerFailureNote({ since: 0, responses: 11, failures: 4 }, 35 * MIN)).toBe('Your last 11 responses, over 35 minutes '
+      + 'and 4 provider failures, ran no tool and said nothing before the provider failed, so none of what you planned has happened. '
+      + 'The provider may be failing on long responses: do not plan it all again in one response. Think less before you act, '
+      + 'and take one small step per response: a short command, or a long file written in parts (create it with the first part, '
+      + 'then add the rest).');
   });
 
   it('says what OpenCode\'s lost responses were', () => {
@@ -200,7 +222,7 @@ describe('a turn restarted or continued', () => {
   /** runAgentTurn as Temporal runs it: an activity context whose attempt the
    * test sets, and an adapter thinking three minutes per response, `then`
    * after five of them. */
-  async function harness(then: () => Error) {
+  async function harness(then: () => Error, responses: (turn: number) => number = () => 5) {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { Context } = await import('@temporalio/activity');
     const { makeCoreActivities } = await import('../src/activities/core.js');
@@ -216,10 +238,11 @@ describe('a turn restarted or continued', () => {
     };
     const worlds = new WorldRegistry();
     worlds.register({ kind: 'worktree', async create() { throw new Error('unused'); }, async open() { return world; }, async destroy() {} } as any);
-    const state = { n: 0, attempt: 1, details: undefined as unknown };
-    const adapters = new Map([['mock', { provider: 'mock', runTurn: async (_input: any, ctx: any) => {
+    const state = { n: 0, attempt: 1, details: undefined as unknown, heard: [] as string[][] };
+    const adapters = new Map([['mock', { provider: 'mock', runTurn: async (input: any, ctx: any) => {
+      state.heard.push(input.messages.slice(input.deliveredMessages ?? 0).map((m: any) => m.text));
       await ctx.onSession?.('sess-thinking');
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0, n = responses(state.heard.length - 1); i < n; i++) {
         if (ctx.signal?.aborted) throw new Error('mock turn cancelled');
         vi.setSystemTime(Date.now() + 3 * MIN);
         await ctx.emitActivity(thought(++state.n));
@@ -240,7 +263,7 @@ describe('a turn restarted or continued', () => {
       await store.close();
       fs.rmSync(root, { recursive: true, force: true });
     };
-    return { state, turn, close };
+    return { state, turn, close, store };
   }
 
   it('keeps counting in the retried attempt after a worker restart', async () => {
@@ -267,6 +290,62 @@ describe('a turn restarted or continued', () => {
       expect(stopped).toMatchObject({ type: 'agent-stalled', nonRetryable: true });
       expect(stopped.message).toMatch(/^The agent made no progress for 35 minutes: 10 model responses in a row/);
       expect(run.state.n).toBe(10);
+    } finally { await run.close(); }
+  });
+
+  // tavya-error 11c5deeebf770b26 (2026-12-16): an OpenCode agent on Gemini 4
+  // Neon planned one large script for 35 minutes. OpenRouter dropped each
+  // request (502 "Network connection lost") about 150 s into its thinking;
+  // each continuation said only that the provider had been unavailable, so the
+  // model planned the same step again, until the guard stopped it for a
+  // person, whose message blamed a model that "said nothing".
+  it('tells the continued model that its responses did nothing, and the stop names the provider failures', async () => {
+    const { ProviderStreamError } = await import('../src/agent/limits.js');
+    const run = await harness(() => new ProviderStreamError('{"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}'));
+    try {
+      expect(await run.turn('thinking-task:run#0')).toMatchObject({ type: 'agent-infra', details: [{ outage: 'provider' }] });
+      vi.setSystemTime(Date.now() + 5 * MIN);
+      const stopped = await run.turn('thinking-task:run#1');
+      // The continuation said what happened and what to do instead.
+      const [note] = run.state.heard[1]!;
+      expect(note).toMatch(/^\(This turn was interrupted mid-run because the model provider was unavailable \(.*Network connection lost.*\); tavya waited and is continuing it\./);
+      expect(note).toContain('Your last 5 responses, over 20 minutes, ran no tool and said nothing before the provider failed, so none of what you planned has happened.');
+      expect(note).toContain('take one small step per response');
+      // The person reads that the provider failed, not only that the model was silent.
+      expect(stopped).toMatchObject({ type: 'agent-stalled', nonRetryable: true });
+      expect(stopped.message).toMatch(/^The agent made no progress for 35 minutes: 10 model responses in a row finished no tool call and said nothing, while its model provider failed 1 time \(.*Network connection lost.*\), so tavya stopped its turn\./);
+    } finally { await run.close(); }
+  });
+
+  it('keeps the count through a continued turn its provider fails before any response', async () => {
+    const { ProviderStreamError } = await import('../src/agent/limits.js');
+    // The first continuation fails before the model answers at all.
+    const run = await harness(() => new ProviderStreamError('{"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}'),
+      (turn) => (turn === 1 ? 0 : 5));
+    try {
+      expect(await run.turn('thinking-task:run#0')).toMatchObject({ details: [{ outage: 'provider' }] });
+      vi.setSystemTime(Date.now() + 5 * MIN);
+      expect(await run.turn('thinking-task:run#1')).toMatchObject({ details: [{ outage: 'provider' }] });
+      vi.setSystemTime(Date.now() + 5 * MIN);
+      // Its journal held the count all the same: the next continuation is told, and stops.
+      const stopped = await run.turn('thinking-task:run#2');
+      expect(run.state.heard[2]![0]).toContain('Your last 5 responses, over 25 minutes and 2 provider failures,');
+      expect(stopped).toMatchObject({ type: 'agent-stalled' });
+      expect(stopped.message).toMatch(/^The agent made no progress for 40 minutes: 10 model responses in a row .* failed 2 times/);
+    } finally { await run.close(); }
+  });
+
+  it('says nothing more after an outage that came while the turn was moving', async () => {
+    const { ProviderStreamError } = await import('../src/agent/limits.js');
+    const run = await harness(() => new ProviderStreamError('{"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}'));
+    try {
+      // Fewer than three responses since the last progress are not journaled: no note.
+      run.state.n = 0;
+      await run.store.kvSet('turn-stopped:thinking-task:do', JSON.stringify({ role: 'do', session: 'sess-thinking', baseSession: null,
+        seen: 1, at: Date.now(), reason: 'provider', detail: '502 Network connection lost.' }));
+      await run.turn('thinking-task:run#1');
+      expect(run.state.heard[0]![0]).toMatch(/^\(This turn was interrupted mid-run because the model provider was unavailable/);
+      expect(run.state.heard[0]![0]).not.toContain('Your last');
     } finally { await run.close(); }
   });
 });
