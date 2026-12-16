@@ -1,4 +1,5 @@
-import { continueAsNew, proxyActivities, sleep, workflowInfo } from '@temporalio/workflow';
+import { proxyActivities, sleep, workflowInfo } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from './continue-as-new.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import { samePosition, type TaskView } from './contract.js';
 
@@ -23,5 +24,5 @@ export async function mergeQueueWatch(input: MergeQueueWatchInput): Promise<Task
     if (!samePosition(position, input.previous)) return position;
     if (workflowInfo().continueAsNewSuggested || workflowInfo().historySize >= 10_000_000) break;
   }
-  return continueAsNew<typeof mergeQueueWatch>(input);
+  return continueAsNewWithTaskTimeout<typeof mergeQueueWatch>(input);
 }

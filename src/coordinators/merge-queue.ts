@@ -4,12 +4,12 @@ import {
   setHandler,
   condition,
   proxyActivities,
-  continueAsNew,
   getExternalWorkflowHandle,
   workflowInfo,
   patched,
   log,
 } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from '../workflows/continue-as-new.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import {
   SIG_ENQUEUE,
@@ -123,7 +123,7 @@ export async function mergeQueue(input: { domain: string; state?: MergeQueueStat
     || workflowInfo().historyLength >= 10_000 || workflowInfo().continueAsNewSuggested;
   async function rotateIfNeeded() {
     if ((!boundedHistory && patched('merge-queue-history-policy-v2')) || (boundedHistory && historyFull()))
-      await continueAsNew<typeof mergeQueue>({ domain, state: { domain, queue, current,
+      await continueAsNewWithTaskTimeout<typeof mergeQueue>({ domain, state: { domain, queue, current,
         ...(current && currentSince !== undefined ? { currentSince } : {}), processed: 0, historyPolicyVersion: 3 } });
   }
   if (boundedHistory) {
@@ -163,7 +163,7 @@ export async function mergeQueue(input: { domain: string; state?: MergeQueueStat
     await condition(() => (!current && queue.length > 0) || (processed >= CONTINUE_AS_NEW_AFTER));
 
     if (processed >= CONTINUE_AS_NEW_AFTER && !current && queue.length === 0) {
-      await continueAsNew<typeof mergeQueue>({ domain, state: { domain, queue, current, processed: 0 } });
+      await continueAsNewWithTaskTimeout<typeof mergeQueue>({ domain, state: { domain, queue, current, processed: 0 } });
     }
 
     if (!current && queue.length > 0) {
@@ -204,7 +204,7 @@ export async function mergeQueue(input: { domain: string; state?: MergeQueueStat
     }
     // Bound history even when continuously busy.
     if (processed >= CONTINUE_AS_NEW_AFTER && !current && queue.length === 0) {
-      await continueAsNew<typeof mergeQueue>({ domain, state: { domain, queue, current, processed: 0 } });
+      await continueAsNewWithTaskTimeout<typeof mergeQueue>({ domain, state: { domain, queue, current, processed: 0 } });
     }
     void workflowInfo();
   }

@@ -1,6 +1,7 @@
 import { installationTiming, timingEnabled } from '../timing/index.js';
 import { WorkflowNotFoundError, type Client } from '@temporalio/client';
 import { Context } from '@temporalio/activity';
+import { queryCoordinator } from './coordinator-query.js';
 import type { ProviderNativeDiagnostic } from '../agent/limits.js';
 import type { AccountLeaseAnswer } from '../coordinators/account.js';
 import {
@@ -364,10 +365,10 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       let planning: { waiting: boolean } | undefined;
       let loginSeen = false;
       for (let attempt = 0; attempt < 12; attempt++) {
-        const acknowledgement = await client.workflow.getHandle(accountCoordinatorId()).query(
+        const acknowledgement = await queryCoordinator(() => client.workflow.getHandle(accountCoordinatorId()).query(
           QRY_ACCOUNT_LEASE,
           { taskId, turnId },
-        ) as AccountLeaseAnswer;
+        )) as AccountLeaseAnswer;
         if (acknowledgement.planning) planning = { waiting: true };
         else if (!acknowledgement.continuingAsNew) {
           if (acknowledgement.reason !== 'login' || loginSeen) return acknowledgement;
@@ -444,15 +445,16 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
     /** How many accounts are in the pool (0 if the coordinator isn't running). */
     async accountPoolSize(): Promise<number> {
       try {
-        const view = (await client.workflow.getHandle(accountCoordinatorId()).query(QRY_ACCOUNTS)) as { accounts: unknown[] };
+        const view = (await queryCoordinator(() => client.workflow.getHandle(accountCoordinatorId()).query(QRY_ACCOUNTS))) as { accounts: unknown[] };
         return view.accounts.length;
       } catch (error) {
         // "No coordinator yet" genuinely means the optional pool is disabled.
         // A timeout / unavailable workflow task is different: returning 0 here
         // permanently bakes credential passthrough into the task execution. That
         // is fatal for a recovered remote world, whose provider subscription must
-        // be copied from the leased config home. Let Temporal retry transient
-        // query failures under the workflow's bounded coordinator policy.
+        // be copied from the leased config home. A coordinator that cannot
+        // answer yet is waited out above; what persists past this attempt is
+        // retried under the workflow's bounded coordinator policy.
         if (error instanceof WorkflowNotFoundError) return 0;
         throw error;
       }
