@@ -5702,7 +5702,10 @@ function requestHighlighter(html) {
   if (requestHighlighter.pending) return;
   // Only for a language highlight.js may know: `form` is a control, plain fences stay plain.
   if (![...html.matchAll(FENCE_HTML)].some((match) => match[1] !== 'form' && match[1] !== 'form-refused')) return;
-  requestHighlighter.pending = globalThis.KarmaxFileView.loadHighlighter().then((hljs) => {
+  // file-view.js owns the one highlight.js loader; a page without it stays plain.
+  const load = globalThis.KarmaxFileView?.loadHighlighter;
+  if (!load) return;
+  requestHighlighter.pending = load().then((hljs) => {
     if (!hljs) { requestHighlighter.pending = null; return; }
     renderMarkdown.cache?.clear();
     renderMarkdown.chars = 0;
