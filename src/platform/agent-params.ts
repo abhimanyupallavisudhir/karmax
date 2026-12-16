@@ -156,8 +156,13 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
   // Children always run software-dev (see prepareChildTask).
   const fields = manifest('software-dev')!.params;
   const ownFields = fields.filter((field) => field.type === 'agent' || field.type === 'computer').map((field) => field.name);
-  const project = (await store.getProject(args.projectId));
-  if (!project) throw new ValidationError(`no project ${args.projectId}`);
+  // Only the Computer and agent fields are judged against the project; a child
+  // with neither (most) needs no project row read.
+  const project = async (): Promise<Project> => {
+    const found = await store.getProject(args.projectId);
+    if (!found) throw new ValidationError(`no project ${args.projectId}`);
+    return found;
+  };
   const callerUserId = (await store.taskCreatorUserId(args.parentTaskId));
   const out: SubTaskParams = {};
   for (const [name, value] of Object.entries(params)) {
@@ -166,7 +171,7 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
     if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take `
       + [...ownFields.map((own) => own.replace(/^agent:/, 'agent_')), TASK_DATA_PARAM].join(', '));
     if (field.type === 'computer') {
-      const computer = await subTaskComputer(store, project, args.parentTaskId, value, args.computers);
+      const computer = await subTaskComputer(store, await project(), args.parentTaskId, value, args.computers);
       if (computer) out.computer = computer;
       continue;
     }
@@ -176,7 +181,7 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
     if (typeof value !== 'object' || Array.isArray(value)) throw new ValidationError(`"${name}" must be an agent spec`);
     for (const key of Object.keys(value)) if (!SUB_TASK_AGENT_KEYS.includes(key))
       throw new ValidationError(`"${key}" cannot be set on a sub-task's ${name}: it takes ${SUB_TASK_AGENT_KEYS.join(', ')}`);
-    (await assertAgentSpec(store, project, value, field.role ?? name.replace(/^agent:/, ''), callerUserId));
+    (await assertAgentSpec(store, await project(), value, field.role ?? name.replace(/^agent:/, ''), callerUserId));
     const spec = Object.fromEntries(Object.entries(value).filter(([, v]) => set(v))) as Partial<AgentSpec>;
     if (!spec.provider) throw new ValidationError(`"${name}" needs a provider`);
     out[name as `agent:${string}`] = { ...spec, provider: spec.provider };
