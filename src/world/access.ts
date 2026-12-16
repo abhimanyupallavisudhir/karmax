@@ -1,5 +1,5 @@
 import type { Store } from '../store/db.js';
-import type { World, WorldHandle } from './types.js';
+import { WorldNotRunningError, type World, type WorldHandle } from './types.js';
 import type { WorldRegistry } from './registry.js';
 import type { RunnerPoolService } from './runners.js';
 
@@ -15,12 +15,17 @@ export interface MeteredWorldAccess {
 /** One accounting boundary for non-workflow world access (MCP collaboration,
  * artifacts, previews, desktops). Opening a parked provider is never allowed to
  * bypass runner admission, budget checks, usage attribution, or reparking. */
+export interface WorldAccessOptions { dedicated?: boolean; wake?: boolean; borrowOnly?: boolean }
+
 export class WorldAccessService {
   constructor(private store: Store, private worlds: WorldRegistry, private runners?: RunnerPoolService,
     private resources?: import('./resources.js').ProjectResourceService) {}
 
-  /** `wake: false`: a parked or stopped world is not resumed; opening it fails instead. */
-  async open(taskId: string, input: WorldHandle, options: { dedicated?: boolean; wake?: boolean } = {}): Promise<MeteredWorldAccess> {
+  /** `wake: false`: a parked or stopped world is not resumed; opening it fails instead.
+   * `borrowOnly`: only ride on a cloud world someone already holds (a running
+   * server's lease); never admit a runner for this access, fail instead
+   * ({@link WorldNotRunningError}). A public preview link's visitors use it. */
+  async open(taskId: string, input: WorldHandle, options: WorldAccessOptions = {}): Promise<MeteredWorldAccess> {
     // Admission must not hold the transition lock: an existing accessor may
     // need it to release the capacity this request is waiting for.
     // All transient access is pinned, including callers borrowing a workflow's
@@ -30,11 +35,12 @@ export class WorldAccessService {
     catch (error) { releaseAccess(); throw error; }
   }
 
-  private async openMetered(taskId: string, input: WorldHandle, options: { dedicated?: boolean; wake?: boolean }, releaseAccess: () => void): Promise<MeteredWorldAccess> {
+  private async openMetered(taskId: string, input: WorldHandle, options: WorldAccessOptions, releaseAccess: () => void): Promise<MeteredWorldAccess> {
     const handle = ((await this.store.currentWorld(input.id)) ?? input) as WorldHandle;
     const remote = this.worlds.get(handle.kind).capabilities?.remote === true;
     let runnerLeaseId: string | undefined;
     const borrowing = remote && !!this.runners && !options.dedicated && (await this.store.activeWorldLeaseCount(handle.id)) > 0;
+    if (remote && this.runners && !borrowing && options.borrowOnly) throw new WorldNotRunningError();
     if (remote && this.runners && !borrowing) {
       const projectId = String(handle.meta?.projectId ?? (await this.store.getTask(taskId))?.projectId ?? '');
       const project = (await this.store.getProject(projectId));
@@ -46,7 +52,10 @@ export class WorldAccessService {
       const world = await this.worlds.withOperation(handle.id, async () => {
         // A park already in flight may release the lease we intended to borrow.
         // Re-enter admission outside this lock before resuming the provider.
-        if (borrowing && (await this.store.activeWorldLeaseCount(handle.id)) === 0) return undefined;
+        if (borrowing && (await this.store.activeWorldLeaseCount(handle.id)) === 0) {
+          if (options.borrowOnly) throw new WorldNotRunningError();
+          return undefined;
+        }
         const opened = await this.worlds.open(handle, options.wake === false ? { wake: false } : undefined);
         return this.resources ? await this.resources.prepare(opened) : opened;
       });

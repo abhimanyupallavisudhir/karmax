@@ -185,7 +185,7 @@ import { managedRepoPath } from '../world/worktree.js';
 import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
-import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
+import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
@@ -12619,7 +12619,7 @@ export class Gateway {
    * stay server-side. Request credentials are deliberately not forwarded: the
    * repository application receives only a small HTTP header allowlist. */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
-    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {}) {
+    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {}, shareOrigin?: string) {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) return this.json(res, 404, { error: 'no world for this task' });
@@ -12632,8 +12632,18 @@ export class Gateway {
     let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
     try {
       const body = method === 'GET' || method === 'HEAD' ? undefined : await this.rawBody(req, MAX_PREVIEW_REQUEST_BYTES);
-      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-      const world = access?.world ?? await this.deps.worlds.open(handle);
+      let world: World;
+      if (shareOrigin === undefined) {
+        access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
+        world = access?.world ?? await this.deps.worlds.open(handle);
+      } else {
+        // A preview link's visitor never starts, wakes or keeps a computer
+        // running: it only rides on the lease the running server holds.
+        try {
+          access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake: false, borrowOnly: true }) : undefined;
+          world = access?.world ?? await this.deps.worlds.open(handle, { wake: false });
+        } catch { return this.previewStopped(req, res, 404, 'preview stopped', shareOrigin); }
+      }
       if (!world.fetchPort) throw new Error('this world provider does not expose remote previews');
       const forwarded: Record<string, string> = {};
       for (const name of PREVIEW_REQUEST_HEADERS) {
@@ -12744,7 +12754,7 @@ export class Gateway {
       res.writeHead(303, { location: appPath, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       return void res.end();
     }
-    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing);
+    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing, shareOrigin ?? '');
   }
 
   /** The share host (share.<preview base>): a preview link's page, `/p/<id>`. */
@@ -12842,6 +12852,7 @@ export class Gateway {
     /** The connect-time decision, made again while the socket stays open. */
     let stillAllowed: () => Promise<boolean>;
     let previewProjectId: string | undefined;
+    let sharedLink: string | undefined;
     // On a preview origin every path belongs to the host's lease's application.
     const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
     const taskMatch = onPreviewOrigin ? null : url.pathname.match(/^\/api\/tasks\/([^/]+)\/preview\/(\d+)(\/.*)?$/);
@@ -12878,7 +12889,8 @@ export class Gateway {
       if (!preview!.ownHost && configuredPreviewOrigin()) { browser.close(4404, 'preview expired'); return; }
       const current = (await this.deps.store.currentWorld(lease.worldId));
       if (!current || (current.generation ?? 1) !== lease.generation) { browser.close(4410, 'world changed'); return; }
-      if (leaseShareId(lease)) {
+      sharedLink = leaseShareId(lease);
+      if (sharedLink) {
         // A preview link: no credential but the host; the same checks as its pages.
         if (!(await this.sharedLeaseAllowed(lease))) { browser.close(4404, 'preview stopped'); return; }
         if (blockedPreviewPath(preview!.appPath)) { browser.close(4403, 'not available on shared previews'); return; }
@@ -12903,10 +12915,19 @@ export class Gateway {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) { browser.close(4404, 'world unavailable'); return; }
-    const access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-    lifetime.add(() => access?.release());
-    if (lifetime.closed) return;
-    const world = access?.world ?? await this.deps.worlds.open(handle);
+    // A preview link's visitor rides only on the running server's lease, as its pages do.
+    const shared = Boolean(sharedLink);
+    let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
+    let world: World;
+    try {
+      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, shared ? { wake: false, borrowOnly: true } : {}) : undefined;
+      lifetime.add(() => access?.release());
+      if (lifetime.closed) return;
+      world = access?.world ?? await this.deps.worlds.open(handle, ...(shared ? [{ wake: false }] : []));
+    } catch (error) {
+      if (!shared) throw error;
+      lifetime.close(); browser.close(4404, 'preview stopped'); return;
+    }
     if (!world.previewSocketTarget) { lifetime.close(); browser.close(4400, 'provider has no WebSocket previews'); return; }
     let target: Awaited<ReturnType<NonNullable<typeof world.previewSocketTarget>>>;
     try { target = await world.previewSocketTarget(port, requestPath); }

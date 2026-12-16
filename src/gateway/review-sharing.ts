@@ -205,12 +205,17 @@ export function blockedPreviewPath(requestPath: string): boolean {
   path = `/${path}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
   try { path = new URL(`http://preview.invalid${path}`).pathname.toLowerCase(); } catch { return true; }
   const under = (prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
+  const exact = path.replace(/(.)\/$/, '$1');
   return path.startsWith('/@fs/') || path.startsWith('/@id/') || path === '/@fs' || path === '/@id'
-    || path === '/__vite_ping'
-    || under('/console')
+    || exact === '/__vite_ping'
+    // Werkzeug's console page (its debugger's other requests carry ?__debugger__).
+    || exact === '/console'
     || under('/api/terminals') || under('/api/kernels') || under('/terminals')
-    || under('/json');
+    // Node's inspector: exactly its own endpoints, so an app's /json/… routes still work.
+    || INSPECTOR_PATHS.has(exact) || path.startsWith('/json/activate/') || path.startsWith('/json/close/');
 }
+
+const INSPECTOR_PATHS = new Set(['/json', '/json/list', '/json/version', '/json/new', '/json/protocol']);
 
 /**
  * Requests a preview link may make: a token bucket per link, so one link

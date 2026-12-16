@@ -5,6 +5,8 @@ import path from 'node:path';
 import type { Store } from '../src/store/db.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { WorldRegistry } from '../src/world/registry.js';
+import { WorldAccessService } from '../src/world/access.js';
+import { WorldNotRunningError } from '../src/world/types.js';
 import { projectScope } from '../src/platform/authorization.js';
 import type { Capability } from '../src/platform/capabilities.js';
 import { policyVersions } from '../src/launch/legal.js';
@@ -20,14 +22,39 @@ describe('which paths a shared preview refuses', () => {
   it('blocks the known development consoles and file servers, however written', () => {
     for (const blocked of ['/@fs/etc/passwd', '/@id/virtual:x', '/__vite_ping', '/console', '/console/', '/?__debugger__=yes&cmd=resource',
       '/x?__debugger__=1', '/api/terminals', '/api/terminals/1', '/api/kernels', '/api/kernels/abc/channels', '/terminals/websocket/1',
-      '/json', '/json/list', '/json/version', '/%40fs/etc/passwd', '/%40FS/x', '//@fs/x', '/a/../@fs/x', '/a/%2e%2e/@fs/x', '/CONSOLE',
+      '/json', '/json/', '/json/list', '/json/version', '/json/new', '/json/protocol', '/json/activate/abc', '/json/close/abc', '/%40fs/etc/passwd', '/%40FS/x', '//@fs/x', '/a/../@fs/x', '/a/%2e%2e/@fs/x', '/CONSOLE',
       '/%2540fs/x'.replace('%25', '%'), '/api//kernels', '/\\@fs/x'])
       expect(blockedPreviewPath(blocked), blocked).toBe(true);
   });
   it('lets the app itself through', () => {
     for (const allowed of ['/', '/app', '/src/main.ts', '/@vite/client', '/node_modules/.vite/deps/react.js', '/consoles', '/api/kernel-info',
-      '/jsonp', '/static/json/data.json', '/?q=console', '/assets/@fs.png'])
+      '/jsonp', '/static/json/data.json', '/?q=console', '/assets/@fs.png', '/json/data', '/json/users/1', '/console/logs', '/admin/console'])
       expect(blockedPreviewPath(allowed), allowed).toBe(false);
+  });
+});
+
+describe('a preview link\'s visitor and the computer', () => {
+  /** A cloud world with `held` leases on it, and what admission and opening did. */
+  const service = (held: number) => {
+    const calls = { acquired: 0, opened: [] as unknown[] };
+    const handle = { kind: 'e2b', id: 'w', root: '/w', branch: 'b', base: 'main', meta: { projectId: 'p' } };
+    const store = { currentWorld: async () => handle, activeWorldLeaseCount: async () => held, setWorldState: async () => {},
+      getProject: async () => ({ id: 'p' }), getTask: async () => ({ params: {} }) };
+    const worlds = { get: () => ({ capabilities: { remote: true } }), holdAccess: async () => () => {},
+      withOperation: async (_id: string, run: () => Promise<unknown>) => run(),
+      open: async (_h: unknown, options: unknown) => { calls.opened.push(options); return { handle }; }, hasActiveAccess: async () => true };
+    const runners = { acquire: async () => { calls.acquired++; return { leaseId: 'r' }; }, release: async () => {} };
+    return { access: new WorldAccessService(store as any, worlds as any, runners as any), handle, calls };
+  };
+  it('rides on the running server\'s lease without waking anything', async () => {
+    const { access, handle, calls } = service(1);
+    await (await access.open('t', handle as any, { wake: false, borrowOnly: true })).release();
+    expect(calls).toEqual({ acquired: 0, opened: [{ wake: false }] });
+  });
+  it('admits no runner and opens nothing when no one holds the computer', async () => {
+    const { access, handle, calls } = service(0);
+    await expect(access.open('t', handle as any, { wake: false, borrowOnly: true })).rejects.toBeInstanceOf(WorldNotRunningError);
+    expect(calls).toEqual({ acquired: 0, opened: [] });
   });
 });
 
@@ -55,6 +82,9 @@ describe('sharing a task\'s Review info', () => {
   const tokenOf: Record<string, string> = {};
   /** What the world's server was asked. */
   const upstream: Array<{ port: number; path: string; headers: Record<string, string> }> = [];
+  /** How the gateway opened the world each time, and whether it is parked now. */
+  const opens: Array<{ wake?: boolean } | undefined> = [];
+  let parked = false;
 
   /** One request with an explicit Host, as Caddy forwards it. */
   const send = (requestPath: string, host: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}) =>
@@ -94,14 +124,18 @@ describe('sharing a task\'s Review info', () => {
     const worlds = new WorldRegistry();
     let world: any;
     // The world's server: it records what reached it, and tries to set a cookie and refuse framing.
-    (worlds as any).open = async () => ({
+    (worlds as any).open = async (_handle: unknown, options?: { wake?: boolean }) => {
+      opens.push(options);
+      if (parked && options?.wake === false) throw new WorldNotRunningError();
+      return {
       handle: world,
       fetchPort: async (port: number, requestPath: string, request: { headers?: Record<string, string> } = {}) => {
         upstream.push({ port, path: requestPath, headers: { ...request.headers } });
         return { status: 200, headers: { 'content-type': 'text/html', 'set-cookie': 'session=app; Domain=usercontent.test', 'x-frame-options': 'DENY' },
           body: Buffer.from('<h1>Checkout</h1>') };
       },
-    });
+      };
+    };
     g = await hostedGateway(({ directory }) => {
       objects = new LocalObjectStore(path.join(directory, 'objects'));
       return { worlds, objects };
@@ -267,6 +301,22 @@ describe('sharing a task\'s Review info', () => {
     await store.setExecutionRunning(executionId);
     await new Promise((resolve) => setTimeout(resolve, 3_100));
     expect((await send(previewLink, SHARE_HOST)).body).toContain(leaseHost);
+    expect((await send('/app', leaseHost)).status).toBe(200);
+  });
+
+  it('never wakes a parked computer, even while its server is recorded as running', async () => {
+    opens.length = 0;
+    upstream.length = 0;
+    parked = true;
+    try {
+      const reply = await send('/app', leaseHost);
+      expect(reply.status).toBe(404);
+      expect(reply.body).toContain('This preview has stopped');
+      expect(reply.headers['content-security-policy']).toContain('frame-ancestors https://share.usercontent.test');
+      expect(upstream).toHaveLength(0);
+      expect(opens.length).toBeGreaterThan(0);
+      expect(opens.every((options) => options?.wake === false)).toBe(true);
+    } finally { parked = false; }
     expect((await send('/app', leaseHost)).status).toBe(200);
   });
 
