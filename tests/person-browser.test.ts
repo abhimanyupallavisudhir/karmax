@@ -160,6 +160,14 @@ describe('the extension', () => {
     const summary = listing.slice(listing.indexOf('### Summary')).match(/```\n([\s\S]*?)\n```/)![1]!;
     expect(manifest.description).toBe(summary);
   });
+  it('/download and the docs send people to the Chrome Web Store listing first, the unpacked folder second', () => {
+    const store = `https://chromewebstore.google.com/detail/tavya/${STORE_EXTENSION_IDS.chrome}`;
+    for (const page of ['web/download.md', 'web/docs/browser-extension.md']) {
+      const text = fs.readFileSync(path.resolve(page), 'utf8');
+      expect(text, page).toContain(`](${store})`);
+      expect(text.indexOf(store), page).toBeLessThan(text.indexOf('/download/browser-extension.zip'));
+    }
+  });
   it('knows every action the tool offers', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/background.js'), 'utf8');
     for (const action of PERSON_BROWSER_ACTIONS) expect(background, action).toContain(`case '${action}':`);
