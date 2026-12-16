@@ -1796,9 +1796,11 @@ export class KarmaxApi {
     let source = sourceId ? await this.deps.store.taskMetadataAsync(sourceId) : undefined;
     if (source && source.projectId !== task.projectId)
       source = await this.requireAsPerson(token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => source, () => undefined);
+    const sponsoredBy = await this.deps.store.taskSponsoredBy(task);
     return {
       ...(createdBy ? { createdBy } : {}),
       ...(createdVia ? { via: createdVia } : {}),
+      ...(sponsoredBy ? { sponsoredBy } : {}),
       ...(source ? { task: { id: source.id, projectId: source.projectId, ...(source.num != null ? { num: source.num } : {}), title: source.title } } : {}),
     };
   }
