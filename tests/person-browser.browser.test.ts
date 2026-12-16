@@ -69,7 +69,7 @@ beforeAll(async () => {
   userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-ext-profile-'));
-  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 },
+  context = await chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: { width: 1200, height: 800 }, locale: 'en-US',
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     args: ['--no-sandbox', `--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`,
       '--host-resolver-rules=MAP *.test 127.0.0.1'] });
@@ -288,6 +288,22 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   // 8. Stop, from the popup: every agent command is refused, the server knows, the badge shows it.
   const panel = await popup();
+  // Its sections opened: a site's switches sit beside it, and each activity time fits on one line
+  // (a 12-hour "03:41 PM" wrapped in a 38-pixel column; the first site row lost its switches' columns).
+  await panel.locator('#sites-panel summary').click();
+  await panel.locator('#log-panel summary').click();
+  const layout = await panel.evaluate(() => {
+    const middle = (element: Element) => { const box = element.getBoundingClientRect(); return Math.round(box.top + box.height / 2); };
+    const lines = (element: Element) => element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight);
+    return {
+      rows: [...document.querySelectorAll('#sites .row')].map((row) => new Set([...row.children].map(middle)).size),
+      times: [...document.querySelectorAll('#log time')].map((time) => Math.round(lines(time))),
+    };
+  });
+  expect(layout.rows.length).toBeGreaterThan(0);
+  expect(layout.rows.every((centres) => centres === 1)).toBe(true);
+  expect(layout.times.length).toBeGreaterThan(0);
+  expect(layout.times.every((count) => count === 1)).toBe(true);
   await shot(panel, 'popup-working');
   await panel.locator('#stop').click();
   await panel.locator('#resume').waitFor();
