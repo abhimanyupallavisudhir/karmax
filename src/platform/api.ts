@@ -67,6 +67,8 @@ import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSo
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef } from '../domain/types.js';
+import { TASK_DATA_PARAM } from '../domain/task-data.js';
+import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
@@ -2739,6 +2741,10 @@ export class KarmaxApi {
         || (await this.authz.check(token, 'task:create', { projectId: reviewerProject, organizationId })).ok))
         taskOverrides.confirm = review as unknown as ValueMap[string];
     }
+    // What of each data resource it gets at setup; an agent that does not say
+    // gives large resources on demand (wiki features/resource-storage § A task chooses its data).
+    const dataChoices = (await this.chooseTaskData(project.id, taskOverrides, caller.kind === 'agent'));
+    const withData = <T extends object>(record: T): T & { dataChoices?: string[] } => dataChoices.length ? { dataChoices, ...record } : record;
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
     (await this.authorizeDependencies(token, taskOverrides));
     (await this.prepareForkWorld(args.projectId, taskOverrides));
@@ -3011,14 +3017,14 @@ export class KarmaxApi {
     if (judge) await this.adoptActiveJudge(task.projectId, task.id);
     // A fork, however it was made (Fork from here, the task form), starts from its source's Notes.
     (await this.copyForkSourceNotes(token, task));
-    if (args.draft) return task; // stored but not queued
+    if (args.draft) return withData(task); // stored but not queued
 
     // A repeatable series never runs its own workflow — it spawns run records.
     // With no trigger, spawn its first run now so it isn't inert; with a trigger,
     // it arms below (each fire spawns a run — see fireTriggeredTask/'clone').
     if (task.params.repeatable && !hasActiveTriggers(task.params)) {
       await this.spawnRun(token, task.id);
-      return (await this.deps.store.getTask(task.id))!;
+      return withData((await this.deps.store.getTask(task.id))!);
     }
 
     // Triggered tasks are stored-not-started and *armed* (SPEC §3.3): the
@@ -3037,7 +3043,7 @@ export class KarmaxApi {
       }
       // Installed; a run that fails to start leaves it installed, to run again.
       if (runsOnInstall(armed.params)) await this.spawnRun(token, armed.id);
-      return armed;
+      return withData(armed);
     }
 
     const input = assembleTaskInput(manifest, resolved, {
@@ -3097,7 +3103,21 @@ export class KarmaxApi {
     // of them. addAttempt() remains intentionally different: it creates one draft
     // for inspection/editing and never queues it implicitly.
     await queueCreatedAlternates();
-    return task;
+    return withData(task);
+  }
+
+  /**
+   * A task's `data` (src/domain/task-data.ts): checked and keyed by resource id
+   * in `params`, and for a task an agent creates, each resource it did not
+   * choose for filled in (large ones on demand). Returns the choice in words,
+   * one line per resource, for the caller: never a silent default.
+   */
+  private async chooseTaskData(projectId: string, params: ValueMap, agentCreated: boolean): Promise<string[]> {
+    if (!agentCreated && (params[TASK_DATA_PARAM] === undefined || params[TASK_DATA_PARAM] === null)) { delete params[TASK_DATA_PARAM]; return []; }
+    const { data, lines } = (await chooseTaskData(this.deps.store, projectId, params[TASK_DATA_PARAM], agentCreated));
+    if (data) params[TASK_DATA_PARAM] = data as unknown as ValueMap[string];
+    else delete params[TASK_DATA_PARAM];
+    return lines;
   }
 
   /**
@@ -3971,7 +3991,7 @@ export class KarmaxApi {
    * queued, off its parent's work as it is then (`queueSubTaskDraft`). Its
    * params take only agent fields, as create_sub_task's do. */
   async createSubTaskDraft(token: string, parentTaskId: string,
-    input: { title?: unknown; prompt?: unknown; params?: unknown }): Promise<TaskRecord> {
+    input: { title?: unknown; prompt?: unknown; params?: unknown }): Promise<TaskRecord & { dataChoices?: string[] }> {
     const parent = (await this.deps.store.getTask(parentTaskId));
     if (!parent) throw new NotFoundError(`no task ${parentTaskId}`);
     const caller = (await this.require(token, 'create_sub_task', { projectId: parent.projectId, taskId: parentTaskId }));
@@ -3984,8 +4004,8 @@ export class KarmaxApi {
     // Its agent names it, else its prompt does (and keeps doing, while it is a draft).
     const givenTitle = givenTaskTitle(input.title);
     const title = givenTitle ?? derivedTaskTitle({ prompt });
-    const params = (await subTaskParams(this.deps.store, { projectId: parent.projectId, parentTaskId, params: input.params,
-      ...(this.deps.providerConnections ? { computers: this.deps.providerConnections } : {}) }));
+    const { params, dataChoices } = (await subTaskParams(this.deps.store, { projectId: parent.projectId, parentTaskId, params: input.params,
+      agentCreated: caller.kind === 'agent', ...(this.deps.providerConnections ? { computers: this.deps.providerConnections } : {}) }));
     // The draft shows the machine it will run on: its parent's own Computer,
     // with what it chose over it (a person can still change it before it runs).
     const computer = childComputer(parent.params, params?.computer);
@@ -4008,7 +4028,7 @@ export class KarmaxApi {
     const event = { taskId: parentTaskId, type: 'subtask.created', ts: Date.now(), payload: { childTaskId: child.id, title, draft: true } };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
-    return child;
+    return dataChoices.length ? { ...child, dataChoices } : child;
   }
 
   /** Queue a draft sub-task: its parent prepares and starts it after its agent's
@@ -6432,6 +6452,7 @@ export class KarmaxApi {
     const project = (await this.deps.store.getProject(task.projectId));
     if (project) this.assertProfilesVisible(params.profiles, project);
     if (project) (await this.normalizeTaskComputer(project, params));
+    if (project && Object.hasOwn(params, TASK_DATA_PARAM)) (await this.chooseTaskData(project.id, params as ValueMap, false));
     // Editing params can introduce a `resumeFrom` pointer at another task, so
     // the same source-side conversation check as createTask applies here, and
     // edited triggers the same dependency check.
@@ -13259,6 +13280,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       delete patch.longRunning;
     }
     this.assertBranchParams(patch);
+    // Its data is chosen for its world's setup: once it runs, its agent fetches and drops in its world.
+    if (Object.hasOwn(patch, TASK_DATA_PARAM)) {
+      if (!isDeepStrictEqual(patch[TASK_DATA_PARAM] ?? undefined, task.params?.[TASK_DATA_PARAM] ?? undefined))
+        throw new ValidationError('A task\'s data is chosen before it starts. While it runs, its agent fetches more with `tavya-data get` and frees space with `tavya-data drop`.');
+      delete patch[TASK_DATA_PARAM];
+    }
     // A permanent co-ordinator's interval changes at any time; being one doesn't.
     const coordinatorEdit = Object.hasOwn(patch, 'coordinator');
     if (coordinatorEdit) {
@@ -13533,7 +13560,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // What it needs, measured from what filled it (domain/disk-growth.ts), not
     // the account's ceiling: pramana#231 asked a Hetzner account with 384 GB of
     // volume space left for 1024 GB, which it refused.
-    const data = current != null && requested == null ? await setupDataNeed(this.deps.store, task.projectId).catch(() => undefined) : undefined;
+    const data = current != null && requested == null ? await setupDataNeed(this.deps.store, task.projectId, {}, { taskId }).catch(() => undefined) : undefined;
     const diskGb = requested ?? (current != null ? Math.min(maxDiskGb, outgrownDiskGb(current, data?.bytes ?? 0)) : maxDiskGb);
     if (!Number.isInteger(diskGb) || diskGb < 1) throw new ValidationError('Disk must be a whole number of GB');
     if (diskGb > maxDiskGb) throw new ValidationError(`Disk can be at most ${maxDiskGb} GB on this ${providerLabel(provider)} account`);

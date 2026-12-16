@@ -34,7 +34,8 @@ import { handleRef, recordSecretRefs } from '../autonomy/task-secrets.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { dataFilledDisk, ComputerUnfit } from '../domain/computer-limits.js';
 import { checkWorldDisk, describeDisk, diskWasFull, isDiskFullMessage } from './disk.js';
-import { onDemandResource } from './data-disk.js';
+import { onDemandResource, type DataSizer } from './data-disk.js';
+import { choosableResource, dataChoiceOf, onDemandChoice, type DataChoice } from '../domain/task-data.js';
 import { expandPath } from '../util/expand.js';
 import { managedRepoPath } from './worktree.js';
 import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
@@ -52,8 +53,8 @@ import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './re
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
-import { installTool, mergeParts, partChanges, readFetched, readGrant, readManifest, removeGrants, saveParts, topLevel,
-  writeFetched, writeGrant, writeManifest } from './resource-on-demand.js';
+import { fetchedEntry, installTool, mergeParts, partChanges, partialParts, readFetched, readFetchedEntries, readGrant, readManifest,
+  removeGrants, restorePartial, saveParts, topLevel, writeFetched, writeGrant, writeManifest } from './resource-on-demand.js';
 
 const COPY_GLOB_SECRET_BYTES = 64 * 1024;
 const PACK_BYTES = CHUNK_BYTES;
@@ -574,7 +575,7 @@ export class ProjectResourceService {
     const ephemeralPaths = new Set<string>(Array.isArray(world.handle.meta?.ephemeralPaths)
       ? world.handle.meta!.ephemeralPaths as string[] : []);
     const projections: Record<string, { target: string; revisionId?: string; access: string; onDemand?: true; name?: string;
-      bytes?: number; files?: number; parts?: number; held?: number }> = {};
+      bytes?: number; files?: number; parts?: number; held?: number; chosen?: string; missing?: string[] }> = {};
     let compression: boolean | undefined;
     type Restore = { attachment: ResourceAttachment; lease: { id: string }; target: string; revisionId: string; revision: ResourceRevision };
     const restores: Restore[] = [];
@@ -590,6 +591,8 @@ export class ProjectResourceService {
         scopeKey: `project:${projectId}`, detail: { attachmentId: attachment.id, leaseId: lease.id,
           revisionId, access: attachment.access, worldGeneration: generation } }));
     };
+    // What of each resource the task chose to get (wiki features/resource-storage § A task chooses its data).
+    const taskParams = (await this.store.getTask(taskId))?.params as Record<string, unknown> | undefined;
     for (const attachment of (await this.store.listResourceAttachments(projectId))) {
       options.signal?.throwIfAborted();
       const missing = absentRepository(world.handle, attachment);
@@ -618,10 +621,18 @@ export class ProjectResourceService {
         } else if (isSnapshotDriver(attachment.driver)) {
           const target = attachment.target.kind === 'path' ? worldLocationPath(world.handle, attachment.target) : undefined;
           if (!target) throw new Error(`resource "${attachment.name}" requires a path target`);
-          if (onDemand(attachment)) {
+          const choice = choosableResource(attachment) ? dataChoiceOf(taskParams, attachment.id) : undefined;
+          if (onDemand(attachment) || onDemandChoice(choice)) {
             if (target !== '.') await ensureWorldExcluded(world, target);
-            // Its listing, not its bytes: only the parts this task had fetched before it parked come back.
-            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, options.signal);
+            // A ready image's copy of another version is stale: this world fetches what it needs instead.
+            const image = options.overImage?.[attachment.id];
+            const imageHolds = Boolean(image && image.target === target && image.revisionId === revisionId);
+            if (image && !imageHolds && target !== '.')
+              await world.exec('bash', ['-c', 'chmod -R u+w -- "$1" 2>/dev/null; rm -rf -- "$1"', 'fresh', path.posix.join(world.handle.root, target)],
+                { cwd: world.handle.root });
+            // Its listing, not its bytes: what the task chose, or what it held when it last parked, comes back.
+            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, options.signal,
+              imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'));
             projections[attachment.id] = { target, revisionId, access: attachment.access, onDemand: true, ...listing };
             await settle(attachment, lease, target, revisionId);
           } else if (revisionId) {
@@ -822,11 +833,13 @@ export class ProjectResourceService {
       { revisionId: entry.revision.id, target: entry.target, bytes: Math.max(0, Number(entry.revision.bytes) || 0) }]));
   }
 
-  /** An on-demand resource in a new world: the parts this task held when it
-   * last parked are restored (none for anyone else: a sub-task fetches what it
-   * needs), and `tavya-data` gets the listing and a grant to fetch the rest. */
+  /** An on-demand resource in a new world: what this task held when it last
+   * parked comes back, else what it chose (a sub-task fetches what it needs),
+   * and `tavya-data` gets the listing and a grant to fetch the rest. `held`:
+   * a ready image already holds all of it. */
   private async materializeOnDemand(world: World, taskId: string, attachment: ResourceAttachment, target: string, leaseId: string,
-    revisionId: string | undefined, signal?: AbortSignal): Promise<{ name: string; bytes: number; files: number; parts: number; held: number }> {
+    revisionId: string | undefined, signal: AbortSignal | undefined, choice: DataChoice | 'held')
+    : Promise<{ name: string; bytes: number; files: number; parts: number; held: number; chosen?: string; missing?: string[] }> {
     const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
     if (revisionId && !revision) throw new Error(`resource "${attachment.name}" revision is missing`);
     const parts = revision ? await this.partsOf(attachment, revision) : {};
@@ -834,27 +847,44 @@ export class ProjectResourceService {
     const absolute = path.posix.join(world.handle.root, target);
     const made = await world.exec('mkdir', ['-p', '--', absolute], { cwd: world.handle.root });
     if (made.code !== 0) throw new Error(`could not create ${target}: ${made.stderr.trim()}`);
-    const held = (await this.heldBefore(taskId, attachment.id)).filter((name) => parts[name]);
-    if (held.length) {
+    const before = choice === 'held' ? Object.keys(parts) : await this.heldBefore(taskId, attachment.id);
+    const wanted = before ?? (choice === 'all' ? Object.keys(parts) : choice === 'none' || choice === 'held' ? [] : choice);
+    // Each wanted path is a part whole, or a path inside one; what the version lacks is said, not fetched.
+    const whole: string[] = []; const inPart = new Map<string, string[]>(); const missing: string[] = [];
+    for (const entry of wanted) {
+      if (parts[entry]) { whole.push(entry); continue; }
+      const part = entry.startsWith('./') ? ROOT_PART : entry.includes('/') ? entry.slice(0, entry.indexOf('/')) : ROOT_PART;
+      const relative = entry.startsWith('./') ? entry.slice(2) : entry;
+      if (!parts[part] || (part === ROOT_PART && relative.includes('/'))) { missing.push(entry); continue; }
+      inPart.set(part, [...(inPart.get(part) ?? []), relative]);
+    }
+    for (const name of whole) inPart.delete(name);
+    const bytes = whole.reduce((sum, name) => sum + parts[name]!.bytes, 0);
+    if (choice !== 'held' && (whole.length || inPart.size)) {
       const startedAt = Date.now();
       const began = performance.now();
       await this.store.appendEvent({ taskId, type: 'world.resource-restoring', ts: startedAt, payload: { attachmentId: attachment.id, revisionId,
-        bytes: held.reduce((sum, name) => sum + parts[name]!.bytes, 0), files: held.reduce((sum, name) => sum + parts[name]!.files, 0) } });
-      for (const name of held) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
+        bytes, files: whole.reduce((sum, name) => sum + parts[name]!.files, 0) } });
+      for (const name of whole) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
         { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); } }), { itemId: attachment.id });
+      for (const [name, paths] of inPart) await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
+        parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); } }),
+        { itemId: attachment.id });
       const durationMs = Math.round(performance.now() - began);
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: startedAt + durationMs,
         payload: { attachmentId: attachment.id, revisionId, durationMs } });
     }
-    await this.writeDataFiles(world, attachment, target, repository, parts, held);
-    // For the agent's prompt: what there is, and how much of it is here.
-    return { name: attachment.name, ...partsTotals(parts), parts: Object.keys(parts).length,
-      held: held.reduce((sum, name) => sum + parts[name]!.bytes, 0) };
+    if (missing.length) await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+      `${attachment.name} has no ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', …' : ''}: not fetched (tavya-data ls shows what there is)` } });
+    await this.writeDataFiles(world, attachment, target, repository, parts, whole, inPart);
+    // For the agent's prompt: what there is, how much of it is here, and what the task chose.
+    return { name: attachment.name, ...partsTotals(parts), parts: Object.keys(parts).length, held: bytes,
+      ...(before === undefined && Array.isArray(choice) ? { chosen: choice.join(', ') } : {}), ...(missing.length ? { missing } : {}) };
   }
 
   /** What `tavya-data` works from: the version's parts, the parts here, the grant. */
   private async writeDataFiles(world: World, attachment: ResourceAttachment, target: string, repository: Repository, parts: Parts,
-    held?: Iterable<string>): Promise<void> {
+    held?: Iterable<string>, partial?: Map<string, string[]>): Promise<void> {
     await ensureWorldExcluded(world, '.karmax-injection').catch(() => undefined);
     const reader = await this.restic.worldReader(world, repository);
     await installTool(world);
@@ -863,7 +893,7 @@ export class ProjectResourceService {
     await writeManifest(world, { version: 1, attachmentId: attachment.id, name: attachment.name, path: path.posix.join(world.handle.root, target),
       label: attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name, access: attachment.access,
       restic: reader.binary, parts, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) });
-    if (held) await writeFetched(world, attachment.id, held);
+    if (held) await writeFetched(world, attachment.id, held, partial ?? new Map());
   }
   private grants = new Map<string, { expiresAt: number; base: string }>();
 
@@ -890,11 +920,27 @@ export class ProjectResourceService {
   }
 
   /** The parts a task held when it last parked (kv `resource-fetched:<task>:<attachment>`). */
-  private async heldBefore(taskId: string, attachmentId: string): Promise<string[]> {
+  private async heldBefore(taskId: string, attachmentId: string): Promise<string[] | undefined> {
+    const recorded = await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`);
+    if (recorded === undefined || recorded === null) return undefined;
     try {
-      const value = JSON.parse((await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`)) ?? '[]');
-      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : [];
+      const value = JSON.parse(recorded);
+      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string' && fetchedEntry(name)) : [];
     } catch { return []; }
+  }
+
+  /** Exact sizes of what a task's setup restores (data-disk.ts): a version's
+   * parts, splitting one saved whole, and the bytes of paths inside a part. */
+  dataSizer(): DataSizer {
+    return {
+      parts: (attachment, revision) => this.partsOf(attachment, revision),
+      pathBytes: async (attachment, revision, part, paths) => {
+        const parts = await this.partsOf(attachment, revision);
+        if (!parts[part]) return 0;
+        const nodes = await this.restic.nodes(this.restic.of(attachment, revision), parts[part]!.snapshot, paths);
+        return nodes.reduce((sum, node) => sum + (node.type === 'file' ? node.size : 0), 0);
+      },
+    };
   }
 
   /** Restore a version, whole or every part of it. */
@@ -2489,7 +2535,7 @@ export class ProjectResourceService {
     // A manifest only of a folder kept whole: a copy in parts is merged part by part.
     const digest = await stampCopy(world, resourceAbsolutePath(handle, attachment), file, file || parted ? undefined : manifest);
     if (!digest || !parted) return digest;
-    const held = await readFetched(world, attachment.id);
+    const held = await readFetchedEntries(world, attachment.id);
     return crypto.createHash('sha256').update(JSON.stringify([digest, held ? [...held].sort() : null])).digest('hex');
   }
 
@@ -2548,7 +2594,7 @@ export class ProjectResourceService {
   }
 
   /** Save the parts a world holds of a resource whose copy was `baseline`. */
-  private async saveWorldParts(world: World, handle: WorldHandle, lease: { id: string }, attachment: ResourceAttachment,
+  private async saveWorldParts(world: World, handle: WorldHandle, lease: { id: string; taskId?: string }, attachment: ResourceAttachment,
     baseline: ResourceRevision | undefined, options: { key: string; quota: boolean; checkContinue?: () => Promise<void>;
       onProgress?: (progress: { files: number; totalFiles: number; bytes: number; totalBytes: number }) => void })
     : Promise<{ base: Parts; baseline?: ResourceRevision; repository: Repository; capture: PartsCapture; fetched: Set<string> }> {
@@ -2557,10 +2603,17 @@ export class ProjectResourceService {
     const repository = baseline ? this.restic.of(attachment, baseline) : await this.restic.current(attachment);
     const target = resourceAbsolutePath(handle, attachment);
     // A world that holds no record of what it fetched (it got the whole resource) holds every part.
-    const held = (await readFetched(world, attachment.id)) ?? (projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base)));
-    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options,
+    const entries = await readFetchedEntries(world, attachment.id);
+    const held = entries ? new Set(entries.filter((entry) => !entry.includes('/'))) : projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base));
+    const partial = partialParts(entries ?? []);
+    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options, partial,
       ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
-    if (!sameSet(held, saved.fetched)) await writeFetched(world, attachment.id, saved.fetched);
+    if (!sameSet(held, saved.fetched) || saved.completed.length) await writeFetched(world, attachment.id, saved.fetched, saved.partial);
+    // A part held in part that was written into anyway: nothing of it is lost, and the agent is told why it is whole now.
+    if (lease.taskId) for (const { part, changed } of saved.completed)
+      await this.store.appendEvent({ taskId: lease.taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+        `${locationLabel(attachment.target as WorldLocation)}/${part} was fetched only in part (read-only) but changed anyway `
+        + `(${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', …' : ''}): the rest of it was fetched so that nothing is lost, and it is saved whole.` } });
     return { base, ...(baseline ? { baseline } : {}), repository, capture: saved.capture, fetched: saved.fetched };
   }
 
@@ -2575,8 +2628,9 @@ export class ProjectResourceService {
       parentRevisionId: lease.revisionId, ...this.restic.revisionFields(saved.capture, saved.repository),
       metadata: { checkpoint: true, ...carriedIntegration(saved.baseline, lease.taskId) }, createdByTaskId: lease.taskId })).id);
     await this.store.kvSet(`resource-checkpoint:${handle.id}:${attachment.id}`, JSON.stringify({ leaseId: lease.id, revisionId: id }));
-    await this.store.kvSet(`resource-fetched:${lease.taskId}:${attachment.id}`, JSON.stringify([...saved.fetched].sort()));
     await writeFetched(world, attachment.id, saved.fetched);
+    const entries = (await readFetchedEntries(world, attachment.id)) ?? [...saved.fetched];
+    await this.store.kvSet(`resource-fetched:${lease.taskId}:${attachment.id}`, JSON.stringify([...entries].sort()));
     if (!unchanged) {
       const manifest = await readManifest(world, attachment.id).catch(() => undefined);
       if (manifest) await writeManifest(world, { ...manifest, parts: saved.capture.parts });
@@ -2586,7 +2640,7 @@ export class ProjectResourceService {
 
   /** Remember which parts a task holds, for its world to have them back after a park. */
   private async rememberHeld(world: World, taskId: string, attachmentId: string): Promise<void> {
-    const held = await readFetched(world, attachmentId).catch(() => undefined);
+    const held = await readFetchedEntries(world, attachmentId).catch(() => undefined);
     if (held) await this.store.kvSet(`resource-fetched:${taskId}:${attachmentId}`, JSON.stringify([...held].sort()));
   }
 
@@ -2610,7 +2664,9 @@ export class ProjectResourceService {
     const [baseParts, currentParts] = [base ? await this.partsOf(attachment, base) : {}, await this.partsOf(attachment, current)];
     if (options.ownChangesOnly && sameParts(baseParts, mine.parts)) return { merged: 'none', fetched: held };
     const label = attachment.target.kind === 'path' ? path.posix.basename(attachment.target.path) : attachment.name;
-    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held, { ...options, label, theirsId: currentId });
+    const partial = partialParts(await readFetchedEntries(place.world, attachment.id) ?? []);
+    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held, { ...options, label, theirsId: currentId, partial });
+    await writeFetched(place.world, attachment.id, result.fetched, result.partial);
     return { ...(result.merged ? { merged: result.merged } : {}), fetched: result.fetched };
   }
 

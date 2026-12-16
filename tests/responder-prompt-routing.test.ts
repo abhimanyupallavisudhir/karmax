@@ -160,8 +160,17 @@ describe('on-demand data in the World section', () => {
         r1: { target: 'raw_data', access: 'write', onDemand: true, bytes: 10_500_000_000, files: 777_367, parts: 12, held: 0 },
         r2: { target: 'secrets.env', access: 'read' } } } } as any });
     expect(prompt).toContain('Project data on demand: raw_data (10.5 GB, 777,367 files in 12 top-level parts; 0 B on this disk).');
-    expect(prompt).toContain('`/world/.karmax-injection/bin/tavya-data get <folder>` fetches a part');
+    expect(prompt).toContain('`/world/.karmax-injection/bin/tavya-data get <path>` fetches a part, or just a folder or file of one '
+      + '(e.g. `/world/.karmax-injection/bin/tavya-data get raw_data/<folder>/<file>`)');
+    expect(prompt).toContain('is read-only: get the whole part to edit it');
     expect(prompt).toContain('free space with drop, never rm');
-    expect(assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }), world })).not.toContain('on demand');
+    expect(assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }), world })).not.toContain('Project data on demand');
+  });
+
+  it('says what the task chose of a resource it gets on demand', () => {
+    const prompt = assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }),
+      world: { ...world, meta: { resourceProjections: {
+        r1: { target: 'raw_data', access: 'write', onDemand: true, bytes: 204e9, files: 1_600_000, parts: 40, held: 2e6, chosen: 'plans, notes/a.md' } } } } as any });
+    expect(prompt).toContain('raw_data (204.0 GB, 1,600,000 files in 40 top-level parts; 2 MB on this disk; this task chose plans, notes/a.md)');
   });
 });

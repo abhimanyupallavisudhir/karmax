@@ -134,6 +134,16 @@ export function isPartsCapture(capture: ResticCapture | PartsCapture): capture i
 /** One entry of a snapshot directory (`ResticResources.entries`, `tree`).
  * From a tree, a file also has `identity` (its content: `contentIdentity`)
  * and a folder `tree` (its own tree's id). */
+/** A node of a snapshot as {@link ResticResources.nodes} lists it. */
+export interface SnapshotNode { path: string; type: string; size: number; mtimeNs: string; mode: number }
+
+/** An RFC 3339 time as restic writes it, in nanoseconds since the epoch (-1: unreadable). */
+export function mtimeNs(text: unknown): bigint {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(String(text ?? ''));
+  if (!match) return -1n;
+  return BigInt(Date.parse(`${match[1]}${match[3]}`)) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0').slice(0, 9));
+}
+
 export interface SnapshotEntry { name: string; type: 'dir' | 'file' | 'symlink' | 'other'; size?: number; linkTarget?: string; modifiedAt?: number;
   identity?: string; tree?: string }
 
@@ -924,6 +934,46 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       } finally {
         await world.exec('rm', ['-f', '--', list], { cwd: world.handle.root }).catch(() => undefined);
       }
+    }
+  }
+
+  /** Everything `snapshot` holds at and under `paths` (relative to its root):
+   * each node's type, size, modification time (ns, as text) and permission
+   * bits. Only those subtrees are read, whatever the snapshot's size. */
+  async nodes(attachment: Repository, snapshot: string, paths: string[]): Promise<SnapshotNode[]> {
+    const out: SnapshotNode[] = [];
+    for (const batch of chunks([...new Set(paths)], 250)) {
+      const run = await this.onHost(attachment, 'read', false, ['ls', '--json', '--no-lock', '--recursive', snapshot,
+        ...batch.map((file) => `/${file}`)], { key: 'host' });
+      if (run.code !== 0) throw resticFailure(run, 'listing the resource');
+      for (const line of run.stdout.split('\n')) {
+        if (!line.startsWith('{')) continue;
+        const node = JSON.parse(line);
+        if (node.struct_type !== 'node') continue;
+        out.push({ path: String(node.path ?? '').replace(/^\/+/, ''), type: String(node.type), size: Number(node.size ?? 0),
+          mtimeNs: mtimeNs(node.mtime).toString(), mode: Number(node.mode ?? 0) & 0o7777 });
+      }
+    }
+    return out;
+  }
+
+  /** Restore everything of `snapshot` but `excludes` into a directory-shaped
+   * place, never replacing a file already there: what a world wrote (or
+   * deleted) under `excludes`, and every file it has, is kept as it is. */
+  async restoreAround(place: ResticPlace, attachment: Repository, snapshot: string, excludes: string[], options: ResticRunOptions): Promise<void> {
+    const awkward = excludes.find((file) => /[\n\r]/.test(file) || file.split('/').includes('..'));
+    if (awkward !== undefined) throw new Error(`cannot restore around a file named ${JSON.stringify(awkward)}`);
+    const list = `.karmax-injection/restore-around-${crypto.createHash('sha256').update(options.key).digest('hex').slice(0, 12)}`;
+    await place.world.writeFile(list, patternList(excludes));
+    try {
+      const args = ['restore', snapshot, '--target', place.path, '--exclude-file', path.posix.join(place.world.handle.root, list),
+        '--overwrite', 'never', '--no-lock', '--json', '-o', `rest.connections=${RESTORE_CONNECTIONS}`];
+      const run = isRemoteWorldKind(place.world.handle.kind)
+        ? await this.inWorld(place.world, attachment, 'read', false, args, { ...options, prefix: `mkdir -p -- ${quote(place.path)}` })
+        : (fs.mkdirSync(place.path, { recursive: true }), await this.onHost(attachment, 'read', false, args, options));
+      if (run.code !== 0) throw resticFailure(run, 'restoring the rest of the resource');
+    } finally {
+      await place.world.exec('rm', ['-f', '--', list], { cwd: place.world.handle.root }).catch(() => undefined);
     }
   }
 

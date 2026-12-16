@@ -283,7 +283,7 @@
     ]],
     ['Files and results', [
       ['repository', 'Repository', 'A Git repository of the project. Each task works on its own branch and lands through a pull request.'],
-      ['data', 'Data', 'A project’s files that don’t belong in Git: datasets, databases, models. Versioned; a task’s changes become the next version when it lands.', 'resource (API, CLI), tavya diff'],
+      ['data', 'Data', 'A project’s datasets, databases and models: files kept outside Git. Versioned; a task takes all, some folders or none, and its changes land as the next version.', 'resource (API, CLI), tavya diff, tavya-data'],
       ['files', 'Files', 'The project’s repositories, Memory and data as one folder tree, as a task’s computer has them.'],
       ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],

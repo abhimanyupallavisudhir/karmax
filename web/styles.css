@@ -5329,6 +5329,19 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 /* Task form main column: one section per agent, then where/when it runs. */
 .tf-main > .tf-section { padding: 16px 0 4px; border-top: 1px solid var(--line); margin-top: 14px; }
 .tf-main > .tf-section > .form-row { margin-bottom: 8px; }
+/* Data: one row per resource (name, size, All/None/Some…); Some opens its folders under it. */
+.tf-data-rows { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 12px; }
+.tf-data-row { display: contents; }
+.tf-data-name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tf-data-size { color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.form-row .tf-data-choice { padding: 4px 8px; font-size: var(--fs-13); }
+.tf-data-some { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 4px; }
+.tf-data-some[hidden] { display: none; }
+.form-row .tf-data-part { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px;
+  font-weight: 500; color: var(--ink); cursor: pointer; background: var(--surface-2); }
+.form-row .tf-data-part input { margin: 0; padding: 0; }
+.tf-data-part:has(input:checked) { border-color: var(--accent); }
+.form-row .tf-data-paths { flex: 1 1 180px; min-width: 0; padding: 4px 10px; font-size: var(--fs-13); }
 /* Inside a form row the generic input rules would box the cards search again. */
 .agent-authority .task-payments .payment-search { border: 0; background: transparent; box-shadow: none; padding: 5px; min-height: 0; height: auto; }
 .agent-authority .payment-budget-row { flex-wrap: nowrap; }

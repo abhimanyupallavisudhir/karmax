@@ -11851,6 +11851,70 @@ const CRON_FIELDS = [
   { id: 'cron-dow', label: 'Day of week', hint: '0–6 (Sun–Sat)' },
 ];
 
+// ── A task's data (wiki features/resource-storage § A task chooses its data)
+// One row per data resource a task can take in part: All, None, or Some (its
+// top-level folders to tick, and deeper paths). Written to params.data only
+// where it differs from the resource's own default (all; none when it is on demand).
+const TASK_DATA_TIP = 'What this task gets of each data folder when it starts. With None or Some, the rest stays in the project and the agent downloads what it needs. What it gets only in part is read-only to it.';
+
+function taskDataSectionHtml(resources, data) {
+  if (!resources.length) return '';
+  return `<div class="form-row" data-row="__data"><div class="label-row"><label>Data</label>${policyTip(TASK_DATA_TIP)}<span class="label-row-fill"></span></div>
+    <div class="tf-data-rows">${resources.map((resource) => {
+      const fallback = resource.onDemand ? 'none' : 'all';
+      const own = data?.[resource.id] ?? data?.[resource.name];
+      const choice = Array.isArray(own) ? 'some' : own === 'all' || own === 'none' ? own : fallback;
+      const chosen = new Set(Array.isArray(own) ? own : []);
+      const parts = (resource.revision?.parts || []).filter((part) => part.name !== '.');
+      const deeper = [...chosen].filter((entry) => !parts.some((part) => part.name === entry));
+      const option = (value, label) => `<option value="${value}"${choice === value ? ' selected' : ''}>${label}</option>`;
+      return `<div class="tf-data-row" data-data-resource="${esc(resource.id)}" data-default="${fallback}">
+        <span class="tf-data-name" title="${esc(resource.target?.path || resource.name)}">${esc(resource.name)}</span>
+        <span class="tf-data-size">${resource.revision ? esc(formatBytes(resource.revision.bytes)) : ''}</span>
+        <select class="tf-data-choice" aria-label="What this task gets of ${esc(resource.name)}">${option('all', 'All')}${option('none', 'None')}${option('some', 'Some…')}</select>
+        <div class="tf-data-some"${choice === 'some' ? '' : ' hidden'}>
+          ${parts.map((part) => `<label class="tf-data-part"><input type="checkbox" value="${esc(part.name)}"${chosen.has(part.name) ? ' checked' : ''}><span>${esc(part.name)}</span><span class="tf-data-size">${esc(formatBytes(part.bytes))}</span></label>`).join('')}
+          <input class="tf-data-paths" placeholder="${parts.length ? 'more: folder/file, …' : 'folder, folder/file, …'}" aria-label="Folders or files of ${esc(resource.name)}, separated by commas" value="${esc(deeper.join(', '))}">
+        </div>
+      </div>`;
+    }).join('')}</div></div>`;
+}
+
+/** params.data as the Data rows say it; undefined before they are shown (keep what was there). */
+function readTaskData(root) {
+  const rows = root?.querySelectorAll('.tf-data-row');
+  if (!rows?.length) return undefined;
+  const out = {};
+  for (const row of rows) {
+    const choice = row.querySelector('.tf-data-choice').value;
+    let value = choice;
+    if (choice === 'some') {
+      const paths = [...row.querySelectorAll('.tf-data-part input:checked')].map((box) => box.value)
+        .concat(row.querySelector('.tf-data-paths').value.split(/[,\n]/).map((entry) => entry.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean));
+      value = paths.length ? [...new Set(paths)] : 'none';
+    }
+    if (value !== row.dataset.default) out[row.dataset.dataResource] = value;
+  }
+  return out;
+}
+
+/** Fill the form's Data section once the project's resources are read; hidden with none to choose. */
+async function loadTaskDataSection(section, projectId, data, isCurrent) {
+  if (!section) return;
+  const resources = await api(`/api/projects/${encodeURIComponent(projectId)}/resources`).catch(() => []);
+  if (!isCurrent()) return;
+  const choosable = (Array.isArray(resources) ? resources : []).filter((resource) => resource.choosable && resource.enabled !== false);
+  section.innerHTML = taskDataSectionHtml(choosable, data);
+  section.hidden = !choosable.length;
+  section.addEventListener('change', (event) => {
+    const select = event.target.closest?.('.tf-data-choice');
+    if (!select) return;
+    const some = select.closest('.tf-data-row').querySelector('.tf-data-some');
+    some.hidden = select.value !== 'some';
+    if (!some.hidden) (some.querySelector('input[type=checkbox]') || some.querySelector('.tf-data-paths'))?.focus();
+  });
+}
+
 function triggersSection(values, selfId, { followUp = false } = {}) {
   const existing = Array.isArray(values.triggers) ? values.triggers : [];
   const sched = existing.find((t) => t.kind === 'schedule' && t.cron);
@@ -12801,6 +12865,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${judgeForm ? avatarSectionTag : ''}
             ${(judgeForm ? [mainAgentField].filter(Boolean) : agentFields).map((f) => `<section class="tf-section tf-${esc(f.type)}">${agentSectionHtml(f)}${f === agentFields.find((a) => a.type === 'agent') && !templateEdit
               ? '<p class="tf-basic-model" id="tf-basic-model" hidden></p>' : ''}</section>`).join('')}
+            ${judgeForm ? '' : '<section class="tf-section tf-data" id="tf-data" hidden></section>'}
             ${otherFields.length && !judgeForm ? `<section class="tf-section tf-where">${renderFields(otherFields, values, inherited)}</section>` : ''}
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
@@ -13137,6 +13202,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const triggers = collectTriggers(values.triggers);
     if (triggers.length) body.triggers = triggers;
     if ($('#trig-repeatable')?.checked) body.repeatable = true;
+    // What it gets of the project's data; before its rows are read, what it had.
+    const data = readTaskData($('#tf-data')) ?? values.data;
+    if (data && Object.keys(data).length) body.data = data;
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
@@ -13307,6 +13375,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   $('#tf-body').addEventListener('input', autoSaveSoon);
   $('#tf-body').addEventListener('change', autoSaveSoon);
+  void loadTaskDataSection($('#tf-data'), projectId, values.data, () => activeFormToken === formToken);
   // The title field's automatic title follows the prompt, the fork it continues
   // and a co-ordinator's role as they change (wiki features/task-titles).
   const titleInput = $('#tf-title');
@@ -14000,6 +14069,7 @@ async function renderSeriesPage(rec) {
     const triggers = collectTriggers(values.triggers);
     if (triggers.length) body.triggers = triggers;
     body.repeatable = !!$('#trig-repeatable')?.checked;
+    if (rec.params?.data) body.data = rec.params.data;
     const notes = $('#tf-notes')?.value ?? '';
     try {
       await api(`/api/tasks/${rec.id}/params`, { method: 'PATCH', body: JSON.stringify({ params: body, replace: true, keepArmed: true }) });
@@ -30820,7 +30890,7 @@ async function hydrateProjectSecrets(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectSecrets(proj)); }
 }
 
-const ON_DEMAND_TIP = 'Tasks get a list of this folder instead of a full copy, and download only the top-level folders they need, so large data fits on their disk. Folders a task never downloads stay exactly as they are.';
+const ON_DEMAND_TIP = 'Tasks get a list of this folder instead of a full copy, and download only the folders or files they need, so large data fits on their disk. What a task never downloads stays exactly as it is. A task can also choose this for itself.';
 
 async function hydrateProjectData(proj) {
   const box = $('#project-data-box'); if (!box || S.projectId !== proj.id) return;

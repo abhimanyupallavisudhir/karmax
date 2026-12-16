@@ -1180,7 +1180,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const projectId = String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? '');
     const project = projectId ? await store.getProject(projectId) : undefined;
     if (!fromGb || !project) return { growth: { kind: 'ask', neededGb: fromGb, maxGb: fromGb }, fromGb };
-    const data = await setupDataNeed(store, projectId).catch(() => undefined);
+    const data = await setupDataNeed(store, projectId, {}, { taskId }).catch(() => undefined);
     const neededGb = outgrownDiskGb(measuredGb ?? fromGb, data?.bytes ?? 0);
     const config = await store.effectiveTaskConfig(project, taskId).catch(() => undefined);
     const any = isAnyProvider(config?.worldProvider);
@@ -3105,7 +3105,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // accounts that can't, and the machine made is asked for a disk that
       // holds them. Restoring 31 GB onto E2B's 22 GB filled the disk three
       // times over before a person heard of it (tavya-error 3b4ed193f5ec0941).
-      const dataNeed = projectId && remote ? await setupDataNeed(store, projectId, setupRevisions) : undefined;
+      const dataNeed = projectId && remote ? await setupDataNeed(store, projectId, setupRevisions,
+        { taskId: args.taskId, ...(deps.resources ? { sizer: deps.resources.dataSizer() } : {}) }) : undefined;
       if (dataNeed && !routed && deps.providerConnections) {
         gaveWay = await servedHere({ holdsData: dataNeed });
         if (gaveWay) routed = true;
@@ -5561,7 +5562,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ...turnPlatformAccess({ token, signal }),
                 createSubTaskDraft: async (t: SubTaskRequest) => (await turnPlatformRequest({ token, method: 'POST',
                   path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params },
-                  signal }) as { id: string }).id,
+                  signal }) as { id: string; dataChoices?: string[] }),
               }
             : {}),
         };
