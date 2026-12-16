@@ -199,7 +199,7 @@ export class SetupLog {
       // waits) leaves `start` waiting for as long as it takes, and that is capacity, not setup's work (SETUP_WAIT_KEY).
       this.endWait(open);
       const all = Math.max(0, this.now() - open.startedAt), waited = Math.min(all, open.waitedMs ?? 0);
-      if (all - waited > 0) this.phaseMs[open.key] = (this.phaseMs[open.key] ?? 0) + all - waited;
+      this.phaseMs[open.key] = (this.phaseMs[open.key] ?? 0) + all - waited;
       if (waited > 0) this.phaseMs[SETUP_WAIT_KEY] = (this.phaseMs[SETUP_WAIT_KEY] ?? 0) + waited;
     }
     await this.write({ id: open.id, kind: open.kind, phase, title: open.title, ...(detail ?? open.detail ? { detail: detail ?? open.detail } : {}),
@@ -314,7 +314,8 @@ export class SetupLog {
     if (!this.deps.ended || this.startedAt == null) return;
     const endedAt = this.now(), startedAt = this.startedAt;
     const ms = Math.max(0, endedAt - startedAt);
-    const phases = Object.fromEntries(Object.entries(this.phaseMs).filter(([, value]) => value > 0).map(([key, value]) => [key, Math.round(value)]));
+    // Every phase that ran, 0 ms too (setupFacts counts only time spent; the summary from steps lists them the same).
+    const phases = Object.fromEntries(Object.entries(this.phaseMs).map(([key, value]) => [key, Math.round(value)]));
     try {
       await this.deps.ended({ run: this.run, turnId: this.turnId, outcome, startedAt, endedAt, ms, machineMs: setupMachineMs(ms, phases), phases });
     } catch { /* never fails what it records */ }
