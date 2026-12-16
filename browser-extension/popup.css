@@ -84,6 +84,10 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
   background: var(--ink); color: var(--paper); border-radius: 8px; font-size: 12px; line-height: 1.35; white-space: normal; text-align: left; }
 .risk { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--stop); font-size: 12px; }
 .risk::before { content: "!"; display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 3px; background: var(--stop); color: var(--stop-ink); font-weight: 700; font-size: 10px; }
+.give-refused { display: grid; gap: 8px; justify-items: start; }
+.give-refused[hidden], #give-fields[hidden] { display: none; }
+.give-refused p { margin: 0; color: var(--stop); font-size: 12px; }
+#give-fields { display: grid; gap: 8px; }
 .give-actions { display: flex; align-items: center; gap: 12px; }
 .give-go { padding: 7px 14px; border-radius: 8px; border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }
 .give-go:disabled { opacity: .5; cursor: default; }

@@ -88,7 +88,10 @@ export function startRelay(options: {
   heartbeatMs?: number;
   deadAfterMs?: number;
   connectTimeoutMs?: number;
+  random?: () => number;
 }): RelayHandle;
 export const HEARTBEAT_MS: number;
 export const DEAD_AFTER_MS: number;
 export const CONNECT_TIMEOUT_MS: number;
+export const BUSY_RETRY: number;
+export function retryDelay(n: number, random?: () => number): number;

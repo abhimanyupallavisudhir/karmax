@@ -56,7 +56,7 @@ import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, pub
 import { PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
-import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
+import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
@@ -1747,6 +1747,9 @@ export class Gateway {
         ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
+        // Composio cannot connect the app at all: no retry helps (personal-website #9).
+        : c.status === 'expired' && c.unavailable
+        ? `${c.label} can’t be connected: ${c.unavailable} Its card says so; asking for the same app again would not help. ${OTHER_ROUTES} Continue without it, or tell the person what it needs.`
         : c.reconnects
         ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
         : unfinished
@@ -2184,9 +2187,18 @@ export class Gateway {
       void (async () => {
         const url = new URL(req.url ?? '/', 'http://localhost');
         if (url.pathname === '/ws/relay' || url.pathname === '/ws/relay/task') {
-          // Answered on the socket (a 4401 close says "sign in again"), so a relay never retries blindly.
-          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch(() => undefined);
-          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`) : `relay-refused:${clientAddress(req)}`;
+          // Answered on the socket: a 4401 close says "sign in again" (the relay renews once, then stops), so it is
+          // sent only when tavya could tell. An admission that failed or did not answer (a database blip, a gateway
+          // still warming after a deploy) is 1013 "try again later": the relay reconnects with its backoff, its one
+          // renewal kept (features/browsing-relay § Sign-in and staying on).
+          let undecided = false;
+          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch((error) => {
+            undecided = true;
+            console.warn(`[relay] could not admit a relay socket (asked to retry): ${(error as Error)?.message ?? error}`);
+            return undefined;
+          });
+          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`)
+            : `relay-${undecided ? 'undecided' : 'refused'}:${clientAddress(req)}`;
           if (socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= (admitted ? 8 : 4)) { socket.destroy(); return; }
           socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
           socket.once('close', () => {
@@ -2195,7 +2207,7 @@ export class Gateway {
           });
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
-            if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
+            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later' : 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
               () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });

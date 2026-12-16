@@ -18,7 +18,7 @@ import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { glossary } from './commands/glossary.js';
 import { relay, RELAY_HELP } from './commands/relay.js';
-import { updateCheck, updateCheckWanted } from './update.js';
+import { longRunning, UPDATE_CHECK_EVERY_MS, updateCheck, updateCheckWanted } from './update.js';
 import { VERSION } from './version.js';
 
 export { VERSION } from './version.js';
@@ -303,7 +303,17 @@ async function apiCommand(api: Api, args: string[], flags: Record<string, any>, 
 }
 
 export async function cli(argv = process.argv.slice(2)): Promise<never> {
-  const update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
+  let update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
+  if (update && longRunning(argv)) {
+    // `tavya relay` runs for days: say so when it starts, and again if a newer one comes out while it runs.
+    let told = '';
+    const tell = (check: NonNullable<typeof update>) => void check.notice().then((notice) => {
+      if (notice && notice !== told) { told = notice; process.stderr.write(`${notice}\n`); }
+    }, () => undefined);
+    tell(update);
+    setInterval(() => tell(updateCheck(VERSION)), UPDATE_CHECK_EVERY_MS).unref();
+    update = undefined;
+  }
   let code: number;
   try { code = await main(argv); }
   catch (error) {

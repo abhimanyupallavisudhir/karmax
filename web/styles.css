@@ -1530,6 +1530,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-quote-head svg { flex: none; width: 12px; height: 12px; color: var(--ink-3); }
 .status-quote-ref { flex: none; color: var(--ink-3); font-weight: 600; }
 .status-quote-ref::after { content: '·'; margin-left: 5px; font-weight: 400; }
+.form-answer-ref .status-quote-ref::after { content: none; }
 .status-quote-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 550; }
 .status-quote-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ink-3); overflow-wrap: anywhere; }
 .status-reply.on { opacity: 1; color: var(--accent); }
