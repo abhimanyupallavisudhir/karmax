@@ -51,7 +51,7 @@ async function render() {
     $('here-access').value = here.access === 'allowed' ? 'allowed' : 'blocked';
     if (here.access === 'ask') $('here-access').value = '';
     $('here-access').dataset.site = here.site;
-    $('here-hint').textContent = here.category && here.access !== 'allowed' ? `${here.label}: blocked until you allow it.` : '';
+    $('here-hint').textContent = here.category && here.access === 'ask' ? `${here.label} site: agents ask you first.` : '';
   }
 
   // Giving a sign-in needs a web site and tavya on the line.

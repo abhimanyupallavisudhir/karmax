@@ -6527,8 +6527,10 @@ export class Store {
       if (item.subject || !['approval-requested', 'escalated', 'mentioned'].includes(item.kind)) continue;
       const event = (await this.eventBySeq(item.taskId, item.eventSeq));
       if (item.kind === 'approval-requested') {
+        // Plain, as every ask a device shows: a card's question is markdown ("Let agents use **google.com**…").
         const ask = event?.payload?.ask;
-        if (typeof ask === 'string' && ask) out.set(item.id, ask);
+        const line = typeof ask === 'string' ? askFirstLine(scrubSecrets(ask)) : '';
+        if (line) out.set(item.id, line);
         continue;
       }
       // A question or a message to them: its first line (what a push, a popup and the row say; #1494).
@@ -7489,8 +7491,11 @@ export class Store {
     const requested = coordinatorFailed ? 'critical' as const
       : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
     // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
+    // A request (a card, an app, a payment…) is its own ask: a second card on a task rings a minute after the first, not five.
+    const request = kind === 'approval-requested' && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
     const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
       : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
+      : request ? `request:${request}`
       : ev.type === 'view.updated' && ev.payload.waitingFor === 'human' ? askRingKey(ev.payload.waitingDetail) : undefined;
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
@@ -7517,7 +7522,8 @@ export class Store {
         // An agent asking (escalate_to_human) is a new ask even where its task's row is
         // still listed for an open earlier one: new, unread, and it rings (ringTime holds it
         // if the person was just rung about this task).
-        const asked = actionable && ev.type === 'task.escalated';
+        // So is another request while its task's row still lists an earlier one (two cards open at once).
+        const asked = actionable && (ev.type === 'task.escalated' || !!request);
         const raised = actionable && (asked || louder(existing));
         (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));

@@ -197,10 +197,15 @@ async function access(url) {
 
 const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
 
-/** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it. */
-function refusal(verdict, url) {
-  if (verdict.access === 'ask') return refuse(`${verdict.site} isn't allowed yet.`, { code: 'needs_site', site: verdict.site, url });
-  return refuse(`${verdict.site || url} is blocked${verdict.why ? `: ${verdict.why}` : ''}.`, { code: 'blocked', site: verdict.site, category: verdict.category, url });
+/** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
+ * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
+ * A site the person has not decided on is `needs_site`: tavya asks them on a card, then sends the command again. */
+function refusal(verdict, url, { acted = false, method } = {}) {
+  const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
+  if (verdict.access === 'ask') return refuse(`${verdict.site} isn't allowed yet.`, { code: 'needs_site', ...extra });
+  const why = verdict.category === 'tavya' ? 'tavya itself is never open to agents.'
+    : verdict.rule ? `the person blocked ${verdict.rule} for agents; only they can allow it again.` : `${verdict.why ?? 'not a web page'}.`;
+  return refuse(`${verdict.site || url} is blocked: ${why}`, { code: 'blocked', ...extra });
 }
 
 // ── tabs, groups and the agents' window ────────────────────────────────────
@@ -312,13 +317,30 @@ async function pageInfo(tabId, pageId) {
   return { page_id: pageId, url, title };
 }
 
-/** Refuse a page that is now on a site agents may not use. */
+/** Refuse a page that is now on a site agents may not use, before acting on it. A navigation
+ * tavya stopped on the way to a site the person has allowed since goes on first (a GET: a form's
+ * POST is not sent again), so the action happens on the page it was going to. */
 async function checkPage(tabId) {
-  const { url } = await cdp.location(tabId);
-  const blocked = cdp.state(tabId).blocked;
+  const entry = cdp.state(tabId);
+  const blocked = entry.blocked;
+  let { url } = await cdp.location(tabId);
   const target = blocked?.url ?? url;
   const verdict = await access(target);
-  if (verdict.access !== 'allowed') throw refusal(verdict, target);
+  if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method });
+  if (blocked) {
+    entry.blocked = undefined;
+    if (blocked.method === 'GET') {
+      entry.loading = true;
+      await cdp.send(tabId, 'Page.navigate', { url: blocked.url });
+      await cdp.settle(tabId);
+      // It may be stopped again on the way (a redirect to another site): asked about in turn.
+      ({ url } = await cdp.location(tabId));
+      const next = entry.blocked?.url ?? url;
+      const now = await access(next);
+      if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method });
+      return { url, site: now.site };
+    }
+  }
   return { url, site: verdict.site };
 }
 
@@ -328,10 +350,13 @@ async function outcome(tabId, pageId) {
   const entry = cdp.state(tabId);
   const notes = entry.notes.splice(0);
   if (entry.blocked) {
-    const { url } = entry.blocked;
+    const { url, method } = entry.blocked;
     entry.blocked = undefined;
     const verdict = await access(url);
-    if (verdict.access !== 'allowed') throw Object.assign(refusal(verdict, url), { extra: { ...refusal(verdict, url).extra, notes } });
+    if (verdict.access !== 'allowed') {
+      const error = refusal(verdict, url, { acted: true, method });
+      throw Object.assign(error, { extra: { ...error.extra, notes } });
+    }
   }
   return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}) };
 }
@@ -393,9 +418,16 @@ async function act(name, args, task, approved, logged) {
     }
     case 'navigate_page': {
       const { tabId, pageId } = await page(task, args.page_id);
-      const type = args.type ?? (args.url ? 'url' : 'reload');
+      const state = cdp.state(tabId);
+      let type = args.type ?? (args.url ? 'url' : 'reload');
       let target;
-      if (type === 'url') target = String(args.url ?? '');
+      // A navigation tavya stopped after its command returned (a page that went on by itself): reloading goes
+      // on to it (a GET; a form's POST is not sent again), going anywhere else leaves it behind.
+      const stopped = state.blocked;
+      state.blocked = undefined;
+      const resuming = type === 'reload' && stopped?.method === 'GET';
+      if (resuming) { type = 'url'; target = stopped.url; }
+      else if (type === 'url') target = String(args.url ?? '');
       else if (type === 'back' || type === 'forward') {
         const { history } = await cdp.location(tabId);
         const entry = history.entries[history.currentIndex + (type === 'back' ? -1 : 1)];
@@ -403,15 +435,19 @@ async function act(name, args, task, approved, logged) {
         target = entry.url;
         const verdict = await access(target);
         if (verdict.access !== 'allowed') throw refusal(verdict, target);
-        cdp.state(tabId).loading = true;
+        state.loading = true;
         await cdp.send(tabId, 'Page.navigateToHistoryEntry', { entryId: entry.id });
         const result = await outcome(tabId, pageId);
         await logged(verdict.site);
         return result;
       } else target = (await cdp.location(tabId)).url;
       const verdict = await access(target);
-      if (verdict.access !== 'allowed') throw refusal(verdict, target);
-      cdp.state(tabId).loading = true;
+      // Not allowed yet: nothing happened, and the stopped navigation still waits for the person's answer.
+      if (verdict.access !== 'allowed') {
+        if (resuming) state.blocked = stopped;
+        throw refusal(verdict, target, resuming ? { method: stopped.method } : {});
+      }
+      state.loading = true;
       if (type === 'reload') await cdp.send(tabId, 'Page.reload', {});
       else await cdp.send(tabId, 'Page.navigate', { url: target });
       const result = await outcome(tabId, pageId);
@@ -542,7 +578,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       const main = params.frameId === entry.mainFrameId;
       const verdict = main ? await access(params.request.url) : { access: 'allowed' };
       if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
-      entry.blocked = { url: params.request.url };
+      entry.blocked = { url: params.request.url, method: params.request.method };
       return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
     })().catch(() => {});
   } else if (method === 'Page.windowOpen') {
