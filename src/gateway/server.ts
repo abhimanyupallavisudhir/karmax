@@ -320,7 +320,9 @@ export interface GatewayDeps {
 /** The capability a route requires. Typed as the catalogue, so a route can
  * never require something a grant cannot name (or a `*` grant held back from
  * a task without a computer could silently lose). */
-export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
+export function routeCapability(method: string, path: string, url?: URL): KnownCapability | 'none' | undefined {
+  // Memory's routes are the wiki's under their new name: one capability for both.
+  const p = canonicalApiPath(path);
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or

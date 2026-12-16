@@ -390,7 +390,7 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(JSON.parse(readSessionCopy('opencode', session)!.toString()).messages).toHaveLength(7);
   }, 240_000);
 
-  it('over the limit, keeps the turn and the last copy, and says the memory stays on the computer', async () => {
+  it('over the limit, keeps the turn and the last copy, and says the session stays on the computer', async () => {
     setup();
     const world = sandbox('over');
     const { session } = await turn(world);
@@ -402,8 +402,8 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(readSessionCopy('opencode', session)).toEqual(before);
     const notice = activities.find((a) => a.id === 'acp-session-export');
     expect(notice).toMatchObject({ kind: 'status', phase: 'completed', compact: true, suggest: 'long-running',
-      title: 'Agent\u2019s memory not backed up: 2 MB, over 1 MB' });
-    expect(notice.detail).toMatch(/^The agent\u2019s memory \(its session\) is on the computer it works on, and its next turns continue it there\. If that computer were lost .* the agent would resume from its backup of \d{4}-\d\d-\d\d \d\d:\d\d UTC and forget what came after\. Long-running keeps it small/);
+      title: 'Agent\u2019s session not backed up: 2 MB, over 1 MB' });
+    expect(notice.detail).toMatch(/^The agent\u2019s session \(what it remembers of this task\) is on the computer it works on, and its next turns continue it there\. If that computer were lost .* the agent would resume from its backup of \d{4}-\d\d-\d\d \d\d:\d\d UTC and forget what came after\. Long-running keeps it small: the agent works from its working memory/);
     // Nothing of the refused export is left in the sandbox.
     expect(fs.readdirSync(path.join(world.handle.root, '.karmax-injection/agent/opencode/api/karmax-export'))).toEqual([]);
   }, 120_000);
