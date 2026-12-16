@@ -3104,6 +3104,8 @@ export class Gateway {
         // Repositories tavya hosts can be made here (world/hosted-git.ts).
         hostsRepositories: Boolean(this.deps.hostedGit),
         hostLocal: this.hostLocal,
+        // A running app can be shared only where previews have their own domain (wiki features/share-review-info).
+        previewSharing: Boolean(previewShareOrigin()),
         siteName: (await this.siteName),
         skin: skinOf((await this.deps.store.getSettings('global', 'appearance'))),
         taskList: taskListOf((await this.deps.store.getSettings('global', 'appearance'))),

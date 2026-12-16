@@ -15952,7 +15952,7 @@ function middleCutHtml(name) {
 // On a desktop it is a card with every tool in the row; on a phone a
 // full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
 // closes it.
-async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, share }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -15995,7 +15995,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     const frame = item.view === 'page';
     tools.innerHTML = `${item.view === 'pdf' ? '<span class="pdf-controls"></span>' : ''}${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame || item.view === 'pdf'
       ? `<a class="artifact-tool icon-only" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">${ICON.external}<span class="artifact-tool-label">Open in a new tab</span></a>` : ''}
+      ${item.share ? `<button type="button" class="artifact-tool" data-share title="Share a public link">${ICON.share}<span class="artifact-tool-label">Share</span></button>` : ''}
       <a class="artifact-tool icon-only" data-download title="Download">${ICON.download}<span class="artifact-tool-label">Download</span></a>`;
+    tools.querySelector('[data-share]')?.addEventListener('click', () => { showMenu(false); item.share(); });
     point(item.url);
     tools.querySelector('[data-download]').download = item.name;
     // A bookmarked message has no file to download.
@@ -16092,7 +16094,7 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       content.scrollTo?.(0, 0);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex });
+  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex, share });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   // The name, cut to one line, shows whole on a tap (its path is its tooltip).
@@ -16218,9 +16220,9 @@ async function artifactItem(resolved, refresh, images) {
   return { name, url: resolved.url, view, text: await res.text(), ...(view === 'markdown' && images ? { images } : {}) };
 }
 
-async function openArtifact(resolved, refresh, images, writer, path) {
+async function openArtifact(resolved, refresh, images, writer, path, share) {
   const item = await artifactItem(resolved, refresh, images);
-  return item.view ? showArtifactViewer({ ...item, writer, path }) : downloadArtifact(item);
+  return item.view ? showArtifactViewer({ ...item, writer, path, share }) : downloadArtifact(item);
 }
 // Files the Review gallery shows (web pages stay links).
 function isReviewTile(a) { return a.kind === 'open' && !/^https?:\/\//i.test(a.target || ''); }
@@ -16313,8 +16315,16 @@ async function openReviewGallery(v, index, src = reviewActionSource(v)) {
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
   const path = (i) => src.actions()[i]?.target;
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index, false, src), refresh(index), images(index), writer, path(index));
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i, false, src), refresh(i), images(i))), writer, path: path(i) });
+  // A saved copy can be shared as a public snapshot (wiki features/share-review-info).
+  const share = (resolved) => resolved?.artifact ? () => openReviewShare(v.taskId, { kind: 'file', artifact: resolved.artifact, name: resolved.name }) : undefined;
+  if (order.length < 2) {
+    const resolved = await resolveReviewArtifact(v, index, false, src);
+    return openArtifact(resolved, refresh(index), images(index), writer, path(index), share(resolved));
+  }
+  const load = async (i) => {
+    const resolved = await resolveReviewArtifact(v, i, false, src);
+    return { ...(await artifactItem(resolved, refresh(i), images(i))), writer, path: path(i), share: share(resolved) };
+  };
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -16341,8 +16351,39 @@ async function approvePullRequest(id) {
   }
 }
 
+// Which of a task's server actions have a public link now, read once a minute
+// at most: a link outlives the page that made it, and must stay in reach.
+const reviewSharesRead = new Map();
+function markSharedPreviews(v, wrap, src) {
+  const servers = src.actions().map((action, index) => ({ action, index })).filter(({ action }) => action.kind === 'run' && action.server);
+  if (!S.meta?.previewSharing || !servers.length) return;
+  let read = reviewSharesRead.get(v.taskId);
+  if (!read || Date.now() - read.at > 60_000) {
+    read = { at: Date.now(), shares: api(`/api/tasks/${encodeURIComponent(v.taskId)}/review-shares`).then((answer) => answer.shares || [], () => []) };
+    reviewSharesRead.set(v.taskId, read);
+  }
+  read.shares.then((shares) => {
+    for (const { action, index } of servers) {
+      const button = wrap.querySelector(`.review-action[data-idx="${index}"]`);
+      const live = shares.some((share) => share.kind === 'preview' && share.label === action.label && !share.expired);
+      const mark = button?.nextElementSibling?.classList.contains('review-shared') ? button.nextElementSibling : null;
+      if (!button || !live) { mark?.remove(); continue; }
+      if (mark) continue;
+      const shared = document.createElement('button');
+      shared.type = 'button';
+      shared.className = 'icon-btn review-shared';
+      shared.title = `${action.label} has a public link`;
+      shared.setAttribute('aria-label', shared.title);
+      shared.innerHTML = ICON.share;
+      shared.onclick = () => { reviewSharesRead.delete(v.taskId); openReviewShare(v.taskId, { kind: 'preview', label: action.label }); };
+      button.after(shared);
+    }
+  });
+}
+
 function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out'), src = reviewActionSource(v)) {
   if (!wrap) return;
+  markSharedPreviews(v, wrap, src);
   wrap.querySelectorAll('.review-action').forEach((btn) => {
     // The conversation keeps an unchanged review row across renders: wire its
     // buttons once, or one click opens a viewer per render.
@@ -16384,7 +16425,7 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
           } catch {}
         };
         ws.onclose = () => setStopBtn(false, null, null, wrap);
-        setStopBtn(true, r.procId, v.taskId, wrap);
+        setStopBtn(true, r.procId, v.taskId, wrap, r.server && S.meta?.previewSharing ? src.actions()[idx]?.label : undefined);
         // A server keeps running — open its pages once it's had a moment to boot,
         // unless it already failed; its output then says why.
         const openable = (Array.isArray(r.openUrls) ? r.openUrls : []).filter((u) => /^https?:/i.test(String(u)));
@@ -16630,11 +16671,14 @@ async function waitResourceChoices(taskId) {
   }
 }
 
-// A running action's Stop, beside the actions it ran from (`wrap`: the Review's, a Status item's).
-function setStopBtn(running, procId, taskId, wrap = document.getElementById('review-actions')) {
+// A running action's Stop, beside the actions it ran from (`wrap`: the Review's,
+// a Status item's), and for a server's app (`shareLabel`, its action's label)
+// Share: a public link to the app while it runs (wiki features/share-review-info).
+function setStopBtn(running, procId, taskId, wrap = document.getElementById('review-actions'), shareLabel) {
   if (!wrap) return;
   let stop = wrap.querySelector('.review-action-stop');
-  if (!running) { if (stop) stop.remove(); return; }
+  let share = wrap.querySelector('.review-action-share');
+  if (!running) { stop?.remove(); share?.remove(); return; }
   if (!stop) {
     stop = document.createElement('button');
     if (wrap.id === 'review-actions') stop.id = 'review-action-stop';
@@ -16642,6 +16686,14 @@ function setStopBtn(running, procId, taskId, wrap = document.getElementById('rev
     stop.textContent = '■ Stop';
     wrap.appendChild(stop);
   }
+  if (shareLabel && !share) {
+    share = document.createElement('button');
+    share.className = 'btn sm review-action-share';
+    share.title = 'Share a public link to this app';
+    share.innerHTML = `${ICON.share}<span>Share</span>`;
+    stop.after(share);
+  } else if (!shareLabel) share?.remove();
+  if (share) share.onclick = () => openReviewShare(taskId, { kind: 'preview', label: shareLabel });
   stop.onclick = async () => {
     try { await api(`/api/tasks/${taskId}/review-action/${procId}/stop`, { method: 'POST' }); } catch (e) { toast(e.message, true); }
   };
@@ -28460,13 +28512,15 @@ async function openFilesViewPicker(pid) {
   }
 }
 
-// A public link to a snapshot of this file or folder (the same organization and
-// project setting as shared conversations), and the project's other links.
-async function openFilesShare(pid, filePath) {
-  const endpoint = `/api/projects/${encodeURIComponent(pid)}/file-shares?path=${encodeURIComponent(filePath)}`;
-  const name = FV.parts(filePath).pop() || projectSlug(projectById(pid)) || 'project';
+// A public link's dialog: Files' paths, Review attachments and live previews
+// (wiki features/share-review-info), under the organization and project
+// setting of shared conversations. `read()` answers `{ state, others? }`;
+// `write(method, body?)` makes (POST) or ends (DELETE) the link; `meta(state)`
+// says what the link is; `before(state)` adds what making one asks for (read
+// back by `body(dialog)`); `others` lists the scope's other links.
+async function openShareDialog({ name, code = true, tip, read, write, meta, before, body, others, revokeOther }) {
   let state, all;
-  try { [state, all] = await Promise.all([api(endpoint), api(`/api/projects/${encodeURIComponent(pid)}/file-shares`)]); }
+  try { ({ state, others: all } = await read()); }
   catch (error) { return toast(plainError(error.message), true); }
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
@@ -28480,35 +28534,38 @@ async function openFilesShare(pid, filePath) {
     const blocked = !state.enabled ? `<p class="files-share-note" role="status">Public links are off for this ${esc(settings?.scope || 'project')}. ${settings?.canManage
       ? `<a data-spa data-sharing-settings href="${esc(settingsUrl)}">Turn them on</a>` : `Ask ${settings?.scope === 'organization' ? 'an organization' : 'a project'} administrator to turn them on.`}</p>` : '';
     const link = state.url ? new URL(state.url, location.origin).href : '';
-    const others = (all?.shares || []).filter((share) => share.path !== filePath);
-    dialog.innerHTML = `<header class="files-share-head"><h2 id="files-share-title">Share <code>${esc(name)}</code></h2>
-        ${policyTip('Anyone with the link can read this as it is now, without signing in. Later changes don’t reach it; share again for a newer copy.')}
+    dialog.innerHTML = `<header class="files-share-head"><h2 id="files-share-title">Share ${code ? `<code>${esc(name)}</code>` : `<span class="files-share-name">“${esc(name)}”</span>`}</h2>
+        ${policyTip(tip)}
         <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
       ${blocked}
       ${state.url ? `<div class="files-share-link"><input data-link readonly value="${esc(link)}" aria-label="Public link">
           <button class="btn sm primary" data-copy>Copy</button></div>
-        <div class="files-share-meta"><span>Snapshot of ${esc(new Date(state.createdAt).toLocaleString())}</span><span class="files-spacer"></span>
-          <a class="btn sm" href="${esc(state.url)}" target="_blank" rel="noopener noreferrer">Open</a><button class="btn sm danger" data-revoke>Stop sharing</button></div>`
-        : `<button class="btn primary" data-create data-submit ${state.enabled ? '' : 'disabled'}>Create public link</button>`}
-      ${others.length ? `<details class="files-share-others"><summary>Other links in this project (${others.length})</summary><ul>${others.map((share) =>
-        `<li><a data-spa href="${esc(filesRoute(pid, share.path))}" data-goto>${esc(share.path || projectSlug(projectById(pid)))}</a><span class="files-spacer"></span>
-          <a href="${esc(share.url)}" target="_blank" rel="noopener noreferrer" title="Open the public page">↗</a>
-          <button class="icon-btn" data-revoke-other="${esc(share.path)}" aria-label="Stop sharing ${esc(share.path)}" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : ''}`;
+        <div class="files-share-meta">${meta(state)}<span class="files-spacer"></span>
+          <a class="btn sm" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open</a><button class="btn sm danger" data-revoke>Stop sharing</button></div>`
+        : `${state.enabled && before ? before(state) : ''}<button class="btn primary" data-create data-submit ${state.enabled && state.canShare !== false ? '' : 'disabled'}>Create public link</button>`}
+      ${others ? others(all) : ''}`;
     dialog.querySelector('[data-close]').onclick = () => dialog.close();
     dialog.querySelectorAll('[data-sharing-settings], [data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
     dialog.querySelector('[data-copy]')?.addEventListener('click', () => copyToClipboard(link).then(() => toast('Link copied'), () => dialog.querySelector('[data-link]').select()));
-    const mutate = async (button, method, target = filePath) => {
+    // What making the link asks for (a confirmation) holds Create until given.
+    const create = dialog.querySelector('[data-create]');
+    const required = [...dialog.querySelectorAll('[data-share-required]')];
+    const gate = () => { if (create && state.enabled && state.canShare !== false) create.disabled = required.some((input) => !input.checked); };
+    required.forEach((input) => input.addEventListener('change', gate));
+    gate();
+    const mutate = async (button, method, run = () => write(method, method === 'POST' && body ? body(dialog) : undefined)) => {
       button.disabled = true;
       try {
-        await api(`/api/projects/${encodeURIComponent(pid)}/file-shares?path=${encodeURIComponent(target)}`, { method });
-        [state, all] = await Promise.all([api(endpoint), api(`/api/projects/${encodeURIComponent(pid)}/file-shares`)]);
+        await run();
+        ({ state, others: all } = await read());
         draw();
         if (method === 'POST') dialog.querySelector('[data-copy]')?.focus();
       } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
     };
-    dialog.querySelector('[data-create]')?.addEventListener('click', (event) => mutate(event.currentTarget, 'POST'));
+    create?.addEventListener('click', (event) => mutate(event.currentTarget, 'POST'));
     dialog.querySelector('[data-revoke]')?.addEventListener('click', (event) => mutate(event.currentTarget, 'DELETE'));
-    dialog.querySelectorAll('[data-revoke-other]').forEach((button) => button.addEventListener('click', () => mutate(button, 'DELETE', button.dataset.revokeOther)));
+    dialog.querySelectorAll('[data-revoke-other]').forEach((button) => button.addEventListener('click', () =>
+      mutate(button, 'DELETE', () => revokeOther(button.dataset.revokeOther))));
   };
   draw();
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
@@ -28517,6 +28574,59 @@ async function openFilesShare(pid, filePath) {
   document.body.appendChild(dialog);
   dialog.showModal();
   (dialog.querySelector('[data-copy], [data-create]:not([disabled])') || dialog.querySelector('[data-close]')).focus();
+}
+
+// A public link to a snapshot of this file or folder, and the project's other links.
+function openFilesShare(pid, filePath) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/file-shares`;
+  const endpoint = (target) => `${base}?path=${encodeURIComponent(target)}`;
+  return openShareDialog({
+    name: FV.parts(filePath).pop() || projectSlug(projectById(pid)) || 'project',
+    tip: 'Anyone with the link can read this as it is now, without signing in. Later changes don’t reach it; share again for a newer copy.',
+    read: async () => { const [state, all] = await Promise.all([api(endpoint(filePath)), api(base)]); return { state, others: all }; },
+    write: (method) => api(endpoint(filePath), { method }),
+    meta: (state) => `<span>Snapshot of ${esc(new Date(state.createdAt).toLocaleString())}</span>`,
+    revokeOther: (target) => api(endpoint(target), { method: 'DELETE' }),
+    others: (all) => {
+      const others = (all?.shares || []).filter((share) => share.path !== filePath);
+      return others.length ? `<details class="files-share-others"><summary>Other links in this project (${others.length})</summary><ul>${others.map((share) =>
+        `<li><a data-spa href="${esc(filesRoute(pid, share.path))}" data-goto>${esc(share.path || projectSlug(projectById(pid)))}</a><span class="files-spacer"></span>
+          <a href="${esc(share.url)}" target="_blank" rel="noopener noreferrer" title="Open the public page">↗</a>
+          <button class="icon-btn" data-revoke-other="${esc(share.path)}" aria-label="Stop sharing ${esc(share.path)}" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : '';
+    },
+  });
+}
+
+// A public link to one Review item (wiki features/share-review-info): an
+// attachment's saved copy (`{ kind: 'file', artifact, name }`), or the app a
+// server action runs (`{ kind: 'preview', label }`), while it runs.
+function openReviewShare(taskId, item) {
+  const base = `/api/tasks/${encodeURIComponent(taskId)}/review-shares`;
+  const key = item.kind === 'file' ? `file:${item.artifact}` : `preview:${item.label}`;
+  const endpoint = `${base}?key=${encodeURIComponent(key)}`;
+  const preview = item.kind === 'preview';
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return openShareDialog({
+    name: item.name || item.label || 'Attachment',
+    code: !preview,
+    tip: preview ? 'Anyone with the link sees this app while it runs here, without signing in. They can’t start it.'
+      : 'Anyone with the link can see this file as it is now, without signing in.',
+    read: async () => {
+      const state = await api(endpoint);
+      return { state: { ...state, canShare: preview ? state.canSharePreview : state.canShare } };
+    },
+    write: (method, body) => (reviewSharesRead.delete(taskId), api(method === 'DELETE' ? endpoint : base, { method,
+      ...(method === 'POST' ? { body: JSON.stringify({ kind: item.kind, ...(preview ? { label: item.label, ...body } : { artifact: item.artifact }) }) } : {}) })),
+    meta: (state) => preview
+      ? `<span class="share-live${state.live ? ' on' : ''}" title="${state.live ? 'Running now' : 'Not running now: the link shows that until it runs again'}"><i aria-hidden="true"></i>${state.live ? 'Live' : 'Stopped'} · until ${esc(day(state.expiresAt))}</span>`
+      : `<span>Snapshot of ${esc(new Date(state.createdAt).toLocaleString())}</span>`,
+    before: preview ? (state) => `${state.canShare === false ? '<p class="files-share-note" role="status">Only people who may run this task’s Review can share its app.</p>' : `
+      <label class="files-share-expiry">Link lasts <select data-share-days>${(state.days || [1, 7, 30]).map((days, i) =>
+        `<option value="${days}"${i === 0 ? ' selected' : ''}>${days === 1 ? '1 day' : `${days} days`}</option>`).join('')}</select></label>
+      ${state.acknowledged ? '' : `<label class="files-share-confirm"><input type="checkbox" data-share-required data-share-ack> Anyone with this link can use this app as you can</label>`}`}` : undefined,
+    body: preview ? (dialog) => ({ days: Number(dialog.querySelector('[data-share-days]')?.value || 1),
+      ...(dialog.querySelector('[data-share-ack]')?.checked ? { acknowledged: true } : {}) }) : undefined,
+  });
 }
 
 function wikiScopeInfo(proj) {
