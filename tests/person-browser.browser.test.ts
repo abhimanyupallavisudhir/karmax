@@ -292,14 +292,15 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   // (a 12-hour "03:41 PM" wrapped in a 38-pixel column; the first site row lost its switches' columns).
   await panel.locator('#sites-panel summary').click();
   await panel.locator('#log-panel summary').click();
-  const layout = await panel.evaluate(() => {
-    const middle = (element: Element) => { const box = element.getBoundingClientRect(); return Math.round(box.top + box.height / 2); };
-    const lines = (element: Element) => element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight);
+  // Browser-side code as a string, like inExtension: the tests' tsconfig has no DOM types.
+  const layout = await panel.evaluate<{ rows: number[]; times: number[] }>(`(() => {
+    const middle = (element) => { const box = element.getBoundingClientRect(); return Math.round(box.top + box.height / 2); };
+    const lines = (element) => element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight);
     return {
       rows: [...document.querySelectorAll('#sites .row')].map((row) => new Set([...row.children].map(middle)).size),
       times: [...document.querySelectorAll('#log time')].map((time) => Math.round(lines(time))),
     };
-  });
+  })()`);
   expect(layout.rows.length).toBeGreaterThan(0);
   expect(layout.rows.every((centres) => centres === 1)).toBe(true);
   expect(layout.times.length).toBeGreaterThan(0);
@@ -339,3 +340,21 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(JSON.stringify(local.log)).not.toContain('gift wrap');
   await h.client.workflow.getHandle(task.id).cancel();
 }, 600_000);
+
+it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
+  const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);
+  expect(auth?.refresh).toBeTruthy();
+  const page = await popup();
+  await page.locator('#sign-out').click();
+  // chrome.storage ignores a key set to undefined: signing out once left the tokens, so the popup stayed signed in.
+  await page.locator('#sign-in').waitFor({ state: 'visible' });
+  expect(await inExtension<object>(`chrome.storage.local.get(['auth', 'user'])`)).toEqual({});
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.filter((b: any) => b.online)).toEqual([]);
+  const refreshed = await fetch(`${url}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: 'tavya-browser', grant_type: 'refresh_token', refresh_token: auth.refresh }) });
+  expect(refreshed.status).toBe(400);
+  await page.reload();
+  await page.locator('#sign-in').waitFor({ state: 'visible' });
+  expect(await page.locator('#sign-out').isVisible()).toBe(false);
+  await page.close();
+}, 60_000);
