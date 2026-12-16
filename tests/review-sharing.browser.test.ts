@@ -10,10 +10,13 @@ import { hostedGateway, type HostedGateway } from './helpers/browser.js';
 
 // Sharing Review info in the console (wiki features/share-review-info): a
 // running app's Share beside its Stop, an attachment's Share in its viewer,
-// one dialog for both, and the public pages a signed-out visitor opens.
+// one dialog for both, and the public pages a signed-out visitor opens: the
+// app alone (no tavya header), plain unbranded pages when it isn't there, and
+// attachments on the shared-files page, where an SVG is only ever an image.
 // Screenshots: KARMAX_SHOTS=<dir> saves light, dark and phone views.
 
 declare const document: any;
+declare const location: any;
 
 const SHOTS = process.env.KARMAX_SHOTS;
 const shoot = async (page: Page, name: string) => {
@@ -28,6 +31,11 @@ body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#f4f1ea;color:#1f2a4
 main{padding:28px 22px;max-width:640px}h1{margin:0 0 6px}.card{border:1px solid #d8d2c4;background:#fff;border-radius:10px;padding:14px 16px;margin:16px 0}
 button{background:#d9643a;color:#fff;border:0;border-radius:8px;padding:10px 16px;font:inherit}</style></head>
 <body><nav>Acme Shop</nav><main><h1>Checkout</h1><p>2 items · €48.00</p><div class="card">Shipping to Berlin · 2–3 days</div><button>Pay €48.00</button></main></body></html>`;
+
+/** An SVG attachment, with a script that must never run at tavya's address. */
+const CHART = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="#f4f1ea"/>
+<g fill="#1f2a44"><rect x="60" y="200" width="70" height="120"/><rect x="170" y="140" width="70" height="180"/><rect x="280" y="90" width="70" height="230"/></g>
+<rect x="390" y="60" width="70" height="260" fill="#d9643a"/><script>document.title = 'ran'</script></svg>`;
 
 /** Run in the page: a screenshot-like PNG, base64. */
 const DRAW_PNG = `(() => {
@@ -83,12 +91,18 @@ beforeAll(async () => {
   await store.savePromotedArtifact({ id: 'review-checkout', organizationId: organization.id, projectId: project.id, taskId: task.id,
     objectKey: 'artifacts/checkout', sha256: crypto.createHash('sha256').update(png).digest('hex'), bytes: png.length,
     mediaType: 'image/png', name: 'checkout.png', createdAt: Date.now() } as any);
+  await objects.put('artifacts/chart', Buffer.from(CHART));
+  await store.savePromotedArtifact({ id: 'review-chart', organizationId: organization.id, projectId: project.id, taskId: task.id,
+    objectKey: 'artifacts/chart', sha256: crypto.createHash('sha256').update(CHART).digest('hex'), bytes: Buffer.byteLength(CHART),
+    mediaType: 'image/svg+xml', name: 'chart.svg', createdAt: Date.now() } as any);
   const actions = [
     { kind: 'open', label: 'Checkout', target: 'out/checkout.png' },
     { kind: 'run', label: 'Run the app', command: 'npm run dev', server: true, openUrls: ['http://localhost:5173/'] },
     { kind: 'open', label: 'Worker', target: 'https://checkout.acme.workers.dev/' },
+    { kind: 'open', label: 'Chart', target: 'out/chart.svg' },
   ];
-  await store.kvSet(`review-artifacts:${task.id}`, JSON.stringify({ [crypto.createHash('sha256').update('out/checkout.png').digest('hex')]: 'review-checkout' }));
+  await store.kvSet(`review-artifacts:${task.id}`, JSON.stringify({ [crypto.createHash('sha256').update('out/checkout.png').digest('hex')]: 'review-checkout',
+    [crypto.createHash('sha256').update('out/chart.svg').digest('hex')]: 'review-chart' }));
   await store.saveView(task.id, { taskId: task.id, title: task.title, workflow: 'just-do', stage: 'review', status: 'waiting', state: {}, actions: [],
     messages: [{ role: 'user', text: 'Redesign checkout', ts: Date.now() - 60_000 }, { role: 'agent', text: 'Done: the new checkout page.', ts: Date.now() - 30_000 }],
     updatedAt: Date.now(), world, reviewInfo: { caption: 'Check the new checkout page', actions } } as any);
@@ -139,7 +153,13 @@ async function outsider(options: { colorScheme?: 'light' | 'dark'; phone?: boole
     viewport: options.phone ? { width: 390, height: 844 } : { width: 1280, height: 820 }, deviceScaleFactor: options.phone ? 2 : 1 });
 }
 
-it('shares a running app: Share beside Stop, a one-time confirmation, then a public page with the header', async () => {
+/** Nothing of tavya's on a page of the preview domain: no header, logo, name, styles or sign-in. */
+async function expectNoTavya(page: Page) {
+  expect(await page.locator('header, .topbar, .shared-topbar, iframe, img, link[rel=stylesheet], a[href*="login"], a[href*="signup"]').count()).toBe(0);
+  expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toMatch(/tavya|karmax/i);
+}
+
+it('shares a running app: Share beside Stop, a one-time confirmation, then the app alone, without tavya\'s header', async () => {
   const { context, page, errors } = await signedIn();
   try {
     await page.goto(taskUrl);
@@ -164,16 +184,16 @@ it('shares a running app: Share beside Stop, a one-time confirmation, then a pub
     await shoot(page, 'share-dialog-live-light');
 
     // A signed-out visitor, on a computer and a phone, light and dark.
-    for (const [name, options] of [['public-preview-light', {}], ['public-preview-dark', { colorScheme: 'dark' }], ['public-preview-phone', { phone: true }]] as const) {
+    for (const [name, options] of [['public-preview-light', {}], ['public-preview-phone', { phone: true }]] as const) {
       const visitor = await outsider(options);
       const shared = await visitor.newPage();
       const pageErrors: string[] = [];
       shared.on('pageerror', (error) => pageErrors.push(error.message));
       await shared.goto(link);
-      await shared.locator('.shared-topbar .brand').waitFor();
-      const frame = shared.frameLocator('iframe.preview-share-frame');
-      await frame.locator('h1', { hasText: 'Checkout' }).waitFor();
-      expect(await shared.locator('.preview-share-bar').innerText()).toContain('Run the app');
+      // The link leads to the app's own host, where the app is the whole page, as its server sent it.
+      expect(new URL(shared.url()).hostname).toMatch(/^p-[a-f0-9]{24}\.usercontent\.test$/);
+      await shared.locator('h1', { hasText: 'Checkout' }).waitFor();
+      await expectNoTavya(shared);
       await shoot(shared, name);
       expect(pageErrors).toEqual([]);
       await visitor.close();
@@ -193,19 +213,33 @@ it('shares a running app: Share beside Stop, a one-time confirmation, then a pub
       } finally { await other.context.close(); }
     }
 
-    // Stopped: the same link says so, under the same header.
+    // A visitor who has the app open when it stops: reloaded, the app's host says so, plainly, with a way back to the link.
+    const early = await outsider();
+    const onApp = await early.newPage();
+    await onApp.goto(link);
+    await onApp.locator('h1', { hasText: 'Checkout' }).waitFor();
+    // Stopped: the link says so on a plain page, nothing of tavya's on it.
     await store.finishExecution('execution_app', 0, 'succeeded');
     for (const [name, options] of [['public-preview-stopped-light', {}], ['public-preview-stopped-phone', { phone: true, colorScheme: 'dark' }]] as const) {
       const visitor = await outsider(options);
       const stopped = await visitor.newPage();
       await stopped.goto(link);
       await stopped.locator('h1', { hasText: 'Not running right now' }).waitFor();
+      await expectNoTavya(stopped);
       await shoot(stopped, name);
       await visitor.close();
     }
+    await new Promise((resolve) => setTimeout(resolve, 3_100));
+    await onApp.reload();
+    await onApp.locator('h1', { hasText: 'Not running right now' }).waitFor();
+    await expectNoTavya(onApp);
+    expect(await onApp.getByRole('link', { name: 'Try again' }).getAttribute('href')).toBe(link);
     await store.createExecution({ id: 'execution_app_2', organizationId: projectOrg, projectId: (await store.getTask(taskId))!.projectId, taskId,
       worldId: taskId, generation: 1, kind: 'review-action', label: 'Run the app', command: 'npm run dev', server: true, openUrls: [] } as any);
     await store.setExecutionRunning('execution_app_2');
+    // Try again: back through the link to the app, now that it runs again.
+    await onApp.getByRole('link', { name: 'Try again' }).click();
+    await onApp.locator('h1', { hasText: 'Checkout' }).waitFor();
 
     // A link outlives the page that made it: reopened, the Review marks the app as shared.
     await page.keyboard.press('Escape');
@@ -220,7 +254,15 @@ it('shares a running app: Share beside Stop, a one-time confirmation, then a pub
     const revoked = await visitor.newPage();
     await revoked.goto(link);
     await revoked.locator('h1', { hasText: 'Link unavailable' }).waitFor();
+    await expectNoTavya(revoked);
+    await shoot(revoked, 'public-preview-unavailable-light');
     await visitor.close();
+    // And the visitor still on the app's host.
+    await new Promise((resolve) => setTimeout(resolve, 3_100));
+    await onApp.reload();
+    await onApp.locator('h1', { hasText: 'Link unavailable' }).waitFor();
+    await expectNoTavya(onApp);
+    await early.close();
     expect(errors).toEqual([]);
   } finally { await context.close(); }
 }, 120_000);
@@ -258,4 +300,38 @@ it('shares an attachment from its viewer as a snapshot on the shared-files page'
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }
+}, 120_000);
+
+it('shows a shared SVG attachment only as an image: opened raw it downloads, and its script never runs', async () => {
+  const { context, page, errors } = await signedIn();
+  try {
+    await page.goto(taskUrl);
+    await page.locator('.review-tile').first().waitFor();
+    const made = await page.evaluate(async (task) => (await fetch(`/api/tasks/${task}/review-shares`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'file', artifact: 'review-chart' }) })).json(), taskId);
+    expect(made.url).toMatch(/^\/share\/files\/[A-Za-z0-9_-]{43}$/);
+    for (const variant of ['light', 'dark'] as const) {
+      const visitor = await outsider({ colorScheme: variant });
+      const shared = await visitor.newPage();
+      await shared.goto(`${g.url}${made.url}`);
+      const image = shared.locator('.files-image img');
+      await image.waitFor();
+      await expect.poll(() => image.evaluate((img: any) => img.complete && img.naturalWidth)).toBe(640);
+      // Download only: no "Open raw" here, and the raw file itself is an attachment.
+      expect(await shared.locator('[aria-label="Open raw"]').count()).toBe(0);
+      expect(await shared.locator('a[aria-label="Download"]').count()).toBe(1);
+      const raw = await shared.evaluate(async (id) => {
+        const response = await fetch(`/api/shared-files/${id}/raw?path=`);
+        return { disposition: response.headers.get('content-disposition'), policy: response.headers.get('content-security-policy') };
+      }, made.url.split('/').pop());
+      expect(raw).toEqual({ disposition: 'attachment; filename="chart.svg"', policy: "sandbox; default-src 'none'" });
+      const download = shared.waitForEvent('download');
+      await shared.evaluate((id) => { location.href = `/api/shared-files/${id}/raw?path=`; }, made.url.split('/').pop());
+      expect((await download).suggestedFilename()).toBe('chart.svg');
+      expect(await shared.title()).not.toBe('ran');
+      await shoot(shared, `public-attachment-svg-${variant}`);
+      await visitor.close();
+    }
+    expect(errors).toEqual([]);
+  } finally { await context.close(); }
 }, 120_000);

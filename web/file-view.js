@@ -213,14 +213,15 @@
   /** Draw a file into `body`. `ctx`: raw(path, download?), href(path), link,
    * fetch(url) → Response, shows() → still wanted, markdown(el, text, after),
    * markdownTools (extra head HTML for Markdown) and wireTools(body), copy(text),
-   * errorText(message), textTools (head HTML for a text file) and onText(body, text, node). */
+   * errorText(message), textTools (head HTML for a text file) and onText(body, text, node),
+   * opensRaw(name) → false where the raw file is only a download (a public link's HTML or SVG). */
   async function renderFile(body, node, ctx) {
     shownPdfs.get(body)?.destroy();
     shownPdfs.delete(body);
     const name = parts(node.path).pop() || 'file';
     const raw = ctx.raw(node.path), download = ctx.raw(node.path, true);
     const head = (meta = '', tools = '') => `<div class="files-file-head"><span class="files-file-name">${esc(name)}</span><span class="files-file-meta">${meta}</span><span class="files-spacer"></span>${tools}
-      <a class="btn sm icon" href="${esc(raw)}" target="_blank" rel="noopener" title="Open raw file in a new tab" aria-label="Open raw">${ICONS.open}</a>
+      ${ctx.opensRaw?.(name) === false ? '' : `<a class="btn sm icon" href="${esc(raw)}" target="_blank" rel="noopener" title="Open raw file in a new tab" aria-label="Open raw">${ICONS.open}</a>`}
       <a class="btn sm icon" href="${esc(download)}" download="${esc(name)}" title="Download" aria-label="Download">${ICONS.download}</a></div>`;
     const size = formatBytes(node.size ?? 0);
     const status = (html, kind = 'muted') => `<div class="files-status ${kind}">${html}</div>`;

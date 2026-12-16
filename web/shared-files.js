@@ -55,6 +55,8 @@
     previous = where;
     FV.render(body, shown, {
       href, raw: (path, download) => raw(node.shared?.kind === 'directory' ? path : '', download), link: ' data-local', from,
+      // A page that could run script or draw a form is a download here, never a tab at this address.
+      opensRaw: (name) => !/\.(?:html?|xhtml|svg)$/i.test(name),
       shows: () => current === revision, fetch: (url) => fetch(url),
       markdown: async (el, text, after) => {
         el.innerHTML = KarmaxMarkdown.renderMarkdown(text, { math });
