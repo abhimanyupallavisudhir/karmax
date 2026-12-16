@@ -99,15 +99,19 @@ export function translate(statement) {
     .replace(/json_remove\s*\(\s*([\w.]+)\s*((?:,\s*'\$\.[^']+'\s*)+)\)/gi,
       (_match, expression, paths) => {
         const keys = [...paths.matchAll(/'\$\.([^']+)'/g)].map((match) => match[1].split('.').join(','));
-        return `(${keys.reduce((value, key) => `(${value} #- '{${key}}')`, `karmax_json(${expression})`)})::text`;
+        return `(${keys.reduce((value, key) => `(${value} #- '{${key}}')`, `(${expression})::jsonb`)})::text`;
       })
     .replace(/json_set\s*\(\s*([^,]+),\s*'\$\.([^']+)'\s*,\s*json\s*\(\s*\?\s*\)\s*\)/gi,
-      (_match, expression, key) => `jsonb_set(karmax_json(${expression}), '{${key}}', karmax_json(?))::text`)
+      (_match, expression, key) => `jsonb_set((${expression})::jsonb, '{${key}}', ?::jsonb)::text`)
     .replace(/COALESCE\s*\(\s*json_extract\(([^,]+),\s*'\$\.draft'\),\s*0\s*\)/gi,
-      (_match, expression) => `(CASE WHEN COALESCE(karmax_json(${expression}) -> 'draft', 'null'::jsonb)
+      (_match, expression) => `(CASE WHEN COALESCE((${expression})::jsonb -> 'draft', 'null'::jsonb)
         IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb) THEN 0 ELSE 1 END)`)
+    // An event's payload may hold escapes jsonb refuses (a NUL in a command's
+    // output, written before payloads went through jsonText): read through
+    // karmax_json. Every other JSON column is checked when it is written
+    // (tasks.params and "lastView": the karmax_json_checked trigger).
     .replace(/json_extract\(([^,]+),\s*'\$\.([^']+)'\)/gi, (_match, expression, path) =>
-      `(karmax_json(${expression}) #>> '{${String(path).split('.').join(',')}}')`)
+      `(${/(^|\.)payload$/i.test(expression.trim()) ? `karmax_json(${expression})` : `${expression}::jsonb`} #>> '{${String(path).split('.').join(',')}}')`)
     .replace(/(FROM\s+task_subscribers\b[\s\S]*?ORDER\s+BY\s+createdAt)\s*,\s*rowid/gi, '$1, principalKey')
     .replace(/\broot\.rowid\b/gi, 'root.id')
     .replace(/\browid\b/gi, 'id');

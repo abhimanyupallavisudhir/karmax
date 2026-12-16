@@ -43,7 +43,7 @@ import { isIP } from 'node:net';
 import { sameRepository } from '../world/repository-identity.js';
 import { hostedRepositoryUrl, landsByPushOnTavya, parseHostedUrl, type HostedRepositoryState } from '../domain/hosted-repository.js';
 import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-location.js';
-import { isPostgresTarget, jsonText, openSqlDatabase, type SqlDatabase } from './sql.js';
+import { CHECKED_JSON_COLUMNS, isPostgresTarget, jsonText, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
@@ -601,7 +601,7 @@ export class Store {
         const { messages, transcripts, ...status } = JSON.parse(row.lastView);
         // Conditional on the value read: a live writer's newer view wins.
         (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=? WHERE id=? AND conversation IS NULL AND lastView=?')
-          .run(JSON.stringify(status), JSON.stringify({ messages: messages ?? [], transcripts }), row.id, row.lastView));
+          .run(jsonText(status), JSON.stringify({ messages: messages ?? [], transcripts }), row.id, row.lastView));
       }
     }
   
@@ -812,6 +812,47 @@ export class Store {
     if (await this.kvGet('migration:agent-steps')) return;
     await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
     await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /**
+   * tasks.params and "lastView" are read as jsonb by every task list and scan
+   * on PostgreSQL. They are checked when written instead of tolerated when
+   * read: a value jsonb refuses (a NUL or lone surrogate escape) fails its own
+   * write, never every later scan. Writers write them through jsonText, which
+   * never produces one. A trigger on those columns, not a CHECK: a CHECK runs on
+   * every update of the row, so an update of `ord` re-parsed an 800 KB
+   * "lastView" (0.005 → 3.8 ms a row; 0.29 ms at 68 KB), while this runs only
+   * when the column is written (+4% on a 68 KB "lastView", +9% on 800 KB).
+   * Created when missing (creating one waits for the table's writers); the
+   * function is replaced in place. Old rows are checked once and written again
+   * as jsonText would.
+   */
+  private async migrateJsonChecks(): Promise<void> {
+    if (this.db.dialect !== 'postgres') return;
+    await this.db.exec(`CREATE OR REPLACE FUNCTION karmax_json_checked() RETURNS trigger LANGUAGE plpgsql AS '
+      BEGIN
+        IF TG_ARGV[0] = ''params'' THEN PERFORM NEW.params::jsonb; ELSE PERFORM NEW."lastView"::jsonb; END IF;
+        RETURN NEW;
+      END'`);
+    for (const column of CHECKED_JSON_COLUMNS.tasks!) {
+      const name = `tasks_${column.toLowerCase()}_json`;
+      if (!(await this.db.prepare("SELECT 1 FROM pg_trigger WHERE tgrelid = 'tasks'::regclass AND tgname = ?").get(name)))
+        await this.db.exec(`CREATE TRIGGER ${name} BEFORE INSERT OR UPDATE OF "${column}" ON tasks
+          FOR EACH ROW EXECUTE FUNCTION karmax_json_checked('${column}')`);
+    }
+    if (await this.kvGet('migration:tasks-json-checked')) return;
+    let rewritten = 0;
+    const rows = (await this.db.prepare(`SELECT id, params, lastView FROM tasks
+      WHERE strpos(params, '\\u') > 0 OR strpos(lastView, '\\u') > 0`).all()) as Array<{ id: string; params: string; lastView: string | null }>;
+    for (const row of rows) for (const column of ['params', 'lastView'] as const) {
+      const value = row[column];
+      const stored = value == null ? value : storableJsonText(value);
+      if (stored === value) continue;
+      await this.db.prepare(`UPDATE tasks SET ${column} = ? WHERE id = ? AND ${column} = ?`).run(stored, row.id, value);
+      rewritten++;
+    }
+    if (rewritten) console.warn(`[store] JSON of tasks: wrote ${rewritten} value${rewritten === 1 ? '' : 's'} jsonb refused (a NUL or lone surrogate escape) as jsonText writes them`);
+    await this.kvSet('migration:tasks-json-checked', '1');
   }
 
   /** Summaries kept before their keys were bounded hold a step (Claude's
@@ -1745,6 +1786,7 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
@@ -5294,7 +5336,7 @@ export class Store {
     // reading each intent, so switching attempts cannot duplicate a logical task.
     const candidates = options.candidateIds;
     const draft = this.db.dialect === 'postgres'
-      ? "COALESCE((karmax_json(t.params) ->> 'draft')::boolean, false)" : "COALESCE(json_extract(t.params, '$.draft'), 0)<>0";
+      ? "COALESCE((t.params::jsonb ->> 'draft')::boolean, false)" : "COALESCE(json_extract(t.params, '$.draft'), 0)<>0";
     const narrowed = candidates ? candidates.length
       ? ` AND (${draft} OR t.id IN (${candidates.map(() => '?').join(',')}) OR i.id IN (${candidates.map(() => '?').join(',')}))`
       : ` AND ${draft}` : '';
@@ -5325,7 +5367,7 @@ export class Store {
 
   private taskArchivePredicate(includeArchived?: boolean): string {
     return includeArchived ? '' : this.db.dialect === 'postgres'
-      ? " AND COALESCE((karmax_json(t.params) ->> 'archived')::boolean, false)=false"
+      ? " AND COALESCE((t.params::jsonb ->> 'archived')::boolean, false)=false"
       : " AND COALESCE(json_extract(t.params, '$.archived'), 0)=0";
   }
 
@@ -5797,7 +5839,7 @@ export class Store {
     (await this.kvSet(`pending-review:${taskId}`, JSON.stringify({ ...(previous ? JSON.parse(previous) : {}), ...supplied })));
     const view = (await this.taskMetadata(taskId))?.lastView;
     if (view) (await this.db.prepare('UPDATE tasks SET lastView = ? WHERE id = ?')
-      .run(JSON.stringify((await this.withPendingReviewInfo(taskId, view))), taskId));
+      .run(jsonText((await this.withPendingReviewInfo(taskId, view))), taskId));
   
     });
   }
@@ -5942,14 +5984,14 @@ export class Store {
       // one replaced it. Such a frame updates the status and keeps the newer
       // conversation, and never needs the snapshot it names (DB-2 dropped it).
       if (current?.conversationRef && conversationSupersedes(current.conversationRef, conversationReference)) {
-        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
       } else if (!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(key))) {
         throw new Error('Conversation publication snapshot is missing');
       } else if (current?.conversationRef === conversationReference) {
-        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
       } else {
         (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=(SELECT v FROM kv WHERE k=?), conversationRef=? WHERE id=?')
-          .run(JSON.stringify(status), key, conversationReference, taskId));
+          .run(jsonText(status), key, conversationReference, taskId));
         (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:view:${taskId}`));
         // Only a publisher that says what it still reads may drop snapshots:
         // one the previous release scheduled before a deploy says nothing, and
@@ -5959,10 +6001,10 @@ export class Store {
     } else if (messages === undefined && transcripts === undefined) {
       // A status-only view (reconcile and lifecycle repairs read `lastView`
       // without the conversation column) must never erase the stored transcript.
-      (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+      (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
     } else {
       (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=?, conversationRef=NULL WHERE id=?')
-        .run(JSON.stringify(status), JSON.stringify({ messages, transcripts }), taskId));
+        .run(jsonText(status), JSON.stringify({ messages, transcripts }), taskId));
       (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:view:${taskId}`));
     }
     if (!prev?.lastView || listState(prev.lastView) !== listState(view))
@@ -6077,7 +6119,7 @@ export class Store {
     if (!entries.length) return;
     if (entries.some(([key]) => key === '_authorization')) await this.trackTaskCredentialSelections(taskId, patch);
     if (this.db.dialect === 'postgres') {
-      (await this.db.prepare('UPDATE tasks SET params = (karmax_json(params) || karmax_json(?))::text WHERE id = ?')
+      (await this.db.prepare('UPDATE tasks SET params = (params::jsonb || ?::jsonb)::text WHERE id = ?')
         .run(jsonText(Object.fromEntries(entries)), taskId));
     } else {
       (await this.db.prepare(`UPDATE tasks SET params = json_set(params, ${entries.map(() => '?, json(?)').join(', ')}) WHERE id = ?`)
@@ -8900,7 +8942,7 @@ export class Store {
       (await this.lockTask(ev.taskId));
       const info = (await this.db
         .prepare('INSERT INTO events (taskId, type, ts, payload, origin) VALUES (?, ?, ?, ?, ?)')
-        .run(ev.taskId, ev.type, ev.ts, JSON.stringify(ev.payload), PROCESS_EVENT_ORIGIN));
+        .run(ev.taskId, ev.type, ev.ts, jsonText(ev.payload), PROCESS_EVENT_ORIGIN));
       const seq = Number(info.lastInsertRowid);
       if (ev.type === 'view.updated' && ev.payload.status === 'done')
         (await this.db.prepare('UPDATE tasks SET completedAt=? WHERE id=? AND completedAt IS NULL').run(ev.ts, ev.taskId));

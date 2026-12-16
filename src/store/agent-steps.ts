@@ -109,13 +109,15 @@ const body = (sql: string) => `'${sql.replace(/\b(?:[a-z]+)(?:[A-Z][a-z]*)+\b(?!
 
 /** `karmax_json(text)`: jsonb of JSON text that `::jsonb` refuses. JSON.stringify
  * writes a NUL (U+0000) and half of a surrogate pair (text cut inside an emoji)
- * as escapes (`\\u0000`, `\\ud83d`) that jsonb refuses, failing the statement:
- * one such task's params failed every scan of the tasks table. Here a NUL reads
- * as ␀ (as text columns store it, src/store/sql.ts NUL_STANDIN) and a lone half
- * as U+FFFD; a whole pair, and an escape after an escaped backslash (the text
- * "\\u0000" itself), stay as they are. Every read and jsonb write of a JSON
- * column on PostgreSQL goes through it (src/store/postgres-sql.mjs). Created
- * first in Store.migrate, replaced in place on every boot. */
+ * as escapes (`\\u0000`, `\\ud83d`) that jsonb refuses, failing the statement.
+ * Here a NUL reads as ␀ (as text columns store it, src/store/sql.ts NUL_STANDIN)
+ * and a lone half as U+FFFD; a whole pair, and an escape after an escaped
+ * backslash (the text "\\u0000" itself), stay as they are. For event payloads
+ * only (this trigger and json_extract of a `payload`, src/store/postgres-sql.mjs):
+ * events written before jsonText hold such escapes, and an append must never
+ * fail on one. tasks.params and "lastView" are checked when written instead
+ * (Store.migrateJsonChecks) and read plainly. Created first in Store.migrate,
+ * replaced in place on every boot. */
 export const POSTGRES_JSON_FUNCTION = (() => {
   const free = String.raw`(?<!\\)((?:\\\\)*)`;
   const high = String.raw`\\u[dD][89abAB][0-9a-fA-F]{2}`;

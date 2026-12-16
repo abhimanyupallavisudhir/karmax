@@ -17,7 +17,7 @@ export function pullRequestOf(task: { parentTaskId?: string; params?: Record<str
 /** SQL: the task row `t` is not a pull request of its parent. */
 export function notPullRequestSql(dialect: 'sqlite' | 'postgres', alias = 't'): string {
   const from = dialect === 'postgres'
-    ? `(karmax_json(${alias}.params) -> '_shippedFrom' ->> 'taskId')`
+    ? `(${alias}.params::jsonb -> '_shippedFrom' ->> 'taskId')`
     : `json_extract(${alias}.params, '$._shippedFrom.taskId')`;
   return `NOT (${alias}.parentTaskId IS NOT NULL AND ${from} IS NOT NULL AND ${from} = ${alias}.parentTaskId)`;
 }

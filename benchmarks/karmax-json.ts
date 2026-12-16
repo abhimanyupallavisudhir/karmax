@@ -1,14 +1,15 @@
-/** PostgreSQL: the cost of karmax_json (src/store/agent-steps.ts) against a
- * plain `::jsonb` cast on the task list's hot path, and whether the planner
- * inlines it. Usage: tsx benchmarks/karmax-json.ts <postgres url> [tasks]
+/** PostgreSQL: what reading tasks.params and "lastView" plainly (`::jsonb`)
+ * costs against reading them through karmax_json, what the write-time check
+ * (Store.migrateJsonChecks, a trigger) costs per write, and what karmax_json
+ * costs on the event-payload reads that keep it (src/store/agent-steps.ts).
+ * Usage: tsx benchmarks/karmax-json.ts <postgres url> [tasks]
  *
  * One project of N tasks (default 20,000) with params and lastView sized like
  * tavya.io's (params median ~2 KB, p95 ~7 KB; lastView median ~4 KB, p95
- * ~68 KB). 5% of params hold an ANSI escape (\u001b, which jsonb reads), and in
- * a second run 0.1% hold a NUL or lone surrogate escape (which jsonb refuses:
- * the plain cast fails there, so only karmax_json is timed). Each query runs
- * 15 times after a warm-up; the median is reported. Works in a schema of its
- * own, dropped at the end. */
+ * ~68 KB); 5% of params hold an ANSI escape (\u001b, which jsonb reads). One
+ * task holds 500 agent.output events and 3 roles' latest assistant output.
+ * Each query runs 15 times after a warm-up; the median is reported, in ms.
+ * Works in a schema of its own, dropped at the end. */
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import pg from 'pg';
@@ -35,7 +36,7 @@ const size = (median: number, p95: number, max: number) => {
 const words = 'fix the failing test in the worker then open a pull request and check the deploy logs for errors'.split(' ');
 const prose = (length: number) => { let out = ''; while (out.length < length) out += words[Math.floor(random() * words.length)] + ' '; return out.slice(0, length); };
 
-async function seedRows(store: Store, bad: number) {
+async function seedRows(store: Store) {
   await store.claimPersonalOrganization('owner');
   const project = await store.createProject('Bench');
   const template = await store.createTask({ projectId: project.id, title: 'T', workflow: 'software-dev', workflowVersion: '1.30.0',
@@ -45,11 +46,9 @@ async function seedRows(store: Store, bad: number) {
   const rows: unknown[][] = [];
   for (let i = 0; i < count; i++) {
     const ansi = random() < 0.05;
-    let params = JSON.stringify({ prompt: prose(size(1_800, 6_000, 290_000)) + (ansi ? '\u001b[31mFAIL\u001b[0m' : ''),
+    const params = JSON.stringify({ prompt: prose(size(1_800, 6_000, 290_000)) + (ansi ? '\u001b[31mFAIL\u001b[0m' : ''),
       model: 'claude-opus-5-5', agent_do: { provider: 'claude', effort: 'high' }, computer: { cpu: 4, memoryMb: 8192 },
       ...(i % 10 === 0 ? { archived: true } : {}) });
-    // Escapes jsonb refuses, as a row written before jsonText would hold them.
-    if (i < bad) params = params.replace('"prompt":"', i % 2 ? '"prompt":"\\u0000 ' : '"prompt":"\\ud800 ');
     const view = JSON.stringify({ status: 'done', stage: 'done', messages: [{ id: 'm', role: 'agent', text: prose(size(3_500, 60_000, 800_000)) }] });
     rows.push([`task_bench${String(i).padStart(8, '0')}`, i + 2, params, view]);
   }
@@ -62,8 +61,12 @@ async function seedRows(store: Store, bad: number) {
     await client.query(`INSERT INTO task_intents (id, "principalAttemptId", "createdAt")
       SELECT id, id, "createdAt" FROM tasks WHERE id = ANY($1)`, [slice.map((row) => row[0])]);
   }
+  for (let i = 0; i < 500; i++) await store.appendEvent({ type: 'agent.output', taskId: template.id, ts: i,
+    payload: { source: i % 2 ? 'stdout' : 'stderr', role: 'do', text: prose(2_000) } });
+  for (const role of ['do', 'reviewer', 'responder'])
+    await store.appendLiveOutput({ type: 'agent.output', taskId: template.id, ts: 1_000, payload: { source: 'assistant', role, text: prose(8_000) } });
   await client.query('ANALYZE');
-  return { client, projectId: project.id };
+  return { client, projectId: project.id, taskId: template.id };
 }
 
 /** The list's identity scan (Store.taskReadPages, includeArchived: false) and a page of 200 (readTaskPage). */
@@ -83,42 +86,53 @@ const scanSql = (json: (column: string) => string) => `SELECT id FROM tasks WHER
 const cast = (column: string) => `(${column})::jsonb`;
 const tolerant = (column: string) => `karmax_json(${column})`;
 
-async function median(client: pg.Client, sql: string, projectId: string) {
-  await client.query(sql, [projectId]);
+/** The event-payload reads that keep karmax_json: Store.latestAgentOutput, and appendLiveOutput's delete (rolled back). */
+const outputSql = (json: (column: string) => string) => `SELECT * FROM events WHERE seq IN (SELECT MAX(seq) FROM events
+  WHERE type = 'agent.output' AND "taskId" = $1 AND seq > 0 AND (${json('payload')} #>> '{source}') = 'assistant'
+  GROUP BY (${json('payload')} #>> '{role}'))`;
+const liveSql = (json: (column: string) => string) => `DELETE FROM events WHERE type = 'agent.output' AND "taskId" = $1
+  AND (${json('payload')} #>> '{source}') = 'assistant' AND (${json('payload')} #>> '{role}') = 'nobody'`;
+
+async function median(client: pg.Client, sql: string, params: unknown[]) {
+  const run = async () => { await client.query('BEGIN'); try { await client.query(sql, params); } finally { await client.query('ROLLBACK'); } };
+  await run();
   const times: number[] = [];
-  for (let i = 0; i < 15; i++) { const start = performance.now(); await client.query(sql, [projectId]); times.push(performance.now() - start); }
-  return times.sort((a, b) => a - b)[7]!.toFixed(1);
+  for (let i = 0; i < 15; i++) { const start = performance.now(); await run(); times.push(performance.now() - start); }
+  return times.sort((a, b) => a - b)[7]!.toFixed(2);
 }
 
+const store = await Store.create(url.toString());
+const { client, projectId, taskId } = await seedRows(store);
 const results: Record<string, string> = {};
-for (const bad of [0, Math.round(count / 1_000)]) {
-  const store = await Store.create(url.toString());
-  const { client, projectId } = await seedRows(store, bad);
-  const label = bad ? `with ${bad} rows jsonb refuses` : 'no rows jsonb refuses';
-  if (!bad) {
-    results[`list, ::jsonb (master), ${label}`] = await median(client, listSql(cast), projectId);
-    results[`page of 200, ::jsonb (master), ${label}`] = await median(client, pageSql(cast), projectId);
-    results[`scan of every task, ::jsonb (master), ${label}`] = await median(client, scanSql(cast), projectId);
-  } else {
-    results[`list, ::jsonb (master), ${label}`] = await client.query(listSql(cast), [projectId]).then(() => 'answered', (error: Error) => `fails: ${error.message}`);
-  }
-  results[`list, karmax_json, ${label}`] = await median(client, listSql(tolerant), projectId);
-  results[`page of 200, karmax_json, ${label}`] = await median(client, pageSql(tolerant), projectId);
-  results[`scan of every task, karmax_json, ${label}`] = await median(client, scanSql(tolerant), projectId);
-  if (!bad) {
-    // Inlined: the plan shows the CASE itself, never a call of karmax_json.
-    const column = (await client.query(`EXPLAIN VERBOSE SELECT karmax_json(params) ->> 'archived' FROM tasks`)).rows.map((row) => row['QUERY PLAN']).join('\n');
-    await client.query(`PREPARE bound(text) AS SELECT karmax_json($1) ->> 'archived'`);
-    await client.query('SET plan_cache_mode = force_generic_plan');
-    const bound = (await client.query(`EXPLAIN VERBOSE EXECUTE bound('{"archived":true}')`)).rows.map((row) => row['QUERY PLAN']).join('\n');
-    console.log(`EXPLAIN VERBOSE, a column:\n${column}\n\nEXPLAIN VERBOSE, a bound parameter (generic plan):\n${bound}\n`);
-    results['inlined (no karmax_json call in either plan)'] = String(!/karmax_json/.test(column + bound));
-    if (process.env.KARMAX_BENCH_KEEP) { console.log(`kept schema ${schema}`); process.exit(0); }
-  }
-  await client.end();
-  await store.close();
-  await admin.query(`DROP SCHEMA ${schema} CASCADE; CREATE SCHEMA ${schema}`);
+for (const [name, sql] of [['list', listSql], ['page of 200', pageSql], ['scan of every task', scanSql]] as const) {
+  results[`${name}: ::jsonb (master, and this change)`] = await median(client, sql(cast), [projectId]);
+  results[`${name}: karmax_json (the previous round)`] = await median(client, sql(tolerant), [projectId]);
 }
+for (const [name, sql] of [['latest agent output (event payloads)', outputSql], ['live output delete (event payloads)', liveSql]] as const) {
+  results[`${name}: ::jsonb (master)`] = await median(client, sql(cast), [taskId]);
+  results[`${name}: karmax_json (this change)`] = await median(client, sql(tolerant), [taskId]);
+}
+// Writes, one row a time, with the check (the triggers) on and off.
+const sized = async (bytes: number) => {
+  const id = (await client.query(`SELECT id FROM tasks WHERE id <> $1 ORDER BY abs(length("lastView") - $2) LIMIT 1`, [taskId, bytes])).rows[0].id as string;
+  const view = JSON.stringify({ status: 'done', stage: 'done', error: prose(bytes) });
+  await client.query('UPDATE tasks SET "lastView" = $1 WHERE id = $2', [view, id]);
+  return { id, view };
+};
+const triggers = async (on: boolean) => { for (const name of ['tasks_params_json', 'tasks_lastview_json']) await client.query(`ALTER TABLE tasks ${on ? 'ENABLE' : 'DISABLE'} TRIGGER ${name}`); };
+for (const bytes of [68_000, 800_000]) {
+  const { id, view } = await sized(bytes);
+  for (const on of [false, true]) {
+    await triggers(on);
+    const label = on ? 'checked (trigger)' : 'unchecked';
+    results[`write "lastView" of ${bytes / 1000} KB: ${label}`] = await median(client, 'UPDATE tasks SET "lastView" = $1 WHERE id = $2', [view, id]);
+    results[`update ord of a row with a ${bytes / 1000} KB "lastView": ${label}`] = await median(client, 'UPDATE tasks SET ord = ord + 1 WHERE id = $1', [id]);
+  }
+}
+results['a raw write of a NUL escape'] = await client.query('UPDATE tasks SET params = $1 WHERE id = $2', ['{"prompt":"\\u0000"}', taskId])
+  .then(() => 'accepted', (error: Error) => `refused: ${error.message}`);
+await client.end();
+await store.close();
 await admin.query(`DROP SCHEMA ${schema} CASCADE`);
 await admin.end();
 const version = await (async () => { const c = new pg.Client({ connectionString: base }); await c.connect(); const v = (await c.query('SHOW server_version')).rows[0].server_version; await c.end(); return v; })();

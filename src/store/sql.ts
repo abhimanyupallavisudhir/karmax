@@ -64,13 +64,28 @@ const withoutNul = (value: unknown): unknown => typeof value === 'string' ? (val
 export function bound<T>(params: T[]): T[] {
   return params.some((value) => typeof value === 'string' ? value.includes('\u0000') : Array.isArray(value)) ? params.map(withoutNul) as T[] : params;
 }
-/** JSON text for a column PostgreSQL reads as jsonb (tasks.params): a NUL as
- * ␀, as in text columns, and half of a surrogate pair (text cut inside an emoji)
- * as U+FFFD. JSON.stringify writes both as escapes jsonb refuses, so a patch of
- * such a prompt failed on PostgreSQL ("unsupported Unicode escape sequence")
- * while SQLite kept it: written this way, both store the same. */
+/** JSON text for a column PostgreSQL reads as jsonb (tasks.params and
+ * "lastView", events.payload): a NUL as ␀, as in text columns, and half of a
+ * surrogate pair (text cut inside an emoji) as U+FFFD. JSON.stringify writes
+ * both as escapes jsonb refuses, so a patch of such a prompt failed on
+ * PostgreSQL ("unsupported Unicode escape sequence") while SQLite kept it:
+ * written this way, both store the same, and PostgreSQL's check of tasks'
+ * columns (Store.migrateJsonChecks) never refuses the store's own writes. */
 export function jsonText(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? storableString(item) : item);
+}
+/** Text columns PostgreSQL checks as jsonb whenever they are written (a trigger,
+ * Store.migrateJsonChecks), so that reads cast them plainly. */
+export const CHECKED_JSON_COLUMNS: Record<string, readonly string[]> = { tasks: ['params', 'lastView'] };
+/** An escape jsonb refuses (a NUL, or any surrogate half), not after an escaped backslash. */
+const REFUSED_ESCAPE = /(?<!\\)(?:\\\\)*\\u(?:0000|[dD][89a-fA-F])/;
+/** JSON text as jsonText writes it, for text written before (an old row, a
+ * legacy import): unchanged unless it holds an escape jsonb refuses, else
+ * parsed and written again (a NUL as ␀, a lone half as U+FFFD; a whole pair
+ * as its character). Text that is not JSON stays as it is. */
+export function storableJsonText(text: string): string {
+  if (!REFUSED_ESCAPE.test(text)) return text;
+  try { return jsonText(JSON.parse(text)); } catch { return text; }
 }
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 function storableString(value: string): string {
