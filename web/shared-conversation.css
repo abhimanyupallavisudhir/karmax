@@ -6,7 +6,7 @@
   background: var(--surface); border-bottom: 1px solid var(--line); }
 .shared-topbar .spacer { flex: 1; }
 .shared-topbar .brand { color: var(--ink); font-size: 14px; gap: 9px; min-width: 0; }
-.shared-topbar .brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-topbar .brand > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shared-topbar nav { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .shared-topbar nav .primary { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shared-home { color: var(--ink-2); font-size: 12px; }
