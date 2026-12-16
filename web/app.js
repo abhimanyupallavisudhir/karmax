@@ -19603,9 +19603,9 @@ function withMessageForms(html, ctx, v = S.view) {
     if (closed) return closed;
     const live = !!ctx?.live && !ctx.answered?.has(at) && !S.answeredForms?.has(key);
     // What wireMessageForms submits: the form as read (and its source, for the
-    // server to save from), by its key on the page — with what it asks, when the
-    // conversation has moved on since it was asked.
-    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}), ...(ctx.moved ? { quote: formSubject(form) } : {}) });
+    // server to save from), by its key on the page — with its Needs-you id, which
+    // its answer's head names (formAnswerHead).
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
@@ -19654,14 +19654,7 @@ function personMessageText(entry) {
 function messageFormsIn(text) {
   return [...String(text).matchAll(/^[ \t]*```form[ \t]*\n([\s\S]*?)\n[ \t]*```/gm)].map((match) => KarmaxMarkdown.parseForm(match[1]).form || null);
 }
-/** What a form asks, in a line: quoted above an answer given after the conversation moved on. */
-function formSubject(form) {
-  const field = form.fields[0];
-  const subject = form.title || form.fields.map((f) => f.label).filter(Boolean).join(' · ')
-    || (form.quick ? field.options.map((o) => o.label).join(' / ') : '');
-  return subject.length > 120 ? `${subject.slice(0, 119)}…` : subject;
-}
-/** Whether a person's reply reads as this form's answer (as messageFormAnswer writes it, or typed alike). */
+/** Whether a person's reply reads as this form's answer (as messageFormAnswer writes it, or typed alike; a head is skipped). */
 function answersForm(form, text) {
   const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').trim();
   if (!reply) return false;
@@ -19681,24 +19674,39 @@ function answersForm(form, text) {
 function messageFormStates(entries) {
   const states = new Map();
   const open = [];
-  let lastSaid = -1;
-  entries.forEach((entry, at) => {
+  entries.forEach((entry) => {
     const said = personMessageText(entry);
     if (said != null) {
-      lastSaid = at;
-      const match = open.findLast(({ form }) => answersForm(form, said));
+      // The form its head names (the one filled in), else the latest open one it reads as the answer to.
+      const named = formAnswerRef(said)?.id;
+      const match = (named && open.find((item) => item.id === named)) || open.findLast(({ form }) => answersForm(form, said));
       if (match) { match.state.answered.add(match.index); open.splice(open.indexOf(match), 1); }
       return;
     }
     const text = agentEntryText(entry);
-    if (text) lastSaid = at;
     if (!hasMessageForm(text)) return;
-    const state = { answered: new Set(), at };
+    const state = { answered: new Set() };
     states.set(entry, state);
-    messageFormsIn(text).forEach((form, index) => { if (form) open.push({ state, index, form }); });
+    const messageId = entry.message?.id || entry.messageId || '';
+    messageFormsIn(text).forEach((form, index) => { if (form) open.push({ state, index, form, id: messageId ? `form:${messageId}:${index}` : '' }); });
   });
-  for (const state of states.values()) state.moved = state.at < lastSaid;
   return states;
+}
+// An answer's head naming the form it answers (src/domain/task-asks.ts formAnswerRef / formAnswerHead):
+//   > Re: Question · form:a1160:0 · asked 16 Dec 08:01 UTC — Hosting: what next?
+// The console sends its first part; the server writes it whole for the agent.
+function formAnswerRef(text) {
+  const match = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/.exec(String(text || ''));
+  return match ? { id: match[1], asked: match[2] || '', subject: match[3] || '', rest: String(text).slice(match[0].length) } : null;
+}
+// The head as a person's message shows it: Re: and what it asks, opening the question; when it was asked on hover.
+function formAnswerRefHtml(ref, linked) {
+  const messageId = /^form:(.+):\d+$/.exec(ref.id)?.[1];
+  const inner = `<span class="status-quote-head">${ICON.reply}<span class="status-quote-ref">Re:</span><span class="status-quote-title">${esc(ref.subject || 'your question')}</span></span>`;
+  const tip = ref.asked ? `Asked ${ref.asked}` : 'The question this answers';
+  return linked && messageId && messageId !== 'wait'
+    ? `<button type="button" class="status-quote form-answer-ref" data-reveal-message="${esc(messageId)}" title="${esc(tip)}">${inner}</button>`
+    : `<div class="status-quote form-answer-ref" title="${esc(tip)}">${inner}</div>`;
 }
 /** What names a form on the page: its entry, and the form's place in it. */
 function formEntryKey(entry) {
@@ -19706,7 +19714,7 @@ function formEntryKey(entry) {
 }
 /** How an entry's forms are drawn (withMessageForms' `ctx`). */
 function formContext(entry) {
-  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered, moved: !!entry.forms?.moved,
+  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered,
     messageId: entry.message?.id || entry.messageId || '' };
 }
 
@@ -19724,13 +19732,14 @@ function messageFormValues(formEl, form, submitter) {
   return values;
 }
 
-/** What the agent reads: the answer as the person might have typed it. Secrets are never in it. */
-function messageFormAnswer(form, values, target) {
+/** What the agent reads: the answer as the person might have typed it, headed by the form it answers
+ * (`askId`, its Needs-you id: the server writes the head whole). Secrets are never in it. */
+function messageFormAnswer(form, values, target, askId = form.askId) {
   const optionText = (field, value) => {
     const option = field.options.find((o) => o.value === value);
     return !option ? value : option.label === option.value ? option.label : `${option.label} (${option.value})`;
   };
-  const quoted = (answer) => form.quote ? `> ${form.quote}\n\n${answer}` : answer;
+  const quoted = (answer) => askId ? `> Re: Question · ${askId}\n\n${answer}` : answer;
   if (form.quick) return quoted(optionText(form.fields[0], values[form.fields[0].name]));
   const shown = (field) => {
     const value = values[field.name];
@@ -19746,16 +19755,16 @@ function messageFormAnswer(form, values, target) {
 }
 
 /**
- * Before an answer is sent: the question as the server has it now. One its
- * asker replaced takes the answer if the current copy asks the same (an answer
- * to one is an answer to the other); otherwise, and for one withdrawn, it
- * says so instead of sending.
+ * Before an answer is sent: the question as the server has it now, and the id
+ * its answer names. One its asker replaced takes the answer if the current
+ * copy asks the same (an answer to one is an answer to the other: it names the
+ * current copy); otherwise, and for one withdrawn, it says so instead of sending.
  */
 async function checkFormStillAsked(v, form, text) {
-  if (!form.askId) return;
+  if (!form.askId) return form.askId;
   const items = await api(`/api/tasks/${v.taskId}/todos`).then((list) => list?.items || [], () => null);
   const item = items?.find((candidate) => candidate.id === form.askId);
-  if (!item || !(item.replaced || item.withdrawn) || item.done) return;
+  if (!item || !(item.replaced || item.withdrawn) || item.done) return form.askId;
   if (item.withdrawn) throw Object.assign(new Error('Withdrawn'), { staleForm: true, formMessage: 'This question was withdrawn: it no longer needs an answer.' });
   const current = items.find((candidate) => candidate.id === item.replaced.by);
   const fits = current?.form && !todoAskClosed(current) && (() => {
@@ -19763,6 +19772,7 @@ async function checkFormStillAsked(v, form, text) {
     return !!parsed && answersForm(parsed, text);
   })();
   if (!fits) throw Object.assign(new Error('Replaced'), { staleForm: true, formMessage: 'This question was replaced: answer the current one.' });
+  return current.id;
 }
 
 function wireMessageForms(root, v) {
@@ -19803,9 +19813,9 @@ function wireMessageForms(root, v) {
           }
         }
         const author = formEl.closest('[data-form-author]')?.dataset.formAuthor;
-        const text = messageFormAnswer(form, values, target);
         // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
-        await checkFormStillAsked(v, form, text);
+        const askId = await checkFormStillAsked(v, form, messageFormAnswer(form, values, target, ''));
+        const text = messageFormAnswer(form, values, target, askId);
         const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)] });
         ok = true;
         S.answeredForms.add(key);
@@ -19896,11 +19906,12 @@ function renderConversationEntry(entry, v = S.view) {
     const shared = sharedConversation(v);
     const role = shared || S.publicView ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
     const sender = messageLinkWriter(m, v);
-    // A person's reply to a Status item: its quote, then what they said.
+    // A person's reply to a Status item, or a form's answer: what it replies to, then what they said.
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
-    const text = replied ? replied.rest : m.text;
+    const answered = m.role === 'user' && !replied ? formAnswerRef(m.text) : null;
+    const text = replied ? replied.rest : answered ? answered.rest : m.text;
     const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
-      : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : '')
+      : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : answered ? formAnswerRefHtml(answered, !entry.inherited) : '')
         + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
     const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
@@ -22270,6 +22281,9 @@ function wireTodos() {
     document.addEventListener('click', (event) => {
       const link = event.target.closest?.('.msg-status-link[data-status-item], .status-quote[data-status-item]');
       if (link && S.view) openStatusTab(S.view, link.dataset.statusItem);
+      // A form's answer opens the question it answers.
+      const asked = event.target.closest?.('.form-answer-ref[data-reveal-message]');
+      if (asked && S.view) void revealMessage(asked.closest('#ck-thread')?.dataset.role || 'do', asked.dataset.revealMessage);
     });
   }
   if (peek && !peek.statusWired) {
