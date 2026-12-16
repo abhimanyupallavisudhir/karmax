@@ -30,6 +30,7 @@ global.esc = (value) => String(value ?? '').replace(/[&<>"]/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;',
 })[char]);
 global.taskRecord = () => undefined;
+global.approvalPillSlot = () => '';
 global.projectById = (id) => id === 'project_1' ? { id, name: 'App' } : undefined;
 global.projectBase = () => '/personal/app';
 

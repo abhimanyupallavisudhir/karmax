@@ -19,7 +19,8 @@ import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizati
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
-import { resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency } from '../autonomy/payments.js';
+import { BudgetService, PaymentRegistry, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
+import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
 import { timingEnabled, installationTiming, timingReport } from '../timing/index.js';
 import { checkoutBranches, expectedTaskRemoteHeads, recordTaskPublication } from '../world/publication.js';
@@ -2841,6 +2842,12 @@ export class KarmaxApi {
         delegate: args.delegate,
         confirmationPolicy,
       }));
+      // A budget above the defaults is given from the creator's approval budget
+      // when it is limited (wiki features/approval-budgets § Top-ups).
+      const ownPolicy = taskOverrides.paymentPolicy as PaymentPolicy | undefined;
+      if (!mainAvatar && ownPolicy && !samePaymentPolicy(ownPolicy, paymentDefaults))
+        await this.budgets().budgetEdited(project.organizationId ?? 'org_personal', task, paymentDefaults.budget, ownPolicy.budget ?? null,
+          ownPolicy.currency ?? paymentDefaults.currency, decidingPrincipal(caller), async () => {});
       const authorizationScope = authorization as typeof authorization & {
         scope?: 'projects' | 'organization' | 'global'; projectIds?: string[]; organizationId?: string;
       };
@@ -3686,6 +3693,15 @@ export class KarmaxApi {
         .find((candidate) => candidate.id === requestId);
       if (request?.itemId) await new VaultItems(this.deps.store, this.deps.broker, undefined, record.organizationId)
         .revokeExtension(record.taskId, `use-credential:item:${request.itemId}`, by);
+    } else if (record.kind === 'spend') {
+      // An approved payment not used yet is withdrawn (its approval budget gets the draw back); one already paid can't be.
+      const done = await this.deps.store.paymentTransaction(async () => {
+        const request = await this.deps.store.getPaymentSpendRequest(requestId);
+        if (request?.status === 'authorized')
+          await this.deps.store.updatePaymentSpendRequest(requestId, { status: 'canceled', reason: 'Withdrawn: its automatic approval was revoked', resolvedBy: by });
+        return !request || ['authorized', 'canceled', 'expired', 'denied'].includes(request.status);
+      });
+      if (!done) throw new ConflictError('It was already paid, so it can no longer be revoked.');
     } else if (task) {
       const stored = task.params?._authorization as { delegationId?: string } | undefined;
       if (stored?.delegationId) {
@@ -6533,10 +6549,16 @@ export class KarmaxApi {
     // gives it, and the task is named otherwise (taskNaming).
     const naming = taskNaming(task.titleManual === false ? undefined : task.title, base, task, (await this.titleForkSource(base)));
     if (naming.triggers) base.triggers = naming.triggers;
+    // A budget raised is given from the editor's approval budget when limited (wiki features/approval-budgets).
+    const budgetChanged = !forkOf && params.paymentPolicy !== undefined && !samePaymentPolicy(params.paymentPolicy, task.params.paymentPolicy);
+    const nextPolicy = params.paymentPolicy;
     const write = async (params: Record<string, unknown>) => {
-      (await this.writeUnstartedParams(taskId, params));
-      if (naming.title !== task.title || naming.manual !== (task.titleManual !== false))
-        (await this.deps.store.setTaskTitle(taskId, naming.title, naming.manual));
+      const save = async () => {
+        (await this.writeUnstartedParams(taskId, params));
+        if (naming.title !== task.title || naming.manual !== (task.titleManual !== false))
+          (await this.deps.store.setTaskTitle(taskId, naming.title, naming.manual));
+      };
+      if (budgetChanged) await this.budgetEdit(token, task, nextPolicy, save); else await save();
     };
     // No longer the project's Authorizer: its routes go back as they were, and Task defaults stop naming it.
     if (wasJudge && !duties) {
@@ -8577,14 +8599,18 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
 
   /**
    * A spend waiting for approval on an organization's or project's card (wiki
-   * features/task-authorizer): the people the task's Authorizer field names who
-   * may approve it (`payment:write` where the card is) are asked — their inbox.
-   * Never automatically, and never an Authorizer (the budget is the owner's
-   * limit on agents' money). None can, or no field: undefined, and it waits on
-   * the task's card for anyone with `payment:write`, as before.
+   * features/task-authorizer, features/approval-budgets): of those the task's
+   * Authorizer field names, the people who may approve it (`payment:write` where
+   * the card is) are asked — their inbox — and the Authorizers who may, whose
+   * approval budget covers it, are called to decide. `auto`: the person the task
+   * acts for, opted in to "Approve all I hold", whose approval budget someone set
+   * and covers it: the caller approves it as them at once (and announces it if
+   * that fails). None can, or no field: undefined, and it waits on the task's card
+   * for anyone with `payment:write`, as before.
    */
-  async routeSpendByAuthorizer(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null },
-    card: { id: string; scope: string; scopeId?: string; label: string }): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute } | undefined> {
+  async routeSpendByAuthorizer(request: { id: string; taskId: string; projectId: string; organizationId: string; amount: number; currency: string;
+    merchant?: string | null; why?: string | null; participant?: string | null },
+    card: { id: string; scope: string; scopeId?: string; label: string }): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute; auto?: string } | undefined> {
     const store = this.deps.store;
     const authorization = this.deps.authorization;
     const task = await store.getTask(request.taskId);
@@ -8596,18 +8622,202 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const cardProject = card.scope === 'project' ? card.scopeId : undefined;
     const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
       allows(await authorization.capabilities(`user:${userId}`, cardProject ?? task.projectId, organizationId), 'payment:write'));
-    const route: AuthorizerRoute = users.length ? { field, asked: users.map((id) => `user:${id}`) }
-      : { field, asked: [], fallback: true };
+    const budgets = this.budgets();
+    const fits = async (principal: string, explicitOnly = false) => {
+      const pool = approvalPool(principal)!;
+      const state = await budgets.poolState(organizationId, pool);
+      if (state.left === null) return !explicitOnly;
+      if (state.currency !== request.currency.toLowerCase()) return false;
+      const covered = await budgets.requesterCovers(request);
+      const inFamily = pool.startsWith('task:') && (await store.paymentBudgetFamily(pool.slice(5))).taskIds.includes(request.taskId);
+      return state.left >= (inFamily ? request.amount : request.amount - covered);
+    };
+    const avatars: Avatar[] = [];
+    for (const id of nominees.avatars) {
+      const able = await this.decidingJudge(task, (held) => allows(held, 'payment:write'), [id]).catch(() => undefined);
+      if (able && await fits(`avatar:${able.id}`)) avatars.push(able);
+    }
+    const person = await store.taskPersonUserId(task.id);
+    const auto = person && users.includes(person) && (await autoApprovesNow(store, person, organizationId))
+      && (await fits(`user:${person}`, true)) ? person : undefined;
+    const asked = [...users.map((id) => `user:${id}`), ...avatars.map((avatar) => `avatar:${avatar.id}`)];
+    const route: AuthorizerRoute = auto ? { field, asked: [`user:${auto}`] } : asked.length ? { field, asked } : { field, asked: [], fallback: true };
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
-    if (!users.length) return undefined;
-    const audience = route.asked;
+    if (auto) return { audience: [], authorizerRoute: route, auto };
+    if (!asked.length) return undefined;
+    return { audience: await this.announceSpend(request, card, route, users.map((id) => `user:${id}`), avatars), authorizerRoute: route };
+  }
+
+  /** Ask for a spend: the people's inbox, and each Authorizer called to decide it. */
+  async announceSpend(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; why?: string | null },
+    card: { id: string; label: string }, route: AuthorizerRoute | undefined, audience: string[], avatars: Avatar[] = [], extra: Record<string, unknown> = {}): Promise<string[]> {
+    const store = this.deps.store;
+    const task = await store.getTask(request.taskId);
+    if (!task) return [];
     const amount = `${(request.amount / 100).toFixed(2)} ${request.currency.toUpperCase()}`;
     const ask = `${taskRef(task)} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”?`;
-    const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
-      payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask, authorizerRoute: route } };
-    const seq = await store.appendEvent(event);
-    this.deps.bus?.emit({ ...event, seq });
-    return { audience, authorizerRoute: route };
+    if (audience.length) {
+      const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
+        payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask: extra.ask ?? ask,
+          ...(route ? { authorizerRoute: route } : {}), ...extra } };
+      const seq = await store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+    }
+    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    for (const avatar of avatars) {
+      const state = await this.budgets().poolState(organizationId, `task:${avatar.id}`);
+      const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
+      const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('merchant named by the requesting agent', request.merchant ?? undefined),
+        untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
+      await this.callAvatar(avatar, 'decide', avatarTitle(ask),
+        `${ask}
+You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your approval budget${state.left === null ? '' : `, which has ${money(state.left, state.currency)} left`}.
+${quoted ? `${quoted}\n` : ''}
+Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing. Decide exactly once with platform_request: POST ${route}/approve with body {}, or POST ${route}/deny with body {}. If only a person should decide, do nothing and say so. Then briefly report the decision.`,
+        { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
+        { subject: { kind: 'spend', id: request.id } });
+    }
+    return audience;
+  }
+
+  /**
+   * An approver's approval budget could not cover a spend (wiki
+   * features/approval-budgets § Past the pool): the request keeps waiting, and
+   * goes on to whoever may top that approver up, as an ask that names the
+   * shortfall. Once per request and approver.
+   */
+  async routeApprovalShortfall(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string; merchant?: string | null; why?: string | null },
+    card: { id: string; label: string }, short: ApprovalShortfall): Promise<{ audience: string[]; text: string }> {
+    const store = this.deps.store;
+    const name = (await decisionMaker(store, short.approver))?.label ?? 'Its approver';
+    const text = shortfallText(name, short);
+    await store.kvSet(`spend-short:${request.id}`, JSON.stringify({ ...short, text, at: Date.now() }));
+    const once = `spend-short-routed:${request.id}:${short.pool}`;
+    if (await store.kvGet(once)) return { audience: [], text };
+    await store.kvSet(once, String(Date.now()));
+    const audience = (await this.approvalToppers(request.organizationId, short.pool)).filter((principal) => principal !== short.pool);
+    const task = await store.getTask(request.taskId);
+    const amount = `${(request.amount / 100).toFixed(2)} ${request.currency.toUpperCase()}`;
+    const ask = `${task ? taskRef(task) : 'A task'} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”? ${text}.`;
+    await this.announceSpend(request, card, undefined, audience, [], { ask, approvalShort: { ...short, text } });
+    await store.appendAudit({ principalId: short.approver, action: 'payment.approval.short', scopeKey: `organization:${request.organizationId}`,
+      detail: { requestId: request.id, pool: short.pool, left: short.left, cost: short.cost, shortfall: short.shortfall, audience } });
+    return { audience, text };
+  }
+
+  /** The people who may top up `pool`: payment authority over its scope (the organization; an agent's project), and a personal Authorizer's own person. */
+  async approvalToppers(organizationId: string, pool: string): Promise<string[]> {
+    const store = this.deps.store;
+    if (pool.startsWith('user:')) return this.engine.holders(organizationId, [{ capabilities: ['payment:write'] }]);
+    const task = await store.getTask(pool.slice(5));
+    if (!task) return [];
+    const holders = await this.engine.holders(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
+    const avatar = await store.getAvatar(task.id);
+    return [...new Set([...holders, ...(avatar?.ownerUserId && !avatar.duties ? [`user:${avatar.ownerUserId}`] : [])])];
+  }
+
+  /** Whether `caller` may top up (or remove) `principal`'s approval budget in `organizationId`. */
+  private async mayTopUp(caller: ScopedToken, token: string, organizationId: string, principal: string): Promise<{ pool: string }> {
+    const store = this.deps.store;
+    const pool = approvalPool(principal);
+    if (!pool) throw new ValidationError(`${principal} has no approval budget`);
+    if (pool.startsWith('user:')) {
+      if (!(await store.hasOrganizationMembershipAsync(organizationId, pool.slice(5)))) throw new NotFoundError('not a member of that organization');
+      await this.require(token, 'manage_payments', { organizationId });
+      return { pool };
+    }
+    const task = await store.getTask(pool.slice(5));
+    const project = task ? await store.getProject(task.projectId) : undefined;
+    if (!task || (project?.organizationId ?? 'org_personal') !== organizationId) throw new NotFoundError(`no ${principal} in that organization`);
+    if ((await this.checkTool(token, 'manage_payments', { projectId: task.projectId, taskId: task.id })).ok) return { pool };
+    const avatar = await store.getAvatar(task.id);
+    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId) return { pool };
+    throw new CapabilityError('Topping up an approval budget needs payment authority over it (payment:write).');
+  }
+
+  private async verifiedCaller(token: string): Promise<ScopedToken> {
+    const caller = await this.deps.tokens.verify(token);
+    if (!caller) throw new CapabilityError('invalid or expired token');
+    return caller;
+  }
+
+  /** POST /api/organizations/:id/approval-budgets/:principal/top-up {amount}. */
+  async topUpApprovalBudget(token: string, organizationId: string, principal: string, amount: unknown) {
+    const caller = await this.verifiedCaller(token);
+    await this.mayTopUp(caller, token, organizationId, principal);
+    const state = await this.budgets().topUp(organizationId, principal, Number(amount), decidingPrincipal(caller));
+    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'payment.approval-budget.top-up',
+      scopeKey: `organization:${organizationId}`, detail: { principal, amount: Number(amount), left: state.left } });
+    return this.approvalBudgetView(caller, token, organizationId, principal);
+  }
+
+  /** DELETE /api/organizations/:id/approval-budgets/:principal: a person unlimited again. */
+  async removeApprovalBudget(token: string, organizationId: string, principal: string) {
+    const caller = await this.verifiedCaller(token);
+    await this.mayTopUp(caller, token, organizationId, principal);
+    await this.budgets().removeBudget(organizationId, principal, decidingPrincipal(caller));
+    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'payment.approval-budget.removed',
+      scopeKey: `organization:${organizationId}`, detail: { principal } });
+    return this.approvalBudgetView(caller, token, organizationId, principal);
+  }
+
+  /**
+   * What the pill shows for each principal (GET /api/organizations/:id/approval-budgets?principals=…):
+   * left, original, tone and when it was topped up; `unlimited` shows no pill.
+   * Agents of other organizations, and unknown principals, are left out.
+   */
+  async approvalBudgets(token: string, organizationId: string, principals: string[]) {
+    const caller = await this.verifiedCaller(token);
+    const out: Record<string, unknown> = {};
+    for (const principal of [...new Set(principals)].slice(0, 200)) {
+      const view = await this.approvalBudgetView(caller, token, organizationId, principal).catch(() => undefined);
+      if (view) out[principal] = view;
+    }
+    return out;
+  }
+
+  private async approvalBudgetView(caller: ScopedToken, token: string, organizationId: string, principal: string) {
+    const store = this.deps.store;
+    const pool = approvalPool(principal);
+    if (!pool) return undefined;
+    if (pool.startsWith('task:')) {
+      const task = await store.getTask(pool.slice(5));
+      if (!task || ((await store.getProject(task.projectId))?.organizationId ?? 'org_personal') !== organizationId) return undefined;
+    } else if (!(await store.hasOrganizationMembershipAsync(organizationId, pool.slice(5)))) return undefined;
+    const state = await this.budgets().poolState(organizationId, pool);
+    const canTopUp = await this.mayTopUp(caller, token, organizationId, principal).then(() => true, () => false);
+    const by = state.toppedUpBy ? (await decisionMaker(store, state.toppedUpBy))?.label : undefined;
+    if (state.left === null) return { principal, pool, unlimited: true as const, currency: state.currency, ...(state.exempt ? { exempt: true } : {}), canTopUp };
+    return { principal, pool, left: state.left, original: state.original, currency: state.currency, tone: approvalPillTone(state.left, state.original),
+      ...(state.toppedUpAt ? { toppedUpAt: state.toppedUpAt } : {}), ...(by ? { toppedUpBy: by } : {}),
+      // An Owner's budget limits only what is approved for them automatically.
+      ...(state.exempt ? { exempt: true, automaticOnly: true } : {}), canTopUp };
+  }
+
+  /** GET /api/organizations/:id/approval-budgets/:principal: its pill and its audit trail (the principal itself, or who reads payments). */
+  async approvalBudgetTrail(token: string, organizationId: string, principal: string) {
+    const caller = await this.verifiedCaller(token);
+    const store = this.deps.store;
+    const view = await this.approvalBudgetView(caller, token, organizationId, principal);
+    if (!view) throw new NotFoundError(`no approval budget for ${principal}`);
+    const own = approvalPool(decidingPrincipal(caller)) === view.pool;
+    const projectId = view.pool.startsWith('task:') ? (await store.getTask(view.pool.slice(5)))?.projectId : undefined;
+    if (!own && !(await this.checkTool(token, 'list_payments', projectId ? { projectId } : { organizationId })).ok)
+      throw new CapabilityError('Its history needs payment:read.');
+    const entries = [];
+    for (const entry of await this.budgets().poolTrail(organizationId, view.pool)) {
+      const task = entry.taskId ? await store.getTask(entry.taskId) : undefined;
+      entries.push({ ...entry, ...(entry.by ? { byLabel: (await decisionMaker(store, entry.by))?.label ?? entry.by } : {}),
+        ...(entry.counterpart ? { counterpartLabel: (await decisionMaker(store, entry.counterpart.startsWith('task:') ? await this.poolPrincipal(entry.counterpart) : entry.counterpart))?.label } : {}),
+        ...(task ? { task: { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId } } : {}) });
+    }
+    return { ...view, trail: entries };
+  }
+
+  /** A `task:` pool as people know it: its Authorizer, else its task. */
+  private async poolPrincipal(pool: string): Promise<string> {
+    const id = pool.slice(5);
+    return (await this.deps.store.getAvatar(id)) ? `avatar:${id}` : pool;
   }
 
   /** A task's app connection request goes to the project's Authorizer, when it
@@ -12971,7 +13181,22 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     value = (await this.checkedTaskPaymentPolicy(token, task, value));
-    (await this.deps.store.updateTaskParams(taskId, { ...task.params, paymentPolicy: value } as any));
+    await this.budgetEdit(token, task, value, async () => { (await this.deps.store.patchTaskParams(taskId, { paymentPolicy: value })); });
+  }
+
+  /** A permission engine-free BudgetService for approval budgets (no rail is touched). */
+  budgets(): BudgetService {
+    return new BudgetService(this.deps.store, new PaymentRegistry());
+  }
+
+  /** Apply a task's budget change, given from the editor's approval budget when limited, and recorded on the task's pool. */
+  private async budgetEdit(token: string, task: TaskRecord, next: unknown, apply: () => Promise<void>, opts: { dryRun?: boolean } = {}): Promise<void> {
+    const caller = await this.deps.tokens.verify(token).catch(() => undefined);
+    const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
+    const after = next as PaymentPolicy;
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    await this.budgets().budgetEdited(organizationId, task, before.budget, after.budget ?? null, after.currency ?? before.currency,
+      caller ? decidingPrincipal(caller) : 'system:unknown', apply, opts);
   }
 
   /** A task's new cards and budget, checked: who may set them, and that they exist. */
@@ -12982,6 +13207,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       throw new Error('Payments are read-only after a task finishes');
     value = withPolicyCurrency(value, (await resolvePaymentPolicy(this.deps.store, task.projectId, task.id)).currency);
     (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', value));
+    // Refused now, before anything is applied, when the editor's approval budget can't give the raise.
+    await this.budgetEdit(token, task, value, async () => {}, { dryRun: true });
     return value;
   }
 
@@ -13168,7 +13395,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {
-        (await this.deps.store.patchTaskParams(taskId, { paymentPolicy }));
+        await this.budgetEdit(token, task, paymentPolicy, async () => { (await this.deps.store.patchTaskParams(taskId, { paymentPolicy })); });
         result.applied = [...result.applied, 'paymentPolicy'];
       }
       if (followUpTriggers) {

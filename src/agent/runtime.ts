@@ -91,7 +91,8 @@ export interface RunTurnDeps {
     }>;
   };
   spendCtx?: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[]; participant?: string };
-  onSpend?: (req: any, outcome: any) => void | Promise<void>;
+  /** Told of every spend; may answer with the outcome after routing (approved automatically: wiki features/approval-budgets). */
+  onSpend?: (req: any, outcome: any) => void | Promise<void> | Promise<any>;
   /** Cancellation propagated from the workflow (SPEC §5.6 mid-turn cancel). */
   signal?: AbortSignal;
   heartbeat?: () => void;
@@ -465,8 +466,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     async requestSpend(args) {
       if (!deps.budget || !deps.spendCtx) return { status: 'denied', reason: 'payments not configured' };
-      const outcome = await deps.budget.request(deps.spendCtx, args);
-      await deps.onSpend?.(args, outcome);
+      const asked = await deps.budget.request(deps.spendCtx, args);
+      const outcome = (await deps.onSpend?.(args, asked)) ?? asked;
       // Surface a pending spend so a person can fund or approve it, published
       // like create_review_info: at once, not when the turn ends (#960).
       if (outcome.status !== 'granted') {

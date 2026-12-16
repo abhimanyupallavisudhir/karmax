@@ -21,6 +21,7 @@ function chip(decision, options) {
     policyTip: (text) => `<button type="button" class="info-dot" title="${text}">ⓘ</button>`,
     taskUrl: (id, record) => record?.projectId === 'proj_ceo' ? `/acme/ceo/tasks/${record.num}` : '/here',
     currentPath: () => '/here',
+    approvalPillSlot: () => '',
     decidedByHtml: (request) => `<span class="task-sub">by ${request.decidedBy?.label}</span>`,
   });
   vm.runInContext(`${fn('avatarDecisionHtml')}\n${fn('decisionHtml')}`, context);

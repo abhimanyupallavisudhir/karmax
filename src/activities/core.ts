@@ -5471,9 +5471,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // A person's card asks its owner (or their Authorizer); an organization's or project's
                   // card, the task's Authorizers who may approve it: the gateway routes it (wiki
                   // features/personal-items § Cards, features/task-authorizer).
-                  if (outcome.status === 'needs_approval' && outcome.requestId && token)
-                    await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
-                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
+                  if (outcome.status === 'needs_approval' && outcome.requestId && token) {
+                    const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { approvedAutomatically?: boolean; result?: Partial<typeof outcome> & { status?: string } } | undefined;
+                    // Approved at once under its person's "Approve all I hold", within their approval budget.
+                    if (routed?.approvedAutomatically && routed.result?.status === 'granted')
+                      return { ...outcome, ...routed.result, reason: 'approved automatically, within its person’s approval budget' };
+                  }
+                  return undefined;
                 },
                 fillPaymentCard: async (fill: {
                   requestId: string;
