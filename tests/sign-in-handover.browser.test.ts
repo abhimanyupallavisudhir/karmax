@@ -108,11 +108,17 @@ describeIf('sign-in handover', () => {
     const second = https.createServer(tls, handler);
     await new Promise<void>((resolve) => second.listen(sitePort, '127.0.0.2', resolve));
     servers.push(first, second);
-    // Stands in for the task computer's relay proxy (src/relay/world-proxy.mjs): records the sites routed through the person's computer.
+    // Stands in for the task computer's relay proxy (src/relay/world-proxy.mjs): records the sites routed through the person's
+    // computer and answers as its `/route` does (`relay` a plain state; once an object here hid personal-website#9's "relay offline").
     const proxy = http.createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => { routed.push(JSON.parse(body || '{}')); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ relay: { state: 'online' } })); });
+      req.on('end', () => {
+        const input = JSON.parse(body || '{}');
+        routed.push(input);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, site: input.site, relay: 'online', message: `${input.site} now loads through “Ada’s laptop”.` }));
+      });
     });
     await new Promise<void>((resolve, reject) => { proxy.once('error', reject); proxy.listen(18233, '127.0.0.1', resolve); });
     servers.push(proxy);
@@ -298,6 +304,25 @@ describeIf('sign-in handover', () => {
     // The task's computer keeps the private half, out of Git and checkpoints.
     const worldRoot = (await h.store.currentWorld(created.id))!.root!;
     expect(JSON.parse(fs.readFileSync(path.join(worldRoot, '.karmax-injection/handover/key.json'), 'utf8')).privateJwk.d).toBeTruthy();
+
+    // 4b. Google's sign-in is never given: the popup says why in one line, before anything is asked or copied,
+    // and offers what works instead (agents use it in this browser).
+    await person.route(/^https:\/\/(www\.google\.co\.uk|www\.google\.com)\//, (route) => route.fulfill({ contentType: 'text/html', body: '<title>Google</title><p>Google</p>' }));
+    const google = await person.newPage();
+    await google.goto('https://www.google.co.uk/');
+    const refusal = await popupOver(google);
+    await refusal.locator('#give-open').click();
+    await refusal.locator('#give-refused').waitFor({ state: 'visible' });
+    expect(await refusal.locator('#give-refused-text').textContent()).toBe('Google signs out a sign-in moved to another browser, and may sign you out here too.');
+    expect(await refusal.locator('#give-go').isVisible()).toBe(false);
+    expect(await refusal.locator('#give-fields').isVisible()).toBe(false);
+    if (SHOTS) await refusal.locator('body').screenshot({ path: path.join(SHOTS, 'popup-google-refused.png') }).catch(() => {});
+    await refusal.locator('#give-use-here').click();
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).sites?.['google.co.uk']?.access, { timeout: 15_000 }).toBe('allowed');
+    expect(await inExtension<any>('chrome.permissions.getAll()')).toMatchObject({ origins: [] });
+    expect((await api('GET', '/api/user/browser')).signIns.map((g: any) => g.site)).toEqual(['shop.test']);
+    await refusal.close().catch(() => {});
+    await google.close();
 
     // 5. The agent was told, and uses it: its page on the site reloads signed in.
     await expect.poll(async () => (await view()).messages.some((m: any) => /gave this task their sign-in for \*\*shop\.test\*\*/.test(String(m.text))), { timeout: 30_000 }).toBe(true);

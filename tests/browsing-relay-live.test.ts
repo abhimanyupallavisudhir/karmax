@@ -169,7 +169,7 @@ const t = tls.connect({ socket, servername: host }, () => { const c = t.getPeerC
     await sh(`curl -s -m 10 -o /dev/null ${SOCKS} http://127.0.0.1.nip.io/`);
     await until(() => /127\.0\.0\.1\.nip\.io {2}refused: .*private network/.test(relayLog), 10_000, 'the refusal in the relay log');
     const notes = JSON.parse((await sh(`curl -s http://127.0.0.1:${PROXY_PORT}/notes`)).out).notes.map((n: { text: string }) => n.text).join('\n');
-    expect(notes).toMatch(/nip\.io loaded through the task’s own connection, not the person’s computer: .*private network/);
+    expect(notes).toMatch(/nip\.io went through the task’s own connection, not the person’s computer.*: .*private network/);
   });
 
   it('the real browser, as a task’s agent drives it: pages load through the relay, and a blocked site switches by itself', async () => {

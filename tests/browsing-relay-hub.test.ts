@@ -16,9 +16,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
-import { startRelay } from '../src/relay/tunnel.mjs';
+import { retryDelay, startRelay } from '../src/relay/tunnel.mjs';
 import { createProxy } from '../src/relay/world-proxy.mjs';
-import { RelayHub } from '../src/gateway/relay-hub.js';
+import { RelayHub, relayCloseLine } from '../src/gateway/relay-hub.js';
+// @ts-expect-error a plain .mjs module shipped into the task's computer beside the sign-in handover helper
+import { routeThroughRelay } from '../src/autonomy/relay-route.mjs';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
 
 let cleanup: Array<() => unknown> = [];
@@ -78,7 +80,9 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   cleanup.push(async () => { await hub.close(); for (const ws of wss.clients) ws.terminate(); await new Promise((r) => server.close(r)); });
   /** A relay's computer going to sleep: its socket dies without a word (the hub sees it as a drop it cannot explain). */
   const sleep = (user: string, which = -1) => relaySockets.filter((r) => r.user === user && r.ws.readyState === 1).at(which)!.ws.terminate();
-  return { hub, url, revoked, told, settled, sleep };
+  /** tavya restarting (a deploy): every relay socket closed with 1001, as RelayHub.close does. */
+  const restart = () => { for (const r of relaySockets) if (r.ws.readyState === 1) r.ws.close(1001, 'tavya is restarting'); };
+  return { hub, url, revoked, told, settled, sleep, restart };
 }
 
 /**
@@ -126,7 +130,7 @@ function relay(url: string, user: string, extra: Partial<Parameters<typeof start
   extra = rest;
   const handle = startRelay({ url: `${url.replace('http', 'ws')}/ws/relay?user=${user}${ip ? `&ip=${encodeURIComponent(ip)}` : ''}`, headers: async () => ({}), label: `${user}’s laptop`,
     lan: ports.map((port) => `${SITE}:${port}`), lookup, connect: (address, port) => net.connect({ host: address, port, localAddress }),
-    onEvent: (event) => events.push(event), ...extra });
+    onEvent: (event) => events.push({ ...event, at: Date.now() }), ...extra });
   cleanup.push(() => handle.stop());
   return { handle, events };
 }
@@ -598,5 +602,85 @@ describe('browsing through a person’s computer', () => {
     expect(laptop.handle.status().detail).toBe('Stopped: this computer’s sign-in to tavya was revoked or signed out elsewhere.');
     expect(laptop.events.find((e) => e.status === 'refused')).toMatchObject({ reason: 'revoked' });
     expect(renewals).toBe(1);
+  });
+
+  it('a sign-in handover routes its site before restoring and reports truly where it went (personal-website#9 was told "offline" while online)', async () => {
+    const store = fakeStore();
+    const { url } = await hubServer(store);
+    const laptop = relay(url, 'ada');
+    await until(() => laptop.handle.status().status === 'online');
+    // A new turn's session: its tunnel is still connecting when use_session asks; the route waits for it.
+    const { port, p } = await proxy(url, 't1', 'blocked');
+    expect(p.status().relay.state).toBe('connecting');
+    expect(await routeThroughRelay('site.test', port)).toMatchObject({ routed: true, relay: 'online' });
+    expect(p.status().sites.map((s: { site: string }) => s.site)).toEqual(['site.test']);
+    // The relay off: said so, and the site still routed for when it returns.
+    laptop.handle.stop();
+    await until(() => p.status().relay.state === 'offline');
+    expect(await routeThroughRelay('example.com', port)).toMatchObject({ routed: true, relay: 'offline' });
+    // No proxy on the task's computer.
+    expect(await routeThroughRelay('site.test', 1)).toEqual({ routed: false, relay: 'no proxy' });
+  });
+
+  it('a connection the relay refuses for its port names that connection, not its whole site', async () => {
+    const store = fakeStore();
+    const { url } = await hubServer(store);
+    // push.example.com is public (the relay never dials it: the port is refused first).
+    const laptop = relay(url, 'ada', { lookup: async (host: string) => host === 'push.example.com' ? [{ address: '93.184.215.14', family: 4 }] : lookup(host) });
+    await until(() => laptop.handle.status().status === 'online');
+    const { port, p, notes } = await proxy(url, 't1', 'always');
+    await until(() => p.status().relay.state === 'online');
+    // Chrome's push channel (mtalk.google.com:5228 in #9): not a web port, so it goes out from the task's computer.
+    await socksGet(port, 'push.example.com', 5228).catch(() => undefined);
+    await until(async () => (await notes()).length > 0);
+    expect(await notes()).toEqual(['push.example.com:5228 went through the task’s own connection, not the person’s computer (the rest of example.com still goes through it): '
+      + 'port 5228 isn\'t a web port; the relay carries only 80, 443, 8080, 8443.']);
+  });
+
+  it('each relay close is one log line: code, who ended it, time since its last pong, ids only', async () => {
+    const lines: string[] = [];
+    const info = vi.spyOn(console, 'info').mockImplementation((line: unknown) => { lines.push(String(line)); });
+    cleanup.push(() => info.mockRestore());
+    const store = fakeStore();
+    const { url, restart, sleep } = await hubServer(store);
+    const laptop = relay(url, 'ada', { version: 'cli 1.4.19', instance: 'relay-instance-1' });
+    await until(() => laptop.handle.status().status === 'online');
+    restart();
+    const closes = () => lines.filter((l) => l.startsWith('[relay] closed: user ada relay relay-instance-1 '));
+    await until(() => closes().length === 1);
+    expect(closes()[0])
+      .toMatch(/^\[relay\] closed: user ada relay relay-instance-1 \(cli 1\.4\.19\) code 1001 by the relay \(going away\)|^\[relay\] closed: user ada relay relay-instance-1 \(cli 1\.4\.19\) code 1001 by tavya/);
+    await until(() => laptop.handle.status().status === 'online', 8000);
+    sleep('ada');
+    await until(() => closes().length === 2);
+    const line = closes()[1]!;
+    expect(line).toMatch(/^\[relay\] closed: user ada relay relay-instance-1 \(cli 1\.4\.19\) code 1006 by the connection \(ended without a close: network, sleep or a proxy\); \d+ ms since its last pong, up \d+ s$/);
+    // No addresses, no computer name, no sites.
+    for (const l of closes()) expect(l).not.toMatch(/127\.0\.0\.|198\.51\.100|laptop|site\.test/);
+    // As the hub writes it when it ends one itself.
+    const conn = { id: 'r1', userId: 'u1', version: 'cli 1.4.19', since: 0, lastPong: 40_000, endedBy: 'heartbeat' };
+    expect(relayCloseLine(conn, 1006, '', 90_000)).toBe('[relay] closed: user u1 relay r1 (cli 1.4.19) code 1006 by tavya (heartbeat); 50000 ms since its last pong, up 90 s');
+    expect(relayCloseLine({ ...conn, endedBy: 'restarting' }, 1001, 'tavya is restarting', 90_000)).toContain('code 1001 by tavya (restarting)');
+    expect(relayCloseLine({ ...conn, endedBy: undefined }, 1000, 'stopped', 90_000)).toContain('code 1000 by the relay (turned off)');
+  });
+
+  it('after tavya restarts, relays come back spread over seconds, not all at once', async () => {
+    const people = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`p${i}`, `Person ${i}`]));
+    const store = fakeStore({ people });
+    const { url, restart } = await hubServer(store);
+    const relays = Object.keys(people).map((user) => relay(url, user));
+    await until(() => relays.every((r) => r.handle.status().status === 'online'));
+    const at = Date.now();
+    restart();
+    await until(() => relays.every((r) => r.events.filter((e) => e.type === 'status' && e.status === 'online').length === 2), 8000);
+    const back = relays.map((r) => r.events.filter((e) => e.type === 'status' && e.status === 'online')[1].at - at);
+    for (const r of relays) expect(r.events.find((e) => e.status === 'offline').detail).toBe('tavya is restarting; reconnecting.');
+    // Full jitter from 0.5 s to 4 s (BUSY_RETRY): none rushes back, none waits past the ceiling, and they spread out.
+    expect(Math.min(...back)).toBeGreaterThanOrEqual(450);
+    expect(Math.max(...back)).toBeLessThan(4600);
+    expect(Math.max(...back) - Math.min(...back)).toBeGreaterThan(500);
+    // The delay itself: 0.5 s up to a ceiling doubling per try (1, 2, 4 … 30 s).
+    expect([0, 1, 2, 5, 9].map((n) => retryDelay(n, () => 1))).toEqual([1000, 2000, 4000, 30_000, 30_000]);
+    expect([0, 5].map((n) => retryDelay(n, () => 0))).toEqual([500, 500]);
   });
 });
