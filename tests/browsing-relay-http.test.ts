@@ -153,7 +153,7 @@ describe('browsing relays through the gateway', () => {
     // A task's own token cannot make a person's computer its relay.
     const impostor = relayOf('abhi', await agent(mine.id, 'abhi'), sitePort);
     await until(() => impostor.handle.status().status === 'refused');
-    expect(impostor.handle.status().detail).toBe('Your sign-in expired. Sign in to tavya again.');
+    expect(impostor.handle.status().detail).toBe('Stopped: tavya did not accept this computer’s sign-in.');
     impostor.handle.stop();
 
     const { handle } = relayOf('abhi', await person('abhi'), sitePort);
@@ -169,7 +169,7 @@ describe('browsing relays through the gateway', () => {
     for (const sid of (gateway as any).sessions.keys()) if (String(sid).startsWith('session-abhi')) (gateway as any).sessions.delete(sid);
     await gateway.relayHub!.recheckRelays();
     await until(() => handle.status().status === 'refused');
-    expect(handle.status().detail).toBe('Your sign-in ended. Sign in to tavya again.');
+    expect(handle.status().detail).toBe('Stopped: this sign-in to tavya was signed out, here or elsewhere.');
     await until(() => p.status().relay.state !== 'online');
   }, 30_000);
 

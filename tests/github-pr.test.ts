@@ -3755,7 +3755,7 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
     const types = (await core.store.eventsSince(task.id, 0)).map((event: any) => event.type);
     expect(types).not.toContain('repository-access.approval-requested');
     expect((await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'repository-access.approval-resolved')
-      .map((event: any) => event.payload)).toEqual([expect.objectContaining({ action: 'approve', by: 'member', auto: true })]);
+      .map((event: any) => event.payload)).toEqual([expect.objectContaining({ action: 'approve', by: 'member', automatic: true })]);
   });
 
   it('without the opt-in, the same request waits for a person', async () => {

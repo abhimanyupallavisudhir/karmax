@@ -162,7 +162,7 @@ describe.each(storeBackends)('"Approve all I hold" and GitHub repository access 
     // Quiet: nobody was asked; the decision is recorded as hers, marked automatic.
     expect(await f.events(task.id, 'repository-access.approval-requested')).toEqual([]);
     expect((await f.events(task.id, 'repository-access.approval-resolved')).map((event) => event.payload))
-      .toEqual([expect.objectContaining({ requestId: request!.id, action: 'approve', by: 'ada', auto: true })]);
+      .toEqual([expect.objectContaining({ requestId: request!.id, action: 'approve', by: 'ada', automatic: true })]);
     expect(await f.store.listInbox('ada', f.organizationId)).toEqual([]);
     expect(await f.audits('request.auto-approved')).toEqual([expect.objectContaining({ principalId: 'user:ada',
       detail: expect.objectContaining({ kind: 'repository-access', requestId: request!.id, taskId: task.id }) })]);

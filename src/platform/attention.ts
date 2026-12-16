@@ -358,7 +358,7 @@ export class AttentionLedger {
       const requestId = String(payload.requestId ?? '');
       if (!requestId) return;
       // Approved under a person's "Approve all I hold": nobody stepped in.
-      if (payload.auto === true) { delete state.requests[requestId]; return; }
+      if (payload.automatic === true) { delete state.requests[requestId]; return; }
       const open = state.requests[requestId];
       const record = (await requests()).find((entry) => entry.id === requestId);
       if (type === 'review.updated' && record?.kind !== 'spend') return;

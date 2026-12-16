@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { emailHtml } from '../src/auth/identity.js';
 import { policyDocument, publicLaunchInfo } from '../src/launch/legal.js';
 import { BRAND, BRAND_ICONS, BRAND_FILES, DEFAULT_BRAND_ICON, DEFAULT_SITE_NAME, MAX_SITE_NAME_LENGTH,
-  brandIconOf, isBrandIcon, siteNameError, siteNameOf, taskBranch, taskIdOfBranch } from '../src/domain/brand.js';
+  brandIconOf, isBrandIcon, siteNameError, siteNameOf, taskBranch, taskIdOfBranch, wordmarkHtml } from '../src/domain/brand.js';
+import { publicConversationHtml } from '../src/gateway/conversation-sharing.js';
+import { publicFilesHtml } from '../src/gateway/file-sharing.js';
 import { taskIdOfBranch as githubTaskIdOfBranch } from '../src/integrations/github-pr.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
 
@@ -14,6 +16,20 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8');
 
 describe('installation identity', () => {
+  it('shows the wordmark as "tavya.io" beside the mark, keeping a renamed installation\'s name', () => {
+    expect(wordmarkHtml('tavya')).toBe('tavya<span class="wordmark-tld">.io</span>');
+    expect(wordmarkHtml('Acme')).toBe('Acme');
+    expect(wordmarkHtml('<b>x</b>')).toBe('&lt;b&gt;x&lt;/b&gt;');
+    // The public share pages' top bar is the same lockup; their titles and prose keep the name.
+    for (const html of [publicConversationHtml(undefined, { siteName: 'tavya' }), publicFilesHtml(undefined, { siteName: 'tavya' })]) {
+      expect(html).toContain('<img class="mark" src="/brand/icon-192.png" alt=""><span>tavya<span class="wordmark-tld">.io</span></span>');
+      expect(html).toMatch(/<title>[^<]* · tavya<\/title>/);
+      expect(html).toContain('aria-label="tavya home"');
+    }
+    expect(read('web/styles.css')).toMatch(/\.wordmark-tld \{ color: var\(--ink-2\);/);
+  });
+
+
   it('defaults safely and accepts a trimmed human-facing site name', () => {
     expect(siteNameOf(undefined)).toBe(DEFAULT_SITE_NAME);
     expect(BRAND).toBe('tavya');

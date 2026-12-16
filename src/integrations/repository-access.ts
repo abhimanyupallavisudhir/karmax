@@ -274,7 +274,7 @@ export class RepositoryAccessRequests {
     }
     await this.record(current.taskId, 'repository-access.approval-resolved', {
       requestId: current.id, action: input.action, by: input.userId, slug: current.slug, login: current.login,
-      ...(auto ? { auto: true } : {}),
+      ...(auto ? { automatic: true } : {}),
     });
     // Approved automatically, it is the opening pull request's own step that asked: it carries on, nothing failed to retry.
     const retried = input.action === 'approve' && !auto && this.deps.retry
