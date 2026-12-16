@@ -84,9 +84,9 @@ describe('site analytics in a real browser', () => {
     await page.locator('.docs-nav a[href="/pricing"][aria-current="page"]').waitFor();
     await page.goto(`${base}/signup`);
     await page.locator('form').first().waitFor();
-    // A console URL, signed out, shows the landing but is no public page.
+    // A console URL, signed out, asks to sign in at its address (wiki features/public-projects) but is no public page.
     await page.goto(`${base}/acme/app`);
-    await page.locator('.landing-footer').waitFor();
+    await page.locator('input[type="email"]').first().waitFor();
     await expect.poll(async () => (await report()).totals.views, { timeout: 10_000 }).toBe(4);
     await page.waitForTimeout(300);
     expect(beacons.map((body) => JSON.parse(body).path)).toEqual(['/', '/docs', '/pricing', '/signup']);

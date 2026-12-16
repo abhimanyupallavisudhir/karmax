@@ -20,7 +20,8 @@ import { allows, type Capability } from '../capabilities.js';
 import { CapabilityError } from '../errors.js';
 import type { ScopedToken, TokenAuthority } from '../tokens.js';
 import { allowed, refused, step, type Decision } from './decision.js';
-import { resolvePrincipal, type Principal } from './principal.js';
+import { isPublicPrincipal, resolvePrincipal, type AnyPrincipal, type Principal } from './principal.js';
+import { PUBLIC_READ, publicReadRule } from './rules/public.js';
 import { recordShadow, type ShadowOutcome } from './shadow.js';
 
 export type Scope = { projectId?: string; taskId?: string; organizationId?: string;
@@ -82,13 +83,18 @@ export class AuthorizationEngine {
    * The one decision function. `action` is a capability (`task:edit`) or a
    * named action a rule judges (`{ kind: 'decide-request', … }`).
    */
-  async authorize(principal: Principal | string, action: Capability | { kind: string }, scope: Scope = {}): Promise<Decision> {
+  async authorize(principal: AnyPrincipal | string, action: Capability | { kind: string }, scope: Scope = {}): Promise<Decision> {
     const started = performance.now();
     const kind = typeof action === 'string' ? 'capability' : action.kind;
     try {
       const resolved = typeof principal === 'string' ? await this.principal(principal) : principal;
       if (!resolved) return refused([step('principal', false, 'the token is not valid (signed out, revoked or expired)')],
         { text: 'a valid sign-in' });
+      // What anyone may read is the same for everyone, signed in or not.
+      if (typeof action !== 'string' && action.kind === PUBLIC_READ) return await publicReadRule(this, resolved, action as never, { scope });
+      // Fail closed: the public principal holds no capability and reaches no other rule.
+      if (isPublicPrincipal(resolved)) return refused([step('principal', false, 'anyone not signed in may only read what is public')],
+        { text: 'a sign-in' });
       if (typeof action === 'string') return await this.capability(resolved, action, scope);
       const rule = this.rules.get(action.kind);
       if (!rule) throw new Error(`no authorization rule for ${action.kind}`);
@@ -102,7 +108,7 @@ export class AuthorizationEngine {
   }
 
   /** `authorize`, thrown as a 403 when refused; the verified token when allowed. */
-  async require(principal: Principal | string, action: Capability | { kind: string }, scope: Scope = {}): Promise<Decision> {
+  async require(principal: AnyPrincipal | string, action: Capability | { kind: string }, scope: Scope = {}): Promise<Decision> {
     const decision = await this.authorize(principal, action, scope);
     if (!decision.allow) throw new CapabilityError(refusalText(decision));
     return decision;
@@ -215,8 +221,9 @@ export class AuthorizationEngine {
 }
 
 /** The principal in words (names are filled in by `explain`). */
-export function describePrincipal(principal: Principal): string {
+export function describePrincipal(principal: AnyPrincipal): string {
   switch (principal.kind) {
+    case 'public': return 'anyone (not signed in, or without access)';
     case 'person': return `{user:${principal.person}}${principal.interactive ? '' : ' (through an agent)'}`;
     case 'task-agent': return `{task:${principal.taskId}}'s ${principal.participant && principal.participant !== 'do' ? principal.participant : 'agent'} acts for {user:${principal.person}}`;
     case 'avatar': return principal.taskId

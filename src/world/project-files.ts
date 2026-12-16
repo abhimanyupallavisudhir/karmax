@@ -601,6 +601,14 @@ export class ProjectFiles {
     return (rel: string) => secrets.has(rel) || path.posix.basename(rel) === '.env' || rel.split('/').some((segment) => HIDDEN_NAMES.has(segment));
   }
 
+  /** What anyone reading a public project never sees (wiki features/public-projects):
+   * what a live world hides, and every file `read_task_file` hides (`hiddenTaskFile`:
+   * tavya's folders, secret folders, environment, key and credential files). */
+  async hiddenFromPublic(projectId: string): Promise<(rel: string) => boolean> {
+    const inWorld = await this.hiddenInWorld(projectId);
+    return (rel: string) => inWorld(rel) || hiddenTaskFile(rel);
+  }
+
   // ── search ────────────────────────────────────────────────────────────────
 
   /** Lines matching `pattern` in the text files under `relative`: a task's

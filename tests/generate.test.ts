@@ -386,7 +386,7 @@ describe('the media routes', () => {
     expect(await image.json()).toMatchObject({ status: 'completed', funding: 'own', files: [{ mediaType: 'image/png' }] });
     expect((await call(`/api/organizations/${org}/generations`, agent, { kind: 'image', prompt: '' })).status).toBe(400);
     expect((await call(`/api/organizations/${org}/generations`, reader, { kind: 'image', prompt: 'x' })).status).toBe(403);
-    expect((await call(`/api/organizations/${otherOrg}/generations`, agent, { kind: 'image', prompt: 'x' })).status).toBe(403);
+    expect((await call(`/api/organizations/${otherOrg}/generations`, agent, { kind: 'image', prompt: 'x' })).status).toBe(404);
 
     const started = await call(`/api/organizations/${org}/generations`, agent, { kind: 'video', prompt: 'the flower sways' });
     expect(started.status).toBe(202);

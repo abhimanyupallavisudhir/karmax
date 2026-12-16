@@ -6398,6 +6398,58 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .auto-approvals .aa-row.revoked .aa-what { text-decoration: line-through; color: var(--ink-3); }
 .az-route { font-size: var(--fs-12); color: var(--ink-3); }
 
+/* ── Public view (wiki features/public-projects) ──────────────────────────────
+   A public project read by someone without access: one slim bar (the mark, a
+   quiet "Public · Read-only", sign-in), a rail of its public projects, and the
+   console's own pages with nothing that writes. */
+.public-bar {
+  flex: none; display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 14px;
+  background: var(--rail-bg); border-bottom: 1px solid var(--line); z-index: 30;
+}
+.public-bar .spacer { flex: 1; }
+.public-bar .brand, .public-bar .btn, .public-badge, .public-bar .info-dot { flex: none; }
+.public-bar .btn { white-space: nowrap; }
+.public-bar .mobile-menu { display: none; flex: none; }
+.public-badge {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 9px; margin-left: 6px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2);
+  font-size: var(--fs-12); font-weight: 500; white-space: nowrap;
+}
+.public-bar .info-dot { margin-left: -6px; }
+.public-rail .rail-list { padding-top: 12px; }
+.public-rail-org { font-weight: 650; color: var(--ink); }
+.public-rail-projects { display: flex; flex-direction: column; gap: 1px; margin: 4px 0; }
+.public-rail .rail-row[aria-current="page"] { background: var(--surface-2); color: var(--ink); }
+.public-home { max-width: 720px; padding: 32px 28px; }
+.public-home h1 { margin: 0 0 18px; font-size: var(--fs-22, 22px); font-weight: 650; letter-spacing: -0.02em; }
+.public-projects { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.public-project {
+  display: flex; align-items: center; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--r-md, 10px);
+  background: var(--surface); color: var(--ink); font-weight: 550; text-decoration: none;
+}
+.public-project:hover { border-color: var(--accent); }
+.public-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 720px) {
+  .public-bar .mobile-menu { display: inline-flex; }
+  .public-bar { gap: 8px; padding: 0 10px; }
+  .public-bar .wordmark { display: none; }
+  .public-badge { margin-left: 0; }
+  .public-view .public-rail { position: fixed; inset: 52px auto 0 0; width: min(280px, 84vw); transform: translateX(-100%); transition: transform .18s; z-index: 40; }
+  .public-view .public-rail.mobile-open { transform: none; }
+  .public-view .body { grid-template-columns: 1fr; }
+}
+/* Fail-closed: whatever a page draws that writes is never shown in a public view. */
+.public-view :is(.composer, #composer, .msg-compose, .rail-new, #rail-new-task, #rail-ask, #mobile-ask, #bell, .todo-reply, .todo-dismiss,
+  .todo-add, .todo-actions, .review-run, [data-kind="run"], [data-kind="payment"], .task-actions, .bookmark-toggle, .msg-actions, .tasks-new,
+  .new-task-btn, .list-new, .share-btn, .fork-btn, .stage-picker, .title-edit, .tf-launch) { display: none !important; }
+/* People & authorization → Public projects: each project's switch under the organization's. */
+.setting-row.setting-sub > .setting-label { padding-left: 18px; font-weight: 450; color: var(--ink-2); }
+.setting-note { margin-left: 8px; color: var(--ink-3); font-size: var(--fs-12); text-decoration: underline dotted; }
+@media (max-width: 420px) {
+  /* The sign-in form offers creating an account too. */
+  .public-bar #public-get-started { display: none; }
+}
+
 /* A one-line notice (a session not backed up): its tooltip and suggested step inline. */
 .agent-activity.compact .activity-head { align-items: center; gap: 6px; }
 .agent-activity.compact .info-dot { margin: 0; }
