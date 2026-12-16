@@ -45,12 +45,17 @@ function fakeStore(opts: { people?: Record<string, string>; members?: string[]; 
 }
 
 /** The hub behind a WebSocket server, admitting `/ws/relay?user=<id>` and `/ws/relay/task` with a bearer `task:<id>`. */
-async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number } = {}) {
+async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number;
+  /** Where each person's relay is seen from now (their network), over the URL's `ip`. */
+  network?: Record<string, string>;
+  /** Each relay's sign-in re-check (default: none, as for a relay without one). */
+  signIn?: (user: string) => () => Promise<import('../src/domain/browsing-relay.js').RelaySignInState> } = {}) {
   /** What the hub told agents, and the asks it settled. */
   const told: Array<{ taskId: string; text: string; wake: boolean }> = [];
   const settled: string[] = [];
   const hub = new RelayHub({ store: store as any, tokens: { verify: async (token: string) => token.startsWith('task:') && !revoked.has(token)
     ? { taskId: token.slice(5), kind: 'agent' } as any : undefined }, recheckMs: 200, dropGraceMs: opts.dropGraceMs ?? 300,
+    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}),
     presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); }, settled: async (request) => { settled.push(request.id); } } });
   const revoked = new Set<string>();
   const server = http.createServer();
@@ -60,7 +65,11 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
     const url = new URL(req.url!, 'http://x');
     wss.handleUpgrade(req, socket, head, (ws) => {
       // `ip`: the public address the relay is seen from (the gateway's clientAddress).
-      if (url.pathname === '/ws/relay') { relaySockets.push({ user: url.searchParams.get('user')!, ws }); hub.acceptRelay(ws, url.searchParams.get('user')!, undefined, url.searchParams.get('ip') ?? '198.51.100.1'); }
+      if (url.pathname === '/ws/relay') {
+        const user = url.searchParams.get('user')!;
+        relaySockets.push({ user, ws });
+        hub.acceptRelay(ws, user, opts.signIn?.(user), opts.network?.[user] ?? url.searchParams.get('ip') ?? '198.51.100.1');
+      }
       else void hub.acceptTask(ws, String(req.headers.authorization).slice(7), String(req.headers.authorization).slice(12));
     });
   });
@@ -70,6 +79,29 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   /** A relay's computer going to sleep: its socket dies without a word (the hub sees it as a drop it cannot explain). */
   const sleep = (user: string, which = -1) => relaySockets.filter((r) => r.user === user && r.ws.readyState === 1).at(which)!.ws.terminate();
   return { hub, url, revoked, told, settled, sleep };
+}
+
+/**
+ * A network path between a relay and tavya that can die without a word, as a
+ * VPN switching or a laptop changing Wi-Fi leaves it: `cut()` stops every
+ * connection open now from carrying anything, both ways, but closes none of
+ * them (no FIN, no RST: only a timeout can tell). New connections work.
+ */
+async function silentPath(target: string) {
+  const { hostname, port } = new URL(target);
+  const open = new Set<{ dead: boolean; a: net.Socket; b: net.Socket }>();
+  const server = net.createServer((a) => {
+    const b = net.connect(Number(port), hostname);
+    const link = { dead: false, a, b };
+    open.add(link);
+    a.on('data', (chunk) => { if (!link.dead) b.write(chunk); });
+    b.on('data', (chunk) => { if (!link.dead) a.write(chunk); });
+    const end = () => { if (link.dead) return; open.delete(link); a.destroy(); b.destroy(); };
+    for (const s of [a, b]) { s.on('error', () => {}); s.on('close', end); }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => { for (const { a, b } of open) { a.destroy(); b.destroy(); } open.clear(); server.close(); });
+  return { url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`, cut: () => { for (const link of open) link.dead = true; } };
 }
 
 /** A site that says which address it was reached from. */
@@ -491,5 +523,80 @@ describe('browsing through a person’s computer', () => {
     await until(() => handle.status().active === 1);
     expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.1');
     expect((await notes()).join('\n')).toMatch(/limit of 1 connections/);
+  });
+  // ── staying on (task #1500) ──
+
+  it('a VPN switch: the socket dies without a word, the relay notices within seconds and reconnects, the task keeps its session and hears the address changed', async () => {
+    const store = fakeStore();
+    const network: Record<string, string> = { ada: '138.199.34.132' };
+    const { url, hub, told } = await hubServer(store, { network, dropGraceMs: 30_000 });
+    const path = await silentPath(url);
+    const sitePort = await site();
+    const laptop = relay(path.url, 'ada', { label: 'ThinkPad', heartbeatMs: 100, deadAfterMs: 400 });
+    await until(() => laptop.handle.status().status === 'online');
+    const { port, p } = await proxy(url, 't1', 'always');
+    await until(() => p.status().relay.state === 'online');
+    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
+    // Idle, it stays up: tavya answers its pings.
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(laptop.events.filter((e) => e.type === 'status').map((e) => e.status)).toEqual(['online']);
+
+    // The VPN goes off: the old path is dead (no FIN, no RST), and the laptop is now seen from its home line.
+    network.ada = '203.0.113.20';
+    const cutAt = Date.now();
+    path.cut();
+    await until(() => laptop.events.some((e) => e.type === 'status' && e.status === 'offline'), 3000);
+    expect(laptop.events.find((e) => e.status === 'offline').detail).toMatch(/^Lost the connection to tavya \(no answer for \d+ s\); reconnecting\.$/);
+    await until(() => laptop.events.filter((e) => e.type === 'status' && e.status === 'online').length === 2, 3000);
+    // Noticed after its dead-after (0.4 s here; 20 s for real) and back within the next second or two.
+    expect(Date.now() - cutAt).toBeLessThan(2500);
+    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
+    await until(async () => { await hub.settle(); return told.length === 1; });
+    // Within the grace, no "went offline": one notice that what sites see changed.
+    expect(told).toEqual([{ taskId: 't1', wake: false,
+      text: 'Ada’s computer (“ThinkPad”) reconnected from another network. Its public IP address changed, so sites may treat the session as moved: re-check sign-ins before acting.' }]);
+    expect(JSON.parse(store.kv.get('relay:bound:t1')!)).toMatchObject({ ip: '203.0.113.20' });
+    expect(hub.relayStatus('ada').computers).toHaveLength(1);
+  });
+
+  it('a reconnect from the same network says nothing to the task', async () => {
+    const store = fakeStore();
+    const { url, told, hub } = await hubServer(store, { dropGraceMs: 30_000 });
+    const path = await silentPath(url);
+    const sitePort = await site();
+    const laptop = relay(path.url, 'ada', { heartbeatMs: 100, deadAfterMs: 400 });
+    await until(() => laptop.handle.status().status === 'online');
+    const { port, p } = await proxy(url, 't1', 'always');
+    await until(() => p.status().relay.state === 'online');
+    expect(from(await socksGet(port, SITE, sitePort))).toBe('127.0.0.2');
+    path.cut();
+    await until(() => laptop.events.filter((e) => e.type === 'status' && e.status === 'online').length === 2, 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    await hub.settle();
+    expect(told).toEqual([]);
+  });
+
+  it('its sign-in re-check: an error or no answer keeps the relay; a definite end closes it, saying why', async () => {
+    const store = fakeStore();
+    let answer: () => Promise<'live' | 'revoked'> = async () => { throw new Error('database unavailable'); };
+    const { url, hub } = await hubServer(store, { signIn: () => () => answer(), signInCheckMs: 100 });
+    let renewals = 0;
+    // Told it is signed out, the relay renews its sign-in once; here the renewal is refused too (the grant is gone).
+    const laptop = relay(url, 'ada', { headers: async ({ renew } = {}) => {
+      if (renew) { renewals++; throw Object.assign(new Error('signed out of tavya: This sign-in was revoked'), { refused: true }); }
+      return {};
+    } });
+    await until(() => laptop.handle.status().status === 'online');
+    await hub.recheckRelays();
+    answer = () => new Promise(() => {}); // a re-check that never answers
+    await hub.recheckRelays();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(laptop.handle.status().status).toBe('online');
+    answer = async () => 'revoked';
+    await hub.recheckRelays();
+    await until(() => laptop.handle.status().status === 'refused');
+    expect(laptop.handle.status().detail).toBe('Stopped: this computer’s sign-in to tavya was revoked or signed out elsewhere.');
+    expect(laptop.events.find((e) => e.status === 'refused')).toMatchObject({ reason: 'revoked' });
+    expect(renewals).toBe(1);
   });
 });

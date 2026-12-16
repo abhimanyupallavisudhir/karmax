@@ -3565,7 +3565,9 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
   /** `manage`: the App may add collaborators to the code repository too (it
    * always may on the wiki). `github`: what the creator linked on GitHub. */
   async function setup(options: { acceptable?: boolean; invitedTo?: string; adminInOrganization?: boolean; manage?: boolean;
-    github?: 'linked' | 'none' | 'broken' } = {}) {
+    github?: 'linked' | 'none' | 'broken';
+    /** The creator's other GitHub account, @octo-admin, administers the code repository; no tavya role mirrors it, no wiki. */
+    creatorAdmin?: boolean } = {}) {
     const gh = fakeGithub();
     const visible = new Set<string>([SLUG]);
     const fetcher = (async (url: string, init: RequestInit = {}) => {
@@ -3576,6 +3578,7 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       return gh.fetcher(url, init);
     }) as typeof fetch;
     const accepted: unknown[][] = [];
+    const added: unknown[][] = [];
     const linked = (options.github ?? 'linked') === 'linked';
     const app = {
       status: () => ({ userAuthorized: linked, oauthConfigured: true,
@@ -3584,7 +3587,8 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
           occurredAt: Date.parse('2026-08-17T06:30:00.000Z'), disconnected: true, providerError: 'bad_refresh_token' } } : {}) }),
       activeUserAccountId: () => linked ? 'member-account' : undefined,
       hasLinkedUserAccount: async (userId: string) => userId === 'member' ? options.github !== 'none' : true,
-      listUserAccounts: async (userId: string) => userId === 'member' ? linked ? [{ id: 'member-account', login: 'octo-member', active: true }] : []
+      listUserAccounts: async (userId: string) => userId === 'member' ? linked ? [{ id: 'member-account', login: 'octo-member', active: true },
+        ...(options.creatorAdmin ? [{ id: 'member-admin', login: 'octo-admin', active: false }] : [])] : []
         : userId === 'owner' && options.adminInOrganization ? [{ id: 'owner-account', login: 'srajma', active: true }] : [],
       userAccessToken: async () => {
         if (!linked) throw new Error('GitHub is not connected');
@@ -3593,12 +3597,15 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       installationToken: async () => 'installation-token',
       brokerCredentials: async () => ({ env: {} }),
       repositoryCollaborators: async (repository: { name: string }) => repository.name !== 'project-wiki'
-        ? [{ login: 'srajma', role: 'admin' }, ...(options.manage && visible.has(SLUG) ? [{ login: 'octo-member', role: 'push' }] : [])]
+        ? [{ login: 'srajma', role: 'admin' }, ...(options.creatorAdmin ? [{ login: 'octo-admin', role: 'admin' }] : []),
+          ...((options.manage || options.creatorAdmin) && visible.has(SLUG) ? [{ login: 'octo-member', role: 'push' }] : [])]
         : [...visible].includes(WIKI_SLUG) ? [{ login: 'octo-member', role: 'push' }] : [],
       repositoryInvitations: async () => [],
-      addRepositoryCollaborator: async (repository: { name: string }) => {
+      addRepositoryCollaborator: async (...args: [{ name: string }, string, string]) => {
+        const [repository] = args;
         if (repository.name === 'project-wiki') return { invitationId: 5 };
-        if (!options.manage) throw new Error('GitHub API 403: Resource not accessible by integration');
+        if (!options.manage && !options.creatorAdmin) throw new Error('GitHub API 403: Resource not accessible by integration');
+        added.push(args);
         return { invitationId: 6 };
       },
       acceptRepositoryInvitation: async (...args: unknown[]) => {
@@ -3615,7 +3622,9 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
         return true;
       },
     };
-    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    // No tavya role gives @octo-member the code repository: only its admins can.
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app, ':memory:',
+      options.creatorAdmin ? { authorization: async () => ({ capabilitiesAsync: async () => [] }) } : {});
     (await core.store.claimPersonalOrganization('owner'));
     const project = (await core.store.createProject('Wiki access'));
     (await core.store.setOrganizationMembership(project.organizationId!, 'member', 'member'));
@@ -3639,10 +3648,10 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       return { name, repo, root: repo, branch, base: 'main', target: 'main', localPath: repo, sourceAuthority: 'origin',
         ...(role ? { role } : {}) };
     };
-    const repos = [await checkout('widgets', SLUG), await checkout('project-wiki', WIKI_SLUG, 'project-wiki')];
+    const repos = [await checkout('widgets', SLUG), ...(options.creatorAdmin ? [] : [await checkout('project-wiki', WIKI_SLUG, 'project-wiki')])];
     const handle = { id: task.id, kind: 'worktree', root: repos[0]!.root, workdir: repos[0]!.root, branch, base: 'main',
       repo: repos[0]!.repo, meta: { projectId: project.id }, repos } as any;
-    return { core, gh, visible, accepted, handle, task };
+    return { core, gh, visible, accepted, added, handle, task, organizationId: project.organizationId! };
   }
 
   it('gives the task\'s creator access to the project wiki, then opens its pull request', async () => {
@@ -3729,6 +3738,33 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
     });
     const events = (await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'repository-access.approval-requested');
     expect(events.map((event: any) => event.payload)).toEqual([expect.objectContaining({ slug: SLUG, login: 'octo-member', recipients: ['owner'] })]);
+  });
+
+  it('opens the pull request at once when its Authorizer\'s "Approve all I hold" gives access to a repository they administer', async () => {
+    const { core, gh, visible, accepted, added, handle, task, organizationId } = await setup({ creatorAdmin: true });
+    visible.delete(SLUG);
+    // Its creator is its Authorizer (the default), opted in; their other account administers the repository.
+    await core.store.claimTaskStart(task.id, { authorizer: ['@creator'] }, 'start');
+    await core.store.kvSet(`auto-approve:member:${organizationId}`, 'on');
+    const opened = await core.openPr(handle, 'main', { title: 'Member task' });
+    expect(opened.map((pr: TaskPullRequest) => pr.slug)).toEqual([SLUG]);
+    expect(gh.prs.map((pr) => pr.repo)).toEqual([SLUG]);
+    // Write access for the task's account, no more, accepted as them.
+    expect(added).toEqual([[expect.objectContaining({ name: 'widgets' }), 'octo-member', 'push']]);
+    expect(accepted).toContainEqual(['member', 'member-account', 6]);
+    const types = (await core.store.eventsSince(task.id, 0)).map((event: any) => event.type);
+    expect(types).not.toContain('repository-access.approval-requested');
+    expect((await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'repository-access.approval-resolved')
+      .map((event: any) => event.payload)).toEqual([expect.objectContaining({ action: 'approve', by: 'member', automatic: true })]);
+  });
+
+  it('without the opt-in, the same request waits for a person', async () => {
+    const { core, visible, added, handle, task } = await setup({ creatorAdmin: true, adminInOrganization: true });
+    visible.delete(SLUG);
+    await core.store.claimTaskStart(task.id, { authorizer: ['@creator'] }, 'start');
+    await expect(core.openPr(handle, 'main', { title: 'Member task' })).rejects.toMatchObject({
+      type: 'github-repository-access', message: `GitHub account octo-member can't see ${SLUG}. Asked srajma to give octo-member access; the task continues once they approve.` });
+    expect(added).toEqual([]);
   });
 
   it('withdraws what it asked the admins once the creator can see the repository', async () => {

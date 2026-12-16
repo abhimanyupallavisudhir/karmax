@@ -74,6 +74,15 @@ export function siteNameOf(settings: Record<string, unknown> | undefined): strin
   return siteNameError(settings?.siteName) ? DEFAULT_SITE_NAME : String(settings!.siteName).trim();
 }
 
+/** The wordmark beside the mark, as HTML: tavya's own reads as its address,
+ * "tavya.io", the ".io" a quieter tone (web/styles.css `.wordmark-tld`); an
+ * installation renamed by its admin shows its name. Titles and prose keep the
+ * site name. The console's copy is `wordmarkMarkup()` in web/app.js. */
+export function wordmarkHtml(siteName: string): string {
+  if (siteName === BRAND) return `${BRAND}<span class="wordmark-tld">.io</span>`;
+  return siteName.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
+
 /** Branch namespaces that mark a task branch. New tasks use the first; the
  * rest are earlier names still carried by existing tasks and open PRs. */
 const TASK_BRANCH_NAMESPACES = [BRAND, 'karmax'] as const;

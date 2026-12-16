@@ -80,6 +80,10 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
   await context.route(`${origin}/**`, async (route) => {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     if (!p.startsWith('/api/')) {
+      // The shipped font and the default mark (the gateway serves /brand/ from the chosen icon's directory),
+      // so a screenshot or a measured width is the real one.
+      const binary = p.startsWith('/fonts/') ? path.join(WEB, p) : p.startsWith('/brand/') ? path.join(WEB, 'brand', 'diamond', path.basename(p)) : null;
+      if (binary) return fs.existsSync(binary) ? route.fulfill({ path: binary }) : route.fulfill({ status: 404, body: 'not found' });
       // The public pages fetch their Markdown from files beside the console (docs, comparisons, About, the changelog).
       const doc = /^\/(?:(?:docs|compare)\/)?[a-z-]+\.md$/.test(p) && fs.existsSync(path.join(WEB, p)) ? p.slice(1) : null;
       const file = doc || (ASSETS.has(p) ? p.slice(1) : 'index.html');

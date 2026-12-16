@@ -18,15 +18,18 @@
  * over is told, after a grace that rides out a reconnect, to the agents that
  * used it or wait on it; when it comes back, the asks to turn it on tick
  * themselves and wake their tasks. Authorization is re-read from the store on
- * every connect and every 30 s.
+ * every connect and every 30 s: for a relay, whether the sign-in it connected
+ * with (its app grant or console session) still holds, never the one-hour
+ * access token it presented, and a re-check that fails keeps it (§ Sign-in).
  */
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
 import type { Store } from '../store/db.js';
 import type { TokenAuthority } from '../platform/tokens.js';
-import { chooseRelay, pickComputer, relayBackText, relayDropText, relayStatusText, relaySwitchText, type RelayBinding, type RelayCandidate,
-  sameNetwork, type RelayComputer, type RelayDropCause, type RelayState } from '../domain/browsing-relay.js';
+import { chooseRelay, pickComputer, relayBackText, relayDropText, relayNetworkChangedText, relaySignInEndedText, relayStatusText, relaySwitchText,
+  type RelayBinding, type RelayCandidate, sameNetwork, type RelayComputer, type RelayDropCause, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
+import { withTimeout } from '../util/timeout.js';
 import { flushRelayLog, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests, relaySettings, saveRelayBinding,
   saveRelayDrop, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
 
@@ -52,8 +55,10 @@ interface RelayConn {
   terminated?: boolean;
   /** Closed by the hub (replaced by the same machine's newer one): not a drop. */
   retired?: boolean;
-  /** Whether the sign-in it connected with still holds (revoked, signed out everywhere, account closed). */
-  stillValid?: () => Promise<boolean>;
+  /** Whether the sign-in it connected with still holds: `live`, or why it ended; a rejection means "could not tell". */
+  signIn?: () => Promise<RelaySignInState>;
+  /** A re-check of its sign-in is under way (one at a time, however slow). */
+  checking?: boolean;
 }
 
 interface TaskStatus { state: RelayState; owner?: string; message: string; label?: string; ownerName?: string; others: Array<{ userId: string; name: string }> }
@@ -94,6 +99,8 @@ export const RELAY_DROP_GRACE_MS = 90_000;
 export const RELAY_IN_USE_MS = 24 * 3_600_000;
 /** A binding's last use is written at most this often. */
 const USED_EVERY_MS = 5 * 60_000;
+/** A sign-in re-check that has not answered by then keeps the relay (asked again at the next one). */
+const SIGN_IN_CHECK_MS = 10_000;
 
 type HubStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'getTask' | 'getProject' | 'taskPersonUserId'
   | 'userDisplayName' | 'hasOrganizationMembershipAsync' | 'getOrganization'>;
@@ -113,7 +120,7 @@ export class RelayHub {
   private closing = false;
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
-    pingMs?: number; recheckMs?: number; dropGraceMs?: number }) {
+    pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number }) {
     const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? 25_000);
     const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
@@ -136,10 +143,13 @@ export class RelayHub {
 
   // ── the person's relay ──
 
-  /** `address`: where it connects from (the gateway's view of its public IP). */
-  acceptRelay(ws: WebSocket, userId: string, stillValid?: () => Promise<boolean>, address = ''): void {
+  /**
+   * `signIn`: whether the sign-in it was admitted with still holds (re-asked every 30 s);
+   * `address`: where it connects from (the gateway's view of its public IP).
+   */
+  acceptRelay(ws: WebSocket, userId: string, signIn?: () => Promise<RelaySignInState>, address = ''): void {
     const conn: RelayConn = { id: '', userId, ws, label: 'A computer', version: '', service: false, ip: address, caps: normalizeCaps(), lan: 0,
-      since: this.now(), streams: new Map(), nextId: 1, alive: true, ...(stillValid ? { stillValid } : {}) };
+      since: this.now(), streams: new Map(), nextId: 1, alive: true, ...(signIn ? { signIn } : {}) };
     let hello = false;
     ws.on('pong', () => { conn.alive = true; });
     ws.on('message', (data, isBinary) => {
@@ -158,6 +168,9 @@ export class RelayHub {
           conn.lan = Number(message.lan) || 0;
           conn.since = this.now();
           this.arrived(conn);
+        } else if (message.type === 'ping') {
+          // The relay's own heartbeat: it cannot see WebSocket pings, so after a network switch it would wait out TCP's minutes.
+          this.sendControl(ws, { type: 'pong' });
         }
         return;
       }
@@ -207,12 +220,14 @@ export class RelayHub {
     }
     mine.set(conn.id, conn);
     void this.deps.store.userDisplayName(conn.userId).then((owner) => {
-      this.sendControl(conn.ws, { type: 'welcome', owner: owner ?? undefined });
+      // `heartbeat`: it answers the relay's pings (so the relay may treat silence as a dead connection).
+      this.sendControl(conn.ws, { type: 'welcome', owner: owner ?? undefined, heartbeat: true });
     });
     void this.queue(async () => {
       // The same machine under a new process: its tasks stay with it, unnoticed (same name, same network).
       for (const old of previous.filter((o) => o.id !== conn.id)) await this.rebindAll(old, conn);
-      await this.returned(conn, wasOnline);
+      const told = await this.returned(conn, wasOnline);
+      await this.moved(conn, told);
     });
     void this.recheckAll();
   }
@@ -333,15 +348,36 @@ export class RelayHub {
     await saveRelayDrop(store, owner, { ...drop, tasks: told });
   }
 
-  /** A relay came online: asks to turn it on tick themselves and wake their tasks; agents told of its drop hear it is back. */
-  private async returned(conn: RelayConn, wasOnline: boolean) {
+  /**
+   * The same relay back from another network (a VPN switched on or off, another
+   * Wi-Fi) before anyone heard of a drop: what sites see changed, so the tasks it
+   * carries are told (once; `told` already heard it with their "online again").
+   */
+  private async moved(conn: RelayConn, told: Set<string>) {
+    const store = this.deps.store;
+    const since = this.now() - RELAY_IN_USE_MS;
+    let ownerName: string | undefined;
+    for (const { taskId, binding } of await relayBindings(store, conn.userId)) {
+      if (binding.relay !== conn.id || sameNetwork(binding.ip, conn.ip)) continue;
+      const next: RelayBinding = { ...binding, ip: conn.ip, label: conn.label };
+      await saveRelayBinding(store, taskId, next);
+      for (const task of this.tasks) if (task.taskId === taskId) task.binding = next;
+      if (told.has(taskId) || binding.used < since || await this.ended(taskId)) continue;
+      ownerName ??= (await store.userDisplayName(conn.userId)) ?? undefined;
+      await this.tell(taskId, relayNetworkChangedText({ ...(ownerName ? { ownerName } : {}), label: conn.label }), false);
+    }
+  }
+
+  /** A relay came online: asks to turn it on tick themselves and wake their tasks; agents told of its drop hear it is back (the tasks told). */
+  private async returned(conn: RelayConn, wasOnline: boolean): Promise<Set<string>> {
     const store = this.deps.store;
     clearTimeout(this.dropTimers.get(conn.userId));
     this.dropTimers.delete(conn.userId);
     const settled = await settleOnlineAsks(store, conn.userId, this.now());
     const drop = wasOnline ? undefined : await relayDrop(store, conn.userId);
     if (drop) await saveRelayDrop(store, conn.userId, undefined);
-    if (!settled.length && !drop) return;
+    const told = new Set<string>();
+    if (!settled.length && !drop) return told;
     const ownerName = (await store.userDisplayName(conn.userId)) ?? undefined;
     const computers = this.computers(conn.userId);
     const back = async (taskId: string, waited: boolean) => {
@@ -351,6 +387,7 @@ export class RelayHub {
       const text = relayBackText({ ...(ownerName ? { ownerName } : {}), ...(next?.label ? { label: next.label } : {}),
         ipChanged: !!bound && !!next && !sameNetwork(next.ip, bound.ip), waited });
       await this.tell(taskId, text, waited);
+      told.add(taskId);
     };
     const waiting = new Set<string>();
     for (const request of settled) {
@@ -360,6 +397,7 @@ export class RelayHub {
       await back(request.taskId, true);
     }
     for (const taskId of drop?.tasks ?? []) if (!waiting.has(taskId) && !await this.ended(taskId)) await back(taskId, false);
+    return told;
   }
 
   // ── the task's computer ──
@@ -510,16 +548,28 @@ export class RelayHub {
     }
   }
 
-  /** Re-read who serves every connected task (a relay came or went, a setting or approval changed). */
-  /** Relays whose sign-in no longer holds are told so and closed (4401: sign in again). */
+  /**
+   * Relays whose sign-in definitely ended (revoked, signed out, account closed) are
+   * told why and closed (4401). A re-check that fails or does not answer keeps the
+   * relay: a database blip must never sign anyone out.
+   */
   async recheckRelays(): Promise<void> {
     await Promise.all([...this.relays.values()].flatMap((mine) => [...mine.values()]).map(async (conn) => {
-      if (!conn.stillValid || await conn.stillValid().catch(() => true)) return;
-      this.sendControl(conn.ws, { type: 'refused', message: 'Your sign-in ended. Sign in to tavya again.' });
+      if (!conn.signIn || conn.checking) return;
+      conn.checking = true;
+      let state: RelaySignInState;
+      try { state = await withTimeout(conn.signIn(), this.deps.signInCheckMs ?? SIGN_IN_CHECK_MS); }
+      catch (error) {
+        console.warn(`[relay] could not re-check the sign-in of ${conn.userId}’s relay (kept): ${(error as Error)?.message ?? error}`);
+        return;
+      } finally { conn.checking = false; }
+      if (state === 'live' || conn.ws.readyState !== 1) return;
+      this.sendControl(conn.ws, { type: 'refused', reason: state, message: relaySignInEndedText(state) });
       try { conn.ws.close(4401, 'signed out'); } catch { /* closed */ }
     }));
   }
 
+  /** Re-read who serves every connected task (a relay came or went, a setting or approval changed). */
   async recheckAll(taskId?: string): Promise<void> {
     await Promise.all([...this.tasks].filter((conn) => !taskId || conn.taskId === taskId).map((conn) => this.recheck(conn).catch(() => undefined)));
   }
