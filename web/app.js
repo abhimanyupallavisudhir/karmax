@@ -21991,6 +21991,11 @@ function statusFromHtml(item) {
 function statusWaitsOnHtml(v, item) {
   const ref = item.waitsOn;
   if (!ref) return '';
+  // Another project's task (stored by id): the server names it as the card reads it (`site#12`).
+  if (item.waitsOnLink?.label) {
+    const label = esc(item.waitsOnLink.label);
+    return `<span class="status-waits">Waits on ${item.waitsOnLink.path ? `<a data-spa href="${esc(item.waitsOnLink.path)}">${label}</a>` : label}</span>`;
+  }
   const num = /^#(\d+)$/.exec(ref)?.[1];
   const task = num ? (S.tasks || []).find((t) => String(t.num) === num && t.projectId === taskRecord(v.taskId)?.projectId) : ref.startsWith('task_') ? taskRecord(ref) || { id: ref } : null;
   if (num || task) {
@@ -22005,7 +22010,7 @@ function statusWaitsOnHtml(v, item) {
 // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
 function statusByTaskHtml(item) {
   if (!item.task || item.section !== 'work') return '';
-  const label = item.taskLink?.num != null ? `#${item.taskLink.num}` : 'task';
+  const label = item.taskLink?.label || (item.taskLink?.num != null ? `#${item.taskLink.num}` : 'task');
   const tip = 'The task doing this: when it ends, this item is closed';
   return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
@@ -22384,7 +22389,7 @@ function statusTabItemHtml(v, item, state) {
       <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);

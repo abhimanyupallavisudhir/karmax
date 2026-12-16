@@ -27,7 +27,7 @@ import { BRAND } from '../domain/brand.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
-import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
+import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
@@ -208,7 +208,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'queue_task',
     description: QUEUE_TASK_DESCRIPTION,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'respond_to_sub_task',
@@ -801,7 +801,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Usually your own task.' },
+        task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
         trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
       },
       required: ['task_id', 'trigger'],
@@ -810,7 +810,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'remove_follow_up_trigger',
     description: 'Remove one follow-up trigger, by the id add_follow_up_trigger returned.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
   },
   {
     name: 'update_status',
@@ -818,7 +818,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Usually your own task.' },
+        task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
         now: { type: 'string', description: 'The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.' },
         items: { type: 'array', items: { type: 'object', properties: {
           id: { type: 'string', description: 'Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).' },
@@ -879,7 +879,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'get_task',
     description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths, e.g. [\"stage\", \"status\", \"waitingFor\", \"subTasks\"]; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
   },
   {
     name: 'list_tasks',
@@ -912,7 +912,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'A name in `add` that does not exist is created (a slash path builds the hierarchy); a `remove` name that is not present is ignored.',
     parameters: {
       type: 'object',
-      properties: { task_id: { type: 'string' }, add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } },
+      properties: { task_id: { type: 'string', description: TASK_REF }, add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } },
       required: ['task_id'],
     },
   },
@@ -921,7 +921,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: 'Set a task\'s priority. Higher priority gets model quota first, and quota is kept back for it; a task\'s sub-tasks share its priority. Unset counts as medium. Never sent to any agent.',
     parameters: {
       type: 'object',
-      properties: { task_id: { type: 'string' }, priority: { type: 'string', enum: [...PRIORITY_NAMES] } },
+      properties: { task_id: { type: 'string', description: TASK_REF }, priority: { type: 'string', enum: [...PRIORITY_NAMES] } },
       required: ['task_id', 'priority'],
     },
   },
@@ -931,7 +931,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF },
         signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp', 'repairCi'] },
         otherAttempts: { type: 'string', enum: ['keep', 'cancel'] },
         saveOtherAttemptsDefault: { type: 'boolean', description: 'Save the choice for this project; requires project:settings:write.' },
@@ -944,12 +944,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'stop_agent',
     description: 'Stop one agent of a task, like Ctrl+C: its turn ends now — working, or waiting for a credential, capacity or people — or, if queued, it does not run. The task goes on. `agent` is its key: do, responder, confirm, confirm-<n> or agent-<n> (list_agents).',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, agent: { type: 'string' } }, required: ['task_id', 'agent'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, agent: { type: 'string' } }, required: ['task_id', 'agent'] },
   },
   {
     name: 'reorder_queue',
     description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).',
-    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'propose_workflow_edit',
@@ -1054,12 +1054,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_agents',
     description: 'Discover the agent roles/sessions attached to a task.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'get_conversation',
     description: 'Read one attached agent conversation (do, merge, resolve, or confirm).',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, role: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' } }, required: ['task_id'] },
   },
   {
     name: 'fork_agent',
@@ -1067,7 +1067,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
+        task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
         message: { type: 'string', description: 'Its first message; required unless at names someone else\'s message or draft is true.' },
         at: { type: 'string', description: 'Id of the message to fork at.' }, draft: { type: 'boolean' },
         attempt: { type: 'boolean', description: 'A new attempt of task_id rather than a new task.' },
@@ -1080,8 +1080,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'message_agent',
-    description: 'Message another task\'s agent — any task of your project (find_task resolves a #number). It reads it as from your task ("Task #N"): at once if working, else it wakes.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
+    description: 'Message another task\'s agent — any task you may read: name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
   },
   {
     name: 'request_agent_action',
@@ -1089,7 +1089,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' },
         action: { type: 'string', enum: ['publish_branch'] }, message: { type: 'string' },
       },
       required: ['task_id', 'action'],
@@ -1168,7 +1168,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         to: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32 },
         note: { type: 'string', minLength: 1, maxLength: 4_000 },
-        task_id: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF },
       },
       required: ['to', 'note'],
     },
@@ -1273,7 +1273,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_events',
     description: `Read durable ${BRAND} events for a task after an optional sequence number.`,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, since: { type: 'number' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, since: { type: 'number' } }, required: ['task_id'] },
   },
   {
     name: 'attention_report',

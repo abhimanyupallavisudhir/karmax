@@ -127,7 +127,8 @@ function readAttachments(raw: unknown): StatusAttachment[] | null {
 const sameAttachments = (a: StatusAttachment[] | undefined, b: StatusAttachment[] | undefined) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
 
 /** Where the console links the task that does an item: its number and page. */
-export type TodoTaskLinker = (taskId: string) => Promise<{ num?: number; path?: string } | undefined>;
+/** The task doing an item, as the card's task (`cardTaskId`) names it: its number, its address, and `label` (`#12`, or `site#12` in another project). */
+export type TodoTaskLinker = (taskId: string, cardTaskId: string) => Promise<{ num?: number; path?: string; label?: string } | undefined>;
 
 export class TaskTodos {
   constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker) {}
@@ -145,15 +146,17 @@ export class TaskTodos {
     return undefined;
   }
 
-  private async view(item: TodoItem, caller?: TodoCaller, read?: { marks?: Map<string, SeenMark>; messages?: TodoTaskView['messages'] }): Promise<TodoItemView> {
+  private async view(cardTaskId: string, item: TodoItem, caller?: TodoCaller, read?: { marks?: Map<string, SeenMark>; messages?: TodoTaskView['messages'] }): Promise<TodoItemView> {
     const { id, title, body, section, owner, status, group, note, waitsOn, task, attachments, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
     const createdByLabel = await this.label(createdBy);
     const doneByLabel = await this.label(doneBy);
     const seen = seenState(item, read?.marks?.get(id), this.now());
     const from = read?.messages ? sourceMessage(sourceAt, read.messages) : undefined;
-    const taskLink = task && this.linkTask ? await this.linkTask(task).catch(() => undefined) : undefined;
+    const taskLink = task && this.linkTask ? await this.linkTask(task, cardTaskId).catch(() => undefined) : undefined;
+    // A task it waits on, named by id (another project's): how the card names it.
+    const waitsOnLink = waitsOn?.startsWith('task_') && this.linkTask ? await this.linkTask(waitsOn, cardTaskId).catch(() => undefined) : undefined;
     return { id, title, ...(body ? { body } : {}), section, owner, ...(status ? { status } : {}), ...(group ? { group } : {}), ...(note ? { note } : {}),
-      ...(waitsOn ? { waitsOn } : {}), ...(task ? { task } : {}), ...(taskLink ? { taskLink } : {}), ...(attachments?.length ? { attachments } : {}),
+      ...(waitsOn ? { waitsOn } : {}), ...(waitsOnLink ? { waitsOnLink } : {}), ...(task ? { task } : {}), ...(taskLink ? { taskLink } : {}), ...(attachments?.length ? { attachments } : {}),
       ...(position != null ? { position } : {}), done,
       ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt, changedAt,
       ...(sourceAt != null ? { sourceAt } : {}), ...(seenAllAt != null ? { seenAllAt } : {}),
@@ -179,7 +182,7 @@ export class TaskTodos {
     const rows = sortTodos(await this.store.todoRows(taskId));
     // Seen is per person: a reader who is one reads their own marks (wiki features/task-status § Seen).
     const marks = caller?.userId ? await this.store.statusSeenMarks(taskId, caller.userId).catch(() => new Map<string, SeenMark>()) : undefined;
-    const items = await Promise.all(rows.map((row) => this.view(row, caller, { ...(marks ? { marks } : {}), ...(view?.messages ? { messages: view.messages } : {}) })));
+    const items = await Promise.all(rows.map((row) => this.view(taskId, row, caller, { ...(marks ? { marks } : {}), ...(view?.messages ? { messages: view.messages } : {}) })));
     let reviewsForYou: string[] = [];
     if (caller?.userId && view) {
       const children = view.subTaskSummaries ?? [];
@@ -212,7 +215,7 @@ export class TaskTodos {
   async item(taskId: string, id: string, caller?: TodoCaller): Promise<TodoItemView> {
     const row = (await this.store.todoRows(taskId)).find((candidate) => candidate.id === id);
     if (!row) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
-    return this.view(row, caller);
+    return this.view(taskId, row, caller);
   }
 
   /** The agent's "Now" line, if it set one. */
@@ -293,7 +296,7 @@ export class TaskTodos {
       if (!caller.userId) throw new ValidationError('only a person puts an item away: it is put away for them alone');
       if (!seeable(current)) throw new ValidationError(`"${current.title}" is not finished yet: only done (or dropped) work is put away`);
       await this.store.setStatusSeen(taskId, caller.userId, [id], { at: this.now(), putAway: true });
-      return { shared: false, item: await this.view(current, caller, { marks: await this.store.statusSeenMarks(taskId, caller.userId) }) };
+      return { shared: false, item: await this.view(taskId, current, caller, { marks: await this.store.statusSeenMarks(taskId, caller.userId) }) };
     }
     const now = this.now();
     let changed = false;
@@ -309,7 +312,7 @@ export class TaskTodos {
       return next;
     });
     if (changed && row) await this.audit(caller, projectId, 'todo.dismissed', taskId, row);
-    return { shared: true, item: await this.view(row ?? current, caller) };
+    return { shared: true, item: await this.view(taskId, row ?? current, caller) };
   }
 
   /** What the task waits on from people, as it is now (read-only items). */
@@ -360,7 +363,7 @@ export class TaskTodos {
     });
     await this.store.appendAudit({ principalId: caller.principal, action: 'todo.reordered', scopeKey: `project:${projectId}`,
       detail: { taskId, order: ids, by: caller.actor } });
-    return Promise.all(sortTodos(rows).map((row) => this.view(row, caller)));
+    return Promise.all(sortTodos(rows).map((row) => this.view(taskId, row, caller)));
   }
 
   /** What an add or update says, read and checked (the same rules either way). */
@@ -381,7 +384,7 @@ export class TaskTodos {
     // Evidence on the card is the task's own agents' (§ Attachments): people write in the conversation.
     if (change.attachments !== undefined && caller.actor !== OWN_AGENT)
       throw new CapabilityError('only the task\'s own agents attach to its Status items');
-    if (change.task?.startsWith('#')) throw new ValidationError(`task ${change.task}: name the task by its id (the API resolves a number)`);
+    if (change.task && !change.task.startsWith('task_')) throw new ValidationError(`task ${change.task}: name the task by its id (the API resolves a number)`);
     if (input.done !== undefined) {
       if (typeof input.done !== 'boolean') throw new ValidationError('done must be true or false');
       change.done = input.done;
@@ -474,7 +477,7 @@ export class TaskTodos {
       return fresh;
     });
     if (!unchanged) await this.audit(caller, projectId, created ? 'todo.added' : 'todo.updated', taskId, row!);
-    return { item: await this.view(row!, caller), created, ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
+    return { item: await this.view(taskId, row!, caller), created, ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
   }
 
   /** Change an item: its status or tick (anyone who may message the task),
@@ -500,7 +503,7 @@ export class TaskTodos {
     });
     if (!unchanged) await this.audit(caller, projectId, todoClosed(row!) && !todoClosed(previous!) && row!.done ? 'todo.ticked'
       : !row!.done && previous!.done ? 'todo.unticked' : 'todo.updated', taskId, row!);
-    return { item: await this.view(row!, caller), ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
+    return { item: await this.view(taskId, row!, caller), ...(lastYouTicked(caller, before, previous, row) ? { lastYouTicked: true } : {}) };
   }
 
   /** Delete an item: only whoever made it. */

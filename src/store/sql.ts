@@ -48,6 +48,22 @@ const retryable = (error: unknown) => ['40P01', '40001'].includes(String((error 
  * transaction again (in-process queue plus one advisory key across processes),
  * in case production finds an invariant the per-entity locks missed. */
 const GLOBAL_LOCK_KEY = 1262572115;
+
+/**
+ * What a NUL (U+0000) in a bound string is stored as: U+2400 (␀), visible where
+ * it was. PostgreSQL's text refuses NUL outright ("invalid byte sequence for
+ * encoding UTF8: 0x00" — a shell step's output that held one failed every
+ * history read of its task and of each fork of it), and SQLite cuts text at it.
+ * Every statement of both backends binds through `bound`, so no write stores
+ * one raw and none fails or loses the rest of the text over one. Text inside
+ * JSON is unaffected: JSON.stringify writes NUL as the escape `\u0000`.
+ */
+export const NUL_STANDIN = '\u2400';
+const withoutNul = (value: unknown): unknown => typeof value === 'string' ? (value.includes('\u0000') ? value.replaceAll('\u0000', NUL_STANDIN) : value)
+  : Array.isArray(value) ? value.map(withoutNul) : value;
+export function bound<T>(params: T[]): T[] {
+  return params.some((value) => typeof value === 'string' ? value.includes('\u0000') : Array.isArray(value)) ? params.map(withoutNul) as T[] : params;
+}
 export const globalStoreLock = (): boolean => /^(?:1|true|on)$/i.test(process.env.KARMAX_STORE_GLOBAL_LOCK ?? '');
 class AsyncDatabase implements SqlDatabase {
   readonly dialect: 'sqlite' | 'postgres';
@@ -90,7 +106,8 @@ class AsyncDatabase implements SqlDatabase {
     if (this.postgres || scope) return operation();
     return this.enqueue(operation);
   }
-  async result(sql: string, params: unknown[]) {
+  async result(sql: string, raw: unknown[]) {
+    const params = bound(raw);
     return this.access(async () => {
       if (this.postgres) {
         const result = await this.postgres.result(sql, params);
@@ -103,13 +120,14 @@ class AsyncDatabase implements SqlDatabase {
   }
   prepare(sql: string): SqlStatement {
     return {
-      run: (...params) => this.access(async () => {
+      run: (...raw) => this.access(async () => {
+        const params = bound(raw);
         if (!this.postgres) return this.native!.prepare(sql).run(...params);
         const result = await this.postgres.result(sql, params);
         return { changes: result.rowCount ?? 0, lastInsertRowid: Number(result.rows[0]?.seq ?? 0) };
       }),
-      get: (...params) => this.access(async () => this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params)),
-      all: (...params) => this.access(async () => this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params)),
+      get: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params); }),
+      all: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params); }),
     };
   }
   async exec(sql: string): Promise<void> {

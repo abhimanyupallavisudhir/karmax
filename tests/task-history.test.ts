@@ -183,6 +183,32 @@ describe.each(storeBackends)('task history index ($name)', ({ name, open }) => {
     await store.close();
   });
 
+  // pramana-style #230: a shell step whose output held a NUL byte. PostgreSQL's
+  // text refuses U+0000 ("invalid byte sequence for encoding UTF8: 0x00"), so
+  // indexing it failed every read and search of the task, and of each fork of it.
+  it('reads and searches a task whose message or step holds a NUL byte, keeping it visible as ␀', async () => {
+    const store = await open();
+    const f = await fixture(store);
+    const t = await f.task();
+    await f.say(t.id, [{ id: 'm0', role: 'user', text: 'Read the binary\u0000header file.', ts: T }]);
+    const nul = await f.step(t.id, T + 1_000, 'cmd-1', { title: 'xxd header.bin', detail: 'magic\u0000\u0000 okapi' });
+    await f.step(t.id, T + 2_000, 'cmd-2', { title: 'echo done', detail: 'done' });
+    expect(await indexTaskHistory(store, t.id, none)).toMatchObject({ steps: 2, messages: 1 });
+    const read = await readTaskHistory(store, [{ taskId: t.id }], { last: 10 });
+    expect(read.entries.map((e) => e.text)).toEqual(['Read the binary\u2400header file.', 'xxd header.bin\nmagic\u2400\u2400 okapi', 'echo done\ndone']);
+    expect(read.entries.some((e) => e.text.includes('\u0000'))).toBe(false);
+    const { hits } = await searchTaskHistory(store, [{ taskId: t.id }], 'okapi');
+    expect(hits.map((hit) => hit.ref)).toEqual([`e:${nul}`]);
+    expect(hits[0]!.snippet).not.toContain('\u0000');
+    // Read around the entry, and whole by its ref.
+    expect((await readTaskHistory(store, [{ taskId: t.id }], { around: { taskId: t.id, ref: `e:${nul}` }, before: 1, after: 1 })).entries).toHaveLength(3);
+    // A later entry still indexes: the NUL stopped nothing after it.
+    await f.step(t.id, T + 3_000, 'cmd-3', { title: 'ls', detail: 'zebra\u0000' });
+    expect(await indexTaskHistory(store, t.id, none)).toMatchObject({ steps: 1 });
+    expect((await searchTaskHistory(store, [{ taskId: t.id }], 'zebra')).total).toBe(1);
+    await store.close();
+  });
+
   it('forgets a step whose events aged out, and keeps the rest', async () => {
     const store = await open();
     const f = await fixture(store);

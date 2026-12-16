@@ -1,5 +1,6 @@
 import type { Store } from '../store/db.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
+import { taskSenderLabel } from '../platform/task-ref.js';
 
 const SETTLED = ['done', 'cancelled', 'failed'];
 
@@ -60,10 +61,12 @@ export function makeChildActivities(store: Store) {
       const blocked = !!handoff && view?.status === 'blocked';
       const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed', ...(blocked ? [] : ['blocked'])].includes(view.status ?? '')
         && !view.state?.lifecycleReplacement;
-      const name = (record: typeof task, id: string) => `Task #${record?.num ?? id}`;
+      // Each named as the other reads it: `Task site#12` across projects (src/platform/task-ref.ts).
+      const name = async (record: typeof task, id: string, reader: typeof task) =>
+        record ? taskSenderLabel(store, record, reader?.projectId) : `Task ${id}`;
       const delivered = !handoff?.askId || !live || blocked || view?.agentTurn ? undefined
         : !!(await store.taskSnapshotAsync(reviewerTaskId))?.messages?.some((message) => message.id === handoff.askId);
-      return { live, reviewer: name(reviewer, reviewerTaskId), task: name(task, taskId),
+      return { live, reviewer: await name(reviewer, reviewerTaskId, task), task: await name(task, taskId, reviewer),
         ...(live && blocked ? { blocked: true } : {}), ...(delivered !== undefined ? { delivered } : {}) };
     },
     /** The agent above a top-level task that is not a person: the task whose
@@ -84,7 +87,8 @@ export function makeChildActivities(store: Store) {
       // Its main agent is asked: the one that works on and answers for that task
       // (a token names its agent's role, not which called-in agent it was).
       return { taskId: source.id, role: 'do', live,
-        creator: `Task #${source.num ?? source.id}`, task: `Task #${task?.num ?? taskId}` };
+        creator: await taskSenderLabel(store, source, task?.projectId),
+        task: task ? await taskSenderLabel(store, task, source.projectId) : `Task ${taskId}` };
     },
     /** Which of these children's durable views have settled, and at what stage. */
     async settledChildTasks(parentTaskId: string, childTaskIds: string[]) {
