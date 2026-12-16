@@ -1,6 +1,10 @@
 // The popup: who is signed in, which agents are here (their tab groups), one
 // Stop, this site's permission, the sites list and the activity log.
+import { approxSite, hostOf, refusedSignIn } from './lib/policy.js';
+
 const $ = (id) => document.getElementById(id);
+let sitesList;
+const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json()).catch(() => ({}));
 const ask = async (message) => {
   const answer = await chrome.runtime.sendMessage(message);
   if (answer?.error) throw new Error(answer.error);
@@ -51,6 +55,7 @@ async function render() {
     $('here-access').value = here.access === 'allowed' ? 'allowed' : 'blocked';
     if (here.access === 'ask') $('here-access').value = '';
     $('here-access').dataset.site = here.site;
+    $('here-access').dataset.sensitive = here.category ? '1' : '';
     $('here-hint').textContent = here.category && here.access === 'ask' ? `${here.label} site: agents ask you first.` : '';
   }
 
@@ -142,8 +147,15 @@ $('give-open').onclick = async () => {
   $('give-done').textContent = '';
   $('give-done').className = 'give-done';
   givingTab = await currentTab();
+  // Google's sign-in is never given: say why, before anything is asked or copied (the server refuses it too).
+  const refused = refusedSignIn(await sensitiveSites(), hostOf(givingTab?.url ?? ''));
+  if (refused) return showRefused(hostOf(givingTab.url), refused);
   try { options = await ask({ type: 'handover-options', url: givingTab?.url }); }
   catch (error) { return showError(error); }
+  if (options.risk?.refused) return showRefused(options.site, options.risk.reason);
+  $('give-refused').hidden = true;
+  $('give-fields').hidden = false;
+  $('give-go').hidden = false;
   $('give-site').textContent = options.site;
   const select = $('give-task');
   select.replaceChildren();
@@ -162,6 +174,26 @@ $('give-open').onclick = async () => {
   $('give').hidden = false;
   $('give-open').hidden = true;
   select.focus();
+};
+
+/** A site whose sign-in cannot be given: one line why, and the way that works (agents in this browser). */
+function showRefused(site, reason) {
+  $('give-site').textContent = site;
+  $('give-refused-text').textContent = reason;
+  $('give-refused').hidden = false;
+  $('give-fields').hidden = true;
+  $('give-go').hidden = true;
+  // The site, not a sign-in page under it (accounts.google.com is still asked about on its own).
+  const here = $('here-access').dataset;
+  $('give-use-here').dataset.site = here.site && !here.sensitive ? here.site : approxSite(site);
+  $('give').hidden = false;
+  $('give-open').hidden = true;
+  $('give-use-here').focus();
+}
+
+$('give-use-here').onclick = async () => {
+  await save($('give-use-here').dataset.site, { access: 'allowed' });
+  $('give').hidden = true;
 };
 
 $('give-cancel').onclick = () => { $('give').hidden = true; void render(); };

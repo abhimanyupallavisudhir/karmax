@@ -50,7 +50,7 @@ const COMMAND_MS = 75_000;
 
 export interface BrowserSettings {
   sharing: PersonalSharing;
-  /** Sites nobody decided on: ask first, or allow (sensitive sites stay blocked either way). */
+  /** Sites nobody decided on: ask first, or allow (sensitive sites ask either way, until allowed per site). */
   otherSites: 'ask' | 'allow';
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */

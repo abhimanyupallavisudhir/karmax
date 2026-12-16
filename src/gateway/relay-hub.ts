@@ -51,6 +51,10 @@ interface RelayConn {
   streams: Map<number, Pair>;
   nextId: number;
   alive: boolean;
+  /** When it last answered tavya's ping (or connected): the close log says how long before it closed. */
+  lastPong: number;
+  /** Why tavya itself ended it, for the close log (heartbeat, replaced, sign-in ended, turned off, restarting, reconnected). */
+  endedBy?: string;
   /** Ended by the heartbeat: it stopped answering. */
   terminated?: boolean;
   /** Closed by the hub (replaced by the same machine's newer one): not a drop. */
@@ -107,6 +111,25 @@ type HubStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'getT
 
 const ENDED = new Set(['done', 'cancelled', 'failed']);
 
+/**
+ * One line per relay socket that closes, so a drop can be explained after the
+ * fact (the owner's relay of 2026-12-16 could not be: nothing was logged).
+ * Who ended it — tavya (and why) or the relay's side (a close it sent, or a
+ * connection that just ended: 1006) — the close code, how long since it last
+ * answered a ping, and how long it was up. Ids only: no addresses, no computer
+ * names, no sites.
+ */
+export function relayCloseLine(conn: Pick<RelayConn, 'id' | 'userId' | 'version' | 'since' | 'lastPong' | 'endedBy'>, code: number, reason: string, now: number): string {
+  const by = conn.endedBy ? `tavya (${conn.endedBy})`
+    : code === 1006 ? 'the connection (ended without a close: network, sleep or a proxy)'
+    : code === 1000 && reason === 'stopped' ? 'the relay (turned off)'
+    : code === 1000 && reason === 'reconnect' ? 'the relay (reconnecting)'
+    : code === 1001 ? 'the relay (going away)'
+    : `the relay${reason ? ` (${reason.replace(/[^\w .:'’-]/g, '').slice(0, 60)})` : ''}`;
+  return `[relay] closed: user ${conn.userId} relay ${conn.id || '-'}${conn.version ? ` (${conn.version})` : ''} code ${code} by ${by}; `
+    + `${Math.max(0, now - conn.lastPong)} ms since its last pong, up ${Math.round(Math.max(0, now - conn.since) / 1000)} s`;
+}
+
 export class RelayHub {
   /** Each person's online computers: userId → relay id → connection. */
   private relays = new Map<string, Map<string, RelayConn>>();
@@ -149,9 +172,9 @@ export class RelayHub {
    */
   acceptRelay(ws: WebSocket, userId: string, signIn?: () => Promise<RelaySignInState>, address = ''): void {
     const conn: RelayConn = { id: '', userId, ws, label: 'A computer', version: '', service: false, ip: address, caps: normalizeCaps(), lan: 0,
-      since: this.now(), streams: new Map(), nextId: 1, alive: true, ...(signIn ? { signIn } : {}) };
+      since: this.now(), streams: new Map(), nextId: 1, alive: true, lastPong: this.now(), ...(signIn ? { signIn } : {}) };
     let hello = false;
-    ws.on('pong', () => { conn.alive = true; });
+    ws.on('pong', () => { conn.alive = true; conn.lastPong = this.now(); });
     ws.on('message', (data, isBinary) => {
       if (!isBinary) return;
       let frame;
@@ -185,6 +208,7 @@ export class RelayHub {
       if (frame.type === FRAME.CLOSE) this.unpair(pair, frameJson(frame.payload).code ? 'refused' : 'done');
     });
     ws.on('close', (code: number, reason: Buffer) => {
+      if (hello) console.info(relayCloseLine(conn, code, String(reason ?? ''), this.now()));
       for (const pair of conn.streams.values()) {
         this.sendFrame(pair.task.ws, FRAME.CLOSE, pair.taskSid, { code: 'relay-offline', message: 'the relay disconnected' });
         this.unpair(pair, 'done');
@@ -216,6 +240,7 @@ export class RelayHub {
     for (const old of previous) {
       mine.delete(old.id);
       old.retired = true;
+      old.endedBy = old.id === conn.id ? 'reconnected' : 'replaced';
       if (old.id === conn.id) { try { old.ws.terminate(); } catch { /* gone */ } } else this.retire(old, conn.label);
     }
     mine.set(conn.id, conn);
@@ -241,6 +266,7 @@ export class RelayHub {
   /** Disconnect a person's relays (they turned it off on another device, or closed their account). */
   disconnect(userId: string, message = 'tavya turned this relay off.') {
     for (const conn of this.online(userId)) {
+      conn.endedBy = 'turned-off';
       this.sendControl(conn.ws, { type: 'refused', message });
       try { conn.ws.close(4403, message.slice(0, 120)); } catch { /* closed */ }
     }
@@ -564,6 +590,7 @@ export class RelayHub {
         return;
       } finally { conn.checking = false; }
       if (state === 'live' || conn.ws.readyState !== 1) return;
+      conn.endedBy = `sign-in ${state}`;
       this.sendControl(conn.ws, { type: 'refused', reason: state, message: relaySignInEndedText(state) });
       try { conn.ws.close(4401, 'signed out'); } catch { /* closed */ }
     }));
@@ -576,7 +603,7 @@ export class RelayHub {
 
   private heartbeat() {
     for (const conn of [...[...this.relays.values()].flatMap((mine) => [...mine.values()]), ...this.tasks]) {
-      if (!conn.alive) { if ('service' in conn) conn.terminated = true; try { conn.ws.terminate(); } catch { /* gone */ } continue; }
+      if (!conn.alive) { if ('service' in conn) { conn.terminated = true; conn.endedBy = 'heartbeat'; } try { conn.ws.terminate(); } catch { /* gone */ } continue; }
       conn.alive = false;
       try { conn.ws.ping(); } catch { /* closing */ }
     }
@@ -591,7 +618,10 @@ export class RelayHub {
     this.closing = true;
     for (const timer of this.timers) clearInterval(timer);
     for (const timer of this.dropTimers.values()) clearTimeout(timer);
-    for (const conn of [...[...this.relays.values()].flatMap((mine) => [...mine.values()]), ...this.tasks]) { try { conn.ws.close(1001, 'tavya is restarting'); } catch { /* closed */ } }
+    for (const conn of [...[...this.relays.values()].flatMap((mine) => [...mine.values()]), ...this.tasks]) {
+      if ('service' in conn) conn.endedBy = 'restarting';
+      try { conn.ws.close(1001, 'tavya is restarting'); } catch { /* closed */ }
+    }
     await this.flush();
     await this.settle();
   }

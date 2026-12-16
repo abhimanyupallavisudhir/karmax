@@ -35,7 +35,7 @@ export function messageOrigin(m: Pick<Message, 'role' | 'author' | 'id' | 'text'
     ? 'platform' : 'person';
 }
 
-/** What a form asks, in a line (web/app.js formSubject). */
+/** What a form asks, in a line: the head of its answer (formAnswerHead) and its Needs-you title. */
 export function formSubject(form: MessageForm): string {
   const field = form.fields[0]!;
   const subject = form.title || form.fields.map((f) => f.label).filter(Boolean).join(' · ')
@@ -121,6 +121,80 @@ export function readAskClosures(value: unknown): AskClosures {
     closures[id] = { how: raw.how, by: String(raw.by ?? ''), at: raw.at, ...(raw.reason ? { reason: String(raw.reason) } : {}) };
   }
   return closures;
+}
+
+// ── Which question an answer answers ──────────────────────────────────────
+
+/**
+ * A form's answer names its question at its head (wiki features/message-forms
+ * § Answers), as a reply to a Status item names that item
+ * (`> Re: Status · <section> · <id> — <title>`):
+ *
+ *   > Re: Question · form:a1160:0 · asked 16 Dec 08:01 UTC — Hosting: what next?
+ *
+ *   Nothing for now
+ *
+ * The id is the question's Needs-you item (`form:<message>:<index>`, what
+ * withdraw_ask and `replaces` take). The console sends the head's first part
+ * (`> Re: Question · <id>`) when it knows which form was answered; the server
+ * writes the head whole (`withFormAnswerRef`), from the conversation, for every
+ * answer however it came — a form, a one-click row, a Status card, an e-mail or
+ * a typed reply that reads as the answer — so the asker never has to guess.
+ */
+const FORM_ANSWER_HEAD = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/;
+
+/** A message's head naming the form it answers: `{id, asked?, subject?, rest}` (rest: what follows the head), else null. */
+export function formAnswerRef(text: unknown): { id: string; asked?: string; subject?: string; rest: string } | null {
+  const match = FORM_ANSWER_HEAD.exec(String(text ?? ''));
+  if (!match) return null;
+  return { id: match[1]!, ...(match[2] ? { asked: match[2] } : {}), ...(match[3] ? { subject: match[3] } : {}),
+    rest: String(text).slice(match[0].length) };
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** When a question was asked, as its answer's head says it: `16 Dec 08:01 UTC` (with the year when not `now`'s). */
+export function formAskedAt(at: number, now: number): string {
+  const d = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const year = d.getUTCFullYear() !== new Date(now).getUTCFullYear() ? ` ${d.getUTCFullYear()}` : '';
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}${year} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+/** The head naming a form's question: its item id, when it was asked, what it asks. */
+export function formAnswerHead(ask: Pick<TodoAsk, 'id' | 'title' | 'createdAt'>, now: number): string {
+  // A wait's own form (one its conversation never said) has no time of asking: its createdAt is the wait's deadline.
+  const asked = !ask.id.startsWith('form:wait:') && ask.createdAt > 0 && ask.createdAt < Number.MAX_SAFE_INTEGER
+    ? ` · asked ${formAskedAt(ask.createdAt, now)}` : '';
+  return `> Re: Question · ${ask.id}${asked} — ${String(ask.title).replace(/\s+/g, ' ').trim()}`;
+}
+
+type AskOptions = Parameters<typeof conversationAsks>[1];
+type AskView = Pick<TaskView, 'messages' | 'waitingFor' | 'status'>;
+
+/**
+ * The form a person's new message answers, as the task's Needs-you list reads
+ * it once the message is said: the one its head names, else the one it closes
+ * (`conversationAsks`: the latest open form it reads as the answer to).
+ */
+export function formAnswered(view: AskView, message: Message, opts: AskOptions = {}): TodoAsk | undefined {
+  const after = conversationAsks({ ...view, messages: [...(view.messages ?? []), message] }, opts);
+  const named = formAnswerRef(message.text)?.id;
+  const ask = named ? after.find((candidate) => candidate.id === named && !!candidate.form) : undefined;
+  if (ask) return ask;
+  const before = new Set(conversationAsks(view, opts).filter((candidate) => candidate.done).map((candidate) => candidate.id));
+  return after.find((candidate) => !!candidate.form && candidate.done && candidate.doneAt === message.ts && !before.has(candidate.id));
+}
+
+/**
+ * A person's new message as its asker reads it: headed by the question it
+ * answers (`formAnswerHead`), when it answers a form; a head naming no form of
+ * this conversation is dropped. Every other message is as said.
+ */
+export function withFormAnswerRef(view: AskView, message: Message, opts: AskOptions = {}, now = message.ts): string {
+  const ref = formAnswerRef(message.text);
+  const body = ref ? ref.rest : message.text;
+  const ask = formAnswered(view, message, opts);
+  return ask ? `${formAnswerHead(ask, now)}\n\n${body}` : body;
 }
 
 /** The "You" items a message asks: one per form in it, else the message itself if it is a marked question. */
@@ -234,8 +308,11 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       // reports to (#1494: the CEO's note about a port closed #1456's critical SMS-code form).
       const fromTask = !!entry.author?.startsWith('task:');
       const speaks = (o: Open) => answers(entry) && !(fromTask && o.people);
-      const match = [...open, ...moot].filter((o) => o.form && (speaks(o) || earlierRule(o)) && answersForm(o.form, entry.text))
-        .sort((a, b) => a.at - b.at).at(-1);
+      // One its head names (formAnswerRef: the form the person filled in) is the one answered, however its words read.
+      const named = formAnswerRef(entry.text)?.id;
+      const match = (named ? [...open, ...moot].find((o) => o.ask.id === named && o.form && (speaks(o) || earlierRule(o))) : undefined)
+        ?? [...open, ...moot].filter((o) => o.form && (speaks(o) || earlierRule(o)) && answersForm(o.form, entry.text))
+          .sort((a, b) => a.at - b.at).at(-1);
       if (match && moot.includes(match)) { moot.splice(moot.indexOf(match), 1); return; }
       // The task it reports to answers in words, not by filling the form in: its
       // message to the agent that asked answers that agent's latest open form (#1391) that it was asked.

@@ -203,7 +203,7 @@ import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
-import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
@@ -5589,9 +5589,7 @@ export class KarmaxApi {
         ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
     }
     const closureRecord = await this.askClosureRecord(task.id);
-    // Its questions are answered by people, and by the tasks it reports to — never by a task reporting to it.
-    const answeringTasks = [task.parentTaskId, task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined]
-      .filter((id): id is string => !!id && id !== task.id);
+    const answeringTasks = this.answeringTasks(task);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
@@ -5758,6 +5756,27 @@ export class KarmaxApi {
     const waitingOn = approve.allow ? undefined : approve.whoCanGrantText
       ?? (approve.whoCanGrant?.length ? await this.authz.names(approve.whoCanGrant) : undefined);
     return { mayApprove: approve.allow, mayDeny: deny.allow, mayDismiss: dismiss.allow, ...(waitingOn ? { waitingOn } : {}) };
+  }
+
+  /** Who answers a task's questions: people, and the tasks it reports to — never a task reporting to it. */
+  private answeringTasks(task: TaskRecord): string[] {
+    return [task.parentTaskId, task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined]
+      .filter((id): id is string => !!id && id !== task.id);
+  }
+
+  /**
+   * A message said to a task's main conversation, as its agent reads it: an
+   * answer to a form headed by the question it answers (`withFormAnswerRef`,
+   * wiki features/message-forms § Answers), read as the Needs-you list reads
+   * it. The one place every answer passes, whichever surface it came from.
+   */
+  private async withFormAnswerRef(task: TaskRecord, message: Message): Promise<string> {
+    const view = task.lastView;
+    if (!view?.messages?.length || !message.text) return message.text;
+    const record = await this.askClosureRecord(task.id);
+    const openFrom = readAsksOpenFrom(record);
+    return withFormAnswerRef({ messages: view.messages, waitingFor: view.waitingFor, status: view.status ?? 'active' }, message,
+      { closed: readAskClosures(record), answeringTasks: this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
   }
 
   /** A task's record of the questions its asker withdrew or replaced (kv `todo-asks-closed:<task>`), as stored. */
@@ -12530,6 +12549,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (signal === SIG.followUp) {
       const message: Message = { id: `u${randomUUID()}`, role: 'user', text: text ?? '', ts: Date.now(),
         ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}), ...addressed };
+      // A person's (or a task's) answer to a form names the question it answers; an agent's own words are as said.
+      if (message.role === 'user' && (role ?? MAIN_AGENT) === MAIN_AGENT) message.text = await this.withFormAnswerRef(scopedTask, message);
       return this.sendOrQueueFollowUp(scopedTask, role, message, caller, receivedAt);
     }
     const heldView = scopedTask?.lastView;

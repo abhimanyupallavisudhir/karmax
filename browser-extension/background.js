@@ -4,7 +4,7 @@
 // in a tab group of its own, in an agents' window — and refuses anything
 // outside them: other tabs, sites the person has not allowed, and actions that
 // ask the person first until tavya says they agreed.
-import { siteAccess, siteRule, hostOf } from './lib/policy.js';
+import { siteAccess, siteRule, hostOf, refusedSignIn } from './lib/policy.js';
 import { classifyAction, CONSEQUENCES } from './lib/classify.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
@@ -720,6 +720,9 @@ async function giveOnce() {
     return outcome;
   };
   try {
+    // Never copied (Google): the copy would be signed out, and maybe the person here too.
+    const refused = refusedSignIn(await sensitiveSites(), site);
+    if (refused) return await finish({ error: refused });
     const origins = siteOrigins(site);
     if (!(await chrome.permissions.contains({ permissions: ['cookies', 'scripting'], origins })))
       return await finish({ error: `Allow tavya to read ${site} to give its sign-in.` });

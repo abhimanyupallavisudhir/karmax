@@ -434,6 +434,14 @@ export const HEARTBEAT_MS = 10_000;
 export const DEAD_AFTER_MS = 20_000;
 /** A connection tavya has not welcomed by then (a network that swallows the handshake) is given up and tried again. */
 export const CONNECT_TIMEOUT_MS = 15_000;
+/** After tavya restarts (1001) or asks to try again (1013), the first try comes within 4 s (the ceiling of the third try). */
+export const BUSY_RETRY = 2;
+
+/** How long before reconnect try `n` (0-based): full jitter between 0.5 s and min(30 s, 2^n s). */
+export function retryDelay(n, random = Math.random) {
+  const ceiling = Math.min(30_000, 1000 * 2 ** Math.min(n, 5));
+  return 500 + random() * (ceiling - 500);
+}
 
 /** What a relay says when tavya refuses its sign-in without saying why (an older tavya, or a sign-in it does not know). */
 const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
@@ -447,7 +455,9 @@ const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
  *
  * Staying on: it pings tavya every HEARTBEAT_MS and gives a connection up after
  * DEAD_AFTER_MS of silence (only with a tavya that answers: `heartbeat` in its
- * welcome), then reconnects at once. A refused sign-in is renewed once —
+ * welcome), then reconnects at once. Other drops reconnect after a fully
+ * jittered backoff (retryDelay), started higher when tavya restarts (1001) or
+ * asks to try again (1013), which never spends the renewal. A refused sign-in is renewed once —
  * `headers({ renew: true })` — and tried again before the relay gives up; a
  * `headers` that throws an error marked `refused` ends it (the sign-in is gone).
  *
@@ -468,6 +478,7 @@ const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
  *   heartbeatMs?: number,
  *   deadAfterMs?: number,
  *   connectTimeoutMs?: number,
+ *   random?: () => number,
  * }} options
  */
 export function startRelay(options) {
@@ -479,6 +490,7 @@ export function startRelay(options) {
   const allow = parseLanAllow(options.lan);
   const connect = options.connect ?? ((address, port) => net.connect({ host: address, port }));
   const throttle = new Throttle((caps.mbps * 1_000_000) / 8, now);
+  const random = options.random ?? Math.random;
   const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
   const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
   const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
@@ -654,8 +666,12 @@ export function startRelay(options) {
       }
       if (finalStatus) return setStatus(...finalStatus);
       if (code === 4403) return setStatus('refused', reason || 'tavya refused this relay.');
-      setStatus('offline', lost ?? (opened ? 'Lost the connection to tavya; reconnecting.' : 'Can’t reach tavya; retrying.'));
-      schedule();
+      // tavya restarting (1001) or asking to try again (1013: it could not check the sign-in just now): every relay
+      // hears it at once, so they come back spread over a few seconds rather than together; the renewal is not spent.
+      const busy = code === 1001 || code === 1013;
+      setStatus('offline', lost ?? (code === 1001 ? 'tavya is restarting; reconnecting.' : code === 1013 ? 'tavya asked to try again shortly; reconnecting.'
+        : opened ? 'Lost the connection to tavya; reconnecting.' : 'Can’t reach tavya; retrying.'));
+      schedule(busy ? BUSY_RETRY : 0);
     }
 
     socket.onopen = () => { opened = true; heard = Date.now(); channel.control({ type: 'hello', label, version, protocol: PROTOCOL_VERSION, caps, lan: allow.length, instance, service }); };
@@ -664,9 +680,12 @@ export function startRelay(options) {
     socket.onclose = (event) => end(event.code, event.reason);
   }
 
-  function schedule() {
+  /** The next try, with full jitter: anywhere from 0.5 s up to a ceiling that doubles per failed try (1 s … 30 s),
+   * so relays dropped together (a deploy) do not reconnect together. `atLeast` starts the ceiling higher. */
+  function schedule(atLeast = 0) {
     if (stopped) return;
-    const wait = Math.min(30_000, 1000 * 2 ** Math.min(retry++, 5)) * (0.75 + Math.random() / 2);
+    retry = Math.max(retry, atLeast);
+    const wait = retryDelay(retry++, random);
     timer = setTimeout(() => { void connectOnce(); }, wait);
     timer.unref?.();
   }
