@@ -240,7 +240,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       await page.locator('#ck-thread form.ask-form.live .ask-submit').click();
       await page.waitForFunction(() => !document.querySelector('#ck-thread form.ask-form.live'));
       assert.deepEqual(signals(sent), [{ signal: 'followUp', role: 'do',
-        text: '- Region: US East (us-east-1)\n- Domain: shop.example\n- Features: Payments\n- Deploy right away: Yes' }]);
+        text: '> Re: Question · form:a2:0\n\n- Region: US East (us-east-1)\n- Domain: shop.example\n- Features: Payments\n- Deploy right away: Yes' }]);
       // The answer shows as the person's message, and the form is now read-only.
       await page.locator('#ck-thread .msg.user', { hasText: 'shop.example' }).waitFor();
       assert.equal(await page.locator('#ck-thread form.ask-form:not(.live)').count(), 2);
@@ -255,7 +255,8 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.deepEqual(await buttons.allInnerTexts(), ['Postgres', 'SQLite']);
       await buttons.nth(1).click();
       await page.waitForFunction(() => !document.querySelector('#ck-thread form.ask-form.live'));
-      assert.deepEqual(signals(sent).map((s) => s.text), ['SQLite']);
+      // Named by its Needs-you id: the server heads it with what it asked, and when (wiki features/message-forms § Answers).
+      assert.deepEqual(signals(sent).map((s) => s.text), ['> Re: Question · form:a1:0\n\nSQLite']);
       assert.deepEqual(errors, []);
       await context.close();
     }
@@ -272,7 +273,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.deepEqual(sent.map((s) => s.path), ['/api/message-forms/save', '/api/tasks/t/signal'], 'saved first, then the reply');
       assert.deepEqual(JSON.parse(sent[0].body.form).save, { method: 'POST', path: '/api/projects/p/secrets', body: { name: 'OPENAI_API_KEY', value: '{{key}}' } });
       assert.deepEqual(sent[0].body.values, { key: 'sk-live-123' });
-      assert.equal(signals(sent)[0].text, '- OpenAI API key: saved\n\nSaved to OPENAI_API_KEY · Workspace secrets.');
+      assert.equal(signals(sent)[0].text, '> Re: Question · form:a1:0\n\n- OpenAI API key: saved\n\nSaved to OPENAI_API_KEY · Workspace secrets.');
       assert.ok(!JSON.stringify(signals(sent)).includes('sk-live'), 'the secret is not in the reply');
       assert.ok(!(await page.locator('#ck-thread').innerText()).includes('sk-live'), 'nor on the page');
       assert.deepEqual(errors, []);
@@ -339,8 +340,11 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.equal(await page.locator('#ck-thread form.ask-form.live').count(), 2, 'unanswered forms stay live');
       await page.locator('#ck-thread form.ask-form.live.quick button.ask-choice', { hasText: 'Gradually' }).click();
       await page.locator('#ck-thread .msg.user', { hasText: 'Gradually' }).waitFor();
-      // The answer says which question it answers, since the conversation has moved on.
-      assert.deepEqual(signals(sent).map((s) => s.text), ['> First forecast\n\nGradually']);
+      // The answer names the question it answers (the second form of a1).
+      assert.deepEqual(signals(sent).map((s) => s.text), ['> Re: Question · form:a1:1\n\nGradually']);
+      // The person sees their answer, compact, under a small Re: that opens the question.
+      assert.equal(await page.locator('#ck-thread .msg.user .form-answer-ref').count(), 1);
+      assert.ok(!(await page.locator('#ck-thread .msg.user', { hasText: 'Gradually' }).innerText()).includes('form:a1:1'), 'the id is the agent\'s');
       assert.equal(await page.locator('#ck-thread form.ask-form.live').count(), 1, 'only the answered form is read-only');
       assert.ok(await page.locator('#ck-thread form.ask-form.live input[data-secret]').isEnabled());
       if (shots) await page.screenshot({ path: `${shots}/form-after-conversation-moved-on.png` });
@@ -357,6 +361,19 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
         ['secret'], 'the secure form is still open; the quick and deploy forms were answered');
       assert.deepEqual(again.errors, []);
       await again.context.close();
+      // An answer as the server heads it: "Re: <what it asked>" (when, on hover) opens the question; the rest is the answer.
+      const headed = await open([...history(), { id: 'm2', role: 'user', author: 'user:u',
+        text: '> Re: Question · form:a1:1 · asked 16 Dec 08:01 UTC — First forecast\n\nGradually', ts: T0 + 3000 }]);
+      const ref = headed.page.locator('#ck-thread .msg.user button.form-answer-ref');
+      assert.match(await ref.innerText(), /^Re:\s*First forecast$/, 'Re: and what it asked');
+      assert.equal(await ref.getAttribute('title'), 'Asked 16 Dec 08:01 UTC');
+      assert.equal(await headed.page.locator('#ck-thread .msg.user', { hasText: 'Gradually' }).locator('.msg-text').innerText().then((t) => t.includes('Re: Question')), false);
+      assert.equal(await headed.page.locator('#ck-thread form.ask-form.live').count(), 1, 'the form it names is answered, the secure one still live');
+      if (shots) { await ref.scrollIntoViewIfNeeded(); await headed.page.screenshot({ path: `${shots}/form-answer-ref.png` }); }
+      await ref.click();
+      await headed.page.locator('#ck-thread .msg.msg-target[data-message-id="a1"]').waitFor();
+      assert.deepEqual(headed.errors, []);
+      await headed.context.close();
     }
 
     if (shots) for (const scheme of ['light', 'dark']) {

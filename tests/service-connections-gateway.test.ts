@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import Composio from '@composio/client';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -46,7 +47,13 @@ describe('connection gateway flow', () => {
     forbiddenAgent = (await mint(otherTask, ['task:read', 'credential:read', 'connection:use']));
     const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
     const backend: ConnectionBackend = { catalog: async () => [{ slug: 'gmail', name: 'Gmail' }],
-      authorize: async () => ({ id: 'exact-account', url: 'https://connect.composio.dev/link/private' }),
+      // Composio has every app these tests ask for but "blogger" (personal-website #9).
+      toolkit: async (slug) => slug === 'blogger' ? undefined : { slug, name: slug },
+      authorize: async (_user, toolkit) => {
+        if (toolkit === 'twitter') throw Composio.APIError.generate(400, { error: { code: 4300, slug: 'ToolRouterV2_BadRequest',
+          message: 'The following toolkits require auth configs but none exist and cannot be auto-created: twitter.' } }, undefined, new Headers());
+        return { id: 'exact-account', url: 'https://connect.composio.dev/link/private' };
+      },
       active: async () => live, session: async () => 'private-session',
       tools: async () => [{ slug: 'GMAIL_FETCH_EMAILS', name: 'Fetch mail', inputParameters: { type: 'object' } }], execute, disconnect: async () => {} };
     service = new ServiceConnections(store, broker, () => backend, openMcp); await service.configure('secret-api-key');
@@ -341,6 +348,27 @@ describe('connection gateway flow', () => {
     expect(reopened.detail).toMatch(/did not finish/);
     vi.restoreAllMocks(); live = wasLive;
     (await service.disconnect(org, first.connection.id, 'alice'));
+  });
+  it('refuses an app Composio does not have, and tells the agent why a Connect cannot work (personal-website #9)', async () => {
+    const refused = await request('/api/connections/request', { token: agent, method: 'POST', body: { toolkit: 'blogger', why: 'Post to my blog' } });
+    expect(refused.status).toBe(404);
+    const { error } = await refused.json() as any;
+    expect(error).toMatch(/^Composio has no app called blogger\. No request was made\. Close matches in Composio: gmail \(Gmail\)\./);
+    expect(error).toMatch(/request_connection\(\{mcp\}\).*request_credential/);
+    const rows = async () => await (await request(`/api/connections?taskId=${taskId}&organizationId=${org}`)).json() as any[];
+    expect((await rows()).filter(row => row.toolkit === 'blogger')).toEqual([]);
+    // An app Composio cannot sign anyone in to: the person's Connect says why, the card keeps saying it, the agent is told.
+    const asked = await (await request('/api/connections/request', { token: agent, method: 'POST', body: { toolkit: 'twitter', why: 'Post a thread' } })).json() as any;
+    expect(asked.status).toBe('needs_connection');
+    signal.mockClear();
+    const connect = await request(`/api/connections/connect?organizationId=${org}`, { method: 'POST', body: { id: asked.connection.id } });
+    expect(connect.status).toBe(409);
+    expect(await connect.json()).toEqual({ error: 'twitter can’t be connected through Composio without its own sign-in setup.' });
+    expect((await rows()).filter(row => row.toolkit === 'twitter')).toEqual([expect.objectContaining({ id: asked.connection.id, status: 'expired',
+      unavailable: 'twitter can’t be connected through Composio without its own sign-in setup.' })]);
+    await vi.waitFor(() => expect(signal.mock.calls.some(call => JSON.stringify(call).includes('twitter can’t be connected: twitter can’t be connected through Composio')
+      && JSON.stringify(call).includes('request_credential'))).toBe(true), { timeout: 15_000 });
+    (await service.disconnect(org, asked.connection.id, 'alice'));
   });
   it('keeps provider configuration installation-scoped and write-only', async () => {
     expect(routeCapability('PUT', '/api/connections/config')).toBe('settings:write');
