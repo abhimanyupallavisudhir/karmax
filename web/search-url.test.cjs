@@ -73,6 +73,8 @@ eval(extractFn('attemptFromQuery'));
 eval(extractFn('orgMemorySegment'));
 eval(extractFn('orgView'));
 eval(extractFn('parseRoute'));
+// What parseRoute reads for Memory and Files pages, and what an origin's organization is checked by.
+for (const fn of ['organizationBySlug', 'wikiViewFromQuery', 'filesViewFromQuery', 'decodeRoutePart', 'fileRouteTarget']) eval(extractFn(fn));
 eval(extractFn('projectBase'));
 eval(extractFn('projectRoute'));
 eval(extractFn('listRoute'));
@@ -325,7 +327,7 @@ eval(extractFn('setQuery'));
   global.closeTaskFormPage = () => {};
   global.publicRouteAllowed = () => true;
   eval(extractConst('ORIGIN_PARAM'));
-  for (const fn of ['taskLikeRoute', 'listOriginPath', 'taskOrigin', 'listScroller', 'hereOrigin', 'linkOrigin', 'originHref',
+  for (const fn of ['taskLikeRoute', 'originPath', 'taskOrigin', 'pageScroller', 'hereOrigin', 'linkOrigin', 'originHref',
     'adoptOriginParam', 'taskBackRoute', 'closeTask', 'spaNavigate']) eval(extractFn(fn));
   { const start = src.indexOf('function go(path'); eval(src.slice(start, src.indexOf('\n}\n', start) + 2)); } // its `opts = {}` defeats extractFn
 
@@ -352,17 +354,29 @@ eval(extractFn('setQuery'));
   await closeTask();
   eq(currentPath(), '/acme', 'and closing goes there');
 
-  // From the organization home and the Inbox too; nothing else is a list to go back to.
+  // Any console page is an origin: a list (the organization home, the Inbox) with
+  // its query, Insights, Files, a settings section, a Memory entry with its #entry.
   Object.assign(S, { tab: 'home', selected: null });
   setLocation('/acme?q=-is:archived');
   eq(hereOrigin()?.path, '/acme?q=-is:archived', 'the organization home is an origin, with its query');
-  Object.assign(S, { tab: 'queue' });
-  setLocation('/acme/website-redesign/queue');
-  eq(hereOrigin(), null, 'another page (the queue, Insights, settings) is none');
-  eq(listOriginPath('/inbox?q='), '/inbox?q=', 'the Inbox is a list');
-  eq(listOriginPath('//evil.test/acme'), null, 'another site never is');
-  eq(listOriginPath('/acme/settings'), null, 'nor a settings page');
-  eq(listOriginPath('/acme/website-redesign/tasks/42'), null, 'nor a task');
+  Object.assign(S, { tab: 'insights' });
+  setLocation('/acme/insights');
+  eq(hereOrigin()?.path, '/acme/insights', 'so is Insights');
+  location.hash = '#features/task-page';
+  setLocation('/acme/website-redesign/memory');
+  eq(hereOrigin()?.path, '/acme/website-redesign/memory#features/task-page', 'a Memory page keeps the entry it shows');
+  location.hash = '';
+  eq(originPath('/inbox?q='), '/inbox?q=', 'the Inbox is one');
+  eq(originPath('/acme/settings#members'), '/acme/settings#members', 'a settings section is one');
+  eq(originPath('/acme/website-redesign/files/src'), '/acme/website-redesign/files/src', 'a Files folder is one');
+  eq(originPath('/profile'), '/profile', 'the profile is one');
+  eq(originPath('//evil.test/acme'), null, 'another site never is');
+  eq(originPath('/\\evil.test/acme'), null, 'nor one spelled with a backslash');
+  eq(originPath('/docs/getting-started'), null, 'nor a public page (docs)');
+  eq(originPath('/login'), null, 'nor sign-in');
+  eq(originPath('/share/abc123'), null, 'nor a shared conversation');
+  eq(originPath('/acme/website-redesign/tasks/42'), null, 'nor a task');
+  eq(originPath('/acme/website-redesign/store/7'), null, 'nor a store entry');
 
   // A new tab or window is handed the origin once, in ?back=, and keeps it in its entry.
   eq(originHref('http://acme.test/acme/website-redesign/tasks/42', { path: '/acme?q=tag:bug' }),
@@ -371,9 +385,15 @@ eval(extractFn('setQuery'));
   entry = null; setLocation('/acme/website-redesign/tasks/42?back=%2Facme%3Fq%3Dtag%3Abug');
   adoptOriginParam();
   eq([currentPath(), history.state.from?.path], ['/acme/website-redesign/tasks/42', '/acme?q=tag:bug'], 'arriving, ?back= moves into the entry');
+  entry = null; setLocation('/acme/website-redesign/tasks/42?back=%2Facme%2Finsights');
+  adoptOriginParam();
+  eq(history.state.from?.path, '/acme/insights', '?back= naming Insights is accepted');
+  entry = null; setLocation('/acme/website-redesign/tasks/42?back=%2Flogin');
+  adoptOriginParam();
+  eq([currentPath(), history.state.from], ['/acme/website-redesign/tasks/42', undefined], 'a ?back= naming a public page is dropped');
   entry = null; setLocation('/acme/website-redesign/tasks/42?attempt=2&back=%2F%2Fevil.test');
   adoptOriginParam();
-  eq([currentPath(), history.state.from], ['/acme/website-redesign/tasks/42?attempt=2', undefined], 'a ?back= that is no list is dropped');
+  eq([currentPath(), history.state.from], ['/acme/website-redesign/tasks/42?attempt=2', undefined], 'a ?back= naming another site is dropped');
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

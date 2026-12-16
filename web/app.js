@@ -345,7 +345,7 @@ const S = {
   procTimer: null, // live-refresh handle for the Installation processes (task manager) panel
   insightsTimer: null, // live-refresh handle for the Insights page
   cursorId: null, // the list cursor (roving selection) on the tasks/queue views
-  listTop: null, // { path, top }: the scroll a list closed back to takes once painted (restoreListTop)
+  backTop: null, // { path, top, until }: the scroll the page a task closed back to takes once painted (restoreBackTop)
   queueOrders: {}, // merge domain -> { queue: taskId[], current? } authoritative order from the coordinator
   agentQueue: { capacity: 3, queue: [], current: [] }, // workflow-owned host admission queue
   modelCatalog: null, // provider-native model metadata loaded from the gateway
@@ -935,7 +935,7 @@ function inboxRoute(q) {
 function currentPath() { return location.pathname + location.search; }
 
 // Navigate: update the URL then reconcile app state to it. `replace` swaps the
-// current history entry instead of pushing a new one. `from` is the list a task
+// current history entry instead of pushing a new one. `from` is the page a task
 // page goes back to (taskOrigin); left out, a step from one task page to another
 // (or a redirect of this one) keeps the origin this page has.
 function go(path, opts = {}) {
@@ -1308,7 +1308,7 @@ function taskAddress(base, task, tab) {
 
 // The permalink for a task — used for in-place navigation and for "open in a
 // new tab" (Ctrl/⌘-click, middle-click). It stays free of the list's ?q=: a
-// task link is about the task, and the list you came from is remembered in
+// task link is about the task, and the page you came from is remembered in
 // the task page's history entry (taskOrigin). `record` is whatever
 // names the task: its record, or just {num, projectId}.
 function taskUrl(id, record, tab) {
@@ -1364,40 +1364,41 @@ function plainClick(fn) {
 function spaNavigate(href, opts) { return go(href, opts); }
 
 // ── Where a task page goes back to: its ← and `u` ────────────────────────────
-// The list page the person opened the task from — a project's list, the
-// organization home or the Inbox, its query (view, filters, search) in its URL
-// and its scroll — else the organization home. Never a guess from the task.
+// The page the person opened the task from — a list (its view, filters and
+// search are in its URL), Insights, Files, a Memory entry, a settings section… —
+// with its scroll, else the organization home. Never a guess from the task.
 // The origin lives in the task page's own history entry (history.state.from), so
 // a reload, Back and Forward keep it and no other tab shares it. A step to
 // another task from the page itself (a sub-task, a linked task, j/k, an attempt)
 // carries it on, so `u` still lands where the chain began. Only what is followed
 // from the page's content hands it on: the sidebar, Ask tavya, a notification,
-// a typed or pasted URL start afresh. A new tab or window opened from a list is
-// handed it once in ?back= (originHref), which arriving moves into its entry.
+// a typed or pasted URL start afresh. A new tab or window is handed it once in
+// ?back= (originHref), which arriving moves into its entry.
 const ORIGIN_PARAM = 'back';
-function taskLikeRoute(path) { const r = parseRoute(path); return !!(r.taskKey || r.storeKey); }
-// `path` when it is a list page's in-app address, else null.
-function listOriginPath(path) {
+function taskLikeRoute(path) { const r = parseRoute(String(path).split('#')[0]); return !!(r.taskKey || r.storeKey); }
+// `path` when it is a console page a task can go back to, else null: in-app and
+// same-origin, not a task or store entry, nor a public page (docs, sign-in, a share).
+function originPath(path) {
   if (typeof path !== 'string' || !/^\/(?![/\\])/.test(path)) return null;
-  const r = parseRoute(path);
-  const list = r.name === 'project' ? !r.legacy && r.tab === 'tasks' && !r.taskKey && !r.storeKey
-    : r.name === 'global' && !r.legacy && (r.tab === 'home' || r.tab === 'inbox');
-  return list ? path.split('#')[0] : null;
+  const r = parseRoute(path.split('#')[0]);
+  if (r.taskKey || r.storeKey || r.legacy) return null;
+  const page = r.name === 'profile' || r.name === 'installation' || (r.org ? !!organizationBySlug(r.org) : r.name === 'global');
+  return page ? path : null;
 }
 // The origin this task page carries ({ path, top }), or null.
 function taskOrigin() {
   const from = typeof history !== 'undefined' ? history.state?.from : null;
-  const path = listOriginPath(from?.path);
+  const path = originPath(from?.path);
   return path ? { path, ...(Number.isFinite(from.top) ? { top: from.top } : {}) } : null;
 }
-// The element a list page scrolls in.
-function listScroller() { return typeof document !== 'undefined' ? $('#main')?.closest('.main') : null; }
-// What a task opened from this page goes back to: this list where it stands, or
-// the origin of the task page on screen.
+// The element a console page scrolls in.
+function pageScroller() { return typeof document !== 'undefined' ? $('#main')?.closest('.main') : null; }
+// What a task opened from this page goes back to: this page as it stands (its
+// #entry too: a Memory page, a settings section), or the origin of the task page on screen.
 function hereOrigin() {
   if (taskLikeRoute(currentPath())) return taskOrigin();
-  const path = !S.selected && isTaskListTab() ? listOriginPath(currentPath()) : null;
-  return path ? { path, top: Math.round(listScroller()?.scrollTop || 0) } : null;
+  const path = originPath(`${currentPath()}${location.hash || ''}`);
+  return path ? { path, top: Math.round(pageScroller()?.scrollTop || 0) } : null;
 }
 // The origin a link hands on: only one in the page's own content does.
 function linkOrigin(a) { return a?.closest?.('#main') ? hereOrigin() : null; }
@@ -1415,34 +1416,42 @@ function originHref(href, from = hereOrigin()) {
 function adoptOriginParam() {
   const url = new URL(location.href);
   if (!url.searchParams.has(ORIGIN_PARAM)) return;
-  const path = taskLikeRoute(url.pathname) ? listOriginPath(url.searchParams.get(ORIGIN_PARAM)) : null;
+  const path = taskLikeRoute(url.pathname) ? originPath(url.searchParams.get(ORIGIN_PARAM)) : null;
   url.searchParams.delete(ORIGIN_PARAM);
   const { from: _stale, ...state } = history.state || {};
   history.replaceState({ ...state, kx: 1, ...(path ? { from: { path } } : {}) }, '', `${url.pathname}${url.search}${url.hash}`);
 }
-// The org home, or the list the task was opened from.
+// The page the task was opened from, else the organization home.
 function taskBackRoute() {
   return taskOrigin()?.path || homeRoute(currentOrg(), DEFAULT_LIST_QUERY);
 }
 // Close the task page by navigating to where it goes back to; applyRoute() then
-// repaints the list (the ← button, `u`, Esc and the palette all route here).
+// paints that page (the ← button, `u`, Esc and the palette all route here).
 // A push, not a back: Back after closing reopens the task just closed, and the
 // browser's own Back stays the browser's.
-function closeTask() {
+async function closeTask() {
   const from = taskOrigin();
-  S.listTop = from && Number.isFinite(from.top) ? { path: from.path, top: from.top } : null;
-  return go(taskBackRoute(), { from: null });
+  S.backTop = from?.top > 0 ? { path: from.path.split('#')[0], top: from.top, until: Date.now() + 3000 } : null;
+  await go(taskBackRoute(), { from: null });
+  if (S.backTop) settleBackTop();
 }
-// The returned-to list takes back the scroll it had, once its rows are there to
-// hold it (a list still searching is painted again when its result comes).
-function restoreListTop() {
-  const want = S.listTop;
+// The page gone back to takes back its scroll once it is tall enough to hold it:
+// tried as it paints (a list calls restoreBackTop when its rows land), for at
+// most 3 s, and dropped the moment the person scrolls or presses a key.
+function restoreBackTop() {
+  const want = S.backTop;
   if (!want) return;
-  if (want.path !== currentPath()) { S.listTop = null; return; }
-  const scroller = listScroller();
-  if (!scroller) return;
+  const scroller = pageScroller();
+  if (want.path !== currentPath() || Date.now() > want.until || !scroller) { S.backTop = null; return; }
   scroller.scrollTop = want.top;
-  if (Math.abs(scroller.scrollTop - want.top) <= 1 || !S.searchPending) S.listTop = null;
+  if (Math.abs(scroller.scrollTop - want.top) <= 1) S.backTop = null;
+}
+function settleBackTop() {
+  const stop = () => { S.backTop = null; };
+  const opts = { capture: true, once: true, passive: true };
+  for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) addEventListener(type, stop, opts);
+  const step = () => { restoreBackTop(); if (S.backTop) requestAnimationFrame(step); };
+  step();
 }
 
 // Every in-app link is a real `<a data-spa href="/…">` anchor, so the browser
@@ -11303,7 +11312,7 @@ function wireTasksView() {
   wireOrgControls();
   wireTaskStore();
   scrollToHashedTagSection();
-  restoreListTop();
+  restoreBackTop();
   $('#main').querySelectorAll('[data-edit-tag]').forEach((button) =>
     button.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -15760,7 +15769,7 @@ function renderTaskPage() {
             </span>
           </div>
           <div class="row1">
-            <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back to the list (Esc)">←</a>
+            <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back (Esc)">←</a>
             ${v.num != null ? `<span class="task-num" title="Task #${v.num} — permalink ${esc(base)}">#${v.num}</span>` : ''}
             ${taskTitleHtml(v.taskId, v.title, !!v.mayEdit)}
           </div>
@@ -41458,7 +41467,7 @@ function allCommands() {
   // (Gmail-style — Esc does too, once overlays are popped), [ / ] switch the
   // page's views, { / } its attempts, i the details rail, t the terminal. Documented in the help panel's static "On a task page" section
   // (help: false here) so they're discoverable before a page is open.
-  add({ id: 'task.back', title: 'Back to the list', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
+  add({ id: 'task.back', title: 'Back', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
   const attemptsAvailable = !!(S.selected && S.view && document.querySelectorAll('[data-attempt-select]').length > 1);
   add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, href: () => originHref(linkHref(adjacentAttemptCard(-1))), run: () => cycleAttempt(-1) });
   add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, href: () => originHref(linkHref(adjacentAttemptCard(1))), run: () => cycleAttempt(1) });
@@ -42193,7 +42202,7 @@ function openHelp() {
       + row('a n', 'New attempt')
       + row('i', 'Show / hide details')
       + row('t', 'Terminal / conversation')
-      + row('u', 'Back to the list')],
+      + row('u', 'Back')],
     ['Projects', rows(group('Projects'))],
     ['Files', rows(group('Files')) + row('↑ / ↓', 'Move in a folder') + row('Backspace', 'Up a folder')
       + row(`${fmtKeys('meta+c')} ${fmtKeys('meta+x')} ${fmtKeys('meta+v')}`, 'Copy, cut, paste') + row('Del', 'Delete') + row('F2', 'Rename')
