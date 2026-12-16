@@ -41,7 +41,7 @@ function setup(api) {
     waitingText: () => 'Waiting', liveRoleFor: () => 'do', conversationPresence: () => ({ tone: 'waiting', label: 'Waiting' }),
     conversationEntries: () => [], withRolePrompt: (t, messages) => messages, subTasksSection: () => '', forkSourcesSection: () => '', agentForksSection: () => '',
     checkoutsSection: () => '', renderWidgetGroups: () => '', notesSection: () => '',
-    conversationApprovalRequests: () => '', conversationPullRequestAsks: () => '', taskTranscripts: () => [{ role: 'do' }],
+    conversationApprovalRequests: () => '', conversationPullRequestAsks: () => '', autoTipSlotHtml: () => '', taskTranscripts: () => [{ role: 'do' }],
     parametersTab: () => 'parameters', timingTab: () => 'timing', micButtonHtml: () => '',
     statusPeekHtml: () => '', taskActions: () => '', narrowViewport: () => false, messageDraft: () => ({ text: '', images: [], files: [] }), SEND_KEYS: 'meta+Enter', fmtKeys: String,
   });

@@ -215,9 +215,9 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     const { handle } = await start(repo, [
       '@branch docs',
       docsCommit,
-      '@ship docs',
+      '@ship docs :: docs: Guide :: First description.',
       "@run cd ../docs && echo more >> docs/guide.md && git commit -qam more",
-      '@ship docs',
+      '@ship docs :: docs: Guide :: Second description.',
       '@incomplete',
     ].join('\n'));
     await expect.poll(async () => said(handle), { timeout: 30_000 }).toMatch(/shipped: docs as .*\n.*\n.*shipped: docs as /);
@@ -228,6 +228,8 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     await expect.poll(async () => (await h.store.eventsOfType((await view(handle)).taskId, 'pull-request.snapshot'))
       .some((event) => (event.payload as any).head === head), { timeout: 30_000 }).toBe(true);
     const { child } = await pullRequest(handle, 1);
+    // Its description is the one the agent opened it with last (wiki features/pr-descriptions).
+    await expect.poll(async () => (await view(child)).reviewInfo?.pullRequestDescription, { timeout: 30_000 }).toBe('Second description.');
     await child.signal('confirm');
     expect((await child.result()).stage).toBe('done');
     expect((await git(repo, ['show', 'main:docs/guide.md'])).stdout).toContain('more');

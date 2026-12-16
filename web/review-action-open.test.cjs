@@ -42,6 +42,7 @@ async function run({ exitFirst }) {
   global.window = { open: (url) => opened.push(url) };
   global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
   global.setStopBtn = () => {};
+  global.markSharedPreviews = () => {};
   global.stripAnsi = (value) => value;
   global.toast = () => {};
   global.wirePullRequestApprovals = () => {};

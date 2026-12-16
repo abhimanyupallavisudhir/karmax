@@ -89,6 +89,23 @@ describe('smoke suite', () => {
     expect(calls.find((call) => call.route === '/api/projects/proj_smoke/tasks')?.body.params).toBeUndefined();
   });
 
+  // 2026-12-16 (Promote 49701217076): right after a deploy, a new task's GET answered
+  // `200 null` (no view published yet, and its live query timed out), and the check
+  // crashed on "Cannot read properties of null (reading 'stage')" though tavya was fine.
+  it('waits for a new task whose view is not there yet', async () => {
+    let polls = 0;
+    const json = (value: unknown) => Response.json(value);
+    const { fetchImpl } = fakeTavya({
+      'GET /api/tasks/task_smoke': () => (++polls <= 2 ? json(null) : json({ stage: 'do', status: 'active' })),
+    });
+    const late = async (url: string, init: RequestInit) =>
+      polls < 3 && new URL(url).pathname === '/api/tasks/task_smoke/conversation' ? json({ role: 'do', messages: [] }) : fetchImpl(url, init);
+    const env = { SMOKE_TOKEN: 'tvp_smoke', SMOKE_PROJECT_ID: 'proj_smoke' };
+    const results = await runSmoke({ url: 'https://s.example', task: true, taskPollMs: 1, fetch: late }, env, quiet);
+    expect(failures(results)).toEqual([]);
+    expect(polls).toBe(3);
+  });
+
   it('fails a task that never answers, and one asked for without credentials', async () => {
     const silent = fakeTavya({}, { answers: false });
     const env = { SMOKE_TOKEN: 'tvp_smoke', SMOKE_PROJECT_ID: 'proj_smoke' };

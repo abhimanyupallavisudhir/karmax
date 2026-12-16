@@ -33,7 +33,7 @@ const SLUG = 'acme/widgets';
 const REMOTE = `git@github.com:${SLUG}.git`;
 
 /** An in-memory GitHub, exercising the exact REST surface karmax uses. */
-function fakeGithub() {
+function fakeGithub(repository: { private?: boolean } = {}) {
   const prs: any[] = [];
   const comments: { number: number; body: string }[] = [];
   const calls: string[] = [];
@@ -48,6 +48,9 @@ function fakeGithub() {
     const json = (status: number, value: unknown) =>
       new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
     if (u.pathname.includes('/compare/')) return json(200, { ahead_by: 0 });
+    // Who can read it: answered only when a test says (else GitHub's 404, read as public).
+    if (repository.private !== undefined && /^\/repos\/[^/]+\/[^/]+$/.test(u.pathname) && method === 'GET')
+      return json(200, { private: repository.private });
     const list = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls$/);
     if (list && method === 'GET') {
       const head = u.searchParams.get('head');
@@ -191,14 +194,15 @@ describe('GitHub PR client', () => {
   it('opens once, then updates the same PR instead of opening a second one', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const first = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'One', body: 'first' });
+    const first = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'One', description: { text: 'first' } });
     expect(first.created).toBe(true);
-    const second = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'Two', body: 'second' });
+    const second = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'Two', description: { text: 'second' } });
     expect(second.created).toBe(false);
     expect(second.pr.number).toBe(first.pr.number);
     expect(gh.prs).toHaveLength(1);
     expect(gh.prs[0].title).toBe('Two');
-    expect(gh.prs[0].body).toBe('second');
+    // Its own marked section (src/integrations/pr-description.ts), refreshed in place.
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description ([0-9a-f]{32}) -->\nsecond\n<!-- \/tavya:description \1 -->$/);
   });
 
   it('proposes a fork branch to its upstream and links GitHub\'s prefilled pull-request page', async () => {
@@ -220,7 +224,7 @@ describe('GitHub PR client', () => {
       return Response.json({ message: 'not found' }, { status: 404 });
     }) as typeof fetch;
     const api = new GithubPrApi('personal-token', { apiBase: 'https://api.github.test', fetch: fetcher });
-    const first = await api.openOrUpdate('acme/widgets', { head: 'tavya/t1', base: 'main', title: 'Fix', body: 'Why', headOwner: 'jane' });
+    const first = await api.openOrUpdate('acme/widgets', { head: 'tavya/t1', base: 'main', title: 'Fix', description: { text: 'Why' }, headOwner: 'jane' });
     expect(first).toMatchObject({ created: true, pr: { number: 3 } });
     expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ head: 'jane:tavya/t1', base: 'main' });
     expect(calls[0]?.path).toBe('/repos/acme/widgets/pulls?state=all&per_page=1&head=jane%3Atavya%2Ft1');
@@ -229,13 +233,13 @@ describe('GitHub PR client', () => {
     await expect(api.findByHead('acme/widgets', 'tavya/t1')).resolves.toBeUndefined();
 
     const link = new URL(upstreamPullRequestUrl('acme/widgets', {
-      base: 'main', headRepository: 'jane/widgets', head: 'tavya/t1', title: 'Fix the widget', body: 'x'.repeat(5000),
+      base: 'main', headRepository: 'jane/widgets', head: 'tavya/t1', title: 'Fix the widget', description: { text: 'x'.repeat(5000) },
     }));
     expect(`${link.origin}${link.pathname}`).toBe('https://github.com/acme/widgets/compare/main...jane:widgets:tavya/t1');
     expect(link.searchParams.get('quick_pull')).toBe('1');
     expect(link.searchParams.get('title')).toBe('Fix the widget');
     expect(link.searchParams.get('body')!.length).toBeLessThan(3100);
-    expect(() => upstreamPullRequestUrl('acme/widgets', { base: 'main', headRepository: '../x', head: 'b', title: '', body: '' }))
+    expect(() => upstreamPullRequestUrl('acme/widgets', { base: 'main', headRepository: '../x', head: 'b', title: '', description: { text: '' } }))
       .toThrow(/repository slug/);
   });
 
@@ -526,20 +530,20 @@ describe('GitHub PR client', () => {
   it('reopens a PR that was closed without merging, but never reopens a merged one', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const { pr } = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const { pr } = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     await api.update(SLUG, pr.number, { state: 'closed' });
-    expect((await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' })).pr.state).toBe('open');
+    expect((await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } })).pr.state).toBe('open');
 
     // Retargeted while closed: reopen first, then change the base (task 387).
     await api.update(SLUG, pr.number, { state: 'closed' });
-    const retargeted = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'release', title: 'T', body: 'b' });
+    const retargeted = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'release', title: 'T', description: { text: 'b' } });
     expect(retargeted.pr).toMatchObject({ number: pr.number, state: 'open' });
     expect(gh.prs[0].base.ref ?? gh.prs[0].base).toBe('release');
 
     // A closed PR GitHub will not reopen is replaced by a fresh one.
     await api.update(SLUG, pr.number, { state: 'closed' });
     gh.prs[0].unreopenable = true;
-    const replaced = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const replaced = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     expect(replaced).toMatchObject({ created: true, pr: { state: 'open' } });
     expect(replaced.pr.number).not.toBe(pr.number);
     gh.prs.splice(1);
@@ -547,7 +551,7 @@ describe('GitHub PR client', () => {
 
     gh.prs[0].state = 'closed';
     gh.prs[0].merged_at = '2026-01-01T00:00:00Z';
-    const merged = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const merged = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     expect(merged.pr.state).toBe('closed');
     expect(merged.pr.merged).toBe(true);
   });
@@ -555,7 +559,7 @@ describe('GitHub PR client', () => {
   it.each(['merged', 'closed'])('opens a fresh PR for new work after a %s PR', async (state) => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const input = { head: 'karmax/followup', base: 'main', title: 'Follow-up', body: 'New work' };
+    const input = { head: 'karmax/followup', base: 'main', title: 'Follow-up', description: { text: 'New work' } };
     const original = await api.openOrUpdate(SLUG, input);
     gh.prs[0].state = 'closed';
     if (state === 'merged') gh.prs[0].merged_at = '2026-01-01T00:00:00Z';
@@ -574,7 +578,7 @@ describe('GitHub PR client', () => {
   it('adopts the existing PR when GitHub rejects the create as a duplicate', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    await api.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', body: 'b' });
+    await api.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', description: { text: 'b' } });
     // A racing creator sees no PR from `findByHead`, so it POSTs and gets a 422.
     const raced = new GithubPrApi('t', { ...gh.options, fetch: (async (url: string, init: RequestInit = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).includes('/pulls?')) {
@@ -583,7 +587,7 @@ describe('GitHub PR client', () => {
       }
       return gh.fetcher(url as any, init);
     }) as unknown as typeof fetch });
-    const result = await raced.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', body: 'b' })
+    const result = await raced.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', description: { text: 'b' } })
       .catch((e) => e as Error);
     expect(result).toBeInstanceOf(Error); // both lookups blind → the 422 surfaces
     expect(gh.prs).toHaveLength(1);
@@ -2661,6 +2665,90 @@ describe('Sub-task landing freshness (GH-26)', () => {
 });
 
 describe('PR stage (remote policy "pr")', () => {
+  // Decision C (wiki features/pr-descriptions): the agent's report, written for
+  // the task's conversation, is published only where that conversation's readers
+  // are; anywhere else only what it wrote for the pull request.
+  const report = 'Built the greeter. Trade-off: no i18n. A customer\'s bill was $451.54.';
+  async function committedWorld(gh: ReturnType<typeof fakeGithub>, taskId: string) {
+    const core = await coreFor(gh);
+    const repo = await repoWithGithubOrigin(taskId);
+    const handle = await core.createWorld({ taskId, repo, base: 'main', target: 'main', kind: 'worktree' });
+    await fs.promises.writeFile(path.join(handle.root, 'feature.txt'), 'x');
+    await git(handle.root, ['add', '-A']);
+    await git(handle.root, ['commit', '-q', '-m', 'work']);
+    return { core, handle };
+  }
+
+  it('describes a private repository\'s pull request with the agent\'s report, refreshed from the newer one', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_private');
+    await core.openPr(handle, 'main', { title: 'Greeter', report, summary: '1 file(s) changed.', changedFileCount: 1 });
+    expect(gh.prs[0].body).toContain(`\n${report}\n\n---\n`);
+    expect(gh.prs[0].body).toContain('task_desc_private');
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Newer report: fixed the review comments.', changedFileCount: 1 });
+    expect(gh.prs).toHaveLength(1);
+    expect(gh.prs[0].body).toContain('Newer report: fixed the review comments.');
+    expect(gh.prs[0].body).not.toContain(report);
+    await core.destroyWorld(handle);
+  });
+
+  it('never publishes the report in a public repository: its description, else the count of files', async () => {
+    const gh = fakeGithub({ private: false });
+    const { core, handle } = await committedWorld(gh, 'task_desc_public');
+    await core.openPr(handle, 'main', { title: 'Greeter', report, summary: 'Signalled: the bill was $451.54.', changedFileCount: 1 });
+    expect(gh.prs[0].body).not.toContain('451.54');
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\n1 file\(s\) changed\.\n\n---\ntavya task/);
+    await core.openPr(handle, 'main', { title: 'Greeter', report, description: 'Adds a greeter. Trade-off: English only.', changedFileCount: 1 });
+    expect(gh.prs[0].body).toContain('\nAdds a greeter. Trade-off: English only.\n\n---\n');
+    expect(gh.prs[0].body).not.toContain('451.54');
+    // Visibility nobody could read counts as public.
+    const unknown = fakeGithub();
+    const other = await committedWorld(unknown, 'task_desc_unknown');
+    await other.core.openPr(other.handle, 'main', { title: 'Greeter', report, changedFileCount: 1 });
+    expect(unknown.prs[0].body).not.toContain('451.54');
+    await core.destroyWorld(handle);
+    await other.core.destroyWorld(other.handle);
+  });
+
+  it('keeps a description someone wrote over a refresh, and the notes added around its own', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_edited');
+    await core.openPr(handle, 'main', { title: 'Greeter', report });
+    // A reviewer adds a note below tavya's section: tavya keeps it and still refreshes its own.
+    gh.prs[0].body = `${gh.prs[0].body}\n\nReviewer: please also check the docs.`;
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Second report.' });
+    expect(gh.prs[0].body).toContain('Second report.');
+    expect(gh.prs[0].body.endsWith('\n\nReviewer: please also check the docs.')).toBe(true);
+    // Someone rewrites the description (#1507's agent PATCHed it through the github tool).
+    const written = '## What\'s built\n- A greeter\n\n## Trade-offs\n- English only';
+    gh.prs[0].body = written;
+    await core.openPr(handle, 'main', { title: 'Greeter v2', report: 'Third report.' });
+    expect(gh.prs[0].body).toBe(written);
+    expect(gh.prs[0].title).toBe('Greeter v2');
+    const events = (await core.store.eventsSince('task_desc_edited', 0)).filter((event: any) => event.type === 'pr.updated');
+    expect(events.at(-1)?.payload).toMatchObject({ descriptionKept: true });
+    await core.destroyWorld(handle);
+  });
+
+  it('takes over the old file-count body it wrote before, and only that', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_legacy');
+    await core.openPr(handle, 'main', { title: 'Greeter', report });
+    gh.prs[0].body = `1 file(s) changed.\n\n---\ntavya task \`task_desc_legacy\` · branch \`${handle.branch}\``;
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Report.' });
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\nReport\.\n/);
+    await core.destroyWorld(handle);
+  });
+
+  it('cuts a report too long for GitHub, keeping the footer that names the task', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_long');
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Line of the report 😀\n'.repeat(5_000) });
+    expect(Buffer.byteLength(gh.prs[0].body)).toBeLessThanOrEqual(65_536);
+    expect(gh.prs[0].body).toMatch(/… \(truncated\)\n\n---\ntavya task `task_desc_long`/);
+    await core.destroyWorld(handle);
+  });
+
   it('pushes the task branch and opens a PR carrying the task summary', async () => {
     const gh = fakeGithub();
     const core = await coreFor(gh);
@@ -2670,7 +2758,7 @@ describe('PR stage (remote policy "pr")', () => {
     await git(handle.root, ['add', '-A']);
     await git(handle.root, ['commit', '-q', '-m', 'work']);
 
-    const opened = await core.openPr(handle, 'main', { title: 'Add a feature', summary: 'Adds feature.txt.' });
+    const opened = await core.openPr(handle, 'main', { title: 'Add a feature', description: 'Adds feature.txt.' });
     expect(opened).toHaveLength(1);
     expect(opened[0]).toMatchObject({ repo: 'svc', slug: SLUG, number: 1, state: 'open' });
     expect(gh.prs[0].title).toBe('Add a feature');
@@ -2683,11 +2771,12 @@ describe('PR stage (remote policy "pr")', () => {
     expect((await git(origin, ['rev-parse', '--verify', handle.branch])).code).toBe(0);
 
     // Re-running the stage (retry, or a follow-up that reopened Do) updates it.
-    const again = await core.openPr(handle, 'main', { title: 'Add a feature v2', summary: 'More.' });
+    const again = await core.openPr(handle, 'main', { title: 'Add a feature v2', description: 'More.' });
     expect(again[0]!.number).toBe(1);
     expect(gh.prs).toHaveLength(1);
     expect(gh.prs[0].title).toBe('Add a feature v2');
-    await core.openPr(handle, 'main', { summary: '😀'.repeat(70_000) });
+    expect(gh.prs[0].body).toContain('More.');
+    await core.openPr(handle, 'main', { description: '😀'.repeat(70_000) });
     expect(Buffer.byteLength(gh.prs[0].body, 'utf8')).toBeLessThanOrEqual(65_536);
     expect(gh.prs[0].body).toContain('task_pr1');
     expect(gh.prs[0].body).not.toContain('\uFFFD');
@@ -3676,13 +3765,13 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
   it('opens the pull request as the App for a creator with no GitHub account, naming them', async () => {
     const { core, gh, handle, task } = await setup({ github: 'none' });
     core.store.connectUserNames(() => [{ id: 'member', name: 'Mira Member', email: 'mira@example.com' }]);
-    const opened = await core.openPr(handle, 'main', { title: 'Member task', summary: 'Changed the intro.' });
+    const opened = await core.openPr(handle, 'main', { title: 'Member task', description: 'Changed the intro.' });
     expect(opened.map((pr: TaskPullRequest) => pr.slug)).toEqual([SLUG, WIKI_SLUG]);
     expect(gh.prs.map((pr) => pr.body)).toEqual([
       expect.stringContaining('Requested in tavya by Mira Member'),
       expect.stringContaining('Requested in tavya by Mira Member'),
     ]);
-    expect(gh.prs[0].body).toMatch(/^Changed the intro\./);
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\nChanged the intro\./);
     expect(gh.tokens).toContain('Bearer installation-token');
     expect(gh.tokens).not.toContain('Bearer member-token');
     const events = (await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'pr.opened-by-app');

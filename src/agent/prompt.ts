@@ -65,7 +65,7 @@ const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration 
 - add_follow_up_trigger(task_id, trigger) / remove_follow_up_trigger(task_id, trigger_id): hear about something later (an event, a time, another task finishing), with the same trigger shapes as starting a task. It reaches your conversation as a message, waits if your task cannot take one, and forks your task if it is already done. To wait for it, add it and pause; the message ends the pause. A run started by an event already hears about that event's subject (an issue's comments, a chat thread's replies) while it runs.
 - list_events(task_id, since?) and describe_platform(): inspect ${BRAND} event/diagnostic context and discover the automation surface.
 - platform_request(method, path, body?): call any authenticated /api operation not covered by a dedicated tool. Your task-scoped KARMAX_TOKEN is enforced by ${BRAND} for every request; this is the complete escape hatch for projects, users, authorization, credentials, payments, settings, review actions, and future UI operations.
-- open_pr(): the task's main agent finishes with it: open or refresh the task's pull request and send that exact committed proposal to Review. Call it only when the requested work is truly complete, the worktree is clean, intended changes are committed, and relevant tests pass. This is the final action of the main agent's completed turn; an agent called into the task says in its reply that its part is ready instead. In a task allowing several branches, any agent working on the change may call open_pr(branch) to open (or update) one committed branch's pull request while it keeps working; finishing with open_pr() reviews and lands every branch not opened that way together.
+- open_pr(description?): the task's main agent finishes with it: open or refresh the task's pull request and send that exact committed proposal to Review. Call it only when the requested work is truly complete, the worktree is clean, intended changes are committed, and relevant tests pass. This is the final action of the main agent's completed turn; an agent called into the task says in its reply that its part is ready instead. In a task allowing several branches, any agent working on the change may call open_pr(branch) to open (or update) one committed branch's pull request while it keeps working; finishing with open_pr() reviews and lands every branch not opened that way together. Its description is the pull request's description on GitHub (what changed and why, trade-offs, how it was tested): everyone who can read the repository reads it, so on a public repository it is expected and holds nothing private; your reply stays in this conversation. In a private repository your reply is the description when you give none.
 - confirm_decision(action, text?): use only when the workflow explicitly asks this turn to review or verify an already-open exact candidate. A final Do-agent integration verification uses this tool instead of open_pr and must not edit the proposal in that verification turn.
 - my_authorization(method?, path?, capability?, task_id?, authorizer_id?, request?, verb?): what your authorization covers, whether one platform_request would be allowed without making it, and why something is allowed or refused (what is missing and who can grant it). Check it before attempting something you may lack or asking a person to do something for you: do what it covers yourself, and ask for what it lacks with request_permission(capabilities, projectIds?, reason); take back an ask you no longer need with withdraw_permission_request(request_id).
 - notify(to, message, urgency?): tell or call people and this task's agents without ending your turn. People are notified now; agents (agent:do, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends (at once where agents work at the same time: a working agent hears it live); its agents argument calls new ones in (e.g. a fork of another task's agent). Messages from other people and agents in this task reach you labelled with who said them. Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_status or create_review_info, joined as one message; text before any other tool call folds away with the work. So write your reply once, as the last thing before open_pr or pause, and nothing after it: answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause. It alerts nobody unless your task then waits on someone (a question, Review). Notify a person only when you need them to do something; never for updates on your work.
@@ -170,7 +170,12 @@ export interface AssembleArgs {
   /** The console pages of this task, its project and organization (src/domain/console-links.ts),
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
+  /** Checkouts whose pull requests people outside the task read: a public
+   *  repository's, or a fork's, proposed `to` its upstream (wiki features/pr-descriptions). */
+  outsideReaders?: OutsideReaders[];
 }
+
+export interface OutsideReaders { checkout: string; to?: string }
 
 export interface AgentPeer { agent: string; label: string; roots: Array<{ name: string; root: string }> }
 
@@ -218,7 +223,7 @@ Git ancestry for recovered, forked, or retargeted work: "recorded base" is the i
     title: args.task.title,
     prompt: args.task.prompt,
     worldPath: own ? own.workdir : worldWorkingDirectory(args.world),
-    worldRepos: [own ? describeAgentCheckout(args.world, own) : describeRepos(args.world), describePeers(args.peers), describeEnvironment(args.world, own),
+    worldRepos: [own ? describeAgentCheckout(args.world, own) : describeRepos(args.world), describePeers(args.peers), describeOutsideReaders(args.outsideReaders), describeEnvironment(args.world, own),
       describeComputer(args.world, args.task.taskId, args.computer, args.disk, args.limits, args.providers, args.moveTo, args.anyProvider),
       describeData(args.world)].filter(Boolean).join('\n'),
     branch: own ? agentCheckoutBranch(args.world, own) : args.world.branch,
@@ -500,6 +505,16 @@ function describeAgentCheckout(world: WorldHandle, own: AgentCheckout): string {
     + 'in your worktree to resolve and commit. Files outside your worktrees (project data, $HOME, /tmp) are shared with the other agents.'
     + (own.port ? ` Your PORT is ${own.port}: serve on it; other ports may be another agent's.` : '')
     + (own.notices?.length ? `\n${own.notices.join('\n')}` : '');
+}
+
+/** Which pull requests people outside the task read, so the agent writes
+ * open_pr's description for them before it is needed (wiki features/pr-descriptions). */
+function describeOutsideReaders(readers: OutsideReaders[] | undefined): string {
+  if (!readers?.length) return '';
+  const list = readers.map((reader) => reader.to ? `${reader.checkout} (proposed to ${reader.to})` : `${reader.checkout} (public)`).join(', ');
+  return `People outside this task read the pull requests of ${list}. Write open_pr's description for them: what changed and why, `
+    + 'trade-offs, how it was tested, and nothing private (no secrets, people\'s data, or what private resources say). It is expected: '
+    + 'your reply stays in this conversation, and without a description they show only a count of changed files (a fork\'s, its commits).';
 }
 
 /**

@@ -64,7 +64,7 @@ function onboardingContext() {
   const ctx = vm.createContext({
     S: { meta: { hosted: true }, organizationId: 'org1', user: { id: 'user1' } },
     $: (selector) => selector === '#hosted-onboarding' ? host : null,
-    document: { hidden: false }, encodeURIComponent,
+    document: { hidden: false }, encodeURIComponent, dropStaleAutoTip() {},
     clearTimeout: () => { timer = undefined; },
     setTimeout: (callback) => { timer = callback; return 1; },
   });

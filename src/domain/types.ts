@@ -1128,6 +1128,9 @@ export interface ShipBranchRequest {
    *  published when the pull request is approved, before its code lands.
    *  `false`: it publishes none. Omitted: it keeps what it carries. */
   data?: boolean;
+  /** Its description, for whoever can read the repository (open_pr's
+   *  `description`). Omitted: it keeps the one it has. */
+  description?: string;
   /** The task's agent that shipped it (participant key; absent: the main
    *  agent). What its pull request later needs is said to that agent. */
   participant?: string;
@@ -1823,6 +1826,10 @@ export interface ReviewInfo {
    * See the `signal_completion` note in src/agent/runtime.ts.
    */
   completion?: 'finished' | 'signalled' | 'stalled' | 'raised';
+  /** What the agent wrote for its pull request's description (open_pr's
+   *  `description`), for whoever can read the repository. The newest stands
+   *  until another replaces it (wiki features/pr-descriptions). */
+  pullRequestDescription?: string;
 }
 
 export type ActionKind = 'signal' | 'update' | 'query';
@@ -2004,7 +2011,7 @@ export interface ParticipantWait {
   /** When it ends at the latest (epoch ms); absent for an ask without one. */
   until?: number;
   /** Its question, when it asked: whom, and the ask items it opened. */
-  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
     | { kind: 'parent' | 'responder'; detail: string; items?: string[];
       /** A top-level task's question put to the agent that created it: that task (#1391). */
       reviewerTask?: string };
@@ -2346,7 +2353,12 @@ export interface TaskView {
     /** Whose wait this is, when it is not the main agent's: an agent called in
      * (`agent-1`), a Reviewer or the Responder pausing on its own
      * (software-dev-participant-waits-v1). */
-    participant?: string };
+    participant?: string;
+    /** `human`: the question came by the task's Responder route (a pause
+     * asking no one in particular, or a turn ending in a question), so an
+     * agent Responder could have answered it — not an escalation to named
+     * people (wiki features/automation-tips). */
+    route?: 'responder' };
   /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
    * it may still decide with respond_to_sub_task — asked itself, or while a fork
    * of it reviews (the first decision wins). */
@@ -2456,7 +2468,9 @@ export interface TaskInput {
    *  the parent's checkout `checkout` through `world`, a view of the PARENT's
    *  world narrowed to that snapshot's worktree; it has no world or agent of its
    *  own. Changes it needs go to the parent's agent, which opens it again. */
-  shippedFrom?: { taskId: string; checkout: string; world?: WorldHandleRef; data?: PullRequestData[] };
+  shippedFrom?: { taskId: string; checkout: string; world?: WorldHandleRef; data?: PullRequestData[];
+    /** The pull request's description, as its agent wrote it (open_pr's `description`). */
+    description?: string };
   command?: string;
   /** software-dev ≥1.29: when `command` (the task's own code) fails, `fail` ends the task;
    *  `agent` hands it to the Do agent with the output. */

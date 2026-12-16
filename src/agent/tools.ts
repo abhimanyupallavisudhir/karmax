@@ -51,6 +51,9 @@ export interface ToolSchema {
 }
 
 const MAX_OUTPUT = 12_000;
+/** A pull request's description as an agent may write it: GitHub holds 65,536
+ *  characters, and tavya's footer and markers need some of them. */
+export const MAX_PR_DESCRIPTION = 60_000;
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -1379,10 +1382,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'open_pr',
     description:
       'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. An agent called into the task says in its reply that its part is ready instead. '
-      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
+      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing. '
+      + 'Write `description` for whoever can read the repository: on a public one that is anyone, so it is expected there and must hold nothing private '
+      + '(no secrets, people\'s data, or what private resources say); your reply stays in this conversation, and a public pull request without a description says only how many files changed. '
+      + 'In a private repository your final reply is its description when you give none.',
     parameters: {
       type: 'object',
       properties: {
+        description: { type: 'string', description: 'The pull request\'s description (Markdown): what changed and why, trade-offs, how it was tested. '
+          + 'Anyone who can read the repository reads it: on a public repository, anyone. Default: your final reply in a private repository; '
+          + `only the count of changed files in a public one. At most ${MAX_PR_DESCRIPTION} characters. With \`branch\`: that branch's pull request.` },
         branch: { type: 'string', description: 'Several-branch tasks: a branch (checkout) name — a repository\'s checkout counts — to open or update its own pull request now while you keep working. Omit when you are finished: what was not opened this way is reviewed and lands together.' },
         title: { type: 'string', description: 'With `branch`: a title for that pull request (default: the branch name and this task\'s title).' },
         data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project data) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
@@ -2434,16 +2443,21 @@ export function platformToolHandlers(
       return 'completion recorded';
     },
     async open_pr(args) {
+      const description = typeof args?.description === 'string' && args.description.trim() ? args.description.trim() : undefined;
+      // Said here, so its author decides what to leave out: never cut silently.
+      if (description && description.length > MAX_PR_DESCRIPTION)
+        throw new Error(`description is ${description.length} characters; a pull request's holds at most ${MAX_PR_DESCRIPTION} with ${BRAND}'s footer: shorten it and call open_pr again`);
       if (args?.branch !== undefined && String(args.branch).trim()) {
         if (!ctx.shipBranch) throw new Error('opening one branch\'s pull request is not available in this turn; finish with open_pr instead');
         const name = String(args.branch).trim();
-        const shipped = await ctx.shipBranch({ name, ...(args?.title ? { title: String(args.title) } : {}), ...(typeof args?.data === 'boolean' ? { data: args.data } : {}) });
+        const shipped = await ctx.shipBranch({ name, ...(args?.title ? { title: String(args.title) } : {}), ...(typeof args?.data === 'boolean' ? { data: args.data } : {}),
+          ...(description ? { description } : {}) });
         return shipped.updated
           ? `The pull request for "${name}" now has your latest commit of it and goes through Review again. Keep working.`
           : `The pull request for "${name}" is open (branch ${shipped.branch}): it is reviewed and lands on its own, as committed now. It is part of this task, not a sub-task. `
             + `Keep working. If it needs a change you will be told: make it in "${name}", commit, and call open_pr with branch "${name}" again. Call open_pr without a branch when you are finished.`;
       }
-      await ctx.openPr();
+      await ctx.openPr(description);
       // Never a refusal: the proposal is requested; open agent items are named
       // so the agent finishes, drops or explains them (wiki features/task-status).
       const open = ctx.taskId && ctx.platformRequest
