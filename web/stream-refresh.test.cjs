@@ -70,6 +70,7 @@ test('RQ-1: markdown renders are cached with bounded text size and option-sensit
   let renders = 0;
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, globalThis: { KarmaxMarkdown: { renderMarkdown: (text, opts) => { renders++; return text + opts.math; } } }, Map });
   vm.runInContext(fn('renderMarkdown'), ctx);
+  vm.runInContext(fn('highlightFences'), ctx);
   assert.equal(ctx.renderMarkdown('hello', { math: true }), 'hellotrue');
   ctx.renderMarkdown('hello', { math: true }); assert.equal(renders, 1);
   ctx.renderMarkdown('hello', { math: false }); assert.equal(renders, 2);

@@ -31,7 +31,7 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
-import { engineFor, type Decision } from './authz/index.js';
+import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
 import { elicitationDecidersText } from './authz/rules/requests.js';
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
@@ -14520,6 +14520,47 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (fs.statSync(real).size > 50 * 1024 * 1024) throw new Error('wiki file is too large to show here');
       return { name: path.basename(file), data: fs.readFileSync(real) };
     } finally { await remote?.release(); }
+  }
+
+  /**
+   * A public project's or organization's wiki (wiki features/public-projects):
+   * its canonical pages, read-only, for anyone — never a task's or a branch's
+   * version. Undefined unless the engine's `public-read` allows it, for the
+   * public principal; it never creates a wiki that is not there.
+   */
+  private async publicWikiRoot(scope: WikiScope, id: string): Promise<string | undefined> {
+    const decision = await this.authz.authorize(PUBLIC_PRINCIPAL, { kind: PUBLIC_READ, ...(scope === 'organization' ? { what: 'organization-wiki' } : {}) },
+      scope === 'project' ? { projectId: id } : { organizationId: id });
+    return decision.allow ? wikiRoot(this.deps.contentDir ?? paths().content, scope, id) : undefined;
+  }
+
+  /** `readWiki` of a public wiki: a page, a section's contents, or the whole tree; undefined when it is not public. */
+  async readPublicWiki(scope: WikiScope, id: string, rel = '') {
+    const root = await this.publicWikiRoot(scope, id);
+    if (!root) return undefined;
+    const view = { ...(scope === 'project' ? { branch: PROJECT_WIKI_BRANCH } : {}), writable: false };
+    if (!fs.existsSync(root)) return { scope, id, path: safeWikiPath(rel), toc: listWiki(root, rel), unconditional: [], tocText: '', view };
+    return this.readWikiFromRoot(scope, id, rel, root, view);
+  }
+
+  /** One file of a public wiki (an image a page shows); undefined when it is not public or not there. */
+  async readPublicWikiFile(scope: WikiScope, id: string, rel: string): Promise<{ name: string; data: Buffer } | undefined> {
+    const root = await this.publicWikiRoot(scope, id);
+    const file = safeWikiPath(rel);
+    if (!root || !file || file.split('/').some((segment) => segment === '.git' || segment.startsWith('.'))) return undefined;
+    try {
+      const realRoot = fs.realpathSync(root);
+      const real = fs.realpathSync(path.join(root, file));
+      if (!real.startsWith(realRoot + path.sep) || !fs.statSync(real).isFile() || fs.statSync(real).size > 50 * 1024 * 1024) return undefined;
+      return { name: path.basename(file), data: fs.readFileSync(real) };
+    } catch { return undefined; }
+  }
+
+  /** Grep a public wiki; undefined when it is not public. */
+  async searchPublicWiki(scope: WikiScope, id: string, query: string) {
+    const root = await this.publicWikiRoot(scope, id);
+    if (!root) return undefined;
+    return { scope, id, query, hits: fs.existsSync(root) ? searchWiki(root, query) : [] };
   }
 
   /** Grep a wiki in the view asked for; `view` says which (a task's

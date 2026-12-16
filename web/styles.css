@@ -5956,18 +5956,18 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-table { border-collapse: collapse; font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 .files-table th, .files-table td { padding: 5px 12px; border-bottom: 1px solid var(--line); border-right: 1px solid color-mix(in srgb, var(--line) 60%, transparent); text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
 .files-table th { position: sticky; top: 0; background: var(--surface-2); font-weight: 600; }
-/* Code colours from the look's own tokens, so light and dark follow it. */
-.files-code .hljs-keyword, .files-code .hljs-selector-tag, .files-code .hljs-doctag, .files-code .hljs-meta .hljs-keyword { color: var(--accent); }
-.files-code .hljs-string, .files-code .hljs-regexp, .files-code .hljs-addition, .files-code .hljs-meta .hljs-string { color: var(--merged); }
-.files-code .hljs-number, .files-code .hljs-literal, .files-code .hljs-symbol, .files-code .hljs-bullet, .files-code .hljs-variable.constant_ { color: var(--working); }
-.files-code .hljs-comment, .files-code .hljs-quote { color: var(--ink-3); font-style: italic; }
-.files-code .hljs-title, .files-code .hljs-section, .files-code .hljs-name, .files-code .hljs-selector-id, .files-code .hljs-selector-class { color: color-mix(in srgb, var(--viz-2) 70%, var(--ink)); }
-.files-code .hljs-built_in, .files-code .hljs-type, .files-code .hljs-title.class_ { color: color-mix(in srgb, var(--accent) 55%, var(--merged)); }
-.files-code .hljs-attr, .files-code .hljs-attribute, .files-code .hljs-property, .files-code .hljs-template-variable { color: color-mix(in srgb, var(--accent) 60%, var(--ink)); }
-.files-code .hljs-meta { color: var(--ink-3); }
-.files-code .hljs-deletion { color: var(--danger); }
-.files-code .hljs-emphasis { font-style: italic; }
-.files-code .hljs-strong { font-weight: 700; }
+/* Code colours from the look's own tokens, so light and dark follow it: Files and the conversation's fenced code alike. */
+:is(.files-code, .md-code) .hljs-keyword, :is(.files-code, .md-code) .hljs-selector-tag, :is(.files-code, .md-code) .hljs-doctag, :is(.files-code, .md-code) .hljs-meta .hljs-keyword { color: var(--accent); }
+:is(.files-code, .md-code) .hljs-string, :is(.files-code, .md-code) .hljs-regexp, :is(.files-code, .md-code) .hljs-addition, :is(.files-code, .md-code) .hljs-meta .hljs-string { color: var(--merged); }
+:is(.files-code, .md-code) .hljs-number, :is(.files-code, .md-code) .hljs-literal, :is(.files-code, .md-code) .hljs-symbol, :is(.files-code, .md-code) .hljs-bullet, :is(.files-code, .md-code) .hljs-variable.constant_ { color: var(--working); }
+:is(.files-code, .md-code) .hljs-comment, :is(.files-code, .md-code) .hljs-quote { color: var(--ink-3); font-style: italic; }
+:is(.files-code, .md-code) .hljs-title, :is(.files-code, .md-code) .hljs-section, :is(.files-code, .md-code) .hljs-name, :is(.files-code, .md-code) .hljs-selector-id, :is(.files-code, .md-code) .hljs-selector-class { color: color-mix(in srgb, var(--viz-2) 70%, var(--ink)); }
+:is(.files-code, .md-code) .hljs-built_in, :is(.files-code, .md-code) .hljs-type, :is(.files-code, .md-code) .hljs-title.class_ { color: color-mix(in srgb, var(--accent) 55%, var(--merged)); }
+:is(.files-code, .md-code) .hljs-attr, :is(.files-code, .md-code) .hljs-attribute, :is(.files-code, .md-code) .hljs-property, :is(.files-code, .md-code) .hljs-template-variable { color: color-mix(in srgb, var(--accent) 60%, var(--ink)); }
+:is(.files-code, .md-code) .hljs-meta { color: var(--ink-3); }
+:is(.files-code, .md-code) .hljs-deletion { color: var(--danger); }
+:is(.files-code, .md-code) .hljs-emphasis { font-style: italic; }
+:is(.files-code, .md-code) .hljs-strong { font-weight: 700; }
 @media (max-width: 720px) {
   .files-source > .files-chip { display: none; }
   .files-row { padding-right: 10px; }
@@ -6400,6 +6400,58 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .auto-approvals .aa-row.revoked .aa-what { text-decoration: line-through; color: var(--ink-3); }
 .az-route { font-size: var(--fs-12); color: var(--ink-3); }
 
+/* ── Public view (wiki features/public-projects) ──────────────────────────────
+   A public project read by someone without access: one slim bar (the mark, a
+   quiet "Public · Read-only", sign-in), a rail of its public projects, and the
+   console's own pages with nothing that writes. */
+.public-bar {
+  flex: none; display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 14px;
+  background: var(--rail-bg); border-bottom: 1px solid var(--line); z-index: 30;
+}
+.public-bar .spacer { flex: 1; }
+.public-bar .brand, .public-bar .btn, .public-badge, .public-bar .info-dot { flex: none; }
+.public-bar .btn { white-space: nowrap; }
+.public-bar .mobile-menu { display: none; flex: none; }
+.public-badge {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 9px; margin-left: 6px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2);
+  font-size: var(--fs-12); font-weight: 500; white-space: nowrap;
+}
+.public-bar .info-dot { margin-left: -6px; }
+.public-rail .rail-list { padding-top: 12px; }
+.public-rail-org { font-weight: 650; color: var(--ink); }
+.public-rail-projects { display: flex; flex-direction: column; gap: 1px; margin: 4px 0; }
+.public-rail .rail-row[aria-current="page"] { background: var(--surface-2); color: var(--ink); }
+.public-home { max-width: 720px; padding: 32px 28px; }
+.public-home h1 { margin: 0 0 18px; font-size: var(--fs-22, 22px); font-weight: 650; letter-spacing: -0.02em; }
+.public-projects { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.public-project {
+  display: flex; align-items: center; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--r-md, 10px);
+  background: var(--surface); color: var(--ink); font-weight: 550; text-decoration: none;
+}
+.public-project:hover { border-color: var(--accent); }
+.public-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 720px) {
+  .public-bar .mobile-menu { display: inline-flex; }
+  .public-bar { gap: 8px; padding: 0 10px; }
+  .public-bar .wordmark { display: none; }
+  .public-badge { margin-left: 0; }
+  .public-view .public-rail { position: fixed; inset: 52px auto 0 0; width: min(280px, 84vw); transform: translateX(-100%); transition: transform .18s; z-index: 40; }
+  .public-view .public-rail.mobile-open { transform: none; }
+  .public-view .body { grid-template-columns: 1fr; }
+}
+/* Fail-closed: whatever a page draws that writes is never shown in a public view. */
+.public-view :is(.composer, #composer, .msg-compose, .rail-new, #rail-new-task, #rail-ask, #mobile-ask, #bell, .todo-reply, .todo-dismiss,
+  .todo-add, .todo-actions, .review-run, [data-kind="run"], [data-kind="payment"], .task-actions, .bookmark-toggle, .msg-actions, .tasks-new,
+  .new-task-btn, .list-new, .share-btn, .fork-btn, .stage-picker, .title-edit, .tf-launch) { display: none !important; }
+/* People & authorization → Public projects: each project's switch under the organization's. */
+.setting-row.setting-sub > .setting-label { padding-left: 18px; font-weight: 450; color: var(--ink-2); }
+.setting-note { margin-left: 8px; color: var(--ink-3); font-size: var(--fs-12); text-decoration: underline dotted; }
+@media (max-width: 420px) {
+  /* The sign-in form offers creating an account too. */
+  .public-bar #public-get-started { display: none; }
+}
+
 /* A one-line notice (a session not backed up): its tooltip and suggested step inline. */
 .agent-activity.compact .activity-head { align-items: center; gap: 6px; }
 .agent-activity.compact .info-dot { margin: 0; }
@@ -6473,3 +6525,75 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .profile-tip-off { display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; }
 
 .auto-tip-nowrap { white-space: nowrap; }
+
+/* ── Select text → Copy / Screenshot (web/selection-share.js) ───────────────
+   A small toolbar beside a selection in the conversation or Files: Copy as
+   Markdown, Copy as image. After a screenshot it shows what was copied, with
+   Download (Share on a phone). Design: design/selection-share/DESIGN.md. */
+.sel-menu {
+  position: fixed; left: 0; top: 0; z-index: 96; display: flex; align-items: center; gap: 2px; padding: 3px;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08), 0 8px 24px -6px rgba(20, 20, 40, .22);
+  -webkit-user-select: none; user-select: none;
+}
+.sel-menu[hidden] { display: none; }
+.sel-btn {
+  display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px;
+  background: transparent; color: var(--ink-2); cursor: pointer; text-decoration: none;
+}
+.sel-menu.touch .sel-btn { width: 44px; height: 44px; }
+.sel-btn:hover { background: var(--tint); color: var(--ink); }
+.sel-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sel-btn.done { color: var(--merged); }
+.sel-btn.failed { color: var(--danger); }
+.sel-btn:disabled { cursor: progress; }
+.sel-spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--ink-2); animation: sel-spin .8s linear infinite; }
+@keyframes sel-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .sel-spin { animation-duration: 2.4s; } }
+.sel-menu.sel-result { gap: 6px; padding: 5px; }
+.sel-thumb { position: relative; display: block; }
+.sel-thumb img { display: block; width: auto; max-width: 168px; max-height: 120px; border-radius: 7px; border: 1px solid var(--line); }
+.sel-ok {
+  position: absolute; right: -5px; top: -5px; display: grid; place-items: center; width: 18px; height: 18px;
+  border-radius: 50%; background: var(--merged); color: var(--surface); box-shadow: 0 0 0 2px var(--surface);
+}
+.sel-menu.sel-result .sel-btn { align-self: flex-start; }
+
+/* The card a screenshot draws: drawn out of sight, in the page's own look. */
+.shot-frame {
+  position: fixed; left: -100000px; top: 0; display: block; width: max-content; padding: 28px;
+  background:
+    radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 60%),
+    radial-gradient(120% 90% at 100% 100%, color-mix(in srgb, #c46bd9 18%, transparent), transparent 60%),
+    color-mix(in srgb, var(--accent) 8%, var(--paper));
+  color: var(--ink); font-family: var(--font-ui); pointer-events: none;
+}
+.shot-card {
+  width: max-content; min-width: 380px; max-width: 640px; box-sizing: border-box; padding: 22px 24px 14px; border-radius: 16px;
+  background: var(--surface); color: var(--ink);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent), 0 2px 4px rgba(20, 20, 50, .05), 0 18px 40px -12px rgba(30, 30, 80, .35);
+}
+.shot-frame.shot-cut .shot-card > .shot-part:last-of-type { max-height: 3800px; overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 80px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 80px), transparent); }
+.shot-card .msg-text { font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.shot-part + .shot-part { margin-top: 16px; }
+.shot-said { margin-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.shot-said time { margin-left: 6px; font-weight: 450; color: var(--ink-3); }
+.shot-body.shot-user { padding: 8px 12px; border-radius: 12px; background: var(--bubble); }
+.shot-link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .2em; }
+/* An image cannot scroll: long lines wrap. */
+.shot-card .md-code > code, .shot-card .md-scroll { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-mask-image: none; mask-image: none; }
+.shot-card .md-table :is(th, td):not(.md-nowrap) { min-width: 6em; }
+.shot-path { display: flex; align-items: baseline; gap: 8px; margin: -4px 0 12px; font: 500 12px/1.3 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
+.shot-lines { color: var(--ink-3); white-space: nowrap; }
+.shot-code { padding: 10px 0; border-radius: 10px; background: var(--tint); font-size: 12.5px; overflow: visible; }
+.shot-line { display: flex; }
+.shot-ln { flex: none; width: 44px; padding-right: 14px; text-align: right; color: var(--ink-3); }
+.shot-lc { white-space: pre-wrap; overflow-wrap: anywhere; padding-right: 16px; }
+.shot-foot { display: flex; align-items: center; gap: 16px; margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px; line-height: 1.4; color: var(--ink-3); }
+.shot-source { display: grid; flex: 1; min-width: 0; }
+.shot-source > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shot-who { color: var(--ink-2); font-weight: 550; }
+.shot-brand { display: flex; flex: none; align-items: center; gap: 7px; margin-left: auto; color: var(--ink); }
+.shot-brand img { width: 20px; height: 20px; border-radius: 6px; }
+.shot-brand span { font-size: 15px; font-weight: 680; letter-spacing: -0.035em; font-variation-settings: "opsz" 32; }

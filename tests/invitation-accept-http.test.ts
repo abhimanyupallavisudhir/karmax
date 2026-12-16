@@ -65,8 +65,8 @@ describe.each(storeBackends)('invitation acceptance over HTTP ($name)', ({ open 
   it('joins the invited organization with the invitation\'s authorization and syncs seats', async () => {
     const { store, authorization, organization, syncSeats, as, invite } = await boot(open);
     const token = await invite('invitee@example.test', { level: 'viewer' });
-    // Not yet a member: the organization is closed to the invitee.
-    expect((await as('invitee')(`/api/organizations/${organization.id}/members`)).status).toBe(403);
+    // Not yet a member: the organization is closed to the invitee, who is not even told it exists (wiki features/public-projects).
+    expect((await as('invitee')(`/api/organizations/${organization.id}/members`)).status).toBe(404);
 
     const accepted = await as('invitee')('/api/invitations/accept', { token });
     expect(accepted.status).toBe(200);

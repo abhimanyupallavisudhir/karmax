@@ -29,8 +29,8 @@ async function open(viewport: { width: number; height: number }, theme: 'light' 
   await page.route('http://tips.test/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<html data-theme="${theme}"><body class="tips-shot">
-      <main class="shot-main"><div class="ck-thread" id="ck-thread" data-task-id="task_1" data-role="do"><div class="thread" id="thread"></div></div>
-      <div class="shot-box"><div class="shot-input">Message the agent…</div><div class="shot-foot" id="tp-foot"></div></div></main>
+      <main class="tips-stage-main"><div class="ck-thread" id="ck-thread" data-task-id="task_1" data-role="do"><div class="thread" id="thread"></div></div>
+      <div class="tips-stage-box"><div class="tips-stage-input">Message the agent…</div><div class="tips-stage-foot" id="tp-foot"></div></div></main>
       <div class="toasts" id="toasts" role="status" aria-live="polite"></div><div id="modal-root"></div></body></html>` });
     if (url.pathname.startsWith('/fonts/')) return route.fulfill({ body: fs.readFileSync(`web${url.pathname}`) });
     if (url.pathname.startsWith('/api/user/tips')) {
@@ -42,11 +42,11 @@ async function open(viewport: { width: number; height: number }, theme: 'light' 
   await page.goto('http://tips.test/');
   await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
   await page.addStyleTag({ content: `body.tips-shot { background: var(--paper); margin: 0; }
-    .shot-main { max-width: 680px; margin: 0 auto; padding: 22px 20px 120px; display: flex; flex-direction: column; gap: 12px; }
+    .tips-stage-main { max-width: 680px; margin: 0 auto; padding: 22px 20px 120px; display: flex; flex-direction: column; gap: 12px; }
     .thread { display: flex; flex-direction: column; gap: 12px; }
-    .shot-box { display: flex; flex-direction: column; gap: 10px; }
-    .shot-input { border: 1px solid var(--line-strong); border-radius: var(--r-field); padding: 12px 14px; color: var(--ink-3); background: var(--surface); font-size: var(--fs-13); }
-    .shot-foot { display: flex; justify-content: flex-end; gap: 8px; }` });
+    .tips-stage-box { display: flex; flex-direction: column; gap: 10px; }
+    .tips-stage-input { border: 1px solid var(--line-strong); border-radius: var(--r-field); padding: 12px 14px; color: var(--ink-3); background: var(--surface); font-size: var(--fs-13); }
+    .tips-stage-foot { display: flex; justify-content: flex-end; gap: 8px; }` });
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
@@ -127,7 +127,7 @@ describe('switching mid-wait', () => {
           messages, actions: [{ name: 'followUp', kind: 'signal', label: 'Send', enabled: true }], transcripts: [],
           todos: { reviewsForYou: [], items: takenOver ? [] : [{ id: 'question:wait', kind: 'question', wait: true, mayDecide: true, section: 'you', title: 'Team or Pro?' }] } };
         S.view = v; S.selected = 'task_1';
-        const main = document.querySelector('.shot-main');
+        const main = document.querySelector('.tips-stage-main');
         main.id = 'main';
         main.innerHTML = '<div class="ck-pane">' + conversationPane(v, { role: 'do', shared: true, messages }) + '</div>';
         wireFollowups(v);
