@@ -5596,7 +5596,7 @@ function renderMarkdown(src, opts = {}) {
   const hit = cache.get(key);
   if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return hit; }
   // Absolute links may name a page of this console (installLinkRouter opens those in place).
-  const html = globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link');
+  const html = highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
   const size = key.length + html.length;
   if (size <= 64_000) {
     cache.set(key, html);
@@ -5611,6 +5611,107 @@ function renderMarkdown(src, opts = {}) {
 }
 function ensureMathJax() {
   return globalThis.KarmaxMarkdown.ensureMathJax();
+}
+
+// ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
+// web/selection-share.js draws the menu; the console says what each rendered
+// surface is (a message: who said it and when, its exact text; a file: its
+// path, language and text) and what a card's footer names. Design:
+// design/selection-share/DESIGN.md.
+function installSelectionMenu() {
+  globalThis.TavyaSelection?.install({
+    areas: '#ck-thread, #files-body',
+    roots: '.msg-text, .files-source-view',
+    describe: selectionSurface,
+    card: selectionCard,
+    brand: selectionBrand,
+    math: () => markdownEnabled() && mathjaxEnabled(),
+    typeset: (el) => ensureMathJax().then((ok) => (ok && window.MathJax?.typesetPromise ? window.MathJax.typesetPromise([el]) : null)).catch(() => null),
+  });
+}
+function selectionSurface(root) {
+  const file = root.closest('.files-content');
+  if (file) {
+    const shown = file.tavyaSource || {};
+    return { kind: root.classList.contains('files-source-view') ? 'code' : 'markdown', source: shown.text, lang: shown.lang || '', path: shown.path || '' };
+  }
+  const msg = root.closest('.msg');
+  const meta = msg?.querySelector(':scope > .msg-meta');
+  const role = meta?.querySelector('.role')?.textContent.trim() || '';
+  const ts = Date.parse(meta?.querySelector('time')?.getAttribute('datetime') || '') || null;
+  // "You" means nothing to whoever sees the copy: the person's name instead.
+  const who = role === 'You' ? S.user?.name || S.user?.email?.split('@')[0] || 'You' : role;
+  return { kind: root.classList.contains('md') ? 'markdown' : 'plain', source: meta?.querySelector('.msg-copy')?.dataset.copyMsg, who, ts, user: !!msg?.classList.contains('user') };
+}
+/** A card's footer: who and when, then where it was said (project · #num title) or the file's project and version. */
+function selectionCard(parts) {
+  const named = (list) => [...new Set(list.filter(Boolean))].join(', ');
+  const fileView = parts.some((part) => part.root.closest('.files-content'));
+  const day = (ts, withTime) => (ts ? new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}) }) : '');
+  if (fileView) {
+    const node = S.filesNode, project = projectById(filesProjectId());
+    const version = node?.source?.kind === 'repository' ? `${node.source.branch} · ${String(node.source.commit || '').slice(0, 7)}` : '';
+    const base = (parts[0].path || '').split('/').pop() || 'file';
+    return { foot: { who: version, where: project?.name || '' }, name: base.replace(/\.[^.]*$/, '') };
+  }
+  const v = S.view;
+  const record = taskRecord(v?.taskId);
+  const project = projectById(record?.projectId || v?.projectId || S.projectId);
+  const num = v?.num ?? record?.num;
+  const title = v?.title || record?.title || '';
+  const stamps = parts.map((part) => part.ts).filter(Boolean);
+  return {
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], parts.length === 1),
+      where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
+    name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
+  };
+}
+function selectionBrand() {
+  // The public address on a hosted install (tavya.io), else the installation's own name.
+  const host = location.hostname.replace(/^www\./, '');
+  return { mark: `/brand/icon-192.png${brandVersion ? `?v=${brandVersion}` : ''}`, name: S.meta?.hosted && !/^(?:localhost|[\d.]+)$/.test(host) ? host : siteName() };
+}
+
+// Fenced code that names a language is coloured as Files colours code, in the
+// HTML itself, so a repaint (and a selection kept across it) sees the same
+// text nodes. highlight.js loads only when such a block is first rendered;
+// then everything already drawn is drawn again, coloured. Colouring costs
+// about 1 ms per 40 lines (rendering the Markdown, a tenth of that), so each
+// block is coloured once (FENCE_COLOURED, whatever renderMarkdown's cache
+// keeps) and one longer than FENCE_COLOUR_MAX (~500 lines) stays plain.
+const FENCE_HTML = /<pre class="md-code lang-([a-z0-9-]+)"([^>]*)><code>([\s\S]*?)<\/code><\/pre>/g;
+const FENCE_COLOUR_MAX = 20_000;
+const FENCE_COLOURED = new Map();
+function highlightFences(html) {
+  if (!html.includes('<pre class="md-code lang-')) return html;
+  const hljs = globalThis.hljs;
+  if (!hljs) { requestHighlighter(html); return html; }
+  return html.replace(FENCE_HTML, (whole, lang, attrs, body) => {
+    if (lang === 'form' || lang === 'form-refused' || body.length > FENCE_COLOUR_MAX || !hljs.getLanguage(lang)) return whole;
+    const key = `${lang}\n${body}`;
+    let coloured = FENCE_COLOURED.get(key);
+    if (coloured === undefined) {
+      try { coloured = hljs.highlight(decodeMarkdownAttribute(body), { language: lang, ignoreIllegals: true }).value; } catch { coloured = null; }
+      FENCE_COLOURED.set(key, coloured);
+      if (FENCE_COLOURED.size > 300) FENCE_COLOURED.delete(FENCE_COLOURED.keys().next().value);
+    }
+    return coloured == null ? whole : `<pre class="md-code lang-${lang}"${attrs}><code>${coloured}</code></pre>`;
+  });
+}
+function requestHighlighter(html) {
+  if (requestHighlighter.pending) return;
+  // Only for a language highlight.js may know: `form` is a control, plain fences stay plain.
+  if (![...html.matchAll(FENCE_HTML)].some((match) => match[1] !== 'form' && match[1] !== 'form-refused')) return;
+  requestHighlighter.pending = globalThis.KarmaxFileView.loadHighlighter().then((hljs) => {
+    if (!hljs) { requestHighlighter.pending = null; return; }
+    renderMarkdown.cache?.clear();
+    renderMarkdown.chars = 0;
+    for (const el of markdownSurfaces) {
+      if (el.isConnected) paintMarkdownSurface(el);
+      else markdownSurfaces.delete(el);
+    }
+    if (S.taskTab === 'checkin' && document.getElementById('ck-thread')) renderTaskPage();
+  });
 }
 function typesetMath(root) {
   const scope = root || document.getElementById('ck-thread');
@@ -6392,6 +6493,7 @@ function installShellListeners() {
   installNewTabKeys();
   document.addEventListener('click', echoClickedShortcut, true);
   installLinkRouter();
+  installSelectionMenu();
   installTagRouter();
   installInfoDotTips();
   installComputerPriceFix();
@@ -18670,9 +18772,10 @@ function withTaskLinks(html, writer) {
   });
 }
 
-function worldFileAnchor(href) {
+// `written` is the target as the message wrote it, which Copy gives back (web/selection-share.js).
+function worldFileAnchor(href, written = '') {
   const wiki = !/\/tasks\/[^/]+\/file\?/.test(href);
-  return `<a href="${esc(href)}" class="world-file-link" target="_blank" rel="noopener" title="${wiki ? 'Open in the wiki' : 'Open in Files'}">`;
+  return `<a href="${esc(href)}" class="world-file-link"${written ? ` data-md-href="${esc(written)}"` : ''} target="_blank" rel="noopener" title="${wiki ? 'Open in the wiki' : 'Open in Files'}">`;
 }
 
 function decodeMarkdownAttribute(value) {
@@ -18700,9 +18803,10 @@ function annotateWorldFileLinks(html, v = S.view) {
   const writer = taskLinkWriter(v);
   return String(html).replace(/<a href="([^"]*)"([^>]*)>/g, (anchor, href, attrs) => {
     const local = attrs.match(/\sdata-md-local="([^"]*)"/);
-    const fileUrl = worldFileHref(decodeMarkdownAttribute(local ? local[1] : href), v);
+    const written = decodeMarkdownAttribute(local ? local[1] : href);
+    const fileUrl = worldFileHref(written, v);
     return fileUrl
-      ? worldFileAnchor(fileUrl)
+      ? worldFileAnchor(fileUrl, written)
       : withTaskLinks(anchor, writer);
   });
 }

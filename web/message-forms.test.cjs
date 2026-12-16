@@ -7,7 +7,8 @@ const { parseForm, renderForm, renderMarkdown } = globalThis.KarmaxMarkdown;
 
 // A fence's language becomes a class, so the console can find form blocks.
 assert.match(renderMarkdown('```form\n{"options":["A"]}\n```'), /<pre class="md-code lang-form"><code>/);
-assert.match(renderMarkdown('```JS extra\nx\n```'), /<pre class="md-code lang-js">/);
+// The whole info string rides along for Copy when the class cannot hold it.
+assert.match(renderMarkdown('```JS extra\nx\n```'), /<pre class="md-code lang-js" data-info="JS extra">/);
 assert.match(renderMarkdown('```\nx\n```'), /<pre class="md-code"><code>/);
 
 // "Just say A, B or C": a list of options is one quick question.

@@ -84,19 +84,16 @@ stripped. It is plain semantic HTML (`h2`, `ol start`, `pre`, `table`, `a`). Mat
 cannot take MathJax SVG.
 
 **Files:** Markdown Preview works as above (the file is the source). The code view copies a fence in the file's language
-holding the selected lines (```` ```ts ````), and its HTML is the highlighted block.
+holding the selected lines (fenced as `ts` for a TypeScript file), and its HTML is the highlighted block.
 
 Example (mockup 1, a selection from the middle of item 2 into the middle of the code block):
 
-````
+```markdown
 2. Update every weight multiplicatively by $e^{-\eta \ell}$.
 3. Sample an expert in proportion to its weight.
-
-```ts
-export function hedge(losses: number[][], eta: number): number[] {
-  const w = losses[0].map(() => 1);
 ```
-````
+
+followed by a `ts` fence holding the two selected lines of code (`export function hedge(…) {` and `const w = losses[0].map(() => 1);`).
 
 ## Screenshot: the card
 
