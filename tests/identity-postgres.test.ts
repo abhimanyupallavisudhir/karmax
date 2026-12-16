@@ -45,4 +45,21 @@ describe.skipIf(!url)('identity store on PostgreSQL', () => {
       await admin.end();
     }
   });
+
+  // A browsing relay signed in with a console session is re-checked by that session's id (wiki features/browsing-relay § Sign-in).
+  it('reads a session’s state by id, and nothing once it ends', async () => {
+    identity = await IdentityService.open(':memory:', { databaseUrl: url });
+    const stamp = `${Date.now()}${Math.random().toString(36).slice(2, 6)}`;
+    const email = `relay-${stamp}@example.test`;
+    await identity.createUser({ name: `Relay ${stamp}`, email, password: 'long-fixture-password' });
+    const signedIn = await identity.signIn(email, 'long-fixture-password');
+    expect(signedIn.status).toBe(200);
+    const cookie = signedIn.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const session = await identity.session(new Headers({ cookie }));
+    expect(session).toBeDefined();
+    const state = await identity.sessionState(session!.session.id);
+    expect(state!.expiresAt).toBeGreaterThan(Date.now());
+    await identity.endSession(session!.session.id);
+    expect(await identity.sessionState(session!.session.id)).toBeUndefined();
+  });
 });

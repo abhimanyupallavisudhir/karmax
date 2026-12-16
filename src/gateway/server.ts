@@ -64,6 +64,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
+import type { RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
@@ -999,6 +1000,9 @@ const TERMINAL_CWD_PROBE = `const fs = require('node:fs'), path = require('node:
 const [root, dir] = JSON.parse(process.argv[1]);
 try { const r = fs.realpathSync(root), d = fs.realpathSync(dir);
   if ((d === r || d.startsWith(r + path.sep)) && fs.statSync(d).isDirectory()) process.stdout.write('ok'); } catch {}`;
+
+/** What admitted a browsing relay: the sign-in its re-checks ask about (wiki features/browsing-relay § Sign-in). */
+type RelaySignIn = { kind: 'grant'; id: string } | { kind: 'session'; id: string } | { kind: 'legacy'; id: string } | { kind: 'token'; token: string };
 
 interface Session {
   user: string;
@@ -1951,7 +1955,7 @@ export class Gateway {
    * never a task's token (an agent cannot turn a person's computer into its
    * relay) — or a task's turn token for `/ws/relay/task`.
    */
-  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string } | { kind: 'task'; taskId: string; token: string } | undefined> {
+  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string; signIn: RelaySignIn } | { kind: 'task'; taskId: string; token: string } | undefined> {
     if (!this.sameOriginRequest(req)) return undefined;
     if (url.pathname === '/ws/relay') {
       const auth = await this.auth(req);
@@ -1960,7 +1964,14 @@ export class Gateway {
       const record = auth.userId ? undefined : await this.deps.tokens.verify(auth.apiToken);
       const userId = auth.userId ?? (record?.kind === 'human' && record.taskId === '*' ? record.humanSubject?.userId : undefined);
       if (!userId || await this.deps.store.kvGet(`account-closed:${userId}`)) return undefined;
-      return { kind: 'relay', userId };
+      // What admitted it, so the re-check asks whether that sign-in holds, not whether the bearer it
+      // showed (an access token that lives an hour) is still fresh.
+      const sid = this.requestSessionId(req);
+      const signIn: RelaySignIn = auth.appGrant ? { kind: 'grant', id: auth.appGrant.id }
+        : auth.identitySessionId ? { kind: 'session', id: auth.identitySessionId }
+        : sid && this.sessions.get(sid) === auth ? { kind: 'legacy', id: sid }
+        : { kind: 'token', token: auth.apiToken };
+      return { kind: 'relay', userId, signIn };
     }
     const header = req.headers.authorization;
     const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
@@ -1968,6 +1979,34 @@ export class Gateway {
     const record = await this.deps.tokens.verify(token);
     if (!record?.taskId || record.kind !== 'agent') return undefined;
     return { kind: 'task', taskId: record.taskId, token };
+  }
+
+  /**
+   * Does the sign-in a relay was admitted with still hold? `live`, or why it ended;
+   * a failure to read is thrown, never taken for an ending (RelayHub keeps the relay).
+   */
+  private async relaySignIn(userId: string, signIn: RelaySignIn): Promise<RelaySignInState> {
+    if (await this.deps.store.kvGet(`account-closed:${userId}`)) return 'account-closed';
+    switch (signIn.kind) {
+      case 'grant': return await this.appGrants.inUse(signIn.id, userId) ? 'live' : 'revoked';
+      case 'session': {
+        if (!this.deps.identity) return 'live';
+        const state = await this.deps.identity.sessionState(signIn.id);
+        return state && state.expiresAt > Date.now() ? 'live' : 'signed-out';
+      }
+      case 'legacy': {
+        const legacy = this.sessions.get(signIn.id);
+        return legacy && (legacy.expiresAt ?? Infinity) > Date.now() && await this.deps.tokens.verify(legacy.apiToken) ? 'live' : 'signed-out';
+      }
+      case 'token': return await this.deps.tokens.verify(signIn.token) ? 'live' : 'signed-out';
+    }
+  }
+
+  /** The bearer or session cookie a request signs in with (as `auth` reads it). */
+  private requestSessionId(req: http.IncomingMessage): string | undefined {
+    const header = req.headers['authorization'];
+    return header?.startsWith('Bearer ') ? header.slice(7)
+      : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
   }
 
   private async upgradePrincipal(req: http.IncomingMessage, url: URL): Promise<string | undefined> {
@@ -2056,7 +2095,7 @@ export class Gateway {
             ws.on('error', () => {});
             if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
-              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay', clientAddress(req));
+              () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;

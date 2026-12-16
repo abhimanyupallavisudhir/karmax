@@ -180,6 +180,25 @@ function preferred(list: readonly RelayComputer[]): RelayComputer {
   return installed.length ? newest(installed) : latest;
 }
 
+/**
+ * What a relay's sign-in is, re-read every 30 s: the sign-in it connected with
+ * (an app grant, a console session), never the one-hour access token it
+ * presented. Only a definite answer ends it; a re-check that fails or times
+ * out keeps the relay (wiki features/browsing-relay § Sign-in).
+ */
+export type RelaySignInState = 'live' | RelaySignInEnd;
+/** `revoked`: the app grant is gone (revoked, `tavya logout`, signed out elsewhere, idle expiry); `signed-out`: the console session ended. */
+export type RelaySignInEnd = 'revoked' | 'signed-out' | 'account-closed';
+
+const SIGN_IN_ENDED: Record<RelaySignInEnd, string> = {
+  revoked: 'Stopped: this computer’s sign-in to tavya was revoked or signed out elsewhere.',
+  'signed-out': 'Stopped: this sign-in to tavya was signed out, here or elsewhere.',
+  'account-closed': 'Stopped: your tavya account was closed.',
+};
+
+/** What the relay is told (and shows) when its sign-in ends: why, never a generic line. */
+export const relaySignInEndedText = (end: RelaySignInEnd): string => SIGN_IN_ENDED[end] ?? SIGN_IN_ENDED.revoked;
+
 /** Why a relay went away, as the hub saw it close. */
 export type RelayDropCause = 'unreachable' | 'stopped' | 'signed-out' | 'turned-off';
 
@@ -207,6 +226,11 @@ const MOVED = 'Its public IP address changed, so sites may treat the session as 
 export function relaySwitchText(args: { ownerName?: string; from?: string; to?: string; ipChanged: boolean }): string {
   return `${whoseComputer(args.ownerName, args.from)} went offline; browsing now goes through ${args.to ? `“${args.to}”` : 'another of their computers'}`
     + `${args.ipChanged ? `. ${MOVED}` : ', on the same network.'}`;
+}
+
+/** The same computer reconnected from another network (a VPN switched, Wi-Fi changed) within the grace: nobody heard of a drop. */
+export function relayNetworkChangedText(args: { ownerName?: string; label?: string }): string {
+  return `${whoseComputer(args.ownerName, args.label)} reconnected from another network. ${MOVED}`;
 }
 
 /** The relay is back: what an agent that was told of its drop, or waits on it, hears. */
