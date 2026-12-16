@@ -8,7 +8,6 @@
 //   KARMAX_SHOTS=1 npx vitest run tests/guide-screens.browser.test.ts
 // Each is the whole window (1280×800 CSS pixels at 2×, saved 1600 wide): nothing
 // cropped mid-element, in the look a reader has.
-import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, BrowserContext, Page, Route } from 'playwright';
@@ -259,10 +258,13 @@ it('shoots every guide\'s scene from the demo organization, in both looks', asyn
       } finally { await context.close(); }
     }
   } finally { await encoder.close(); }
-  // Every guide shows its picture, in both looks.
+  // Every guide's page shows its picture, and both looks of it are served.
   for (const guide of Object.keys(SCENES)) {
-    const source = fs.readFileSync(path.resolve(`web/docs/${guide}.md`), 'utf8');
-    expect(source, guide).toContain(`{{origin}}/media/guides/${guide}-light.webp)`);
-    for (const look of ['light', 'dark']) expect(fs.existsSync(path.join(MEDIA, `${guide}-${look}.webp`)), `${guide}-${look}`).toBe(true);
+    const html = await (await fetch(`${g.url}/docs/${guide}`)).text();
+    expect(html, guide).toContain(`<img src="${g.url}/media/guides/${guide}-light.webp"`);
+    for (const look of ['light', 'dark']) {
+      const picture = await fetch(`${g.url}/media/guides/${guide}-${look}.webp`);
+      expect([picture.status, picture.headers.get('content-type')], `${guide}-${look}`).toEqual([200, 'image/webp']);
+    }
   }
 }, 600_000);
