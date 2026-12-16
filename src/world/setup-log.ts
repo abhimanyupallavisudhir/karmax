@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { describeMachine, type MachineShape } from '../domain/computer.js';
 import { providerLabel } from '../domain/computer-limits.js';
+import { setupMachineMs, type SetupSummary } from '../domain/metrics.js';
 
 /**
  * A task's setup, step by step, in its conversation (wiki features/setup-steps).
@@ -47,6 +48,8 @@ export interface SetupLogDeps {
   record(payload: Record<string, unknown>): Promise<unknown>;
   /** The task's current scrubber (TaskSecrets.refresh): read before each write of text a command printed. */
   scrubber?(): Promise<SetupScrubber>;
+  /** The run ended: how long it took, phase by phase (wiki features/metrics § Setup time). Written once, as a `setup.ended` event. */
+  ended?(summary: SetupSummary): Promise<unknown>;
   now?(): number;
 }
 
@@ -54,7 +57,9 @@ export interface SetupFailure { cause: string; output?: string }
 
 interface Phase { id: string; key: string; title: string; kind: 'status' | 'command'; detail?: string;
   /** It waits for room, not works: the console shows no spinner (`SetupLog.wait`). */
-  waiting?: boolean }
+  waiting?: boolean;
+  /** When it started (wall clock: a phase carried on by the next attempt spans both). */
+  startedAt?: number }
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g;
 
@@ -102,7 +107,9 @@ export function failureDetail(failure: SetupFailure): string {
 /** A run that stopped to wait for room (a full provider, tavya's machines
  * all in use) and is carried on by the next attempt: its group and its open
  * phase go on, rather than a new group per attempt for every hour it waits. */
-export interface SetupSuspended { run?: SetupRun; turnId: string; count: number; current?: Phase; failures?: Array<{ title: string; cause: string }>; at: number }
+export interface SetupSuspended { run?: SetupRun; turnId: string; count: number; current?: Phase; failures?: Array<{ title: string; cause: string }>; at: number;
+  /** When the run began, and the time of each phase that ended so far: the run's timing goes on with it. */
+  startedAt?: number; phaseMs?: Record<string, number> }
 /** A suspended run older than this is not carried on: its attempt is long gone. */
 const RESUME_WITHIN_MS = 24 * 3_600_000;
 
@@ -118,6 +125,9 @@ export class SetupLog {
   private failures: Array<{ title: string; cause: string }> = [];
   private writes: Promise<unknown> = Promise.resolve();
   private hidden = new Set<string>();
+  /** When the run began, and ms per phase key (a key seen twice — each setup command — adds up). */
+  private startedAt?: number;
+  private phaseMs: Record<string, number> = {};
 
   constructor(private deps: SetupLogDeps, readonly run: SetupRun = 'setup', resumed?: SetupSuspended) {
     const fresh = resumed && typeof resumed.turnId === 'string' && (resumed.run ?? 'setup') === run && (this.deps.now?.() ?? Date.now()) - Number(resumed.at) < RESUME_WITHIN_MS;
@@ -127,6 +137,8 @@ export class SetupLog {
       this.count = Number(resumed!.count) || 0;
       this.current = resumed!.current;
       this.failures = resumed!.failures ?? [];
+      if (Number.isFinite(Number(resumed!.startedAt))) this.startedAt = Number(resumed!.startedAt);
+      this.phaseMs = { ...resumed!.phaseMs };
     }
   }
 
@@ -136,7 +148,8 @@ export class SetupLog {
     if (!this.begun || this.finished) return undefined;
     this.finished = true;
     return { run: this.run, turnId: this.turnId, count: this.count, ...(this.current ? { current: this.current } : {}),
-      ...(this.failures.length ? { failures: this.failures } : {}), at: this.deps.now?.() ?? Date.now() };
+      ...(this.failures.length ? { failures: this.failures } : {}), at: this.deps.now?.() ?? Date.now(),
+      ...(this.startedAt != null ? { startedAt: this.startedAt } : {}), phaseMs: this.phaseMs };
   }
 
   private now() { return this.deps.now?.() ?? Date.now(); }
@@ -170,6 +183,7 @@ export class SetupLog {
   begin(): Promise<void> {
     if (this.begun) return this.writes.then(() => undefined);
     this.begun = true;
+    this.startedAt = this.now();
     return this.write({ id: SETUP_STEP_ID, kind: 'setup', phase: 'started', title: SETUP_TITLES[this.run] });
   }
 
@@ -177,6 +191,7 @@ export class SetupLog {
     const open = this.current;
     if (!open) return;
     this.current = undefined;
+    if (open.startedAt != null) this.phaseMs[open.key] = (this.phaseMs[open.key] ?? 0) + Math.max(0, this.now() - open.startedAt);
     await this.write({ id: open.id, kind: open.kind, phase, title: open.title, ...(detail ?? open.detail ? { detail: detail ?? open.detail } : {}),
       ...(open.waiting ? { waiting: false } : {}) });
   }
@@ -190,7 +205,7 @@ export class SetupLog {
       return;
     }
     await this.close('completed');
-    this.current = { id: `${++this.count}-${key}`.slice(0, 120), key, title: short(title), kind, ...(detail ? { detail } : {}) };
+    this.current = { id: `${++this.count}-${key}`.slice(0, 120), key, title: short(title), kind, ...(detail ? { detail } : {}), startedAt: this.now() };
     this.lastProgress = this.now();
     await this.write({ id: this.current.id, kind, phase: 'started', title: this.current.title, ...(detail ? { detail } : {}) });
   }
@@ -271,6 +286,19 @@ export class SetupLog {
         ...(first ? { detail: `${first.title} — ${first.cause}` } : {}) });
     }
     await this.writes;
+    await this.summarize(error === undefined ? 'completed' : stopped ? 'stopped' : 'failed');
+  }
+
+  /** How long the run took, phase by phase: one `setup.ended` event, written when it ends (never failing setup). */
+  private async summarize(outcome: SetupSummary['outcome']): Promise<void> {
+    // A run carried on from before runs kept their start (a release ago) cannot say how long it took.
+    if (!this.deps.ended || this.startedAt == null) return;
+    const endedAt = this.now(), startedAt = this.startedAt;
+    const ms = Math.max(0, endedAt - startedAt);
+    const phases = Object.fromEntries(Object.entries(this.phaseMs).filter(([, value]) => value > 0).map(([key, value]) => [key, Math.round(value)]));
+    try {
+      await this.deps.ended({ run: this.run, turnId: this.turnId, outcome, startedAt, endedAt, ms, machineMs: setupMachineMs(ms, phases), phases });
+    } catch { /* never fails what it records */ }
   }
 
   /** The phase under way, by its key. */

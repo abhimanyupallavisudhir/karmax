@@ -1,6 +1,7 @@
 import { agentBundlePath, bundleAgentBranches, restoreAgentBranches } from './agent-checkout.js';
 import { hostedCloneCredential, isHostedRepository } from './hosted-git.js';
 import { describeMachine, isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
+import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, currentSetupLog, errorFailure, finishSetupLog, openSetupLog, setupPhase, stoppedBy, withSetupLog } from './setup-log.js';
 import { TaskSecrets, secretScope } from '../autonomy/task-secrets.js';
 import { diskHolding, providerLabel } from '../domain/computer-limits.js';
@@ -306,6 +307,7 @@ export class WorldCheckpointService {
     return openSetupLog(this.store, taskId, 'restore', {
       record: (payload) => this.store.appendEvent({ taskId, type: 'agent.activity', ts: Date.now(), payload }),
       scrubber: () => secrets.refresh(),
+      ended: (summary) => this.store.appendEvent({ taskId, type: SETUP_ENDED_EVENT, ts: Date.now(), payload: { ...summary } }),
     });
   }
 

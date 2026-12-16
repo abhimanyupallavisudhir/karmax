@@ -703,6 +703,7 @@ export const PLATFORM_EVENTS: EventSchemaDecl[] = [
   { type: 'merge.result', description: "A task's work was merged (or the merge finished).", fields: { ok: 'boolean', sha: 'string' } },
   { type: 'work.committed', description: 'An agent committed work in its world.', fields: { sha: 'string' } },
   { type: 'world.created', description: "A task's local or cloud world was provisioned.", fields: {} },
+  { type: 'setup.ended', description: "Setting up or restoring a task's computer ended: how long it took, phase by phase.", fields: { run: 'setup | restore', outcome: 'completed | failed | stopped', ms: 'from the computer asked for to its end', machineMs: 'ms less waiting for a machine', phases: 'ms per phase (pick, start, checkout, data, files, command, services, …)' } },
   { type: 'world.parked', description: "A waiting task's metered world compute was paused while durable state was retained.", fields: {} },
   { type: 'world.destroyed', description: "A task's world was torn down.", fields: {} },
   { type: 'spend.requested', description: 'An agent requested a payment under its task budget.', fields: { status: 'string', reason: 'string' } },

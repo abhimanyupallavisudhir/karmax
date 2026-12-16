@@ -27,7 +27,16 @@ SELECT json_build_object(
    'conversation.message', 'task.transition-requested', 'task.confirmation-voted', 'review.updated', 'permission.approval-requested',
    'authorization.approval-requested', 'credential.approval-requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
    'connection.requested', 'spend.approval-requested', 'permission.approval-resolved', 'authorization.approval-resolved',
-   'credential.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved')),
+   'credential.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved',
+   -- setup time (wiki features/metrics § Setup time)
+   'setup.ended')),
+ -- Setup runs recorded as steps before setup.ended (MetricsLedger.setupHistory): each setup step's first and last event, which is
+ -- all the step tables' triggers need to time it again in the replay's store.
+ 'setupSteps', (SELECT json_agg(json_build_object('seq', e.seq, 'taskId', e."taskId", 'type', e.type, 'ts', e.ts, 'payload', e.payload) ORDER BY e.seq)
+   FROM events e WHERE e.seq IN (SELECT s.first FROM agent_steps s JOIN agent_turns u ON u."taskId" = s."taskId" AND u.turn = s.turn
+       WHERE u.role = 'setup' AND u."taskId" IN (SELECT id FROM t) AND u."startedAt" >= (SELECT ts FROM since)
+     UNION SELECT s.last FROM agent_steps s JOIN agent_turns u ON u."taskId" = s."taskId" AND u.turn = s.turn
+       WHERE u.role = 'setup' AND u."taskId" IN (SELECT id FROM t) AND u."startedAt" >= (SELECT ts FROM since))),
  -- Default-branch runs (every delivery is a project event), and releases (installation-wide).
  'projectEvents', (SELECT json_agg(json_build_object('id', id, 'organizationId', "organizationId", 'projectId', "projectId", 'source', source,
    'type', type, 'eventKey', "eventKey", 'occurredAt', "occurredAt", 'receivedAt', "receivedAt", 'origin', origin, 'hops', hops,
