@@ -31,6 +31,7 @@ global.currentPath = () => location.pathname + location.search;
 global.parseRoute = () => ({ name: 'project', slug: 'b', tab: 'tasks', taskKey: null, q: '' });
 global.projectBySlug = (slug) => (slug === 'b' ? { id: 'B', name: 'B' } : null);
 global.go = () => { calls.push('go'); };
+global.dropStaleAutoTip = () => {};
 global.toast = () => { calls.push('toast'); };
 global.loadTasks = async () => { calls.push('loadTasks'); S.tasks = [{ id: 't_new', projectId: S.projectId }]; };
 global.loadAvatars = async () => { calls.push('loadAvatars'); S.avatarProjectId = S.projectId; S.avatarAvailability = { effective: true }; };

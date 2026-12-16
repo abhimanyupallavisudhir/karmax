@@ -311,6 +311,7 @@ global.approvalPillSlot = () => '';
 for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile']) eval(extractFn(fn));
 eval(extractFn('conversationReviewInfo'));
 eval(extractFn('conversationError'));
+globalThis.autoTipSlotHtml = () => ''; // automation-tips.browser.test.ts covers the tip itself
 eval(extractFn('presenceDetail'));
 eval(extractFn('waitTitle'));
 eval(extractFn('conversationWaitNotice'));

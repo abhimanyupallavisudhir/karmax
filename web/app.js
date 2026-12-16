@@ -976,6 +976,7 @@ function renderRouteLoadingPage(title, label = 'Loading…') {
 
 async function applyRoute() {
   const routeEpoch = S.routeEpoch = (S.routeEpoch || 0) + 1;
+  dropStaleAutoTip();
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
@@ -13383,6 +13384,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         const result = await api(`/api/authorization-requests/${encodeURIComponent(button.closest('[data-areq]').dataset.areq)}/resolve?organizationId=${encodeURIComponent(organizationId)}`,
           { method: 'POST', body: JSON.stringify({ action: act }) });
         toast(act === 'deny' ? 'Authorization denied' : result.queued ? 'Approved — task queued' : 'Authorization approved');
+        if (act === 'approve') offerApproveTip({ type: 'authorization', id: button.closest('[data-areq]').dataset.areq, organizationId });
       } catch (error) {
         buttons().forEach((b) => { b.disabled = false; });
         toast(error.message, true);
@@ -17701,6 +17703,166 @@ function conversationReviewInfo(v, resourcesShown = false) {
   </div>`;
 }
 
+// ── Automation tips ──────────────────────────────────────────────────────────
+// wiki features/automation-tips. At the moment a person does by hand what an
+// agent could do — reviewing a task, answering its question, approving a
+// request — one line offers to make an agent do it, linking only the settings
+// they may change. The server decides whether one shows (its cap, the
+// person's permissions, routes already an agent) and counts it: the console
+// asks once per task and kind (POST /api/user/tips) and renders the answer.
+// Never a message in the conversation (agents would read it); never in the way.
+const AUTO_TIP_LEAD = { approve: 'Tired of approving by hand?', review: 'Tired of reviewing by hand?', answer: 'Tired of answering by hand?' };
+const AUTO_TIP_VERB = { review: 'review', answer: 'answer' };
+const AUTO_TIP_INFO = {
+  approve: 'The Authorizer is an agent that approves this project’s requests for you, judging each one. Spending and your personal items still come to you. A web page, file or message a task reads could trick it into granting access.',
+  review: 'An agent Reviewer checks the work, then confirms it or sends it back. You can keep yourself as a later step.',
+  answer: 'An agent Responder answers the agent’s questions. What only a person can decide still comes to you.',
+};
+const AUTO_TIP_FIELD = { review: 'confirm', answer: 'responder' };
+const autoTipMutedKey = (kind) => `tip:${kind}`;
+const autoTipMuted = (kind) => !!S.preferences?.dismissed?.includes(autoTipMutedKey(kind));
+// Asked once per page: `<kind>:<subject>` → the tip, null (none), or a pending promise.
+const autoTipAsked = new Map();
+const autoTipReady = (tip) => !!tip && typeof tip.then !== 'function';
+
+function autoTipHref(tip, link) {
+  const field = AUTO_TIP_FIELD[tip.kind];
+  if (link === 'task') return `${taskUrl(tip.taskId, { id: tip.taskId, num: tip.taskNum, projectId: tip.projectId }, 'parameters')}#param-${field}`;
+  if (link === 'project') return `${projectRoute(tip.projectId, 'settings')}#review-route-project`;
+  if (link === 'organization') return `${globalRoute('organization', organizationById(tip.organizationId) || currentOrg())}#review-route-global`;
+  return `${projectBase(tip.projectId)}/store/avatar`;
+}
+function autoTipLinkText(tip, link) {
+  if (link === 'task') return 'this task';
+  // Task defaults reach the tasks made from now on, not the ones under way.
+  if (link === 'project') return `new ${tip.projectName || 'project'} tasks`;
+  if (link === 'organization') return `new ${tip.organizationName || 'organization'} tasks`;
+  return 'Install the Authorizer';
+}
+// An approval's tip belongs to the page it was shown on: navigating away puts it away.
+function dropStaleAutoTip() {
+  const floating = document.querySelector('.auto-tip-float');
+  if (floating && floating.dataset.path !== location.pathname) floating.remove();
+}
+
+function autoTipHtml(tip, { floating = false } = {}) {
+  const links = (tip.links || []).map((link) =>
+    `<a href="${esc(autoTipHref(tip, link))}" data-spa data-tip-link="${esc(link)}">${esc(autoTipLinkText(tip, link))}</a>`).join('<span class="auto-tip-sep" aria-hidden="true"> · </span>');
+  if (!links) return '';
+  // The ⓘ stays with the last words, never alone on a line.
+  const info = policyTip(AUTO_TIP_INFO[tip.kind]);
+  const said = tip.kind === 'approve'
+    ? `${links} <span class="auto-tip-risk">⚠ At your own risk: prompt injections can <span class="auto-tip-nowrap">trick it ${info}</span></span>`
+    : `Let an agent ${AUTO_TIP_VERB[tip.kind]} ${links} ${info}`;
+  return `<div class="auto-tip${floating ? ' auto-tip-float' : ''}" role="note" data-auto-tip="${esc(tip.kind)}" data-tip-subject="${esc(tip.subject || '')}" data-task-id="${esc(tip.taskId || '')}">
+    <span class="auto-tip-mark" aria-hidden="true">⚡</span>
+    <span class="auto-tip-text"><span class="auto-tip-lead">${esc(AUTO_TIP_LEAD[tip.kind])}</span> ${said}</span>
+    <span class="auto-tip-end"><button type="button" class="auto-tip-never">Don’t show again</button><button type="button" class="auto-tip-close" aria-label="Dismiss" title="Dismiss">✕</button></span>
+  </div>`;
+}
+
+// Which tip the open task's page is the place for: its Review waits on me, or
+// its question does. Nothing while an agent or someone else is the one asked.
+function autoTipKindFor(v) {
+  if (!v?.taskId || v.status !== 'waiting' || v.waitingFor?.kind !== 'human') return null;
+  if (v.stage === 'review' && v.todos?.reviewsForYou?.includes(v.taskId)) return 'review';
+  if ((v.waitingFor.reason ?? 'input') === 'input'
+    && (v.todos?.items || []).some((item) => item.kind === 'question' && item.wait && item.mayDecide === true)) return 'answer';
+  return null;
+}
+// The slot above the message box (and so above Confirm): the tip once the
+// server answered, nothing before. Asking is one POST per task and kind.
+function autoTipSlotHtml(v) {
+  const kind = autoTipKindFor(v);
+  if (!kind || !S.preferences || autoTipMuted(kind)) return '';
+  const key = `${kind}:${v.taskId}`;
+  if (!autoTipAsked.has(key)) {
+    autoTipAsked.set(key, offerAutoTip({ kind, taskId: v.taskId }).then((tip) => {
+      autoTipAsked.set(key, tip);
+      if (tip && S.view?.taskId === v.taskId) repaintAutoTipSlot(S.view);
+    }));
+  }
+  const tip = autoTipAsked.get(key);
+  return autoTipReady(tip) && !tip.closed
+    ? `<div class="auto-tip-slot" data-conversation-key="auto-tip">${autoTipHtml(tip)}</div>` : '';
+}
+function repaintAutoTipSlot(v) {
+  const thread = document.querySelector(`#ck-thread[data-task-id="${CSS.escape(v.taskId)}"] .thread`);
+  if (!thread) return;
+  const html = autoTipSlotHtml(v);
+  const slot = thread.querySelector('[data-conversation-key="auto-tip"]');
+  if (slot) { if (html) slot.outerHTML = html; else slot.remove(); }
+  else if (html) thread.insertAdjacentHTML('beforeend', html);
+}
+async function offerAutoTip(body) {
+  try {
+    const answer = await api('/api/user/tips', { method: 'POST', body: JSON.stringify(body) });
+    return answer?.tip || null;
+  } catch { return null; } // a tip is never worth an error
+}
+// After approving a request by hand: the Authorizer tip, floating where toasts
+// are, until put away or the page changes. `request`: {type, id}.
+async function offerApproveTip(request) {
+  if (!S.preferences || autoTipMuted('approve') || !request?.id) return;
+  const key = `approve:${request.type}:${request.id}`;
+  if (autoTipAsked.has(key)) return;
+  autoTipAsked.set(key, null);
+  const tip = await offerAutoTip({ kind: 'approve', request });
+  if (!tip) return;
+  autoTipAsked.set(key, tip);
+  document.querySelector('.auto-tip-float')?.remove();
+  $('#toasts')?.insertAdjacentHTML('beforeend', autoTipHtml(tip, { floating: true }));
+  const shown = document.querySelector('.auto-tip-float');
+  if (shown) shown.dataset.path = location.pathname;
+}
+function autoTipEvent(kind, event, extra = {}) {
+  // keepalive: a link's navigation must not cancel the count.
+  api(`/api/user/tips/${encodeURIComponent(kind)}`, { method: 'POST', keepalive: true, body: JSON.stringify({ event, ...extra }) }).catch(() => {});
+}
+function closeAutoTip(box) {
+  const kind = box.dataset.autoTip, subject = box.dataset.tipSubject;
+  for (const tip of autoTipAsked.values()) if (autoTipReady(tip) && tip.kind === kind && tip.subject === subject) tip.closed = true;
+  (box.closest('.auto-tip-slot') || box).remove();
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const box = event.target?.closest?.('.auto-tip');
+  if (!box) return;
+  const kind = box.dataset.autoTip, taskId = box.dataset.taskId || undefined;
+  const link = event.target.closest('[data-tip-link]');
+  if (link) {
+    autoTipEvent(kind, 'clicked', { link: link.dataset.tipLink, taskId });
+    // Where it leads, the field it is about is the one to see.
+    S.autoTipFocus = link.dataset.tipLink !== 'store' ? AUTO_TIP_FIELD[kind] || null : null;
+    if (box.classList.contains('auto-tip-float')) setTimeout(() => closeAutoTip(box));
+    return;
+  }
+  if (event.target.closest('.auto-tip-close')) { autoTipEvent(kind, 'dismissed', { taskId }); closeAutoTip(box); return; }
+  if (event.target.closest('.auto-tip-never')) {
+    autoTipEvent(kind, 'muted', { taskId });
+    S.preferences = { ...S.preferences, dismissed: [...(S.preferences?.dismissed || []), autoTipMutedKey(kind)] };
+    closeAutoTip(box);
+    toast('Tip turned off. Profile → Tips brings it back.');
+  }
+});
+// A link a tip opened lands on its field: the Parameters row, or the Task
+// defaults' route row once it has loaded. A flash, never a focus trap.
+function flashAutoTipField(root) {
+  const hashed = (location.hash.match(/^#param-(confirm|responder)$/) || [])[1];
+  const name = S.autoTipFocus || hashed;
+  const row = name && root?.querySelector(`[data-row="${name}"]`);
+  if (!row) return false;
+  S.autoTipFocus = null;
+  // Once: a later repaint of the same page does not flash it again.
+  if (hashed) history.replaceState(history.state, '', `${location.pathname}${location.search}`);
+  requestAnimationFrame(() => {
+    row.scrollIntoView?.({ block: 'center' });
+    row.classList.remove('settings-hit');
+    void row.offsetWidth;
+    row.classList.add('settings-hit');
+  });
+  return true;
+}
+
 // A failure the workflow recorded, in the conversation where the work happened.
 function conversationError(v) {
   return v.error ? `<div class="msg system error" role="alert"><div class="role">Something went wrong</div>${taskErrorHtml(v.error, v.projectId, v.taskId)}</div>` : '';
@@ -18161,7 +18323,7 @@ function conversationPane(v, t) {
   // the whole height. Read back, Reply here opens the box where you are, and
   // ↓ Latest goes back down (wireConversationEnd).
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}${t.role === 'do' || t.shared ? autoTipSlotHtml(v) : ''}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -19642,6 +19804,8 @@ function renderConversationEntry(entry, v = S.view) {
     // A form's answer goes back to the agent that asked (in a shared conversation).
     const asker = shared && m.role === 'agent' && entry.formLive ? ` data-form-author="agent:${esc(m.author || 'do')}"` : '';
     const mark = bookmarkMark(entry, v);
+    // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
+    if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
     return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
@@ -23062,6 +23226,7 @@ function wireParams(v) {
     return;
   }
   const root = document.getElementById('tp-params');
+  flashAutoTipField(root);
   // A retained form already owns its handlers. One kept only around a retained
   // authorization section has fresh controls (patchTaskPage clears the mark),
   // so it is wired again and its own listeners are replaced.
@@ -33496,6 +33661,7 @@ function wireAuthorizationRequestActions(root, organizationId, onResolved, onFai
         toast(button.dataset.areqAct === 'dismiss' ? 'Request ignored' : button.dataset.areqAct === 'deny' ? 'Authorization denied'
           : result.queued ? 'Approved — task queued' : 'Authorization approved');
         await onResolved?.(result, row);
+        if (button.dataset.areqAct === 'approve') offerApproveTip({ type: 'authorization', id: row.dataset.areq, organizationId });
       } catch (error) { button.disabled = false; onFailed?.(row); toast(error.message, true); }
     })));
 }
@@ -33515,6 +33681,7 @@ function wirePermissionRequestActions(root, organizationId, onResolved, onFailed
           : `${decision}${result.resume?.reason ? ` — ${result.resume.reason}` : ''}`,
         button.dataset.preqAct !== 'dismiss' && !result.resume?.resumed && !!result.resume?.reason);
         await onResolved?.(result, row);
+        if (button.dataset.preqAct === 'approve') offerApproveTip({ type: 'permission', id: row.dataset.preq, organizationId });
       } catch (error) {
         button.disabled = false;
         onFailed?.(row);
@@ -33577,6 +33744,7 @@ function wireCredentialRequestActions(root, organizationId, onResolved, onFailed
       toast(result.resume?.resumed ? `${decision} — task resumed automatically`
         : `${decision}${result.resume?.reason ? ` — ${result.resume.reason}` : ''}`, !result.resume?.resumed && !!result.resume?.reason);
       await onResolved?.(result, row);
+      if (button.dataset.vreqAct !== 'deny') offerApproveTip({ type: 'credential', id: row.dataset.vreq, organizationId });
     } catch (error) {
       button.disabled = false;
       onFailed?.(row);
@@ -35323,6 +35491,7 @@ async function hydrateReviewRoute(scope, projectId, organizationId) {
   // Saved by the card's "Save task defaults" (wireTaskDefaultsSave).
   box.innerHTML = `<div class="wf-form parameter-fields">${renderFields(fields, own, inherited)}</div>`;
   box.dataset.mcpScope = mcpScope(projectId || null, organizationId);
+  flashAutoTipField(box);
   wireAgentFields(box, { projectId, organizationId, inheritedAuthority: () => taskDefaultsAuthority(scope) });
   wireFieldResets(box, fields);
   rememberLoaded(box.querySelector('.wf-form'), fields);
@@ -37115,6 +37284,27 @@ function profileWalkthroughRow(userId) {
     <span class="setting-actions"><button class="btn sm" type="button" id="profile-reset-onboarding" data-user-id="${esc(userId)}" aria-label="Restart walkthrough">Restart</button></span></div>`;
 }
 
+// Profile → Tips: the automation tips turned off ("Don't show again", or ✕
+// three times in a row), each brought back here — and only here.
+const AUTO_TIP_NAMES = { approve: 'Approving requests', review: 'Reviewing', answer: 'Answering questions' };
+function profileTipsRow() {
+  const muted = Object.keys(AUTO_TIP_NAMES).filter(autoTipMuted);
+  return `<div class="setting-row" id="profile-tips"><span class="setting-label">Tips ${policyTip('One line, now and then, where an agent could do what you are doing by hand. Turned off ones are listed here.')}</span>
+    <span class="setting-value">${muted.length ? muted.map((kind) => `<span class="profile-tip-off">${esc(AUTO_TIP_NAMES[kind])} <span class="setting-muted">off</span>
+      <button type="button" class="btn sm ghost" data-tip-restore="${esc(kind)}">Show again</button></span>`).join('') : '<span class="setting-muted">On</span>'}</span></div>`;
+}
+function wireProfileTips() {
+  document.querySelectorAll('[data-tip-restore]').forEach((button) => button.addEventListener('click', async () => {
+    const key = autoTipMutedKey(button.dataset.tipRestore);
+    button.disabled = true;
+    try {
+      S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify({ undismiss: [key] }) });
+      $('#profile-tips').outerHTML = profileTipsRow();
+      wireProfileTips();
+    } catch (error) { button.disabled = false; toast(error.message, true); }
+  }));
+}
+
 // ── Profile → Personal: a person's own logins, keys, cards, app accounts
 // and password managers (wiki features/personal-items). Each section is one
 // `.personal-section` the card hydrates; a section's rows save on change.
@@ -37445,6 +37635,7 @@ function profileView() {
           <span class="setting-value"></span>
           <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-read-aloud" ${readAloudEnabled() ? 'checked' : ''} /></span>
         </label>`}
+        ${u ? profileTipsRow() : ''}
         ${profileWalkthroughRow(u?.id)}
       </div>
     </div>
@@ -38011,6 +38202,7 @@ function wireProfileView() {
     setTheme(button.dataset.themeChoice);
     $('#profile-theme').querySelectorAll('[data-theme-choice]').forEach((other) => other.setAttribute('aria-pressed', String(other === button)));
   }));
+  wireProfileTips();
   $('#profile-md-render')?.addEventListener('change', (e) => {
     try { localStorage.setItem('karmax-md-render', e.target.checked ? '1' : '0'); } catch {}
     if (S.taskTab === 'checkin') renderTaskPage();
