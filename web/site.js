@@ -14,14 +14,19 @@
     page('/docs/chat-bots', 'docs/chat-bots.md', 'Chat bots', 'Docs', '2026-10-27'),
     page('/docs/cli', 'docs/cli.md', 'tavya CLI', 'Docs', '2026-10-18'),
     page('/docs/browser-extension', 'docs/browser-extension.md', 'Agents in your own browser', 'Docs', '2026-12-15', 'Browser extension'),
+    page('/docs/security-architecture', 'docs/security-architecture.md', 'Security architecture', 'Docs', '2026-12-16'),
     page('/docs/glossary', 'docs/glossary.md', 'Glossary', 'Docs', '2026-12-13'),
-    page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-12-13', 'Claude Code in the cloud'),
-    page('/docs/parallel-agents', 'docs/parallel-agents.md', 'Run many agents in parallel', 'Guides', '2026-11-14', 'Parallel agents'),
-    page('/docs/scheduled-tasks', 'docs/scheduled-tasks.md', 'Schedule tasks and react to events', 'Guides', '2026-11-14', 'Schedules and events'),
-    page('/docs/agent-review', 'docs/agent-review.md', 'Let one agent review another', 'Guides', '2026-11-14', 'Agent review'),
-    page('/docs/agent-payments', 'docs/agent-payments.md', 'Give an agent a card with a budget', 'Guides', '2026-11-14', 'Agent payments'),
-    page('/docs/ignored-files', 'docs/ignored-files.md', 'Files Git ignores', 'Guides', '2026-11-14'),
-    page('/docs/self-hosting', 'docs/self-hosting.md', 'Host tavya yourself', 'Guides', '2026-12-13', 'Self-hosting'),
+    page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-12-16', 'Claude Code in the cloud'),
+    page('/docs/parallel-agents', 'docs/parallel-agents.md', 'Run many agents in parallel', 'Guides', '2026-12-16', 'Parallel agents'),
+    page('/docs/scheduled-tasks', 'docs/scheduled-tasks.md', 'Schedule tasks and react to events', 'Guides', '2026-12-16', 'Schedules and events'),
+    page('/docs/agent-review', 'docs/agent-review.md', 'Let one agent review another', 'Guides', '2026-12-16', 'Agent review'),
+    page('/docs/agent-payments', 'docs/agent-payments.md', 'Give an agent a card with a budget', 'Guides', '2026-12-16', 'Agent payments'),
+    page('/docs/ignored-files', 'docs/ignored-files.md', 'Files Git ignores', 'Guides', '2026-12-16'),
+    page('/docs/self-hosting', 'docs/self-hosting.md', 'Host tavya yourself', 'Guides', '2026-12-16', 'Self-hosting'),
+    page('/use-cases', 'use-cases/index.md', 'Built with tavya', 'Use cases', '2026-12-16'),
+    page('/use-cases/pramana', 'use-cases/pramana.md', 'Pramāṇa: a 600-million-word corpus on a 200 GB disk', 'Use cases', '2026-12-16', 'Pramāṇa'),
+    page('/use-cases/oversight-arena', 'use-cases/oversight-arena.md', 'OversightArena: an ML research paper, end to end', 'Use cases', '2026-12-16', 'OversightArena'),
+    page('/use-cases/launch-film', 'use-cases/launch-film.md', 'The launch film, made by agents', 'Use cases', '2026-12-16', 'The launch film'),
     page('/compare', 'compare/index.md', 'tavya compared', 'Compare', '2026-12-15'),
     page('/compare/claude-code', 'compare/claude-code.md', 'tavya vs Claude Code on the web', 'Compare', '2026-12-07', 'Claude Code on the web'),
     page('/compare/codex', 'compare/codex.md', 'tavya vs Codex cloud', 'Compare', '2026-12-07', 'Codex cloud'),
@@ -52,7 +57,7 @@
       ['pramana', 'Pramāṇa', 'A 600-million-word corpus of Indian literature, with a Lab for exploring it. By @real_mahalingam.',
         'https://indike.org/pramana', 'Pramāṇa’s home page: Indian literature and primary sources, 602M words in 95 languages'],
       ['video', 'This video', 'The launch film above: scripted, voiced, rendered and checked by tavya agents.',
-        '', 'The launch film’s first step, “Don’t babysit it all day.”, in a Review player for tavya-launch.mp4'],
+        '/use-cases/launch-film', 'The launch film’s first step, “Don’t babysit it all day.”, in a Review player for tavya-launch.mp4'],
       ['photos', 'Drive & Photos', 'Personal albums sorted by an agent, straight in Files.',
         '', 'An agent’s message under three photos: sorted 35 photos into 6 albums, removed 2 exact duplicates'],
     ]],
@@ -133,7 +138,7 @@
       ['What about files Git ignores?',
         'They come along. `.env` values are kept as project secrets and written back for every task, credential files become secret files, datasets and databases become versioned project data, and dependencies are rebuilt by your install commands. [Files Git ignores](/docs/ignored-files).'],
       ['How are my logins, keys and card protected?',
-        'They are encrypted in a vault. For each one you choose whether an agent may use it without asking, and whether it may ever see it. Payments have a budget per task; anything above it waits for your approval. [Security](/legal/security).'],
+        'They are encrypted in a vault. For each one you choose whether an agent may use it without asking, and whether it may ever see it. Payments have a budget per task; anything above it waits for your approval. [Security architecture](/docs/security-architecture).'],
       ['Can agents act without asking me?',
         'Only as far as you allow. An agent never has more access than the person who started its task, and its result waits in Review for you, a teammate or another agent.'],
       ['Do I need GitHub?',
@@ -308,11 +313,14 @@
     .filter((entry) => entry.group === group)
     .map((entry) => `- **${entry.term}**: ${entry.tip}${entry.also ? ` *Also: ${entry.also}.*` : ''}`).join('\n')}`).join('\n\n');
 
+  // A policy's page also links to these (the policy's own text is versioned; these are not): slug → [[label, path]].
+  const policyLinks = { security: [['Security architecture', '/docs/security-architecture']] };
+
   const source = 'https://github.com/abhimanyupallavisudhir/karmax';
   // Where else this product lives (schema.org sameAs).
   const sameAs = [source, 'https://www.npmjs.com/package/@tavya/cli', 'https://registry.modelcontextprotocol.io/v0/servers?search=io.tavya/tavya'];
   // Who makes it (schema.org founder, and /about's "Who makes it"): their own profiles, not the product's.
   const founder = { name: 'Abhimanyu Pallavi Sudhir', image: '/media/founder.jpg',
     sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] };
-  root.KarmaxSite = { pages, landing, compare, compareCell, compareMark, comparisonTable, answers, glossary, glossaryList, source, sameAs, founder };
+  root.KarmaxSite = { pages, policyLinks, landing, compare, compareCell, compareMark, comparisonTable, answers, glossary, glossaryList, source, sameAs, founder };
 })(typeof globalThis === 'object' ? globalThis : this);

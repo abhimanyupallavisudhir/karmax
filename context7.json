@@ -1,0 +1,14 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "tavya",
+  "description": "tavya runs coding agents (Claude Code, Codex, OpenCode) on cloud computers from one task list: parallel tasks and sub-tasks, agent review, triggers, a vault with blind-use logins and cards, budgets, and a CLI.",
+  "folders": [
+    "web/docs",
+    "web/use-cases"
+  ],
+  "rules": [
+    "In these docs {{origin}} stands for the tavya installation's address: https://tavya.io on the hosted service, or your own domain when self-hosted.",
+    "Install the command-line client with `npm install -g @tavya/cli`, or run `npx @tavya/cli@latest`. Everything the console does is also an API route, authorized the same way for people and agents.",
+    "An agent never needs a password or card number in its context: use fill_credential and fill_payment_card, which type values into the page without returning them."
+  ]
+}

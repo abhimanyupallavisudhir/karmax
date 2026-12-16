@@ -4,6 +4,11 @@
 
 tavya gives each task an isolated cloud computer with the project's repositories, data and secrets, lets people or agents own the review and input stages, and uses explicit authorization for project management, credentials and payments. Tasks can start sub-tasks, run on schedules or events, and use logins, keys and a card within limits a person sets. It is open source under the GNU AGPL-3.0.
 
+## Home and pricing
+
+- [Home](https://tavya.io/): what it is, what has been built with it, how it compares, and the questions people ask before signing up (Markdown: https://tavya.io/index.md)
+- [Pricing](https://tavya.io/pricing): the plans, and what its credits pay for (Markdown: https://tavya.io/pricing.md)
+
 {{pages}}
 
 ## Use it from an agent or a terminal
@@ -14,9 +19,8 @@ tavya gives each task an isolated cloud computer with the project's repositories
 
 ## Links
 
-- [Pricing](https://tavya.io/pricing)
 - [Policies and trust](https://tavya.io/legal)
-- [Security](https://tavya.io/legal/security)
+- [Security policy](https://tavya.io/legal/security)
 - [Subprocessors](https://tavya.io/legal/subprocessors)
 - [Business DPA requests](https://tavya.io/legal/dpa)
 - [Source code](https://github.com/abhimanyupallavisudhir/karmax)

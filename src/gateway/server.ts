@@ -29,7 +29,8 @@ import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
-import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
+import { contentDays } from './page-dates.js';
+import { composedPages, LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, artifactShownByTask, releaseReviewArtifacts, savedReviewArtifact } from '../store/review-artifacts.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
@@ -2269,7 +2270,7 @@ export class Gateway {
     const announced = process.env.KARMAX_PUBLIC_URL?.trim().replace(/\/$/, '');
     if (this.deps.hosted && announced?.startsWith('https://')) void (async () => {
       const submitted = await announceChangedPages({ store: this.deps.store, origin: announced,
-        entries: publicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
+        entries: await this.datedPublicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
       if (submitted.length) console.log(`[search] announced ${submitted.length} changed public pages`);
     })().catch((error) => console.warn('[search] announcing changed pages failed:', error instanceof Error ? error.message : error));
     // Webhooks give GitHub-backed stores low latency; this durable-state scan is
@@ -12578,6 +12579,21 @@ export class Gateway {
     return page ?? undefined;
   }
 
+  /** The public pages with the day each last changed: the landing's and Pricing's from their words (page-dates.ts). */
+  private async datedPublicEntries(context: PublicPageContext) {
+    // Fingerprinted without the origin, so the address a request came by never counts as a change.
+    const days = await contentDays(this.deps.store, composedPages({ ...context, origin: '' })
+      .map((composed) => ({ path: composed.path, content: composed.body })));
+    return publicEntries(context).map((entry) => (days[entry.path] ? { ...entry, lastmod: days[entry.path] } : entry));
+  }
+
+  /** `/index.md` or `/pricing.md`: the landing's or Pricing's Markdown, for agents. */
+  private async composedSource(req: http.IncomingMessage | undefined, pathname: string) {
+    const context = await this.publicPageContext(req).catch(() => undefined);
+    const composed = context && composedPages(context).find((candidate) => candidate.source === pathname);
+    return composed && { page: composed.path, body: composed.body };
+  }
+
   /** A known crawler fetched `path` of the public site. */
   private countCrawl(req: http.IncomingMessage | undefined, path: string) {
     if (req?.method !== 'GET') return;
@@ -12593,7 +12609,7 @@ export class Gateway {
     if (p === '/robots.txt' || p === '/sitemap.xml') {
       const origin = req ? this.publicUrl(req) : '';
       if (p === '/sitemap.xml' && !indexable) return void res.writeHead(404).end('not found');
-      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, publicEntries((await this.publicPageContext(req))));
+      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, await this.datedPublicEntries(await this.publicPageContext(req)));
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME[path.extname(p)]!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12619,8 +12635,9 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p,
-      { origin, includedModel: await this.includedModelName(), siteName: await this.siteName }) : undefined;
+    const source = !p.endsWith('.md') ? undefined
+      : p === '/index.md' || p === '/pricing.md' ? await this.composedSource(req, p)
+      : markdownSource(this.deps.staticDir, p, { origin, includedModel: await this.includedModelName(), siteName: await this.siteName });
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),

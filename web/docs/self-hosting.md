@@ -64,6 +64,8 @@ Open your domain, create the first administrator, then connect in **Organization
 - **GitHub**: tavya creates a GitHub App for your installation, and you install it on the repositories agents may work on.
 - **An agent**: an Anthropic or OpenAI API key, or another agent login.
 
+![Organization settings → Resources with GitHub, E2B and Daytona connected]({{origin}}/media/guides/self-hosting-light.webp)
+
 ## Upgrades and backups
 
 `./deploy/karmax update` takes a backup, checks the new release and rebuilds.

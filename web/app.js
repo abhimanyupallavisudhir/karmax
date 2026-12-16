@@ -6614,7 +6614,7 @@ async function boot() {
   // emailed password-reset link lands signed out, so it is one of them.
   const legalSlug = location.pathname.match(/^\/legal\/([^/]+)$/)?.[1];
   const sitePath = location.pathname.replace(/\/$/, '');
-  const sitePage = /^\/(docs|compare)(\/[^/]+)?$/.test(sitePath) || sitePages().some((page) => page.path === sitePath);
+  const sitePage = /^\/(docs|compare|use-cases)(\/[^/]+)?$/.test(sitePath) || sitePages().some((page) => page.path === sitePath);
   const publicPage = legalSlug ? () => renderLegalPage(legalSlug)
     : sitePage ? () => renderSitePage(sitePath)
     : { '/legal': renderLegalIndex, '/pricing': renderPricing,
@@ -42247,7 +42247,7 @@ function legalFooter() {
 // shows work on a self-hosted installation too.
 const sitePages = () => globalThis.KarmaxSite?.pages || [];
 // /download is a page; /download/desktop/<file> are files the gateway serves.
-const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|about|changelog)(\/|$)|download\/?$)/;
+const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|use-cases|about|changelog)(\/|$)|download\/?$)/;
 
 function docsAnchor(text) { return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); }
 
@@ -42280,6 +42280,8 @@ function renderPublicShell(current, content) {
   $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${wordmarkMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
     <div class="docs-layout"><nav class="docs-nav" aria-label="Documentation">
       ${['Docs', 'Guides'].map((group) => `<div class="docs-nav-group"><span>${group}</span>${sitePages().filter((page) => page.group === group).map((page) => link(page.path, page.label)).join('')}</div>`).join('')}
+      <div class="docs-nav-group">${link('/use-cases', 'Use cases')}<div class="docs-nav-sub">${sitePages()
+        .filter((page) => page.path.startsWith('/use-cases/')).map((page) => link(page.path, page.label)).join('')}</div></div>
       <div class="docs-nav-group">${link('/compare', 'Compare')}${current.startsWith('/compare') ? `<div class="docs-nav-sub">${sitePages()
         .filter((page) => page.path.startsWith('/compare/')).map((page) => link(page.path, page.label)).join('')}</div>` : ''}</div>
       <div class="docs-nav-group">${link('/pricing', 'Pricing')}</div>
@@ -42295,7 +42297,7 @@ function renderPublicShell(current, content) {
 async function renderSitePage(path = '/docs') {
   const page = sitePages().find((candidate) => candidate.path === path);
   // A page that does not exist is its section's front page.
-  if (!page) { const front = path.startsWith('/compare') && path !== '/compare' ? '/compare' : '/docs'; history.replaceState({}, '', front); return renderSitePage(front); }
+  if (!page) { const front = ['/compare', '/use-cases'].find((section) => path.startsWith(`${section}/`)) || '/docs'; history.replaceState({}, '', front); return renderSitePage(front); }
   document.title = `${page.title} · ${siteName()}`;
   const response = await feedbackFetch(`/${page.file}`).catch(() => null);
   if (location.pathname.replace(/\/$/, '') !== page.path) return; // navigated on meanwhile
@@ -42328,6 +42330,21 @@ async function renderSitePage(path = '/docs') {
     wrap.className = 'docs-table';
     table.replaceWith(wrap);
     wrap.append(table);
+  }
+  // A screenshot saved as <name>-light.webp has a <name>-dark.webp twin: show the one matching the theme.
+  for (const img of template.content.querySelectorAll('img[src$="-light.webp"]')) {
+    const figure = document.createElement('figure');
+    figure.className = 'docs-shot';
+    img.replaceWith(figure);
+    img.classList.add('lp-light');
+    const dark = img.cloneNode();
+    dark.className = 'lp-dark';
+    dark.src = img.getAttribute('src').replace(/-light\.webp$/, '-dark.webp');
+    dark.alt = '';
+    dark.setAttribute('aria-hidden', 'true');
+    figure.append(img, dark);
+    const para = figure.parentElement;
+    if (para?.tagName === 'P' && para.children.length === 1 && !para.textContent.trim()) para.replaceWith(figure);
   }
   for (const block of template.content.querySelectorAll('pre')) {
     const wrap = document.createElement('div');
@@ -42400,13 +42417,19 @@ async function renderLegalPage(slug) {
   const contactRows = Object.entries(policy.contacts || {}).filter(([, email]) => email)
     .map(([kind, email]) => `<a href="mailto:${esc(email)}">${esc(kind)}: ${esc(email)}</a>`).join('');
   renderPublicShell(`/legal/${policy.slug}`, `<main class="legal-document"><div class="legal-kicker">Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</div>
-    <h1>${esc(policy.title)}</h1><p class="legal-summary">${esc(policy.summary)}</p>
+    <h1>${esc(policy.title)}</h1><p class="legal-summary">${esc(policy.summary)}</p>${policyLinksMarkup(policy.slug)}
     ${policy.draftNotice ? `<div class="legal-draft" role="note"><b>Launch draft</b><span>${esc(policy.draftNotice)}</span></div>` : ''}
     ${policy.operator ? `<p class="legal-operator"><b>Configured operator:</b> ${esc(policy.operator.name)}${policy.operator.country ? ` · ${esc(policy.operator.country)}` : ''}${policy.operator.governingLaw ? `<br><b>Governing law:</b> ${esc(policy.operator.governingLaw)}` : ''}${policy.operator.legalNoticeAddress ? `<br><b>Legal notices:</b> ${esc(policy.operator.legalNoticeAddress)}` : ''}</p>`
       : '<p class="legal-unresolved"><b>Launch configuration incomplete:</b> the contracting entity and jurisdiction fields are intentionally not represented.</p>'}
     ${policy.sections.map((section) => `<section><h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}
       ${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}</section>`).join('')}
     ${contactRows ? `<div class="legal-contacts">${contactRows}</div>` : ''}</main>`);
+}
+
+/** The pages a policy points to beyond its own (versioned) text: web/site.js policyLinks. */
+function policyLinksMarkup(slug) {
+  const links = globalThis.KarmaxSite?.policyLinks?.[slug] || [];
+  return links.length ? `<p class="legal-related">${links.map(([label, href]) => `<a href="${esc(href)}" data-public>${esc(label)} →</a>`).join(' ')}</p>` : '';
 }
 
 function renderLegalIndex() {
@@ -42601,11 +42624,13 @@ function renderLanding() {
       <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
         <h2 id="lp-built-title">${esc(builtTitle)}</h2>
         <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
-          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          const away = /^https?:/.test(href);
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${away ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
           return `
-          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}"${away ? '' : ' data-public'}>${inner}</a>` : `<div>${inner}</div>`}</li>`;
         }).join('')}
         </ul>
+        <p class="lp-trust-foot lp-built-foot"><a href="/use-cases" data-public>How they were made</a></p>
       </section>
 
       ${comparison}
@@ -42627,7 +42652,7 @@ function renderLanding() {
       <section class="lp-trust" aria-labelledby="lp-trust-title">
         <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
         <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
-        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+        <p class="lp-trust-foot"><a href="/docs/security-architecture" data-public>How ${site} keeps your accounts safe</a></p>
       </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
