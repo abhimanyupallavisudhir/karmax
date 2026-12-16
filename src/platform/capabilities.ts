@@ -46,7 +46,7 @@ export type KnownCapability = (typeof CAPABILITIES)[number];
 
 /** The refusal the gateway and the API both give without `organization:wiki:write`. */
 export const ORGANIZATION_WIKI_WRITE_DENIED =
-  'Editing the organization wiki needs Project maintainer or higher, granted for the whole organization (organization:wiki:write).';
+  'Editing the organization\'s Memory needs Project maintainer or higher, granted for the whole organization (organization:wiki:write).';
 
 /** Ordinary developer operations shared by every role that works in a task
  * world. Workflow-internal decisions are added by concrete role declarations. */
@@ -180,7 +180,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['organization:create', 'Create organizations', 'Create a new tenant boundary.'],
       ['organization:edit', 'Edit organizations', 'Change organization settings.'],
       ['organization:delete', 'Delete organizations', 'Permanently delete an organization and everything in it. Takes effect only through an organization-wide grant.'],
-      ['organization:wiki:write', 'Edit organization wiki', 'Create, change, and delete organization wiki pages, which every task in the organization sees. Takes effect only through an organization-wide grant.'],
+      ['organization:wiki:write', 'Edit organization Memory', 'Create, change, and delete pages of the organization’s Memory, which every task in the organization sees. Takes effect only through an organization-wide grant.'],
       ['organization:member:read', 'View members', 'View organization membership, invitations, and teams.'],
       ['organization:member:write', 'Manage members', 'Invite, remove, and change organization members.'],
       ['team:read', 'View teams', 'View organization and project teams.'],
@@ -237,7 +237,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['workflow:edit', 'Propose workflow changes', 'Manage version pins; on self-hosted servers, propose external workflow code changes.'],
       ['profile:read', 'View agent profiles', 'Read provider, model, account, and role-profile configuration.'],
       ['profile:write', 'Edit agent profiles', 'Change agent runtime profiles; task authorization controls permissions.'],
-      ['skill:write', 'Save skills', 'Persist reusable agent knowledge and resolution skills.'],
+      ['skill:write', 'Save skills and facts', 'Write the project’s Memory: reusable skills and facts agents learn.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
   },
   {

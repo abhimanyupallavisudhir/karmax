@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { beforeMemoryWording } from '../domain/memory-tools.js';
 import type { KarmaxApi } from './api.js';
 import type { TokenAuthority } from './tokens.js';
 import type { Capability } from './capabilities.js';
@@ -145,7 +146,8 @@ export async function renameAuthorizerWikiPages(deps: { store: Store; api: Karma
       const read = await api.readWikiResolved(token, page.scope, page.id, AUTONOMY_WIKI_PATH, { mainline: true });
       const content = read && 'page' in read ? (read.page as { content?: string } | undefined)?.content : undefined;
       const current = autonomyWikiPage(page.autonomy, BRAND);
-      if (!content || content === current || !FORMER_WORDS.some((word) => content === inFormerWord(current, word))) continue;
+      // Untouched since: the defaults in an old word, before or after Memory was named.
+      if (!content || content === current || !FORMER_WORDS.some((word) => [current, beforeMemoryWording(current)].some((text) => content === inFormerWord(text, word)))) continue;
       if (!dryRun) await api.saveWikiPageResolved(token, page.scope, page.id, { path: AUTONOMY_WIKI_PATH, content: current, kind: 'skill' }, { mainline: true });
       report.pages.push({ scope: page.scope, id: page.id, path: AUTONOMY_WIKI_PATH });
     } catch (error) {

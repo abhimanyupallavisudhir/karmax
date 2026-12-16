@@ -48,7 +48,7 @@ export function forkedRoleNotice(role: string, task: number | string, from: { ta
   const part = role === 'responder'
     ? ' Answer the question you were asked by your reply: it goes straight back to the agent that asked. If only a person can answer, escalate it to them.'
     : ' Review this task\'s work and decide with confirm_decision: "confirm", "revise" with what to change, or "reject".';
-  return `${head}${part} Task ${origin}'s Notes and Status card are not yours to edit here: your tools act on task #${task}, `
+  return `${head}${part} Task ${origin}'s working memory and Status card are not yours to edit here: your tools act on task #${task}, `
     + `so they refuse edits to ${origin}'s. A refusal means only that, not that you are someone else.`;
 }
 

@@ -9,7 +9,7 @@ import { chatUserContent } from './images.js';
 import { apiThrottle, providerErrorFromMessage } from './limits.js';
 import { apiKeyEnv, credentialProvider, modelProviderFromModel } from './provider-registry.js';
 import { BRAND } from '../domain/brand.js';
-import { COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, type ToolSchema } from './tools.js';
+import { COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, isFormerToolName, type ToolSchema } from './tools.js';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, RUNAWAY_BACKSTOP, TurnInput } from './types.js';
 
 /**
@@ -173,7 +173,7 @@ export const ASK_TOOL_NAMES = [
   'platform_request', 'describe_platform', 'get_task', 'search_tasks', 'find_task', 'get_conversation',
   'create_task', 'queue_task', 'signal_task', 'message_agent', 'set_task_priority',
   'add_follow_up_trigger', 'remove_follow_up_trigger', 'my_authorization', 'request_permission',
-  'read_wiki', 'search_wiki', 'list_events', 'pause', 'escalate_to_human',
+  'read_memory', 'search_memory', 'list_events', 'pause', 'escalate_to_human',
   'list_credentials', 'list_connections', 'search_connection_tools', 'execute_connection_tool',
 ];
 
@@ -213,7 +213,7 @@ export class AskToolset {
     if (name === 'more_tools') {
       const names: string[] = Array.isArray(args?.names) ? args.names.map(String) : [];
       if (!names.length) {
-        return COMPUTERLESS_TOOL_SCHEMAS.filter((tool) => !this.on.has(tool.name))
+        return COMPUTERLESS_TOOL_SCHEMAS.filter((tool) => !this.on.has(tool.name) && !isFormerToolName(tool.name))
           .map((tool) => `${tool.name}: ${firstSentence(tool.description)}`).join('\n');
       }
       const known = new Set(COMPUTERLESS_TOOL_SCHEMAS.map((tool) => tool.name));

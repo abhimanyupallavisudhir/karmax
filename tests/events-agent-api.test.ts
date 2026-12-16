@@ -151,17 +151,17 @@ describe('events through an agent\'s task token', () => {
         'tag-tasks': auto, 'fix-errors': reviewer, 'chat-requests': reviewer, avatar: undefined });
       expect(Object.fromEntries(listed.map((t: any) => [t.id, t.missing]))).toEqual({ 'project-wiki': [], 'repair-github-workflow': ['github'],
         'build-planned-issues': ['github'], 'triage-issues': ['github'], 'update-dependencies': ['repository'], 'tag-tasks': [], 'fix-errors': ['repository'], 'chat-requests': ['chat'], avatar: [] });
-      expect(listed[0]).toMatchObject({ name: 'Maintain the project wiki', runOnInstall: true });
+      expect(listed[0]).toMatchObject({ name: 'Maintain the project’s Memory', runOnInstall: true });
 
       // The wiki keeps itself current: installing it writes the wiki now, then weekly.
       const runsOf = async (seriesId: string) => (await store.listTasks(projectId)).filter((task) => task.params?.runOf === seriesId);
       const wiki = json(await dev.request('POST', `/api/projects/${projectId}/task-store/project-wiki`));
       const wikiSeries = (await store.getTask(wiki.id))!;
-      expect(wikiSeries).toMatchObject({ title: 'Maintain the project wiki', workflow: 'software-dev', params: { template: 'project-wiki', repeatable: true,
+      expect(wikiSeries).toMatchObject({ title: 'Maintain the project’s Memory', workflow: 'software-dev', params: { template: 'project-wiki', repeatable: true,
         triggerState: 'armed', triggers: [{ kind: 'schedule', cron: '0 6 * * 1', recurring: true }] } });
       const [first, ...more] = await runsOf(wiki.id);
       expect(more).toEqual([]);
-      expect(first).toMatchObject({ title: 'Maintain the project wiki', params: { template: 'project-wiki', runOf: wiki.id } });
+      expect(first).toMatchObject({ title: 'Maintain the project’s Memory', params: { template: 'project-wiki', runOf: wiki.id } });
       expect(String(first!.params.prompt)).toContain('Migrate AGENTS.md, CLAUDE.md');
       expect(String(first!.params.prompt)).toMatch(/Otherwise keep it current/);
       expect(String(first!.params.prompt)).toContain('"default" label');
@@ -288,7 +288,7 @@ describe('events through an agent\'s task token', () => {
 
       // The wiki from the task form, kept as a draft first: running the draft
       // installs it, and installing it starts its first run.
-      const wikiDraft = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { title: 'Maintain the project wiki', draft: true,
+      const wikiDraft = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { title: 'Maintain the project’s Memory', draft: true,
         params: { prompt: 'Keep it short.', repeatable: true, template: 'project-wiki', triggers: [{ kind: 'schedule', cron: '0 6 * * 1', recurring: true }] } }));
       created.push(wikiDraft.id);
       expect(await runsOf(wikiDraft.id)).toEqual([]);

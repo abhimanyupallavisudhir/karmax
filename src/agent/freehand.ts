@@ -82,7 +82,7 @@ export function freehandInstructions(systemPrompt: string, servers: string[], co
     systemPrompt.trim(),
     '',
     '## Tools from bash',
-    `Every tool named above (pause, open_pr, update_todo, create_task, read_wiki, execute_connection_tool, …) is on the MCP server \`${CONTROL_SERVER_NAME}\`: `
+    `Every tool named above (pause, open_pr, update_status, create_task, read_memory, execute_connection_tool, …) is on the MCP server \`${CONTROL_SERVER_NAME}\`: `
       + `\`${command} mcp call ${CONTROL_SERVER_NAME} <tool> '<JSON arguments>'\` calls one (\`-\` instead of the JSON reads it from stdin, for long arguments), `
       + `\`${command} mcp tools ${CONTROL_SERVER_NAME} [<tool>]\` lists them or shows one's input schema.`
       + (others.length ? ` This task's other MCP servers, the same way: ${others.map((name) => `\`${name}\``).join(', ')}.` : ''),

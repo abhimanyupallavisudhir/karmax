@@ -80,7 +80,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(page.body).toContain('<li><b><a href="https://indike.org/pramana">Pramāṇa</a></b>: ');
     expect(page.body).toContain('<h2>Where other agents stop</h2>');
     expect(page.body).toContain('<h3>Cross-model teams: Every model in one thread — checking each other’s work.</h3>');
-    expect(page.body).toContain('<li>Maintain the project wiki, every Monday</li>');
+    expect(page.body).toContain('<li>Maintain the project’s Memory, every Monday</li>');
     expect(page.body).toContain('<h2>Safe to hand over</h2>');
     expect(page.body).toContain('<h2>Hand off the whole project.</h2>');
     expect(page.body).toContain('<p><i>-tavya</i> (Sanskrit): that which is to be done.</p>');

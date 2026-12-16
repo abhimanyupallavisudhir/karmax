@@ -34,8 +34,8 @@ global.S = {
 global.location = { href: 'https://tavya.io/acme/web-site/tasks/3', origin: 'https://tavya.io', pathname: '/acme/web-site/tasks/3', search: '' };
 global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 global.safeHref = (href) => href;
-for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_VIEWS', 'PROJECT_SCOPED_TABS']) eval(extractConst(name));
-for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'decodeRoutePart', 'fileRouteTarget', 'wikiViewFromQuery',
+for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_VIEWS', 'PROJECT_SCOPED_TABS', 'MEMORY_SEGMENT', 'FORMER_MEMORY_SEGMENT', 'projectTabOf']) eval(extractConst(name));
+for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'orgMemorySegment', 'orgView', 'decodeRoutePart', 'fileRouteTarget', 'wikiViewFromQuery',
   'filesViewFromQuery', 'attemptFromQuery', 'parseRoute', 'appRoutePath', 'isNewTabClick', 'installLinkRouter', 'renderMarkdown', 'renderConversationText',
   'worldFileTarget', 'worldFileHref', 'projectBySlug', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref']) eval(extractFn(fn));
 

@@ -81,7 +81,7 @@
     const thumb = (entry, where) => entry.kind === 'file' && IMAGE.test(entry.name) && (entry.size ?? Infinity) <= THUMB_MAX
       ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
     const badge = (entry) => entry.mount === 'data' ? '<span class="files-badge" title="Data resource mounted here">data</span>'
-      : entry.mount === 'wiki' ? '<span class="files-badge" title="The project wiki">wiki</span>' : '';
+      : entry.mount === 'wiki' ? '<span class="files-badge" title="The project’s Memory">memory</span>' : '';
     return `<ul class="files-list" role="list">${entries.map((entry) => {
       const where = join(node.path, entry.name);
       return `<li class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}" data-name="${esc(entry.name)}" data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}>
@@ -367,7 +367,7 @@
   /** The chip saying where a place's content comes from. */
   function sourceHtml(source) {
     if (!source || source.kind === 'project' || source.kind === 'world') return '';
-    if (source.kind === 'repository') return `<span class="files-chip" title="${esc(source.role === 'project-wiki' ? 'Project wiki' : 'Branch')} ${esc(source.branch)} · commit ${esc(source.commit)}">${ICONS.repository}<span>${esc(source.branch)}</span><code>${esc(String(source.commit).slice(0, 7))}</code></span>`;
+    if (source.kind === 'repository') return `<span class="files-chip" title="${esc(source.role === 'project-wiki' ? 'Project Memory' : 'Branch')} ${esc(source.branch)} · commit ${esc(source.commit)}">${ICONS.repository}<span>${esc(source.branch)}</span><code>${esc(String(source.commit).slice(0, 7))}</code></span>`;
     return `<span class="files-chip data" title="Data resource ${esc(source.name)}">${ICONS.data}<span>${esc(source.name)}</span></span>`;
   }
 

@@ -95,7 +95,7 @@ const site = globalThis.KarmaxSite;
     await page.goto('http://console.test/docs/how-it-works#computers');
     await page.locator('.docs-page h1', { hasText: 'How it works' }).waitFor();
     const anchors = await page.locator('.docs-page h2').evaluateAll((hs) => hs.map((h) => h.id));
-    for (const id of ['tasks', 'agents', 'computers', 'data', 'wiki', 'access', 'authorization'])
+    for (const id of ['tasks', 'agents', 'computers', 'data', 'memory', 'access', 'authorization'])
       assert.ok(anchors.includes(id), `How it works has #${id} (has ${anchors.join(', ')})`);
     await page.waitForFunction(() => document.getElementById('computers')?.getBoundingClientRect().top < 200, null, { timeout: 3000 });
     if (shots) await page.screenshot({ path: path.join(shots, 'docs-how-it-works.png'), fullPage: true });

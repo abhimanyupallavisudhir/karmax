@@ -161,8 +161,8 @@ assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
   assert.strictEqual(composerRecipient({}, { role: 'do', label: 'Do agent' }), 'Message the agent');
   assert.strictEqual(composerRecipient({}, { role: 'confirm', label: 'Confirm agent' }), 'Message Confirm agent');
   // How to address someone else is a tooltip, not visible text.
-  assert.strictEqual(followupHint(shared), '@ to message someone else · [[ to add a wiki page');
-  assert.strictEqual(followupHint({ role: 'do' }), '[[ to add a wiki page');
+  assert.strictEqual(followupHint(shared), '@ to message someone else · [[ to add a Memory page');
+  assert.strictEqual(followupHint({ role: 'do' }), '[[ to add a Memory page');
 }
 
 // Stop (like Ctrl+C): every agent that is not idle shows, with its Stop, over the

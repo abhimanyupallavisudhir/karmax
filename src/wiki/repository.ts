@@ -58,7 +58,7 @@ export class ProjectWikiPublishError extends Error {
 
   constructor(cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause);
-    super(`Project wiki was committed locally, but publishing it to GitHub failed: ${detail}`);
+    super(`Project Memory was committed locally, but publishing it to GitHub failed: ${detail}`);
     this.name = 'ProjectWikiPublishError';
     this.cause = cause;
   }
@@ -207,7 +207,7 @@ export class WikiBranchMissing extends NotFoundError {
 /** The wiki's remote could not be asked for a branch. */
 export class WikiRemoteUnavailable extends Error {
   readonly status = 502;
-  constructor() { super('Couldn’t reach the wiki’s repository to read that branch; try again in a moment.'); }
+  constructor() { super('Couldn’t reach Memory’s repository to read that branch; try again in a moment.'); }
 }
 
 /**
@@ -292,7 +292,7 @@ async function reconcileProjectWikiRemote(root: string, remote: string, credenti
     // interrupted/manual operation that must be preserved rather than swept
     // into an automatic remote reconciliation merge.
     const status = git(root, ['status', '--porcelain']);
-    if (status) throw new Error(`canonical project wiki has uncommitted changes:\n${status}`);
+    if (status) throw new Error(`project Memory has uncommitted changes:\n${status}`);
     const { env } = materializeGitCredential(dir, credential);
     setRemote(root, remote);
     // A PR-policy task is landed by GitHub, so origin/main can legitimately be

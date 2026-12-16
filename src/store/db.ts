@@ -4786,7 +4786,7 @@ export class Store {
       const named = (await this.listRepositories(organizationId))
         .find((candidate) => candidate.provider === 'tavya' && candidate.name.toLowerCase() === name.toLowerCase());
       if (named && ((await this.projectIdsForRepository(named.id)).length || (await this.repositoryIsWiki(named.id))))
-        throw new Error(`the repository ${name} is already in use; rename it to give this project's wiki its name`);
+        throw new Error(`the repository ${name} is already in use; rename it to give this project's Memory repository its name`);
       const id = newId('repo');
       const repository = named ?? await this.upsertRepository({ id, organizationId, provider: 'tavya', owner: organizationId, name,
         sshUrl: hostedRepositoryUrl(id, name), defaultBranch: 'main', private: true });
@@ -13953,7 +13953,7 @@ const RESERVED_ROUTE_SLUGS = new Set([
   // `for:me` is the signed-in person in every search (and /me is kept free)
   'me',
   // organization-level views — ORG_VIEWS (a project slug is the segment after the org)
-  'insights', 'dashboard', 'settings', 'inbox', 'wiki', 'files', 'profile',
+  'insights', 'dashboard', 'settings', 'inbox', 'memory', 'wiki', 'files', 'profile',
   // project-level tabs
   'tasks', 'queue', 'activity',
 ]);

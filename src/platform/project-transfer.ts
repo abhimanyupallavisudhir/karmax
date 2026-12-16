@@ -144,7 +144,7 @@ export class ProjectTransfers {
     return { id: preview.id, projectId, destinationOrganizationId, blockers: plan.blockers, taskCount: plan.taskCount,
       ownerUserIds: plan.owners, expiresAt: preview.expiresAt,
       changes: [
-        'Project identity, tasks, conversations, wiki, and files are preserved.',
+        'Project identity, tasks, conversations, Memory, and files are preserved.',
         'Existing project access is replaced by destination organization owners. Add other members after moving.',
         'The project moves to the destination’s top level. Its branch settings stay; other Task defaults and compute settings inherit from the destination.',
         'Credentials, connections, payment authority, and public conversation links do not carry over.',

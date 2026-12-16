@@ -10446,7 +10446,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   private async notesAgentFor(token: string, task: TaskRecord, named?: string): Promise<string> {
     if (named !== undefined && named.trim()) {
       const agent = notesAgent(named.trim());
-      if (!agent) throw new ValidationError(`${named} keeps no Notes: name the main agent (do) or an agent called in (agent-1, …).`);
+      if (!agent) throw new ValidationError(`${named} keeps no working memory: name the main agent (do) or an agent called in (agent-1, …).`);
       return agent;
     }
     const caller = await this.deps.tokens.verify(token);
@@ -10508,10 +10508,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     agent?: string }) {
     const task = await this.notesTask(token, key);
     const place = await this.notesPlace(task, await this.notesAgentFor(token, task, args.agent));
-    if (args.content === undefined && !args.edits?.length) throw new ValidationError('Send content (the whole Notes) or edits ([{old, new}]).');
+    if (args.content === undefined && !args.edits?.length) throw new ValidationError('Send content (the whole working memory) or edits ([{old, new}]).');
     if (args.content !== undefined && args.edits?.length) throw new ValidationError('Send content or edits, not both.');
     if (args.content !== undefined && args.baseRevision === undefined)
-      throw Object.assign(new ValidationError('Replacing the whole Notes needs baseRevision: the revision you read (read_notes gives it; "" when there are none yet). Or send edits, which apply to the Notes as they are now.'), { status: 409 });
+      throw Object.assign(new ValidationError('Replacing the whole working memory needs baseRevision: the revision you read (read_working_memory gives it; "" when it is empty). Or send edits, which apply to it as it is now.'), { status: 409 });
     for (let attempt = 0; ; attempt++) {
       const current = await this.taskNotes(token, task.id, { agent: place.agent });
       let body = args.content ?? current.content;
@@ -10519,11 +10519,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         const old = String(edit?.old ?? '');
         if (!old) throw new ValidationError('Each edit needs the text to replace (old).');
         const at = body.indexOf(old);
-        if (at < 0) throw new ValidationError(`Not found in the Notes: ${JSON.stringify(old.slice(0, 80))}. read_notes shows them as they are now.`);
-        if (body.indexOf(old, at + 1) >= 0) throw new ValidationError(`Found more than once in the Notes: ${JSON.stringify(old.slice(0, 80))}. Include more of its surroundings.`);
+        if (at < 0) throw new ValidationError(`Not found in the working memory: ${JSON.stringify(old.slice(0, 80))}. read_working_memory shows it as it is now.`);
+        if (body.indexOf(old, at + 1) >= 0) throw new ValidationError(`Found more than once in the working memory: ${JSON.stringify(old.slice(0, 80))}. Include more of its surroundings.`);
         body = body.slice(0, at) + String(edit.new ?? '') + body.slice(at + old.length);
       }
-      if (body.length > NOTES_MAX_CHARS) throw new ValidationError(`Notes may be at most ${NOTES_MAX_CHARS} characters (these are ${body.length}): keep what a fresh session needs; finished threads can go (search_history finds them).`);
+      if (body.length > NOTES_MAX_CHARS) throw new ValidationError(`Working memory may be at most ${NOTES_MAX_CHARS} characters (this is ${body.length}): keep what a fresh session needs; finished threads can go (search_history finds them).`);
       const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels, agent: place.agent });
       try {
         const page = await this.saveWikiPageResolved(token, 'project', place.projectId,
@@ -13948,7 +13948,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     write: boolean,
     selector: { taskId?: string; branch?: string; mainline?: boolean } = {},
   ): Promise<{ root: string; branch?: string; taskId?: string; writable: boolean; principal: string }> {
-    if (scope !== 'organization' && scope !== 'project') throw new Error('wiki scope must be organization or project');
+    if (scope !== 'organization' && scope !== 'project') throw new Error('Memory scope must be organization or project');
     let caller;
     if (scope === 'project') {
       const project = (await this.deps.store.getProject(id));
@@ -13975,7 +13975,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
           || (selector.taskId && repo && await this.wikiRemoteHas(id, branch)))
           ? projectWikiBranchView(this.deps.contentDir ?? paths().content, id, branch) : undefined;
         if (root) {
-          if (write && selector.taskId) throw new ValidationError(`${await this.taskWikiLabel(task!)}'s workspace is gone, so its wiki can only be read now`);
+          if (write && selector.taskId) throw new ValidationError(`${await this.taskWikiLabel(task!)}'s workspace is gone, so its Memory can only be read now`);
           return { root, branch, taskId: requestedTask, writable: false, principal: caller.principal };
         }
         if (selector.taskId) throw new NotFoundError(await this.taskWikiGone(task!));
@@ -14247,9 +14247,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   private async taskWikiGone(task: TaskRecord): Promise<string> {
     const label = await this.taskWikiLabel(task);
     const handle = ((await this.deps.store.currentWorld(task.id)) ?? task.lastView?.world) as WorldHandle | undefined;
-    if (!handle || !worldRepos(handle).some((repo) => repo.role === 'project-wiki')) return `${label} has no wiki changes`;
-    if (taskLanded(task)) return `${label} has landed, so its wiki changes are on ${PROJECT_WIKI_BRANCH}`;
-    return `${label}'s wiki branch no longer exists`;
+    if (!handle || !worldRepos(handle).some((repo) => repo.role === 'project-wiki')) return `${label} has no Memory changes`;
+    if (taskLanded(task)) return `${label} has landed, so its Memory changes are on ${PROJECT_WIKI_BRANCH}`;
+    return `${label}'s Memory branch no longer exists`;
   }
 
   async organizationWikiHistory(token: string, organizationId: string, rel?: string) {
@@ -14278,15 +14278,15 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     asked: WikiSelector = {}): Promise<{ name: string; data: Buffer }> {
     const { selector } = await this.openWikiSelector(token, scope, id, asked, false);
     const file = safeWikiPath(rel);
-    if (!file || file.split('/').includes('.git')) throw new NotFoundError('wiki file not found');
+    if (!file || file.split('/').includes('.git')) throw new NotFoundError('Memory file not found');
     const remote = scope === 'project' ? await this.remoteWikiSnapshot(token, id, false, selector) : undefined;
     try {
       const root = remote?.root ?? (await this.wikiScope(token, scope, id, false, selector)).root;
       const realRoot = fs.realpathSync(root);
       let real: string;
-      try { real = fs.realpathSync(path.join(root, file)); } catch { throw new NotFoundError('wiki file not found'); }
-      if (!real.startsWith(realRoot + path.sep) || !fs.statSync(real).isFile()) throw new NotFoundError('wiki file not found');
-      if (fs.statSync(real).size > 50 * 1024 * 1024) throw new Error('wiki file is too large to show here');
+      try { real = fs.realpathSync(path.join(root, file)); } catch { throw new NotFoundError('Memory file not found'); }
+      if (!real.startsWith(realRoot + path.sep) || !fs.statSync(real).isFile()) throw new NotFoundError('Memory file not found');
+      if (fs.statSync(real).size > 50 * 1024 * 1024) throw new Error('Memory file is too large to show here');
       return { name: path.basename(file), data: fs.readFileSync(real) };
     } finally { await remote?.release(); }
   }
@@ -14438,13 +14438,13 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const repo = handle ? worldRepos(handle).find((candidate) => candidate.role === 'project-wiki') : undefined;
     if (!handle || !repo || fs.existsSync(repo.root)) return undefined;
     const prefix = path.posix.relative(handle.root.replace(/\\/g, '/'), repo.root.replace(/\\/g, '/'));
-    if (prefix.startsWith('..')) throw new Error('project wiki is outside the task world');
+    if (prefix.startsWith('..')) throw new Error('project Memory is outside the task world');
     const copy = async (root: string) => {
       const access = await this.openCollaborationWorld(taskId, handle);
       try { await copyRemoteWiki(access.world, prefix, root); }
       finally { await access.release(); }
     };
-    const readOnly = { flush: async () => { throw new Error('read-only wiki snapshot'); } };
+    const readOnly = { flush: async () => { throw new Error('read-only Memory snapshot'); } };
     // The task's own agent edits this checkout with its shell and must read
     // back exactly what it wrote, so its reads stay live; everyone else
     // browsing the branch shares the cached copy. A world that is not running

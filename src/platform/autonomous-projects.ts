@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { beforeMemoryWording } from '../domain/memory-tools.js';
 import type { TokenAuthority } from './tokens.js';
 import type { KarmaxApi } from './api.js';
 import type { AuthorizationSelection, TaskRecord } from '../domain/types.js';
@@ -82,7 +83,7 @@ export async function setUpAutonomy(
     let avatar: TaskRecord;
     if (existing) {
       avatar = existing.task;
-      const untouched = String(avatar.params.prompt ?? '') === judgeAvatarPrompt(existing.scope);
+      const untouched = [judgeAvatarPrompt(existing.scope), beforeMemoryWording(judgeAvatarPrompt(existing.scope))].includes(String(avatar.params.prompt ?? ''));
       await api.updateArmedParams(token, avatar.id, { judge: ALL_DUTIES, avatar: { ...avatarSetting(avatar.params), callableBy: [EVERYONE] },
         ...(untouched ? { prompt: autonomyAvatarPrompt(scope) } : {}) }, { keepArmed: false });
       await api.setTaskAuthorization(token, avatar.id, authorization, ['use-credential:*']);

@@ -308,12 +308,12 @@ it('changes a task’s world and opens its terminal in the folder shown', async 
     expect(await page.locator('#files-terminal').count()).toBe(0);
   });
 
-  await step('the task’s page links to its Files and Wiki', async () => {
+  await step('the task’s page links to its Files and Memory', async () => {
     await page.goto(`${s.server.url}/personal/site-builder/tasks/${task.num}/checkin`);
     const files = page.locator('#task-files');
     await files.waitFor();
     expect(await files.getAttribute('href')).toBe(`/personal/site-builder/files?task=${task.num}`);
-    expect(await page.locator('#task-wiki').getAttribute('href')).toBe(`/personal/site-builder/wiki?task=${task.num}`);
+    expect(await page.locator('#task-wiki').getAttribute('href')).toBe(`/personal/site-builder/memory?task=${task.num}`);
     await s.shoot('manager-task-bar');
     await files.click();
     await page.waitForURL(new RegExp(`/files\\?task=${task.num}$`));

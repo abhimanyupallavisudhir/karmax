@@ -59,6 +59,7 @@ global.api = async () => [];
 global.firstProjectForOrganization = () => null;
 global.syncOrganizationSwitcher = () => { calls.push(`syncOrganizationSwitcher:${S.organizationId}`); };
 global.renamedOrganizationPath = () => '';
+global.memoryAddress = () => '';
 
 // Previous project 'A' with a live query, a stale search result and a roving
 // cursor — none of which belong to project 'B'.

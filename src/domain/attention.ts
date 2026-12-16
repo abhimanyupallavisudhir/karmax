@@ -46,7 +46,7 @@ export const CAUSES = {
   'avatar-could': { label: 'An Authorizer could have decided', verdict: 'avoidable', tip: 'The request also went to an Authorizer, but a person decided it' },
   'sign-in-again': { label: 'Signed in again', verdict: 'avoidable', tip: 'An app account that was connected before had to be signed in again' },
   'agent-wrong': { label: 'Agent got it wrong', verdict: 'avoidable', tip: 'The message corrects something the agent did' },
-  'could-find-out': { label: 'Agent could have found out', verdict: 'avoidable', tip: 'The answer was in the task, the project or the wiki' },
+  'could-find-out': { label: 'Agent could have found out', verdict: 'avoidable', tip: 'The answer was in the task, the project or Memory' },
   // ── necessary ───────────────────────────────────────────────────────────
   decision: { label: 'A decision only you can make', verdict: 'necessary', tip: 'A choice of direction, priority or risk' },
   taste: { label: 'Taste or judgment', verdict: 'necessary', tip: 'How something should look, read or feel' },

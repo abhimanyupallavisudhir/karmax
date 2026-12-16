@@ -28,7 +28,7 @@ it('shows what Reviews attached under the project’s files, and opens each in t
   await step('the project tabs say Settings; its page says Project settings', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
     await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
-    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Wiki', 'Settings']);
+    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Memory', 'Settings']);
     await page.locator('.tab', { hasText: 'Settings' }).click();
     await page.locator('.settings-header', { hasText: 'Project settings' }).waitFor();
     await page.locator('.tab', { hasText: 'Files' }).click();

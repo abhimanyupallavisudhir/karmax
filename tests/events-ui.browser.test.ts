@@ -409,7 +409,7 @@ describe('events in the console', () => {
     const wiki = (await store.listTasks(project.id)).find((task) => task.params?.template === 'project-wiki' && !task.params?.runOf)!;
     expect(wiki.params).toMatchObject({ repeatable: true, triggerState: 'armed', triggers: [{ kind: 'schedule', cron: '0 6 * * 1' }] });
     const run = (await store.listTasks(project.id)).find((task) => task.params?.runOf === wiki.id)!;
-    expect(run.title).toBe('Maintain the project wiki');
+    expect(run.title).toBe('Maintain the project’s Memory');
     expect(run.params.prompt).toBe('Write the wiki, but only for the API.');
     expect(page.url()).toMatch(new RegExp(`/tasks/${run.num}$`));
 

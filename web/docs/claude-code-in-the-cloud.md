@@ -42,7 +42,7 @@ To run on your own cloud account, connect E2B, Daytona, Fly.io, Hetzner, AWS or 
 
 ## What carries over
 
-Every task starts with the project's repositories, wiki, data and secrets, including the files Git ignores. The wiki holds skills and memories that agents read before working and update as they learn, so a new task starts with what earlier ones wrote down.
+Every task starts with the project's repositories, Memory, data and secrets, including the files Git ignores. Memory holds skills and facts that agents read before working and update as they learn, so a new task starts with what earlier ones wrote down.
 
 ## How this differs from Claude Code on the web
 

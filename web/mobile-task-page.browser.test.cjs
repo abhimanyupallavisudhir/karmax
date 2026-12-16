@@ -112,8 +112,8 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     {
       const { context, page, errors } = await open({ width: 1280, height: 800 }, 'light');
       assert.ok(await page.locator('#tp-foot .kbd').first().isVisible(), 'digit badges on a computer');
-      assert.equal(await page.locator('.followup-input').getAttribute('placeholder'), 'Message the agent · [[ for wiki');
-      assert.equal(await page.locator('.followup-input').getAttribute('title'), '[[ to add a wiki page');
+      assert.equal(await page.locator('.followup-input').getAttribute('placeholder'), 'Message the agent · [[ for Memory');
+      assert.equal(await page.locator('.followup-input').getAttribute('title'), '[[ to add a Memory page');
       assert.equal(await page.locator('.prompt-field .followup-send').count(), 1, 'Send is inside the message box on a computer too');
       if (shots) await page.screenshot({ path: path.join(shots, 'computer-task.png') });
       assert.deepEqual(errors, []);

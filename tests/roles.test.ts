@@ -349,11 +349,11 @@ describe('prompt preamble (SPEC §5.4)', () => {
       expect(tool.description).toMatch(/snapshot.*call (it )?again/is);
   });
 
-  it('steers agents to MCP connections and the wiki in global instructions', () => {
+  it('steers agents to MCP connections and Memory in global instructions', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('(but prefer using MCPs to credentials, if available)');
     expect(GLOBAL_INSTRUCTIONS).toContain('(and ask for their credential or ask to connect via MCP)');
     expect(GLOBAL_INSTRUCTIONS).toContain('You are much more capable than you think you are.');
-    expect(GLOBAL_INSTRUCTIONS).toContain('Always use the wiki rather than any local memory files.');
+    expect(GLOBAL_INSTRUCTIONS).toContain('Always use Memory rather than any local memory files.');
   });
 
   it('tells agents to hand post-landing work to a task that depends on theirs', () => {

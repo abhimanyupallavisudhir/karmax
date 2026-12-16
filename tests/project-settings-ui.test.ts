@@ -42,10 +42,10 @@ describe('Project settings', () => {
       /\/wiki(\/refs)?(\?|$)/.test(call.path) ? { toc: { children: [] }, unconditional: [], defaultBranch: 'main', branches: ['main'], tasks: [] }
         : emptySettings(call)) }).then(async (ui) => { await ui.run('boot()'); return ui; });
     const projectWiki = await wiki('/org/workspace/wiki');
-    expect(await heading(projectWiki)).toEqual(['Project wiki: Workspace', 'Workspace', mono]);
+    expect(await heading(projectWiki)).toEqual(['Project Memory: Workspace', 'Workspace', mono]);
     await projectWiki.close();
     const organizationWiki = await wiki('/org/wiki');
-    expect(await heading(organizationWiki)).toEqual(['Organization wiki: Organization', 'Organization', mono]);
+    expect(await heading(organizationWiki)).toEqual(['Organization Memory: Organization', 'Organization', mono]);
     await organizationWiki.close();
   });
 

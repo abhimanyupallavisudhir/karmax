@@ -72,7 +72,7 @@ Under an event, **One task for good** gives any trigger this behaviour, and **ï¼
 
 The task list's **Task store** view holds repeatable tasks you can **Install**:
 
-- **Maintain the project wiki**, every week.
+- **Maintain the projectâ€™s Memory**, every week.
 - **Update dependencies weekly**, as a tested pull request.
 - **Repair failed deploys**, when a GitHub workflow fails after a merge.
 - **Build planned issues**, when a GitHub issue is labelled "planned".

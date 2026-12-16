@@ -18,7 +18,7 @@ In the organization's **Settings**:
 
 ## 3. Create a project
 
-Press **+** next to **Projects** in the sidebar and name it. The project works on the repository of the same name, and tavya creates it if it doesn't exist yet: on GitHub when you connected it, else on tavya itself. Or pick **Choose other repositories** to add others, or none. A project is one task list with its own settings, data and wiki.
+Press **+** next to **Projects** in the sidebar and name it. The project works on the repository of the same name, and tavya creates it if it doesn't exist yet: on GitHub when you connected it, else on tavya itself. Or pick **Choose other repositories** to add others, or none. A project is one task list with its own settings, data and Memory.
 
 A repository tavya hosts is an ordinary Git repository: clone it with `git clone https://tavya.io/git/…` (the project's settings copy the address) and sign in with a personal token (**Profile → Apps and tokens**) as the password, or use [`tavya clone`](/docs/cli). **Move to GitHub** in the project's settings copies it, every branch, to a new GitHub repository that takes its place.
 
@@ -48,7 +48,7 @@ Invite people from **Settings → People & authorization**. Everyone in a projec
 
 ## Next
 
-- [How it works](/docs/how-it-works): tasks, computers, data, the wiki, and what agents may do.
+- [How it works](/docs/how-it-works): tasks, computers, data, Memory, and what agents may do.
 - [Cloud computers](/docs/computers): the providers compared, and how to connect your own account.
 - [tavya CLI](/docs/cli): work on a project or a task from your own machine.
 - Guides: [run many agents in parallel](/docs/parallel-agents), [schedule tasks and react to events](/docs/scheduled-tasks), [let one agent review another](/docs/agent-review), [give an agent a card with a budget](/docs/agent-payments), [files Git ignores](/docs/ignored-files).

@@ -147,6 +147,19 @@ it('forks at a message into a draft that keeps its point', async () => {
       return `${response.status} ${await response.text()}`;
     }, source.id);
     expect(wrote).toMatch(/^200 /);
+    // Its new name answers the same: /working-memory is /agent-notes, read and written.
+    const reread = await page.evaluate(async (id) => {
+      const read = async (route: string) => ((await (await fetch(`/api/tasks/${id}/${route}?agent=do`)).json()) as { content: string }).content;
+      const renamed = await fetch(`/api/tasks/${id}/working-memory`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ edits: [{ old: '- plan', new: '- plan\n- next' }] }) });
+      return { status: renamed.status, before: await read('agent-notes'), now: await read('working-memory') };
+    }, source.id);
+    expect(reread).toEqual({ status: 200, before: '- plan\n- next', now: '- plan\n- next' });
+    await page.evaluate(async (id) => {
+      const current = await (await fetch(`/api/tasks/${id}/agent-notes?agent=do`)).json() as { revision: string };
+      await fetch(`/api/tasks/${id}/agent-notes`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: '- plan', baseRevision: current.revision }) });
+    }, source.id);
 
     // As a new attempt, by keyboard: the button opens the menu on its first
     // item, arrows move, Esc gives focus back, Enter picks.
@@ -184,7 +197,7 @@ it('forks at a message into a draft that keeps its point', async () => {
     await expect.poll(() => page.url()).toContain('attempt=2');
     expect(await page.locator('#tf-body [data-field="prompt"]').inputValue()).toBe('');
     await expect.poll(() => point().innerText()).toContain('First answer.');
-    await expect.poll(() => point().innerText()).toContain('Notes are the task’s current ones');
+    await expect.poll(() => point().innerText()).toContain('Working memory is the task’s current one');
     await expect.poll(() => page.locator('#tf-page [data-attempt-select]').count()).toBe(2);
     // It cannot wait for the attempt it forks: they are tries at the same task.
     expect(await page.locator('#tf-body .af-resume-dependency').isHidden()).toBe(true);

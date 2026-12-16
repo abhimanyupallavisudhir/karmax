@@ -91,6 +91,20 @@ describe("a task's version of the project wiki", () => {
     expect((await f.http('/wiki/refs')).body.branches).not.toContain(`tavya/${task.id}`);
   });
 
+  it('answers a task’s version the same under its new name: /memory is /wiki', async () => {
+    const f = await fixture();
+    const { task } = await f.cloudTask('Measure OpenCode effort', 'released');
+    f.publish(`tavya/${task.id}`, { [`${PAGE}/SKILL.md`]: PAGE_TEXT });
+    const strip = (body: any) => JSON.parse(JSON.stringify(body, (key, value) => (key === 'fetchedAt' || key === 'readAt' ? undefined : value)));
+    for (const route of [`/page?path=${encodeURIComponent(PAGE)}&task=${task.num}`, `?path=&task=${task.num}`, `/search?q=per-model&task=${task.num}`, '/refs', '/page?path=missing']) {
+      const before = await f.http(`/wiki${route}`);
+      const now = await f.http(`/memory${route}`);
+      expect(now.status, route).toBe(before.status);
+      expect(strip(now.body), route).toEqual(strip(before.body));
+    }
+    expect((await f.http(`/memory/page?path=${encodeURIComponent(PAGE)}&task=${task.num}`)).body.content).toContain('per-model list');
+  });
+
   it('reads a branch that exists only on the remote by its name, and forgets one deleted there', async () => {
     const f = await fixture();
     f.publish('tavya/remote-only', { [`${PAGE}/SKILL.md`]: PAGE_TEXT });
@@ -128,20 +142,20 @@ describe("a task's version of the project wiki", () => {
     // A task whose world was released and whose branch was deleted before it landed.
     const { task: gone } = await f.cloudTask('Abandoned', 'released');
     const goneRead = await f.http(`/wiki/page?path=${encodeURIComponent(PAGE)}&task=${gone.num}`);
-    expect(goneRead).toEqual({ status: 404, body: { error: `Task #${gone.num}'s wiki branch no longer exists; showing main` } });
+    expect(goneRead).toEqual({ status: 404, body: { error: `Task #${gone.num}'s Memory branch no longer exists; showing main` } });
     // The console's read shows the default branch, and says why.
     expect((await f.http(`/wiki?path=&task=${gone.num}`)).body.view).toMatchObject({ branch: 'main', gone: true,
-      notice: `Task #${gone.num}'s wiki branch no longer exists; showing main` });
+      notice: `Task #${gone.num}'s Memory branch no longer exists; showing main` });
 
     // Landed: its changes are on the default branch now.
     const { task: landed } = await f.cloudTask('Landed', 'released');
     await f.status(landed, 'done');
     expect((await f.http(`/wiki/page?path=x&task=${landed.num}`)).body.error)
-      .toBe(`Task #${landed.num} has landed, so its wiki changes are on main; showing main`);
+      .toBe(`Task #${landed.num} has landed, so its Memory changes are on main; showing main`);
 
     // Never started: no world, no wiki checkout.
     const queued = await f.store.createTask({ projectId: f.project.id, title: 'Queued', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } });
-    expect((await f.http(`/wiki/page?path=x&task=${queued.num}`)).body.error).toBe(`Task #${queued.num} has no wiki changes; showing main`);
+    expect((await f.http(`/wiki/page?path=x&task=${queued.num}`)).body.error).toBe(`Task #${queued.num} has no Memory changes; showing main`);
 
     // No such task, no such attempt, a malformed branch, a page the version lacks.
     expect(await f.http('/wiki/page?path=x&task=999')).toEqual({ status: 404, body: { error: 'There is no task #999 in this project' } });
@@ -151,7 +165,7 @@ describe("a task's version of the project wiki", () => {
     const { task: live } = await f.cloudTask('Live', 'released');
     f.publish(`tavya/${live.id}`, { 'notes/a/SKILL.md': 'A.' });
     expect(await f.http(`/wiki/page?path=notes/missing&task=${live.num}`))
-      .toEqual({ status: 404, body: { error: `There is no page notes/missing in task #${live.num}'s version of the wiki` } });
+      .toEqual({ status: 404, body: { error: `There is no page notes/missing in task #${live.num}'s version of Memory` } });
   });
 
   it('reads another attempt of a task by its number', async () => {
@@ -184,7 +198,7 @@ describe("a task's version of the project wiki", () => {
     expect(searched.hits.map((hit: any) => hit.file)).toEqual([`${PAGE}/SKILL.md`]);
     // A gone version is said first, in plain words.
     expect(await tools.read_wiki!({ scope: 'project', id: f.project.id, task: String(gone.num) }))
-      .toMatch(new RegExp(`^Task #${gone.num}'s wiki branch no longer exists; showing main\\.\\n\\{`));
+      .toMatch(new RegExp(`^Task #${gone.num}'s Memory branch no longer exists; showing main\\.\\n\\{`));
 
     // The platform MCP server (Codex, OpenCode, MCP clients) takes the same arguments.
     const api = new KarmaxApi({ store: f.store, tokens: f.tokens, client: {} as any, taskQueue: 'test' } as any);
@@ -208,8 +222,8 @@ describe('errors in plain words', () => {
     const roots = ['/var/lib/karmax', '/tmp'];
     expect(publicErrorMessage('Command failed: git -C /var/lib/karmax/content/wiki/project/proj_1 rev-parse --verify refs/heads/x\nfatal: Needed a single revision\n', roots))
       .toBe('Needed a single revision');
-    expect(publicErrorMessage('Project wiki was committed locally, but publishing it to GitHub failed: Command failed: git push origin main\nerror: failed to push some refs to \'/tmp/remote.git\'', roots))
-      .toBe('Project wiki was committed locally, but publishing it to GitHub failed: failed to push some refs to \'…/remote.git\'');
+    expect(publicErrorMessage('Project Memory was committed locally, but publishing it to GitHub failed: Command failed: git push origin main\nerror: failed to push some refs to \'/tmp/remote.git\'', roots))
+      .toBe('Project Memory was committed locally, but publishing it to GitHub failed: failed to push some refs to \'…/remote.git\'');
     expect(publicErrorMessage('Command failed: git -C /var/lib/karmax/x status', roots)).toBe('A command tavya ran failed');
     expect(publicErrorMessage('ENOENT: no such file or directory, open \'/var/lib/karmax/content/skills/a.md\'', roots))
       .toBe('ENOENT: no such file or directory, open \'…/a.md\'');

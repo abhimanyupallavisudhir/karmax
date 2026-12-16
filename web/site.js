@@ -68,7 +68,7 @@
         'A project’s Files: repositories beside versioned folders of datasets, docs and photos'],
       ['fan-out', 'Shared memory & autonomy', 'Agents that coordinate, remember, and run on autopilot.',
         'Big jobs fan out to sub-tasks, each with its own agent. Work starts itself.',
-        ['An Authorizer approves requests within your policy and budget', 'Project and organization wikis: shared memory in Git', 'Tasks that start on a schedule, an event or another task finishing'],
+        ['An Authorizer approves requests within your policy and budget', 'Project and organization Memory: skills & facts in Git', 'Tasks that start on a schedule, an event or another task finishing'],
         'A task’s five sub-tasks, each done by its own agent'],
       ['models', 'Cross-model teams', 'Every model in one thread — checking each other’s work.',
         'Claude Code, Codex and open models through OpenCode work side by side, on your plan or an API key.',
@@ -84,7 +84,7 @@
       ['Fix errors in deployment', 'when the server reports an error'],
       ['Update dependencies', 'when a dependency releases'],
       ['Write the release notes', 'after the release task lands'],
-      ['Maintain the project wiki', 'every Monday'],
+      ['Maintain the project’s Memory', 'every Monday'],
     ],
     // Two other agents checking each other in one thread: [harness, model, what it said].
     thread: [
@@ -118,7 +118,7 @@
         ['Those run one vendor’s agent on that vendor’s computers. Here:', '',
           '- **Any model.** Claude Code, Codex and open models share one list, work in one thread, and review each other’s work — plus built-in image, video and speech generation on one credit.',
           '- **More than code.** Papers, websites, media, files and errands: a project works like Drive with agents that run straight on it.',
-          '- **Your whole project.** `.env` and key files are put back in place, large datasets and databases are versioned, and shared project wikis give agents memory.',
+          '- **Your whole project.** `.env` and key files are put back in place, large datasets and databases are versioned, and a shared project Memory gives agents what earlier ones learnt.',
           '- **Real accounts.** A blind-use password vault, live 1Password/Bitwarden/pass, your own browser and home connection, a mailbox to sign up for services, and payment cards with task budgets.',
           '- **Teams.** Shared workspaces, with one permission model for people and agents.',
           '- **End-to-end autonomy.** Agents create, message, review and merge each other’s tasks; dependencies, schedules and events start work; Authorizers approve requests within a budget.',
@@ -158,7 +158,7 @@
     ['Beyond Git', [
       ['.env & key files put back in place', { tavya: 'yes', claude: partial('env vars only'), codex: partial('env vars only'), devin: partial('env vars only'), cursor: partial('env vars only'), paperclip: 'local only' }],
       ['Versioned large files, datasets & databases', { tavya: 'yes', claude: partial('no versions'), codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
-      ['Shared project & org wikis for agent memory', { tavya: 'yes', claude: 'personal only', codex: 'no', devin: 'personal only', cursor: 'no', paperclip: 'alpha plugin' }],
+      ['Shared project & org Memory for agents', { tavya: 'yes', claude: 'personal only', codex: 'no', devin: 'personal only', cursor: 'no', paperclip: 'alpha plugin' }],
     ]],
     ['Real-world agency', [
       ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: partial('no blind-use'), devin: partial('no blind-use'), cursor: 'no', paperclip: 'BYO service' }],
@@ -241,10 +241,11 @@
       ['draft', 'Draft', 'A task saved but not started. Edit it, then Run it when ready.', 'is:draft, queue (API)'],
       ['attempt', 'Attempt', 'Another try at the same task, side by side on its own computer. At Review you keep one, or several.', '?attempt=N'],
       ['fork', 'Fork', 'A new task, or another attempt of one, whose agent starts out remembering another agent’s conversation: all of it, or up to one message (Fork from here).', 'fork_agent, resumeFrom, tavya fork'],
-      ['long-running', 'Long-running', 'A task whose agent works for days from Notes it keeps (a wiki page), starting fresh from them. What isn’t in its Notes, it must look up again.', 'params.longRunning, long_running, Notes'],
+      ['long-running', 'Long-running', 'A task whose agent works for days from its working memory, starting fresh sessions from it: what isn’t there, it must look up again.', 'params.longRunning, long_running'],
       ['template', 'Template', 'A saved task form to start similar tasks from (n). Tasks made from it don’t change when it does.', 'templateId, tavya task new --template'],
-      ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, wiki, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
-      ['wiki', 'Wiki', 'Skills and memories that agents read before working and update as they learn. Each project and organization has one.', '[[ in a prompt'],
+      ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, Memory, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
+      ['wiki', 'Memory', 'Skills and facts that agents read before working and update as they learn. Each project and organization has one.', 'wiki (its former name), read_memory, [[ in a prompt'],
+      ['working-memory', 'Working memory', 'One agent’s own plan, open threads and decisions, kept as a page of Memory. A long-running agent starts each fresh session from it.', 'Notes (its former name), read_working_memory, update_working_memory'],
       ['ask', 'Ask tavya', 'A question or errand for tavya. It goes to your organization’s CEO, or to a quick task with no computer, as Settings says.', 'Ask (A), /ask'],
     ]],
     ['Starting work later', [
@@ -282,7 +283,7 @@
     ['Files and results', [
       ['repository', 'Repository', 'A Git repository of the project. Each task works on its own branch and lands through a pull request.'],
       ['data', 'Data', 'A project’s files that don’t belong in Git: datasets, databases, models. Versioned; a task’s changes become the next version when it lands.', 'resource (API, CLI), tavya diff'],
-      ['files', 'Files', 'The project’s repositories, wiki and data as one folder tree, as a task’s computer has them.'],
+      ['files', 'Files', 'The project’s repositories, Memory and data as one folder tree, as a task’s computer has them.'],
       ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
     ]],

@@ -60,8 +60,8 @@ export async function notesPinFor(store: Pick<Store, 'taskPointerAsync'>, conten
       return page ? { body: pageBodyOf(page.content), revision: page.revision ?? pageRevision(page.content) } : undefined;
     },
     section(notes) {
-      return `## Your Notes (wiki page ${path}${notes ? `, revision ${notes.revision}` : ''}, as they stood when this session began)\n`
-        + (notes?.body || '(none yet: write them with update_notes)');
+      return `## Your working memory (the Memory page ${path}${notes ? `, revision ${notes.revision}` : ''}, as it stood when this session began)\n`
+        + (notes?.body || '(empty: write it with update_working_memory)');
     },
   };
 }

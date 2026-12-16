@@ -72,7 +72,7 @@ export async function finalizeMerge(world: World, target: string, identity?: Wor
     const res = await finalizeMergeRepo(r, worldRepoTarget(r, target), world.handle.id, identity);
     landedFiles.push(...res.landedFiles.map((f) => `${r.name}/${f}`));
     if (!res.merged) {
-      const label = r.role === 'project-wiki' ? `project wiki "${r.name}"` : `repo "${r.name}"`;
+      const label = r.role === 'project-wiki' ? `project Memory "${r.name}"` : `repo "${r.name}"`;
       return {
         merged: false,
         landedFiles,
