@@ -78,24 +78,25 @@ describe('organization task list', () => {
     } finally { await f.store.close(); }
   });
 
-  it('answers for:me from the inbox, says why, and counts her drafts apart (#1495)', async () => {
+  it('answers for:me from the inbox, says why, and lists her drafts after what asks her (#1520)', async () => {
     const f = await fixture();
     try {
       const { body } = await f.call(f.ana, f.org.id, 'q=for:me');
-      expect(titles(body)).toEqual(['review the app']);
-      expect(body.reasons[f.t2.id]).toEqual(['mentioned']);
-      // Her draft asks nothing: it is the Drafts view's, and For me says how many there are.
-      expect(body.drafts).toBe(1);
+      expect(body.tasks.map((task: any) => task.title)).toEqual(['review the app', 'ana draft']);
+      expect(body.reasons).toEqual({ [f.t2.id]: ['mentioned'], [f.t4.id]: ['draft'] });
+      expect(body.drafts).toBeUndefined();
+      // `is:my-draft` still lists only her drafts.
       expect(titles((await f.call(f.ana, f.org.id, `q=${encodeURIComponent('is:my-draft -is:archived')}`)).body)).toEqual(['ana draft']);
       // When each row came to her: what the list shows beside it.
-      expect(Object.keys(body.updated)).toEqual([f.t2.id]);
+      expect(Object.keys(body.updated).sort()).toEqual([f.t2.id, f.t4.id].sort());
       expect(Object.values(body.updated).every((at) => typeof at === 'number' && at > 0)).toBe(true);
+      // A draft asks nothing: no urgency of its own.
       expect(body.urgency).toEqual({ [f.t2.id]: 'normal' });
       // A person by name or email; an unknown name matches nobody.
-      expect(titles((await f.call(f.ana, f.org.id, 'q=for:"ana lima"')).body)).toEqual(['review the app']);
-      expect(titles((await f.call(f.ana, f.org.id, 'q=for:ANA@example.com')).body)).toEqual(['review the app']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=for:"ana lima"')).body)).toEqual(['ana draft', 'review the app']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=for:ANA@example.com')).body)).toEqual(['ana draft', 'review the app']);
       expect(titles((await f.call(f.ana, f.org.id, 'q=for:nobody')).body)).toEqual([]);
-      expect(titles((await f.call(f.ana, f.org.id, 'q=-for:me')).body)).toEqual(['ana draft', 'redesign header']);
+      expect(titles((await f.call(f.ana, f.org.id, 'q=-for:me')).body)).toEqual(['redesign header']);
     } finally { await f.store.close(); }
   });
 
@@ -111,7 +112,7 @@ describe('organization task list', () => {
       await f.store.appendEvent({ taskId: stuck.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'waiting',
         waitingFor: 'account', waitingDetail: waitingFor.detail, waitingProvider: 'claude', waitingResetAt: null } });
       const mine = (await f.call(f.ana, f.org.id, 'q=for:me')).body;
-      expect(titles(mine)).toEqual(['needs a login', 'review the app']);
+      expect(titles(mine)).toEqual(['ana draft', 'needs a login', 'review the app']);
       expect(mine.reasons[stuck.id]).toEqual(['escalated']);
       const owner = { user: 'Olu', userId: 'owner', email: 'olu@example.com', apiToken: 'session' };
       expect(titles((await f.call(owner, f.org.id, 'q=for:me')).body)).toContain('needs a login');
@@ -131,7 +132,7 @@ describe('organization task list', () => {
   it('counts a query per project without the rows, for the sidebar\'s For me numbers', async () => {
     const f = await fixture();
     try {
-      // Ana's one For me task is in App (her draft asks nothing); the rest is never sent.
+      // Ana's one For me task waiting on her is in App: her draft there is listed, never counted; the rest is never sent.
       const { status, body } = await f.call(f.ana, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
       expect(status).toBe(200);
       expect(body).toEqual({ total: 1, counts: { [f.app.id]: 1 } });
@@ -156,7 +157,7 @@ describe('organization task list', () => {
       const active = titles((await f.call(f.ana, f.org.id, 'q=-is:archived -is:folded')).body);
       const forMe = titles((await f.call(f.ana, f.org.id, 'q=for:me -is:archived')).body);
       expect(active).toEqual(['ana draft', 'child asks ana', 'redesign header', 'review the app']);
-      expect(forMe).toEqual(['child asks ana', 'review the app']);
+      expect(forMe).toEqual(['ana draft', 'child asks ana', 'review the app']);
       expect(forMe.filter((title: string) => !active.includes(title))).toEqual([]);
       // Asking for sub-tasks shows them all.
       expect(titles((await f.call(f.ana, f.org.id, 'q=is:subtask')).body)).toEqual(['child asks ana', 'child asks olu', 'quiet child']);
@@ -264,9 +265,9 @@ describe('search across every organization', () => {
       await f.store.appendEvent({ taskId: f.t5.id, type: 'task.mentioned', ts: Date.now(), payload: { principal: { kind: 'user', userId: 'ana' } } });
       const { status, body } = await f.everywhere(f.ana, 'q=for:me');
       expect(status).toBe(200);
-      expect(titles(body)).toEqual(['other org', 'review the app']);
+      expect(titles(body)).toEqual(['ana draft', 'other org', 'review the app']);
       expect(body.reasons[f.t5.id]).toEqual(['mentioned']);
-      expect(body.drafts).toBe(1);
+      expect(body.reasons[f.t4.id]).toEqual(['draft']);
       expect(body.projects.find((project: any) => project.id === f.elsewhere.id)).toMatchObject({ slug: 'elsewhere', organizationId: f.other.id });
       expect(body.projects.find((project: any) => project.id === f.app.id)).toMatchObject({ organizationId: f.org.id });
       // Every query works, an empty one included; still nothing she cannot read.
@@ -277,7 +278,7 @@ describe('search across every organization', () => {
 
   // #1495: the owner, who holds a global grant, saw all 36 organizations' CEOs
   // (30 of them never-started drafts) heading his Inbox, his own asks below them.
-  it('shows someone who can reach every organization only what asks them: no CEO, no draft, loudest first', async () => {
+  it('shows someone who can reach every organization only what asks them, loudest first, then his own drafts: no CEO', async () => {
     const f = await fixture();
     try {
       // A member of Acme only; every other organization he reaches through his grant.
@@ -308,14 +309,18 @@ describe('search across every organization', () => {
       // Ana's ask on another task is hers, not his.
       const { status, body } = await f.everywhere(god, `q=${encodeURIComponent('for:me -is:archived')}`);
       expect(status).toBe(200);
-      expect(body.tasks.map((task: any) => task.title)).toEqual(['agent-made asks its creator', 'redesign header']);
+      // The CEO drafts the platform made for the organizations are nobody's own draft.
+      expect(body.tasks.map((task: any) => task.title)).toEqual(['agent-made asks its creator', 'redesign header', 'god draft']);
       expect(body.tasks[0].projectId).toBe(f.elsewhere.id);
       expect(body.urgency).toEqual({ [asking.id]: 'high', [f.t1.id]: 'normal' });
       expect(body.reasons[asking.id]).toEqual(['escalated']);
-      expect(body.drafts).toBe(1);
-      expect(body.tasks.map((task: any) => task.id)).not.toContain(ownDraft.id);
-      // His Drafts view across every organization lists his own draft, not the CEOs the platform made.
+      expect(body.reasons[ownDraft.id]).toEqual(['draft']);
+      // His own drafts across every organization: his, not the CEOs the platform made.
       expect(titles((await f.everywhere(god, `q=${encodeURIComponent('is:my-draft -is:archived')}`)).body)).toEqual(['god draft']);
+      // Nor are they the owner's, for whom the platform made them: his Inbox lists none.
+      const owner = { user: 'Olu', userId: 'owner', email: 'olu@example.com', apiToken: 'session' };
+      expect((await f.everywhere(owner, `q=${encodeURIComponent('for:me -is:archived')}`)).body.tasks.map((task: any) => task.title))
+        .not.toContain('CEO (Organization Co-ordinator)');
       // An organization's own list still leads with its CEO.
       const home = (await f.call(god, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}`)).body;
       expect(home.tasks[0].title).toBe('CEO (Organization Co-ordinator)');

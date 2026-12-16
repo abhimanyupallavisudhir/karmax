@@ -9,8 +9,8 @@ import { ensureIdentity, gitOrThrow } from '../src/world/git.js';
 const PASSWORD = 'long-home-password';
 
 // The organization home on the installed app (src/main.ts, embedded Temporal,
-// mock agent): a real workflow's Review ask is "for me", a draft is the Drafts
-// chip's (#1495), an agent's paused task is neither, and "Active" shows everything. An agent
+// mock agent): a real workflow's Review ask and a draft are "for me" across two
+// projects, an agent's paused task is not, and "Active" shows everything. An agent
 // token sees the same list through the same route. Home creates a task in the
 // project you pick, and the bell lists what waits on you in every organization. Home creates a task in the
 // project you pick, and the bell lists what waits on you in every organization.
@@ -78,14 +78,12 @@ it('lands on the organization home, For me across projects, Active one click awa
       await page.locator(`[data-id="${review.id}"] .status.attention`).waitFor();
     });
     // A new project starts empty: the default view recommends the task store instead.
-    // The draft asks nothing: it is the Drafts chip's, which counts it (#1495).
     const listed = await rows();
-    expect(listed).toEqual([review.id]);
-    await expect.poll(async () => (await page.locator('.view-chip[data-view="builtin:drafts"]').textContent())?.replace(/\s+/g, ' ').trim()).toBe('Drafts 1');
+    expect(listed).toEqual([review.id, draft.id].sort());
     const ceos = await leadingCeos();
     expect(ceos.filter(Boolean).length).toBeGreaterThan(0);
     expect(ceos.slice(0, ceos.filter(Boolean).length).every(Boolean)).toBe(true);
-    expect(await page.locator('#main .task-row[data-draft]').count()).toBe(ceos.filter(Boolean).length);
+    expect(await page.locator('#main .task-row[data-draft]').count()).toBe(1 + ceos.filter(Boolean).length);
     expect(await page.locator('.store-recs .store-row[data-store-task="project-wiki"]').count()).toBe(1);
     expect(await page.locator(`[data-id="${review.id}"] .status.attention`).innerText()).toBe('Needs review');
     expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('website');
@@ -151,20 +149,17 @@ it('lands on the organization home, For me across projects, Active one click awa
     const side = await consoleRequest(context, app.url, 'POST', '/api/organizations', { name: 'Side Gig' });
     const landing = await consoleRequest(context, app.url, 'POST', `/api/organizations/${side.id}/projects`, { name: 'Landing', config: config(await repository('landing')) });
     const elsewhere = await create(landing.id, 'Pricing page copy', 'later', true);
-    await step('the bell lists what waits on you in every organization: asks, never a CEO or a draft', async () => {
+    await step('the bell lists what waits on you in every organization', async () => {
       await page.reload();
       await page.locator('#bell').click();
       await page.waitForURL(/\/inbox$/);
-      await page.locator(`[data-id="${review.id}"]`).waitFor();
-    });
-    expect(await rows()).toEqual([review.id]);
-    expect((await leadingCeos()).filter(Boolean)).toEqual([]);
-    expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('personal/website');
-    await step('its Drafts chip lists your drafts in every organization', async () => {
-      await page.locator('.view-chip[data-view="builtin:drafts"]').click();
       await page.locator(`[data-draft="${elsewhere.id}"]`).waitFor();
     });
-    expect(await rows()).toEqual(expect.arrayContaining([draft.id, elsewhere.id]));
+    expect(await rows()).toEqual(expect.arrayContaining([review.id, draft.id, elsewhere.id]));
+    expect(await rows()).not.toContain(paused.id);
+    // No CEO, and no CEO draft the platform made: what asks you, then your own drafts (#1495, #1520).
+    expect((await leadingCeos()).filter(Boolean)).toEqual([]);
+    expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('personal/website');
     expect(await page.locator(`[data-draft="${elsewhere.id}"] .task-project`).innerText()).toBe(`${side.slug}/landing`);
     expect(await page.locator('#topbar-search').count()).toBe(0);
     await step('the bell\'s page names a repeatable task\'s organization and project too', async () => {
@@ -177,8 +172,7 @@ it('lands on the organization home, For me across projects, Active one click awa
     if (process.env.HOME_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.HOME_SCREENSHOTS, 'app-for-you.png') });
     // The same list for an API caller.
     const everywhere = await consoleRequest(context, app.url, 'GET', `/api/search?q=${encodeURIComponent('for:me -is:archived')}`);
-    expect(everywhere.tasks.map((task: any) => task.id)).toEqual([review.id]);
-    expect(everywhere.drafts).toBe(3);
+    expect(everywhere.tasks.map((task: any) => task.id)).toEqual(expect.arrayContaining([review.id, elsewhere.id]));
     expect(everywhere.projects.find((project: any) => project.id === landing.id)).toMatchObject({ organizationId: side.id });
 
     await page.goto(`${app.url}/personal`);

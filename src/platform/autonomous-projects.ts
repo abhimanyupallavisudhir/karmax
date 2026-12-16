@@ -10,7 +10,7 @@ import { AGENT_REVIEW } from '../domain/task-store.js';
 import { COMMON_SETTINGS_WORKFLOW } from '../domain/shared-settings.js';
 import { EVERYONE, avatarSetting } from './avatars.js';
 import { CEO_KEY, ceoTitle, DEFAULT_COORDINATOR_WAKE_HOURS } from '../domain/coordinator.js';
-import { ensureCeo, untouchedCeoDraft } from './ceo.js';
+import { projectCeo, untouchedCeoDraft } from './ceo.js';
 import {
   AUTONOMY_DEFAULT_BUDGET, AUTONOMY_KEY, AUTONOMY_WIKI_PATH, type AutonomyBudget, autonomyAvatarPrompt,
   autonomyJudgeTitle, autonomyWikiPage, organizationCoordinatorPrompt, type AutonomyScope, type ProjectAutonomy,
@@ -42,8 +42,11 @@ export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE]
  * - **Wiki:** a `default` page saying there is no human — in the project's
  *   wiki, or the organization's for an organization (skipped when the
  *   organization already has one).
- * - **Co-ordinator:** the project's CEO (src/platform/ceo.ts): its untouched
- *   draft is replaced by one holding the same authority as the Authorizer.
+ * - **Co-ordinator:** the project's CEO (src/platform/ceo.ts), installed as the
+ *   caller's draft with the same authority as the Authorizer when the project
+ *   has none (or only the organization's untouched CEO draft, which it
+ *   replaces): the console opens it for the goal, and running it starts the
+ *   autonomous project.
  *
  * Idempotent: a project already set up returns what it has.
  */
@@ -96,13 +99,16 @@ export async function setUpAutonomy(
     }
     const budgeted = await defaultBudget(store, tokens, token, projectId, organizationId, scope);
 
-    // The co-ordinator is the project's CEO. One nobody has touched yet is
-    // replaced by one holding the same authority as the Authorizer, with its budget
-    // (the default above) as the pool of everything it starts; one someone has
-    // already written to or started is theirs, and stays as it is.
-    const ceo = await ensureCeo(deps, projectId);
-    let coordinatorId = ceo.id, replaced: string | undefined;
-    if (await untouchedCeoDraft(store, ceo)) {
+    // The co-ordinator is the project's CEO, installed here if it has none:
+    // one holding the same authority as the Authorizer, with its budget (the
+    // default above) as the pool of everything it starts. It stays the
+    // caller's draft — they describe the goal, then run it — never one the
+    // platform made. A CEO draft nobody touched (the organization's) is
+    // replaced by it; one someone has already written to or started is theirs,
+    // and stays as it is.
+    const ceo = await projectCeo(store, projectId);
+    let coordinatorId = ceo?.id, replaced: string | undefined, install = false;
+    if (!ceo || await untouchedCeoDraft(store, ceo)) {
       const coordinator = await api.createTask(token, {
         projectId, draft: true, title: ceoTitle(scope === 'organization' || project.coordinator ? 'organization' : 'project'),
         prompt: scope === 'organization' ? organizationCoordinatorPrompt() : '',
@@ -111,19 +117,20 @@ export async function setUpAutonomy(
       });
       created.push(coordinator.id);
       coordinatorId = coordinator.id;
-      replaced = ceo.id;
+      replaced = ceo?.id;
+      install = true;
     }
 
     const wikiPage = await writeAutonomyPage(api, token, scope, scope === 'organization' ? organizationId : projectId, organizationId);
 
-    const record: ProjectAutonomy = { scope, avatarTaskId: avatar.id, coordinatorTaskId: coordinatorId, wikiPage,
+    const record: ProjectAutonomy = { scope, avatarTaskId: avatar.id, coordinatorTaskId: coordinatorId!, wikiPage,
       ...(budgeted ? { budget: budgeted } : {}), at: Date.now() };
     await store.kvSet(AUTONOMY_KEY(projectId), JSON.stringify(record));
     // Nobody answers or reviews as a person: plain agents do (the wiki page tells them there is no human).
     routesBefore = await agentRoutes(store, projectId);
-    if (replaced) {
-      await store.kvSet(CEO_KEY(projectId), coordinatorId);
-      await store.deleteTask(replaced).catch(() => undefined);
+    if (install) {
+      await store.kvSet(CEO_KEY(projectId), coordinatorId!);
+      if (replaced) await store.deleteTask(replaced).catch(() => undefined);
     }
     return record;
   } catch (error) {

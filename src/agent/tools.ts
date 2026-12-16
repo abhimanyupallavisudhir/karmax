@@ -896,7 +896,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Fields: status, stage, priority, tag (a/b path matches descendants), workflow, created, updated, num, '
       + 'is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), '
       + 'trigger, schedule, nextRun, dependsOn:#N / blocks:#N, and any workflow param via `param.<key>`. '
-      + '`for:me` / `for:<name|email>` = tasks waiting on that person (most urgent first; never drafts: `is:my-draft` lists yours); `project:<id|slug|name>`. '
+      + '`for:me` / `for:<name|email>` = tasks waiting on that person, most urgent first, then their own drafts (`is:my-draft` lists only those); `project:<id|slug|name>`. '
       + 'Add `sort:priority-desc` and `group:tag`. An empty query returns everything. '
       + 'Pass organization_id instead of project_id to search every project of the organization you can read.',
     parameters: { type: 'object', properties: { project_id: { type: 'string' }, organization_id: { type: 'string' }, query: { type: 'string' } } },
