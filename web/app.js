@@ -20482,14 +20482,27 @@ function recordCreator(rec) {
   if (!rec?.createdBy && !rec?.createdVia) return undefined;
   const by = rec.createdBy;
   const source = taskRecord(by?.kind === 'task-agent' ? by.taskId : by?.kind === 'avatar' ? by.avatarId : null);
-  return { ...(by ? { createdBy: by } : {}), ...(rec.createdVia ? { via: rec.createdVia } : {}),
+  // A series tavya installed for its sponsor says so itself (its runs' views carry `sponsoredBy`).
+  const sponsoredBy = by?.kind === 'user' && rec.createdVia?.kind === 'system' && SPONSORING_INSTALLERS.has(rec.createdVia.principal)
+    ? rec.createdVia.principal : undefined;
+  return { ...(by ? { createdBy: by } : {}), ...(rec.createdVia ? { via: rec.createdVia } : {}), ...(sponsoredBy ? { sponsoredBy } : {}),
     ...(source ? { task: { id: source.id, projectId: source.projectId, num: source.num, title: source.title } } : {}) };
 }
 const SYSTEM_CREATOR_LABEL = { 'system:triggers': 'Trigger', 'system:github-recovery': 'GitHub recovery' };
+// The installers that set an automation up for a person, its sponsor (src/domain/automation-sponsor.ts).
+const SPONSORING_INSTALLERS = new Set(['system:github-recovery']);
 function taskCreatorHtml(v) {
   const c = v?.creator;
   if (!c?.createdBy && !c?.via) return '';
   const by = c.createdBy;
+  // tavya set it up for its sponsor: "For Ana · by tavya (GitHub recovery)", the why in its tooltip.
+  if (c.sponsoredBy && by?.kind === 'user') {
+    const you = by.userId === S.user?.id;
+    const tip = you ? `${siteName()} set this up for you. Its fixes merge as you on GitHub, and it asks you only when it needs you.`
+      : `${siteName()} set this up for ${principalLabel(by)}. Its fixes merge as them on GitHub, and it asks them only when it needs them.`;
+    return `<div class="tp-creator" data-row="__creator"><span class="tp-creator-label">For</span>
+    <span class="tp-creator-who">${you ? 'You' : esc(principalLabel(by))}</span> <span class="tp-creator-via">· by ${esc(siteName())} (${esc(SYSTEM_CREATOR_LABEL[c.sponsoredBy] || c.sponsoredBy)})</span>${policyTip(tip)}</div>`;
+  }
   const linked = (label) => (c.task
     ? `<a data-spa href="${esc(taskUrl(c.task.id, c.task))}">${esc(label)}</a>` : esc(label));
   const source = c.task ? numberedTaskTitle(c.task) : '';

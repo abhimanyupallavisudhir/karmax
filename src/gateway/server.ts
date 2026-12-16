@@ -5296,7 +5296,7 @@ export class Gateway {
             if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-          await this.installDefaultTasks(project);
+          await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
@@ -5969,7 +5969,7 @@ export class Gateway {
           if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-        await this.installDefaultTasks(project);
+        await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
@@ -7346,6 +7346,9 @@ export class Gateway {
           return this.json(res, 200, listed);
         }
         if (method === 'POST') {
+          // Who a task is for is whoever creates it: its pull requests merge as
+          // them, so no request names someone else (createTask takes it only as
+          // a platform-internal argument).
           const b = await this.body(req);
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
@@ -12215,11 +12218,12 @@ export class Gateway {
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async installDefaultTasks(project: import('../domain/types.js').Project): Promise<void> {
+  /** `causedBy`: the person whose action installs them (who made the project), their sponsor. */
+  async installDefaultTasks(project: import('../domain/types.js').Project, causedBy?: string): Promise<void> {
     // Repositories tavya hosts run no GitHub workflows to repair. Moved to
     // GitHub, the project gets it with its first failure (recordFailures).
     if (landsByPushOnTavya(project.config.repos)) return;
-    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal'); }
+    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal', causedBy ? { causedBy } : {}); }
     catch (error) { console.warn(`[karmax] could not install the repair task in ${project.id}:`, error instanceof Error ? error.message : error); }
   }
 
