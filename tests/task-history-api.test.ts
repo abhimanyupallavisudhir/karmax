@@ -135,6 +135,43 @@ describe('task history API', () => {
     await f.store.close();
   });
 
+  // A real task's event log was over 2 MB (14,000 events): read_history must page
+  // it in answers an agent's tool can return, whatever window it asks for.
+  it('pages a task whose event log is over 2 MB in answers of about 60,000 characters, whatever the window', async () => {
+    const f = await fixture();
+    const t = await f.task(f.work.id, 'Big');
+    const output = (i: number) => `npm test run ${i}\n${'PASS tests/x.test.ts  ✓ case\n'.repeat(300)}`.slice(0, 9_000);
+    await f.say(t.id, Array.from({ length: 40 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'agent' as const : 'user' as const,
+      text: `message ${i} ${'y'.repeat(5_000)}`, ts: f.T + i * 1_000 })));
+    for (let i = 0; i < 240; i++) await f.step(t.id, f.T + i * 150 + 7, `cmd-${i}`, output(i));
+    const bytes = Number((await f.store.db.prepare('SELECT SUM(LENGTH(payload)) n FROM events WHERE taskId = ?').get(t.id) as any).n);
+    expect(bytes).toBeGreaterThan(2 * 1024 * 1024);
+    const token = await f.person('owner', f.work.id);
+    const answer = async (input: Record<string, unknown>) => {
+      const read = await f.api.readTaskHistory(token, t.id, input as any);
+      const text = historyToolAnswer('read', read);
+      expect(text.length).toBeLessThan(66_000);
+      return read;
+    };
+    for (const input of [{}, { last: 100 }, { last: 1_000 }, { from: String(f.T), limit: 100 }, { kind: 'step', last: 100 }])
+      expect((await answer(input)).entries.length).toBeGreaterThan(0);
+    const anchor = (await answer({ last: 100 })).entries[10]!.ref;
+    const around = await answer({ around: anchor, before: 50, after: 50 });
+    expect(around.entries.map((entry) => entry.ref)).toContain(anchor);
+    expect(around.more).toEqual({ before: true, after: true });
+    // Paging backwards from the newest reaches the first entry, each entry once.
+    const seen = new Set<string>();
+    let page = await answer({ last: 100 });
+    for (let guard = 0; guard < 40; guard++) {
+      for (const entry of page.entries) { expect(seen.has(entry.ref)).toBe(false); seen.add(entry.ref); }
+      if (!page.more.before) break;
+      page = await answer({ around: page.entries[0]!.ref, before: 100, after: 0 });
+      page = { ...page, entries: page.entries.slice(0, -1) };
+    }
+    expect(seen.size).toBe(280);
+    await f.store.close();
+  });
+
   it("serves the routes, the caller's own task by default, and the agent's tools", async () => {
     const f = await fixture();
     const t = await f.task(f.work.id, 'Routes');

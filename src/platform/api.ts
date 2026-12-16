@@ -175,6 +175,8 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { slug } from '../cli/refs.js';
+import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -199,7 +201,7 @@ import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, statusTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
+import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -972,10 +974,12 @@ export class KarmaxApi {
     message?: string;
   }): Promise<CollaborationRequest> {
     const requester = (await this.collaborationCaller(token));
-    await this.require(token, 'request_agent_action', { taskId: input.taskId });
-    const target = (await this.deps.store.getTask(input.taskId));
-    if (!target || target.projectId !== requester.projectId)
-      throw new Error('target task must belong to the same project');
+    const target = await this.taskByRef(token, input.taskId);
+    await this.require(token, 'request_agent_action', { projectId: target.projectId, taskId: target.id });
+    // Any task of the requester's organization it may ask (import_task_branch
+    // imports across projects, sharing the checkouts both worlds have).
+    if ((await this.deps.store.projectOrganizationAsync(target.projectId)) !== (await this.deps.store.projectOrganizationAsync(requester.projectId)))
+      throw new ValidationError('target task must belong to the same organization');
     if (target.id === requester.id) throw new Error('a task cannot request collaboration from itself');
     if (input.action !== 'publish_branch') throw new Error(`unsupported agent action: ${input.action}`);
     const unavailable = collaborationTargetIssue(target.lastView, 'admission');
@@ -1059,7 +1063,7 @@ export class KarmaxApi {
     const parent = (await this.deps.store.getTask(task.parentTaskId!));
     if (!parent || !this.sharedConversation(parent)) return;
     const message: Message = { id: `u${randomUUID()}`, role: 'user', author: `task:${task.id}`,
-      authorLabel: `Task #${task.num ?? task.id}`, to: audience, text: detail, ts: Date.now() };
+      authorLabel: await taskSenderLabel(this.deps.store, task, parent.projectId), to: audience, text: detail, ts: Date.now() };
     try {
       await (await this.workflowHandle(parent.id)).signal(SIG.followUp, message);
       (await this.publishConversationMessage(parent.id, MAIN_AGENT, message));
@@ -1429,8 +1433,8 @@ export class KarmaxApi {
   }
 
   /**
-   * The task `key` names — its id, or its number (`5`, `#5`) in `projectId`,
-   * else in the caller's own project — and whether its project's data may be
+   * The task `key` names (`taskByRef`: its id, its number in `projectId`, else
+   * in the caller's own project, or `<project>#5`) — and whether its project's data may be
    * read too. Allowed exactly when the caller may read its conversation
    * (task:conversation:read there). A task the caller cannot see at all
    * answers as one that does not exist (#1102): only someone who can see it
@@ -1438,27 +1442,55 @@ export class KarmaxApi {
    */
   private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string; reading?: string } = {}) {
     const named = String(key ?? '').trim();
-    if (!named) throw new ValidationError('Name the task: its number or id.');
-    const numbered = /^#?\d+$/.test(named);
-    const asked = numbered ? `#${named.replace(/^#/, '')}` : named;
-    let projectId = options.projectId;
-    if (numbered && !projectId) {
-      const caller = await this.deps.tokens.verify(token);
-      projectId = caller?.taskId && caller.taskId !== '*' ? (await this.deps.store.getTask(caller.taskId))?.projectId : caller?.projectId;
-      if (!projectId) throw new ValidationError(`Task ${asked}: say its project (projectId), or name it by its id.`);
-    }
-    const found = numbered ? await projectTaskByKey(this.deps.store, projectId!, named)
-      : await this.deps.store.getTask(named);
-    const missing = () => new NotFoundError(`There is no task ${asked}${numbered ? ' in this project' : ''}`);
-    if (!found || (options.projectId && found.projectId !== options.projectId)) throw missing();
-    const sees = async (tool: string) => this.requireAsPerson(token, tool, { projectId: found.projectId, taskId: found.id })
-      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
-    if (!(await sees('get_task'))) throw missing();
+    const found = await this.visibleTaskByRef(token, named, options.projectId ? { projectId: options.projectId } : {});
+    const asked = /^task[_-]/.test(named) ? named : `#${found.num ?? found.id}`;
+    const sees = (tool: string) => this.sees(token, tool, found);
     const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
     if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
     if (!(await sees('read_task_file')))
       throw new CapabilityError(`Reading task ${asked}'s ${options.reading ?? 'files'} needs the right to read its conversation (task:conversation:read) in its project.`);
     return { task, data: await sees('project:settings:read') };
+  }
+
+  /**
+   * The task `ref` names for the caller of `token`: the one resolver every
+   * tool's and route's task argument goes through (src/platform/task-ref.ts,
+   * wiki features/task-references). An id is that task wherever it is; a bare
+   * number is the caller's project's (or `projectId`'s when the request names
+   * one); `<project>#12` is that project's. An id decides nothing about
+   * access (the caller's tool checks that); any other form names only a task the
+   * caller may see.
+   */
+  async taskByRef(token: string, ref: string, options: { projectId?: string } = {}): Promise<TaskRecord> {
+    return this.resolveVisible(token, ref, options, isTaskReference(String(ref ?? '').trim()));
+  }
+
+  /** taskByRef for an id too: a task the caller may not see (get_task) is refused exactly as a missing one. */
+  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string } = {}): Promise<TaskRecord> {
+    return this.resolveVisible(token, ref, options, true);
+  }
+
+  /** A number or `<project>#n` naming a task the caller may not see answers as a
+   * missing one (#1102): otherwise the tool's or route's own refusal would tell a
+   * stranger that the numbered task exists. */
+  private async resolveVisible(token: string, ref: string, options: { projectId?: string }, check: boolean): Promise<TaskRecord> {
+    const place = await this.taskRefPlace(token, options.projectId);
+    const task = await resolveTaskRef(this.deps.store, ref, place);
+    if (check && !(await this.sees(token, 'get_task', task))) throw await taskRefMissing(this.deps.store, ref, place);
+    return task;
+  }
+
+  /** Where the caller of `token` reads a task reference from, knowing which projects it may read. */
+  private async taskRefPlace(token: string, projectId?: string): Promise<TaskRefPlace> {
+    const caller = await this.deps.tokens.verify(token);
+    return { ...(await taskRefPlace(this.deps.store, caller ?? undefined, projectId)),
+      readsProject: (id: string) => this.authz.can(token, 'task:read', { projectId: id }) };
+  }
+
+  /** Whether the caller of `token` may use `tool` on `task` (a refusal is false; any other failure throws). */
+  private sees(token: string, tool: string, task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<boolean> {
+    return this.requireAsPerson(token, tool, { projectId: task.projectId, taskId: task.id })
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
   }
 
   /** File errors as the API answers them (404, 403), in their own words. */
@@ -1550,12 +1582,17 @@ export class KarmaxApi {
     requested?: { requestId: string; status: string }; message: string;
   }> {
     const { task, handle } = (await this.collaborationTask(token, 'import_task_branch'));
-    const { task: source } = await this.readableTask(token, sourceTask, { ...options, projectId: task.projectId });
+    // Any task the caller may read, in any project (`taskByRef`): a number is this
+    // task's project's, `<project>#12` or an id another's. Restricting it to this
+    // project refused even a full id from another one ("no task").
+    const { task: source } = await this.readableTask(token, sourceTask, options);
     if (source.id === task.id) throw new ValidationError('That is this task: its branch is already here.');
-    const name = `#${source.num ?? source.id}`;
+    const name = await taskRefLabel(this.deps.store, source, task.projectId);
     const sourceHandle = ((await this.deps.store.currentWorld(source.id)) ?? source.lastView?.world) as WorldHandle | undefined;
     if (!sourceHandle) throw new ValidationError(`Task ${name} has no world yet, so it has no branch to import.`);
-    const attachments = (await this.deps.store.listProjectRepositories(task.projectId));
+    // The checkouts its own project attaches (they are what it publishes), of
+    // which those this world shares are imported.
+    const attachments = (await this.deps.store.listProjectRepositories(source.projectId));
     const requiredSourceRepos = attachments.flatMap((attachment) => {
       const checkout = worldRepos(sourceHandle).find((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl));
       return checkout ? [checkout.name] : [];
@@ -1602,7 +1639,7 @@ export class KarmaxApi {
     if (!request) {
       try {
         request = await this.requestAgentAction(token, { taskId: source.id, action: 'publish_branch',
-          message: `Task #${task.num ?? task.id} wants to import your branch (import_task_branch), and its commits can only come from you.` });
+          message: `Task ${await taskRefLabel(this.deps.store, task, source.projectId)} wants to import your branch (import_task_branch), and its commits can only come from you.` });
       } catch (error) {
         throw new Error(`Task ${name}'s branch can't be imported without its agent (it is not running and has not published it), and asking it failed: ${unwrapCause(error)}`);
       }
@@ -5425,10 +5462,12 @@ export class KarmaxApi {
 
   private todoService?: TaskTodos;
   private get todos(): TaskTodos {
-    return this.todoService ??= new TaskTodos(this.deps.store, Date.now, async (id) => {
+    return this.todoService ??= new TaskTodos(this.deps.store, Date.now, async (id, cardTaskId) => {
       const linked = await this.deps.store.getTask(id);
+      if (!linked) return undefined;
       const path = await this.todoTaskPath(linked);
-      return linked ? { ...(linked.num != null ? { num: linked.num } : {}), ...(path ? { path } : {}) } : undefined;
+      const label = await taskRefLabel(this.deps.store, linked, await this.deps.store.taskProjectIdAsync(cardTaskId));
+      return { ...(linked.num != null ? { num: linked.num } : {}), ...(path ? { path } : {}), label };
     });
   }
 
@@ -5439,16 +5478,26 @@ export class KarmaxApi {
    * Work that ends by itself).
    */
   private async todoInputTask<T extends TodoInput>(token: string, card: TaskRecord, input: T): Promise<T> {
-    if (typeof input.task !== 'string' || !input.task.trim()) return input;
+    let next = input;
+    // waits_on naming a task of another project is kept as its id (a bare #12 stays the card's project's).
+    const waits = typeof input.waitsOn === 'string' ? 'waitsOn' : typeof input.waits_on === 'string' ? 'waits_on' : undefined;
+    const waitsOn = waits ? String(input[waits]).trim() : '';
+    if (waits && waitsOnTask(waitsOn) && !/^(?:#\d+|task_\w+)$/.test(waitsOn)) {
+      try { statusWaitsOn(waitsOn); } catch (error) { throw new ValidationError((error as Error).message); }
+      const waited = await this.taskByRef(token, waitsOn, { projectId: card.projectId })
+        .catch((error) => { throw error instanceof NotFoundError ? new ValidationError(`waits_on ${waitsOn}: ${error.message}`) : error; });
+      await this.require(token, 'get_task', { projectId: waited.projectId, taskId: waited.id });
+      next = { ...next, [waits]: waited.id };
+    }
+    if (typeof input.task !== 'string' || !input.task.trim()) return next;
     let ref: string;
     try { ref = statusTask(input.task)!; } catch (error) { throw new ValidationError((error as Error).message); }
-    const num = /^#(\d{1,9})$/.exec(ref)?.[1];
-    const linked = num ? await this.deps.store.taskPointerByNumAsync(card.projectId, Number(num)).then((pointer) => pointer && this.deps.store.getTask(pointer.id))
-      : /^task_[A-Za-z0-9]{4,40}$/.test(ref) ? await this.deps.store.getTask(ref) : undefined;
-    if (!linked) throw new ValidationError(`task ${ref}: no such task${num ? ' in this project (another project\'s task: its id)' : ''}`);
+    // `#12` is a task of the card's project; `site#12` another's (src/platform/task-ref.ts).
+    const linked = await this.taskByRef(token, ref, { projectId: card.projectId })
+      .catch((error) => { throw error instanceof NotFoundError ? new ValidationError(`task ${ref}: ${error.message}`) : error; });
     if (linked.id === card.id) throw new ValidationError('task: an item of its own card is closed by the task\'s end already; name another task');
     await this.require(token, 'get_task', { projectId: linked.projectId, taskId: linked.id });
-    return { ...input, task: linked.id };
+    return { ...next, task: linked.id };
   }
 
   /** An item just linked to a task that has already ended is closed at once, as its end would have
@@ -5478,8 +5527,9 @@ export class KarmaxApi {
     return { actor, principal: caller.principal, ...(userId ? { userId } : {}) };
   }
 
-  private async todoTask(token: string, taskId: string, write: boolean): Promise<{ task: TaskRecord; caller: TodoCaller }> {
-    const task = (await this.deps.store.getTask(taskId));
+  private async todoTask(token: string, ref: string, write: boolean): Promise<{ task: TaskRecord; caller: TodoCaller }> {
+    const task = await this.taskByRef(token, ref).catch((error) => { if (error instanceof NotFoundError) return undefined; throw error; });
+    const taskId = task?.id ?? ref;
     const record = (await this.require(token, write ? 'update_todo' : 'get_task', { projectId: task?.projectId ?? '__missing__', taskId }));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     return { task, caller: this.todoCaller(record, taskId) };
@@ -5775,7 +5825,7 @@ export class KarmaxApi {
         const asker = view?.waitingFor?.participant && this.sharedConversation(task) ? view.waitingFor.participant : undefined;
         await this.deliverSignal('message_agent', token, task.id, SIG.followUp,
           `${note} Carry on without it, or ask again later if you still need it.`, asker, undefined, undefined, undefined, undefined,
-          await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
+          await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id }), task.projectId));
         return this.listTodos(token, taskId);
       } catch { /* told on its next turn instead */ }
     }
@@ -6037,7 +6087,7 @@ export class KarmaxApi {
     try {
       const text = await this.todos.wakeMessage(task.id, item);
       await this.deliverSignal('message_agent', token, task.id, SIG.followUp, text, undefined,
-        undefined, undefined, undefined, undefined, await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
+        undefined, undefined, undefined, undefined, await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id }), task.projectId));
     } catch { /* the tick stands; the agent reads it on its next turn */ }
   }
 
@@ -7949,7 +7999,7 @@ export class KarmaxApi {
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
-    const taskId = args.taskId ?? (caller.taskId !== '*' ? caller.taskId : undefined);
+    const taskId = args.taskId ? (await this.taskByRef(token, args.taskId)).id : caller.taskId !== '*' ? caller.taskId : undefined;
     if (!taskId) throw new Error('taskId is required for a non-task caller');
     const task = (await this.deps.store.getTask(taskId));
     // Another of the task's agents (a helper called in with @, the Responder, a
@@ -9460,7 +9510,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     try {
       if (this.sharedConversation(target)) {
         const message: Message = { id: `u${randomUUID()}`, role: 'user', author: `task:${from.id}`,
-          authorLabel: `Task #${from.num ?? from.id}`, text, ts: Date.now() };
+          authorLabel: await taskSenderLabel(this.deps.store, from, target.projectId), text, ts: Date.now() };
         await (await this.workflowHandle(target.id)).signal(SIG.followUp, message);
         await this.publishConversationMessage(target.id, MAIN_AGENT, message);
       } else await this.deliverWorkflowMessage(target.id, text);
@@ -9874,7 +9924,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const asked = [`${request.authorization.level} authorization`,
       ...(request.credentialGrants?.length ? [`${request.credentialGrants.length} vault credential${request.credentialGrants.length > 1 ? 's' : ''}`] : [])];
     const message: Message = { id: `u${randomUUID()}`, role: 'user', author: `task:${task.id}`,
-      authorLabel: `Task #${task.num ?? task.id}`, ts: Date.now(),
+      authorLabel: await taskSenderLabel(this.deps.store, task, creatorTask.projectId), ts: Date.now(),
       text: `${by} denied the ${asked.join(' and ')} that task ${task.id} ("${task.title}") waited for, so it did not start. `
         + 'It is a draft again: ask for less, or run it with only what you can grant '
         + `(PATCH /api/tasks/${task.id}/authorization with acceptAttenuation: true, then queue_task), or delete it.` };
@@ -10650,21 +10700,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   // ─── Notes (wiki features/long-running) ───────────────────────────────────────
 
-  /** The task a Notes call names: its id, or its number in the caller's project. */
+  /** The task a Notes call names (`taskByRef`): its id, its number in the caller's project, or `<project>#12`. */
   private async notesTask(token: string, key: string): Promise<TaskRecord> {
-    const named = String(key ?? '').trim();
-    if (!named) throw new ValidationError('Name the task: its number or id.');
-    if (!/^#?\d+$/.test(named)) {
-      const task = await this.deps.store.getTask(named);
-      if (!task) throw new NotFoundError(`There is no task ${named}`);
-      return task;
-    }
-    const caller = await this.deps.tokens.verify(token);
-    const projectId = caller?.taskId && caller.taskId !== '*' ? (await this.deps.store.getTask(caller.taskId))?.projectId : caller?.projectId;
-    if (!projectId) throw new ValidationError(`Task #${named.replace(/^#/, '')}: name it by its id.`);
-    const task = await projectTaskByKey(this.deps.store, projectId, named);
-    if (!task) throw new NotFoundError(`There is no task #${named.replace(/^#/, '')} in this project`);
-    return task;
+    return this.taskByRef(token, key);
   }
 
   /** Where an agent's Notes page of a task is: by the task's number (shared
@@ -12049,7 +12087,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const userId = speakingUser(caller);
     const authorFields: Partial<Message> = ownAgent && shared ? { role: 'agent', author: speakerKey }
       : caller.kind === 'system' && input.onBehalfOf ? await this.speaker({ kind: 'human', humanSubject: { userId: input.onBehalfOf } })
-      : await this.speaker(caller);
+      : await this.speaker(caller, task.projectId);
     const callsAgents = to === undefined || to.some((selector) => selector.startsWith(AGENT_SELECTOR));
     let message: SentMessage | undefined;
     if (shared || callsAgents) {
@@ -12134,9 +12172,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }
   }
 
-  async messageAgent(token: string, taskId: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
-    const task = (await this.deps.store.getTask(taskId));
-    if (!task) throw new NotFoundError(noTaskMessage(taskId));
+  async messageAgent(token: string, ref: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
+    const task = await this.taskByRef(token, ref);
+    const taskId = task.id;
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
@@ -12149,7 +12187,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const own = !!caller && caller.kind === 'agent' && caller.taskId === taskId;
     const colleague = own && !!caller.participant && caller.participant !== MAIN_AGENT && !!task && this.sharedConversation(task)
       ? { role: 'agent' as const, author: caller.participant, to: [agentSelector(role ?? MAIN_AGENT)] } : undefined;
-    const from = caller && !own ? await this.speaker(caller) : colleague;
+    const from = caller && !own ? await this.speaker(caller, task.projectId) : colleague;
     const message = await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, role,
       undefined, undefined, undefined, undefined, from);
     return message ? { message } : {};
@@ -12162,7 +12200,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const caller = (await this.require(token, 'signal_task', { projectId: task.projectId, taskId }));
     return this.deliverSignal('signal_task', token, taskId, SIG.followUp, text, undefined, images, files, undefined, undefined,
-      await this.speaker(caller));
+      await this.speaker(caller, task.projectId));
   }
 
   /**
@@ -12178,7 +12216,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const sender = (await this.deps.tokens.verify(token));
     if (!sender) throw new CapabilityError('who sends this message is unknown');
     if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files));
-    return this.keepMessage(taskId, input, sender.principal, await this.speaker(sender));
+    return this.keepMessage(taskId, input, sender.principal, await this.speaker(sender, task.projectId));
   }
 
   /**
@@ -12217,15 +12255,19 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   /** Who says a message from outside a task's own agents: a person by name, or
    * another task's agent as "Task #N", so whoever reads it knows who to answer. */
-  private async speaker(caller: { kind: string; taskId?: string; humanSubject?: { userId?: string } }): Promise<Partial<Message>> {
+  /** Who a message is from, as the task it is sent to (in project `to`) names
+   * them: a person by name, a task as `Task #12`, or `Task ceo#2` when it is
+   * another project's — a reference the reader can pass straight back to
+   * message_agent (#1505 answered "Task #2" by messaging its own project's #2). */
+  private async speaker(caller: { kind: string; taskId?: string; humanSubject?: { userId?: string } }, to?: string): Promise<Partial<Message>> {
     const userId = speakingUser(caller);
     if (userId) {
       const name = await this.deps.store.userDisplayName(userId);
       return { author: `user:${userId}`, ...(name ? { authorLabel: name } : {}) };
     }
     if (caller.kind !== 'agent' || !caller.taskId || caller.taskId === '*') return {};
-    const num = (await this.deps.store.getTask(caller.taskId))?.num;
-    return { author: `task:${caller.taskId}`, authorLabel: `Task ${num ? `#${num}` : caller.taskId}` };
+    const task = await this.deps.store.getTask(caller.taskId);
+    return { author: `task:${caller.taskId}`, authorLabel: task ? await taskSenderLabel(this.deps.store, task, to) : `Task ${caller.taskId}` };
   }
 
   /** Whether a task has ended: its run has closed, and no message, decision
@@ -12410,7 +12452,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!participant) throw new ValidationError(`${key} is not an agent on this task`);
     if (participant.state === 'idle') throw new ValidationError(`${participantLabel(key, taskAgentKeys(task))} is not working`);
     const ownAgent = caller.kind === 'agent' && caller.taskId === taskId ? (caller.participant ?? MAIN_AGENT) : undefined;
-    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent, taskAgentKeys(task)) } : await this.speaker(caller);
+    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent, taskAgentKeys(task)) } : await this.speaker(caller, task.projectId);
     const by = from.author ?? caller.principal;
     const byLabel = from.authorLabel;
     await (await this.workflowHandle(taskId, task)).signal('stopAgent', { key, by, ...(byLabel ? { byLabel } : {}) });
@@ -12453,13 +12495,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     /** Shared-conversation fields of a follow-up: who says it and to whom. */
     addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to'>>): Promise<SentMessage | undefined> {
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const scopedTask = (await this.deps.store.getTask(taskId));
-    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId }));
+    // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
+    let scopedTask: TaskRecord | undefined, missing: unknown;
+    try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
+    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId }));
     // Only a task's own workflow, and only with what a task takes from people
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
     // collaboration) carry payloads whose absence wedges the receiver.
-    if (!scopedTask) throw new NotFoundError(noTaskMessage(taskId));
+    if (!scopedTask) throw missing;
+    taskId = scopedTask.id;
     if (!PUBLIC_TASK_SIGNALS.has(signal)
       && !scopedTask.lastView?.actions?.some((action) => action.kind === 'signal' && action.name === signal))
       throw new ValidationError(`signal "${signal}" cannot be sent to a task`);
@@ -13787,9 +13832,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
 
   /** Move a waiting task to the front of a merge queue. `domain` may be left
    * out: it is then the one queue the task waits in. */
-  async reorderQueue(token: string, domain: string | undefined, taskId: string): Promise<void> {
-    const task = (await this.deps.store.getTask(taskId));
-    if (!task) throw new NotFoundError(`no task ${taskId}`);
+  async reorderQueue(token: string, domain: string | undefined, ref: string): Promise<void> {
+    const task = await this.taskByRef(token, ref);
+    const taskId = task.id;
     (await this.require(token, 'reorder_queue', { projectId: task.projectId, taskId }));
     const slot = await this.mergeQueueSlot(task, domain);
     if (!slot.waiting) return; // it holds the slot: already first
@@ -14441,7 +14486,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!named) {
         const asked = /^#?\d+$/.test(key.trim()) ? `#${key.trim().replace(/^#/, '')}` : key.trim();
         throw new NotFoundError(attempt !== undefined && await projectTaskByKey(this.deps.store, id, key)
-          ? `Task ${asked} has no attempt ${attempt}` : `There is no task ${asked} in this project`);
+          ? `Task ${asked} has no attempt ${attempt}`
+          // A wiki version is of this project's tasks: named as the resolver names the project (task-ref.ts).
+          : `There is no task ${asked} in project ${slug((await this.deps.store.getProject(id))?.name ?? id)}.`);
       }
       rest.taskId = named.id;
     }
@@ -15146,9 +15193,3 @@ function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): str
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }
 
-/** "no task X", and for a #number what to pass instead (#1494: "2" meant the CEO, #2 of another project). */
-export function noTaskMessage(taskId: string): string {
-  return /^#?\d+$/.test(String(taskId).trim())
-    ? `no task ${taskId}: task_id takes a task's id (task_…), not its #number. find_task(project_id, number) gives the id (for a task in another project, pass that project's id)`
-    : `no task ${taskId}`;
-}

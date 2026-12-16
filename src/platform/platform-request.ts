@@ -182,6 +182,11 @@ export const PLATFORM_REQUEST_EXCLUDED_PATHS = [
  * that was checked is always the string that is sent.
  */
 export function normalizePlatformPath(path: string): string {
+  // An API path has no fragment: a `#` is part of what it names (a task as
+  // `site#12`, src/platform/task-ref.ts), never the place a URL parser would
+  // cut it off and drop the rest (`/api/tasks/site#12/params` reached
+  // `/api/tasks/site`).
+  path = path.replace(/#/g, '%23');
   let url: URL;
   try {
     // Mirror the dispatchers exactly: concatenation onto an origin, not

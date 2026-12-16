@@ -179,7 +179,10 @@ export interface TodoItemView extends TodoItem {
   /** The message it came from: the agent's message written as it wrote the item. */
   from?: { messageId: string; at: number };
   /** The task that does it (`task`), as the console links it: its number and page. */
-  taskLink?: { num?: number; path?: string };
+  /** `label`: how the card names it (`#12`, or `site#12` for another project's task). */
+  taskLink?: { num?: number; path?: string; label?: string };
+  /** The task a blocked item waits on, when named by id: as `taskLink`. */
+  waitsOnLink?: { num?: number; path?: string; label?: string };
   /** A question asked again, the same or explicitly replaced: `by` is the item
    *  that took its place. Closed (folded, not counted, not answerable). */
   replaced?: { by?: string; at: number };
@@ -295,18 +298,28 @@ export function statusLine(raw: unknown, name: string, max: number): string | un
   return line || undefined;
 }
 
-/** What a blocked item waits on: an item of the card (its id) or a task (`#12`, `task_…`). */
-export function statusWaitsOn(raw: unknown): string | undefined {
-  if (raw === null || raw === '') return undefined;
-  if (typeof raw === 'string' && /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40}|[A-Za-z0-9][A-Za-z0-9._:-]{0,99})$/.test(raw.trim())) return raw.trim();
-  throw new TypeError('waits_on must be an item id of this card (a Needs-you step or request) or a task (#12 or its id)');
+/** A task as a Status item names it (src/platform/task-ref.ts reads it): `#12` of
+ *  the card's project, `site#12` / `acme/site#12` of another, a console
+ *  link to it, or its id. The API stores what names another project as its id. */
+const STATUS_TASK_REF = /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40}|[^\s#/]+(?:\/[^\s#/]+)?#\d{1,9}|https?:\/\/\S+\/tasks\/\S+)$/;
+
+/** Whether a waits_on names a task (else it is an item of the card). */
+export function waitsOnTask(ref: string): boolean {
+  return STATUS_TASK_REF.test(ref);
 }
 
-/** The task that does an item: `#12` (a task of the card's project) or a task's id, resolved by the API; '' or null unlinks it. */
+/** What a blocked item waits on: an item of the card (its id) or a task (`#12`, `site#12`, `task_…`). */
+export function statusWaitsOn(raw: unknown): string | undefined {
+  if (raw === null || raw === '') return undefined;
+  if (typeof raw === 'string' && (STATUS_TASK_REF.test(raw.trim()) || /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(raw.trim()))) return raw.trim();
+  throw new TypeError('waits_on must be an item id of this card (a Needs-you step or request) or a task (#12, another project\'s as <project>#12, or its id)');
+}
+
+/** The task that does an item: `#12` (a task of the card's project), `site#12` (another project's) or a task's id, resolved by the API; '' or null unlinks it. */
 export function statusTask(raw: unknown): string | undefined {
   if (raw === null || raw === '') return undefined;
-  if (typeof raw === 'string' && /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40})$/.test(raw.trim())) return raw.trim();
-  throw new TypeError('task must be the task that does this item: #12 (a task of this project) or its id (task_…)');
+  if (typeof raw === 'string' && STATUS_TASK_REF.test(raw.trim())) return raw.trim();
+  throw new TypeError('task must be the task that does this item: #12 (a task of this project), <project>#12 (another project\'s) or its id (task_…)');
 }
 
 /** Who closes the items of a task that ended (wiki features/task-status § Work that ends by itself). */

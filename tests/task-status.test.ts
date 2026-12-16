@@ -412,7 +412,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
   it('names the task that does an item by #number in its project or by an id the caller may read', async () => {
     const f = await fixture(open);
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'w', title: 'Work' });
-    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: '#999' })).rejects.toThrow(/no such task in this project/);
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: '#999' })).rejects.toThrow(/^task #999: There is no task #999 in project /);
     await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: f.task.id })).rejects.toThrow(/own card/);
     await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: 'later' })).rejects.toThrow(/task must be the task that does this item/);
     const elsewhere = await f.store.createProject('Elsewhere');

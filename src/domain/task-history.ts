@@ -7,7 +7,7 @@
 const NOTES = 'For the task\'s working memory (its agent\'s plan and decisions), use read_working_memory or search_memory.';
 export const SEARCH_HISTORY = 'Search a task\'s whole history — its conversation, its agents\' steps and tool output, every attempt, and what a fork inherited — including everything before your current session. Web-search syntax: words, "a phrase", OR, -word. Each hit has a ref for read_history. ' + NOTES;
 export const READ_HISTORY = 'Read a task\'s whole history in time order (its conversation, its agents\' steps and tool output, every attempt, what a fork inherited), including everything before your current session: around a ref from search_history, from/to a time, or the last N entries. A long entry ends with the ref and offset to read on. ' + NOTES;
-export const HISTORY_TASK = 'The task: its number ("5" or "#5") or id; omit for your own.';
+export const HISTORY_TASK = 'The task: its id, its number in your project ("5" or "#5"), or another project\'s as "<project>#5"; omit for your own.';
 export const HISTORY_KIND = 'Only messages (the conversation) or steps (the agents\' commands, tools and their output).';
 
 /** The route of a task's history; without a task, the caller's own. */

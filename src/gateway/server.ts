@@ -71,6 +71,7 @@ import type { RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
+import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -2672,7 +2673,7 @@ export class Gateway {
   }
 
   private async api(req: http.IncomingMessage, res: http.ServerResponse, url: URL, receivedAt?: { monoMs: number; wallMs: number }) {
-    const p = url.pathname;
+    let p = url.pathname;
     const method = req.method ?? 'GET';
 
     // A public OAuth application identity, derived only from operator configuration.
@@ -3330,6 +3331,10 @@ export class Gateway {
     }
 
     // ── authenticated endpoints ──
+    // A task named by number or as `<project>#12` reaches every task route as its id.
+    const named = await this.taskRouteRef(req, url);
+    if (named) return this.json(res, named.status, { error: named.error });
+    p = url.pathname;
     const requestedScope = await this.requestScope(p, url);
     const auditScope = requestedScope.projectId ? `project:${requestedScope.projectId}`
       : requestedScope.organizationId ? `organization:${requestedScope.organizationId}` : 'global';
@@ -15204,6 +15209,37 @@ export class Gateway {
     return `mailbox:${provider}:${organizationId}:auth`;
   }
 
+  /**
+   * `/api/tasks/<ref>/…` with a task named other than by its id — `12`, `#12`,
+   * `site#12`, `acme/site#12`, a console link (src/platform/task-ref.ts)
+   * — rewritten in `url` to the task's id, before its scope and capability are
+   * decided, so every task route and every agent tool that names a task in its
+   * path reads one the same way. A bare number is the caller's task's project's
+   * (or `?projectId=`'s). Unauthenticated requests are left alone (answered 401
+   * as before); a reference that names no task answers where it looked.
+   */
+  private async taskRouteRef(req: http.IncomingMessage, url: URL): Promise<{ status: number; error: string } | undefined> {
+    const match = url.pathname.match(/^\/api\/tasks\/([^/]+)(.*)$/);
+    if (!match) return undefined;
+    let named: string;
+    try { named = decodeURIComponent(match[1]!); } catch { return undefined; }
+    if (!isTaskReference(named)) return undefined;
+    const session = await this.auth(req);
+    const caller = session ? await this.deps.tokens.verify(session.apiToken) : undefined;
+    // Without the API (a bare test gateway) the reference stays, and the route answers "no task".
+    if (!caller || !this.deps.api?.visibleTaskByRef) return undefined;
+    try {
+      // A task the caller may not see answers as a missing one, never with the route's own refusal (#1102).
+      const projectId = url.searchParams.get('projectId') ?? undefined;
+      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, projectId ? { projectId } : {});
+      url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
+      return undefined;
+    } catch (error) {
+      if (error instanceof NotFoundError || error instanceof ValidationError) return { status: error.status, error: error.message };
+      throw error;
+    }
+  }
+
   private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string }> {
     // Routes whose only identifier is a bare record id still belong to exactly
     // one project. Resolving that project here is what arms the tenant guard in
@@ -15307,8 +15343,18 @@ export class Gateway {
     const store = this.deps.store;
     const q = (name: string) => url.searchParams.get(name) ?? undefined;
     const readable = async (taskId: string) => !!(await store.getTask(taskId)) && await this.authz.can(token, 'task:read', { taskId });
-    const subject = q('task');
-    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${subject} you can read` } };
+    // `task` names it as any tool does (src/platform/task-ref.ts): `#12`, `site#12` or its id.
+    const named = q('task');
+    let subject = named;
+    if (named && isTaskReference(named)) {
+      // A task it may not see is refused as a missing one, in its own words: never by the id it resolved to.
+      const projectId = q('projectId');
+      const found = await this.deps.api?.visibleTaskByRef(token, named, projectId ? { projectId } : {})
+        .catch((error: unknown) => error instanceof NotFoundError || error instanceof ValidationError ? error : Promise.reject(error));
+      if (!found || found instanceof Error) return { status: found instanceof ValidationError ? 400 : 404, body: { error: found?.message ?? `no task ${named} you can read` } };
+      subject = found.id;
+    }
+    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${named} you can read` } };
     const explained = async (decision: Decision) => ({ status: 200, body: await this.authz.explain(reader, decision) });
     const capability = q('capability');
     const avatarId = q('avatar');
@@ -15696,7 +15742,13 @@ export class Gateway {
     res.end(body);
   }
   private async body(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
-    const value = await this.rawBody(req, maxBytes);
+    // Its limit by name: a body cut at it is not "invalid JSON", nor an upload.
+    // Still an AttachmentError, so a route that says more about its own limit (generate) can.
+    const value = await this.rawBody(req, maxBytes).catch((error: unknown) => {
+      if (!(error instanceof AttachmentError)) throw error;
+      const size = maxBytes % (1024 * 1024) ? `${maxBytes} bytes` : `${maxBytes / 1024 / 1024} MiB`;
+      throw Object.assign(new AttachmentError(`the request body is larger than ${size}, the most a JSON request may carry`), { status: 413 });
+    });
     if (!value.length) return {};
     let parsed: unknown;
     try {

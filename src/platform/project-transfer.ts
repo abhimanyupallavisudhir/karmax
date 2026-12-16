@@ -5,6 +5,7 @@ import { ProjectEnvironment } from '../store/project-environment.js';
 import type { Project } from '../domain/types.js';
 import { PermissionRequests } from './permission-requests.js';
 import { projectSettingsFor } from './params.js';
+import { jsonText } from '../store/sql.js';
 
 export class ProjectTransferError extends Error {
   constructor(message: string, public status = 409) { super(message); }
@@ -228,7 +229,7 @@ export class ProjectTransfers {
         (await s.kvSet(transferredTaskKey(taskId), plan.project.organizationId!));
       if (task.lastView) {
         const { world, worldPath, worldAvailable, worldDesktop, worldProvider, ...history } = task.lastView;
-        (await s.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify({ ...history, actions: [], stageTransitions: [] }), taskId));
+        (await s.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText({ ...history, actions: [], stageTransitions: [] }), taskId));
       }
       const { _authorization, _githubAccountId, profiles, ...params } = task.params;
       if (task.params.draft) {
