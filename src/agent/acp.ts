@@ -57,6 +57,7 @@ import type { World } from '../world/types.js';
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
+import { handsOverMidTurn } from '../domain/participants.js';
 import { KIMI_CODE_EFFORT, OPENCODE_REFUSED_EFFORT } from './effort.js';
 import { ModelRequestStalled, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
 import { AgentMadeNoProgress, lostResponsesMessage } from './no-progress.js';
@@ -1078,12 +1079,15 @@ export class AcpAdapter implements AgentAdapter {
         // while the turn runs we watch for a queued follow-up; on a new one we send
         // session/cancel (the agent then returns stopReason 'cancelled') and return
         // cleanly. `delivered` is left unchanged, so the workflow loops back to Do
-        // and delivers the follow-up on the next turn.
+        // and delivers the follow-up on the next turn. Only a follow-up that calls
+        // this agent ends its turn — the rule by which the workflow starts its next
+        // one (callsAgent): a quiet notice ("Agent 0 stopped working") never does,
+        // or the turn would end with no next turn to carry on (so-arena#6).
         const followPoll = ctx.pullFollowUps
           ? setInterval(() => void (async () => {
               if (steered) return;
               try {
-                if ((await ctx.pullFollowUps!(delivered)).length) {
+                if ((await ctx.pullFollowUps!(delivered)).some((m) => handsOverMidTurn(m, ctx.participant))) {
                   steered = true;
                   if (sessionId) void agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => undefined);
                 }

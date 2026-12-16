@@ -79,11 +79,13 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       await page.screenshot({ path: `${shots}/concurrent-agents-page.png` });
     }
 
-    // The composer's Stop stops the agent the box addresses: the main agent, then @Agent 1.
+    // The composer's Stop stops the agent the box addresses: Agent 1, whom you last
+    // addressed first, then the main agent named at the start of the text.
     const composerStop = page.locator('.followup-box .followup-stop');
-    assert.equal(await composerStop.getAttribute('data-stop-agent'), 'do');
-    await page.locator('.followup-input').fill('hold on');
-    assert.equal(await composerStop.getAttribute('title'), 'Stop Agent 0');
+    assert.equal(await composerStop.getAttribute('data-stop-agent'), 'agent-1');
+    await page.locator('.followup-input').fill('@Agent 0 hold on');
+    await page.waitForFunction(() => document.querySelector('.followup-box .followup-stop')?.title === 'Stop Agent 0');
+    await page.locator('.followup-input').fill('');
 
     // Agent 1's own Stop stops Agent 1 only.
     await bubbles.nth(1).locator('[data-stop-agent]').click();
