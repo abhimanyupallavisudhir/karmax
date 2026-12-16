@@ -65,6 +65,18 @@ describe('agent CLI release watcher', () => {
     }]);
   });
 
+  it('reads a Claude model only from a line that adds it, not from one that fixes or changes something about it', () => {
+    // 2.1.348's notes, which started an upgrade for a model Claude Code has carried since 2025.
+    const notes = [
+      '- Fixed dated model IDs such as `claude-haiku-4-5-20251001` failing on Microsoft Foundry when the deployment has its default name',
+      '- Changed the default model on Microsoft Foundry to Opus 6: deploy `claude-opus-6`',
+      '- Fixed auto mode on a model whose gateway name contains "haiku"; such a model, other than `claude-haiku-6`, is now refused',
+    ].join('\n');
+    expect(newReleases(claude, '2.1.347', [release('v2.1.348', { body: notes })], context)).toEqual([]);
+    expect(newReleases(claude, '2.1.347', [release('v2.1.348', { body: `${notes}\n- Added Claude Haiku 6 (\`claude-haiku-6\`), now the default Haiku model` })], context)[0]?.payload.reasons)
+      .toEqual(['new model claude-haiku-6 (2.1.348)']);
+  });
+
   it('reads a Codex model from the lines that add it to a catalog or make it the default', () => {
     const events = newReleases(codex, '0.162.1', [
       release('rust-v0.168.0-alpha.1', { prerelease: true }),
