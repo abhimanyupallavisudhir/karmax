@@ -353,6 +353,32 @@ Haiku 5.5, Fable 5.2) and nothing else (`tests/agent-cli-releases.test.ts`).
   with its native Claude test on 2.1.348. All five 2.1.348 sessions the live
   runs wrote convert without a warning. They hold only record types panagent
   already knows. The watcher's `--dry-run` reports Claude Code current.
+- Live check after landing (1e1a696c deployed 09:42 UTC by Promote #1403):
+  nothing newly fails. The merge 26f2877b passed staging at 04:29, but Promote
+  #1394 (04:52) took the older 46fb190c, and the 240-minute interval held the
+  next promotion until #1403. That run chose 1e1a696c, which contains the
+  merge (canary 14/14 at 06:09). It replayed all 551 running workflows and
+  logged `Update complete at 1e1a696c…`. Its smoke check passed, including a
+  real Claude task, and `/api/health/ready` reports revision 1e1a696c. Live
+  `claude` #45 (`claude-permission`, 2 passed, no SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`) and `agent` #46 (1 passed) ran on
+  26f2877b and matched #39–#40. `e2b` #47 ran on 94551cdc, which contains the
+  merge, and passed 9 plus `ready-image-live` 1, as #44 did. It passed on the
+  first try, with no trycloudflare 429. This task paused through the deploy.
+  Its first turn after it, on the stale E2B template, ran SDK 0.3.348 and
+  Claude Code 2.1.348 from `~/.npm/_npx/…/claude-code` (`/proc/<pid>/exe
+  --version`), while the template's Codex stayed at 0.153.4. The 0.3.347 turn
+  before it ran from another `_npx` folder. The argv has
+  `--await-initialize --initialize-fields=settings`, and has neither
+  `--settings` nor `--mcp-config`. Bash saw the project secrets, and Claude
+  Code's own environment has none of them. `karmax_control`
+  (`my_authorization`, `update_status`, the Actions calls) and the browser MCP
+  (`new_page`, `evaluate_script` on tavya.io) worked. The session converted
+  without a warning in panagent and in the vendored copy. It has 240 records
+  from 2.1.347 and 44 from 2.1.348, and the 2.1.348 records hold no type that
+  2.1.347 did not write. Its `api-request-route` records read
+  `{provider: "anthropic", credential: "login"}` on this subscription turn,
+  where #1477's turn read `unrecorded` for both.
 
 ## December 15, 2026 Claude Code upgrade audit
 

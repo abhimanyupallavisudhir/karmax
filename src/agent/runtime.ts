@@ -73,10 +73,10 @@ export interface RunTurnDeps {
   onActivity?: (activity: AgentActivity) => void | Promise<void>;
   /** Validate and normalize create_sub_task `params` (PL-11). A refusal throws,
    *  so the agent gets a tool error and nothing is queued. */
-  subTaskParams?: (params: unknown) => Promise<SubTaskRequest['params']>;
+  subTaskParams?: (params: unknown) => Promise<{ params?: SubTaskRequest['params']; dataChoices: string[] }>;
   /** Save a draft sub-task of this task now (POST /api/tasks/:id/sub-tasks),
-   *  returning its task id; it starts when queued. */
-  createSubTaskDraft?: (t: SubTaskRequest) => Promise<string>;
+   *  returning its task id and what it gets of each data resource; it starts when queued. */
+  createSubTaskDraft?: (t: SubTaskRequest) => Promise<{ id: string; dataChoices?: string[] }>;
   /** Budget service + scope for request_spend (SPEC §7.6); omitted = payments off. */
   budget?: {
     request(ctx: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[] }, args: { amount: number; merchant?: string; why?: string; cardId?: string }): Promise<{
@@ -388,10 +388,12 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
         return deps.createSubTaskDraft({ title: t.title, prompt: t.prompt, ...(t.params !== undefined ? { params: t.params } : {}) });
       }
       // Unvalidated params never reach a child: without a validator, refuse them.
+      // With one, it runs even without params: it chooses the child's data.
       if (t.params !== undefined && !deps.subTaskParams) throw new Error('sub-task params are unavailable in this turn');
-      const params = t.params === undefined ? undefined : (await deps.subTaskParams!(t.params));
+      const { params, dataChoices } = deps.subTaskParams ? (await deps.subTaskParams(t.params)) : { params: undefined, dataChoices: [] };
       addOnce(subTasks, { title: t.title, prompt: t.prompt, ...(params ? { params } : {}) });
-      return journal();
+      await journal();
+      return { dataChoices };
     },
     respondToSubTask(r) {
       addOnce(subTaskResponses, r);

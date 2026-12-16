@@ -2700,12 +2700,17 @@ export interface ParentResponse {
  *  are the child's own task-form values (PL-11), validated when the tool ran. */
 /** A sub-task's own task-form values (create_sub_task's `params`): its agents
  * and its Computer. Everything else it shares with its parent. */
-export type SubTaskParams = { [field: `agent:${string}`]: AgentSpec } & { computer?: import('./computer.js').ComputerSpec };
+export type SubTaskParams = { [field: `agent:${string}`]: AgentSpec } & { computer?: import('./computer.js').ComputerSpec;
+  /** What it gets of the project's data (src/domain/task-data.ts), keyed by resource id. */
+  data?: import('./task-data.js').TaskData };
 
 export interface SubTaskRequest {
   title: string;
   prompt: string;
   params?: SubTaskParams;
+  /** What it gets of each data resource, in words (`describeTaskData`), for the
+   *  creating agent's tool result; not stored. */
+  dataChoices?: string[];
   /** Save it now without starting it: a draft sub-task, started later by
    *  `queue_task` (POST /api/tasks/:id/queue), when its parent prepares it. */
   draft?: boolean;

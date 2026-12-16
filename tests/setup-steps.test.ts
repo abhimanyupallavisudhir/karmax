@@ -272,6 +272,12 @@ describe.each(storeBackends)('setup in the conversation ($name)', ({ open }) => 
     await indexTaskHistory(f.store, taskId, new SecretScrubber());
     const found = await searchTaskHistory(f.store, [{ taskId }], 'install');
     expect(found.hits.map((hit) => hit.kind)).toContain('step');
+    // And one summary of the run for the metrics (wiki features/metrics § Setup time), timed phase by phase.
+    const summaries = (await f.store.eventsSince(taskId, 0) as any[]).filter((event) => event.type === 'setup.ended');
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].payload).toMatchObject({ run: 'setup', turnId: run!.turnId, outcome: 'completed' });
+    expect(Object.keys(summaries[0].payload.phases)).toEqual(expect.arrayContaining(['pick', 'start', 'checkout', 'command']));
+    expect(summaries[0].payload.machineMs).toBe(summaries[0].payload.ms - (summaries[0].payload.phases.pick ?? 0));
   });
 });
 
@@ -416,6 +422,8 @@ describe('a restore in the conversation', () => {
     expect(run!.head).toMatchObject({ title: 'Restoring computer', phase: 'completed' });
     expect(run!.phases.map((phase) => `${phase.title}:${phase.phase}`))
       .toEqual(['Picking a computer:completed', 'Starting the computer:completed', 'Restoring project data:completed']);
+    const summaries = (await f.store.eventsSince(f.task.id, 0) as any[]).filter((event) => event.type === 'setup.ended');
+    expect(summaries.map((event) => [event.payload.run, event.payload.outcome, event.payload.turnId])).toEqual([['restore', 'completed', run!.turnId]]);
   });
 
   it('fails the phase a move failed in, then comes back where it was in the same group', async () => {

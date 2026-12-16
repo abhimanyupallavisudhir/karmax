@@ -216,6 +216,32 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   expect((await pub(csvId)).status).toBe(200);
 });
 
+it('serves a shared page that could run script or draw a form only as a download, never at tavya.io (wiki features/share-review-info)', async () => {
+  const f = await fixture();
+  fs.writeFileSync(path.join(f.site.work, 'src/login.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  sh(f.site.work, 'add', '-A');
+  sh(f.site.work, 'commit', '-qm', 'svg');
+  sh(f.site.work, 'push', '-q', f.site.bare, 'main');
+  const { capsOf } = await import('./helpers/project-files-fixture.js');
+  const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
+  await f.store.kvSet(`conversation-sharing:organization:${f.project.organizationId}`, 'enabled');
+  const share = async (target: string) => (await (await fetch(`${f.server.url}/api/projects/${f.project.id}/file-shares?path=${encodeURIComponent(target)}`,
+    { method: 'POST', headers: { authorization: `Bearer ${maintainer}` } })).json() as any).url.split('/').pop();
+  const raw = (id: string, query = '') => fetch(`${f.server.url}/api/shared-files/${id}/raw?path=${query}`);
+  const svg = await raw(await share('site/src/login.svg'));
+  expect(svg.status).toBe(200);
+  // Still an image (the page draws it with <img>), but opened it downloads, and runs nothing.
+  expect(svg.headers.get('content-type')).toBe('image/svg+xml');
+  expect(svg.headers.get('content-disposition')).toBe('attachment; filename="login.svg"');
+  expect(svg.headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
+  // Text stays inline, as before; so does a file of a shared folder that is not a page.
+  const text = await raw(await share('site/src/app.ts'));
+  expect(text.headers.get('content-disposition')).toMatch(/^inline/);
+  const folder = await share('site/src');
+  expect((await raw(folder, 'login.svg')).headers.get('content-disposition')).toMatch(/^attachment/);
+  expect((await raw(folder, 'app.ts')).headers.get('content-disposition')).toMatch(/^inline/);
+});
+
 it('shows another branch where a repository has it, a task by its branch, and where an agent’s cited file is', async () => {
   const f = await fixture();
   // A branch only `site` has.

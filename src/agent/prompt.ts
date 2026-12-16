@@ -7,6 +7,7 @@ import { WorldHandle, worldRepos, worldWorkingDirectory } from '../world/types.j
 import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { BRAND } from '../domain/brand.js';
+import { AGENT_TASK_WHOLE_DATA_MAX_BYTES, dataBytes } from '../domain/task-data.js';
 import { coordinatorBrief, coordinatorSetting } from '../domain/coordinator.js';
 import { LONG_RUNNING_HINT, longRunningGuide, type OwnNotes } from '../domain/long-running.js';
 
@@ -42,7 +43,7 @@ import { LONG_RUNNING_HINT, longRunningGuide, type OwnNotes } from '../domain/lo
  * here.
  */
 const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration platform. Your work happens in a git world (working directory). You have these platform tools available:
-- create_sub_task(title, prompt, params?, draft?): spawn a child task the parent awaits. It acts with your authority (also what you are granted later), so there is nothing to grant it. It runs your agent on your computer's size and provider unless params choose others, e.g. {"agent_do": {"provider": "codex"}, "computer": {"cpu": 2, "memoryMb": 4096}}. It first saves this task's writable project data for the child to start from, so stop anything writing into it (a server, a job, an open SQLite database) before you call it. With draft: true it is only saved, and starts when you call queue_task(id) (or a person runs it): plan sub-tasks as drafts to start them in batches.
+- create_sub_task(title, prompt, params?, draft?): spawn a child task the parent awaits. It acts with your authority (also what you are granted later), so there is nothing to grant it. It runs your agent on your computer's size and provider unless params choose others, e.g. {"agent_do": {"provider": "codex"}, "computer": {"cpu": 2, "memoryMb": 4096}}. It first saves this task's writable project data for the child to start from, so stop anything writing into it (a server, a job, an open SQLite database) before you call it. With draft: true it is only saved, and starts when you call queue_task(id) (or a person runs it): plan sub-tasks as drafts to start them in batches. Give it only the project data it needs: params.data maps each data resource to "all", "none" or the paths to fetch (e.g. {"data": {"corpus": ["texts/vol2"]}}); left out, a resource over ${dataBytes(AGENT_TASK_WHOLE_DATA_MAX_BYTES)} is "none" (on demand: its agent fetches with tavya-data get) and smaller ones "all". Its result lists what it gets.
 - create_review_info(caption?, actions?, remove?): optional click-to-verify affordances for the Review stage. Use only when relevant: "run" actions for verification commands or starting an app/server (set server:true + openUrls to open it), and "open" actions for human-readable outputs such as reports, documents, images, or videos. Source code is not a human-readable output. The optional caption says WHAT to verify and is limited to 280 characters. Put summaries of changes/answers in your normal response, or in a file only when requested. The changed-files list is added automatically. Open targets are snapshotted when attached: after changing what it shows, call it again with the changed actions (same open target or run label replaces). Actions stay until named in remove.
 - save_skill(name, content): persist a reusable skill for future tasks.
 - read_memory(scope, id, path?, task?) and search_memory(scope, id, query, task?): navigate and grep the organization's and project's Memory (skills, facts, prompts). Your instructions include each one's table of contents and scope ids; read_memory with a section path expands any [more…] fold. The project Memory is read as your task has it; task (a task's number or id, plus attempt for another attempt) reads that task's unmerged version, e.g. of a task you review. These run host-side, so they work from every world, including cloud sandboxes.
@@ -458,18 +459,22 @@ function providerDefaultLimit(kind: string): number | undefined {
   return computerLimits(kind).diskGb;
 }
 
-/** On-demand project data: what there is, and the command that fetches and drops it. */
+/** On-demand project data: what there is, what this task chose of it, and the command that fetches and drops it. */
 function describeData(world: WorldHandle): string {
   const projections = Object.values((world.meta?.resourceProjections ?? {}) as Record<string, { target?: string; onDemand?: boolean;
-    bytes?: number; files?: number; parts?: number; held?: number }>).filter((projection) => projection.onDemand && projection.target);
+    bytes?: number; files?: number; parts?: number; held?: number; chosen?: string }>).filter((projection) => projection.onDemand && projection.target);
   if (!projections.length) return '';
   const tool = `${world.root.replace(/\/+$/, '')}/.karmax-injection/bin/tavya-data`;
   const listed = projections.map((projection) => `${projection.target} (${gigabytes(projection.bytes ?? 0)}, `
-    + `${(projection.files ?? 0).toLocaleString('en-US')} files in ${projection.parts ?? 0} top-level parts; ${gigabytes(projection.held ?? 0)} on this disk)`);
+    + `${(projection.files ?? 0).toLocaleString('en-US')} files in ${projection.parts ?? 0} top-level parts; ${gigabytes(projection.held ?? 0)} on this disk`
+    + `${projection.chosen ? `; this task chose ${projection.chosen}` : ''})`);
+  const example = projections[0]!.target!.replace(/\/+$/, '');
   return `Project data on demand: ${listed.join('; ')}. Only what you fetch is on this disk. `
-    + `\`${tool} ls [path]\` lists its parts (top-level folders) and files with sizes; \`${tool} get <folder>\` fetches a part; `
-    + `\`${tool} drop <folder>\` frees its space again. Fetch only what this task needs. A part you never fetch, or drop, stays in the `
-    + 'project unchanged; deleting files of a part you fetched deletes them from the project when your work is published, so free space with drop, never rm.';
+    + `\`${tool} ls [path]\` lists its parts (top-level folders) and files with sizes; \`${tool} get <path>\` fetches a part, `
+    + `or just a folder or file of one (e.g. \`${tool} get ${example}/<folder>/<file>\`); \`${tool} drop <path>\` frees its space again. `
+    + 'Fetch only what this task needs. What you fetch of a part, short of all of it, is read-only: get the whole part to edit it. '
+    + 'A part you never fetch, or drop, stays in the project unchanged; deleting files of a part you fetched deletes them from the project '
+    + 'when your work is published, so free space with drop, never rm.';
 }
 
 function gigabytes(bytes: number): string {

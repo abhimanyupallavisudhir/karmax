@@ -8,6 +8,8 @@ import { isAgentProvider } from '../agent/provider-registry.js';
 import { validateMcpSelection } from '../mcp/connections/store.js';
 import { forkedAvatar } from './avatars.js';
 import { ValidationError } from './errors.js';
+import { chooseTaskData } from './task-data.js';
+import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { normalizeAgentAuthority } from './agent-authority.js';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -139,27 +141,37 @@ export function childPriceBy(parentParams: Record<string, unknown> | undefined, 
  * environment, under its parent's grant and supervision, so only its agent
  * fields and its Computer are its own. Anything else is refused, never dropped.
  * The Computer is judged as create_task judges one, against the machine the
- * child would really get (its parent's, with these values over it). Returns the
- * normalized values, or undefined for none: exactly a child without params.
+ * child would really get (its parent's, with these values over it). Its `data`
+ * (src/domain/task-data.ts) is its own too: what it needs of the project's data
+ * is not what its parent needed. Created by an agent (`agentCreated`, the
+ * default), every resource it does not choose for is filled in (large ones on
+ * demand), and `dataChoices` says what it gets of each, one line per resource:
+ * the agent is told, never left to discover it. Returns the normalized values,
+ * `params` undefined for none: exactly a child without params.
  */
 export async function subTaskParams(store: Store, args: { projectId: string; parentTaskId: string; params: unknown;
-  computers?: ComputerChecks }): Promise<SubTaskParams | undefined> {
-  const params = colonAgentKeys(args.params);
-  if (params === undefined || params === null) return undefined;
+  computers?: ComputerChecks; agentCreated?: boolean }): Promise<{ params?: SubTaskParams; dataChoices: string[] }> {
+  const params = colonAgentKeys(args.params) ?? {};
   if (typeof params !== 'object' || Array.isArray(params)) throw new ValidationError('params must map task-form fields to values');
   // Children always run software-dev (see prepareChildTask).
   const fields = manifest('software-dev')!.params;
   const ownFields = fields.filter((field) => field.type === 'agent' || field.type === 'computer').map((field) => field.name);
-  const project = (await store.getProject(args.projectId));
-  if (!project) throw new ValidationError(`no project ${args.projectId}`);
+  // Only the Computer and agent fields are judged against the project; a child
+  // with neither (most) needs no project row read.
+  const project = async (): Promise<Project> => {
+    const found = await store.getProject(args.projectId);
+    if (!found) throw new ValidationError(`no project ${args.projectId}`);
+    return found;
+  };
   const callerUserId = (await store.taskCreatorUserId(args.parentTaskId));
   const out: SubTaskParams = {};
   for (const [name, value] of Object.entries(params)) {
+    if (name === TASK_DATA_PARAM) continue;
     const field = fields.find((candidate) => candidate.name === name);
     if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take `
-      + ownFields.map((own) => own.replace(/^agent:/, 'agent_')).join(', '));
+      + [...ownFields.map((own) => own.replace(/^agent:/, 'agent_')), TASK_DATA_PARAM].join(', '));
     if (field.type === 'computer') {
-      const computer = await subTaskComputer(store, project, args.parentTaskId, value, args.computers);
+      const computer = await subTaskComputer(store, await project(), args.parentTaskId, value, args.computers);
       if (computer) out.computer = computer;
       continue;
     }
@@ -169,12 +181,20 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
     if (typeof value !== 'object' || Array.isArray(value)) throw new ValidationError(`"${name}" must be an agent spec`);
     for (const key of Object.keys(value)) if (!SUB_TASK_AGENT_KEYS.includes(key))
       throw new ValidationError(`"${key}" cannot be set on a sub-task's ${name}: it takes ${SUB_TASK_AGENT_KEYS.join(', ')}`);
-    (await assertAgentSpec(store, project, value, field.role ?? name.replace(/^agent:/, ''), callerUserId));
+    (await assertAgentSpec(store, await project(), value, field.role ?? name.replace(/^agent:/, ''), callerUserId));
     const spec = Object.fromEntries(Object.entries(value).filter(([, v]) => set(v))) as Partial<AgentSpec>;
     if (!spec.provider) throw new ValidationError(`"${name}" needs a provider`);
     out[name as `agent:${string}`] = { ...spec, provider: spec.provider };
   }
-  return Object.keys(out).length ? out : undefined;
+  const raw = (params as Record<string, unknown>)[TASK_DATA_PARAM];
+  const agentCreated = args.agentCreated !== false;
+  let dataChoices: string[] = [];
+  if (agentCreated || (raw !== undefined && raw !== null)) {
+    const chosen = (await chooseTaskData(store, args.projectId, raw, agentCreated));
+    if (chosen.data) out.data = chosen.data;
+    dataChoices = chosen.lines;
+  }
+  return { ...(Object.keys(out).length ? { params: out } : {}), dataChoices };
 }
 
 /** A sub-task's own Computer, refused as create_task refuses one: a size out of
