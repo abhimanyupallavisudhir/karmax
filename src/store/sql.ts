@@ -64,6 +64,19 @@ const withoutNul = (value: unknown): unknown => typeof value === 'string' ? (val
 export function bound<T>(params: T[]): T[] {
   return params.some((value) => typeof value === 'string' ? value.includes('\u0000') : Array.isArray(value)) ? params.map(withoutNul) as T[] : params;
 }
+/** JSON text for a column PostgreSQL reads as jsonb (tasks.params): a NUL as
+ * ␀, as in text columns, and half of a surrogate pair (text cut inside an emoji)
+ * as U+FFFD. JSON.stringify writes both as escapes jsonb refuses, so a patch of
+ * such a prompt failed on PostgreSQL ("unsupported Unicode escape sequence")
+ * while SQLite kept it: written this way, both store the same. */
+export function jsonText(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? storableString(item) : item);
+}
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function storableString(value: string): string {
+  const free = value.includes('\u0000') ? value.replaceAll('\u0000', NUL_STANDIN) : value;
+  return /[\uD800-\uDFFF]/.test(free) ? free.replace(LONE_SURROGATE, '\uFFFD') : free;
+}
 export const globalStoreLock = (): boolean => /^(?:1|true|on)$/i.test(process.env.KARMAX_STORE_GLOBAL_LOCK ?? '');
 class AsyncDatabase implements SqlDatabase {
   readonly dialect: 'sqlite' | 'postgres';

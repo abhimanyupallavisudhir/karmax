@@ -12448,13 +12448,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     /** Shared-conversation fields of a follow-up: who says it and to whom. */
     addressed?: Partial<Pick<Message, 'role' | 'author' | 'authorLabel' | 'to'>>): Promise<SentMessage | undefined> {
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const scopedTask = (await this.deps.store.getTask(taskId));
-    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId }));
+    // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
+    let scopedTask: TaskRecord | undefined, missing: unknown;
+    try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
+    const caller = (await this.require(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId }));
     // Only a task's own workflow, and only with what a task takes from people
     // and agents. Every workflow shares one namespace: a coordinator id has no
     // project to scope-check, and internal signals (grants, sub-task replies,
     // collaboration) carry payloads whose absence wedges the receiver.
-    if (!scopedTask) throw new NotFoundError(noTaskMessage(taskId));
+    if (!scopedTask) throw missing;
+    taskId = scopedTask.id;
     if (!PUBLIC_TASK_SIGNALS.has(signal)
       && !scopedTask.lastView?.actions?.some((action) => action.kind === 'signal' && action.name === signal))
       throw new ValidationError(`signal "${signal}" cannot be sent to a task`);
@@ -15135,9 +15138,3 @@ function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): str
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }
 
-/** "no task X", and for a #number what to pass instead (#1494: "2" meant the CEO, #2 of another project). */
-export function noTaskMessage(taskId: string): string {
-  return /^#?\d+$/.test(String(taskId).trim())
-    ? `no task ${taskId}: task_id takes a task's id (task_…), not its #number. find_task(project_id, number) gives the id (for a task in another project, pass that project's id)`
-    : `no task ${taskId}`;
-}

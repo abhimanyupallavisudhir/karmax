@@ -183,7 +183,7 @@ describe.each(storeBackends)('task history index ($name)', ({ name, open }) => {
     await store.close();
   });
 
-  // pramana-style #230: a shell step whose output held a NUL byte. PostgreSQL's
+  // A fork whose source had a shell step whose output held a NUL byte. PostgreSQL's
   // text refuses U+0000 ("invalid byte sequence for encoding UTF8: 0x00"), so
   // indexing it failed every read and search of the task, and of each fork of it.
   it('reads and searches a task whose message or step holds a NUL byte, keeping it visible as ␀', async () => {

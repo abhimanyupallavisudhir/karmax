@@ -43,7 +43,7 @@ import { isIP } from 'node:net';
 import { sameRepository } from '../world/repository-identity.js';
 import { hostedRepositoryUrl, landsByPushOnTavya, parseHostedUrl, type HostedRepositoryState } from '../domain/hosted-repository.js';
 import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-location.js';
-import { isPostgresTarget, openSqlDatabase, type SqlDatabase } from './sql.js';
+import { isPostgresTarget, jsonText, openSqlDatabase, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
@@ -163,7 +163,7 @@ import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agen
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
-import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
+import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
@@ -575,7 +575,7 @@ export class Store {
         if (taskUnstarted(params)) {
           const naming = taskNaming(row.title, params);
           if (!naming.triggers) continue;
-          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(JSON.stringify({ ...params, triggers: naming.triggers }), row.id, row.params));
+          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(jsonText({ ...params, triggers: naming.triggers }), row.id, row.params));
           (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ? AND title = ?').run(naming.title, naming.manual ? 1 : 0, row.id, row.title));
           continue;
         }
@@ -987,6 +987,8 @@ export class Store {
     return this.db.transaction(async () => {
     // Processes booting together must not race on catalog checks and DDL.
     (await this.db.lock('store-migration'));
+    // Before any statement that reads a JSON column (they call it on PostgreSQL).
+    if (this.db.dialect === 'postgres') await this.db.exec(POSTGRES_JSON_FUNCTION);
 
     (await this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
@@ -5161,7 +5163,7 @@ export class Store {
         t.workflow,
         t.executionWorkflow!,
         t.workflowVersion,
-        JSON.stringify(t.params),
+        jsonText(t.params),
         t.createdAt,
         t.order,
         t.parentTaskId ?? null,
@@ -5292,7 +5294,7 @@ export class Store {
     // reading each intent, so switching attempts cannot duplicate a logical task.
     const candidates = options.candidateIds;
     const draft = this.db.dialect === 'postgres'
-      ? "COALESCE((t.params::jsonb ->> 'draft')::boolean, false)" : "COALESCE(json_extract(t.params, '$.draft'), 0)<>0";
+      ? "COALESCE((karmax_json(t.params) ->> 'draft')::boolean, false)" : "COALESCE(json_extract(t.params, '$.draft'), 0)<>0";
     const narrowed = candidates ? candidates.length
       ? ` AND (${draft} OR t.id IN (${candidates.map(() => '?').join(',')}) OR i.id IN (${candidates.map(() => '?').join(',')}))`
       : ` AND ${draft}` : '';
@@ -5323,7 +5325,7 @@ export class Store {
 
   private taskArchivePredicate(includeArchived?: boolean): string {
     return includeArchived ? '' : this.db.dialect === 'postgres'
-      ? " AND COALESCE((t.params::jsonb ->> 'archived')::boolean, false)=false"
+      ? " AND COALESCE((karmax_json(t.params) ->> 'archived')::boolean, false)=false"
       : " AND COALESCE(json_extract(t.params, '$.archived'), 0)=0";
   }
 
@@ -6027,7 +6029,7 @@ export class Store {
     const pinned = ((await this.db.prepare(`SELECT json_extract(params, '$._workflowRunId') runId FROM tasks WHERE id = ?`)
       .get(taskId)) as { runId?: unknown } | undefined)?.runId;
     (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ?')
-      .run(JSON.stringify(typeof pinned === 'string' ? { ...rest, _workflowRunId: pinned } : rest), taskId));
+      .run(jsonText(typeof pinned === 'string' ? { ...rest, _workflowRunId: pinned } : rest), taskId));
   
     });
   }
@@ -6075,11 +6077,11 @@ export class Store {
     if (!entries.length) return;
     if (entries.some(([key]) => key === '_authorization')) await this.trackTaskCredentialSelections(taskId, patch);
     if (this.db.dialect === 'postgres') {
-      (await this.db.prepare('UPDATE tasks SET params = (params::jsonb || ?::jsonb)::text WHERE id = ?')
-        .run(JSON.stringify(Object.fromEntries(entries)), taskId));
+      (await this.db.prepare('UPDATE tasks SET params = (karmax_json(params) || karmax_json(?))::text WHERE id = ?')
+        .run(jsonText(Object.fromEntries(entries)), taskId));
     } else {
       (await this.db.prepare(`UPDATE tasks SET params = json_set(params, ${entries.map(() => '?, json(?)').join(', ')}) WHERE id = ?`)
-        .run(...entries.flatMap(([key, value]) => [`$.${JSON.stringify(key)}`, JSON.stringify(value)]), taskId));
+        .run(...entries.flatMap(([key, value]) => [`$.${JSON.stringify(key)}`, jsonText(value)]), taskId));
     }
   
     });

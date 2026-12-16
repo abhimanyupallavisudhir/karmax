@@ -107,17 +107,30 @@ export function sqliteStepTriggers(): string[] {
 /** A function's body is one string literal, whose identifiers nothing else quotes. */
 const body = (sql: string) => `'${sql.replace(/\b(?:[a-z]+)(?:[A-Z][a-z]*)+\b(?!'')/g, (word) => `"${word}"`).replace(/'/g, "''")}'`;
 
+/** `karmax_json(text)`: jsonb of JSON text that `::jsonb` refuses. JSON.stringify
+ * writes a NUL (U+0000) and half of a surrogate pair (text cut inside an emoji)
+ * as escapes (`\\u0000`, `\\ud83d`) that jsonb refuses, failing the statement:
+ * one such task's params failed every scan of the tasks table. Here a NUL reads
+ * as ␀ (as text columns store it, src/store/sql.ts NUL_STANDIN) and a lone half
+ * as U+FFFD; a whole pair, and an escape after an escaped backslash (the text
+ * "\\u0000" itself), stay as they are. Every read and jsonb write of a JSON
+ * column on PostgreSQL goes through it (src/store/postgres-sql.mjs). Created
+ * first in Store.migrate, replaced in place on every boot. */
+export const POSTGRES_JSON_FUNCTION = (() => {
+  const free = String.raw`(?<!\\)((?:\\\\)*)`;
+  const high = String.raw`\\u[dD][89abAB][0-9a-fA-F]{2}`;
+  const low = String.raw`\\u[dD][c-fC-F][0-9a-fA-F]{2}`;
+  const lone = `${free}(${high}(?!${low})|(?<!${high})${low})`;
+  const parse = String.raw`SELECT CASE WHEN strpos(payload, '\u') = 0 THEN payload::jsonb
+    ELSE regexp_replace(regexp_replace(payload, '${free}\\u0000', '\1\\u2400', 'g'), '${lone}', '\1\\ufffd', 'g')::jsonb END`;
+  return `CREATE OR REPLACE FUNCTION karmax_json(payload text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS '${parse.replace(/'/g, "''")}'`;
+})();
+
 /** PostgreSQL's functions (replaced in place on every boot), and its triggers
  * by name. A trigger is created only when missing: creating one waits for the
  * table's writers (not its readers, so not for a backup). */
 export function postgresStepTriggers(): { functions: string[]; triggers: Record<string, string> } {
   const x = eventColumns('postgres', 'p', 'NEW.seq');
-  // JSON.stringify writes \\u0000 and half of a surrogate pair (text cut inside
-  // an emoji) as escapes jsonb refuses. Either would fail the insert itself.
-  // Nothing read here holds them, so they become U+FFFD; after an escaped
-  // backslash they are ordinary text, and stay valid.
-  const parse = String.raw`SELECT CASE WHEN strpos(payload, '\u') = 0 THEN payload::jsonb
-    ELSE regexp_replace(payload, '\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\\ufffd', 'g')::jsonb END`;
   const variables = { turn: 'v_turn', step: 'v_step', detail: 'v_detail', open: 'v_open', role: 'v_role', participant: 'v_participant' };
   // The payload's keys are camelCase too, but as text: assigned before the
   // statements, whose identifiers alone are quoted.
@@ -125,7 +138,7 @@ export function postgresStepTriggers(): { functions: string[]; triggers: Record<
   const write = body(recordStatements(variables).join(';\n')).slice(1, -1);
   return {
     functions: [
-      `CREATE OR REPLACE FUNCTION karmax_json(payload text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS '${parse.replace(/'/g, "''")}'`,
+      POSTGRES_JSON_FUNCTION,
       // A summary is derived from the event, so it never fails the event: an
       // error here (none is known: every key is bounded) leaves the task to be
       // counted again, which the app reports if it fails too (Store.countBeforeRead).

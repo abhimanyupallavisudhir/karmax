@@ -59,7 +59,7 @@ describe('resolveTaskRef', () => {
   it('says where it looked and how to name another project\'s task', async () => {
     const f = await fixture();
     const place = await taskRefPlace(f.store, { kind: 'agent', taskId: f.p1.id, organizationId: f.acme.id });
-    const refused = (ref: string) => resolveTaskRef(f.store, ref, place).catch((error: Error) => error);
+    const refused = (ref: string) => resolveTaskRef(f.store, ref, place).then(() => new Error('resolved'), (error: Error) => error);
     const missing = await refused('#9');
     expect(missing).toBeInstanceOf(NotFoundError);
     expect(missing.message).toBe('There is no task #9 in project site. A task of another project: <project>#9 (e.g. board#9), or its id.');
@@ -73,7 +73,7 @@ describe('resolveTaskRef', () => {
     expect(await refused('board#x')).toBeInstanceOf(ValidationError);
     expect(await refused('')).toBeInstanceOf(ValidationError);
     // No project to read a bare number in: say how to name one.
-    const nowhere = await resolveTaskRef(f.store, '#2', { organizationIds: [f.acme.id] }).catch((error: Error) => error);
+    const nowhere = await resolveTaskRef(f.store, '#2', { organizationIds: [f.acme.id] }).then(() => new Error('resolved'), (error: Error) => error);
     expect(nowhere).toBeInstanceOf(ValidationError);
     expect(nowhere.message).toBe('Task #2: which project? Name it as <project>#2 (or <organization>/<project>#2), or by its id.');
   });
