@@ -289,6 +289,8 @@
     const copy = `<button class="btn sm icon files-copy" type="button" title="Copy contents" aria-label="Copy contents">${ICONS.copy}</button>`;
     body.innerHTML = `<div class="files-file">${head(meta, `${modes}${kind === 'markdown' ? ctx.markdownTools || '' : ''}${copy}${ctx.textTools || ''}`)}<div class="files-content" id="files-content"></div></div>`;
     const content = body.querySelector('#files-content');
+    // What Copy needs of this file (web/selection-share.js): its text, path and language.
+    content.tavyaSource = { text, path: node.path, lang: guess || '' };
     let codeHtml = null;
     const code = () => {
       if (codeHtml === null) {
@@ -378,5 +380,5 @@
     return status === 403 || status === 404 ? 'This no longer exists, or you can’t see it.' : 'This didn’t load. Refresh the page and try again.';
   }
 
-  globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
+  globalThis.KarmaxFileView = { loadPdfView, loadHighlighter, ICONS, statusText, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();
