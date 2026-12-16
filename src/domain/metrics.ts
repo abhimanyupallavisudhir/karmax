@@ -39,6 +39,12 @@ export const METRICS = {
   'ci.waited': 'none',
   /** value: ms a default branch's CI workflow stayed red (branchCiRun). dim: the workflow. */
   'ci.red': 'workflow',
+  /** Automation tips (wiki features/automation-tips), each once per person and moment. dim: the kind (approve | review | answer);
+   * a click also names its link (`review:project`). Shown counts only tips with a link the person could act on. */
+  'tip.shown': 'kind',
+  'tip.clicked': 'kind',
+  'tip.dismissed': 'kind',
+  'tip.muted': 'kind',
   /** A release of tavya reached this installation (organization `*`). */
   deploy: 'none',
   /** value: micro-dollars. dim: the model / the role / the provider. */

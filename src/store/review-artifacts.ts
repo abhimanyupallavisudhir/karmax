@@ -130,6 +130,9 @@ export async function releaseReviewArtifacts(store: Store, objects: ObjectStore 
     await store.lock(`task-todos:${taskId}`);
     await store.lock(`kv:${indexKey(taskId)}`);
     const kept = new Set(Object.values(JSON.parse((await store.kvGet(indexKey(taskId))) ?? '{}') as Record<string, string>));
+    // A public link keeps the copy it shows (wiki features/share-review-info), indexed by it.
+    const shared = `review-share-index:${taskId}:file:`;
+    for (const entry of await store.kvEntries(shared)) kept.add(entry.key.slice(shared.length));
     for (const row of await store.todoRows(taskId))
       for (const attachment of row.attachments ?? []) if (attachment.kind === 'open' && attachment.artifact) kept.add(attachment.artifact);
     const gone = [];
@@ -144,6 +147,14 @@ export async function releaseReviewArtifacts(store: Store, objects: ObjectStore 
   });
   for (const artifact of released) await objects?.delete(artifact.objectKey).catch(() => undefined);
   return released.map((artifact) => artifact.id);
+}
+
+/** Whether a saved copy is one the task shows now: in its Review, or attached to a Status item. */
+export async function artifactShownByTask(store: Store, taskId: string, id: string): Promise<boolean> {
+  if (Object.values(JSON.parse((await store.kvGet(indexKey(taskId))) ?? '{}') as Record<string, string>).includes(id)) return true;
+  for (const row of await store.todoRows(taskId))
+    if ((row.attachments ?? []).some((attachment) => attachment.kind === 'open' && attachment.artifact === id)) return true;
+  return false;
 }
 
 /** Snapshot the published file bytes without rewriting agent-authored targets.

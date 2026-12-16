@@ -328,7 +328,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
     role: input.role,
     ...(input.agent ? { agent: input.agent } : {}),
-    openPr() {
+    openPr(description) {
       // Finishing hands the task's whole proposal to Review: the main agent,
       // which drives the task and knows when all of it is done, decides that
       // (wiki features/collaboration-model § Kept exceptions). Another agent's
@@ -338,6 +338,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
         : `open_pr finishes the task's work, which its main agent ("Agent") decides; as ${input.role === 'confirm' ? 'its Reviewer, decide with confirm_decision' : input.role === 'responder' ? 'its Responder, give your answer in your reply' : 'this step, finish your turn'}.`);
       openPrRequested = true;
       completed = true;
+      // It rides on the review info, which the workflow keeps across turns
+      // and runs: the newest description stands until another replaces it.
+      if (description) reviewInfo = { ...reviewInfo, pullRequestDescription: description };
       return journal();
     },
     // Optional, structured task-finish annotation. Provider completion is established
@@ -447,7 +450,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     // The branch's pull request opens (or, opened before, moves to this commit)
     // as its own sub-task, while the agent keeps working in its checkout.
-    async shipBranch({ name, title, data }) {
+    async shipBranch({ name, title, data, description }) {
       if (!changesWork) throw new Error(changesWorkRefusal('open a branch\'s pull request'));
       const current = worldHandle ?? input.world.handle;
       // A retried turn asks again: the workflow answers a ship it already made.
@@ -457,7 +460,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!checkout) throw new Error(`this task has no branch named "${name}"; its branches are ${repos.map((repo) => `"${repo.name}"`).join(', ')}`);
       const head = await input.world.exec('git', ['rev-parse', 'HEAD'], { cwd: checkout.root });
       if (head.code !== 0 || !head.stdout.trim()) throw new Error(`could not read the head of "${checkout.name}": ${head.stderr || head.stdout}`);
-      const outcome = await deps.shipBranch({ name: checkout.name, ...(title ? { title } : {}), ...(data !== undefined ? { data } : {}), head: head.stdout.trim(), handle: current });
+      const outcome = await deps.shipBranch({ name: checkout.name, ...(title ? { title } : {}), ...(data !== undefined ? { data } : {}),
+        ...(description ? { description } : {}), head: head.stdout.trim(), handle: current });
       if (!outcome.ok) throw new Error(outcome.reason);
       if (!shipped.some((entry) => entry.childTaskId === outcome.childTaskId))
         shipped.push({ checkout: outcome.checkout, childTaskId: outcome.childTaskId, branch: outcome.branch });

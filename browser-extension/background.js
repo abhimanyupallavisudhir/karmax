@@ -101,7 +101,8 @@ async function accessToken() {
 }
 
 async function signedOut() {
-  await setLocal({ auth: undefined, user: undefined });
+  // remove(), not set({auth: undefined}): chrome.storage skips undefined values, which kept the tokens.
+  await chrome.storage.local.remove(['auth', 'user']);
   try { socket?.close(); } catch {}
   await releaseAll('signed out');
   await badge();

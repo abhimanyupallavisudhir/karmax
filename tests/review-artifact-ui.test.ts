@@ -53,7 +53,7 @@ describe('review artifact viewer', () => {
       addEventListener: (_type: string, handler: () => Promise<void>) => { click = handler; } };
     const resolved = { kind: 'open', external: false, url: signed('explainer.mp4'), name: 'explainer.mp4', mediaType: 'video/mp4', bytes: 91_503_508 };
     const api = vi.fn(async () => { await new Promise((resolve) => setImmediate(resolve)); return resolved; });
-    Object.assign(t.context, { api, document: { getElementById: (id: string) => ({ 'review-actions': { querySelectorAll: () => [btn] } })[id] ?? null } });
+    Object.assign(t.context, { api, markSharedPreviews: () => {}, document: { getElementById: (id: string) => ({ 'review-actions': { querySelectorAll: () => [btn] } })[id] ?? null } });
     vm.runInContext(wire, t.context);
     t.context.wireReviewActions({ taskId: 'task-1', reviewInfo: { actions: [{ kind: 'open', target: 'out/explainer.mp4' }] } });
     await click();

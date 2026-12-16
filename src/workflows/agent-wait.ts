@@ -67,7 +67,9 @@ export interface AgentWaitHooks {
   /** For a `needsInput` pause: whom the workflow asked — people, or a
    * sub-task's parent agent — resolved from the agent's request and the
    * task's input route. */
-  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[];
+      /** It came by the task's Responder route, not to people named by the agent (wiki features/automation-tips). */
+      route?: 'responder' }
     | { kind: 'parent'; detail: string; items?: string[];
       /** Asked of the agent that created a top-level task (not a sub-task's parent): that task. */
       reviewerTask?: string };

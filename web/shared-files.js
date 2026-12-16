@@ -21,7 +21,7 @@
   let math = true;
   try { math = localStorage.getItem('karmax-mathjax') !== '0'; } catch {}
   const created = new Date(root.dataset.created);
-  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">Shared files</div>
+  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">${root.dataset.kind === 'directory' ? 'Shared files' : 'Shared file'}</div>
       <div class="shared-toolbar"><p title="A fixed snapshot: later changes aren’t included.">Snapshot · <time datetime="${esc(root.dataset.created)}">${esc(created.toISOString().slice(0, 10))}</time></p></div></header>
     <div class="files-page shared-files-view">
       <div class="files-bar"><div class="files-address"><nav class="files-crumbs" aria-label="Path"></nav></div><span class="files-source"></span></div>
