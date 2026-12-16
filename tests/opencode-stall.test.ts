@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AcpAdapter, openCodeTimeouts, OPENCODE_SILENCE_MS, OPENCODE_SLOW_HEADERS_MS } from '../src/agent/acp.js';
 import { ModelRequestStalled } from '../src/agent/limits.js';
-import { AgentMadeNoProgress } from '../src/agent/no-progress.js';
+import { AgentMadeNoProgress, noProgressGuard, ProviderKeepsFailing, providerTraceOf } from '../src/agent/no-progress.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
 import stallGuard from '../src/agent/opencode-stall-guard.mjs';
 
@@ -285,7 +285,7 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost 
   let registry: http.Server;
   let vendor: http.Server;
   /** What each turn request (with tools) gets: 'malformed', 'length', a tool call reading the brief, or text. */
-  let script: Array<'malformed' | 'length' | 'read' | 'text'> = [];
+  let script: Array<'malformed' | 'length' | 'read' | 'text' | 'drop'> = [];
   let bodies: string[] = [];
   let base = '';
   let dir = '';
@@ -310,6 +310,13 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost 
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
         const turnRequest = /"tools"\s*:\s*\[/.test(body);
         const next = turnRequest ? (bodies.push(body), script.shift() ?? 'text') : 'text';
+        if (next === 'drop') {
+          // OpenRouter's answer to a Gemini request it lost mid-thought (so-arena#6).
+          res.write(thinking('Writing the whole paper in one go now.'));
+          res.write(`data: ${JSON.stringify({ error: { code: 502, message: 'Network connection lost.', metadata: { error_type: 'provider_unavailable' } } })}\n\n`);
+          res.end();
+          return;
+        }
         if (next === 'malformed') {
           res.write(thinking('I am now calling karmax_control_create_sub_task with the full brief.'));
           res.write(chunk({ content: '', role: 'assistant', reasoning: null }, 'error', { native: 'MALFORMED_FUNCTION_CALL' }));
@@ -362,7 +369,7 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost 
     return at;
   }
   /** A turn as tavya runs it, in `configHome`, continuing `session` if given. */
-  function turn(configHome: string, session?: string) {
+  function turn(configHome: string, session?: string, extra: Record<string, unknown> = {}, activities: any[] = []) {
     return new AcpAdapter('opencode').runTurn({
       profile: { id: 'p', name: 'Agent', provider: 'opencode', modelProvider: 'openrouter', model: MODEL, role: 'do' },
       world: { handle: { id: 'w', root: world, branch: 'task', base: 'main' } },
@@ -371,7 +378,8 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost 
       systemPrompt: 'Be brief.',
       role: 'do',
       resolvedAuth: { apiKey: 'test-key', configHome },
-    } as any, { emit() {}, emitActivity() {}, onSession() {} } as any);
+      ...extra,
+    } as any, { emit() {}, emitActivity(activity: any) { activities.push(activity); }, onSession() {} } as any);
   }
   /** The text the model was sent last in a request body. */
   const lastUserText = (body: string) => {
@@ -413,4 +421,44 @@ describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost 
     expect(second.output).toBe('Created the sub-task.');
     expect(bodies[1]).toMatch(/tavya: your last response was cut off at 64,000 output tokens, the most one response may write here \(thinking included\)/);
   }, 120_000);
+
+  it('shows a request its provider dropped as dropped, not as an empty response, and the retry runs (so-arena#6)', async () => {
+    script = ['drop', 'read', 'text'];
+    const activities: any[] = [];
+    const result = await turn(home(), undefined, {}, activities);
+    expect(result.output).toBe('Created the sub-task.');
+    expect(bodies).toHaveLength(3);
+    const thoughts = activities.filter((a) => a.kind === 'reasoning').map((a) => [a.phase, a.title]);
+    expect(thoughts).toEqual([['failed', 'Dropped by the provider'], ['completed', 'Reasoning']]);
+    // The no-progress guard counts none of a dropped request's thinking.
+    const guard = noProgressGuard(undefined, 0, { responses: 1, ms: 0 });
+    const dropped = activities.find((a) => a.kind === 'reasoning' && a.phase === 'failed');
+    expect(guard.observe(dropped, 1).fired).toBeUndefined();
+    expect(guard.state()).toBeUndefined();
+  }, 120_000);
+
+  it('stops at the first drop when the conversation is still at the size its provider already failed (so-arena#6)', async () => {
+    script = ['text'];
+    const configHome = home();
+    const first = await turn(configHome);
+    bodies = [];
+    script = ['drop', 'text'];
+    // tavya continues a session the provider failed at 10 tokens (OpenCode's count for the reply above), nothing finished since.
+    const error = await turn(configHome, first.session, { stuckContext: 10 }).then(() => undefined, (caught) => caught);
+    expect(error).toBeInstanceOf(ProviderKeepsFailing);
+    // OpenCode's own words for the retry (its final error says "Network connection lost").
+    expect(error.message).toBe("The model provider keeps failing at this conversation's size. Choose another model, or start a new attempt. "
+      + '(OpenRouter: Provider is overloaded · 1 request dropped · ~0K tokens)');
+    expect(error.trace).toMatchObject({ drops: 1, finished: 0, context: 10 });
+    // No retry was sent.
+    expect(bodies).toHaveLength(1);
+  }, 120_000);
+
+  it('carries what the provider did to the turn on the error OpenCode gives up with', async () => {
+    script = Array(8).fill('drop');
+    const error = await turn(home()).then(() => undefined, (caught) => caught);
+    expect(error.message).toMatch(/Network connection lost/);
+    expect(providerTraceOf(error)).toMatchObject({ finished: 0, error: 'Provider is overloaded' });
+    expect(providerTraceOf(error)!.drops).toBeGreaterThanOrEqual(5);
+  }, 180_000);
 });

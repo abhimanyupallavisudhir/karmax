@@ -145,6 +145,10 @@ export interface TurnInput {
    *  folds the agent's own past replies back in as user input. Ignored on a fresh
    *  session / fork (the full transcript is sent). See `messagesToDeliver`. */
   deliveredMessages?: number;
+  /** The conversation's size (tokens) at which its model provider already
+   * failed it, with nothing finished since (so-arena#6): an OpenCode turn
+   * stops at its first provider failure at this size instead of retrying it. */
+  stuckContext?: number;
   /** A fresh session's memory (long-running mode, wiki features/long-running):
    *  sent first, then only the messages after `deliveredMessages` — the old
    *  session held the rest. Set only with no `session`. */

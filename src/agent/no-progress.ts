@@ -112,6 +112,49 @@ export function noProgressGuard(restored: NoProgressState | undefined, now = Dat
   };
 }
 
+/** The first sentences of a stop because the model's provider keeps failing
+ * the conversation at its size (so-arena#6); the console keys on them. */
+export const PROVIDER_STUCK_HEADLINE = "The model provider keeps failing at this conversation's size.";
+export const PROVIDER_STUCK_ADVICE = 'Choose another model, or start a new attempt.';
+
+/** Two conversation sizes are the same when within 10% of the larger (the
+ * plugin's own rule, opencode-stall-guard.mjs sameContext). */
+export function sameContext(a: number | undefined, b: number | undefined): boolean {
+  return !!a && !!b && a > 0 && b > 0 && Math.abs(a - b) <= 0.1 * Math.max(a, b);
+}
+
+/** What the provider did to an OpenCode turn's requests (opencode-stall-guard.mjs providerTrace). */
+export interface ProviderTrace {
+  /** Requests the provider failed (stream dropped, 5xx, 429), and since the last finished step. */
+  drops: number;
+  dropsSinceStep?: number;
+  /** Steps that finished in the turn. */
+  finished: number;
+  /** The conversation's size, in tokens, when it was last sent. */
+  context: number;
+  /** The provider's last error, scrubbed. */
+  error?: string;
+}
+
+/** A turn stopped because its model provider failed the conversation again at
+ * the size it already failed it, with nothing finished since (so-arena#6):
+ * waiting did not help, and Retry would send the same conversation. Like a
+ * no-progress stop (agent-stalled), a person decides; the message leads with
+ * choosing another model, its detail (provider, error, size) in parentheses. */
+export class ProviderKeepsFailing extends AgentMadeNoProgress {
+  constructor(readonly vendor: string, readonly trace: ProviderTrace) {
+    super(trace.drops, 0, providerStuckMessage(vendor, trace));
+    this.name = 'ProviderKeepsFailing';
+  }
+}
+
+export function providerStuckMessage(vendor: string, trace: ProviderTrace): string {
+  const detail = [trace.error ? `${vendor}: ${trace.error.replace(/[.\s]+$/, '')}` : vendor,
+    trace.drops ? `${trace.drops} request${trace.drops === 1 ? '' : 's'} dropped` : '',
+    trace.context ? `~${Math.round(trace.context / 1000).toLocaleString('en-US')}K tokens` : ''].filter(Boolean).join(' · ');
+  return `${PROVIDER_STUCK_HEADLINE} ${PROVIDER_STUCK_ADVICE} (${detail})`;
+}
+
 /** What a person reads when the model's last responses were all lost before
  * anything ran, even after it was told (OpenCode: opencode-stall-guard.mjs). */
 export function lostResponsesMessage(record: { responses?: unknown; finish?: unknown; outputTokens?: unknown }): string {
@@ -123,4 +166,23 @@ export function lostResponsesMessage(record: { responses?: unknown; finish?: unk
     : `its provider rejected each before any of it ran (finish reason "${finish}": most often a tool call the model could not write validly)`;
   return `The model's last ${responses} responses were lost: ${how}, even after the agent was told, so ${BRAND} stopped its turn. `
     + 'Retry continues where it left off; if it happens again, choose another model.';
+}
+
+const TRACE = Symbol.for('tavya.providerTrace');
+
+/** Attach what the provider did to a turn's requests to the error the turn
+ * fails with (acp.ts), for the activity to read (providerTraceOf). */
+export function withProviderTrace<E>(error: E, trace: ProviderTrace | undefined): E {
+  if (trace && error && typeof error === 'object') Object.defineProperty(error, TRACE, { value: trace, enumerable: false, configurable: true });
+  return error;
+}
+
+/** The provider trace on an error or any of its causes, else undefined. */
+export function providerTraceOf(error: unknown): ProviderTrace | undefined {
+  for (let at = error, depth = 0; at && typeof at === 'object' && depth < 8; at = (at as { cause?: unknown }).cause, depth++) {
+    const trace = (at as Record<symbol, unknown>)[TRACE] as ProviderTrace | undefined;
+    if (trace) return trace;
+    if (at instanceof ProviderKeepsFailing) return at.trace;
+  }
+  return undefined;
 }

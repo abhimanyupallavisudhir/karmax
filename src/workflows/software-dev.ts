@@ -611,6 +611,12 @@ const PARTICIPANT_WAITS = 'software-dev-participant-waits-v1';
  * each in its own checkout (wiki planned/concurrent-agents). Read once, at the
  * run's start, and only when its input asks for it (`concurrent-agents` flag). */
 const CONCURRENT_AGENTS = 'software-dev-concurrent-agents-v1';
+/** A called-in agent whose turn failed is shown Stopped until it runs again;
+ * one that fails after the main agent asked for Review holds the task in Do,
+ * stopped, with Retry (that agent's turn again), a message, and Review anyway
+ * (so-arena#6: Agent 1's no-progress stop slid into Review unseen, its caller
+ * a person no message reached). */
+const LINE_STOP_HOLDS = 'software-dev-line-stop-holds-v1';
 /** While two or more agents work at once, the share guard watches the task's
  * writable project data and both agents hear of a cross-agent overwrite
  * (wiki planned/concurrent-agents § Data, part C). */
@@ -1584,6 +1590,13 @@ async function softwareDevImpl(
   let linesVersion = 0;
   /** Continue-as-new waits for a moment with no live line; none starts meanwhile. */
   let drainingLines = false;
+  /** Called-in agents whose last turn failed (LINE_STOP_HOLDS): why, and
+   * whether the main agent had asked for Review then (it holds Review). */
+  const stoppedAgents: Record<string, { error: string; at: number; holdsReview?: boolean }> = { ...continued?.participants?.stopped };
+  /** The task is held for a stopped agent: Review anyway takes it on. */
+  let lineStopHold: string | undefined;
+  let reviewAnyway = false;
+  const lineStops = (): boolean => concurrentAgents && patched(LINE_STOP_HOLDS);
   /** Whether agent `key` runs on its own line. */
   const lineAgent = (key: string): boolean => concurrentAgents && /^agent-\d+$/.test(key) && !serialAgents.has(key);
   /** Agents to call next: a line in its turn hears the message live instead. */
@@ -1865,6 +1878,7 @@ async function softwareDevImpl(
       case 'setup':
         return [cancel];
       case 'do':
+        if (lineStopHold) return [retry, { ...openPr, label: 'Review anyway' }, followUp, ...(!repositoryless ? [setTarget] : []), cancel];
         return [...(silentHold ? [retry] : []),
           ...(explicitPrCycle && waitingFor?.kind === 'human' && !openPrInert ? [openPr] : []), followUp,
           ...(!repositoryless ? [setTarget] : []), cancel];
@@ -1925,6 +1939,7 @@ async function softwareDevImpl(
         messages: authored.get(key) ?? 0,
         ...(lineWait ?? ownWait ? { waitingFor: lineWait ?? ownWait } : {}),
         ...(line?.turn ? { turn: line.turn } : {}),
+        ...(stoppedAgents[key] ? { stopped: { error: stoppedAgents[key]!.error, at: stoppedAgents[key]!.at } } : {}),
         ...(landing ? { landing: { state: landing.state, files: landing.files,
           ...(landing.state === 'ready' && mainLineTurns > 0 ? { after: MAIN_AGENT } : {}) } } : {}),
       };
@@ -2810,6 +2825,8 @@ async function softwareDevImpl(
   setHandler(confirmSignal, () => {
     automatedRevisions = {};
     if (awaitingResourceDecision) return;
+    // Held for a stopped agent: nothing is in Review to confirm.
+    if (lineStopHold) return;
     if (stage === 'escalated' && escalationAction) {
       if (escalationAction === 'confirm') manualEscalationRequested = true;
       return;
@@ -2827,6 +2844,7 @@ async function softwareDevImpl(
       return;
     }
     if (!explicitPrCycle || stage !== 'do') return;
+    if (lineStopHold) reviewAnyway = true;
     prRequested = true;
     manualPrConfirmer = request?.userId;
     whenLoaded(() => { openPrAskedAt = msgs.length; });
@@ -4821,6 +4839,8 @@ async function softwareDevImpl(
     // asked, which ends that wait; any other pause goes on unless this turn
     // chooses otherwise (participantPauses), as the main agent's does.
     if (participantWaits[key]?.ask && !stagePaused.has(key)) endParticipantWait(key);
+    // It runs again: no longer stopped (LINE_STOP_HOLDS).
+    delete stoppedAgents[key];
     if (!line) runningParticipant = key;
     let turn: AgentTurnResult | undefined;
     try {
@@ -4884,6 +4904,8 @@ async function softwareDevImpl(
       if (line) msgs.push({ id: `failed-${msgs.length}`, role: 'system', ts: Date.now(),
         to: calledBy[key] && selectorAgent(calledBy[key]!) ? [calledBy[key]!] : [],
         text: `${agentLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
+      if (line && lineStops())
+        stoppedAgents[key] = { error: clip(innermostMessage(e), 600), at: Date.now(), ...(prRequested ? { holdsReview: true } : {}) };
       return undefined;
     } finally {
       if (line?.live) {
@@ -5413,6 +5435,51 @@ async function softwareDevImpl(
     }
     waitingFor = undefined;
     if (changedFilesStale) await refreshChangedFiles();
+  }
+
+  /** Before Review: a called-in agent whose turn failed after the main agent
+   * asked for it holds the task in Do, stopped (LINE_STOP_HOLDS). Retry runs
+   * that agent again, as does a message calling it; Review anyway goes on to
+   * Review without it; a message for the main agent returns the task to Do.
+   * 'review' to go on, 'do' when the main agent has something to read. */
+  async function holdForStoppedAgents(): Promise<'review' | 'do' | 'cancelled'> {
+    for (;;) {
+      const key = Object.keys(stoppedAgents).find((agent) => stoppedAgents[agent]!.holdsReview);
+      if (!key || cancelled) return cancelled ? 'cancelled' : 'review';
+      const stop = stoppedAgents[key]!;
+      const heard = msgs.length;
+      lineStopHold = key;
+      reviewAnyway = false;
+      retryRequested = false;
+      confirmed = false;
+      status = 'blocked';
+      error = `${agentLabel(key)} stopped: ${stop.error}`;
+      waitingFor = { kind: 'human', reason: 'error', audience: ['@creator'], participant: key, detail: stop.error };
+      await publish();
+      await condition(() => cancelled || retryRequested || reviewAnyway || !stoppedAgents[key] || mainUnreadSince(heard));
+      lineStopHold = undefined;
+      waitingFor = undefined;
+      error = undefined;
+      status = 'active';
+      if (cancelled) return 'cancelled';
+      if (reviewAnyway) {
+        reviewAnyway = false;
+        for (const agent of Object.keys(stoppedAgents)) delete stoppedAgents[agent]!.holdsReview;
+        return 'review';
+      }
+      if (retryRequested) {
+        retryRequested = false;
+        delete stoppedAgents[key];
+        queueAgents([key]);
+        linesVersion++;
+      }
+      if (mainUnreadSince(heard)) return 'do';
+      // It runs again (Retry, or a message that called it): Review waits for it as before.
+      await publish();
+      if (linesBusy()) await reviewAfterLines();
+      if (cancelled) return 'cancelled';
+      if (mainUnread()) return 'do';
+    }
   }
 
   /** Waits of agents other than the main one, beside the task's (PARTICIPANT_WAITS). */
@@ -6596,7 +6663,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         counters: { responderRounds, subtaskNags, subagentNudges, shellNudges, landingWatchSequence, resourceReviewSequence },
         ...(multiAgent ? { participants: { sessions: participantSessions, queue: agentQueue, calledBy, revisions: automatedRevisions,
           ...(carriedWaits() ? { waits: carriedWaits() } : {}), ...(parentAsker ? { parentAsker } : {}),
-          ...(concurrentAgents ? { landings, pairs: pairCounts, serialAgents: [...serialAgents] } : {}) } } : {}),
+          ...(concurrentAgents ? { landings, pairs: pairCounts, serialAgents: [...serialAgents],
+            ...(Object.keys(stoppedAgents).length ? { stopped: stoppedAgents } : {}) } : {}) } } : {}),
       },
     } };
   }
@@ -7724,6 +7792,10 @@ Inspect the complete current diff and specifically compare its delta from the re
           status = 'active';
           if (mainUnread()) { stage = 'do'; continue; }
         }
+        // An agent that stopped after Review was asked holds it (LINE_STOP_HOLDS).
+        const held = await holdForStoppedAgents();
+        if (held === 'cancelled') return await abort();
+        if (held === 'do') { stage = 'do'; status = 'active'; continue; }
 
         // Several branches: the agent finished. The task's own repositories —
         // and any branch it never opened a pull request for — land together,
