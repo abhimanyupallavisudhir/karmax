@@ -20,7 +20,8 @@ import {
  * the stdio server, avoiding duplicate `karmax` registration.
  */
 describe('Claude Agent-SDK tool exposure (no drift)', () => {
-  const allHandlers = Object.fromEntries(TOOL_SCHEMAS.map((t) => [t.name, async () => 'ok']));
+  // As the real handlers: every tool, and the former names of Memory's tools (platformToolHandlers).
+  const allHandlers = Object.fromEntries([...TOOL_SCHEMAS, ...PLATFORM_TOOL_SCHEMAS].map((t) => [t.name, async () => 'ok']));
 
   it('exposes every turn-local control and no gateway-backed platform tools', async () => {
     const names = (await (await controlClient(controlMcpServer(z, allHandlers as any))).names()).sort();

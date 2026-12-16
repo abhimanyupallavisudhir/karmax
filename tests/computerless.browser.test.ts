@@ -301,7 +301,7 @@ describe('a task without a computer, in the console', () => {
     await expect.poll(() => pictureShown(asked.locator('.msg-images img')), { timeout: 10_000 }).toBe(true);
     expect(await asked.locator('.msg-file').textContent()).toContain('invoice.txt');
     const link = asked.locator('a', { hasText: '[[org:billing/plans]]' });
-    expect(await link.getAttribute('href')).toBe('/personal/wiki#billing%2Fplans');
+    expect(await link.getAttribute('href')).toBe('/personal/memory#billing%2Fplans');
     await shot('conversation');
     // Asked: the draft is gone, attachments too.
     await reopen();

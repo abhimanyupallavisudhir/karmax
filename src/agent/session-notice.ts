@@ -34,17 +34,17 @@ export function sessionSaveNotice(failure: SessionSaveFailure): Pick<AgentActivi
   const lost = backupAt
     ? `If that computer were lost (its disk deleted, or the task moved to another computer), the agent would resume from its backup of ${when(backupAt)} and forget what came after.`
     : 'If that computer were lost (its disk deleted, or the task moved to another computer), the agent would start over from the conversation.';
-  const kept = 'The agent’s memory (its session) is on the computer it works on, and its next turns continue it there.';
+  const kept = 'The agent’s session (what it remembers of this task) is on the computer it works on, and its next turns continue it there.';
   if (tooLarge) return {
     phase: backupAt ? 'completed' : 'failed',
-    title: `Agent’s memory not backed up: ${formatSize(tooLarge.bytes)}, over ${formatSize(tooLarge.limit)}`,
-    detail: `${kept} ${lost} Long-running keeps it small: the agent works from Notes and starts fresh sessions.`,
+    title: `Agent’s session not backed up: ${formatSize(tooLarge.bytes)}, over ${formatSize(tooLarge.limit)}`,
+    detail: `${kept} ${lost} Long-running keeps it small: the agent works from its working memory and starts fresh sessions.`,
     compact: true,
     suggest: 'long-running',
   };
   return {
     phase: backupAt ? 'completed' : 'failed',
-    title: backupAt ? 'Agent’s memory not backed up this turn' : 'Agent’s memory not backed up yet',
+    title: backupAt ? 'Agent’s session not backed up this turn' : 'Agent’s session not backed up yet',
     detail: `${kept} ${lost} tavya tries again after its next turn. Cause: ${failure.message}`,
     compact: true,
   };

@@ -138,7 +138,7 @@ it('calls a new agent into a task from the follow-up box with @+', async () => {
   const chip = page.locator('.followup-box[data-role="do"] .recipient-chip');
   await step('the box replies to Agent 1', async () => {
     await expect.poll(() => chip.textContent().catch(() => null), { timeout: 15_000 }).toBe('@Agent 1▾');
-    expect(await box.getAttribute('placeholder')).toBe('Reply · @ to call an agent or person · [[ for wiki');
+    expect(await box.getAttribute('placeholder')).toBe('Reply · @ to call an agent or person · [[ for Memory');
   });
   await step('the main agent is Agent 0 beside Agent 1', () => page.locator('.msg.agent:not(.other-agent) .role').filter({ hasText: 'Agent 0' }).first().waitFor());
   await box.fill('Take your time.\n@sleep 120000');

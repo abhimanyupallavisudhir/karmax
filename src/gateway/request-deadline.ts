@@ -7,6 +7,7 @@
  * applies the same deadline itself to every request but the exempt ones.
  */
 import http from 'node:http';
+import { canonicalApiPath } from '../domain/memory-tools.js';
 
 /** Node's own default for `requestTimeout`. */
 export const REQUEST_DEADLINE_MS = 300_000;
@@ -43,7 +44,12 @@ export function routedUrl(raw: string | undefined): URL | undefined {
   // `/api/login`; the edge's matchers read another path, so it passed their
   // limits. The edge refuses these too (deploy/Caddyfile).
   if (/^[/\\]{2}/.test(target)) return undefined;
-  try { return new URL(target, 'http://localhost'); } catch { return undefined; }
+  try {
+    const url = new URL(target, 'http://localhost');
+    // Memory's routes are the wiki's under their new name (src/domain/memory-tools.ts).
+    url.pathname = canonicalApiPath(url.pathname);
+    return url;
+  } catch { return undefined; }
 }
 
 /** An HTTP server whose requests (but those whose routed path is `exempt`)

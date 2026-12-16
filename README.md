@@ -54,7 +54,7 @@ Claude Code on the web and Codex cloud each run one vendor's agent. tavya is the
 - **Beyond Git.** `.env` and key files are restored at their exact paths; datasets and databases are versioned beside the code; a project's files work like a drive agents run on.
 - **Real-world agency.** A blind-use vault (agents use secrets without reading them) with live 1Password and Bitwarden references, an agent mailbox for signing up to services, your own browser and residential IP relay, and payment cards with per-task budgets and approval gates.
 - **Built-in generation.** Image, video, speech and text generation on the same credit, with quotes up front and spend caps.
-- **Shared wikis.** Project and organization wikis, in Git, that every agent reads before it works and updates as it learns.
+- **Shared Memory.** Project and organization Memory (skills & facts), in Git, that every agent reads before it works and updates as it learns.
 - **Triggers and autonomy.** Tasks start on schedules, webhooks, events and other tasks; agents spawn sub-tasks, message each other, review and merge through a queue.
 - **Unified permissions.** People and agents hold the same role-based capabilities, checked by one permission engine; everything the console does has an API.
 - **Durable by construction.** Every task is a [Temporal](https://temporal.io) workflow, so long-running work survives crashes, restarts and lost sandboxes.
@@ -83,7 +83,7 @@ User guides live in [web/docs/](web/docs/) (served at [tavya.io/docs](https://ta
 
 ## Architecture
 
-The load-bearing rule: workflows are deterministic, activities do the side effects. Design decisions and their rationale are in the project wiki's `SPEC` page; [CLAUDE.md](CLAUDE.md) is the developer guide.
+The load-bearing rule: workflows are deterministic, activities do the side effects. Design decisions and their rationale are in the `SPEC` page of the project's Memory (its `-wiki` repository); [CLAUDE.md](CLAUDE.md) is the developer guide.
 
 - `src/temporal/` — dev-server boot (dynamic ports), worker, client. Workflows are bundled into Temporal's deterministic sandbox.
 - `src/workflows/` — deterministic orchestration. Only `await` engine primitives here; every side effect is an activity.

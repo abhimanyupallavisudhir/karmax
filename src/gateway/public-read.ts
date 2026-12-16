@@ -107,7 +107,7 @@ export class PublicReads {
 
     let m = path.match(/^\/organizations\/([^/]+)$/);
     if (m) return ok(await view.organization(decodeURIComponent(m[1]!)));
-    m = path.match(/^\/(organizations|projects)\/([^/]+)\/wiki(?:\/(page|file|search))?$/);
+    m = path.match(/^\/(organizations|projects)\/([^/]+)\/(?:wiki|memory)(?:\/(page|file|search))?$/);
     if (m) {
       if (OTHER_VERSIONS.some((name) => q.has(name))) return false;
       const scope = m[1] === 'projects' ? 'project' as const : 'organization' as const;

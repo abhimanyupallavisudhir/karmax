@@ -18,6 +18,7 @@ import { BRAND } from '../domain/brand.js';
 import { LIST_PAYMENTS_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
+import { type FormerMemoryTool, MEMORY_PATH_DESCRIPTION, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, formerNameDescription } from '../domain/memory-tools.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
@@ -473,11 +474,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, so a draft can be armed on a schedule/dependency/event); '
         + '`tags` accepts names or `a/b` paths and creates missing ones. '
         + 'Created by a task\'s agent, its Review comes to that agent (itself while it works, a fork of it after) unless `params.confirm` routes it otherwise. '
-        + 'To inline wiki context into the new task, pass wikiContext: an array of `[[proj:…]]`/`[[org:…]]` references — a page ([[proj:guides/deploy]]), a whole label ([[proj:tag:security]]), or a folder ([[proj:runbooks/*]]). Omit it to inherit the default `default`-labelled pages; pass [] to inline none. '
+        + 'To inline Memory pages into the new task, pass memoryContext: an array of `[[proj:…]]`/`[[org:…]]` references — a page ([[proj:guides/deploy]]), a whole label ([[proj:tag:security]]), or a folder ([[proj:runbooks/*]]). Omit it to inherit the default `default`-labelled pages; pass [] to inline none. '
         + CREATE_TASK_GRANTS,
       inputSchema: {
         projectId: z.string(), title: z.string(), prompt: z.string(), workflow: z.string().optional(),
-        wikiContext: z.array(z.string()).optional(),
+        memoryContext: z.array(z.string()).optional(),
         draft: z.boolean().optional(),
         priority: z.enum(PRIORITY_NAMES).optional(),
         tags: z.array(z.string()).optional(),
@@ -490,10 +491,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         authorizationAudience: z.array(z.string()).optional().describe('Whom to ask for what you cannot grant (default: the lowest level that can).'),
         authorizationReason: z.string().optional().describe('Why the task needs what you cannot grant, for whoever approves it.'),
         templateId: z.string().optional().describe('Start from this task template (GET /api/projects/:projectId/templates); everything else given overrides it.'),
+        wikiContext: z.array(z.string()).optional().describe('Former name of memoryContext.'),
       },
     },
-    async (a) => wrap(async () => {
-      const task = await ops.createTask({ ...a, priority: a.priority ? PRIORITY_NAMES.indexOf(a.priority) : undefined,
+    async ({ memoryContext, ...a }) => wrap(async () => {
+      const wikiContext = memoryContext ?? a.wikiContext;
+      const task = await ops.createTask({ ...a, ...(wikiContext ? { wikiContext } : {}), priority: a.priority ? PRIORITY_NAMES.indexOf(a.priority) : undefined,
         holdForAuthorization: true });
       return task.authorizationRequest ? { id: task.id, waitingForApproval: task.authorizationRequest, authorizationGap: task.authorizationGap }
         : task.authorizationGap ? { id: task.id, draft: true, authorizationGap: task.authorizationGap }
@@ -793,7 +796,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     async (a) => wrap(async () => (await ops.cancelAgentAction(a.requestId))),
   );
   server.registerTool('emit_event', {
-    description: `Record a project event (wiki features/events-and-automations). Tasks waiting on a matching event trigger start runs that receive it. Re-emitting the same \`key\` starts nothing new: it is counted on that event, so a poller can report everything it sees each run, and an error can be reported each time it happens.`,
+    description: `Record a project event (Memory page features/events-and-automations). Tasks waiting on a matching event trigger start runs that receive it. Re-emitting the same \`key\` starts nothing new: it is counted on that event, so a poller can report everything it sees each run, and an error can be reported each time it happens.`,
     inputSchema: {
       projectId: z.string(),
       type: z.string().describe('Dotted words, e.g. "orders.created".'),
@@ -837,23 +840,29 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       })).optional(),
     },
   }, async ({ taskId, items, now }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items, now))));
-  server.registerTool('read_notes', {
-    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), as the main wiki has it. Returns the markdown, its revision and the task\'s pages.',
+  const readWorkingMemory = {
+    description: READ_WORKING_MEMORY_DESCRIPTION,
     inputSchema: { taskId: z.string().describe('A task id, or its number in your project.'),
-      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.') },
-  }, async ({ taskId, agent }) => wrap(async () => (await ops.taskNotes('GET', taskId, agent ? { agent } : undefined))));
-  server.registerTool('update_notes', {
-    description: 'Write a task\'s Notes, saved at once to the main wiki (no pull request; every version kept). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now; or replace them whole with content and baseRevision (the revision read; "" for none yet), refused if they changed since.',
+      agent: z.string().optional().describe(WORKING_MEMORY_AGENT_DESCRIPTION) },
+  };
+  const readWorkingMemoryHandler = async ({ taskId, agent }: { taskId: string; agent?: string }) =>
+    wrap(async () => (await ops.taskNotes('GET', taskId, agent ? { agent } : undefined)));
+  server.registerTool('read_working_memory', readWorkingMemory, readWorkingMemoryHandler);
+  const updateWorkingMemory = {
+    description: UPDATE_WORKING_MEMORY_DESCRIPTION,
     inputSchema: {
       taskId: z.string(),
       edits: z.array(z.object({ old: z.string(), new: z.string() })).optional(),
-      content: z.string().optional(),
+      content: z.string().optional().describe(WORKING_MEMORY_CONTENT_DESCRIPTION),
       baseRevision: z.string().optional(),
-      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.'),
+      agent: z.string().optional().describe(WORKING_MEMORY_AGENT_DESCRIPTION),
     },
-  }, async ({ taskId, ...body }) => wrap(async () => (await ops.taskNotes('PUT', taskId, body))));
+  };
+  const updateWorkingMemoryHandler = async ({ taskId, ...body }: { taskId: string; edits?: Array<{ old: string; new: string }>; content?: string; baseRevision?: string; agent?: string }) =>
+    wrap(async () => (await ops.taskNotes('PUT', taskId, body)));
+  server.registerTool('update_working_memory', updateWorkingMemory, updateWorkingMemoryHandler);
   server.registerTool('long_running', {
-    description: 'Switch a task to or from long-running mode: its agent then works from its Notes and the Status card, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
+    description: 'Switch a task to or from long-running mode: its agent then works from its working memory and the Status card, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
     inputSchema: { taskId: z.string(), enabled: z.boolean() },
   }, async ({ taskId, enabled }) => wrap(async () => (await ops.setLongRunning(taskId, enabled))));
   server.registerTool('remove_follow_up_trigger', {
@@ -1305,33 +1314,38 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   server.registerTool('reorder_queue', { description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).', inputSchema: { domain: z.string().optional(), taskId: z.string() } }, async (a) => wrap(async () => { await ops.reorderQueue(a.domain, a.taskId); return 'reordered'; }));
   server.registerTool('save_skill', {
-    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a wiki page instead (platform_request PUT /api/{organizations|projects}/:id/wiki/page).',
+    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a Memory page instead (platform_request PUT /api/{organizations|projects}/:id/memory/page).',
     inputSchema: { name: z.string(), content: z.string() },
   }, async (a) => wrap(async () => (await ops.saveSkill(a))));
-  server.registerTool(
-    'read_wiki',
-    {
-      description:
-        'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional(),
-        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
-    },
-    async (a) => wrap(async () => wikiToolAnswer(await ops.readWiki(a.scope, a.id, a.path, a))),
-  );
-  server.registerTool(
-    'search_wiki',
-    {
-      description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Works from any world, including cloud sandboxes. Pass task to search another task\'s version of the project wiki.',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string(),
-        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
-    },
-    async (a) => wrap(async () => wikiToolAnswer(await ops.searchWiki(a.scope, a.id, a.query, a))),
-  );
+  const readMemory = {
+    description: READ_MEMORY_DESCRIPTION,
+    inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional().describe(MEMORY_PATH_DESCRIPTION),
+      task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
+  };
+  const readMemoryHandler = async (a: { scope: 'organization' | 'project'; id: string; path?: string; task?: string; attempt?: number }) =>
+    wrap(async () => wikiToolAnswer(await ops.readWiki(a.scope, a.id, a.path, a)));
+  server.registerTool('read_memory', readMemory, readMemoryHandler);
+  const searchMemory = {
+    description: SEARCH_MEMORY_DESCRIPTION,
+    inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string(),
+      task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
+  };
+  const searchMemoryHandler = async (a: { scope: 'organization' | 'project'; id: string; query: string; task?: string; attempt?: number }) =>
+    wrap(async () => wikiToolAnswer(await ops.searchWiki(a.scope, a.id, a.query, a)));
+  server.registerTool('search_memory', searchMemory, searchMemoryHandler);
   server.registerTool(
     'propose_workflow_edit',
     { description: 'Self-hosted only: propose an edit to an external workflow repo through the reviewed merge-only PR gate. Activation requires a separate install. Built-ins change only with platform releases.', inputSchema: { projectId: z.string(), title: z.string(), repo: z.string(), branch: z.string(), target: z.string() } },
     async (a) => wrap(async () => (await ops.proposeWorkflowEdit(a)).id),
   );
+  // Memory's tools by their names from before (sessions and saved prompts that learnt them then):
+  // a client calls only what is listed, so they are listed — last, in one line each, named by no prompt.
+  const former: Record<FormerMemoryTool, [{ inputSchema: unknown }, (a: never) => Promise<CallToolResult>]> = {
+    read_wiki: [readMemory, readMemoryHandler], search_wiki: [searchMemory, searchMemoryHandler],
+    read_notes: [readWorkingMemory, readWorkingMemoryHandler], update_notes: [updateWorkingMemory, updateWorkingMemoryHandler],
+  };
+  for (const [name, [config, handler]] of Object.entries(former) as Array<[FormerMemoryTool, (typeof former)[FormerMemoryTool]]>)
+    (server.registerTool as (...args: unknown[]) => unknown)(name, { description: formerNameDescription(name), inputSchema: config.inputSchema }, handler);
   return server;
 }
 

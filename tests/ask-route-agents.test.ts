@@ -215,7 +215,7 @@ describe('questions go to the agent above the task, and an answer wakes the aske
       const [first] = said(await view(created), 'responder');
       expect(first.text).toContain(`You are task #${t.created.num}'s Responder, forked from task #${t.creator.num}'s Agent`);
       expect(first.text).toContain('Answer the question you were asked by your reply');
-      expect(first.text).toContain(`Task #${t.creator.num}'s Notes and Status card are not yours to edit here`);
+      expect(first.text).toContain(`Task #${t.creator.num}'s working memory and Status card are not yours to edit here`);
       expect(first.text).toContain('Which region?');
       // Its answer went back to the main agent, which asked nobody else.
       expect(first.to).toEqual(['agent:do']);

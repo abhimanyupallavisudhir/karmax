@@ -9,6 +9,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { JUDGE_KEY, JUDGE_TEMPLATE_ID, judgeAvatarPrompt } from '../src/domain/judge.js';
 import { AUTONOMY_KEY, autonomyAvatarPrompt } from '../src/domain/autonomous-projects.js';
+import { beforeMemoryWording } from '../src/domain/memory-tools.js';
 import { JUDGE_MIGRATION_KEY, retireJudgeRoutes } from '../src/platform/judge-migration.js';
 import { projectJudge } from '../src/platform/judge.js';
 
@@ -55,7 +56,8 @@ const AGENT = { kind: 'agent' };
 const AGENT_REVIEW = { layers: [{ kind: 'agent', maxRevisions: 3 }] };
 const forking = (taskId: string, prompt: string) => ({ kind: 'agent', resumeFrom: { taskId, role: 'do' }, prompt });
 /** The store Authorizer's prompt as it was installed until 2026-12-02. */
-const OLD_PROMPT = judgeAvatarPrompt('project').replace(
+// As stored before 2026-12-02, so in the words from before Memory was named.
+const OLD_PROMPT = beforeMemoryWording(judgeAvatarPrompt('project')).replace(
   'You decide requests for the people of this project, with its authority: its tasks\' agents ask for permissions, authorization, vault credentials and app connections, and you decide each as its owner would.',
   'You decide for the people of this project, with its authority: you answer the questions its tasks\' agents ask, review their work and decide their requests — for permissions, authorization, vault credentials, app connections — as its owner would.');
 
@@ -126,7 +128,7 @@ describe('the store Authorizer approves only: the boot migration', () => {
     // As it was before the store: no judge record, no `judge`, routes forking it in autonomous words, the old prompt.
     const avatar = autonomy.avatarTaskId;
     const { judge: _j, ...params } = (await f.store.getTask(avatar))!.params;
-    const oldAutonomyPrompt = autonomyAvatarPrompt('project').replace("you decide its agents' requests — for permissions, authorization, vault credentials, app connections —",
+    const oldAutonomyPrompt = beforeMemoryWording(autonomyAvatarPrompt('project')).replace("you decide its agents' requests — for permissions, authorization, vault credentials, app connections —",
       'you answer questions, review work and decide requests — for permissions, authorization, vault credentials —');
     await f.store.updateTaskParams(avatar, { ...params, prompt: oldAutonomyPrompt, avatar: { callableBy: ['@everyone'], roles: ['responder', 'confirm'] } });
     await f.store.kvDelete(JUDGE_KEY(lab.id));

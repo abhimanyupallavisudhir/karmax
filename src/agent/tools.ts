@@ -26,6 +26,7 @@ import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, t
 import { BRAND } from '../domain/brand.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
+import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
 import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
@@ -309,7 +310,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'save_skill',
-    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a wiki page instead (platform_request PUT /api/{organizations|projects}/:id/wiki/page).',
+    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a Memory page instead (platform_request PUT /api/{organizations|projects}/:id/memory/page).',
     parameters: {
       type: 'object',
       properties: { name: { type: 'string' }, content: { type: 'string' } },
@@ -317,15 +318,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'read_wiki',
-    description:
-      'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
+    name: 'read_memory',
+    description: READ_MEMORY_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['organization', 'project'] },
         id: { type: 'string', description: 'The organization or project id.' },
-        path: { type: 'string', description: 'Wiki-relative folder path of a section or skill; omit for the full TOC.' },
+        path: { type: 'string', description: MEMORY_PATH_DESCRIPTION },
         task: { type: 'string', description: WIKI_TASK_DESCRIPTION },
         attempt: { type: 'number', description: WIKI_ATTEMPT_DESCRIPTION },
       },
@@ -333,8 +333,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'search_wiki',
-    description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Pass task to search another task\'s version of the project wiki.',
+    name: 'search_memory',
+    description: SEARCH_MEMORY_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -748,7 +748,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
-      + '`wiki_context` inlines wiki pages as `[[proj:…]]`/`[[org:…]]` references; omit to inherit the default-labelled pages, pass [] for none. '
+      + '`memory_context` inlines Memory pages as `[[proj:…]]`/`[[org:…]]` references; omit to inherit the default-labelled pages, pass [] for none. '
       + CREATE_TASK_GRANTS,
     parameters: {
       type: 'object',
@@ -757,7 +757,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         title: { type: 'string', description: 'Optional. A title given is kept: nothing renames it. Omitted, the task is named by its prompt\'s first line (a fork with no prompt: "Fork of #3: <its title>"). Rename any task later with PATCH /api/tasks/:id/title.' },
         prompt: { type: 'string' },
         workflow: { type: 'string' },
-        wiki_context: { type: 'array', items: { type: 'string' } },
+        memory_context: { type: 'array', items: { type: 'string' } },
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
@@ -850,30 +850,30 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'read_notes',
-    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), always as the main wiki has it. Returns the markdown, its revision (what a whole rewrite names) and the task\'s pages. Defaults to your own task and your own Notes.',
+    name: 'read_working_memory',
+    description: READ_WORKING_MEMORY_DESCRIPTION,
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' },
-      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
+      agent: { type: 'string', description: WORKING_MEMORY_AGENT_DESCRIPTION },
     } },
   },
   {
-    name: 'update_notes',
-    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep in them what a fresh session would otherwise lose (at most 64000 characters): instructions, preferences and promises from people (who, when), facts to act on, the plan, open threads and why they wait.',
+    name: 'update_working_memory',
+    description: UPDATE_WORKING_MEMORY_DESCRIPTION,
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'Omit for your own task.' },
-      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
+      agent: { type: 'string', description: WORKING_MEMORY_AGENT_DESCRIPTION },
       edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
-      content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
+      content: { type: 'string', description: WORKING_MEMORY_CONTENT_DESCRIPTION },
       base_revision: { type: 'string' },
     } },
   },
   {
     name: 'long_running',
-    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the Status card, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the Status card, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes when switching on, written from everything you know now (instructions, preferences and promises from people, facts to act on, the plan, open threads and why they wait), unless you already keep them.',
+    description: LONG_RUNNING_DESCRIPTION,
     parameters: { type: 'object', properties: {
       enabled: { type: 'boolean' },
-      notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
+      working_memory: { type: 'string', description: LONG_RUNNING_WORKING_MEMORY_DESCRIPTION },
     }, required: ['enabled'] },
   },
   {
@@ -1446,7 +1446,26 @@ export const SDK_NATIVE_TOOLS = new Set(['bash', 'read_file', 'write_file']);
  *  adapter exposes. Both the Messages-API path (all of TOOL_SCHEMAS) and the Agent-SDK
  *  path (this list, minted natively for Read/Write/Bash) derive from it, so the two can
  *  never drift — the drift that hid `respond_to_sub_task` from Claude-Code agents. */
-export const PLATFORM_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((t) => !SDK_NATIVE_TOOLS.has(t.name));
+export const PLATFORM_TOOL_SCHEMAS: ToolSchema[] = [...TOOL_SCHEMAS.filter((t) => !SDK_NATIVE_TOOLS.has(t.name)), ...formerToolSchemas(TOOL_SCHEMAS)];
+
+/**
+ * The former names of Memory's tools (read_wiki, search_wiki, read_notes,
+ * update_notes), each with its tool's parameters and a one-line description,
+ * for the surfaces where a model can call only what is listed — the MCP servers
+ * and dynamic tools: listed last, so they never crowd the tools they name, and
+ * never named in a prompt. The function-call rails (TOOL_SCHEMAS) list none:
+ * their handlers answer to the former names unlisted.
+ */
+export function formerToolSchemas(listed: readonly ToolSchema[]): ToolSchema[] {
+  const byName = new Map(listed.map((tool) => [tool.name, tool]));
+  return (Object.keys(MEMORY_TOOL_ALIASES) as FormerMemoryTool[]).flatMap((former) => {
+    const current = byName.get(MEMORY_TOOL_ALIASES[former]);
+    return current ? [{ name: former, description: formerNameDescription(former), parameters: current.parameters }] : [];
+  });
+}
+
+/** Is `name` one of the former names (listed only so old sessions keep working)? */
+export const isFormerToolName = (name: string): boolean => Object.hasOwn(MEMORY_TOOL_ALIASES, name);
 
 /** Turn-local controls that must mutate the current activity result. Durable
  * platform operations are served by the gateway-backed stdio `karmax` MCP. */
@@ -1488,7 +1507,10 @@ export const WORLD_TOOL_NAMES = new Set([
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
-export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((tool) => !WORLD_TOOL_NAMES.has(tool.name));
+export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = (() => {
+  const own = TOOL_SCHEMAS.filter((tool) => !WORLD_TOOL_NAMES.has(tool.name));
+  return [...own, ...formerToolSchemas(own)];
+})();
 
 /** A file of the world to upload, relative to the agent's directory: as given, or an absolute path inside the world. */
 export function uploadPath(world: World, file: string): string {
@@ -1512,7 +1534,7 @@ export function platformToolHandlers(
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
 ): Record<string, (args: any) => Promise<string>> {
-  /** Whose Notes a read_notes/update_notes call names (absent: the caller's own). */
+  /** Whose working memory a read_working_memory/update_working_memory call names (absent: the caller's own). */
   const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
@@ -1786,12 +1808,12 @@ export function platformToolHandlers(
       return saved?.scope === 'organization' ? 'skill saved for your whole organization'
         : saved?.scope === 'project' ? 'skill saved to your task\'s project' : 'skill saved';
     },
-    async read_wiki(args) {
+    async read_memory(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki?path=${encodeURIComponent(String(args?.path ?? ''))}${wikiVersionQuery(args)}`));
     },
-    async search_wiki(args) {
+    async search_memory(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
@@ -2076,7 +2098,7 @@ export function platformToolHandlers(
       const tags = Array.isArray(args?.tags) && args.tags.length ? args.tags : undefined;
       const created: any = await platformRequest('POST', `/api/projects/${projectId}/tasks`, {
         title: args?.title, prompt: args?.prompt, workflow: args?.workflow,
-        wikiContext: args?.wiki_context, draft: args?.draft, params: args?.params,
+        wikiContext: memoryContextOf(args), draft: args?.draft, params: args?.params,
         authorization: args?.authorization, credentialGrants: args?.credential_grants, credentialPolicies: args?.credential_policies, holdForAuthorization: true,
         authorizationAudience: args?.authorization_audience, authorizationReason: args?.authorization_reason,
         ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}),
@@ -2102,14 +2124,14 @@ export function platformToolHandlers(
     async update_todo(args) {
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items, args?.now));
     },
-    async read_notes(args) {
+    async read_working_memory(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
       const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`) as { path: string; content: string;
         revision: string; exists: boolean; longRunning: boolean; pages?: Array<{ agent: string; label: string; path: string }> };
       return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)',
         ...((notes.pages?.length ?? 0) > 1 ? { pages: notes.pages!.map((page) => ({ agent: page.agent, label: page.label, path: page.path })) } : {}) });
     },
-    async update_notes(args) {
+    async update_working_memory(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
       return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
@@ -2122,15 +2144,16 @@ export function platformToolHandlers(
       if (!task) throw new Error('long_running switches your own task; this agent has none');
       const on = args?.enabled === true;
       let saved: unknown;
-      if (typeof args?.notes === 'string' && args.notes.trim()) {
+      const workingMemory = workingMemoryArg(args);
+      if (typeof workingMemory === 'string' && workingMemory.trim()) {
         const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
-        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
+        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: workingMemory, baseRevision: current.revision });
       }
       // Switched on, the answer says how the mode works: this session's
       // instructions never did (wiki features/long-running).
       const switched = await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: on } }) as { note?: string } | undefined;
-      return JSON.stringify({ longRunning: on, ...(saved ? { notes: saved } : {}),
-        note: switched?.note ?? (on ? 'Keep your Notes current.' : 'Back to one ongoing session.') });
+      return JSON.stringify({ longRunning: on, ...(saved ? { workingMemory: saved } : {}),
+        note: switched?.note ?? (on ? 'Keep your working memory current.' : 'Back to one ongoing session.') });
     },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));
@@ -2484,6 +2507,8 @@ export function platformToolHandlers(
       return `confirm decision recorded: ${action}. ${REPLY_ONCE}`;
     },
   };
+  // Their names from before (sessions and saved prompts that learnt them then): callable, never listed.
+  for (const [former, current] of Object.entries(MEMORY_TOOL_ALIASES)) handlers[former] = handlers[current]!;
   const capturedTrace = currentTiming();
   return Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name,
     async (args: any) => {

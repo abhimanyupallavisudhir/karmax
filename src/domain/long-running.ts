@@ -26,7 +26,7 @@ export const NOTES_PRUNE_CHARS = NOTES_MAX_CHARS / 2;
  *  NOTES_PRUNE_CHARS. Paid on every turn: keep it short. */
 export function notesSizeText(chars: number | undefined): string {
   if (chars === undefined || chars < NOTES_PRUNE_CHARS) return '';
-  return `Your Notes are ${Math.floor(chars / 1000)}k of ${NOTES_MAX_CHARS / 1000}k characters: drop finished threads and their detail (search_history finds them).`;
+  return `Your working memory is ${Math.floor(chars / 1000)}k of ${NOTES_MAX_CHARS / 1000}k characters: drop finished threads and their detail (search_history finds them).`;
 }
 
 /**
@@ -69,10 +69,10 @@ export function notesPageContent(args: { task: string | number; title?: string; 
   const labels = [taskLabel(args.task), ...(args.labels ?? []).filter((label) => label !== taskLabel(args.task) && label !== 'default')];
   const title = (args.title ?? '').replace(/[\r\n"]+/g, ' ').replace(/\s+/g, ' ').trim();
   const called = args.agent && args.agent !== MAIN_AGENT ? participantLabel(args.agent) : undefined;
-  return ['---', `name: "Notes${called ? ` of ${called}` : ''} — #${args.task}${title ? ` ${title.slice(0, 120)}` : ''}"`,
+  return ['---', `name: "Working memory${called ? ` of ${called}` : ''} — #${args.task}${title ? ` ${title.slice(0, 120)}` : ''}"`,
     called
-      ? `description: "${called}'s working notes on task #${args.task} (an agent called into it: its plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`
-      : `description: "Task #${args.task}'s working notes (its agent's plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`,
+      ? `description: "${called}'s working memory on task #${args.task} (an agent called into it: its plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`
+      : `description: "Task #${args.task}'s working memory (its agent's plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`,
     `labels: [${labels.join(', ')}]`, '---', '', args.body.trim(), ''].join('\n');
 }
 
@@ -289,7 +289,7 @@ export function briefingText(input: BriefingInput): string {
   const labelOf = participantLabels([key, ...conversationAgentKeys(input.messages)]);
   return [
     `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
-      + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
+      + 'Your earlier sessions are not in your context; your working memory (in your instructions) and what follows are all you have of them. '
       + 'search_history and read_history find anything older: every message, your steps and tool output.'
       + `${notesSizeText(input.notesChars) ? ` ${notesSizeText(input.notesChars)}` : ''})`,
     call && !recent.includes(call) ? `## How you were called into this task\n${quote(call, CALL_MESSAGE_CHARS, labelOf)}` : '',
@@ -302,8 +302,8 @@ export function briefingText(input: BriefingInput): string {
 /** What a fresh session of agent `agent` sees (the guide and the upkeep step say it). */
 function freshSees(agent?: string): string {
   return agent && agent !== MAIN_AGENT
-    ? 'your role and task prompt, how you were called, your Notes, the Status card, the last few exchanges addressed to you or from you and the new messages'
-    : 'your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages';
+    ? 'your role and task prompt, how you were called, your working memory, the Status card, the last few exchanges addressed to you or from you and the new messages'
+    : 'your role and task prompt, your working memory, the Status card, the last few exchanges with people and the new messages';
 }
 
 /** The one short step an old session gets before it is replaced. An agent
@@ -313,8 +313,8 @@ export function upkeepText(reason: RenewalReason, notesEmpty: boolean, agent?: s
   return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that sees only `
     + `${freshSees(agent)}. `
     + (notesEmpty
-      ? 'You have no Notes yet: write them now with update_notes, as Long-running mode in your instructions says. If you keep such a plan elsewhere (a wiki page), move its content here. '
-      : 'Bring your Notes up to date now with update_notes, as Long-running mode in your instructions says; drop what is finished. ')
+      ? 'Your working memory is empty: write it now with update_working_memory, as Long-running mode in your instructions says. If you keep such a plan elsewhere (a Memory page), move its content into your working memory. '
+      : 'Bring your working memory up to date now with update_working_memory, as Long-running mode in your instructions says; drop what is finished. ')
     + (called ? '' : 'Bring the Status card up to date with update_status. ')
     + 'Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
 }
@@ -335,15 +335,15 @@ export function meterText(contextTokens: number | undefined, costUsd: number | u
 function guideText(own?: OwnNotes): string {
   const called = !!own && own.agent !== MAIN_AGENT;
   const memory = called
-    ? `your Notes (update_notes; your own page, ${own!.path}: the main agent's and other agents' Notes are theirs, read_notes(agent) reads them) and the Status card (the main agent keeps it)`
-    : 'your Notes (update_notes) and the Status card';
-  return `Long-running mode: your memory is ${memory}, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only ${freshSees(own?.agent)}. All else is gone from its context: search_history and read_history find it only if you know to look.
-So before ending every turn that changed anything, put in your Notes what would otherwise be lost:
+    ? `your working memory (update_working_memory; your own page, ${own!.path}: the main agent's and other agents' working memory are theirs, read_working_memory(agent) reads them) and the Status card (the main agent keeps it)`
+    : 'your working memory (update_working_memory) and the Status card';
+  return `Long-running mode: what you remember lives in ${memory}, not in this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only ${freshSees(own?.agent)}. All else is gone from its context: search_history and read_history find it only if you know to look.
+So before ending every turn that changed anything, put in your working memory what would otherwise be lost:
 - standing instructions and preferences people gave in conversation (who, when);
 - promises you made to people${called ? ' and to the agent that called you' : ''};
 - facts you need to act: ids, accounts, paths, how to check things;
 - the plan, each open thread with its task and why it waits, decisions (who, when), how-tos.
-Leave out finished work's detail and what the repo, the wiki or the Status card holds. Notes are a lean working memory (at most 64k characters), not a transcript or a report.`;
+Leave out finished work's detail and what the repo, Memory or the Status card holds. Keep your working memory lean (at most 64k characters): it is not a transcript or a report.`;
 }
 
 /** Whose Notes an agent keeps: an agent called in (`agent-N`) names its own page. */
@@ -357,7 +357,7 @@ export const longRunningGuide = (own?: OwnNotes): string => `\n\n${guideText(own
 
 /** Said once to an agent whose Notes are empty while its context holds the
  *  work: a session switched to the mode, or a fork's inherited conversation. */
-export const WRITE_NOTES_NOW = 'You have no Notes yet: write them now from everything in this conversation.';
+export const WRITE_NOTES_NOW = 'Your working memory is empty: write it now from everything in this conversation.';
 
 /** What a session that began outside long-running mode is told once, when it
  *  is switched on (its system prompt may never say: a Codex thread keeps the
@@ -371,4 +371,4 @@ export function longRunningSwitchedText(notesEmpty: boolean, own?: OwnNotes): st
 /** The instruction every other Do agent gets: when to switch. */
 export const LONG_RUNNING_HINT = `
 
-Long-running work: when this task's work spans days or many turns, or your context has been compacted, switch it to long-running mode with long_running(enabled: true, notes): you then work from Notes you keep (your plan, open threads, decisions, how-tos) and fresh sessions instead of one ever-growing one.`;
+Long-running work: when this task's work spans days or many turns, or your context has been compacted, switch it to long-running mode with long_running(enabled: true, working_memory): you then work from a working memory you keep (your plan, open threads, decisions, how-tos) and fresh sessions instead of one ever-growing one.`;

@@ -1517,10 +1517,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           coherent: false,
           target,
           checkout: authority,
-          detail: `GitHub merged the project-wiki pull request, but ${BRAND} could not reconcile concurrent canonical and task edits: ${error instanceof Error ? error.message : String(error)}`,
+          detail: `GitHub merged the project Memory pull request, but ${BRAND} could not reconcile concurrent canonical and task edits: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
-      return finish(result, 'the reconciled project wiki');
+      return finish(result, 'the reconciled project Memory');
     }
 
     const fetched = await hostGitWithRepositoryCredential(repository, authority, [
@@ -2483,7 +2483,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const repoRoot = repo.root.replace(/\\/g, '/').replace(/\/+$/, '');
     const prefix = path.posix.relative(worldRoot, repoRoot);
     if (prefix.startsWith('..') || path.posix.isAbsolute(prefix))
-      throw new Error('project wiki is outside the task world');
+      throw new Error('project Memory is outside the task world');
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-wiki-prompt-'));
     try {
@@ -2492,9 +2492,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         "set -o pipefail; find . -type d '(' -name .git -o -name node_modules ')' -prune -o -type f '(' -name SKILL.md -o -name MEMORY.md ')' -print0 | head -c 2097153"],
         { cwd: repo.root, timeoutMs: 30_000 });
       if (listed.code !== 0 || Buffer.byteLength(listed.stdout) > 2 * 1024 * 1024)
-        throw new Error('project wiki listing failed or exceeded its limit');
+        throw new Error('listing project Memory failed or exceeded its limit');
       const files = listed.stdout.split('\0').filter(Boolean);
-      if (files.length > 2000) throw new Error('project wiki contains too many pages');
+      if (files.length > 2000) throw new Error('project Memory has too many pages');
       for (const listedFile of files) {
         const file = path.posix.join(prefix, listedFile.replace(/^\.\//, ''));
         if (prefix && file !== prefix && !file.startsWith(`${prefix}/`)) continue;
@@ -2502,7 +2502,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!rel || rel === '.git' || rel.startsWith('.git/')) continue;
         const target = path.resolve(root, rel);
         if (target !== root && !target.startsWith(`${root}${path.sep}`))
-          throw new Error('invalid file path in project wiki checkout');
+          throw new Error('invalid file path in the project Memory checkout');
         snapshotFiles.set(file, target);
       }
       await mapBatches([...snapshotFiles], async ([file, target]) => {
@@ -3084,7 +3084,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const ensured = await timed('world.wiki-remote', () => ensureProjectWikiRemote({ store, githubApp: deps.githubApp }, project, wikiRoot));
         wikiRepository = ensured.repository;
         if (!(await projectWikiRemoteReady(wikiRoot, wikiRepository)))
-          throw new Error(`the project wiki has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
+          throw new Error(`the project's Memory has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
       }
       // The wiki is checked out beside source work only (see above).
       const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
@@ -4922,10 +4922,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (note) notes.push(note);
         }
         const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId, notesOwner)).catch(() => undefined) : undefined;
-        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId, notesOwner)); }
+        if (edited) { notes.push(`${edited} edited your working memory since you last read it (read_working_memory shows it).`); await store.kvDelete(notesNoticeKey(args.taskId, notesOwner)); }
         // A session compacted outside long-running mode: suggest it, once.
         if (args.role === 'do' && !longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
-          notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, notes: your plan, open threads, decisions, how-tos).');
+          notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, working_memory: your plan, open threads, decisions, how-tos).');
           await store.kvSet(`long-running-suggested:${args.taskId}`, String(Date.now()));
         }
         if (notes.length) {
@@ -5605,7 +5605,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (renewalKey) await store.kvSet(renewalKey, String(turnStartedAt)).catch(() => undefined);
             (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
               title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
+              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's working memory, the Status card, the last exchanges word for word and the new messages${
                 previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
               role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
               ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));

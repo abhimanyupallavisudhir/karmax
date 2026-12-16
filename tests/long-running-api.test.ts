@@ -72,7 +72,7 @@ describe('a task\'s Notes', () => {
     expect(saved).toMatchObject({ path: `tasks/${f.num}/notes`, chars: 16, revision: expect.any(String) });
     const page = readWikiPage(f.canonical, `tasks/${f.num}/notes`)!;
     expect(page.kind).toBe('memory');
-    expect(parseFrontmatter(page.content)).toMatchObject({ labels: [`task-${f.num}`], name: `Notes — #${f.num} Run the firm` });
+    expect(parseFrontmatter(page.content)).toMatchObject({ labels: [`task-${f.num}`], name: `Working memory — #${f.num} Run the firm` });
     // Not on the task's branch: Notes need no pull request.
     expect(readWikiPage(f.checkout, `tasks/${f.num}/notes`)).toBeUndefined();
     // The same task's ordinary wiki writes still go to its own checkout.
@@ -97,7 +97,7 @@ describe('a task\'s Notes', () => {
     // Its edit applies to the Notes as they are now.
     await f.api.saveTaskNotes(f.agentToken, f.task.id, { edits: [{ old: 'C', new: 'C done' }] });
     expect((await f.api.taskNotes(owner, f.task.id)).content).toBe('A\nB (Ann: decided)\nC done');
-    await expect(f.api.saveTaskNotes(f.agentToken, f.task.id, { edits: [{ old: 'missing', new: '' }] })).rejects.toThrow(/Not found in the Notes/);
+    await expect(f.api.saveTaskNotes(f.agentToken, f.task.id, { edits: [{ old: 'missing', new: '' }] })).rejects.toThrow(/Not found in the working memory/);
     await expect(f.api.saveTaskNotes(f.agentToken, f.task.id, { content: 'x'.repeat(64_001), baseRevision: (await f.api.taskNotes(owner, f.task.id)).revision }))
       .rejects.toThrow(/at most 64000 characters/);
     // The agent hears that a person edited them; its own writes say nothing.
@@ -128,20 +128,20 @@ describe('a task\'s Notes', () => {
     } } as any;
     const tools = platformToolHandlers({ handle: { id: f.task.id } } as any, ctx);
     const switched = JSON.parse(await tools.long_running!({ enabled: true, notes: '# Plan\n- one' }));
-    expect(switched).toMatchObject({ longRunning: true, notes: { path: `tasks/${f.num}/notes` } });
+    expect(switched).toMatchObject({ longRunning: true, workingMemory: { path: `tasks/${f.num}/notes` } });
     // This session's instructions never said how the mode works: the answer does, in full.
     expect(switched.note).toBe(longRunningSwitchedText(false));
     expect(switched.note).toContain(LONG_RUNNING_GUIDE.trim());
     await tools.update_notes!({ edits: [{ old: '- one', new: '- one\n- two' }] });
     expect(JSON.parse(await tools.read_notes!({}))).toMatchObject({ content: '# Plan\n- one\n- two', longRunning: true });
-    for (const name of ['read_notes', 'update_notes', 'long_running']) {
+    for (const name of ['read_working_memory', 'update_working_memory', 'long_running']) {
       expect(TOOL_SCHEMAS.some((tool) => tool.name === name)).toBe(true);
       expect(REMOTE_MCP_TOOLS).toContain(name);
     }
     // The MCP surface reaches the same service.
     const ops = apiOps(f.api, () => f.agentToken);
     expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '# Plan\n- one\n- two' });
-    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/agent-notes');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/working-memory');
   });
   it('an agent that switches itself on reads the guide in the answer (to write Notes when it has none); its next turn is not told again', async () => {
     const f = await fixture();
@@ -224,7 +224,7 @@ describe('agents called in with @ keep their own Notes (wiki features/long-runni
     await f.api.saveTaskNotes(agent1, f.task.id, { content: '- Ann: never touch prod', baseRevision: '' });
     await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '- main plan', baseRevision: '' });
     const page = readWikiPage(f.canonical, `tasks/${f.num}/notes-agent-1`)!;
-    expect(parseFrontmatter(page.content)).toMatchObject({ labels: [`task-${f.num}`], name: `Notes of Agent 1 — #${f.num} Run the firm` });
+    expect(parseFrontmatter(page.content)).toMatchObject({ labels: [`task-${f.num}`], name: `Working memory of Agent 1 — #${f.num} Run the firm` });
     // Neither write touched the other's page (no shared revision to contend on).
     expect((await f.api.taskNotes(agent1, f.task.id)).content).toBe('- Ann: never touch prod');
     expect((await f.api.taskNotes(f.agentToken, f.task.id)).content).toBe('- main plan');
@@ -233,7 +233,7 @@ describe('agents called in with @ keep their own Notes (wiki features/long-runni
     expect((await f.api.taskNotes(owner, f.task.id, { agent: 'agent-1' })).content).toBe('- Ann: never touch prod');
     expect((await f.api.taskNotes(agent1, f.task.id, { agent: 'do' })).content).toBe('- main plan');
     expect((await f.api.taskNotes(owner, f.task.id)).pages.map((listed) => listed.agent)).toEqual(['do', 'agent-1']);
-    await expect(f.api.taskNotes(owner, f.task.id, { agent: 'responder' })).rejects.toThrow(/keeps no Notes/);
+    await expect(f.api.taskNotes(owner, f.task.id, { agent: 'responder' })).rejects.toThrow(/keeps no working memory/);
     // Its own writes are not news to it; anyone else's are, said by who wrote them.
     expect(await f.store.kvGet(notesNoticeKey(f.task.id, 'agent-1'))).toBeUndefined();
     expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBeUndefined();
@@ -271,7 +271,7 @@ describe('agents called in with @ keep their own Notes (wiki features/long-runni
     expect(JSON.parse(await tools.read_notes!({}))).toMatchObject({ path: `tasks/${f.num}/notes-agent-1`, content: '- mine',
       pages: [{ agent: 'do' }, { agent: 'agent-1' }] });
     expect(JSON.parse(await tools.read_notes!({ agent: 'do' }))).toMatchObject({ path: `tasks/${f.num}/notes`, content: '- theirs' });
-    expect(TOOL_SCHEMAS.find((tool) => tool.name === 'read_notes')?.parameters).toMatchObject({ properties: { agent: { type: 'string' } } });
+    expect(TOOL_SCHEMAS.find((tool) => tool.name === 'read_working_memory')?.parameters).toMatchObject({ properties: { agent: { type: 'string' } } });
     // The MCP surface too.
     const ops = apiOps(f.api, () => agent1);
     expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '- mine' });
@@ -330,7 +330,7 @@ describe('what agents are told', () => {
     expect(assemblePrompt({ ...base, role: 'agent' })).not.toMatch(/Long-running mode:|Long-running work:/);
     expect(assemblePrompt({ ...base, role: 'responder', longRunning: true })).not.toMatch(/Long-running mode:/);
   });
-  it('a CEO keeps its plan in its Notes', () => {
-    expect(coordinatorRolePrompt('organization')).toContain('in your Notes (update_notes');
+  it('a CEO keeps its plan in its working memory', () => {
+    expect(coordinatorRolePrompt('organization')).toContain('in your working memory (update_working_memory');
   });
 });

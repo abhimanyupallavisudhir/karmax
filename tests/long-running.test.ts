@@ -107,8 +107,8 @@ describe('what a fresh session is handed', () => {
         + '- [work: blocked] Sign the release — waits on the Apple ID (id d)\n2 done (update_status with no items lists them).');
   });
   it('asks the old session to write its Notes first, and says what the meter is', () => {
-    expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes, as Long-running mode in your instructions says\. .*\(a wiki page\), move its content here/);
-    expect(upkeepText('idle', false)).toMatch(/Bring your Notes up to date now/);
+    expect(upkeepText('size', true)).toMatch(/working memory is empty: write it now with update_working_memory, as Long-running mode in your instructions says\. .*\(a Memory page\), move its content into your working memory/);
+    expect(upkeepText('idle', false)).toMatch(/Bring your working memory up to date now/);
     expect(meterText(85_400, 12.345)).toBe('Context: this session holds about 85k tokens (a fresh session starts past 120k); this task has used about $12 of model tokens so far.');
     expect(meterText(undefined, undefined)).toBe('');
   });
@@ -116,15 +116,15 @@ describe('what a fresh session is handed', () => {
     // ceo #2 (#1231): 33.5k → 42.5k characters in a day, two thirds of its
     // open threads finished, and never asked to prune.
     expect(NOTES_PRUNE_CHARS).toBe(32_000);
-    expect(notesSizeText(42_500)).toBe('Your Notes are 42k of 64k characters: drop finished threads and their detail (search_history finds them).');
-    expect(notesSizeText(NOTES_PRUNE_CHARS)).toMatch(/^Your Notes are 32k of 64k/);
+    expect(notesSizeText(42_500)).toBe('Your working memory is 42k of 64k characters: drop finished threads and their detail (search_history finds them).');
+    expect(notesSizeText(NOTES_PRUNE_CHARS)).toMatch(/^Your working memory is 32k of 64k/);
     expect(notesSizeText(NOTES_PRUNE_CHARS - 1)).toBe('');
     expect(notesSizeText(undefined)).toBe('');
     // A fresh session hears it in its briefing's first paragraph.
     const brief = (notesChars?: number) => briefingText({ messages: [], boundary: 0, number: 2, reason: 'size', ...(notesChars !== undefined ? { notesChars } : {}) });
-    expect(brief(42_500).split('\n')[0]).toMatch(/tool output\. Your Notes are 42k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)$/);
-    expect(brief(10_000)).not.toContain('Your Notes are');
-    expect(brief()).not.toContain('Your Notes are');
+    expect(brief(42_500).split('\n')[0]).toMatch(/tool output\. Your working memory is 42k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)$/);
+    expect(brief(10_000)).not.toContain('Your working memory is');
+    expect(brief()).not.toContain('Your working memory is');
   });
 });
 
@@ -175,7 +175,7 @@ describe('the turn\'s plan and meter', () => {
     await recordMeter(s, { taskId: 't', speaker: 'do', session: 's1', context: { tokens: 130_000 }, turnStartedAt: started, now: Date.now() });
     const args = { taskId: 't', speaker: 'do', params: { coordinator: { wakeHours: 24 } }, messages: conversation, session: 's1', deliveredMessages: 2, now: Date.now() };
     const first = await planLongRunningTurn(s, { ...args, notesEmpty: true });
-    expect(first).toMatchObject({ reason: 'size', boundary: 2, number: 2, upkeep: expect.stringMatching(/no Notes yet/) });
+    expect(first).toMatchObject({ reason: 'size', boundary: 2, number: 2, upkeep: expect.stringMatching(/working memory is empty/) });
     await s.kvSet(notesWrittenKey('t'), String(started + 1));
     expect((await planLongRunningTurn(s, { ...args, notesEmpty: false }))?.upkeep).toBeUndefined();
     // The meter then counts a new session.
@@ -216,7 +216,7 @@ describe('Notes as a wiki page', () => {
     const content = notesPageContent({ task: 1219, title: 'Long "running" mode', body: '# Plan\n- ship', labels: ['task-1219', 'default', 'design'] });
     const fm = parseFrontmatter(content);
     expect(fm.labels).toEqual(['task-1219', 'design']);
-    expect(fm.name).toBe('Notes — #1219 Long running mode');
+    expect(fm.name).toBe('Working memory — #1219 Long running mode');
     expect(pageBodyOf(content)).toBe('# Plan\n- ship');
   });
   it('a write naming a revision replaces only that version', () => {
@@ -238,7 +238,7 @@ describe('Notes as a wiki page', () => {
     const toc = renderWikiToc(listWiki(root), { scope: 'project', id: 'p1' });
     expect(toc).toContain('[Deploy](guides/deploy)');
     expect(toc).toContain('- tasks/ — 3 pages of individual tasks');
-    expect(toc).toContain('read_wiki(scope: "project", id: "p1", path: "tasks")');
+    expect(toc).toContain('read_memory(scope: "project", id: "p1", path: "tasks")');
     expect(toc).not.toContain('tasks/1/notes');
     expect(toc).not.toContain('Notes — #');
   });
@@ -262,12 +262,12 @@ describe('what the guide says (paid on every turn of every long-running task)', 
   it('says what a fresh session sees, that any turn may be the last, and what Notes keep and leave out', () => {
     const guide = LONG_RUNNING_GUIDE;
     expect(guide).toMatch(/with no warning when it is lost/);
-    expect(guide).toMatch(/sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages/);
+    expect(guide).toMatch(/sees only your role and task prompt, your working memory, the Status card, the last few exchanges with people and the new messages/);
     expect(guide).toMatch(/search_history and read_history find it only if you know to look/);
     expect(guide).toMatch(/before ending every turn that changed anything/);
     for (const kept of ['standing instructions and preferences people gave in conversation (who, when)', 'promises you made to people',
       'ids, accounts, paths, how to check things', 'why it waits']) expect(guide).toContain(kept);
-    expect(guide).toMatch(/Leave out finished work's detail and what the repo, the wiki or the Status card holds/);
+    expect(guide).toMatch(/Leave out finished work's detail and what the repo, Memory or the Status card holds/);
     expect(guide).toMatch(/at most 64k characters/);
     // Short: it is in the system prompt of every turn.
     expect(guide.length).toBeLessThan(1_400);
@@ -325,7 +325,7 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     expect([keepsNotes('do'), keepsNotes('agent'), keepsNotes('responder'), keepsNotes('confirm')]).toEqual([true, true, false, false]);
     // Its page names whose it is.
     const page = notesPageContent({ task: 7, title: 'Ship', body: 'plan', agent: 'agent-2' });
-    expect(parseFrontmatter(page).name).toBe('Notes of Agent 2 — #7 Ship');
+    expect(parseFrontmatter(page).name).toBe('Working memory of Agent 2 — #7 Ship');
     expect(parseFrontmatter(page).labels).toEqual(['task-7']);
   });
 
@@ -340,9 +340,9 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     expect(longRunningGuide({ agent: 'do', path: 'tasks/7/notes' })).toBe(LONG_RUNNING_GUIDE);
     const guide = longRunningGuide({ agent: 'agent-1', path: 'tasks/7/notes-agent-1' });
     expect(guide).toContain('your own page, tasks/7/notes-agent-1');
-    expect(guide).toMatch(/read_notes\(agent\) reads them/);
+    expect(guide).toMatch(/read_working_memory\(agent\) reads them/);
     expect(guide).toMatch(/Status card \(the main agent keeps it\)/);
-    expect(guide).toContain('sees only your role and task prompt, how you were called, your Notes, the Status card, the last few exchanges addressed to you or from you and the new messages');
+    expect(guide).toContain('sees only your role and task prompt, how you were called, your working memory, the Status card, the last few exchanges addressed to you or from you and the new messages');
     expect(guide).toContain('promises you made to people and to the agent that called you');
     // About +40 tokens over the main agent's.
     expect(guide.length - LONG_RUNNING_GUIDE.length).toBeLessThan(300);
@@ -357,7 +357,7 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     expect(upkeepText('size', false)).toMatch(/update_status/);
     const called = upkeepText('size', false, 'agent-1');
     expect(called).not.toMatch(/update_status|Status card up to date/);
-    expect(called).toMatch(/update_notes/);
+    expect(called).toMatch(/update_working_memory/);
     expect(called).toContain('how you were called');
   });
 
@@ -422,7 +422,7 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     const started = Date.now() - 5_000;
     await recordMeter(s, { taskId: 't', speaker: 'agent-1', session: 'x1', context: { tokens: 130_000 }, turnStartedAt: started, now: Date.now() });
     const renew = await plan(s, { session: 'x1', deliveredMessages: 3, notesEmpty: true });
-    expect(renew).toMatchObject({ reason: 'size', boundary: 3, number: 2, upkeep: expect.stringMatching(/no Notes yet/) });
+    expect(renew).toMatchObject({ reason: 'size', boundary: 3, number: 2, upkeep: expect.stringMatching(/working memory is empty/) });
     expect(renew?.upkeep).not.toMatch(/update_status/);
     // The main agent's Notes written: not its own.
     await s.kvSet(notesWrittenKey('t'), String(started + 1));

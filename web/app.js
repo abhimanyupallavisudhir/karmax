@@ -711,12 +711,42 @@ function orgBase(org = currentOrg()) { return org ? `/${orgSlug(org)}` : ''; }
  *  the rail highlights the project, the main pane shows its tab bar). One list
  *  so they never drift apart again. */
 const PROJECT_SCOPED_TABS = ['tasks', 'queue', 'activity', 'files', 'wiki', 'settings'];
+// A project tab's address segment: the Memory tab (key `wiki`) is at …/memory, and …/wiki still reads as it.
+const projectTabOf = (segment) => segment === MEMORY_SEGMENT ? 'wiki' : PROJECT_SCOPED_TABS.includes(segment) ? segment : 'tasks';
+const projectTabSegment = (tab) => tab === 'wiki' ? MEMORY_SEGMENT : tab;
 const PROJECT_TAB_COMMANDS = { tasks: 'nav.tasks', queue: 'nav.queue', files: 'nav.files', wiki: 'nav.wiki', settings: 'nav.settings' };
 // The query a task list opens with: what needs the signed-in person (a public
 // view, read by no one in particular, opens on every active task: applyRoute).
 const DEFAULT_LIST_QUERY = 'for:me -is:archived';
 // Second-segment words that name an organization-level view rather than a project.
-const ORG_VIEWS = { insights: 'insights', settings: 'organization', inbox: 'inbox', wiki: 'orgwiki', files: 'orgfiles' };
+const ORG_VIEWS = { insights: 'insights', settings: 'organization', inbox: 'inbox', memory: 'orgwiki', wiki: 'orgwiki', files: 'orgfiles' };
+// Memory is the page the console once called the wiki: its tab key stays `wiki`
+// (`orgwiki`), its address says `memory`, and an old `/wiki` address is read as it
+// and rewritten in place (query and #entry kept), so every link posted before opens.
+const MEMORY_SEGMENT = 'memory';
+const FORMER_MEMORY_SEGMENT = 'wiki';
+// A project named "Memory" (made before the word was reserved) keeps /<org>/memory;
+// its organization's Memory then stays at /<org>/wiki.
+function orgMemorySegment(org) {
+  return org && (S.projects || []).some((p) => p.organizationId === org.id && projectSlug(p) === MEMORY_SEGMENT) ? FORMER_MEMORY_SEGMENT : MEMORY_SEGMENT;
+}
+function orgView(orgSlug, segment) {
+  if (segment === MEMORY_SEGMENT && orgMemorySegment(organizationBySlug(orgSlug)) !== MEMORY_SEGMENT) return null;
+  return ORG_VIEWS[segment] || null;
+}
+/** The address an old `/wiki` one now has ('' when it is not one): only the tab's own segment changes. */
+function memoryAddress(url) {
+  const text = String(url);
+  const pathname = text.match(/^[^?#]*/)[0];
+  const seg = pathname.split('/');
+  // ['', org, 'wiki', …] the organization's; ['', org, project, 'wiki', …] a project's; ['', 'projects', name, 'wiki'] a pre-organization one.
+  const at = seg[1] === 'projects' ? (seg[3] === FORMER_MEMORY_SEGMENT ? 3 : -1)
+    : seg[2] === FORMER_MEMORY_SEGMENT ? (orgMemorySegment(organizationBySlug(seg[1])) === MEMORY_SEGMENT ? 2 : -1)
+      : seg[3] === FORMER_MEMORY_SEGMENT && seg[2] && !ORG_VIEWS[seg[2]] ? 3 : -1;
+  if (at < 0) return '';
+  seg[at] = MEMORY_SEGMENT;
+  return `${seg.join('/')}${text.slice(pathname.length)}`;
+}
 
 // Parse an in-app URL — a path, optionally with its `?…` query string — into the
 // page it names. The tasks list's whole search state (free text, filters, group,
@@ -745,7 +775,7 @@ function parseRoute(url) {
   // The bell's page: what waits on you in every organization, so above them all.
   if (seg[0] === 'inbox') return { name: 'global', tab: 'inbox', q, ...(seg[1] ? { legacy: true } : {}) };
   if (seg[0] === 'projects' && seg[1]) {
-    const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
+    const tab = projectTabOf(seg[2]);
     const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
     const taskTab = taskKey ? taskTabOf(seg[4]) : null;
     const attempt = taskKey && attemptFromQuery(query);
@@ -765,8 +795,8 @@ function parseRoute(url) {
   // The organization's Files: a folder per project (/<org>/files/<project>/<path>), in a view as a project's.
   if (ORG_VIEWS[seg[1]] === 'orgfiles') return { name: 'global', org, tab: 'orgfiles',
     filesPath: rawSegments.slice(2).map((part) => decodeRoutePart(part, true)).join('/'), filesView: filesViewFromQuery(query) };
-  if (ORG_VIEWS[seg[1]]) return { name: 'global', org, tab: ORG_VIEWS[seg[1]] };
-  const tab = PROJECT_SCOPED_TABS.includes(seg[2]) ? seg[2] : 'tasks';
+  if (orgView(org, seg[1])) return { name: 'global', org, tab: orgView(org, seg[1]) };
+  const tab = projectTabOf(seg[2]);
   const taskKey = seg[2] === 'tasks' && seg[3] ? seg[3] : null;
   const taskTab = taskKey ? taskTabOf(seg[4]) : null;
   const attempt = taskKey && attemptFromQuery(query);
@@ -851,7 +881,7 @@ function projectBase(pid) {
 function projectRoute(pid, tab = 'tasks', q = pid === S.searchScope ? S.search : DEFAULT_LIST_QUERY) {
   const base = projectBase(pid);
   if (!base) return globalRoute('insights');
-  if (tab !== 'tasks') return `${base}/${tab}`;
+  if (tab !== 'tasks') return `${base}/${projectTabSegment(tab)}`;
   return listRoute(base, q);
 }
 
@@ -878,7 +908,7 @@ function encodeQuery(q) {
 // An organization-level route (insights / settings / inbox) under the current
 // (or a given) org's slug. Internal tab key 'organization' → URL segment 'settings'.
 function globalRoute(tab, org = currentOrg()) {
-  const seg = tab === 'organization' ? 'settings' : tab === 'orgwiki' ? 'wiki' : tab === 'orgfiles' ? 'files' : tab;
+  const seg = tab === 'organization' ? 'settings' : tab === 'orgwiki' ? orgMemorySegment(org) : tab === 'orgfiles' ? 'files' : tab;
   return `${orgBase(org)}/${seg}`;
 }
 
@@ -979,6 +1009,9 @@ async function applyRoute() {
   dropStaleAutoTip();
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
+  // An address from before Memory was named (/…/wiki): the same page, its query and #entry kept.
+  const memory = memoryAddress(`${location.pathname}${location.search}${location.hash}`);
+  if (memory) return go(memory, { replace: true });
   const r = parseRoute(currentPath());
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
@@ -2692,7 +2725,7 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
   if (f.type === 'authorizer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${authorizerFieldHtml(f, own, inherited)}</div>`;
   if (f.type === 'text') {
     // The prompt field also carries durable uploads and wiki context.
-    const placeholder = withChips ? 'Describe the task (drop files here, type [[ to add wiki context)' : (f.placeholder || '');
+    const placeholder = withChips ? 'Describe the task (drop files here, type [[ to add Memory context)' : (f.placeholder || '');
     const ta = `<textarea ${attrs} rows="4" placeholder="${esc(placeholder)}">${esc(v)}</textarea>`;
     // For the prompt field, pasted images render inside the box (below the text),
     // growing it as needed — rather than in a separate "Images" section.
@@ -2701,8 +2734,8 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
       // with the default [[proj:tag:default]] / [[org:tag:default]]), so the user
       // sees (and can remove) what's inlined by default; [[ adds more.
       return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
-        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.',
-        after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div>` })}</div>`;
+        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a Memory page.',
+        after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Memory pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add Memory context" placeholder="type [[ to attach a Memory page, label, or folder"></textarea></div>` })}</div>`;
     return `<div class="form-row" data-row="${esc(f.name)}">${label}${ta}</div>`;
   }
   if (f.type === 'boolean')
@@ -3378,7 +3411,7 @@ function forkPointHtml(fork, provider) {
     ...(point.skipped ? [`Starts at the end of a turn: ${point.skipped} earlier message${point.skipped === 1 ? '' : 's'} left out`] : []),
     ...(files && !files.exact ? [`Files are from ${files.at ? new Date(files.at).toLocaleString() : 'when this starts'}, after this message`] : []),
     // An attempt's Notes are its task's, one page all its attempts share: never as they stood then.
-    ...(fork.sharedNotes ? ['Notes are the task’s current ones'] : []),
+    ...(fork.sharedNotes ? ['Working memory is the task’s current one'] : []),
     ...(point.provider && provider && point.provider !== provider
       ? ['A different agent starts from a converted copy of the conversation, not the session itself'] : []),
   ];
@@ -5507,7 +5540,7 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
 // chosen with Attach files, as chips (a preview, progress while uploading, ✕);
 // the mic; Enter is a new line and ⌘/Ctrl+Enter sends. One markup and one
 // wiring, so the three cannot drift apart again.
-const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a wiki page.';
+const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a Memory page.';
 // `field`: its textarea's HTML; `id`: ids for the chips and file input (`<id>-chips`,
 // `<id>-files`); `mic`: the dictation key; `buttons`: the end of its bottom row
 // (Send); `inner`: between the text and the chips; `after`: below the bottom row.
@@ -5888,7 +5921,7 @@ const CAPABILITY_ACTIONS = [
   [/^task:create$/, 'start tasks here'], [/^task:(?:write|\*)$/, 'change tasks here'], [/^task:read$/, 'see these tasks'],
   [/^review:/, 'approve work here'], [/^(?:confirm|resolve)-decision$/, 'answer this'], [/^merge-into:/, 'land changes on this branch'],
   [/^project:create$/, 'create projects'], [/^project:(?:edit|write|delete)$/, 'change this project'], [/^project:read$/, 'open this project'],
-  [/^repository:/, 'change this project’s repositories'], [/^skill:/, 'edit the wiki'], [/^organization:wiki/, 'edit the organization wiki'],
+  [/^repository:/, 'change this project’s repositories'], [/^skill:/, 'edit Memory'], [/^organization:wiki/, 'edit the organization’s Memory'],
   [/^organization:/, 'change this organization'], [/^(?:member|team|people)/, 'manage people'], [/^payment:/, 'manage payments'],
   [/^credential:/, 'use these passwords and keys'], [/^vault:/, 'use these passwords and keys'], [/^installation:/, 'change installation settings'],
 ];
@@ -6460,7 +6493,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/wiki(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|wiki(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -6563,7 +6596,7 @@ function renderPublicRail() {
   rail.innerHTML = `<a class="rail-row public-rail-org" data-spa href="/${esc(encodeURIComponent(view.slug))}"${here(S.tab === 'home')}>${esc(view.name)}</a>
     <nav class="public-rail-projects" aria-label="Projects">${view.projects.map((project) =>
       `<a class="rail-row" data-spa data-project="${esc(project.id)}" href="${esc(projectRoute(project.id))}"${here(project.id === S.projectId && PROJECT_SCOPED_TABS.includes(S.tab))}>${ICON.project}<span>${esc(project.name)}</span></a>`).join('')}</nav>
-    ${view.wiki ? `<a class="rail-row" data-spa href="${esc(globalRoute('orgwiki'))}"${here(S.tab === 'orgwiki')}>${ICON.wiki || ''}<span>Wiki</span></a>` : ''}`;
+    ${view.wiki ? `<a class="rail-row" data-spa href="${esc(globalRoute('orgwiki'))}"${here(S.tab === 'orgwiki')}>${ICON.wiki || ''}<span>Memory</span></a>` : ''}`;
 }
 
 /** A public organization's page: its name and its public projects. */
@@ -6572,7 +6605,7 @@ function publicHomeView() {
   return `<div class="public-home"><h1>${esc(view.name)}</h1>
     ${view.projects.length ? `<ul class="public-projects">${view.projects.map((project) =>
       `<li><a class="public-project" data-spa href="${esc(projectRoute(project.id))}">${esc(project.name)}</a></li>`).join('')}</ul>` : ''}
-    ${view.wiki ? `<a class="public-project" data-spa href="${esc(globalRoute('orgwiki'))}">Wiki</a>` : ''}</div>`;
+    ${view.wiki ? `<a class="public-project" data-spa href="${esc(globalRoute('orgwiki'))}">Memory</a>` : ''}</div>`;
 }
 
 async function boot() {
@@ -8147,11 +8180,11 @@ function consolePageTitle() {
   }
   const fileName = String(S.filesPath || '').split('/').filter(Boolean).pop();
   return {
-    home: [org], inbox: ['Inbox'], insights: ['Insights', org], orgwiki: ['Wiki', org], organization: ['Settings', org],
+    home: [org], inbox: ['Inbox'], insights: ['Insights', org], orgwiki: ['Memory', org], organization: ['Settings', org],
     orgfiles: [fileName || projectById(S.filesProjectId)?.name || 'Files', S.filesProjectId ? projectById(S.filesProjectId)?.name : org],
     installation: ['Installation'], profile: ['Profile'],
     tasks: [project], queue: ['Queues', project], activity: ['Activity', project],
-    files: [fileName || 'Files', project], wiki: ['Wiki', project], settings: ['Settings', project],
+    files: [fileName || 'Files', project], wiki: ['Memory', project], settings: ['Settings', project],
   }[S.tab] || [];
 }
 function syncDocumentTitle() {
@@ -8745,7 +8778,7 @@ const RAIL_ORG_NAV = [
   ['rail-home', 'Home', 'home', ['home'], () => homeRoute(), 'Home — every project, what needs you first', 'nav.home'],
   ['rail-insights', 'Insights', 'insights', ['insights'], () => globalRoute('insights'), 'Insights', 'nav.insights'],
   ['rail-files', 'Files', 'files', ['orgfiles'], () => orgFilesRoute(), 'Files — every project’s repositories, data and artifacts', 'nav.orgfiles'],
-  ['rail-wiki', 'Wiki', 'wiki', ['orgwiki'], () => globalRoute('orgwiki'), 'Wiki — organization-wide skills, memories, and the general agent prompt', 'nav.orgwiki'],
+  ['rail-wiki', 'Memory', 'wiki', ['orgwiki'], () => globalRoute('orgwiki'), 'Memory — organization-wide skills, facts, and the general agent prompt', 'nav.orgwiki'],
   ['rail-organization', 'Settings', 'settings', ['organization', 'global'], () => globalRoute('organization'), 'Organization settings', 'nav.global'],
 ];
 
@@ -9075,7 +9108,7 @@ function renderMain() {
   // Activity remains available by direct URL for debugging, but is deliberately
   // absent from user-facing navigation.
   const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'];
-  const labels = { tasks: 'Tasks', queue: 'Queues', files: 'Files', wiki: 'Wiki', settings: 'Settings' };
+  const labels = { tasks: 'Tasks', queue: 'Queues', files: 'Files', wiki: 'Memory', settings: 'Settings' };
   const TAB_CONCEPTS = { files: 'files', wiki: 'wiki' };
   const projectScoped = PROJECT_SCOPED_TABS.includes(S.tab);
   const tabbar = projectScoped
@@ -17372,7 +17405,7 @@ function approvePullRequestButton(row, cls = 'btn sm') {
 // all its branches: Confirm PR.
 // A checkout as people name it: the project wiki's is "Wiki", whatever its folder.
 function checkoutLabel(v, name) {
-  return name && name === v?.worldWiki ? `<b title="${esc(name)}">Wiki</b>` : `<b>${esc(name)}</b>`;
+  return name && name === v?.worldWiki ? `<b title="${esc(name)}">Memory</b>` : `<b>${esc(name)}</b>`;
 }
 function checkoutsSection(v) {
   const checkouts = v.checkouts || [];
@@ -17421,7 +17454,7 @@ function conversationPullRequestAsks(v) {
   const asks = pullRequestAsks(v);
   return asks.length ? `<div class="pr-asks" id="task-pr-asks">${asks.map((row) => `<div class="pr-ask" data-branch-state="${esc(row.label)}">
       ${row.rec?.title ? `<b class="pr-ask-title" title="${esc(row.rec.title)}">${esc(row.rec.title)}</b>` : ''}
-      <span class="pr-ask-target">${row.rec?.title ? esc(row.lane.checkout === v?.worldWiki ? 'Wiki' : row.lane.checkout) : checkoutLabel(v, row.lane.checkout)} → ${esc(row.lane.target)}</span>
+      <span class="pr-ask-target">${row.rec?.title ? esc(row.lane.checkout === v?.worldWiki ? 'Memory' : row.lane.checkout) : checkoutLabel(v, row.lane.checkout)} → ${esc(row.lane.target)}</span>
       ${pullRequestLink(row.pr)}
       <a class="btn sm ghost" data-open="${esc(row.lane.childTaskId)}" data-spa href="${esc(taskUrl(row.lane.childTaskId, row.rec))}" title="Its Review: what it changes">Open</a>
       ${row.approvable ? approvePullRequestButton(row, 'btn sm primary') : pullRequestChip(row)}
@@ -17476,7 +17509,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     <div class="rail-links">
       ${rec?.params?.draft || todos || statusTab ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add to the Status card: work for the agent, a note, or a step of your own">+ Status</button>'}
       ${!v.longRunning && (v.editableParams || []).includes('longRunning')
-        ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
+        ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from a working memory it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
       ${railDesktop(v)}
       ${railTerminal(v)}
@@ -18390,11 +18423,11 @@ function followupPlaceholder(v, t) {
   // With the recipient chip the chip names whom; the words only say how.
   const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
   const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
-  return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
+  return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for Memory`;
 }
 // How to address someone else and cite the wiki: the box's tooltip (hover) and
 // its ⓘ (tap), not visible text.
-function followupHint(t) { return t.shared ? '@ to message someone else · [[ to add a wiki page' : '[[ to add a wiki page'; }
+function followupHint(t) { return t.shared ? '@ to message someone else · [[ to add a Memory page' : '[[ to add a Memory page'; }
 
 // The task page's one toolbar, under the title: its two views, then — on the
 // conversation — whose conversation and what is running, the conversation's
@@ -18439,7 +18472,7 @@ function taskPlacesLinks(v) {
   if (!pid) return '';
   const view = `task:${record?.num ?? v.taskId}`;
   return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
-      <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Wiki" title="This task’s wiki" aria-label="Wiki">${ICON.wiki}<span class="tool-label">Wiki</span></a>`;
+      <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Memory" title="This task’s Memory" aria-label="Memory">${ICON.wiki}<span class="tool-label">Memory</span></a>`;
 }
 
 // ── bookmarks (wiki features/bookmarks) ──
@@ -19309,7 +19342,7 @@ function withTaskLinks(html, writer) {
 // `written` is the target as the message wrote it, which Copy gives back (web/selection-share.js).
 function worldFileAnchor(href, written = '') {
   const wiki = !/\/tasks\/[^/]+\/file\?/.test(href);
-  return `<a href="${esc(href)}" class="world-file-link"${written ? ` data-md-href="${esc(written)}"` : ''} target="_blank" rel="noopener" title="${wiki ? 'Open in the wiki' : 'Open in Files'}">`;
+  return `<a href="${esc(href)}" class="world-file-link"${written ? ` data-md-href="${esc(written)}"` : ''} target="_blank" rel="noopener" title="${wiki ? 'Open in Memory' : 'Open in Files'}">`;
 }
 
 function decodeMarkdownAttribute(value) {
@@ -19825,7 +19858,7 @@ function renderConversationEntry(entry, v = S.view) {
   // it suggests beside it while it can still be taken.
   if (a.compact) {
     const suggest = a.suggest === 'long-running' && !entry.inherited && !v.longRunning && (v.editableParams || []).includes('longRunning')
-      ? '<button type="button" class="btn tool sm" data-long-running-on title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on">Turn on Long-running</button>' : '';
+      ? '<button type="button" class="btn tool sm" data-long-running-on title="Its agent works from a working memory it keeps, starting fresh sessions as its work goes on">Turn on Long-running</button>' : '';
     return `<div class="agent-activity compact ${esc(a.kind)} ${esc(a.phase)}">
     <span class="activity-icon" aria-hidden="true">${icons[a.kind] || '·'}</span>
     <div class="activity-body"><div class="activity-head">${entry.speaker && entry.speaker !== 'do' ? `<span class="activity-speaker">${esc(speaker)}</span>` : ''}<span class="activity-title">${esc(a.title)}</span>${a.detail ? policyTip(a.detail) : ''}${suggest}${conversationTimeHtml(entry.ts)}</div></div>
@@ -21323,22 +21356,22 @@ function agentNotesSection(v, rec) {
   const editing = S.agentNotesEditing?.taskId === v.taskId ? S.agentNotesEditing : null;
   const pid = notes.projectId || rec?.projectId || S.projectId;
   const mode = (v.editableParams || []).includes('longRunning')
-    ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from these Notes, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from these Notes and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
-    : v.longRunning ? '<span class="notes-mode" title="Its agent worked from these Notes and fresh sessions">Long-running</span>' : '';
-  const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in the wiki" aria-label="Open the Notes in the wiki">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the Notes">✎</button></span>`;
+    ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from this working memory, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from this working memory and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
+    : v.longRunning ? '<span class="notes-mode" title="Its agent worked from this working memory and fresh sessions">Long-running</span>' : '';
+  const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in Memory" aria-label="Open the working memory in Memory">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the working memory">✎</button></span>`;
   // Several agents keep Notes: a compact switch picks whose (the same edit and revision check).
   const pages = notes.pages || [];
   const switcher = pages.length > 1 && !editing
-    ? `<span class="segmented sm notes-pages" role="radiogroup" aria-label="Whose Notes">${pages.map((page) =>
+    ? `<span class="segmented sm notes-pages" role="radiogroup" aria-label="Whose working memory">${pages.map((page) =>
       `<button type="button" role="radio" data-notes-page="${esc(page.agent)}" aria-pressed="${page.agent === (notes.agent || 'do')}" aria-checked="${page.agent === (notes.agent || 'do')}">${esc(page.label)}</button>`).join('')}</span>`
     : '';
   const body = editing
-    ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Notes">${esc(editing.text)}</textarea>
+    ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Working memory">${esc(editing.text)}</textarea>
       <div class="notes-edit-actions"><button type="button" class="btn" id="agent-notes-cancel">Cancel</button><button type="button" class="btn primary" id="agent-notes-save" data-submit title="Save (⌘/Ctrl+Enter)">Save</button></div>`
     : notes.exists && notes.content ? `<div class="notes-body msg-text md">${renderMessageBody(notes.content)}</div>`
-      : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the Notes' : 'None yet: its agent writes them as it works'}</div>`;
+      : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the working memory' : 'Empty: its agent writes it as it works'}</div>`;
   return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, notes.agent, pages.length, v.longRunning, !!editing]))}">
-    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki; each agent called in keeps its own.">ⓘ</span>${tools}</div>
+    <div class="rail-h">Working memory ${conceptTip('working-memory', 'Each agent called in keeps its own.')}${tools}</div>
     ${mode ? `<div class="notes-mode-row">${mode}</div>` : ''}
     ${switcher}
     ${body}
@@ -21347,7 +21380,7 @@ function agentNotesSection(v, rec) {
 async function setLongRunning(v, on) {
   try {
     await api(`/api/tasks/${encodeURIComponent(v.taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: on } }) });
-    toast(on ? 'Long-running: its agent works from Notes and fresh sessions' : 'Back to one ongoing session');
+    toast(on ? 'Long-running: its agent works from its working memory and fresh sessions' : 'Back to one ongoing session');
   } catch (e) { toast(e.message, true); }
   await refreshTask('params');
   loadAgentNotes(v, true);
@@ -21375,14 +21408,14 @@ function wireAgentNotes(v) {
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
       S.agentNotesEditing = null;
-      toast('Notes saved');
+      toast('Working memory saved');
     } catch (e) {
       // Someone (often the agent) changed them meanwhile: the text stays; Save
       // again replaces their version, knowingly, or Cancel keeps it.
       if (!/changed since/.test(e.message)) { toast(e.message, true); return; }
       const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`).catch(() => undefined);
       if (current) { S.agentNotes[v.taskId] = current; S.agentNotesEditing = { ...editing, revision: current.revision }; }
-      toast('The Notes changed while you edited. Save again to replace them with yours, or Cancel to keep theirs', true);
+      toast('The working memory changed while you edited. Save again to replace it with yours, or Cancel to keep theirs', true);
       return;
     }
     loadAgentNotes(v, true);
@@ -23050,9 +23083,9 @@ function promptExtrasHtml(rec) {
     .map((token) => (/^@(proj|org):\S+$/i.test(token) ? `[[${token.slice(1)}]]` : token))
     .filter((token) => wikiRefMatches(token).length);
   return `${files.length ? `<div class="img-chips attachment-chips pf-files">${files.map((name) => `<span class="pc-chip">${esc(name)}</span>`).join('')}</div>` : ''}
-    <div class="prompt-context-row pf-context" data-row="__context"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<span class="pc-chips">${tokens.length
+    <div class="prompt-context-row pf-context" data-row="__context"><span class="pc-prefix">Context</span>${policyTip('Memory pages the agent reads before it starts.')}<span class="pc-chips">${tokens.length
       ? tokens.map((token) => { const ref = wikiRefMatches(token)[0]; return `<span class="pc-chip wiki-ref-${esc(ref.kind)}" title="${esc(wikiRefChipLabel(ref))}">${esc(token)}</span>`; }).join('')
-      : '<span class="pf-summary">None</span>'}</span>${context ? '' : `<button type="button" class="pf-src" data-source="default" data-href="${esc(paramSourcePlace('default', rec).href)}" title="Built-in default: the wiki pages labelled default">default</button>`}</div>`;
+      : '<span class="pf-summary">None</span>'}</span>${context ? '' : `<button type="button" class="pf-src" data-source="default" data-href="${esc(paramSourcePlace('default', rec).href)}" title="Built-in default: the Memory pages labelled default">default</button>`}</div>`;
 }
 
 // When a started task hears about something later (wiki features/follow-up-triggers).
@@ -29244,10 +29277,10 @@ function wikiView(proj) {
   const info = wikiScopeInfo(proj);
   if (!info) return `<div class="empty">No organization yet.</div>`;
   // The branch picker shows only once there is another branch or task to view.
-  return `<div class="organization-settings wiki-page"><div class="settings-header">${scopeTitle(proj ? 'Project wiki' : 'Organization wiki', info.title)}${proj ? `<label class="wiki-view-picker" title="Show this wiki on another branch, or live in a task's checkout"${wikiViewChoices(proj) ? '' : ' hidden'}>
+  return `<div class="organization-settings wiki-page"><div class="settings-header">${scopeTitle(proj ? 'Project Memory' : 'Organization Memory', info.title)}${proj ? `<label class="wiki-view-picker" title="Show this Memory on another branch, or live in a task's checkout"${wikiViewChoices(proj) ? '' : ' hidden'}>
       <span>Viewing</span><select id="wiki-view-select">${wikiViewOptionsHtml(proj)}</select></label>` : ''}</div>
     ${proj ? '<div id="wiki-branch-notice"></div>' : ''}
-    <div class="settings-layout"><nav class="settings-nav wiki-nav" id="wiki-nav" aria-label="Wiki entries"></nav>
+    <div class="settings-layout"><nav class="settings-nav wiki-nav" id="wiki-nav" aria-label="Memory entries"></nav>
     <div class="settings-content" id="wiki-pane"></div></div></div>`;
 }
 
@@ -29458,7 +29491,7 @@ async function wireWikiView(proj) {
   const fallback = async (error) => {
     const data = indexData || await index.fresh.catch(() => null);
     if (!current()) return;
-    if (!data) { pane.innerHTML = `<span class="task-sub">${esc(error?.message || 'This wiki is unavailable.')}</span>`; return; }
+    if (!data) { pane.innerHTML = `<span class="task-sub">${esc(error?.message || 'This Memory is unavailable.')}</span>`; return; }
     const enclosing = wikiEnclosingEntry(data.toc, sel);
     openWikiEntry(proj, enclosing !== sel ? enclosing : '', { replace: true });
   };
@@ -29712,7 +29745,7 @@ function wireWikiRefDecoration(ta, projectOf, signal) {
   ta.parentNode.insertBefore(shell, ta);
   shell.append(backdrop, ta);
   ta.classList.add('wiki-ref-input');
-  ta.title = 'Wiki references are highlighted. Ctrl/Cmd-click one to open it.';
+  ta.title = 'Memory references are highlighted. Ctrl/Cmd-click one to open it.';
 
   const metrics = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight',
     'textAlign', 'textIndent', 'textTransform', 'wordSpacing', 'tabSize', 'paddingTop', 'paddingRight',
@@ -29911,7 +29944,7 @@ function wireWikiMention(ta, projectId) {
           : s.count != null ? `<span class="wm-desc">${s.count} page${s.count === 1 ? '' : 's'}</span>` : ''
         }</span>
         <span class="wm-scope">${s.scope === 'project' ? 'project' : 'org'}</span>
-      </div>`).join('') : `<div class="wm-empty">No matching wiki pages</div>`;
+      </div>`).join('') : `<div class="wm-empty">No matching Memory pages</div>`;
     menu.querySelectorAll('.wm-opt').forEach((el) => {
       el.addEventListener('mousedown', (ev) => { ev.preventDefault(); choose(items[+el.dataset.i]); });
       el.addEventListener('mouseenter', () => { active = +el.dataset.i; highlight(); });
@@ -30042,7 +30075,7 @@ function renderWikiHome(info, proj, pane, data) {
       </details>`).join('')}
     </div>` : '') + (data.tocText ? `
     <div class="card wiki-uncond">
-      <div class="wiki-uncond-head"><b>Table of contents</b>${policyTip('Agents get the names and descriptions, and open an entry with read_wiki when they need it.')}<span class="grow"></span>${tex(data.tocText)}</div>
+      <div class="wiki-uncond-head"><b>Table of contents</b>${policyTip('Agents get the names and descriptions, and open an entry with read_memory when they need it.')}<span class="grow"></span>${tex(data.tocText)}</div>
       <div class="msg-text md wiki-md wiki-toc"></div>
     </div>` : '');
   pane.querySelectorAll('.wiki-always-row .wiki-md').forEach((el, i) =>
@@ -30069,7 +30102,7 @@ function renderWikiPage(info, proj, pane, page) {
   // Kind and path are reference details (the tip); chips are only for states.
   // Whether it ships with the app (and was changed here) is reference too.
   const origin = page.overridden ? ' · Built-in, edited here' : page.builtin ? ' · Built-in' : '';
-  pane.innerHTML = `<div class="settings-section-title"><div>${esc(page.name)} ${policyTip(`${page.kind === 'memory' ? 'Memory' : 'Skill'} · ${page.path}${origin}`)}
+  pane.innerHTML = `<div class="settings-section-title"><div>${esc(page.name)} ${policyTip(`${page.kind === 'memory' ? 'Fact' : 'Skill'} · ${page.path}${origin}`)}
       ${wikiIsDefault(page) ? `<span class="chip active" title="${esc('Agents get it in full with every task')}">In every prompt</span>` : ''}
       ${(page.labels || []).filter((l) => l !== 'default').map((l) => `<span class="chip">${esc(l)}</span>`).join('')}
       ${page.description ? `<small>${esc(page.description)}</small>` : ''}</div></div>
@@ -30114,8 +30147,8 @@ function renderWikiEditor(info, proj, pane, page) {
     <div class="wiki-title-row">
       <div class="wiki-path-edit" id="wiki-path" contenteditable="${page?.builtin ? 'false' : 'true'}" spellcheck="false"></div>
       ${page?.builtin
-        ? `<span class="chip">${page.kind === 'memory' ? 'Memory' : 'Skill'}</span>${policyTip('Built-in: your edit replaces it here; Restore default brings it back.')}`
-        : `<select id="wiki-kind"><option value="skill" ${(page?.kind ?? 'skill') === 'skill' ? 'selected' : ''}>Skill</option><option value="memory" ${page?.kind === 'memory' ? 'selected' : ''}>Memory</option></select>`}
+        ? `<span class="chip">${page.kind === 'memory' ? 'Fact' : 'Skill'}</span>${policyTip('Built-in: your edit replaces it here; Restore default brings it back.')}`
+        : `<select id="wiki-kind"><option value="skill" ${(page?.kind ?? 'skill') === 'skill' ? 'selected' : ''}>Skill</option><option value="memory" ${page?.kind === 'memory' ? 'selected' : ''}>Fact</option></select>`}
     </div>
     <div class="wiki-warn" id="wiki-path-warn" hidden></div>
     <div class="card wiki-editor">
@@ -30555,12 +30588,12 @@ async function hydratePublicAccess(scope, id) {
       <span class="setting-value">${toggle('id="public-projects-toggle"', access.publicProjects, access.canManage === true, 'Public projects')}</span></div>
       ${access.publicProjects ? `${access.projects.map((project) => `<div class="setting-row setting-sub"><span class="setting-label">${esc(project.name)}</span>
         <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>`).join('')}
-      <div class="setting-row setting-sub"><span class="setting-label">Wiki ${policyTip('Also shows this organization’s wiki on its public page.')}</span>
-        <span class="setting-value">${toggle('id="public-wiki-toggle"', access.publicWiki, access.canManage === true, 'Public wiki')}</span></div>` : ''}`;
+      <div class="setting-row setting-sub"><span class="setting-label">Memory ${policyTip('Also shows this organization’s Memory on its public page.')}</span>
+        <span class="setting-value">${toggle('id="public-wiki-toggle"', access.publicWiki, access.canManage === true, 'Public Memory')}</span></div>` : ''}`;
     const allow = box.querySelector('#public-projects-toggle');
     allow.onchange = () => save(allow, { publicProjects: allow.checked }, allow.checked ? 'Public projects allowed' : 'Public projects off');
     const wiki = box.querySelector('#public-wiki-toggle');
-    if (wiki) wiki.onchange = () => save(wiki, { publicWiki: wiki.checked }, wiki.checked ? 'Wiki is public' : 'Wiki is private');
+    if (wiki) wiki.onchange = () => save(wiki, { publicWiki: wiki.checked }, wiki.checked ? 'Memory is public' : 'Memory is private');
     box.querySelectorAll('[data-public-project]').forEach((input) => {
       input.onchange = async () => {
         input.disabled = true;
@@ -33555,7 +33588,7 @@ function autonomyIntroHtml(autonomy, projectId) {
   const link = (href, text) => `<a href="${esc(href)}" data-spa>${text}</a>`;
   return `<div class="tf-intro-inner">
     <div class="tf-intro-title">This is the co-ordinator: it manages the entire ${what}${organization ? ', every project in it' : ''}, and never stops.</div>
-    <div>${organization ? 'Add the organization’s goals below.' : 'Describe the project’s goal below.'} Feel free to save this as a draft and go fiddle with ${link(settings, 'settings')}, edit the information in the ${link(wiki, 'wiki')}, ${link(`${globalRoute('organization')}#settings-connections`, 'connect accounts')} etc. Running this task will start the autonomous ${what}.</div>
+    <div>${organization ? 'Add the organization’s goals below.' : 'Describe the project’s goal below.'} Feel free to save this as a draft and go fiddle with ${link(settings, 'settings')}, edit the information in ${link(wiki, 'Memory')}, ${link(`${globalRoute('organization')}#settings-connections`, 'connect accounts')} etc. Running this task will start the autonomous ${what}.</div>
   </div>`;
 }
 
@@ -41193,7 +41226,7 @@ const HOST_COMMANDS = [
   { id: 'nav.insights', title: 'Go to insights', key: 'g I', ...navCommand(() => tabRoute('insights')) },
   { id: 'nav.settings', title: 'Go to project settings', key: 'g s', ...navCommand(() => tabRoute('settings')) },
   { id: 'nav.files', title: 'Go to project files', key: 'g f', ...navCommand(() => tabRoute('files')) },
-  { id: 'nav.wiki', title: 'Go to project wiki', key: 'g w', ...navCommand(() => tabRoute('wiki')) },
+  { id: 'nav.wiki', title: 'Go to project Memory', key: 'g w', ...navCommand(() => tabRoute('wiki')) },
   { id: 'files.address', title: 'Type a path', key: 'g l', group: 'Files', available: () => isFilesTab() && !!$('#files-address'), run: () => editFilesAddress() },
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
@@ -41201,7 +41234,7 @@ const HOST_COMMANDS = [
   { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
-  { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
+  { id: 'nav.orgwiki', title: 'Go to organization Memory', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
   { id: 'nav.projects', title: 'Go to projects', key: 'g P', run: () => focusRail() },
   { id: 'nav.newProject', title: 'New project', key: 'p n', group: 'Projects', run: () => newProject() },

@@ -149,7 +149,7 @@ async function cloneRepository(destination: string, repository: Manifest['reposi
   if (result.code === 0) { out.progress.detail(`${repository.name}: cloned (${repository.branch})`); return true; }
   const output = (result.stderr || result.stdout).trim();
   const reason = gitReason(output);
-  if (repository.role === 'project-wiki') { out.warn(`project wiki not cloned: ${reason}`); return false; }
+  if (repository.role === 'project-wiki') { out.warn(`project Memory not cloned: ${reason}`); return false; }
   throw new CliError(`cloning ${repository.sshUrl} failed: ${reason}\n${hosted ? `Check that you can reach ${server} and see this project.` : !viaTavya && /access rights|Repository not found|Permission denied/i.test(output)
     ? aliasHint(repository.sshUrl) ?? GENERIC_HINT : GENERIC_HINT}`);
 }

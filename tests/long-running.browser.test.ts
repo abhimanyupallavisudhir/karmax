@@ -64,7 +64,7 @@ it('shows, edits and follows a long-running task\'s Notes, its mode, and a fresh
     const card = page.locator('#agent-notes');
     await card.locator('.notes-body', { hasText: '#12 metrics: waits on CI' }).waitFor();
     expect(await card.locator('#long-running-toggle').isChecked()).toBe(true);
-    expect(await card.locator('a[title="Open in the wiki"]').getAttribute('href')).toContain(`#tasks%2F${task.num}%2Fnotes`);
+    expect(await card.locator('a[title="Open in Memory"]').getAttribute('href')).toContain(`#tasks%2F${task.num}%2Fnotes`);
     // One thread: a fresh session is the agent's own affair, one of its folded
     // steps, never a line in what people read.
     await page.locator('.msg.agent', { hasText: 'Started #12.' }).waitFor();
@@ -114,7 +114,7 @@ it('shows, edits and follows a long-running task\'s Notes, its mode, and a fresh
     await card.locator('.notes-body', { hasText: 'Ann wants it by Friday' }).waitFor();
     await pages.locator('button', { hasText: 'Agent 1' }).click();
     await card.locator('.notes-body', { hasText: 'never touch prod' }).waitFor();
-    expect(await card.locator('a[title="Open in the wiki"]').getAttribute('href')).toContain(`#tasks%2F${task.num}%2Fnotes-agent-1`);
+    expect(await card.locator('a[title="Open in Memory"]').getAttribute('href')).toContain(`#tasks%2F${task.num}%2Fnotes-agent-1`);
     await api.saveTaskNotes(agent1, task.id, { edits: [{ old: 'prod', new: 'prod or staging' }] });
     await card.locator('.notes-body', { hasText: 'never touch prod or staging' }).waitFor();
     // The main agent writes its own meanwhile: the card stays on Agent 1's.

@@ -30,7 +30,7 @@ tavya import
 
 ## While a task runs
 
-The task's computer has the repositories, wiki, data and secrets. Secret files and `.env` files are written from **Secrets**, and are excluded from Git and from saved workspaces.
+The task's computer has the repositories, Memory, data and secrets. Secret files and `.env` files are written from **Secrets**, and are excluded from Git and from saved workspaces.
 
 The agent runs the project's install commands before it builds or tests. Set them in the project's **Settings → Environment**, in each repository's **Install in …** field.
 

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { beforeMemoryWording } from '../domain/memory-tools.js';
 import type { Store } from '../store/db.js';
 import type { TaskRecord } from '../domain/types.js';
 import { COMMON_SETTINGS_WORKFLOW } from '../domain/shared-settings.js';
@@ -51,7 +52,8 @@ export interface JudgeMigrationReport {
 function currentPrompt(prompt: string, scope: JudgeScope): string | undefined {
   if (prompt === previousStorePrompt(scope)) return judgeAvatarPrompt(scope);
   const autonomy = autonomyAvatarPrompt(scope);
-  const previousAutonomy = autonomy.replace(AUTONOMY_NOW, AUTONOMY_BEFORE);
+  // As it read before Memory was named (this migration predates the name).
+  const previousAutonomy = beforeMemoryWording(autonomy).replace(AUTONOMY_NOW, AUTONOMY_BEFORE);
   return previousAutonomy !== autonomy && prompt === previousAutonomy ? autonomy : undefined;
 }
 const AUTONOMY_NOW = "you decide its agents' requests — for permissions, authorization, vault credentials, app connections —";

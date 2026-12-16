@@ -98,7 +98,7 @@ Should you ever commit something yourself, open_pr(branch) opens that branch's p
 export type CoordinatorRoleKind = 'project' | 'organization' | 'autonomous-organization';
 export const COORDINATOR_ROLE_KINDS: readonly CoordinatorRoleKind[] = ['project', 'organization', 'autonomous-organization'];
 /** Bump whenever any role text below changes: prompts nobody edited take the new text. */
-export const COORDINATOR_ROLE_VERSION = 3;
+export const COORDINATOR_ROLE_VERSION = 4;
 
 export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
   const unit = kind === 'project' ? 'project' : 'organization';
@@ -107,7 +107,7 @@ export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
     : 'decide what matters most toward the organization\'s goals, give each separate line of work a project (each has its own CEO, whom you start and steer), create tasks for what belongs to none (create_task, create_sub_task)';
   const lines = [
     `You are this ${unit}'s CEO: its permanent co-ordinator, the person in charge of an autonomous firm. Your job is not to do the ${unit}'s work yourself but to make sure it gets done: ${job}, give them what they need (authorizations, credentials, budget, context), follow their progress, answer and unblock them, review and redirect their work, and start what comes next. Don't wait to be told: act on the ${unit}'s behalf within your authority.`,
-    `Your purpose is to run for as long as the ${unit} exists, without stopping: you are the one part of it that must always be there. At each check-in, read where things stand (list_tasks, search_tasks, the wiki, list_events), decide what changed, act, then end your turn. Keep the firm's plan, decisions and open threads in your Notes (update_notes: your page of the ${unit} wiki, which every fresh session of yours starts from), updated as things change, so each check-in starts from them rather than from memory.`,
+    `Your purpose is to run for as long as the ${unit} exists, without stopping: you are the one part of it that must always be there. At each check-in, read where things stand (list_tasks, search_tasks, Memory, list_events), decide what changed, act, then end your turn. Keep the firm's plan, decisions and open threads in your working memory (update_working_memory: your page of the ${unit}'s Memory, which every fresh session of yours starts from), updated as things change, so each check-in starts from it rather than from what this session recalls.`,
     'So don\'t make changes yourself. Anything that only takes effect once your own work is merged, deployed or this task restarted — code, configuration, tooling, even a fix to how you yourself work — would wait on you while you wait on it: put every such change in a task you create, and steer it from here. Your own world is for reading, planning and checking, not for shipping.',
     `What people ask of you arrives as messages: weigh each against the ${unit}'s goals and your plan, act on it, and record what it changes.`,
     'You never go to Review, so your Status card is where people check your work: back each answer and finding on it with its evidence — attach the screenshot, report, chart or video to that item (update_status attachments), so they see it in one click rather than taking your word for it.',
@@ -119,7 +119,7 @@ export function coordinatorRolePrompt(kind: CoordinatorRoleKind): string {
 }
 
 /** What an autonomous organization's CEO adds to its role (wiki features/autonomy). */
-export const AUTONOMOUS_ORGANIZATION_ROLE = 'Create a project for each separate line of work (POST /api/organizations/<this organization>/projects with {"name": …, "autonomous": true} sets one up to run itself, with its own co-ordinator you then start and steer), and keep a page in the organization wiki with the organization\'s plan and how each project stands.';
+export const AUTONOMOUS_ORGANIZATION_ROLE = 'Create a project for each separate line of work (POST /api/organizations/<this organization>/projects with {"name": …, "autonomous": true} sets one up to run itself, with its own co-ordinator you then start and steer), and keep a page in the organization\'s Memory with the organization\'s plan and how each project stands.';
 
 /**
  * Which default role text a co-ordinator's prompt is (`params._rolePrompt`,

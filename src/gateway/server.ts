@@ -150,6 +150,7 @@ import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
 import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
+import { canonicalApiPath, storedEntryKind } from '../domain/memory-tools.js';
 import { GithubGitAccess } from '../platform/github-git-access.js';
 import { createRepositoryWithinLimit, decideRepositoryCreation, requestedVisibility } from '../platform/repository-creation.js';
 import { GithubRest, GithubToolError } from '../platform/github-rest.js';
@@ -319,7 +320,9 @@ export interface GatewayDeps {
 /** The capability a route requires. Typed as the catalogue, so a route can
  * never require something a grant cannot name (or a `*` grant held back from
  * a task without a computer could silently lose). */
-export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
+export function routeCapability(method: string, path: string, url?: URL): KnownCapability | 'none' | undefined {
+  // Memory's routes are the wiki's under their new name: one capability for both.
+  const p = canonicalApiPath(path);
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or
@@ -9334,7 +9337,7 @@ export class Gateway {
             if (method === 'PUT') {
               const b = await this.body(req);
               return this.json(res, 200, await api.saveWikiPageResolved(token, scope, id, {
-                path: String(b.path ?? ''), content: String(b.content ?? ''), kind: b.kind === 'memory' ? 'memory' : 'skill',
+                path: String(b.path ?? ''), content: String(b.content ?? ''), kind: storedEntryKind(b.kind),
                 create: b.create === true, prevPath: b.prevPath ? String(b.prevPath) : undefined,
                 ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
               }, selector));
@@ -15414,7 +15417,7 @@ export class Gateway {
   private async gateFor(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string,
     resolved?: Awaited<ReturnType<Gateway['requestScope']>>, sessions?: Map<string, Promise<Session | undefined>>): Promise<{ refused: string }
     | { decision: RouteDecision; scope: Awaited<ReturnType<Gateway['requestScope']>>; record: ScopedToken; token: string }> {
-    const url = new URL(target, 'http://gateway.invalid');
+    const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
     const scope = resolved ?? await this.requestScope(url.pathname, url);
     if (scope.conflict) return { refused: scope.conflict };
     const sessionKey = `${scope.projectId ?? ''} ${scope.organizationId ?? ''}`;
@@ -15562,7 +15565,7 @@ export class Gateway {
     const decided = new Map<string, Promise<boolean>>();
     const sessions = new Map<string, Promise<Session | undefined>>();
     return async (method: string, target: string, handler?: (token: string) => Promise<boolean>): Promise<boolean> => {
-      const url = new URL(target, 'http://gateway.invalid');
+      const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
       const scope = await this.requestScope(url.pathname, url);
       // Same capability and request scope → the same gate answer; a handler check is per target.
       const key = handler ? `${method} ${target}` : `${capabilityForRequest(method, url.pathname, url) ?? ''} ${JSON.stringify(scope)}`;
@@ -15589,7 +15592,7 @@ export class Gateway {
   /** Whether the caller could make `method target`, decided exactly as the
    * gate decides it, without making the request. */
   private async routeCheck(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string) {
-    const url = new URL(target, 'http://gateway.invalid');
+    const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
     const p = url.pathname;
     const result = (allowed: boolean, extra: Record<string, unknown> = {}) =>
       ({ method, path: target, capability: capabilityForRequest(method, p, url) ?? null, allowed, ...extra });
@@ -16227,8 +16230,8 @@ function attemptParam(value: string): number {
 /** A wiki page the version asked for does not have, said with which version that was. */
 async function wikiPageMissing(page: string, view: { taskId?: string; branch?: string } | undefined, store: Store): Promise<string> {
   const task = view?.taskId ? await store.getTask(view.taskId) : undefined;
-  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of the wiki`
-    : view?.branch && view.branch !== 'main' ? ` on wiki branch ${view.branch}` : ' in the wiki';
+  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of Memory`
+    : view?.branch && view.branch !== 'main' ? ` on Memory branch ${view.branch}` : ' in Memory';
   return `There is no page ${page || '(none named)'}${where}`;
 }
 

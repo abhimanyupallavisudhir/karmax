@@ -58,7 +58,7 @@ export async function ensureProjectWikiRemote(deps: ProjectWikiRemoteDeps, proje
   const linked = (await store.listProjectRepositories(project.id)).map((entry) => entry.repository);
   if (!current && linked.length && linked.every(isHostedRepository)) {
     const hosted = hostedGit();
-    if (!hosted) return { reason: 'this installation does not host repositories, so the wiki of a project on tavya has nowhere to live' };
+    if (!hosted) return { reason: 'this installation does not host repositories, so the Memory of a project on tavya has nowhere to live' };
     const repository = await store.linkHostedProjectWiki(project.id, projectWikiRepositoryName(project));
     if (isHostedRepository(repository)) await hosted.create(repository, { empty: true });
     return publish(deps, root, repository);
@@ -85,7 +85,7 @@ async function ensureGithubWiki(deps: ProjectWikiRemoteDeps, project: Project, r
       ? connections.find((candidate) => candidate.id === attachedConnectionIds[0])
       : connections.length === 1 ? connections[0] : undefined;
   if (!connection) return { repository: current, reason: connections.length
-    ? 'the project\'s repositories are in several GitHub accounts, so it is not clear which should hold its wiki'
+    ? 'the project\'s repositories are in several GitHub accounts, so it is not clear which should hold its Memory'
     : 'no GitHub account is connected to this organization' };
   // Who it is made as: an organization's installation (with a person's
   // authorization as fallback), or a personal account's own owner.
@@ -97,7 +97,7 @@ async function ensureGithubWiki(deps: ProjectWikiRemoteDeps, project: Project, r
   ])];
   const creator = await githubApp.repositoryCreator(connection, candidates).catch(() => undefined);
   if (!creator) return { repository: current,
-    reason: `only ${connection.accountLogin} can create the wiki's repository in their personal GitHub account; they need to connect their own GitHub account here` };
+    reason: `only ${connection.accountLogin} can create the Memory repository in their personal GitHub account; they need to connect their own GitHub account here` };
   const repository = await githubApp.ensureRepository(connection.id, creator.userId, {
     // A rename keeps the remote it was first made with.
     name: current?.name ?? projectWikiRepositoryName(project),

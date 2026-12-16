@@ -208,20 +208,20 @@ describe('software-dev: long-running mode', () => {
     // prompt to drop what is finished) never ran: the size line is what asks.
     const notes = '- DONE: an old thread, kept in full.\n'.repeat(1100); // 40.7k characters
     const { taskId, handle } = await start('long-running-notes-size',
-      `@context 130000\n@tool update_notes ${JSON.stringify({ content: notes, base_revision: "" })}\n@pause :: input -- Next?`, { longRunning: true });
+      `@context 130000\n@tool update_working_memory ${JSON.stringify({ content: notes, base_revision: "" })}\n@pause :: input -- Next?`, { longRunning: true });
     try {
       await expect.poll(() => asks(handle), { timeout: 30_000, interval: 100 }).toBe('waiting/human');
       // A large session whose last turn wrote the Notes: renewed with no upkeep step; the briefing says it.
       await say(handle, 'u-1', 'go on\n@heard\n@pause :: input -- Next?');
       await expect.poll(async () => (await agentSaid(handle)).some((text) => text.startsWith('heard:')), { timeout: 30_000, interval: 100 }).toBe(true);
       const heard = (await agentSaid(handle)).find((text) => text.startsWith('heard:'))!;
-      expect(heard).toMatch(/fresh session 2 .*Your Notes are 40k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)/);
+      expect(heard).toMatch(/fresh session 2 .*Your working memory is 40k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)/);
       expect(await h.store.eventsOfType(taskId, 'session.renewed')).toHaveLength(1);
       expect(await h.store.eventsOfType(taskId, 'session.upkeep')).toHaveLength(0);
       await expect.poll(() => asks(handle), { timeout: 30_000, interval: 100 }).toBe('waiting/human');
       // Resumed: the line rides on the newest message.
       await say(handle, 'u-2', 'more\n@heardlast\n@pause :: input -- Next?');
-      expect(await heardLast(handle, 1)).toContain('Your Notes are 40k of 64k characters: drop finished threads');
+      expect(await heardLast(handle, 1)).toContain('Your working memory is 40k of 64k characters: drop finished threads');
       expect(await h.store.eventsOfType(taskId, 'session.renewed')).toHaveLength(1);
     } finally {
       await handle.signal('cancel');

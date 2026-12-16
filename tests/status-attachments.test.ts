@@ -294,7 +294,7 @@ describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])
 
   it('tells agents, co-ordinators above all, to attach their evidence', () => {
     expect(STATUS_GUIDE).toMatch(/attach the screenshot, report, chart or video to the item/);
-    expect(COORDINATOR_ROLE_VERSION).toBe(3);
+    expect(COORDINATOR_ROLE_VERSION).toBe(4);
     for (const kind of ['project', 'organization', 'autonomous-organization'] as const)
       expect(coordinatorRolePrompt(kind)).toMatch(/You never go to Review, so your Status card is where people check your work: back each answer and finding on it with its evidence/);
   });

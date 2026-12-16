@@ -16,7 +16,7 @@ describe('what a forked Responder or Reviewer is told at every turn', () => {
     const notice = forkedRoleNotice('responder', 1391, { taskId: 'task_ceo', role: 'do' }, ceo, 'task_1391')!;
     expect(notice).toMatch(/^You are task #1391's Responder, forked from task #2's Agent/);
     expect(notice).toContain('Answer the question you were asked by your reply');
-    expect(notice).toContain("Task #2's Notes and Status card are not yours to edit here: your tools act on task #1391");
+    expect(notice).toContain("Task #2's working memory and Status card are not yours to edit here: your tools act on task #1391");
     expect(notice).toContain('not that you are someone else');
   });
 

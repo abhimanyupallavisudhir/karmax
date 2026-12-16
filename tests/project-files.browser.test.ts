@@ -48,7 +48,7 @@ it('browses repositories, the wiki and mounted data with an address bar, and sho
     expect(await page.locator('.tab.active').innerText()).toBe('Files');
     expect(await rows()).toEqual(['site', 'site-wiki']);
     await shoot('root');
-    expect(await page.locator('.files-row', { hasText: 'site-wiki' }).locator('.files-badge').innerText()).toBe('wiki');
+    expect(await page.locator('.files-row', { hasText: 'site-wiki' }).locator('.files-badge').innerText()).toBe('memory');
   });
 
   await step('a repository shows its branch and the data mounted inside it', async () => {
@@ -358,9 +358,11 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
     expect(await source.locator('a', { hasText: 'Switch to main' }).count()).toBe(0);
   });
 
-  await step('a wiki page shows its own image', async () => {
+  await step('a Memory page shows its own image, opened by its old /wiki address', async () => {
     await page.goto(`${f.server.url}/personal/wiki#guides/brand`);
     await page.waitForFunction(() => document.querySelector('.wiki-md img')?.naturalWidth === 120);
+    // The address now says memory, its #entry kept.
+    expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe('/personal/memory#guides/brand');
     await shoot('wiki-image');
   });
   expect(errors).toEqual([]);

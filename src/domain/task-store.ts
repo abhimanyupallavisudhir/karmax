@@ -63,15 +63,15 @@ export const RECOVERY_PROMPT = [
 export const PROJECT_WIKI_TEMPLATE_ID = 'project-wiki';
 
 const projectWikiPrompt = (hosted: boolean) => [
-  `## Maintain this project's wiki for agents`,
-  `If ${BRAND}'s project wiki has no pages yet, set it up:`,
-  `1) Migrate AGENTS.md, CLAUDE.md or any other similar agent context files to ${BRAND}'s project wiki.`,
-  '2) If no such files exist, or if they are out of date, compile wiki pages containing everything essential for a new developer/agent to get up and running: memories for facts worth knowing, skills for procedures worth repeating.',
+  `## Maintain this project's Memory for agents`,
+  `If the project's Memory in ${BRAND} has no pages yet, set it up:`,
+  `1) Migrate AGENTS.md, CLAUDE.md or any other similar agent context files to the project's Memory.`,
+  '2) If no such files exist, or if they are out of date, compile Memory pages containing everything essential for a new developer/agent to get up and running: facts worth knowing, skills for procedures worth repeating.',
   ...(hosted ? [] : ['3) For brownfield repos, scan for hardcoded resources (e.g. ports) that would collide between worktrees and fix them.']),
   '',
-  'Otherwise keep it current: read what changed in the repositories since the wiki was last updated (`git log` of each, against the wiki\'s), then fix or delete what is now wrong (paths, commands, names, issues since fixed), add what a newcomer would now need, and merge duplicates. If nothing changed that the wiki should know, change nothing.',
+  'Otherwise keep it current: read what changed in the repositories since Memory was last updated (`git log` of each, against Memory\'s), then fix or delete what is now wrong (paths, commands, names, issues since fixed), add what a newcomer would now need, and merge duplicates. If nothing changed that Memory should know, change nothing.',
   '',
-  'Put the "default" label on wiki pages that must appear in the context of every new agent, and only on those.',
+  'Put the "default" label on Memory pages that must appear in the context of every new agent, and only on those.',
   'Report what you changed.',
 ].join('\n');
 
@@ -84,7 +84,7 @@ const UPDATE_DEPENDENCIES_PROMPT = [
   '2) Find everything each repository depends on: package manifests and lockfiles (npm, pnpm, Yarn, pip, uv, Poetry, Cargo, Go modules, Bundler, Composer, Maven, Gradle, …), language and tool versions (`.nvmrc`, `.tool-versions`, `engines`), container base images and GitHub Actions.',
   '3) Security first: run each ecosystem\'s audit (`npm audit`, `pip-audit`, `cargo audit`, `govulncheck`, …) and take the fixed version of every advisory.',
   '4) Take every patch and minor release, refreshing the lockfiles. Take a major release only after reading its release notes and migration guide and adapting the code to it; one that needs more than a modest change stays out.',
-  '5) Leave alone what is pinned on purpose: a pin whose comment gives its reason, or anything the project wiki or another task of this project says is upgraded elsewhere.',
+  '5) Leave alone what is pinned on purpose: a pin whose comment gives its reason, or anything the project’s Memory or another task of this project says is upgraded elsewhere.',
   '6) Verify as CI would: a clean install, the build, typecheck, lint and the whole test suite. Revert an update you cannot make pass.',
   '7) If nothing is out of date, change nothing. Otherwise the pull request lists each update (from → to, majors marked), the advisories fixed, and what stayed out and why.',
 ].join('\n');
@@ -147,10 +147,10 @@ const FIX_ERRORS_PROMPT = [
 export const STORE_TASKS: readonly StoreTask[] = [
   {
     id: PROJECT_WIKI_TEMPLATE_ID,
-    name: 'Maintain the project wiki',
-    summary: 'An agent writes what every later agent should know into the project’s wiki now, then keeps it up to date every week.',
+    name: 'Maintain the project’s Memory',
+    summary: 'An agent writes what every later agent should know into the project’s Memory now, then keeps it up to date every week.',
     runOnInstall: true,
-    task: { title: 'Maintain the project wiki', workflow: 'software-dev',
+    task: { title: 'Maintain the project’s Memory', workflow: 'software-dev',
       prompt: projectWikiPrompt(false), hostedPrompt: projectWikiPrompt(true),
       params: { repeatable: true, confirm: AUTO_CONFIRM, triggers: [{ kind: 'schedule', cron: '0 6 * * 1', recurring: true }] } },
   },

@@ -108,7 +108,7 @@ describe('organization wiki edits need organization-scoped maintainer authority'
   it('refuses a developer member, whose project wiki writes still succeed', async () => {
     const denied = await writeOrganizationPage('developer', 'developer');
     expect(denied.status).toBe(403);
-    expect(denied.body.error).toMatch(/organization wiki/i);
+    expect(denied.body.error).toMatch(/organization's Memory/i);
     expect((await call('developer', 'PUT', `/api/projects/${projectId}/wiki/page`,
       { path: 'notes/developer', content: 'Project notes.' })).status).toBe(200);
     expect((await call('developer', 'DELETE', `/api/organizations/${organizationId}/wiki/page?path=notes/owner`)).status).toBe(403);
@@ -134,7 +134,7 @@ describe('organization wiki edits need organization-scoped maintainer authority'
   it('follows the task authorization for agents, through the wiki API and save_skill', async () => {
     const projectTask = await writeOrganizationPage('project-scoped maintainer task', 'project-agent');
     expect(projectTask.status).toBe(403);
-    expect(projectTask.body.error).toMatch(/organization wiki/i);
+    expect(projectTask.body.error).toMatch(/organization's Memory/i);
     expect((await writeOrganizationPage('organization-scoped developer task', 'developer-agent')).status).toBe(403);
     expect((await writeOrganizationPage('organization-scoped maintainer task', 'org-agent')).status).toBe(200);
     // Project wiki writes keep requiring only skill:write.
@@ -156,6 +156,38 @@ describe('organization wiki edits need organization-scoped maintainer authority'
     expect((await call('project-scoped viewer task', 'POST', '/api/skills', skill)).status).toBe(403);
   });
 
+  it('answers under its new name, /memory, exactly as /wiki: same pages, same checks, kind fact or memory', async () => {
+    const org = `/api/organizations/${organizationId}`;
+    const project = `/api/projects/${projectId}`;
+    // A fact written under the new route and word, another under the old ones: both are stored as facts (MEMORY.md).
+    expect((await call('owner', 'PUT', `${org}/memory/page`, { path: 'facts/new', content: '---\ndescription: new\n---\nSaid as fact.', kind: 'fact' })).status).toBe(200);
+    expect((await call('owner', 'PUT', `${org}/wiki/page`, { path: 'facts/old', content: '---\ndescription: old\n---\nSaid as memory.', kind: 'memory' })).status).toBe(200);
+    expect((await call('developer', 'PUT', `${project}/memory/page`, { path: 'facts/p', content: '---\ndescription: p\n---\nA project fact.', kind: 'fact' })).status).toBe(200);
+    for (const prefix of [`${org}/memory`, `${org}/wiki`]) {
+      expect((await call('developer', 'GET', `${prefix}/page?path=facts/new`)).body).toMatchObject({ kind: 'memory', content: expect.stringContaining('Said as fact.') });
+      expect((await call('developer', 'GET', `${prefix}/page?path=facts/old`)).body).toMatchObject({ kind: 'memory', content: expect.stringContaining('Said as memory.') });
+    }
+    for (const route of ['', '/page?path=facts/new', '/search?q=Said', '/page?path=missing']) {
+      const before = await call('developer', 'GET', `${org}/wiki${route}`);
+      const now = await call('developer', 'GET', `${org}/memory${route}`);
+      expect([now.status, now.body], route).toEqual([before.status, before.body]);
+    }
+    for (const route of ['', '/page?path=facts/p', '/search?q=project']) {
+      const before = await call('developer', 'GET', `${project}/wiki${route}`);
+      const now = await call('developer', 'GET', `${project}/memory${route}`);
+      expect(now.status, route).toBe(200);
+      expect(now.body, route).toEqual(before.body);
+    }
+    // The same capability guards both names: a developer cannot edit the organization's Memory through either.
+    for (const prefix of [`${org}/memory`, `${org}/wiki`]) {
+      const denied = await call('developer', 'PUT', `${prefix}/page`, { path: 'facts/x', content: 'x', kind: 'fact' });
+      expect(denied.status, prefix).toBe(403);
+      expect(denied.body.error).toMatch(/organization's Memory/i);
+    }
+    // A route that only starts like it is not it.
+    expect((await call('owner', 'GET', `${org}/memoryx`)).status).toBe(404);
+  });
+
   it('shows edit controls only to readers who may edit', async () => {
     await writeOrganizationPage('owner', 'readable');
     const view = async (caller: string, page = '') =>
@@ -174,7 +206,7 @@ describe('organization wiki edits need organization-scoped maintainer authority'
   it('lists the capability in the catalogue and lets administrators grant it in custom roles', async () => {
     const roles = (await call('owner', 'GET', `/api/organizations/${organizationId}/roles`)).body;
     const listed = roles.capabilityGroups.flatMap((group: any) => group.capabilities);
-    expect(listed).toContainEqual(expect.objectContaining({ id: 'organization:wiki:write', label: 'Edit organization wiki' }));
+    expect(listed).toContainEqual(expect.objectContaining({ id: 'organization:wiki:write', label: 'Edit organization Memory' }));
     expect(roles.creatableCapabilities).toContain('organization:wiki:write');
     const developerView = (await call('developer', 'GET', `/api/authorization/profiles?projectId=${projectId}`)).body;
     const profiles = new Map(developerView.profiles.map((profile: any) => [profile.id, profile.capabilities]));

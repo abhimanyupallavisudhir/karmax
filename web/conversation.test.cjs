@@ -280,7 +280,7 @@ ok(renderConversationText('[app](/work/task-1/app.js)', 'user', S.view).includes
 global.projectRoute = (pid, tab) => `/acme/app/${tab}`;
 const wikiView = { taskId: 'task-cloud', num: 367, worldWiki: 'app-wiki' };
 const wikiLinked = renderConversationText('[review](app-wiki/reviews/2026-09-26/SKILL.md)', 'agent', wikiView);
-ok(wikiLinked.includes('href="/acme/app/wiki?from=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in the wiki'),
+ok(wikiLinked.includes('href="/acme/app/wiki?from=367#reviews%2F2026-09-26"') && wikiLinked.includes('Open in Memory'),
   'a relative wiki citation links to its entry on the task branch');
 ok(renderConversationText('[m](/home/user/app/app-wiki/notes/MEMORY.md)', 'agent', wikiView).includes('href="/acme/app/wiki?from=367#notes"'),
   'an absolute wiki citation links to its entry');

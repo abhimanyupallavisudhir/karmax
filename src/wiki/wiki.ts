@@ -195,7 +195,7 @@ export function safeWikiPath(rel: string): string {
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (parts.some((s) => s === '.' || s === '..' || s.includes('\0'))) throw new Error('invalid wiki path');
+  if (parts.some((s) => s === '.' || s === '..' || s.includes('\0'))) throw new Error('invalid Memory path');
   return parts.join('/');
 }
 
@@ -254,7 +254,7 @@ function resolveInRoot(root: string, rel: string): string | undefined {
  *  except a built-in's exact path, where the write IS the editable override. */
 function writableWikiPath(rel: string): string {
   const safe = safeWikiPath(rel);
-  if (!safe) throw new Error('a wiki page needs a folder path');
+  if (!safe) throw new Error('a Memory page needs a folder path');
   if (safe.split('/')[0]!.startsWith('@') && !BUILTIN_WIKI_ENTRIES.some((b) => b.path === safe))
     throw new Error('"@…" paths are reserved for built-in entries');
   return safe;
@@ -468,7 +468,7 @@ export function writeWikiPage(
   root: string,
   rel: string,
   content: string,
-  kind?: 'skill' | 'memory',
+  kind?: 'skill' | 'memory' | 'fact',
   opts: { create?: boolean; baseRevision?: string } = {},
 ): WikiPage {
   const safe = writableWikiPath(rel);
@@ -476,7 +476,7 @@ export function writeWikiPage(
   // intermediate directory would otherwise let the recursive mkdir + write below
   // land a SKILL.md/MEMORY.md anywhere on the host filesystem.
   const dir = resolveInRoot(root, safe);
-  if (!dir) throw new Error(`"${safe}" resolves outside the wiki`);
+  if (!dir) throw new Error(`"${safe}" resolves outside Memory`);
   const existing = fs.existsSync(dir) ? pageFileIn(dir) : undefined;
   // A built-in "exists" even without an on-disk override — create must not
   // silently become the override for one.
@@ -493,7 +493,8 @@ export function writeWikiPage(
   if (!existing && fs.existsSync(dir) && isSectionDir(dir))
     throw new Error(`"${safe}" is a section holding other entries; pick a path inside it instead`);
   fs.mkdirSync(dir, { recursive: true });
-  const file = (kind ? (kind === 'memory' ? 'MEMORY.md' : 'SKILL.md') : existing?.file) ?? 'SKILL.md';
+  // A fact is stored as it always was, a MEMORY.md page (src/domain/memory-tools.ts storedEntryKind).
+  const file = (kind ? (kind === 'memory' || kind === 'fact' ? 'MEMORY.md' : 'SKILL.md') : existing?.file) ?? 'SKILL.md';
   if (existing && existing.file !== file) fs.rmSync(path.join(dir, existing.file));
   fs.writeFileSync(path.join(dir, file), content);
   return readWikiPage(root, safe)!;
@@ -511,7 +512,7 @@ export function moveWikiPage(root: string, from: string, to: string): void {
   // content out of it.
   const srcDir = resolveInRoot(root, src);
   const dstDir = resolveInRoot(root, dst);
-  if (!srcDir || !dstDir) throw new Error('that path resolves outside the wiki');
+  if (!srcDir || !dstDir) throw new Error('that path resolves outside Memory');
   if (!pageFileIn(srcDir)) throw new Error(`no entry at "${src}"`);
   if (fs.existsSync(dstDir)) throw new Error(`an entry already exists at "${dst}"`);
   fs.mkdirSync(path.dirname(dstDir), { recursive: true });
@@ -628,7 +629,7 @@ export function isSafeSearchPattern(pattern: string): boolean {
 export function searchWiki(root: string, query: string, limit = 50): WikiSearchHit[] {
   const raw = String(query ?? '');
   if (raw.length > WIKI_SEARCH_QUERY_MAX)
-    throw new Error(`wiki search query is too long (${raw.length} > ${WIKI_SEARCH_QUERY_MAX} characters)`);
+    throw new Error(`Memory search query is too long (${raw.length} > ${WIKI_SEARCH_QUERY_MAX} characters)`);
   const literal = () => new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
   let re: RegExp;
   if (!isSafeSearchPattern(raw)) {
@@ -990,7 +991,7 @@ function renderEntries(entries: WikiEntry[], depth: number, opts: { fold: boolea
   const sections = entries.filter((e) => e.kind === 'section');
   const shown = opts.fold && leaves.length >= FOLD_AT ? leaves.slice(0, FOLD_KEEP) : leaves;
   for (const e of shown) {
-    const tag = e.kind === 'memory' ? ' (memory)' : '';
+    const tag = e.kind === 'memory' ? ' (fact)' : '';
     const labels = e.labels?.length ? ` {${e.labels.join(', ')}}` : '';
     // The entry is a Markdown link to its own path: agents still read the path
     // verbatim, and the wiki UI renders it as a click-through to the page.
@@ -999,7 +1000,7 @@ function renderEntries(entries: WikiEntry[], depth: number, opts: { fold: boolea
   if (shown.length < leaves.length) {
     const parent = leaves[0]!.path.split('/').slice(0, -1).join('/');
     lines.push(
-      `${pad}- [more…] ${leaves.length - shown.length} more entries — read_wiki(scope: "${opts.scope}", id: "${opts.id}"${parent ? `, path: "${parent}"` : ''}) lists them all`,
+      `${pad}- [more…] ${leaves.length - shown.length} more entries — read_memory(scope: "${opts.scope}", id: "${opts.id}"${parent ? `, path: "${parent}"` : ''}) lists them all`,
     );
   }
   for (const s of sections) {
@@ -1007,7 +1008,7 @@ function renderEntries(entries: WikiEntry[], depth: number, opts: { fold: boolea
     if (depth === 0 && s.path === TASK_PAGES_SECTION) {
       let count = 0;
       walkLeaves(s, (e) => { if (!opts.exclude.has(e.path)) count++; });
-      if (count) lines.push(`${pad}- ${s.name}/ — ${count} page${count === 1 ? '' : 's'} of individual tasks (their Notes: tasks/<num>/notes) — read_wiki(scope: "${opts.scope}", id: "${opts.id}", path: "${TASK_PAGES_SECTION}") lists them`);
+      if (count) lines.push(`${pad}- ${s.name}/ — ${count} page${count === 1 ? '' : 's'} of individual tasks (their working memory: tasks/<num>/notes) — read_memory(scope: "${opts.scope}", id: "${opts.id}", path: "${TASK_PAGES_SECTION}") lists them`);
       continue;
     }
     const subtree = renderEntries(s.children ?? [], depth + 1, opts);
@@ -1112,21 +1113,21 @@ export function buildWikiPromptContext(args: {
     const parts = [`# ${heading} instructions`];
     for (const page of pages) if (page.body) parts.push(page.body);
     for (const page of pinned) if (page.body) parts.push(page.body);
-    if (toc) parts.push(`## ${heading} wiki — skills & memories (titles only; open before relying on one)\n${toc}`);
+    if (toc) parts.push(`## ${heading} Memory — skills & facts (titles only; open before relying on one)\n${toc}`);
     sections.push(parts.join('\n\n'));
   }
   if (hasWiki) {
     const apiBase = (s: { scope: WikiScope; id: string }) =>
-      s.scope === 'project' ? `/api/projects/${s.id}/wiki` : `/api/organizations/${s.id}/wiki`;
+      s.scope === 'project' ? `/api/projects/${s.id}/memory` : `/api/organizations/${s.id}/memory`;
     sections.push(
-      `Wiki access (works from any world, including cloud sandboxes): read_wiki(scope, id, path?) — no path lists a full table of contents (expanding any [more…]), a section path lists that section, a skill path returns its full markdown; search_wiki(scope, id, query) greps every wiki page. ` +
-        (args.projectId ? `Both read the project wiki as your task has it; add task (a task's number or id, and attempt for another attempt) to read another task's unmerged version, e.g. a task you review: read_wiki("project", "${args.projectId}", "<path>", task: "123"). ` : '') +
+      `Memory access (works from any world, including cloud sandboxes): read_memory(scope, id, path?) — no path lists a full table of contents (expanding any [more…]), a section path lists that section, a skill or fact path returns its full markdown; search_memory(scope, id, query) greps every page. ` +
+        (args.projectId ? `Both read the project Memory as your task has it; add task (a task's number or id, and attempt for another attempt) to read another task's unmerged version, e.g. a task you review: read_memory("project", "${args.projectId}", "<path>", task: "123"). ` : '') +
         `Scopes here: ${scopes.map((s) => `${s.scope} id "${s.id}"`).join(', ')}. ` +
-        `To add or update an entry, platform_request PUT ${scopes.map(apiBase).join('/page or ')}/page with {path, content, kind} (SKILL.md format: YAML frontmatter name/description/labels/importance, then markdown; label an entry \`default\` to inline it into every task). ` +
+        `To add or update an entry, platform_request PUT ${scopes.map(apiBase).join('/page or ')}/page with {path, content, kind: "skill" | "fact"} (SKILL.md format: YAML frontmatter name/description/labels/importance, then markdown; label an entry \`default\` to inline it into every task). ` +
         (args.projectId && args.projectWikiCheckout
-          ? `The project wiki is Git-tracked: it is the checkout ${args.projectWikiCheckout} on this task's branch, and an edit to it — a file you change there, or a PUT of a project page, which commits to that branch — reaches the wiki only when your pull request lands. Commit your file edits and finish with open_pr exactly as for code, also when the wiki is the only thing you changed. `
+          ? `The project Memory is Git-tracked: it is the checkout ${args.projectWikiCheckout} on this task's branch, and an edit to it — a file you change there, or a PUT of a project page, which commits to that branch — reaches Memory only when your pull request lands. Commit your file edits and finish with open_pr exactly as for code, also when Memory is the only thing you changed. `
           : '') +
-        `To inline a page/label/folder into a task's context, reference it as \`[[proj:<path>]]\` / \`[[org:<path>]]\` (a whole label is \`[[proj:tag:<label>]]\`, a folder is \`[[proj:<section>/*]]\`); create_task also accepts a \`wikiContext\` array of these references.`,
+        `To inline a page/label/folder into a task's context, reference it as \`[[proj:<path>]]\` / \`[[org:<path>]]\` (a whole label is \`[[proj:tag:<label>]]\`, a folder is \`[[proj:<section>/*]]\`); create_task also takes an array of these references as the new task's memory context.`,
     );
   }
   return sections.join('\n\n');
