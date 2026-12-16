@@ -121,7 +121,7 @@ describe.skipIf(skipLive || !token)('a fork of someone else\'s repository, again
     const head = await commitFile(forkSlug, branch, `proposals/${branch.split('/')[1]}.txt`, 'proposed\n', 'Propose a change');
 
     const page = upstreamPullRequestUrl(UPSTREAM, { base: fork.upstream!.defaultBranch, headRepository: forkSlug,
-      head: branch, title: 'Live fork proposal', body: 'From the live suite' });
+      head: branch, title: 'Live fork proposal', description: { text: 'From the live suite' } });
     const compare = await fetch(page, { redirect: 'manual' });
     expect(compare.status, page).toBe(200);
     expect(await compare.text()).toContain('Open a pull request');
@@ -129,7 +129,7 @@ describe.skipIf(skipLive || !token)('a fork of someone else\'s repository, again
     const api = new GithubPrApi(token!);
     const headOwner = forkSlug.split('/')[0]!;
     const opened = await api.openOrUpdate(UPSTREAM, { head: branch, base: fork.upstream!.defaultBranch, headOwner,
-      title: 'Live fork proposal', body: 'From the live suite' });
+      title: 'Live fork proposal', description: { text: 'From the live suite' } });
     expect(opened.created).toBe(true);
     prNumber = opened.pr.number;
     expect(opened.pr).toMatchObject({ state: 'open', headSha: head });
@@ -137,7 +137,7 @@ describe.skipIf(skipLive || !token)('a fork of someone else\'s repository, again
     // The same branch name in the upstream itself is a different head.
     await expect(api.findByHead(UPSTREAM, branch)).resolves.toBeUndefined();
     const again = await api.openOrUpdate(UPSTREAM, { head: branch, base: fork.upstream!.defaultBranch, headOwner,
-      title: 'Live fork proposal (updated)', body: 'From the live suite' });
+      title: 'Live fork proposal (updated)', description: { text: 'From the live suite' } });
     expect(again).toMatchObject({ created: false, pr: { number: prNumber, title: 'Live fork proposal (updated)' } });
 
     const readiness = await until(() => api.readiness(UPSTREAM, prNumber!), (r) => r.mergeable !== 'UNKNOWN');

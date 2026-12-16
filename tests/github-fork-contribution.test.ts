@@ -182,7 +182,7 @@ describe('software-dev 1.28 on a fork of someone else\'s repository', () => {
     expect(page.searchParams.get('quick_pull')).toBe('1');
     expect(page.searchParams.get('title')).toBe('Fix the widget');
     // The body describes the change (its commit), not "1 file(s) changed.".
-    expect(page.searchParams.get('body')).toBe('fix');
+    expect(page.searchParams.get('body')).toMatch(/^<!-- tavya:description ([0-9a-f]{32}) -->\nfix\n<!-- \/tavya:description \1 -->$/);
     // The ask says how to skip it next time.
     expect(waiting.waitingFor.detail).toContain('[save a GitHub token](/profile#github-token)');
     // tavya tried no write it could not make.
@@ -228,7 +228,7 @@ describe('software-dev 1.28 on a fork of someone else\'s repository', () => {
       expect(prs[0]).toMatchObject({ title: 'Fix the widget', head: { ref: branch } });
       // Maintainers see the change, not this deployment's task references.
       expect(prs[0].body).not.toMatch(/task_/);
-      expect(prs[0].body).toBe('Fix the frobnicator\n\nIt crashed on empty input.');
+      expect(prs[0].body).toContain('\nFix the frobnicator\n\nIt crashed on empty input.\n');
       const opened = upstreamWrites().filter((call) => call.method === 'POST');
       expect(opened).toEqual([expect.objectContaining({ auth: `Bearer ${PERSONAL_TOKEN}`,
         body: expect.objectContaining({ head: `jane:${branch}`, base: 'main' }) })]);

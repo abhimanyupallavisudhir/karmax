@@ -71,7 +71,7 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  *                                   report `fresh session` and go on
  *   @decide <action> :: <reason>    resolve agent verdict (resume/retryStage/gotoStage/parkUntil/escalate)
  *   @confirm <action> [:: text]     confirm agent verdict (confirm/revise/reject)
- *   @openpr                         explicitly request the PR/Review cycle
+ *   @openpr [description]           explicitly request the PR/Review cycle (with open_pr's description)
  *   @incomplete                     do NOT signal completion this turn
  *   @profile                        echo this turn's model/effort (`profile: <model>/<effort>`)
  *   @sleep <ms>                     await, but abort promptly if cancelled (tests mid-turn cancel)
@@ -318,14 +318,16 @@ export class MockAdapter implements AgentAdapter {
           break;
         }
         case 'ship': {
-          // @ship <name> [+data] [:: title] — open_pr with `branch` (and `data`):
+          // @ship <name> [+data] [:: title [:: description]] — open_pr with `branch` (and `data`):
           // that branch's pull request opens on its own and the turn goes on (SPEC §11.1).
-          const [named, title = ''] = splitOn(rest, '::');
+          const [named, titled = ''] = splitOn(rest, '::');
+          const [title = '', description = ''] = splitOn(titled, '::');
           const data = /\s\+data\s*$/.test(named);
           const name = named.replace(/\s\+data\s*$/, '');
           try {
             if (!ctx.shipBranch) throw new Error('not available in this turn');
-            const shipped = await ctx.shipBranch({ name: name.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(data ? { data: true } : {}) });
+            const shipped = await ctx.shipBranch({ name: name.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(data ? { data: true } : {}),
+              ...(description.trim() ? { description: description.trim() } : {}) });
             outputs.push(`shipped: ${name.trim()} as ${shipped.childTaskId} on ${shipped.branch}`);
           } catch (e: any) {
             outputs.push(`ship refused: ${e?.message ?? e}`);
@@ -530,7 +532,8 @@ export class MockAdapter implements AgentAdapter {
           break;
         }
         case 'openpr':
-          ctx.openPr();
+          // @openpr [description] — open_pr, with the pull request's description.
+          ctx.openPr(rest.trim() || undefined);
           outputs.push('open PR');
           break;
         case 'incomplete':
