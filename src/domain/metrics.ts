@@ -207,9 +207,12 @@ export const SETUP_PHASES: Record<string, string> = {
   services: 'Starting services',
   'fork-wait': 'Waiting for the forked task',
   fork: 'Restoring the source task’s files',
+  wait: 'Waiting for a machine',
 };
-/** Phases spent waiting with no computer of the task's running: for a machine (a full provider, a runner queue, the router), for a forked task to pause. */
-export const SETUP_WAITING_PHASES = ['pick', 'fork-wait'] as const;
+/** Time any phase spent marked waiting for room (SetupLog.wait: a full provider, a runner queue), moved out of that phase. */
+export const SETUP_WAIT_KEY = 'wait';
+/** Time with no computer of the task's working: picking one, waiting for room in any phase, waiting for a forked task to pause. */
+export const SETUP_WAITING_PHASES = ['pick', 'fork-wait', SETUP_WAIT_KEY] as const;
 export const setupPhaseLabel = (key: string) => SETUP_PHASES[key] ?? key;
 
 /** A run's machine time: all of it but the waiting phases. */

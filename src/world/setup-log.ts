@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { describeMachine, type MachineShape } from '../domain/computer.js';
 import { providerLabel } from '../domain/computer-limits.js';
-import { setupMachineMs, type SetupSummary } from '../domain/metrics.js';
+import { SETUP_WAIT_KEY, setupMachineMs, type SetupSummary } from '../domain/metrics.js';
 
 /**
  * A task's setup, step by step, in its conversation (wiki features/setup-steps).
@@ -59,7 +59,10 @@ interface Phase { id: string; key: string; title: string; kind: 'status' | 'comm
   /** It waits for room, not works: the console shows no spinner (`SetupLog.wait`). */
   waiting?: boolean;
   /** When it started (wall clock: a phase carried on by the next attempt spans both). */
-  startedAt?: number }
+  startedAt?: number;
+  /** Since when it waits for room (`waiting`), and how long it waited before: time that is no machine's work, whatever the phase. */
+  waitingSince?: number;
+  waitedMs?: number }
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g;
 
@@ -191,7 +194,14 @@ export class SetupLog {
     const open = this.current;
     if (!open) return;
     this.current = undefined;
-    if (open.startedAt != null) this.phaseMs[open.key] = (this.phaseMs[open.key] ?? 0) + Math.max(0, this.now() - open.startedAt);
+    if (open.startedAt != null) {
+      // Waiting for room is timed by state, not by phase: a provider refusing while the computer starts (or a restore
+      // waits) leaves `start` waiting for as long as it takes, and that is capacity, not setup's work (SETUP_WAIT_KEY).
+      this.endWait(open);
+      const all = Math.max(0, this.now() - open.startedAt), waited = Math.min(all, open.waitedMs ?? 0);
+      if (all - waited > 0) this.phaseMs[open.key] = (this.phaseMs[open.key] ?? 0) + all - waited;
+      if (waited > 0) this.phaseMs[SETUP_WAIT_KEY] = (this.phaseMs[SETUP_WAIT_KEY] ?? 0) + waited;
+    }
     await this.write({ id: open.id, kind: open.kind, phase, title: open.title, ...(detail ?? open.detail ? { detail: detail ?? open.detail } : {}),
       ...(open.waiting ? { waiting: false } : {}) });
   }
@@ -210,12 +220,20 @@ export class SetupLog {
     await this.write({ id: this.current.id, kind, phase: 'started', title: this.current.title, ...(detail ? { detail } : {}) });
   }
 
+  /** A phase's wait for room ends now: its span joins what it waited. */
+  private endWait(open: Phase): void {
+    if (open.waitingSince == null) return;
+    open.waitedMs = (open.waitedMs ?? 0) + Math.max(0, this.now() - open.waitingSince);
+    open.waitingSince = undefined;
+  }
+
   /** How far the current phase has got: written at most every SETUP_PROGRESS_MS. */
   async progress(detail: string, force = false): Promise<void> {
     const open = this.current;
     if (!open || this.finished) return;
     // Under way again after a wait: said at once.
     const waited = !!open.waiting;
+    this.endWait(open);
     open.waiting = false;
     open.detail = detail;
     if (!force && !waited && this.now() - this.lastProgress < SETUP_PROGRESS_MS) return;
@@ -233,6 +251,7 @@ export class SetupLog {
     const open = this.current;
     if (!open || open.waiting && open.detail === detail) return;
     open.detail = detail;
+    if (!open.waiting) open.waitingSince = this.now();
     open.waiting = true;
     this.lastProgress = this.now();
     await this.write({ id: open.id, kind: open.kind, phase: 'updated', title: open.title, detail, waiting: true });

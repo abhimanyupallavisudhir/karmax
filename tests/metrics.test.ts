@@ -150,6 +150,37 @@ describe('metrics vocabulary', () => {
     await next.end();
     expect(summaries).toEqual([{ run: 'setup', turnId: first.turnId, outcome: 'completed', startedAt: NOW, endedAt: NOW + 82 * MIN, ms: 82 * MIN,
       machineMs: 22 * MIN, phases: { pick: 60 * MIN, start: 2 * MIN, data: 18 * MIN, command: 2 * MIN } }]);
+    // Waiting for room inside another phase (a provider refusing as the computer starts, suspended for 3 h and carried on):
+    // the wait is no machine's work, whatever the phase.
+    summaries.length = 0;
+    clock = NOW;
+    const refused = new SetupLog(deps, 'setup');
+    await refused.begin();
+    await refused.phase('pick', 'Picking a computer');
+    clock += MIN;
+    await refused.phase('start', 'Starting the computer');
+    clock += 2 * MIN;
+    await refused.wait('start', 'Starting the computer', 'Waiting for a machine: Hetzner is full.');
+    clock += 30 * MIN;
+    const kept = JSON.parse(JSON.stringify(await refused.suspend()));
+    clock += 150 * MIN;
+    const again = new SetupLog(deps, 'setup', kept);
+    await again.phase('pick', 'Picking a computer');
+    clock += MIN;
+    await again.phase('start', 'Starting the computer');
+    clock += 4 * MIN;
+    // A wait that ends with progress in the same phase counts only its own span.
+    await again.wait('start', 'Starting the computer', 'Waiting for a machine: queued');
+    clock += 10 * MIN;
+    await again.progress('booting');
+    clock += MIN;
+    await again.end();
+    expect(summaries).toEqual([expect.objectContaining({ ms: 199 * MIN, machineMs: 7 * MIN,
+      phases: { pick: 2 * MIN, start: 7 * MIN, wait: 190 * MIN } })]);
+    expect(setupTimeRose({ machineMs: 20 * summaries[0]!.machineMs, started: 20, runs: 20 }, { machineMs: 20 * 7 * MIN, started: 20, runs: 20, recorded: true },
+      DEFAULT_THRESHOLDS.setupTime).firing).toBe(false);
+    summaries.length = 1;
+
     // Carried on from a release that kept no start: it cannot say how long it took, so it says nothing.
     const { startedAt: _unknown, phaseMs: _none, ...older } = suspended;
     const carried = new SetupLog(deps, 'setup', { ...older, at: clock });

@@ -26251,7 +26251,7 @@ function operationsHtml(m) {
       s.unfinished.now ? `${insNum(s.unfinished.now)} more failed or were stopped.` : '',
       s.recordedFrom ? `Counted since ${s.recordedFrom.slice(0, 10)}.` : ''].filter(Boolean).join(' ');
     // The phase most of the time went to, in a word (its name is in the tooltip).
-    const SHORT = { pick: 'waiting', start: 'booting', checkout: 'cloning', data: 'data', files: 'files', command: 'commands',
+    const SHORT = { pick: 'picking', wait: 'waiting', start: 'booting', checkout: 'cloning', data: 'data', files: 'files', command: 'commands',
       services: 'services', 'fork-wait': 'fork', fork: 'fork' };
     return tile('Setup time', tip, minutes(s.minutes.median.now), d(s.minutes.median, 'down'),
       [s.minutes.p90.now != null ? `p90 ${minutes(s.minutes.p90.now)}` : '', slow && slow.share >= 0.4 ? SHORT[slow.phase] || '' : '']
