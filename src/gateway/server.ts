@@ -183,6 +183,7 @@ import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCook
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
+import { GitHubUnreachableError, githubRefused } from '../integrations/github-merge-rights.js';
 import { CHAT_CREDENTIALS } from '../integrations/chat-platforms.js';
 import { GITHUB_APP_PUBLIC_URL_KEY, GitHubInstallationNotAdministeredError,
   type GithubVaultPushEvent } from '../integrations/github-app.js';
@@ -7260,7 +7261,11 @@ export class Gateway {
           if (!accountId) continue;
           const permissions = await Promise.all(repositories.map(async (slug) => {
             try { return await this.deps.githubApp!.repositoryPermission(userId, slug, accountId); }
-            catch (error) { errors[userId] = error instanceof Error ? error.message : String(error); return undefined; }
+            catch (error) {
+              // Only GitHub's own no leaves someone out; not reaching it is a 503.
+              if (!githubRefused(error)) throw GitHubUnreachableError.from(error, slug);
+              errors[userId] = error instanceof Error ? error.message : String(error); return undefined;
+            }
           }));
           if (permissions.every((permission) => permission?.canMerge)) eligibleUserIds.push(userId);
         }
