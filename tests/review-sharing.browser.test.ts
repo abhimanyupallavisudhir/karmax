@@ -308,7 +308,7 @@ it('shows a shared SVG attachment only as an image: opened raw it downloads, and
     await page.goto(taskUrl);
     await page.locator('.review-tile').first().waitFor();
     const made = await page.evaluate(async (task) => (await fetch(`/api/tasks/${task}/review-shares`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ kind: 'file', artifact: 'review-chart' }) })).json(), taskId);
+      body: JSON.stringify({ kind: 'file', artifact: 'review-chart' }) })).json() as Promise<{ url: string }>, taskId);
     expect(made.url).toMatch(/^\/share\/files\/[A-Za-z0-9_-]{43}$/);
     for (const variant of ['light', 'dark'] as const) {
       const visitor = await outsider({ colorScheme: variant });
