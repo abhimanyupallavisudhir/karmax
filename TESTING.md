@@ -84,7 +84,7 @@ shard and `deploy artifacts` pass. To reproduce a failing shard, run the same
 slice locally:
 
 ```bash
-npx vitest run --shard=2/17
+npx vitest run --shard=2/18
 ```
 
 A few files take minutes while most take under a second, so shards are
