@@ -1,4 +1,10 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import pg from 'pg';
 import { describe, expect, it } from 'vitest';
+import { Store, openStore } from '../src/store/db.js';
 import { NUL_STANDIN } from '../src/store/sql.js';
 import { storeBackends } from './helpers/store-backends.js';
 
@@ -120,6 +126,39 @@ describe.each(storeBackends)('a NUL in stored text ($name)', ({ name, open }) =>
       await db.prepare('UPDATE tasks SET params = params, lastView = lastView WHERE id = ?').run(task.id);
     } finally {
       await store.close();
+    }
+  });
+
+  // The SQLite → PostgreSQL import copies rows as they are: an old SQLite row
+  // holding these escapes (SQLite takes them) must not fail the import on the check.
+  it.runIf(name === 'PostgreSQL')('imports a SQLite store whose tasks hold escapes jsonb refuses, as jsonText would write them', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nul-import-'));
+    const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+    const base = process.env.KARMAX_TEST_POSTGRES_URL!;
+    const admin = async (sql: string) => { const client = new pg.Client({ connectionString: base }); await client.connect(); try { await client.query(sql); } finally { await client.end(); } };
+    try {
+      const file = path.join(dir, 'karmax.db');
+      const legacy = await Store.create(file);
+      await legacy.claimPersonalOrganization('owner');
+      const project = await legacy.createProject('Legacy');
+      const task = await legacy.createTask({ projectId: project.id, title: 'T', workflow: 'software-dev', workflowVersion: '1.30.0',
+        createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x' } as any });
+      await (legacy as any).db.prepare('UPDATE tasks SET params = ?, lastView = ? WHERE id = ?')
+        .run(JSON.stringify({ prompt: 'nul \u0000 text \\u0000' }), JSON.stringify({ status: 'done', error: 'lone \ud800' }), task.id);
+      await legacy.close();
+      await admin(`CREATE SCHEMA ${schema}`);
+      const url = new URL(base);
+      url.searchParams.set('options', `-c search_path=${schema}`);
+      const { store, migration } = await openStore(file, url.toString());
+      try {
+        expect(migration?.rows).toBeGreaterThan(0);
+        const read = (await store.getTask(task.id))!;
+        expect((read.params as any).prompt).toBe('nul ␀ text \\u0000');
+        expect((read.lastView as any).error).toBe('lone �');
+      } finally { await store.close(); }
+    } finally {
+      await admin(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

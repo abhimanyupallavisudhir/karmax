@@ -828,7 +828,12 @@ export class Store {
    * as jsonText would.
    */
   private async migrateJsonChecks(): Promise<void> {
-    if (this.db.dialect !== 'postgres') return;
+    // Marked on SQLite too, which checks nothing: both backends seed the same
+    // rows, as the SQLite → PostgreSQL import's row counts require.
+    if (this.db.dialect !== 'postgres') {
+      if (!(await this.kvGet('migration:tasks-json-checked'))) await this.kvSet('migration:tasks-json-checked', '1');
+      return;
+    }
     await this.db.exec(`CREATE OR REPLACE FUNCTION karmax_json_checked() RETURNS trigger LANGUAGE plpgsql AS '
       BEGIN
         IF TG_ARGV[0] = ''params'' THEN PERFORM NEW.params::jsonb; ELSE PERFORM NEW."lastView"::jsonb; END IF;
