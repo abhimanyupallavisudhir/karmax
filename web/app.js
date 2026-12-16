@@ -9777,7 +9777,9 @@ function storeFormHint(item) {
 // opens there.
 function chooseStoreProject(id) {
   const name = (S.taskStore?.[storeProjectId()] || []).find((item) => item.id === id)?.name || 'Task';
-  pickProject(`${name} in…`, (projectId) => spaNavigate(storeTaskRoute(projectId, id)));
+  // Chosen from this list, it goes back here (taskOrigin), like a row's own link.
+  const from = hereOrigin();
+  pickProject(`${name} in…`, (projectId) => spaNavigate(storeTaskRoute(projectId, id), { from }));
 }
 // The store's rows the query's words match (name or summary).
 function storeViewHtml() {
@@ -9848,6 +9850,7 @@ function wireTaskStore() {
 }
 // Run or install a store task in one click.
 async function runStoreItem(projectId, id, button) {
+  const from = hereOrigin(); // what it opens goes back to the list it was run from
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
   // Installing an Authorizer says what it risks first, as making one does.
@@ -9860,18 +9863,18 @@ async function runStoreItem(projectId, id, button) {
     refreshTasks();
     // One that starts its first run when installed shows that run, as Run does.
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
-    if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
+    if (run) { toast('Installed'); go(taskUrl(run.id, run), { from }); }
     else if (storeItemKept(item || {})) {
       // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
-        elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
+        elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task), { from }) } : undefined);
       renderMain();
-    } else go(taskUrl(task.id, task));
+    } else go(taskUrl(task.id, task), { from });
   } catch (e) {
     if (button?.isConnected) button.disabled = false;
     // It needs more authority than this person can grant: its form asks whom to ask.
-    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id));
+    if (isAuthorizationGrantGap(e)) return go(storeTaskRoute(projectId, id), { from });
     showTaskError(e, projectId);
   }
 }
@@ -9880,6 +9883,7 @@ async function runStoreItem(projectId, id, button) {
 // A project that has one already opens it.
 function chooseJudgeWhere(id, button) {
   const ceo = organizationCeoProjectId();
+  const from = hereOrigin();
   openNumberedPicker({ id: 'jw', label: 'Whole organization or a specific project?', placeholder: 'Whole organization or a specific project?',
     inputLabel: 'Whole organization or a specific project', empty: 'No such choice',
     entries: [{ n: 1, name: 'Whole organization', scope: 'organization' }, { n: 2, name: 'A specific project…', scope: 'project' }],
@@ -9887,7 +9891,7 @@ function chooseJudgeWhere(id, button) {
       : pickProject('In which project?', async (projectId) => {
         await loadTaskStore(projectId);
         const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
-        if (there?.installed?.length) return go(storeInstalledRoute(there, projectId));
+        if (there?.installed?.length) return go(storeInstalledRoute(there, projectId), { from });
         return runStoreItem(projectId, id, null);
       }, (project) => !project.coordinator)) });
 }
