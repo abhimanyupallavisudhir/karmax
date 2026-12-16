@@ -3,8 +3,10 @@ import { Pool } from 'pg';
 import { Store } from '../src/store/db.js';
 import { evaluateThresholds, MetricsLedger, metricsReport, MetricsWatch, readThresholds, RECOVERY_MS, writeThresholds } from '../src/platform/metrics.js';
 import {
-  DEFAULT_THRESHOLDS, metricsReportPath, normalizeThresholds, poissonTail, rateRose, ratioRose, setupCause, syntheticTask, thresholdProblems,
+  DEFAULT_THRESHOLDS, metricsReportPath, normalizeThresholds, parseSetupSummary, poissonTail, rateRose, ratioRose, setupCause, setupMachineMs,
+  setupSummaryFromSteps, setupTimeRose, syntheticTask, thresholdProblems, type SetupSummary,
 } from '../src/domain/metrics.js';
+import { SetupLog } from '../src/world/setup-log.js';
 import { factId, openIncident, openIncidents, readDays, readFacts, readOutcomes } from '../src/store/metrics.js';
 import { insertTouch } from '../src/store/attention.js';
 
@@ -58,7 +60,20 @@ async function seed(now = NOW) {
   /** A task whose view names a merged pull request (as tasks.lastView does once it is done). */
   const withPr = (taskId: string, number = 1) => store.db.prepare('UPDATE tasks SET lastView = ? WHERE id = ?')
     .run(JSON.stringify({ status: 'done', pr: { number, merged: true }, prs: [{ number, merged: true }] }), taskId);
-  return { store, organization, web, api, task, event, view, admission, usage, delivery, ledger, days, total, outcomes, withPr };
+  /** A setup run that ended, as SetupLog writes it: its summary event (and, with `steps`, its steps too, through the real log).
+   * `phases` in minutes, run in that order from `at`; the run ends when the last one does. */
+  const setupRun = async (taskId: string, at: number, phases: Array<[string, number]>,
+    options: { outcome?: 'completed' | 'failed'; run?: 'setup' | 'restore'; summary?: boolean; steps?: boolean } = {}) => {
+    let clock = at;
+    const log = new SetupLog({ now: () => clock,
+      record: (payload) => (options.steps ? event(taskId, 'agent.activity', payload, clock) : Promise.resolve()),
+      ...(options.summary === false ? {} : { ended: (summary: SetupSummary) => event(taskId, 'setup.ended', { ...summary }, clock) }) }, options.run ?? 'setup');
+    await log.begin();
+    for (const [key, minutes] of phases) { await log.phase(key, key); clock += minutes * MIN; }
+    await log.end(options.outcome === 'failed' ? new Error('No space left on device') : undefined);
+    return log.turnId;
+  };
+  return { store, organization, web, api, task, event, view, admission, usage, delivery, ledger, days, total, outcomes, withPr, setupRun };
 }
 
 describe('metrics vocabulary', () => {
@@ -89,7 +104,7 @@ describe('metrics vocabulary', () => {
       restarts: { enabled: false, factor: 3, min: 5 }, masterRed: { enabled: true, hours: 2 } });
     expect(thresholdProblems({ restarts: { factor: 3 } })).toEqual([]);
     expect(thresholdProblems({ restarts: { hours: 3 }, nope: {}, masterRed: { hours: 'x' } })).toEqual([
-      'restarts has no "hours"', 'unknown rule "nope" (restarts, setupFailures, projectSetup, masterRed, costPerLanded, attentionPerTask, successRate)',
+      'restarts has no "hours"', 'unknown rule "nope" (restarts, setupFailures, projectSetup, masterRed, costPerLanded, attentionPerTask, setupTime, successRate)',
       'masterRed.hours must be a positive number']);
   });
 
@@ -111,6 +126,96 @@ describe('metrics vocabulary', () => {
     expect(deploy.summary).toContain('Since the deploy at 2026-12-03 12:00 UTC: 6 restarted of 20 attempts (30.0 %) vs 2.5 % before');
     expect(ratioRose({ amount: 30, landed: 10 }, { amount: 10, landed: 10 }, { enabled: true, factor: 1.5, min: 5 }, String).firing).toBe(true);
     expect(ratioRose({ amount: 30, landed: 4 }, { amount: 10, landed: 10 }, { enabled: true, factor: 1.5, min: 5 }, String).firing).toBe(false);
+  });
+
+  it('times a setup run phase by phase, machine time without waiting for a machine, across a wait for room', async () => {
+    let clock = NOW;
+    const summaries: SetupSummary[] = [];
+    const deps = { now: () => clock, record: async () => undefined, ended: async (summary: SetupSummary) => { summaries.push(summary); } };
+    const first = new SetupLog(deps, 'setup');
+    await first.begin();
+    await first.phase('pick', 'Picking a computer');
+    clock += 20 * MIN;
+    // No machine free: the run waits for room, and the next attempt carries it on.
+    const suspended = (await first.suspend())!;
+    expect(summaries).toEqual([]);
+    clock += 40 * MIN;
+    const next = new SetupLog(deps, 'setup', JSON.parse(JSON.stringify(suspended)));
+    await next.phase('start', 'Starting the computer');
+    clock += 2 * MIN;
+    await next.phase('data', 'Restoring project data');
+    clock += 18 * MIN;
+    await next.command('pip install -r requirements.txt', async () => { clock += MIN; return { code: 0, stdout: '', stderr: '' }; });
+    await next.command('make', async () => { clock += MIN; return { code: 0, stdout: '', stderr: '' }; });
+    await next.end();
+    expect(summaries).toEqual([{ run: 'setup', turnId: first.turnId, outcome: 'completed', startedAt: NOW, endedAt: NOW + 82 * MIN, ms: 82 * MIN,
+      machineMs: 22 * MIN, phases: { pick: 60 * MIN, start: 2 * MIN, data: 18 * MIN, command: 2 * MIN } }]);
+    // Waiting for room inside another phase (a provider refusing as the computer starts, suspended for 3 h and carried on):
+    // the wait is no machine's work, whatever the phase.
+    summaries.length = 0;
+    clock = NOW;
+    const refused = new SetupLog(deps, 'setup');
+    await refused.begin();
+    await refused.phase('pick', 'Picking a computer');
+    clock += MIN;
+    await refused.phase('start', 'Starting the computer');
+    clock += 2 * MIN;
+    await refused.wait('start', 'Starting the computer', 'Waiting for a machine: Hetzner is full.');
+    clock += 30 * MIN;
+    const kept = JSON.parse(JSON.stringify(await refused.suspend()));
+    clock += 150 * MIN;
+    const again = new SetupLog(deps, 'setup', kept);
+    await again.phase('pick', 'Picking a computer');
+    clock += MIN;
+    await again.phase('start', 'Starting the computer');
+    clock += 4 * MIN;
+    // A wait that ends with progress in the same phase counts only its own span.
+    await again.wait('start', 'Starting the computer', 'Waiting for a machine: queued');
+    clock += 10 * MIN;
+    await again.progress('booting');
+    clock += MIN;
+    await again.end();
+    expect(summaries).toEqual([expect.objectContaining({ ms: 199 * MIN, machineMs: 7 * MIN,
+      phases: { pick: 2 * MIN, start: 7 * MIN, wait: 190 * MIN } })]);
+    expect(setupTimeRose({ machineMs: 20 * summaries[0]!.machineMs, started: 20, runs: 20 }, { machineMs: 20 * 7 * MIN, started: 20, runs: 20, recorded: true },
+      DEFAULT_THRESHOLDS.setupTime).firing).toBe(false);
+    summaries.length = 1;
+
+    // Carried on from a release that kept no start: it cannot say how long it took, so it says nothing.
+    const { startedAt: _unknown, phaseMs: _none, ...older } = suspended;
+    const carried = new SetupLog(deps, 'setup', { ...older, at: clock });
+    await carried.phase('start', 'Starting the computer');
+    await carried.end();
+    expect(summaries).toHaveLength(1);
+    expect(setupMachineMs(10 * MIN, { pick: 3 * MIN, 'fork-wait': 2 * MIN, start: 5 * MIN })).toBe(5 * MIN);
+    expect(parseSetupSummary({ ...summaries[0] })).toEqual(summaries[0]);
+    expect(parseSetupSummary({ ms: 'x', turnId: 't', outcome: 'completed', startedAt: 1, endedAt: 2 })).toBeUndefined();
+    // A run from before summaries, from its steps (`<n>-<key>`, turn `<id>/1`).
+    expect(setupSummaryFromSteps({ turnId: 'setup-1/1', title: 'Restoring computer', outcome: 'failed', startedAt: 0, endedAt: 10 * MIN,
+      phases: [{ step: '1-pick', startedAt: 0, endedAt: MIN }, { step: '2-files', startedAt: MIN, endedAt: 9 * MIN }] }))
+      .toEqual({ run: 'restore', turnId: 'setup-1', outcome: 'failed', startedAt: 0, endedAt: 10 * MIN, ms: 10 * MIN, machineMs: 9 * MIN,
+        phases: { pick: MIN, files: 8 * MIN } });
+    expect(setupSummaryFromSteps({ turnId: 's/1', title: 'Setting up computer', outcome: 'started', startedAt: 0, endedAt: 1, phases: [] })).toBeUndefined();
+  });
+
+  it('fires on setup machine time per task started up ×1.5 and 5 minutes, with 20 tasks started in each week', () => {
+    const rule = DEFAULT_THRESHOLDS.setupTime;
+    const week = (minutesPerTask: number, started: number, recorded = true) => ({ machineMs: minutesPerTask * started * MIN, started, runs: started, recorded });
+    expect(setupTimeRose(week(10.5, 48), week(3, 50), rule)).toMatchObject({ firing: true, value: 10.5, previous: 3,
+      summary: 'Last 7 days: 10.5 min of setup machine time per task started (8.4 h over 48 setup runs, 48 tasks started) vs 3.0 min (50 tasks started) the 7 days before' });
+    // The minimum sample, at its edges, in either week.
+    expect(setupTimeRose(week(10, 20), week(2, 20), rule).firing).toBe(true);
+    expect(setupTimeRose(week(10, 19), week(2, 20), rule).firing).toBe(false);
+    expect(setupTimeRose(week(10, 20), week(2, 19), rule).firing).toBe(false);
+    // ×1.5 but less than 5 minutes more; 5 minutes more but under ×1.5.
+    expect(setupTimeRose(week(1.5, 50), week(0.5, 50), rule).firing).toBe(false);
+    expect(setupTimeRose(week(14, 50), week(10, 50), rule).firing).toBe(false);
+    expect(setupTimeRose(week(15, 50), week(10, 50), rule).firing).toBe(true);
+    // A week before setup time was recorded is not a fast one.
+    expect(setupTimeRose(week(10, 50), week(0, 50, false), rule)).toMatchObject({ firing: false, previous: null });
+    expect(setupTimeRose(week(10, 50), week(0, 50, false), rule).summary).toContain('vs — (not recorded yet)');
+    expect(normalizeThresholds({ setupTime: { minutes: 10, factor: 2 } }).setupTime).toEqual({ enabled: true, factor: 2, min: 20, minutes: 10 });
+    expect(thresholdProblems({ setupTime: { minutes: 0 }, restarts: { minutes: 3 } })).toEqual(['setupTime.minutes must be a positive number', 'restarts has no "minutes"']);
   });
 
   it('builds the tool’s path', () => {
@@ -198,6 +303,153 @@ for (const name of BACKENDS) {
       await f.store.deleteTask(dropped.id);
       expect((await readFacts(f.store.db, f.organization.id, ['ci.rerun'], 0, Number.MAX_SAFE_INTEGER)).map((fact) => fact.dim)).toEqual(['infrastructure']);
       expect(await f.outcomes()).toEqual({ Shipped: 'landed/pr', 'Broken setup': 'open/stuck' });
+      await f.store.close();
+    });
+
+    it('measures setup time per run from its summary: median, p90, machine time, the slowest phase and projects, against the week before', async () => {
+      backend = name;
+      const f = await seed();
+      const started = async (projectId: string, title: string, at: number) => { const t = await f.task(projectId, title); await f.view(t.id, { stage: 'setup' }, at); return t; };
+      // The week before: two quick setups.
+      for (const i of [1, 2]) await f.setupRun((await started(f.web.id, `Before ${i}`, NOW - 9 * DAY)).id, NOW - 9 * DAY, [['pick', 1], ['start', 1], ['checkout', 1]]);
+      // This week: Web's tasks restore 18 minutes of data; Backend's are quick; one fails after restoring for 10 minutes.
+      const big = await started(f.web.id, 'Big data', NOW - 2 * DAY);
+      await f.setupRun(big.id, NOW - 2 * DAY, [['pick', 2], ['start', 1], ['checkout', 1], ['data', 18], ['command', 1]]);
+      await f.setupRun((await started(f.web.id, 'Big data 2', NOW - DAY)).id, NOW - DAY, [['pick', 1], ['start', 1], ['data', 18]]);
+      await f.setupRun((await started(f.api.id, 'Quick', NOW - DAY)).id, NOW - DAY, [['pick', 1], ['start', 1], ['checkout', 1]]);
+      await f.setupRun((await started(f.web.id, 'Disk full', NOW - 3 * HOUR)).id, NOW - 3 * HOUR, [['pick', 1], ['start', 1], ['data', 10]], { outcome: 'failed' });
+      // Its computer brought back from its checkpoint later: a restore run.
+      await f.setupRun(big.id, NOW - HOUR, [['pick', 1], ['start', 1], ['files', 2]], { run: 'restore' });
+      await f.ledger.project();
+      expect(await f.total('setup.time')).toBe(6);
+      expect(await f.total('setup.time', 'restore')).toBe(1);
+      expect(await f.total('setup.machine')).toBe(7);
+      // Read again from scratch: nothing counted twice.
+      const before = await readDays(f.store.db, f.organization.id, 0, 1e9);
+      await f.store.kvDelete('metrics:cursor');
+      await f.ledger.project();
+      expect(await readDays(f.store.db, f.organization.id, 0, 1e9)).toEqual(before);
+
+      const report = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      const setup = report.setup;
+      // Ready runs this week: 23, 20, 3 and 4 minutes; the failed one is not a time to ready.
+      expect(setup.runs).toEqual({ now: 4, prev: 2, change: 1 });
+      expect(setup.unfinished.now).toBe(1);
+      expect(setup.minutes.median.now).toBe(20);
+      expect(setup.minutes.p90.now).toBe(23);
+      expect(setup.minutes.median.prev).toBe(3);
+      // Machine time leaves out picking: 21 + 19 + 2 + 11 + 3 minutes = 56 over 4 tasks started.
+      expect(setup.machineHours.now).toBeCloseTo(56 / 60, 1);
+      expect(setup.machineMinutesPerTask).toEqual({ now: 14, prev: 2, change: 6 });
+      expect(setup.slowestPhase).toMatchObject({ phase: 'data', label: 'Restoring project data', minutesPerRun: 15.3 });
+      // 46 of the 62 minutes of phases this week.
+      expect(setup.slowestPhase!.share).toBeCloseTo(46 / 62, 2);
+      expect(setup.byPhase.map((phase) => phase.phase).slice(0, 3)).toEqual(['data', 'pick', 'start']);
+      expect(setup.byPhase.at(-1)).toMatchObject({ phase: 'command', label: 'Setup commands', runs: 1 });
+      expect(setup.byProject.map((project) => [project.name, project.runs, project.medianMinutes])).toEqual([['Web', 3, 20], ['Backend', 1, 3]]);
+      expect(report.daily.series.setupHours.reduce((sum, hours) => sum + hours, 0)).toBeCloseTo(56 / 60 + 6 / 60, 1);
+      // One project's view.
+      expect((await metricsReport(f.store, f.organization.id, { now: NOW, days: 7, projectId: f.api.id })).setup.minutes.median.now).toBe(3);
+      await f.store.close();
+    });
+
+    it('reads setup runs recorded before summaries from their steps once, and counts a run found both ways once', async () => {
+      backend = name;
+      const f = await seed();
+      const old = await f.task(f.web.id, 'Old');
+      await f.view(old.id, { stage: 'setup' }, NOW - 3 * DAY);
+      // Before setup.ended existed: steps only.
+      await f.setupRun(old.id, NOW - 3 * DAY, [['pick', 5], ['start', 1], ['data', 12]], { summary: false, steps: true });
+      // Under way (no end yet): not a run to count.
+      const open = await f.task(f.web.id, 'Open');
+      await f.event(open.id, 'agent.activity', { id: 'setup', kind: 'setup', phase: 'started', title: 'Setting up computer', role: 'setup', turnId: 'setup-open', attempt: 1 }, NOW - HOUR);
+      // A run with both its steps and its summary.
+      const both = await f.task(f.api.id, 'Both');
+      await f.view(both.id, { stage: 'setup' }, NOW - DAY);
+      await f.setupRun(both.id, NOW - DAY, [['pick', 1], ['checkout', 2]], { steps: true });
+      await f.ledger.project();
+      expect(await f.total('setup.time')).toBe(2);
+      expect(await f.total('setup.machine')).toBe(2);
+      const facts = await readFacts(f.store.db, f.organization.id, ['setup.machine', 'setup.time'], 0, Number.MAX_SAFE_INTEGER);
+      expect(facts.filter((fact) => fact.taskId === old.id).map((fact) => [fact.metric, fact.value])).toEqual([['setup.machine', 13 * MIN], ['setup.time', 18 * MIN]]);
+      // Setup time is whole from the first run found.
+      expect((await f.ledger.coverage())!.setupFrom).toBe(NOW - 3 * DAY);
+      // Once: deleting what it found does not bring it back on the next pass.
+      await f.store.db.prepare(`DELETE FROM metric_facts WHERE taskId = ?`).run(old.id);
+      await f.ledger.project();
+      expect((await readFacts(f.store.db, f.organization.id, ['setup.time'], 0, Number.MAX_SAFE_INTEGER)).map((fact) => fact.taskId)).toEqual([both.id]);
+      await f.store.close();
+    });
+
+    it('wakes the CEO when setup machine time per task started rises, not on waiting for a machine nor before it was recorded', async () => {
+      backend = name;
+      let now = NOW;
+      const f = await seed();
+      const ledger = new MetricsLedger(f.store, { now: () => now });
+      const week = async (label: string, at: number, count: number, phases: Array<[string, number]>) => {
+        for (let i = 0; i < count; i++) {
+          const t = await f.task(f.web.id, `${label} ${i}`);
+          await f.view(t.id, { stage: 'setup' }, at + i * MIN);
+          await f.setupRun(t.id, at + i * MIN, phases);
+        }
+      };
+      const findings = async () => (await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), now))
+        .find((finding) => finding.rule === 'setupTime')!;
+      // Setup time recorded since three weeks ago.
+      await week('Early', NOW - 20 * DAY, 1, [['start', 1]]);
+      // The week before: 20 tasks, 2 minutes of machine each after waiting 30 minutes for a machine.
+      await week('Before', NOW - 9 * DAY, 20, [['pick', 30], ['start', 1], ['checkout', 1]]);
+      // This week: 19 tasks with 20 minutes of data each — one short of the sample.
+      await week('Now', NOW - 2 * DAY, 19, [['pick', 1], ['start', 1], ['data', 20]]);
+      await ledger.project();
+      expect(await findings()).toMatchObject({ firing: false, previous: 2 });
+      // The twentieth: it fires, and the CEO hears once, with the slowest tasks.
+      await week('Twentieth', NOW - DAY, 1, [['pick', 1], ['start', 1], ['data', 20]]);
+      await ledger.project();
+      expect(await findings()).toMatchObject({ firing: true, value: 21, previous: 2 });
+      const told: string[] = [];
+      const watch = new MetricsWatch(f.store, { now: () => now, tellCeo: async (_organizationId, text) => { told.push(text); return true; }, emit: async () => undefined });
+      await watch.evaluate(f.organization.id);
+      await watch.evaluate(f.organization.id);
+      expect(told.filter((text) => text.includes('Setup time'))).toHaveLength(1);
+      expect(told.find((text) => text.includes('Setup time'))).toMatch(/^\*\*Metrics: Setup time\*\* — Last 7 days: 21\.0 min of setup machine time per task started .* vs 2\.0 min \(20 tasks started\) the 7 days before\./);
+      expect(told.find((text) => text.includes('Setup time'))).toMatch(/Examples: \[#\d+\]\([^)]*\) \(21 min of setup\)/);
+      // A week later, both weeks slow: it recovers after six quiet hours, once.
+      now = NOW + 7 * DAY;
+      await week('Later', NOW + 6 * DAY, 20, [['pick', 1], ['start', 1], ['data', 20]]);
+      await ledger.project();
+      await watch.evaluate(f.organization.id);
+      now += RECOVERY_MS;
+      await watch.evaluate(f.organization.id);
+      expect(told.filter((text) => text.startsWith('**Recovered: Setup time**'))).toHaveLength(1);
+      await f.store.close();
+    });
+
+    it('does not read waiting for a machine, nor a week before setup time was recorded, as setup time rising', async () => {
+      backend = name;
+      const f = await seed();
+      const week = async (label: string, at: number, count: number, phases: Array<[string, number]>) => {
+        for (let i = 0; i < count; i++) {
+          const t = await f.task(f.web.id, `${label} ${i}`);
+          await f.view(t.id, { stage: 'setup' }, at + i * MIN);
+          await f.setupRun(t.id, at + i * MIN, phases);
+        }
+      };
+      const finding = async () => (await evaluateThresholds(f.store, f.organization.id, DEFAULT_THRESHOLDS, NOW)).find((entry) => entry.rule === 'setupTime')!;
+      // Recorded only since the week before began: that week is not whole.
+      await week('Before', NOW - 9 * DAY, 20, [['start', 1]]);
+      await week('Now', NOW - 2 * DAY, 20, [['start', 1], ['data', 20]]);
+      await f.ledger.project();
+      expect(await finding()).toMatchObject({ firing: false, previous: null });
+      // Recorded long before: this week's tasks waited an hour each for a machine, and worked as long as before.
+      await f.store.kvDelete('metrics:cursor');
+      await week('Early', NOW - 20 * DAY, 1, [['start', 1]]);
+      await week('Waiting', NOW - 2 * DAY, 20, [['pick', 60], ['start', 1]]);
+      await f.ledger.project();
+      const waiting = await finding();
+      expect(waiting.previous).toBe(1);
+      // 20 tasks of 21 minutes and 20 of 1 over 40 tasks started: 11 vs 1 — it fires on the data, not on the waiting.
+      expect(waiting).toMatchObject({ firing: true, value: 11 });
       await f.store.close();
     });
 

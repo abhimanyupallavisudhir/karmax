@@ -26239,6 +26239,24 @@ function operationsHtml(m) {
     <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
   const d = (c, better) => insDelta(c.now, c.prev, days, better);
   const topCause = r.setupByCause.find((cause) => cause.now);
+  // Setup time (metrics setup): median wait for a ready computer; machine time, where it went and which projects, in the tooltip.
+  const minutes = (v) => v == null ? '—' : v < 1 ? `${Math.max(1, Math.round(v * 60))}s` : insDuration(v * 60_000);
+  const setupTile = (s) => {
+    if (!s.runs.now && !s.machineHours.now) return '';
+    const slow = s.slowestPhase;
+    const tip = ['From asking for a computer to it being ready, waiting for a machine included.',
+      `${hours(s.machineHours.now)} of machine time${s.machineMinutesPerTask.now != null ? `, ${minutes(s.machineMinutesPerTask.now)} per task started` : ''}.`,
+      slow ? `Most of it: ${slow.label.toLowerCase()} (${Math.round(slow.share * 100)}%, ${minutes(slow.minutesPerRun)} a run).` : '',
+      s.byProject.length ? `Slowest: ${s.byProject.slice(0, 3).map((p) => `${p.name} ${minutes(p.medianMinutes)}`).join(', ')}.` : '',
+      s.unfinished.now ? `${insNum(s.unfinished.now)} more failed or were stopped.` : '',
+      s.recordedFrom ? `Counted since ${s.recordedFrom.slice(0, 10)}.` : ''].filter(Boolean).join(' ');
+    // The phase most of the time went to, in a word (its name is in the tooltip).
+    const SHORT = { pick: 'picking', wait: 'waiting', start: 'booting', checkout: 'cloning', data: 'data', files: 'files', command: 'commands',
+      services: 'services', 'fork-wait': 'fork', fork: 'fork' };
+    return tile('Setup time', tip, minutes(s.minutes.median.now), d(s.minutes.median, 'down'),
+      [s.minutes.p90.now != null ? `p90 ${minutes(s.minutes.p90.now)}` : '', slow && slow.share >= 0.4 ? SHORT[slow.phase] || '' : '']
+        .filter(Boolean).join(' · '), series(m.daily.series.setupHours));
+  };
   // Why agent turns restarted (metrics restartsByCause), in a tooltip's words.
   const RESTART_CAUSE_WORDS = { deploy: 'tavya updates', restart: 'tavya restarts', 'failure:tools': 'tools didn’t start',
     'failure:auth': 'sign-in refused', 'failure:sandbox': 'computer failed', 'failure:other': 'other failures',
@@ -26261,6 +26279,7 @@ function operationsHtml(m) {
       series(m.daily.series.restarts)),
     tile('Setup failures', 'Tasks that could not get their computer ready', insNum(r.setupFailures.now ?? 0), d(r.setupFailures, 'down'),
       topCause ? `mostly ${CAUSE_SHORT[topCause.cause] || topCause.cause}` : '', series(m.daily.series.setupFailures)),
+    ...(m.setup ? [setupTile(m.setup)] : []),
     tile('CI failures', 'Failed pull-request checks that were the change’s own; shared ones fail on the target branch too, infrastructure ones on GitHub’s side',
       insNum(failures.own.now ?? 0), d(failures.own, 'down'), `+${insNum(failures.shared.now ?? 0)} shared, ${insNum(failures.infrastructure.now ?? 0)} infra`,
       series(m.daily.series.ciOwn)),

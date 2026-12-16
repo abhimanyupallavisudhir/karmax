@@ -55,6 +55,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
@@ -2874,6 +2875,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const setup = await openSetupLog(store, args.taskId, 'setup', {
         record: (payload) => record(args.taskId, 'agent.activity', payload),
         scrubber: await setupScrubber(args.taskId),
+        ended: (summary) => record(args.taskId, SETUP_ENDED_EVENT, { ...summary }),
       });
       // Temporal delivers activity cancellation at heartbeat boundaries. Keep
       // that boundary live while a provider allocates and provisions the

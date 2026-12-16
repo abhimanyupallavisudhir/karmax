@@ -42,7 +42,7 @@ await insert('task_lists', [...new Set((data.tasks ?? []).map((task: any) => `${
 }));
 await insert('tasks', (data.tasks ?? []).map((task: any) => ({ ...task, intentId: task.id })));
 await insert('task_intents', (data.tasks ?? []).map((task: any) => ({ id: task.id, principalAttemptId: task.id, createdAt: task.createdAt })));
-await insert('events', (data.events ?? []).map((event: any) => ({ ...event, payload: typeof event.payload === 'string' ? event.payload : JSON.stringify(event.payload) })));
+await insert('events', [...(data.events ?? []), ...(data.setupSteps ?? [])].map((event: any) => ({ ...event, payload: typeof event.payload === 'string' ? event.payload : JSON.stringify(event.payload) })));
 // Deploys are recorded in the error-report project, which may be another organization's: kept under one of this one's projects.
 const anyProject = String(data.projects?.[0]?.id ?? '');
 await insert('project_events', (data.projectEvents ?? []).map((event: any) => ({ ...event, organizationId: event.type === 'tavya.deployed' ? organizationId : event.organizationId,
@@ -88,6 +88,12 @@ for (const [label, report] of [['30 days', r], ['7 days', report7]] as const) {
 console.log(`hours to land: median ${c(r.tasks.hoursToLand.median)} · p90 ${c(r.tasks.hoursToLand.p90)}`);
 console.log(`turns: attempts ${c(r.reliability.turnAttempts)} · restarts ${c(r.reliability.restarts)} · rate ${c(r.reliability.restartRate)}`);
 console.log(`setup failures ${c(r.reliability.setupFailures)} by cause ${r.reliability.setupByCause.map((x) => `${x.cause} ${x.now}/${x.prev}`).join(', ')}`);
+for (const [label, report] of [['30 days', r], ['7 days', report7]] as const) {
+  const s = report.setup;
+  console.log(`setup time (${label}): runs ${c(s.runs)} (+${c(s.unfinished)} failed or stopped) · median min ${c(s.minutes.median)} · p90 min ${c(s.minutes.p90)} · machine h ${c(s.machineHours)} · per task started min ${c(s.machineMinutesPerTask)}${s.recordedFrom ? ` · recorded from ${s.recordedFrom}` : ''}`);
+  console.log(`  by phase: ${s.byPhase.map((x) => `${x.phase} ${x.hours} h (${Math.round(x.share * 100)}%, ${x.minutesPerRun} min/run)`).join('; ')}`);
+  console.log(`  by project: ${s.byProject.map((x) => `${x.name} ${x.runs} runs, median ${x.medianMinutes} p90 ${x.p90Minutes} min, ${x.machineHours} h`).join('; ')}`);
+}
 console.log(`stops ${c(r.reliability.stops)} by stage ${JSON.stringify(r.reliability.stopsByStage)} · resized ${JSON.stringify(r.reliability.resized)}`);
 console.log(`ci failures ${Object.entries(r.ci.failures).map(([k, v]) => `${k} ${c(v)}`).join(' · ')} · reruns ${c(r.ci.reruns)} ${JSON.stringify(r.ci.rerunsByReason)}`);
 console.log(`ci waited on target ${c(r.ci.hoursWaitedOnTarget.total)} h (median ${r.ci.hoursWaitedOnTarget.median}) · default branch red ${c(r.ci.defaultBranchRedHours)} h · red now ${JSON.stringify(r.ci.redNow)} · release runs failing ${JSON.stringify(r.ci.releaseRunsFailing)}`);
