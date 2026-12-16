@@ -121,7 +121,13 @@ export const POSTGRES_JSON_FUNCTION = (() => {
   const high = String.raw`\\u[dD][89abAB][0-9a-fA-F]{2}`;
   const low = String.raw`\\u[dD][c-fC-F][0-9a-fA-F]{2}`;
   const lone = `${free}(${high}(?!${low})|(?<!${high})${low})`;
-  const parse = String.raw`SELECT CASE WHEN strpos(payload, '\u') = 0 THEN payload::jsonb
+  // Only what jsonb refuses takes the slow branch. Text without any escape
+  // (nearly every row) costs one strpos; JSON.stringify also writes control
+  // characters (ANSI \u001b in pasted terminal output) as \u00XX, which jsonb
+  // reads, so such text costs one regex match, never the rewrite
+  // (benchmarks/karmax-json.ts measures it).
+  const parse = String.raw`SELECT CASE WHEN strpos(payload, '\u') = 0
+    OR (strpos(payload, '\u0000') = 0 AND payload !~ '\\u[dD][89a-fA-F]') THEN payload::jsonb
     ELSE regexp_replace(regexp_replace(payload, '${free}\\u0000', '\1\\u2400', 'g'), '${lone}', '\1\\ufffd', 'g')::jsonb END`;
   return `CREATE OR REPLACE FUNCTION karmax_json(payload text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS '${parse.replace(/'/g, "''")}'`;
 })();

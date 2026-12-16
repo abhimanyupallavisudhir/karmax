@@ -28,6 +28,9 @@ export interface TaskRefPlace {
   projectId?: string;
   /** The organizations whose projects a name may pick: the caller's own. */
   organizationIds: string[];
+  /** Whether the caller may read tasks of a project: a refusal's example names
+   * only such a project (none without it), so it never tells of one the caller cannot see. */
+  readsProject?: (projectId: string) => Promise<boolean>;
 }
 
 /** The caller as a token describes it (a ScopedToken, or the parts that matter here). */
@@ -193,7 +196,10 @@ export async function taskRefMissing(store: Store, ref: string, place: TaskRefPl
 
 /** Another project of the caller's organization, to show the qualified form with a real name. */
 async function otherProjectExample(store: Store, project: Project, place: TaskRefPlace): Promise<string | undefined> {
+  if (!place.readsProject) return undefined;
   const projects = await store.listOrganizationProjects(project.organizationId ?? 'org_personal').catch(() => []);
-  const other = projects.find((candidate) => candidate.id !== project.id && place.organizationIds.includes(candidate.organizationId ?? 'org_personal'));
-  return other ? slug(other.name) : undefined;
+  for (const candidate of projects)
+    if (candidate.id !== project.id && place.organizationIds.includes(candidate.organizationId ?? 'org_personal')
+      && await place.readsProject(candidate.id).catch(() => false)) return slug(candidate.name);
+  return undefined;
 }

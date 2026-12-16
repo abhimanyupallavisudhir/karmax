@@ -173,7 +173,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
-import { resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel } from './task-ref.js';
+import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
@@ -1439,12 +1439,9 @@ export class KarmaxApi {
    */
   private async readableTask(token: string, key: string, options: { attempt?: number; projectId?: string; reading?: string } = {}) {
     const named = String(key ?? '').trim();
-    const found = await this.taskByRef(token, named, options.projectId ? { projectId: options.projectId } : {});
+    const found = await this.visibleTaskByRef(token, named, options.projectId ? { projectId: options.projectId } : {});
     const asked = /^task[_-]/.test(named) ? named : `#${found.num ?? found.id}`;
-    const sees = async (tool: string) => this.requireAsPerson(token, tool, { projectId: found.projectId, taskId: found.id })
-      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
-    if (!(await sees('get_task'))) throw await taskRefMissing(this.deps.store, named,
-      await taskRefPlace(this.deps.store, (await this.deps.tokens.verify(token)) ?? undefined, options.projectId));
+    const sees = (tool: string) => this.sees(token, tool, found);
     const task = options.attempt === undefined ? found : await projectTaskByKey(this.deps.store, found.projectId, found.id, options.attempt);
     if (!task) throw new NotFoundError(`Task ${asked} has no attempt ${options.attempt}`);
     if (!(await sees('read_task_file')))
@@ -1457,12 +1454,40 @@ export class KarmaxApi {
    * tool's and route's task argument goes through (src/platform/task-ref.ts,
    * wiki features/task-references). An id is that task wherever it is; a bare
    * number is the caller's project's (or `projectId`'s when the request names
-   * one); `<project>#12` is that project's. It decides nothing about access:
-   * the caller's tool checks that, as for an id.
+   * one); `<project>#12` is that project's. An id decides nothing about
+   * access (the caller's tool checks that); any other form names only a task the
+   * caller may see.
    */
   async taskByRef(token: string, ref: string, options: { projectId?: string } = {}): Promise<TaskRecord> {
+    return this.resolveVisible(token, ref, options, isTaskReference(String(ref ?? '').trim()));
+  }
+
+  /** taskByRef for an id too: a task the caller may not see (get_task) is refused exactly as a missing one. */
+  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string } = {}): Promise<TaskRecord> {
+    return this.resolveVisible(token, ref, options, true);
+  }
+
+  /** A number or `<project>#n` naming a task the caller may not see answers as a
+   * missing one (#1102): otherwise the tool's or route's own refusal would tell a
+   * stranger that the numbered task exists. */
+  private async resolveVisible(token: string, ref: string, options: { projectId?: string }, check: boolean): Promise<TaskRecord> {
+    const place = await this.taskRefPlace(token, options.projectId);
+    const task = await resolveTaskRef(this.deps.store, ref, place);
+    if (check && !(await this.sees(token, 'get_task', task))) throw await taskRefMissing(this.deps.store, ref, place);
+    return task;
+  }
+
+  /** Where the caller of `token` reads a task reference from, knowing which projects it may read. */
+  private async taskRefPlace(token: string, projectId?: string): Promise<TaskRefPlace> {
     const caller = await this.deps.tokens.verify(token);
-    return resolveTaskRef(this.deps.store, ref, await taskRefPlace(this.deps.store, caller ?? undefined, options.projectId));
+    return { ...(await taskRefPlace(this.deps.store, caller ?? undefined, projectId)),
+      readsProject: (id: string) => this.authz.can(token, 'task:read', { projectId: id }) };
+  }
+
+  /** Whether the caller of `token` may use `tool` on `task` (a refusal is false; any other failure throws). */
+  private sees(token: string, tool: string, task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<boolean> {
+    return this.requireAsPerson(token, tool, { projectId: task.projectId, taskId: task.id })
+      .then(() => true, (error) => { if (error instanceof CapabilityError) return false; throw error; });
   }
 
   /** File errors as the API answers them (404, 403), in their own words. */

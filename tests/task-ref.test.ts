@@ -58,11 +58,14 @@ describe('resolveTaskRef', () => {
 
   it('says where it looked and how to name another project\'s task', async () => {
     const f = await fixture();
-    const place = await taskRefPlace(f.store, { kind: 'agent', taskId: f.p1.id, organizationId: f.acme.id });
+    const place = { ...await taskRefPlace(f.store, { kind: 'agent', taskId: f.p1.id, organizationId: f.acme.id }), readsProject: async () => true };
     const refused = (ref: string) => resolveTaskRef(f.store, ref, place).then(() => new Error('resolved'), (error: Error) => error);
     const missing = await refused('#9');
     expect(missing).toBeInstanceOf(NotFoundError);
     expect(missing.message).toBe('There is no task #9 in project site. A task of another project: <project>#9 (e.g. board#9), or its id.');
+    // The example names only a project the caller may read; none when it may read no other.
+    const unread = await resolveTaskRef(f.store, '#9', { ...place, readsProject: async (id: string) => id !== f.ceo.id }).catch((error: Error) => error);
+    expect((unread as Error).message).toBe('There is no task #9 in project site. A task of another project: <project>#9, or its id.');
     expect((await refused('board#9')).message).toBe('There is no task #9 in project board.');
     expect((await refused('nope#2')).message).toMatch(/^There is no project "nope" in your organization\. Name a task as <project>#<number>/);
     // A project of an organization the caller is not in is no project it can name (nor told exists).
@@ -162,6 +165,46 @@ describe('tools naming a task in another project', () => {
       expect((await call('GET', encodeURIComponent('acme/board#2'), '/params')).body).toMatchObject({ taskId: f.ceo2.id });
       expect((await call('GET', '2', '/params')).body).toMatchObject({ taskId: f.p2.id });
       expect(await call('GET', 'board#9', '/params')).toEqual({ status: 404, body: { error: 'There is no task #9 in project board.' } });
+    } finally {
+      await h.close();
+    }
+  });
+
+  // A number names a task the caller may not see exactly as a missing one, by
+  // route, by explain and by tool (#1102): never "you may not" for a task that is there.
+  it('answers a number naming a task the caller may not read exactly as a missing one', async () => {
+    const f = await fixture();
+    const signal = vi.fn(async () => undefined);
+    const api = new KarmaxApi({ store: f.store, client: { workflow: { getHandle: () => ({ signal }) } } as any, taskQueue: 'test', tokens: f.tokens });
+    for (const task of [f.ceo2, f.p2]) await f.store.saveView(task.id, { taskId: task.id, title: 'x', workflow: 'software-dev', stage: 'do', status: 'active',
+      messages: [], actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }], state: {}, updatedAt: 1 } as any);
+    // An agent of site with authority in site only: board#2 exists, but it may not read it.
+    const caps = ['task:*'];
+    const narrow = (await f.tokens.mint({ taskId: f.p1.id, projectId: f.site.id, profileId: 'do', role: 'do', principal: `task-agent:${f.p1.id}:do`,
+      ceiling: caps, grantorCaps: caps })).token;
+    const h = await stubGateway({ store: f.store, tokens: f.tokens, api, client: { workflow: { getHandle: () => ({ signal }) } } as any });
+    try {
+      const call = async (method: string, path: string, body?: unknown) => {
+        const res = await fetch(`${h.base}${normalizePlatformPath(path)}`, { method,
+          headers: { authorization: `Bearer ${narrow}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+        return { status: res.status, body: await res.json() as any };
+      };
+      const there = await call('GET', '/api/tasks/board#2/params');
+      const absent = await call('GET', '/api/tasks/board#9/params');
+      expect(there).toEqual({ status: 404, body: { error: 'There is no task #2 in project board.' } });
+      expect(absent).toEqual({ status: 404, body: { error: 'There is no task #9 in project board.' } });
+      expect(await call('POST', '/api/tasks/board#2/messages', { text: 'x' })).toEqual(there);
+      // Its own project's numbers still work.
+      expect((await call('GET', '/api/tasks/2/params')).body).toMatchObject({ taskId: f.p2.id });
+      // explain says the same, and never the id it resolved to.
+      const explain = async (task: string) => call('GET', `/api/authorization/explain?task=${encodeURIComponent(task)}&capability=task:read`);
+      expect(await explain('board#2')).toEqual(there);
+      expect(await explain('board#9')).toEqual(absent);
+      expect(JSON.stringify(await explain('board#2'))).not.toContain(f.ceo2.id);
+      // Tools alike; and a refusal's example names no project it cannot read.
+      await expect(api.messageAgent(narrow, 'board#2', 'x')).rejects.toThrow(/^There is no task #2 in project board\.$/);
+      await expect(api.messageAgent(narrow, '#9', 'x')).rejects.toThrow(/^There is no task #9 in project site\. A task of another project: <project>#9, or its id\.$/);
+      expect(signal).not.toHaveBeenCalled();
     } finally {
       await h.close();
     }

@@ -70,7 +70,7 @@ import type { RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
-import { isTaskReference, resolveTaskRef, taskRefPlace } from '../platform/task-ref.js';
+import { isTaskReference } from '../platform/task-ref.js';
 import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
@@ -15200,10 +15200,12 @@ export class Gateway {
     if (!isTaskReference(named)) return undefined;
     const session = await this.auth(req);
     const caller = session ? await this.deps.tokens.verify(session.apiToken) : undefined;
-    if (!caller) return undefined;
+    // Without the API (a bare test gateway) the reference stays, and the route answers "no task".
+    if (!caller || !this.deps.api?.visibleTaskByRef) return undefined;
     try {
-      const place = await taskRefPlace(this.deps.store, caller, url.searchParams.get('projectId') ?? undefined);
-      const task = await resolveTaskRef(this.deps.store, named, place);
+      // A task the caller may not see answers as a missing one, never with the route's own refusal (#1102).
+      const projectId = url.searchParams.get('projectId') ?? undefined;
+      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, projectId ? { projectId } : {});
       url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
       return undefined;
     } catch (error) {
@@ -15319,10 +15321,16 @@ export class Gateway {
     const readable = async (taskId: string) => !!(await store.getTask(taskId)) && await this.authz.can(token, 'task:read', { taskId });
     // `task` names it as any tool does (src/platform/task-ref.ts): `#12`, `site#12` or its id.
     const named = q('task');
-    const subject = named && isTaskReference(named)
-      ? await resolveTaskRef(store, named, await taskRefPlace(store, await this.deps.tokens.verify(token) ?? undefined, q('projectId'))).then((task) => task.id, () => named)
-      : named;
-    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${subject} you can read` } };
+    let subject = named;
+    if (named && isTaskReference(named)) {
+      // A task it may not see is refused as a missing one, in its own words: never by the id it resolved to.
+      const projectId = q('projectId');
+      const found = await this.deps.api?.visibleTaskByRef(token, named, projectId ? { projectId } : {})
+        .catch((error: unknown) => error instanceof NotFoundError || error instanceof ValidationError ? error : Promise.reject(error));
+      if (!found || found instanceof Error) return { status: found instanceof ValidationError ? 400 : 404, body: { error: found?.message ?? `no task ${named} you can read` } };
+      subject = found.id;
+    }
+    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${named} you can read` } };
     const explained = async (decision: Decision) => ({ status: 200, body: await this.authz.explain(reader, decision) });
     const capability = q('capability');
     const avatarId = q('avatar');
