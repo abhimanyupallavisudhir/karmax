@@ -93,3 +93,10 @@ test('a called-in agent that stopped shows Stopped until it runs again', () => {
   v.participants[1] = { key: 'agent-1', label: 'Agent 1', state: 'idle' };
   assert.equal(ctx.activeAgentsHtml(v), '', 'idle without a stop shows nothing');
 });
+
+test('an Agent N stop holding Review offers Retry, then Review anyway', () => {
+  const v = { ...stopped('Agent 1 stopped: x', { participant: 'agent-1' }), actions: actions('retry', 'openPr', 'cancel') };
+  const html = ctx.taskActions(v);
+  assert.match(html, />Review anyway</, 'the hold names what Open PR does');
+  assert.ok(html.indexOf('data-act="retry"') < html.indexOf('data-act="openPr"'), html);
+});

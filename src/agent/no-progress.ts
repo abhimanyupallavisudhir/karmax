@@ -149,7 +149,8 @@ export class ProviderKeepsFailing extends AgentMadeNoProgress {
 }
 
 export function providerStuckMessage(vendor: string, trace: ProviderTrace): string {
-  const detail = [trace.error ? `${vendor}: ${trace.error.replace(/[.\s]+$/, '')}` : vendor,
+  // One parenthesis: the console reads it as the detail (web/app.js stuckProviderStop).
+  const detail = [trace.error ? `${vendor}: ${trace.error.replace(/[()]/g, '').replace(/[.\s]+$/, '')}` : vendor,
     trace.drops ? `${trace.drops} request${trace.drops === 1 ? '' : 's'} dropped` : '',
     trace.context ? `~${Math.round(trace.context / 1000).toLocaleString('en-US')}K tokens` : ''].filter(Boolean).join(' · ');
   return `${PROVIDER_STUCK_HEADLINE} ${PROVIDER_STUCK_ADVICE} (${detail})`;

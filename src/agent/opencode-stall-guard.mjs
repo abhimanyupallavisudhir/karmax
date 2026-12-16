@@ -170,7 +170,7 @@ function scrub(text) {
   return String(text ?? '')
     .replace(/\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{8,}/g, '[redacted]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
-    .replace(/((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[redacted]')
+    .replace(/(\b(?:(?:api[_-]?)?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',}&]+/gi, '$1[redacted]')
     .replace(/[A-Za-z0-9+/_=-]{40,}/g, '[redacted]')
     .replace(/\s+/g, ' ').trim().slice(0, 200);
 }

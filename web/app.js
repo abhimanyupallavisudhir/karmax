@@ -23508,6 +23508,8 @@ function taskActionLabel(v, action) {
   // Keep Cancel in older task views that still declare the post-landing label as Finish.
   if (action.name === 'finish') return 'Cancel';
   if (action.name === 'openPr' && v?.stage === 'escalated') return action.label || 'Manually send to review';
+  // Held for a called-in agent that stopped: go on to Review without it.
+  if (action.name === 'openPr' && action.label === 'Review anyway') return action.label;
   if (action.name === 'openPr')
     return hasOpenPullRequest(v) ? 'Back to review' : 'Manually send to review';
   // Waiting for the person to open the upstream pull request: Confirm checks now.
