@@ -13,7 +13,7 @@ import type { GitBrokerCredential } from './git-broker.js';
 import type { ManifestEntry } from './checkpoint-chunks.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind, worldRepos, worldRepoSource, worldWorkingDirectory } from './types.js';
-import { MirroredCommitMissing, readMirrored } from './git-mirror.js';
+import { EMPTY_TREE, MirroredCommitMissing, readMirrored, UnbornBranch } from './git-mirror.js';
 import { catBlob, git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { sameRepository } from './repository-identity.js';
@@ -898,17 +898,32 @@ export class ProjectFiles {
     read: (mirror: string, commit: string, source: Extract<FileSource, { kind: 'repository' }>) => Promise<T>): Promise<T> {
     const credential = await this.deps.gitCredential(projectId, checkout.sshUrl);
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-'));
+    // An empty repository (a task just made it) is an empty folder, read as
+    // Git's empty tree from a repository of its own; never an error.
+    const empty = async (branch: string) => {
+      // A commit asked for (a task's last save) can't be in an empty repository.
+      if (checkout.commit && checkout.commit !== EMPTY_TREE) throw new MirroredCommitMissing();
+      const repository = path.join(scratch, 'empty.git');
+      if (!fs.existsSync(repository)) {
+        const made = await git(scratch, ['init', '-q', '--bare', repository]);
+        if (made.code !== 0) throw new Error(made.stderr || made.stdout);
+      }
+      return read(repository, EMPTY_TREE, { kind: 'repository', name: checkout.name, role: checkout.role, branch, commit: EMPTY_TREE });
+    };
     try {
+      if (checkout.commit === EMPTY_TREE) return await empty(checkout.branch);
       const { env } = materializeGitCredential(scratch, credential);
       const attempt = (branch: string) => readMirrored(checkout.sshUrl, env, { branch, scratch, scope: credential.mirrorScope, maxAgeMs: TIP_MAX_AGE_MS,
         ...(checkout.commit ? { commit: checkout.commit } : {}) },
         (mirror, commit, at) => read(mirror, commit, { kind: 'repository', name: checkout.name, role: checkout.role, branch: at, commit }));
       try { return await attempt(checkout.branch); }
       catch (error) {
+        if (error instanceof UnbornBranch) return await empty(checkout.branch);
         // A branch only some repositories have, or a task branch never pushed: its base.
         const missing = /Remote branch .* not found/.test(String((error as Error)?.message));
         if (!checkout.fallbackBranch || !(missing || (error instanceof MirroredCommitMissing && checkout.commit))) throw error;
-        return await attempt(checkout.fallbackBranch);
+        try { return await attempt(checkout.fallbackBranch); }
+        catch (fallback) { if (fallback instanceof UnbornBranch) return await empty(checkout.fallbackBranch); throw fallback; }
       }
     } catch (error) {
       if (error instanceof FileNotFoundError || error instanceof FileAccessError || error instanceof ManifestTooLargeError) throw error;

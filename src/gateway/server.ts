@@ -4967,7 +4967,8 @@ export class Gateway {
           const githubAccountId = subject.externalIdentities?.githubAccountId;
           const created = await createRepositoryWithinLimit(store, { ...(taskId ? { taskId } : {}), limited }, () => githubApp.createRepository(connection.id, subject.userId,
             { name: String(b.name ?? ''), description: b.description ? String(b.description) : undefined,
-              visibility, autoInit: b.autoInit !== false,
+              // A branch name alone means an empty repository: its first push names its default branch.
+              visibility, autoInit: b.autoInit === undefined ? !b.defaultBranch : b.autoInit !== false,
               ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }),
           { organizationId, visibility, userId: subject.userId, principal: authRecord?.principal ?? `user:${subject.userId}`, via: 'api' });
           return this.json(res, 200, created);

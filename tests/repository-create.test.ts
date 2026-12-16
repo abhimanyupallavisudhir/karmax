@@ -203,6 +203,48 @@ describe('the GitHub App asked to create one', () => {
   });
 });
 
+describe.each(['main', 'master'])('the default branch recorded when GitHub names it %s', (githubDefault) => {
+  it('follows GitHub, except an empty repository\'s requested first branch', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-repository-branch-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = await Store.create(':memory:');
+    cleanups.push(() => store.close());
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
+      privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
+    const made = new Map<string, unknown>();
+    const fetch = async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/app/installations/9/access_tokens')
+        return Response.json({ token: 'ghs_one', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      if (url.pathname === '/orgs/acme/repos' && init.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        const repository = { id: made.size + 5, name: body.name, private: true, owner: { login: 'acme' }, ssh_url: `git@github.com:acme/${body.name}.git`,
+          default_branch: githubDefault };
+        made.set(`/repos/acme/${body.name}`, repository);
+        return Response.json(repository, { status: 201 });
+      }
+      if (made.has(url.pathname)) return Response.json(made.get(url.pathname));
+      if (/^\/repos\/acme\/[^/]+\/keys$/.test(url.pathname)) return Response.json([]);
+      return new Response('not found', { status: 404 });
+    };
+    const app = await GitHubAppService.create(store, new CredentialBroker(new Vault(dir)), { fetch: fetch as typeof globalThis.fetch });
+    await app.configure({ appId: 1, appSlug: 'tavya', privateKey });
+    const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' });
+    const connection = await store.upsertGitConnection({ organizationId: organization.id, provider: 'github', installationId: '9', accountLogin: 'acme',
+      accountType: 'Organization' });
+    const other = githubDefault === 'main' ? 'master' : 'main';
+    const branch = async (name: string, input: { defaultBranch?: string; autoInit?: boolean }) =>
+      (await app.createRepository(connection.id, 'owner', { name, ...input })).defaultBranch;
+    // Not given: GitHub's default_branch, an empty repository's unborn HEAD.
+    expect(await branch('empty', { autoInit: false })).toBe(githubDefault);
+    expect(await branch('initialized', {})).toBe(githubDefault);
+    // Given for an empty repository: tavya's first push makes it the default.
+    expect(await branch('empty-named', { autoInit: false, defaultBranch: other })).toBe(other);
+    // GitHub already initialized it on its own branch: that branch, never a name origin lacks.
+    expect(await branch('initialized-named', { autoInit: true, defaultBranch: other })).toBe(githubDefault);
+  });
+});
+
 describe.each(storeBackends)('giving repository:create to what already exists ($name)', ({ open }) => {
   it('adds it once to customized Developer and Maintainer levels; one an admin then removes it from stays without it; custom roles are left alone', async () => {
     const store = await open();
