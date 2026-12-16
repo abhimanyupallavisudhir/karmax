@@ -9,6 +9,11 @@ export const CLI_CLIENT_ID = 'tavya-cli';
 /** Lets a server refuse a CLI older than it speaks to (426) instead of misreading it. */
 const USER_AGENT = `${CLI_USER_AGENT}/${VERSION}`;
 
+/** The server ended this sign-in (its renewal was refused): `reason` in the server's words. */
+export class SignedOutError extends CliError {
+  constructor(message: string, readonly reason: string) { super(message, EXIT.auth); }
+}
+
 export class HttpError extends CliError {
   constructor(readonly status: number, message: string, readonly body: Record<string, unknown> = {}) {
     super(message, status === 401 ? EXIT.auth : status === 409 ? EXIT.conflict : status === 404 ? EXIT.notFound : EXIT.failed);
@@ -40,6 +45,18 @@ export class Api {
     const credential = this.credential;
     if (!credential) throw new CliError(`not signed in to ${this.server}; run \`tavya login\``, EXIT.auth);
     if (expiring(credential)) await this.renew(credential);
+    return this.credential!.accessToken;
+  }
+
+  /**
+   * A fresh access token now, whatever the clock says: the server refused the
+   * current one (a long-lived connection's sign-in re-check, say). A token that
+   * cannot be renewed (a personal token, one from the environment) is returned as it is.
+   */
+  async renewToken(): Promise<string> {
+    const credential = this.credential;
+    if (!credential) throw new CliError(`not signed in to ${this.server}; run \`tavya login\``, EXIT.auth);
+    if (credential.refreshToken) await this.renew(credential);
     return this.credential!.accessToken;
   }
 
@@ -84,7 +101,7 @@ export class Api {
       throw new CliError(`could not renew your sign-in to ${this.server}: ${statusWords(response.status, response.headers)}`);
     if (!this.fromEnvironment) this.credentials.remove(this.server);
     const reason = typeof body.error_description === 'string' ? body.error_description : 'it expired';
-    throw new CliError(`signed out of ${this.server}: ${reason}; run \`tavya login\``, EXIT.auth);
+    throw new SignedOutError(`signed out of ${this.server}: ${reason}; run \`tavya login\``, reason);
   }
 
   async request<T = any>(method: string, path: string, body?: unknown, options: { raw?: boolean; retried?: boolean } = {}): Promise<T> {

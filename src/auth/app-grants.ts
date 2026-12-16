@@ -180,6 +180,15 @@ export class AppGrants {
     return (await this.get(id))?.userId === userId;
   }
 
+  /** A connection that stays open on the grant (a browsing relay) is using it: live, and noted as a use,
+   * so a `cli` grant does not reach its idle expiry while its relay runs. Errors are thrown, never read as "gone". */
+  async inUse(id: string, userId: string): Promise<boolean> {
+    const grant = await this.get(id);
+    if (grant?.userId !== userId) return false;
+    await this.touch(grant);
+    return true;
+  }
+
   /** Access + refresh token for an OAuth grant (a new refresh family). */
   async issue(grant: AppGrant): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
     const refreshToken = await this.issueRefresh(grant);
@@ -231,9 +240,11 @@ export class AppGrants {
    * leaked (or a client raced itself): the whole grant is revoked. */
   async refresh(token: string, clientId: string): Promise<{ grant: AppGrant; accessToken: string; refreshToken: string; expiresIn: number }> {
     const grantId = token.match(/^tvr_(grant_[0-9a-f]+)\.[A-Za-z0-9_-]+$/)?.[1];
+    // Why a sign-in is gone, read before `get` drops an expired one: the client tells its person (a relay says why it stopped).
+    const ended = grantId ? await this.endedWhy(grantId) : undefined;
     const grant = grantId ? await this.get(grantId) : undefined;
     const presented = digest(token);
-    if (!grant?.refresh || grant.clientId !== clientId) throw new AppGrantError('invalid_grant', 'Invalid refresh token');
+    if (!grant?.refresh || grant.clientId !== clientId) throw new AppGrantError('invalid_grant', (!grant && ended) || 'Invalid refresh token');
     if (grant.refresh.current !== presented) {
       if (grant.refresh.previous.includes(presented)) {
         await this.revoke(grant.id);
@@ -256,6 +267,16 @@ export class AppGrants {
     // An app grant's expiry is its session's (read in `get`), never the stored one.
     const live = slides(updated) || updated.kind === 'token' ? updated : { ...updated, lastUsedAt: Date.now(), expiresAt: grant.expiresAt };
     return { grant: live, accessToken: await this.accessToken(live), refreshToken: next, expiresIn: ACCESS_TOKEN_TTL_MS / 1000 };
+  }
+
+  /** Why a grant no longer works, in the words its client shows; undefined while it does. */
+  private async endedWhy(id: string): Promise<string | undefined> {
+    const raw = await this.store.kvGet(grantKey(id));
+    if (!raw) return 'This sign-in was revoked or signed out elsewhere';
+    const grant = JSON.parse(raw) as AppGrant;
+    if (await this.store.kvGet(`account-closed:${grant.userId}`)) return 'The tavya account was closed';
+    if (grant.kind !== 'app' && grant.expiresAt <= Date.now()) return 'This sign-in expired';
+    return undefined;
   }
 
   /** RFC 7009: revoking a refresh or personal token revokes its grant; an

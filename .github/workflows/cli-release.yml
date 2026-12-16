@@ -20,7 +20,7 @@ name: CLI release
 on:
   push:
     branches: [master]
-    paths: ['src/cli/**', 'src/domain/**', 'src/world/restic-release.json', 'cli/**',
+    paths: ['src/cli/**', 'src/domain/**', 'src/relay/**', 'src/world/restic-release.json', 'cli/**',
       'scripts/build-cli.mjs', 'scripts/cli-release-version.mjs', '.github/workflows/cli-release.yml']
     tags: ['cli-v*']
   workflow_dispatch:
