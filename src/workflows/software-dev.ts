@@ -295,7 +295,7 @@ export const parentResponseSignal = defineSignal<[ParentResponse]>('parentRespon
  * sent came after Review and is not in it. */
 export const pullRequestNoticeSignal = defineSignal<[{ childTaskId: string; kind: 'needs-work' | 'update-refused'; text: string }]>('pullRequestNotice');
 /** The task's agent opened the pull request again at `head`: it returns to Review with it. */
-export const pullRequestUpdatedSignal = defineSignal<[{ head: string; data?: PullRequestData[] }]>('pullRequestUpdated');
+export const pullRequestUpdatedSignal = defineSignal<[{ head: string; data?: PullRequestData[]; description?: string }]>('pullRequestUpdated');
 export const setTargetUpdate = defineUpdate<boolean, [string]>('setTarget');
 /** The Do agent opens (or updates) one branch's pull request while it keeps
  * working (`open_pr` with `branch`, SPEC §11.1). Answered once that pull
@@ -1284,7 +1284,9 @@ async function softwareDevImpl(
   let waitingFor: TaskView['waitingFor'];
   let agentTurn: TaskView['agentTurn'];
   let agentTurnResumeStatus: TaskView['status'] = 'active';
-  let reviewInfo: ReviewInfo | undefined = recovery?.reviewInfo;
+  // A branch's pull request starts with the description its agent wrote for it.
+  let reviewInfo: ReviewInfo | undefined = recovery?.reviewInfo
+    ?? (input.shippedFrom?.description ? { pullRequestDescription: input.shippedFrom.description } : undefined);
   let error: string | undefined = continued?.error;
   let terminalOrigin: Stage | undefined;
   let failedFrom: Stage | undefined;
@@ -3036,8 +3038,11 @@ async function softwareDevImpl(
   // This task is a pull request (v1.30): its agent opened it again at `head`.
   // Before approval it goes back through Review with it; after, it lands as
   // approved and the agent is told the update is not in it.
-  setHandler(pullRequestUpdatedSignal, ({ head, data }) => {
+  setHandler(pullRequestUpdatedSignal, ({ head, data, description }) => {
     if (!shippedBranch) return;
+    // Its description is part of the proposal: it reaches the pull request with it.
+    if (description && (stage === 'setup' || stage === 'do' || stage === 'review' || (stage === 'pr' && !consumed.has('confirm'))))
+      reviewInfo = { ...reviewInfo, pullRequestDescription: description };
     if (stage === 'setup' || stage === 'do' || stage === 'review' || (stage === 'pr' && !consumed.has('confirm'))) {
       pendingHead = head;
       if (data) pullRequestData = data;
@@ -6099,7 +6104,7 @@ Inspect the complete current diff and specifically compare its delta from the re
    * as an update beside the agent's turn, or when the agent finishes. `empty`:
    * nothing new to propose there.
    */
-  async function openPullRequestOf(request: { name: string; title?: string; handle: WorldHandleLike; requestId: string; data?: boolean; participant?: string }):
+  async function openPullRequestOf(request: { name: string; title?: string; handle: WorldHandleLike; requestId: string; data?: boolean; participant?: string; description?: string }):
     Promise<ShipBranchOutcome | { ok: false; empty: true; reason: string }> {
     const made = shipments.find((shipment) => shipment.requestId === request.requestId);
     if (made) return { ok: true, childTaskId: made.childTaskId, branch: made.branch, checkout: made.checkout, target: made.target };
@@ -6124,7 +6129,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     };
     if (open) {
       const dataChanges = request.data === true || (request.data === false && !!open.data?.length);
-      if (open.head === check.head && !dataChanges)
+      if (open.head === check.head && !dataChanges && !request.description)
         return { ok: true, childTaskId: open.childTaskId, branch: open.branch, checkout: open.checkout, target: open.target, updated: true };
       const taken = await takeData();
       if (!taken.ok) return taken;
@@ -6133,7 +6138,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       open.requestId = request.requestId;
       open.data = taken.data?.length ? taken.data : undefined;
       await getExternalWorkflowHandle(open.childTaskId).signal(pullRequestUpdatedSignal,
-        { head: check.head, ...(dataChanges ? { data: taken.data ?? [] } : {}) });
+        { head: check.head, ...(dataChanges ? { data: taken.data ?? [] } : {}), ...(request.description ? { description: request.description } : {}) });
       await publish();
       return { ok: true, childTaskId: open.childTaskId, branch: open.branch, checkout: open.checkout, target: open.target, updated: true };
     }
@@ -6180,7 +6185,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         project: { ...childInput.project, multiPr: false },
         confirm: { layers: softwareDevConfirmLayers },
         ...(liveResponder ? { responder: liveResponder } : {}),
-        shippedFrom: { taskId, checkout: checkout.name, world: view, ...(request.data === true ? { data: taken.data ?? [] } : {}) },
+        shippedFrom: { taskId, checkout: checkout.name, world: view, ...(request.data === true ? { data: taken.data ?? [] } : {}),
+          ...(request.description ? { description: request.description } : {}) },
       } as SoftwareDevInput],
       parentClosePolicy: ParentClosePolicy.ABANDON,
     });
@@ -6199,7 +6205,9 @@ Inspect the complete current diff and specifically compare its delta from the re
     const refusals: string[] = [];
     const round = ++finishRounds;
     for (const repo of world ? worldRepos(world as WorldHandle) : []) {
-      const outcome = await openPullRequestOf({ name: repo.name, handle: world!, requestId: `finish-${round}:${repo.name}` });
+      // The description the agent finished with describes what is left: each of these.
+      const outcome = await openPullRequestOf({ name: repo.name, handle: world!, requestId: `finish-${round}:${repo.name}`,
+        ...(reviewInfo?.pullRequestDescription ? { description: reviewInfo.pullRequestDescription } : {}) });
       if (!outcome.ok && !('empty' in outcome && outcome.empty)) refusals.push(`- "${repo.name}": ${outcome.reason}`);
     }
     return refusals;
@@ -6831,7 +6839,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       if (githubAuthoritativeMerge) {
         const reopened = await withResolve('pr', () => core.openPr(world as any, target, {
           title: input.title,
-          summary: pullRequestSummary(reviewInfo?.summary, msgs, !patched('github-public-pr-summary-v1')),
+          ...pullRequestDetails(reviewInfo, msgs, !patched('github-public-pr-summary-v1')),
         }));
         prs = reopened ?? [];
         pr = prs[0];
@@ -7451,6 +7459,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           ...(reviewInfo?.actions ? { actions: reviewInfo.actions } : {}),
           ...(reviewInfo?.links ? { links: reviewInfo.links } : {}),
           ...(reviewInfo?.html ? { html: reviewInfo.html } : {}),
+          ...(reviewInfo?.pullRequestDescription ? { pullRequestDescription: reviewInfo.pullRequestDescription } : {}),
         };
       }
       // An explicit raise carries its own message; show it as the review summary.
@@ -7812,7 +7821,7 @@ Inspect the complete current diff and specifically compare its delta from the re
             try {
               return { prs: await core.openPr(world as any, target, {
                 title: input.title,
-                summary: pullRequestSummary(reviewInfo?.summary, msgs, !patched('github-public-pr-summary-v1')),
+                ...pullRequestDetails(reviewInfo, msgs, !patched('github-public-pr-summary-v1')),
               }) };
             } catch (err) {
               if (failureHasType(err, 'task-branch-conflict')
@@ -7866,7 +7875,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           branchPreparedForPr = true;
           const opened = await openingPr(() => core.openPr(world as any, target, {
             title: input.title,
-            summary: pullRequestSummary(reviewInfo?.summary, msgs, !patched('github-public-pr-summary-v1')),
+            ...pullRequestDetails(reviewInfo, msgs, !patched('github-public-pr-summary-v1')),
           }));
           if (opened === BACK_TO_DO) {
             prRequested = false;
@@ -8065,7 +8074,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     }
     const opened = await openingPr(() => core.openPr(world as any, target, {
       title: input.title,
-      summary: pullRequestSummary(reviewInfo?.summary, msgs, !patched('github-public-pr-summary-v1')),
+      ...pullRequestDetails(reviewInfo, msgs, !patched('github-public-pr-summary-v1')),
     }));
     if (opened === BACK_TO_DO) {
       // What the agent does with the message is new work: Review again.
@@ -8183,7 +8192,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       if (cancelled) return await abort();
       const proposal = await withResolve('pr', () => core.proposeUpstream(world!, target, {
         title: input.title,
-        summary: pullRequestSummary(reviewInfo?.summary, msgs, false),
+        ...pullRequestDetails(reviewInfo, msgs, false),
       }));
       const known = new Set(prs.map(prKey));
       const added = proposal.prs.filter((candidate) => !known.has(prKey(candidate)));
@@ -8409,7 +8418,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           // updates the existing PR rather than creating another one.
           const refreshed = await core.openPr(world as any, target, {
             title: input.title,
-            summary: pullRequestSummary(reviewInfo?.summary, msgs, !patched('github-public-pr-summary-v1')),
+            ...pullRequestDetails(reviewInfo, msgs, !patched('github-public-pr-summary-v1')),
           });
           prs = refreshed;
           pr = prs[0];
@@ -9127,6 +9136,26 @@ Inspect the complete current diff and specifically compare its delta from the re
 
 export function pullRequestSummary(summary: string | undefined, msgs: Message[], legacy = false): string | undefined {
   return summary ?? (legacy ? lastOutputs(msgs) : undefined);
+}
+
+/** A report longer than any description is cut in the activity anyway; the
+ *  bound keeps the workflow's history from carrying more of it. */
+const PULL_REQUEST_REPORT_MAX = 70_000;
+
+/** What the PR stage may say on the task's pull requests (wiki
+ * features/pr-descriptions): the activity picks by who can read each one. The
+ * report is the main agent's newest reply, written for this conversation. */
+export function pullRequestDetails(reviewInfo: ReviewInfo | undefined, msgs: Message[], legacy = false):
+  { summary?: string; report?: string; description?: string; changedFileCount?: number } {
+  const summary = pullRequestSummary(reviewInfo?.summary, msgs, legacy);
+  const reply = [...msgs].reverse().find((message) => message.role === 'agent' && (!message.author || message.author === MAIN_AGENT));
+  const report = reply?.text.trim().slice(0, PULL_REQUEST_REPORT_MAX);
+  return {
+    ...(summary !== undefined ? { summary } : {}),
+    ...(report ? { report } : {}),
+    ...(reviewInfo?.pullRequestDescription ? { description: reviewInfo.pullRequestDescription } : {}),
+    ...(reviewInfo?.changedFileCount !== undefined ? { changedFileCount: reviewInfo.changedFileCount } : {}),
+  };
 }
 
 function lastOutputs(msgs: Message[]): string {

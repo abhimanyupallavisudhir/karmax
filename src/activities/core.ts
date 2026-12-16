@@ -15,6 +15,7 @@ import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../
 import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { refreshedPrBody } from '../integrations/pr-description.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -565,36 +566,53 @@ export interface CoreActivityDeps {
 /** What the PR stage puts on the pull request it opens for the task. */
 export interface OpenPrDetails {
   title?: string;
-  /** Human-facing summary of the work — normally the task's review info. */
+  /** The task's review summary: an agent's `signal_completion` summary, or
+   *  the count of changed files buildReview writes when there is none. */
   summary?: string;
+  /** The main agent's newest reply, written for the task's own conversation:
+   *  published only where the conversation's readers are (a private repository). */
+  report?: string;
+  /** What the agent wrote for the pull request itself (open_pr's `description`):
+   *  published wherever the pull request is. */
+  description?: string;
+  /** How many files the task changed, for the line a pull request says without any of these. */
+  changedFileCount?: number;
 }
 
-/** The PR description: the task's own summary, plus the provenance line that
- *  correlates the pull request back to the karmax task (also what the webhook
- *  dispatcher's branch matching relies on being true). */
-function prBody(handle: WorldHandle, details: OpenPrDetails, num?: number, repoName?: string, requestedBy?: string): string {
-  const summary = details.summary?.trim() || '_No review summary was recorded for this task._';
+/** Who can read a pull request: the people of a private repository, or anyone. */
+export type PullRequestReaders = 'private' | 'public';
+
+/**
+ * What a pull request says (wiki features/pr-descriptions). Text reaches a
+ * pull request only where its author wrote it for: the agent's `description`
+ * anywhere; its report, written for the task's private conversation, only in
+ * a private repository. Otherwise the count of changed files.
+ */
+export function pullRequestText(details: OpenPrDetails, readers: PullRequestReaders): string {
+  const description = details.description?.trim();
+  if (description) return description;
+  const summary = details.summary?.trim();
+  if (readers === 'private') {
+    const report = details.report?.trim();
+    if (report) return report;
+    if (summary && !isGitDerivedReviewSummary(summary)) return summary;
+  }
+  if (summary && isGitDerivedReviewSummary(summary)) return summary;
+  return details.changedFileCount !== undefined ? gitDerivedReviewSummary(details.changedFileCount)
+    : '_No description was written for this pull request._';
+}
+
+/** The provenance beneath the description that correlates the pull request
+ *  back to the karmax task (also what the webhook dispatcher's branch matching
+ *  relies on being true). */
+function prFooter(handle: WorldHandle, num?: number, repoName?: string, requestedBy?: string): string {
   const task = num != null ? `${BRAND} task #${num} (\`${handle.id}\`)` : `${BRAND} task \`${handle.id}\``;
   // Opened as the App for someone with no GitHub account: never silently.
   const requester = requestedBy
-    ? `\n\nRequested in ${BRAND} by ${requestedBy.replace(/\s+/g, ' ').slice(0, 200)}, who has no GitHub account linked; `
-      + `the ${BRAND} GitHub App opened this pull request for them.`
+    ? `Requested in ${BRAND} by ${requestedBy.replace(/\s+/g, ' ').slice(0, 200)}, who has no GitHub account linked; `
+      + `the ${BRAND} GitHub App opened this pull request for them.\n\n`
     : '';
-  const provenance = `${requester}\n\n---\n${task} · branch \`${handle.branch}\`${repoName ? ` · repo \`${repoName}\`` : ''}`;
-  const suffix = '\n… (summary truncated)';
-  const budget = Math.max(0, 65_536 - Buffer.byteLength(provenance + suffix));
-  let bounded = summary;
-  if (Buffer.byteLength(summary) > budget) {
-    let bytes = 0;
-    bounded = '';
-    for (const character of summary) {
-      bytes += Buffer.byteLength(character);
-      if (bytes > budget) break;
-      bounded += character;
-    }
-    bounded += suffix;
-  }
-  return bounded + provenance;
+  return `${requester}---\n${task} · branch \`${handle.branch}\`${repoName ? ` · repo \`${repoName}\`` : ''}`;
 }
 
 /** Why a fork of a private repository cannot be worked on yet, and the two ways
@@ -608,15 +626,14 @@ export function privateUpstreamGuidance(fork: Repository): string {
 }
 
 /** A proposal to someone else's repository carries only what its maintainers
- * need: the change's description, without this deployment's task references. */
-function upstreamPrBody(details: OpenPrDetails, title: string, commits: string[] = []): string {
-  const written = details.summary?.trim();
-  // The git-derived review summary ("1 file(s) changed.") tells a maintainer
-  // nothing; the commits describe the change, as GitHub's own fork PRs do.
+ * need: the change's description, without this deployment's task references.
+ * Its maintainers are not the task's conversation, so only what the agent wrote
+ * for the pull request reaches them; else the commits describe the change, as
+ * GitHub's own fork PRs do. */
+function upstreamPrText(details: OpenPrDetails, title: string, commits: string[] = []): string {
   const fromCommits = commits.length === 1 ? commits[0]
     : commits.length > 1 ? commits.map((message) => `- ${message.split('\n')[0]}`).join('\n') : '';
-  const summary = (written && !isGitDerivedReviewSummary(written) ? written : fromCommits || written) || title;
-  return summary.length > 60_000 ? `${summary.slice(0, 60_000)}\n… (summary truncated)` : summary;
+  return details.description?.trim() || fromCommits || title;
 }
 
 
@@ -4779,8 +4796,26 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(organization ? { organization: origin + organizationPath(organization) } : {}) };
         } catch { return undefined; }
       })();
+      // Whose pull requests people outside the task read: the agent writes
+      // open_pr's description for them (wiki features/pr-descriptions).
+      const outsideReaders = (args.role === 'do' || args.role === 'agent') && !isComputerless(promptWorld.kind)
+        && remotePolicyOf(promptTask.project) === 'pr'
+        ? await (async () => {
+          try {
+            const readers: Array<{ checkout: string; to?: string }> = [];
+            for (const repo of worldRepos(promptWorld as WorldHandle)) {
+              if (repo.role === 'project-wiki') continue;
+              const enrolled = await enrolledRepositoryForCheckout(promptWorld as WorldHandle, repo);
+              if (enrolled?.upstream) readers.push({ checkout: repo.name, to: `${enrolled.upstream.owner}/${enrolled.upstream.name}` });
+              else if (enrolled?.provider === 'github' && !enrolled.private) readers.push({ checkout: repo.name });
+            }
+            return readers;
+          } catch { return []; }
+        })()
+        : [];
       const systemPrompt = assemblePrompt({
         ...reach,
+        ...(outsideReaders.length ? { outsideReaders } : {}),
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
         ...(longRunning && notesPin ? { ownNotes: notesPin.own } : {}),
@@ -5373,7 +5408,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const turnId = args.agentTurnId ?? legacyAgentTurnId ?? 'turn';
             try {
               return await deps.client!.workflow.getHandle(args.taskId).executeUpdate('shipBranch', {
-                args: [{ ...request, ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
+                // A description is published: nothing the task received goes with it.
+                args: [{ ...request, ...(request.description ? { description: (await taskSecrets.refresh()).scrub(request.description) } : {}),
+                  ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
                   requestId: `${turnId}:${request.name}:${request.head}` }],
               }) as import('../agent/runtime.js').ShipBranchOutcome;
             } catch (error) {
@@ -7124,14 +7161,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base }));
             continue;
           }
+          // Someone's own words in it stand (pr-description.ts).
+          const body = canWrite && existing.state === 'open'
+            ? refreshedPrBody(existing.body, { text: upstreamPrText(details, title, await branchCommitMessages(world, repo, base)) })
+            : undefined;
           const live = canWrite && existing.state === 'open'
-            ? await api.update(slug, existing.number, { title, body: upstreamPrBody(details, title) }).catch(() => existing)
+            ? await api.update(slug, existing.number, { title, ...(body !== undefined ? { body } : {}) }).catch(() => existing)
             : existing;
           const ref = upstreamRef(repo.name, slug, headRepository, live);
           (await record(handle.id, 'pr.updated', { ...ref, base, branch: repo.branch }));
           opened.push(ref);
           continue;
         }
+        // The agent's report reaches only a private repository's readers.
+        const description = {
+          text: pullRequestText(details, await api.isPrivate(slug) ? 'private' : 'public'),
+          footer: prFooter(handle, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
+            openedByApp.get(api)?.requestedBy),
+        };
         const propose = async () => api.openOrUpdate(slug, {
           head: repo.branch, base,
           // With several branches in flight the task title alone names none of
@@ -7139,8 +7186,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           title: changed.length > 1
             ? `${details.title?.trim() || BRAND} (${repo.name})`
             : details.title?.trim() || `${BRAND}: ${repo.branch}`,
-          body: prBody(handle, details, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
-            openedByApp.get(api)?.requestedBy),
+          description,
         });
         const hidden = (error: unknown) => error instanceof GithubApiError && error.status === 404 && !!api.actor;
         // Invited, but never clicked GitHub's e-mail: accept as them, then once more.
@@ -7179,7 +7225,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(pr.headSha ? { headSha: pr.headSha } : {}),
           ...(pr.nodeId ? { nodeId: pr.nodeId } : {}),
         };
-        (await record(handle.id, created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch }));
+        (await record(handle.id, created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch,
+          ...(opening.bodyKept ? { descriptionKept: true } : {}) }));
         const byApp = openedByApp.get(api);
         if (byApp) (await record(handle.id, 'pr.opened-by-app', { repo: repo.name, slug, number: pr.number, url: pr.url,
           created, userId: byApp.userId, requestedBy: byApp.requestedBy, reason: byApp.reason }));
@@ -7231,14 +7278,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const title = changed.length > 1
           ? `${details.title?.trim() || BRAND} (${repo.name})`
           : details.title?.trim() || `${BRAND}: ${repo.branch}`;
-        const body = upstreamPrBody(details, title, await branchCommitMessages(world, repo, base));
+        const description = { text: upstreamPrText(details, title, await branchCommitMessages(world, repo, base)) };
         const headOwner = headRepository!.split('/')[0]!;
         let pr = await api.findByHead(slug, repo.branch, headOwner);
         if (pr?.merged) pr = undefined;
         if (!pr && canWrite) {
           // The fork's copy of the base is synced only at Setup, so the
           // upstream may already have these commits.
-          const opening = await api.openOrUpdate(slug, { head: repo.branch, base, title, body, headOwner })
+          const opening = await api.openOrUpdate(slug, { head: repo.branch, base, title, description, headOwner })
             .catch((error) => { if (refusedAsEmpty(error)) return undefined; throw error; });
           if (!opening) {
             (await record(handle.id, 'pr.skipped', { repo: repo.name, slug,
@@ -7253,7 +7300,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           result.prs.push(upstreamRef(repo.name, slug, headRepository!, pr));
           continue;
         }
-        const url = upstreamPullRequestUrl(slug, { base, headRepository: headRepository!, head: repo.branch, title, body });
+        const url = upstreamPullRequestUrl(slug, { base, headRepository: headRepository!, head: repo.branch, title, description });
         (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base, url }));
         result.pending.push({ repo: repo.name, slug, url });
       }

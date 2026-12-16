@@ -130,6 +130,8 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
   const body = init.body ? JSON.parse(String(init.body)) : {};
   const json = (status: number, value: unknown) =>
     new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+  // A private repository: the agent's report is its pull requests' description (wiki features/pr-descriptions).
+  if (u.pathname === `/repos/${SLUG}` && method === 'GET') return json(200, { private: true });
   if (u.pathname === `/repos/${SLUG}/check-runs/99/annotations`) {
     annotationReads++;
     return json(200, checkAnnotations);
@@ -653,7 +655,7 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
 
     expect(prs).toHaveLength(1);
     expect(prs[0].title).toBe('Add a greeter');
-    expect(prs[0].body).toContain('greet.js');
+    expect(prs[0].body).toContain('greet.js'); // the agent's report, in a private repository
     expect(prs[0].head.ref).toBe(`tavya/${taskId}`);
     // The branch reached origin, the merge landed, and the PR was reconciled.
     const origin = path.join(originDir, 'app.git');
