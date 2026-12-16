@@ -88,7 +88,7 @@ scripts/harness-eval/summarize.py --export results/<date>.jsonl
   history are out of reach. Everything a run starts carries `HARNESS_EVAL_RUN`
   and is killed when it ends.
 - **Harnesses as tavya runs them.** Claude Code: the Agent SDK's
-  `claudeCodeVersion` (2.1.347), `-p --output-format stream-json
+  `claudeCodeVersion` (2.1.348), `-p --output-format stream-json
   --dangerously-skip-permissions --strict-mcp-config`. Codex 0.177.3: `codex
   exec --json --dangerously-bypass-approvals-and-sandbox`, signed in with the
   API key. OpenCode 1.18.35: `opencode run --auto --format json --variant

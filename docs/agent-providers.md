@@ -299,6 +299,61 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 16, 2026 Claude Code upgrade audit
+
+Claude Agent SDK is now **0.3.348** (Claude Code **2.1.348**, from 0.3.347 /
+2.1.347): one release. The watcher started this run for a "new model
+`claude-haiku-4-5-20251001`", which was a false positive. 2.1.348 only *fixes*
+dated model ids such as that one on Microsoft Foundry. The watcher took any
+quoted `claude-…` id in the notes as a model; it now reads ids only from a line
+that begins `Added`. Replayed over the whole Claude Code changelog, that rule
+still finds all six model additions (Opus 5, Fable 5.1, Opus 5.5, Sonnet 5.5,
+Haiku 5.5, Fable 5.2) and nothing else (`tests/agent-cli-releases.test.ts`).
+
+- **No new model and no new effort level.** The model ids in the `.bun`
+  section of both binaries are the same 31 (Haiku 4.5 and its dated id
+  included). The SDK's effort enum is unchanged. Haiku 4.5 is not added to
+  `CLAUDE_MODEL_PRESETS`: it is a 2025 model, and accounts that have it see
+  it through `/v1/models` discovery.
+- **No adapter change.** `sdk.d.ts` adds only `attachments` on
+  `UserPromptSubmitHookInput`, a `usage_limit` field on `SDKAPIRetryMessage`
+  (sent only under `CLAUDE_CODE_RETRY_WATCHDOG`, which tavya does not set), the
+  `rewind_replaces_restart_v2` capability, and doc comments (a warning that
+  `settingSources` `'project'`/`'local'` load by default, and that a tool that
+  `toolAliases` puts in place of Bash is checked as Bash in auto mode). The
+  `SDKMessage` union, the `…Delivery` options (`mcpServersDelivery`,
+  `settingsDelivery`, `pluginDelivery`), the `CLAUDE_SDK_*` warning codes and
+  the peer `@modelcontextprotocol/sdk ^1.29.0` are unchanged.
+- **Changes tavya does not hit.** `claude -p` now stops before a Claude plan's
+  conversation continues on a Console API key (go on with `--fork-session` or
+  `--allow-account-switch`). tavya's login rail always runs Claude Code with
+  `ANTHROPIC_API_KEY` empty (an API key runs the Messages API loop, not Claude
+  Code), and a gateway sends a bearer `ANTHROPIC_AUTH_TOKEN`. The refusal
+  wordings ("Nothing was sent: the profile in use is now signed in to a
+  different organization…") were already in 2.1.347. tavya does resume one
+  session id under another login (`carryClaudeSession`), so this was tried on
+  both binaries: a session whose `session-owner` record names another account
+  and organization resumed and recalled turn 1, and so did a login's session
+  resumed on `ANTHROPIC_API_KEY` alone. Under `-p`, `!` shell lines
+  in skills and commands with piped arguments are left for Claude to run.
+  `includePartialMessages` (tavya sets it) now sends an interrupted reply's
+  `message_stop` before the interrupt notice, which tavya's stream reader does
+  not depend on. 2.1.348 also fixes `pkill -f` ending the Bash command that
+  ran it.
+- Verified: typecheck (every chunk, `TYPECHECK_HEAP_MB=3000`) and the agent
+  suites, 30 files: 398 passed, 2 skipped (the live `claude-permission`). That
+  includes `harness-compatibility` on the real 2.1.348 binary: tools, effort,
+  resume, fork, metering incl. sub-agents, mid-turn replay, MCP and settings
+  from initialize. The live Claude turns matched master's 2.1.347 run exactly.
+  With `ANTHROPIC_API_KEY`: 6 passed, with native fork failing only on the
+  documented Messages-API fallback, and `live-agent` passed. On the
+  subscription: 5 passed, native fork included. No SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`. `claude -p /usage` prints the same panel
+  on both binaries, and `probeClaudeUsage` parses it. panagent's tests passed,
+  with its native Claude test on 2.1.348. All five 2.1.348 sessions the live
+  runs wrote convert without a warning. They hold only record types panagent
+  already knows. The watcher's `--dry-run` reports Claude Code current.
+
 ## December 15, 2026 Claude Code upgrade audit
 
 Claude Agent SDK is now **0.3.347** (Claude Code **2.1.347**, from 0.3.332 /
