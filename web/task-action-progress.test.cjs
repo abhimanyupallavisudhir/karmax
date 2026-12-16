@@ -14,7 +14,7 @@ test('task buttons acknowledge immediately, prevent repeated requests, and recov
     const context = vm.createContext({
       resourceChoiceWrites: new Map(),
       // No Bigger disk here: the task is not out of disk.
-      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: () => selector === '#tp-foot' ? [btn] : [] }),
+      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: (within) => selector === '#tp-foot' && within === '[data-act]' ? [btn] : [] }),
       confirmTaskAction: () => true,
       beginActionFeedback: control => { assert.equal(control, btn); feedback.push('start'); return 'ticket'; },
       finishActionFeedback: (ticket, success) => { assert.equal(ticket, 'ticket'); feedback.push(success); },
@@ -56,7 +56,7 @@ test('pending attempt choice prevents repeated clicks and dismissing it never co
     const context = vm.createContext({
       resourceChoiceWrites: new Map(),
       // No Bigger disk here: the task is not out of disk.
-      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: () => selector === '#tp-foot' ? [btn] : [] }),
+      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: (within) => selector === '#tp-foot' && within === '[data-act]' ? [btn] : [] }),
       confirmTaskAction: () => true,
       otherAttemptsConfirmation: () => { choices++; return new Promise(resolve => { choose = resolve; }); },
       beginActionFeedback: () => { feedback.push('start'); return 'ticket'; },
@@ -106,7 +106,7 @@ test('confirmation waits for resource saves and recovers without confirming a fa
     const context = vm.createContext({
       resourceChoiceWrites: writes,
       // No Bigger disk here: the task is not out of disk.
-      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: () => selector === '#tp-foot' ? [btn] : [] }),
+      $: selector => selector === '#bigger-disk' ? null : ({ querySelectorAll: (within) => selector === '#tp-foot' && within === '[data-act]' ? [btn] : [] }),
       confirmTaskAction: () => true, otherAttemptsConfirmation: async () => ({}),
       beginActionFeedback() {}, finishActionFeedback() {}, reflectAcceptedTaskAction() {},
       api: async (_url, options) => requests.push(JSON.parse(options.body)),
