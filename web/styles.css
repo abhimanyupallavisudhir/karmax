@@ -1990,6 +1990,8 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-thread .msg.user, .shared-thread .msg.user { max-width: min(85%, 600px); }
 .ck-thread .msg.input-request, .ck-thread .msg.agent.review-info, .ck-thread #task-approval-requests { align-self: stretch; max-width: none; padding: 14px 18px; border-radius: 12px; }
 .ck-thread .msg.system { font-size: var(--fs-13h); }
+.msg.system.note-line { padding-block: 2px; }
+.msg.system.note-line .msg-text p { margin: 0; }
 .ck-thread .msg.agent:not(.input-request) > .explain-tools, .shared-thread .explain-tools { margin-top: 4px; padding-top: 0; border-top: 0; }
 /* Another agent speaking in a shared conversation: a quiet rule, not a box. */
 .ck-thread .msg.agent.other-agent:not(.input-request) { padding-left: 16px; border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
@@ -6399,3 +6401,34 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .environment-diff > summary { cursor:pointer; font-size:var(--fs-12); color:var(--ink-3); }
 .environment-diff .md pre { margin:6px 0; font-size:var(--fs-12); }
 .environment-check-failed { color:var(--danger-ink); }
+
+/* Automation tips (wiki features/automation-tips): one quiet line at the place
+   of a manual action — above the message box in Review or Needs input, or
+   floating where toasts are after a request is approved by hand. */
+.auto-tip-slot { max-width: var(--read-width); }
+.auto-tip { display: flex; align-items: baseline; gap: 8px; padding: 7px 8px 7px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-12); line-height: 1.5; }
+.auto-tip-mark { flex: none; color: var(--accent); font-size: var(--fs-11); }
+.auto-tip-text { flex: 1; min-width: 0; }
+.auto-tip-lead { color: var(--ink); }
+.auto-tip-text a { color: var(--accent); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.auto-tip-text a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.auto-tip-sep { color: var(--ink-3); }
+.auto-tip-risk { color: var(--danger); white-space: nowrap; }
+.auto-tip .info-dot { vertical-align: 1px; margin-left: 2px; background: var(--surface); }
+.auto-tip-end { flex: none; display: flex; align-items: center; gap: 2px; align-self: center; }
+.auto-tip-never, .auto-tip-close { border: 0; background: none; padding: 2px 5px; font: inherit; color: var(--ink-3); cursor: pointer; border-radius: 5px; white-space: nowrap; }
+.auto-tip-never { font-size: var(--fs-11); }
+.auto-tip-close { font-size: var(--fs-12); line-height: 1; }
+.auto-tip-never:hover, .auto-tip-close:hover { color: var(--ink); background: var(--tint); }
+.auto-tip-never:focus-visible, .auto-tip-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Floating (after an approval): the toasts' place, the page's own colours. */
+.auto-tip-float { background: var(--surface); box-shadow: var(--shadow); width: max-content; max-width: min(640px, calc(100vw - 32px)); animation: rise .2s ease; }
+@media (max-width: 640px) {
+  .auto-tip { flex-wrap: wrap; row-gap: 0; }
+  .auto-tip-text { flex: 1 1 calc(100% - 30px); }
+  .auto-tip-end { margin-left: auto; }
+  .auto-tip-risk { white-space: normal; }
+}
+.profile-tip-off { display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; }
+
+.auto-tip-nowrap { white-space: nowrap; }

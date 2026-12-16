@@ -756,6 +756,10 @@ const PR_MOVE_FAILURE_TO_AGENT = 'software-dev-pr-move-failure-to-agent-v1';
  * for an update its task's agent was never asked for (Deploy run 48490688215,
  * canary land-several, 2026-12-10). */
 const PR_AGENT_REVISE_TO_AGENT = 'software-dev-pr-agent-revise-to-agent-v1';
+/** An edit that hands an open Review or question to an agent says so in the
+ * conversation, in one line: the person who was asked sees who took over, and
+ * the draft they were typing stays theirs (wiki features/automation-tips). */
+const ROUTE_TAKEOVER_NOTE = 'software-dev-route-takeover-note-v1';
 /** A continuation input is recorded by value: stay well inside the 2 MB payload limit. */
 const MAX_CONTINUATION_BYTES = 1024 * 1024;
 const CONTINUE_RETRY_EVENTS = 500;
@@ -1759,16 +1763,23 @@ async function softwareDevImpl(
       target = patch.target;
       applied.push('target');
     }
+    // What waits on a person now, before the edit reroutes it.
+    const personReviews = stage === 'review' && status === 'waiting' && waitingFor?.kind === 'human';
+    const personAnswers = status === 'waiting' && waitingFor?.kind === 'human' && waitingFor.route === 'responder' && !waitingFor.participant;
     if (patch.confirm && typeof patch.confirm === 'object') {
       softwareDevConfirmLayers = confirmLayersOf(patch.confirm as ConfirmConfig);
       confirmEpoch++;
       applied.push('confirm');
+      if (personReviews && softwareDevConfirmLayers[0]?.kind === 'agent' && patched(ROUTE_TAKEOVER_NOTE))
+        msgs.push({ id: `takeover-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: 'An agent Reviewer took over this Review.' });
     }
     if (mutableInputResponder && patch.responder && typeof patch.responder === 'object') {
       liveResponder = patch.responder as ResponderConfig;
       responderEpoch++;
       responderRounds = 0;
       applied.push('responder');
+      if (personAnswers && liveResponder.kind === 'agent' && routedInputResponder && patched(ROUTE_TAKEOVER_NOTE))
+        msgs.push({ id: `takeover-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: 'The agent Responder took over this question.' });
     }
     if (permanentCoordinator && patch.coordinator) {
       permanentCoordinator = coordinatorSetting({ coordinator: patch.coordinator });
@@ -5611,7 +5622,8 @@ async function softwareDevImpl(
     const toCreator = creatorOnly(audience) ? await askCreatorAgent(key, detail, items) : undefined;
     if (toCreator) return toCreator;
     await deliverReply(question, audience, true);
-    return { kind: 'human', audience, detail, ...urgency, items };
+    // By the Responder route: an agent Responder could have answered it (wiki features/automation-tips).
+    return { kind: 'human', audience, detail, ...urgency, items, route: 'responder' as const };
   }
 
   /** The Responder passed a question from agent `caller` on (escalate): the
@@ -7126,6 +7138,8 @@ Inspect the complete current diff and specifically compare its delta from the re
                 : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
               detail: question,
               ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+              // By the Responder route, not to people the agent or the Responder named (wiki features/automation-tips).
+              ...(routed && !rerouted ? { route: 'responder' as const } : {}),
             } } : {}),
           park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
           // A Needs input hold offers Open PR, like any input hold in Do (and a parent may send it).
@@ -7657,6 +7671,7 @@ Inspect the complete current diff and specifically compare its delta from the re
                 waitingFor = creatorAsk ?? {
                   kind: 'human',
                   audience,
+                  ...(routedInputResponder ? { route: 'responder' as const } : {}),
                   detail: boundedResponses && route?.kind === 'agent' && responderRounds >= 3
                     ? `Three automated responses have not resolved this pause. ${question}` : question,
                 };

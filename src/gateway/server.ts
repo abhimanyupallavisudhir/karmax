@@ -206,6 +206,9 @@ import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { SETTLES_REQUESTS } from '../platform/settled-requests.js';
 import { AuthorizationRequests } from '../platform/authorization-requests.js';
+import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
+import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
+import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
 import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
@@ -352,6 +355,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
+  // A person's own automation tips; each link's gate is asked as its own request (Gateway.automationTip).
+  if ((p === '/api/user/tips' || /^\/api\/user\/tips\/[a-z]+$/.test(p)) && method === 'POST') return 'none';
   // A signed-in person always owns their own Git identity. It is not an
   // organization credential grant and must remain editable after they join a
   // project only as a Developer (or before they join any project at all).
@@ -3592,6 +3597,22 @@ export class Gateway {
         const dismiss = keys(b.dismiss), undismiss = keys(b.undismiss);
         if (!dismiss || !undismiss) return this.json(res, 400, { error: 'dismiss and undismiss are lists of up to 50 keys (strings of up to 200 characters)' });
         return this.json(res, 200, (await store.updateUserPreferences(subject.userId, { dismiss, undismiss })));
+      }
+      // Automation tips (wiki features/automation-tips): whether one shows at this
+      // manual action, decided and counted here; what the person did with it.
+      if (p === '/api/user/tips' && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        return this.json(res, 200, { tip: await this.automationTip(req, authRecord, subject.userId, b).catch(() => null) });
+      }
+      const tipEvent = p.match(/^\/api\/user\/tips\/([a-z]+)$/);
+      if (tipEvent && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        const kind = tipEvent[1], event = b.event;
+        if (!isTipKind(kind) || !isTipEvent(event)) return this.json(res, 400, { error: `kind is ${TIP_KINDS.join('|')}; event is ${TIP_EVENTS.join('|')}` });
+        const place = typeof b.taskId === 'string' ? await this.tipPlace(req, authRecord, b.taskId) : undefined;
+        return this.json(res, 200, await new AutomationTips(store).event(subject.userId, kind, event, place, isTipLink(b.link) ? b.link : undefined));
       }
       if (p === '/api/user/onboarding' && (method === 'GET' || method === 'PUT')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -14905,6 +14926,126 @@ export class Gateway {
     const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
     const decision = await this.routeDecision(session.apiToken, record, session, method, url.pathname, url, scope);
     return { decision, scope, record, token: session.apiToken };
+  }
+
+  /** The caller's token for a task's own scope, as the gate mints it for that task's routes. */
+  private async taskScopedToken(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<string | undefined> {
+    const gate = await this.gateFor(req, authRecord, 'GET', `/api/tasks/${encodeURIComponent(taskId)}`).catch(() => undefined);
+    return gate && !('refused' in gate) && (!gate.decision.required || gate.decision.allowed) ? gate.token : undefined;
+  }
+
+  /** Where a tip was shown, if the caller may read its task. */
+  private async tipPlace(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<TipPlace | undefined> {
+    const token = await this.taskScopedToken(req, authRecord, taskId);
+    const task = token ? await this.deps.api.taskParams(token, taskId).catch(() => undefined) : undefined;
+    if (!task) return undefined;
+    const project = await this.deps.store.getProject(task.projectId);
+    return { organizationId: project?.organizationId ?? 'org_personal', projectId: task.projectId, taskId };
+  }
+
+  /**
+   * Whether an automation tip shows now, and its links (wiki
+   * features/automation-tips). Everything is decided here, never in the
+   * console: the moment must be a real manual action of this person (their
+   * Review or Responder-route question waiting on them, or a request they
+   * just approved that an Authorizer could have decided), the cap must allow
+   * it, and each link shows only when the gate of the request it leads to
+   * lets them make it (Shown = works) and its scope is not already an agent.
+   * No link, no tip. The action is counted whatever the answer.
+   */
+  private async automationTip(req: http.IncomingMessage, authRecord: ScopedToken, userId: string, body: Record<string, unknown>) {
+    const kind = body.kind;
+    if (!isTipKind(kind)) return null;
+    const store = this.deps.store, api = this.deps.api;
+    const tips = new AutomationTips(store);
+    if (await tips.muted(userId, kind)) return null;
+    const taskId = typeof body.taskId === 'string' ? body.taskId : '';
+    let task: TaskRecord | undefined, subject: string, view: TaskView | undefined, token: string | undefined;
+    if (kind === 'approve') {
+      const request = body.request as { type?: unknown; id?: unknown } | undefined;
+      const approved = typeof request?.id === 'string' && (request.type === 'permission' || request.type === 'authorization' || request.type === 'credential')
+        ? await this.approvedByHand(userId, request.type, request.id, typeof (request as { organizationId?: unknown }).organizationId === 'string'
+          ? String((request as { organizationId?: unknown }).organizationId) : undefined) : undefined;
+      if (!approved) return null;
+      task = await store.getTask(approved.taskId);
+      // A task's own Authorizer already being an agent, or one installed where it runs: nothing to suggest.
+      if (!task || !(await this.taskScopedToken(req, authRecord, task.id))) return null;
+      const field = await api.taskAuthorizer(task).catch(() => undefined);
+      if (field?.some((selector) => /^(?:avatar|task):/.test(selector))) return null;
+      if (await projectJudge(store, task.projectId) || await organizationJudgeReaching(store, task.projectId)) return null;
+      if (!(await store.avatarAvailability(task.projectId)).effective) return null;
+      subject = `${request!.type}:${request!.id}`;
+    } else {
+      token = taskId ? await this.taskScopedToken(req, authRecord, taskId) : undefined;
+      view = token ? await api.getTaskView(token, taskId).catch(() => undefined) : undefined;
+      task = view ? await store.getTask(taskId) : undefined;
+      if (!view || !task || view.status !== 'waiting' || view.waitingFor?.kind !== 'human') return null;
+      if (kind === 'review') {
+        if (view.stage !== 'review' || !view.todos?.reviewsForYou?.includes(taskId)) return null;
+      } else {
+        // Only a question its Responder route brought (an agent Responder could
+        // have answered it): never an escalation to named people, nor a request.
+        if ((view.waitingFor.reason ?? 'input') !== 'input' || view.waitingFor.route !== 'responder'
+          || !(view.todos?.items ?? []).some((item) => item.kind === 'question' && item.wait && item.mayDecide === true)) return null;
+      }
+      subject = taskId;
+    }
+    const verdict = await tips.count(userId, kind, subject);
+    if (verdict === 'not-yet') return null;
+    const project = await store.getProject(task.projectId);
+    if (!project) return null;
+    const organizationId = project.organizationId ?? 'org_personal';
+    const may = this.routeFlags(req, authRecord);
+    const projectSettings = `/api/settings/project/${encodeURIComponent(project.id)}/__common__`;
+    const links: TipLink[] = [];
+    if (kind === 'approve') {
+      // Installing it is the store's POST; it decides only once someone who may change the project's settings gave it all it asks for.
+      if (await may('POST', `/api/projects/${encodeURIComponent(project.id)}/task-store/avatar`) && await may('PATCH', projectSettings)) links.push('store');
+    } else {
+      const field = kind === 'review' ? 'confirm' : 'responder';
+      const getSettings = async (scope: string, workflow: string) => (await store.getSettings(scope, workflow));
+      // Unset at a scope is the built-in default, a person for both routes.
+      const organizationValue = (await globalSettingsFor(getSettings, task.workflow, organizationId))[field];
+      const projectValue = (await projectSettingsFor(getSettings, project, task.workflow))[field];
+      // A Review waiting on this person has a person's step by definition; a question
+      // may reach people after an agent Responder gave up, and then there is nothing to switch.
+      const own = kind === 'answer' ? (await api.taskParams(token!, task.id).catch(() => undefined))?.effective?.fields?.[field]?.value : undefined;
+      if (view!.editableParams?.includes(field) && !agentOnlyRoute(field, own)
+        && await may('PATCH', `/api/tasks/${encodeURIComponent(task.id)}/params`)) links.push('task');
+      if (!agentOnlyRoute(field, projectValue ?? organizationValue) && await may('PATCH', projectSettings)) links.push('project');
+      if (!agentOnlyRoute(field, organizationValue)
+        && await may('PATCH', `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`)) links.push('organization');
+    }
+    if (!links.length) return null;
+    if (verdict === 'due') await tips.shown(userId, kind, subject, { organizationId, projectId: project.id, taskId: task.id });
+    const organization = await store.getOrganization(organizationId).catch(() => undefined);
+    return { kind, subject, taskId: task.id, ...(task.num != null ? { taskNum: task.num } : {}), projectId: project.id, organizationId,
+      projectName: project.name, ...(organization?.name ? { organizationName: organization.name } : {}), links };
+  }
+
+  /** The request `type`/`id`, if `userId` approved it by hand in the last ten
+   *  minutes and it is one an Authorizer could have decided: a permission
+   *  (never one that spends), a held task's authorization, or an
+   *  organization's or project's vault item (never a person's own). */
+  private async approvedByHand(userId: string, type: 'permission' | 'authorization' | 'credential', id: string, organizationId?: string): Promise<{ taskId: string } | undefined> {
+    const store = this.deps.store;
+    const recent = (resolution: { by: string; at: number; action: string } | undefined) => !!resolution && resolution.action !== 'deny'
+      && resolution.by === `user:${userId}` && Date.now() - resolution.at < 10 * 60_000;
+    const organizations = organizationId ? [{ id: organizationId }] : await store.listOrganizations(userId);
+    for (const organization of organizations) {
+      if (type === 'permission') {
+        const request = (await new PermissionRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.authorizerRoute?.auto
+          && !request.capabilities.some((cap) => /^(?:use-card|payment):/.test(cap)) ? { taskId: request.taskId } : undefined;
+      } else if (type === 'authorization') {
+        const request = (await new AuthorizationRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && request.target.taskId ? { taskId: request.target.taskId } : undefined;
+      } else {
+        const request = (await new VaultItems(store, undefined, undefined, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.ownerUserId && request.taskId ? { taskId: request.taskId } : undefined;
+      }
+    }
+    return undefined;
   }
 
   /**

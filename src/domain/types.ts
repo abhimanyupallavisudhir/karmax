@@ -1997,7 +1997,7 @@ export interface ParticipantWait {
   /** When it ends at the latest (epoch ms); absent for an ask without one. */
   until?: number;
   /** Its question, when it asked: whom, and the ask items it opened. */
-  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
     | { kind: 'parent' | 'responder'; detail: string; items?: string[];
       /** A top-level task's question put to the agent that created it: that task (#1391). */
       reviewerTask?: string };
@@ -2339,7 +2339,12 @@ export interface TaskView {
     /** Whose wait this is, when it is not the main agent's: an agent called in
      * (`agent-1`), a Reviewer or the Responder pausing on its own
      * (software-dev-participant-waits-v1). */
-    participant?: string };
+    participant?: string;
+    /** `human`: the question came by the task's Responder route (a pause
+     * asking no one in particular, or a turn ending in a question), so an
+     * agent Responder could have answered it — not an escalation to named
+     * people (wiki features/automation-tips). */
+    route?: 'responder' };
   /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
    * it may still decide with respond_to_sub_task — asked itself, or while a fork
    * of it reviews (the first decision wins). */
