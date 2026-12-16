@@ -2077,6 +2077,8 @@ export class Store {
     if (!projectCols.some((c) => c.name === 'coordinator')) (await this.db.exec('ALTER TABLE projects ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0'));
     // Public read-only browsing (wiki features/public-projects): a project's own opt-in, effective only while its organization allows it.
     if (!projectCols.some((c) => c.name === 'publicReadOnly')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicReadOnly INTEGER NOT NULL DEFAULT 0'));
+    // Its data folders too ("Data too"): effective only while the project is public.
+    if (!projectCols.some((c) => c.name === 'publicData')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicData INTEGER NOT NULL DEFAULT 0'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_coordinator ON projects(organizationId) WHERE coordinator = 1'));
     if (!cols.some((c) => c.name === 'credentialSelections')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN credentialSelections TEXT'));
     if (!cols.some((c) => c.name === 'conversation')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversation TEXT'));
@@ -3457,6 +3459,17 @@ export class Store {
       // The co-ordinator project holds the organization's own work (Ask, metrics, people's attention).
       if (publicReadOnly && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
       (await this.db.prepare('UPDATE projects SET publicReadOnly=? WHERE id=?').run(publicReadOnly ? 1 : 0, id));
+      return (await this.getProject(id))!;
+    });
+  }
+
+  /** "Data too": a public project's data folders are public as well; nothing while the project itself is not public. */
+  async setProjectPublicData(id: string, publicData: boolean): Promise<Project> {
+    return this.db.transaction(async () => {
+      const project = await this.getProject(id);
+      if (!project) throw new Error('project not found');
+      if (publicData && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
+      (await this.db.prepare('UPDATE projects SET publicData=? WHERE id=?').run(publicData ? 1 : 0, id));
       return (await this.getProject(id))!;
     });
   }
@@ -14529,7 +14542,7 @@ function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unk
 function rowToProject(r: any): Project {
   return { id: r.id, organizationId: r.organizationId ?? 'org_personal', name: r.name, createdAt: r.createdAt, config: JSON.parse(r.config), order: r.ord ?? 0,
     ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}),
-    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}) };
+    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}), ...(Number(r.publicData) ? { publicData: true as const } : {}) };
 }
 
 /** The organization's wiki repository, in the key-value store. */

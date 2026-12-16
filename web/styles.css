@@ -3929,10 +3929,15 @@ html[data-theme="dark"] .github-signin-btn:active,
 .run-row .task-title { font-size: var(--fs-13); font-weight: 500; }
 .run-row::before { content: ""; position: absolute; left: 22px; top: -1px; bottom: 50%; width: 10px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); border-bottom-left-radius: 4px; }
 .series-runs { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
-.series-runs-h { font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.series-runs-h { font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); margin: 0 0 6px; }
 .run-row { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-radius: var(--r-sm); cursor: pointer; }
 .run-row:hover { background: var(--surface-2); }
 .run-row .run-when { margin-left: auto; color: var(--ink-3); font-size: var(--fs-12); }
+/* A series page lists its runs on their own: no connector to a series row above. */
+.series-runs .run-row { padding-left: 8px; }
+.series-runs .run-row::before { content: none; }
+/* Its public page has nothing above the runs to rule them off from. */
+.public-trigger-page .series-runs { margin-top: 0; border-top: 0; padding-top: 0; }
 /* ── Image attachments (paste/drag an image into a prompt field) ── */
 /* A prompt box whose pasted-image chips sit inside it (below the text), so the
    whole field grows to fit them rather than shrinking the textarea or spilling
@@ -6470,9 +6475,11 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 /* Fail-closed: whatever a page draws that writes is never shown in a public view. */
 .public-view :is(.composer, #composer, .msg-compose, .rail-new, #rail-new-task, #rail-ask, #mobile-ask, #bell, .todo-reply, .todo-dismiss,
   .todo-add, .todo-actions, .review-run, [data-kind="run"], [data-kind="payment"], .task-actions, .bookmark-toggle, .msg-actions, .tasks-new,
-  .new-task-btn, .list-new, .share-btn, .fork-btn, .stage-picker, .title-edit, .tf-launch) { display: none !important; }
+  .new-task-btn, .list-new, .share-btn, .fork-btn, .stage-picker, .title-edit, .tf-launch,
+  [data-archive], [data-unarchive], [data-runnow], [data-runagain], [data-canceltrig], [data-delseries], [data-deldraft], [data-queue]) { display: none !important; }
 /* People & authorization → Public projects: each project's switch under the organization's. */
 .setting-row.setting-sub > .setting-label { padding-left: 18px; font-weight: 450; color: var(--ink-2); }
+.setting-row.setting-sub-2 > .setting-label { padding-left: 36px; }
 .setting-note { margin-left: 8px; color: var(--ink-3); font-size: var(--fs-12); text-decoration: underline dotted; }
 @media (max-width: 420px) {
   /* The sign-in form offers creating an account too. */
