@@ -311,28 +311,69 @@ eval(extractFn('setQuery'));
   }
 
   // ── list → task → back lands on the same search ────────────────────────────
-  Object.assign(S, { tab: 'tasks', selected: null, projectId: 'P1', search: '', returnRoute: null, view: null });
-  global.go = async (p, opts = {}) => { nav.push(`${opts.replace ? 'replace' : 'push'} ${p}`); setLocation(p); };
-  global.globalRoute = () => '/acme/dashboard';
+  // The origin rides in the task page's history entry (history.state.from).
+  let entry = null;
+  global.history = {
+    get state() { return entry; },
+    replaceState: (state, _t, p) => { entry = state; nav.push(`replace ${p}`); setLocation(p); },
+    pushState: (state, _t, p) => { entry = state; nav.push(`push ${p}`); setLocation(p); },
+  };
+  Object.defineProperty(location, 'origin', { value: 'http://acme.test', configurable: true });
+  Object.defineProperty(location, 'href', { get: () => `http://acme.test${location.pathname}${location.search}`, configurable: true });
+  Object.assign(S, { tab: 'tasks', selected: null, projectId: 'P1', search: '', view: null });
+  global.applyRoute = async () => {};
   global.closeTaskFormPage = () => {};
-  eval(extractFn('spaNavigate'));
-  eval(extractFn('taskBackRoute'));
-  eval(extractFn('closeTask'));
+  global.publicRouteAllowed = () => true;
+  eval(extractConst('ORIGIN_PARAM'));
+  for (const fn of ['taskLikeRoute', 'listOriginPath', 'taskOrigin', 'listScroller', 'hereOrigin', 'linkOrigin', 'originHref',
+    'adoptOriginParam', 'taskBackRoute', 'closeTask', 'spaNavigate']) eval(extractFn(fn));
+  { const start = src.indexOf('function go(path'); eval(src.slice(start, src.indexOf('\n}\n', start) + 2)); } // its `opts = {}` defeats extractFn
 
   await setQuery('tag:bug sort:priority-desc');
   const listUrl = currentPath();
-  await spaNavigate(taskUrl('T9'));
+  await spaNavigate(taskUrl('T9'), { from: hereOrigin() });
   eq(currentPath(), '/acme/website-redesign/tasks/42', 'opening a task navigates to its clean permalink');
-  eq(S.returnRoute, listUrl, 'the search we came from is remembered');
+  eq(history.state.from?.path, listUrl, 'the search we came from is in the task page\'s own history entry');
   S.selected = 'T9';
+  await go('/acme/website-redesign/tasks/43');
+  eq(history.state.from?.path, listUrl, 'a step to another task from the page carries the origin on');
+  await go('/acme/website-redesign/tasks/43/status', { replace: true });
+  eq(history.state.from?.path, listUrl, 'a redirect of the page keeps it');
   await closeTask();
   eq(currentPath(), listUrl, 'closing the task returns to the very same filtered, sorted list');
+  eq(history.state.from, undefined, 'the list\'s own entry carries no origin');
 
-  // Even with no remembered route (a task opened by pasted permalink, then a
-  // search typed on the way back out) the query in hand still rebuilds the URL.
-  S.returnRoute = null; S.selected = 'T9'; S.search = 'is:archived';
+  // No origin (a pasted URL, Ask tavya, a notification): the organization home,
+  // never a guess from the task's project — whatever was last searched.
+  S.selected = null;
+  await spaNavigate(taskUrl('T9'), { from: null });
+  S.selected = 'T9'; S.search = 'is:archived';
+  eq(taskBackRoute(), '/acme', 'no origin → the organization home');
   await closeTask();
-  eq(currentPath(), '/acme/website-redesign?q=is:archived', 'the fallback back-link carries the query too');
+  eq(currentPath(), '/acme', 'and closing goes there');
+
+  // From the organization home and the Inbox too; nothing else is a list to go back to.
+  Object.assign(S, { tab: 'home', selected: null });
+  setLocation('/acme?q=-is:archived');
+  eq(hereOrigin()?.path, '/acme?q=-is:archived', 'the organization home is an origin, with its query');
+  Object.assign(S, { tab: 'queue' });
+  setLocation('/acme/website-redesign/queue');
+  eq(hereOrigin(), null, 'another page (the queue, Insights, settings) is none');
+  eq(listOriginPath('/inbox?q='), '/inbox?q=', 'the Inbox is a list');
+  eq(listOriginPath('//evil.test/acme'), null, 'another site never is');
+  eq(listOriginPath('/acme/settings'), null, 'nor a settings page');
+  eq(listOriginPath('/acme/website-redesign/tasks/42'), null, 'nor a task');
+
+  // A new tab or window is handed the origin once, in ?back=, and keeps it in its entry.
+  eq(originHref('http://acme.test/acme/website-redesign/tasks/42', { path: '/acme?q=tag:bug' }),
+    'http://acme.test/acme/website-redesign/tasks/42?back=%2Facme%3Fq%3Dtag%3Abug', 'a task link for a new tab carries ?back=');
+  eq(originHref('http://acme.test/acme/settings', { path: '/acme' }), 'http://acme.test/acme/settings', 'a link to anything but a task does not');
+  entry = null; setLocation('/acme/website-redesign/tasks/42?back=%2Facme%3Fq%3Dtag%3Abug');
+  adoptOriginParam();
+  eq([currentPath(), history.state.from?.path], ['/acme/website-redesign/tasks/42', '/acme?q=tag:bug'], 'arriving, ?back= moves into the entry');
+  entry = null; setLocation('/acme/website-redesign/tasks/42?attempt=2&back=%2F%2Fevil.test');
+  adoptOriginParam();
+  eq([currentPath(), history.state.from], ['/acme/website-redesign/tasks/42?attempt=2', undefined], 'a ?back= that is no list is dropped');
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

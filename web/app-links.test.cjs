@@ -81,6 +81,8 @@ const listeners = [];
 global.document = { addEventListener: (type, fn) => listeners.push(fn) };
 const visited = [];
 global.spaNavigate = (href) => visited.push(href);
+global.linkOrigin = () => null; // what a link hands a task page to go back to (task-origin.browser.test.cjs)
+global.originHref = (href) => href;
 installLinkRouter();
 const click = (attrs, extra = {}) => {
   const a = { hasAttribute: (n) => n in attrs, getAttribute: (n) => attrs[n] };
