@@ -1,6 +1,6 @@
 import os from 'node:os';
 import process from 'node:process';
-import type { Api } from '../api.js';
+import { SignedOutError, type Api } from '../api.js';
 import { CliError, EXIT, bytes, table, type Output } from '../util.js';
 import { VERSION } from '../version.js';
 import { decider } from './personal.js';
@@ -112,11 +112,17 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
   const handle = startRelay({
     url: url.href, label, version: `cli ${VERSION}${service ? ' service' : ''}`, lan, service,
     caps: Object.fromEntries(Object.entries(caps).filter(([, v]) => v !== undefined)),
-    headers: async () => ({ authorization: `Bearer ${await api.token()}` }),
+    headers: async ({ renew = false } = {}) => {
+      try { return { authorization: `Bearer ${renew ? await api.renewToken() : await api.token()}` }; } catch (error) {
+        // The sign-in is gone (its renewal was refused): the relay stops and says why.
+        if (error instanceof SignedOutError) throw Object.assign(new Error(signedOutText(error.reason)), { refused: true, reason: signedOutReason(error.reason) });
+        throw error;
+      }
+    },
     onEvent: (event: RelayEvent) => {
       if (event.type === 'status') {
         const words: Record<string, string> = {
-          connecting: 'Connecting to tavya…',
+          connecting: event.detail === 'renewing the sign-in' ? 'Renewing the sign-in and reconnecting…' : 'Connecting to tavya…',
           online: `Routing your agents’ browsing through this computer (“${label}”). Ctrl-C stops.`,
           offline: `Offline: ${event.detail}`,
           replaced: event.detail,
@@ -124,6 +130,7 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
           stopped: 'Stopped. Tasks browse through their own computers again.',
         };
         print(event, `${clock()}  ${words[event.status] ?? event.status}`);
+        if (event.status === 'refused' && !out.json && !out.quiet) process.stderr.write(`       ${refusedHint(event.reason, service)}\n`);
         if (event.status === 'replaced') finished?.(0);
         if (event.status === 'refused' && !service) finished?.(EXIT.auth);
         if (event.status === 'refused' && service) { clearTimeout(retry); retry = setTimeout(() => handle.reconnect(), 5 * 60_000); }
@@ -139,12 +146,30 @@ async function run(api: Api, out: Output, flags: Record<string, any>): Promise<n
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   if (lan.length && !out.json) process.stderr.write(`LAN hosts it may reach: ${lan.join(', ')}\n`);
+  // The relay's own timers do not hold a process (an app embeds it): while it is offline between attempts nothing
+  // else would, and `tavya relay` used to exit silently on any lost connection (a tavya restart, a network drop).
+  const keepAlive = setInterval(() => {}, 60 * 60_000);
   const code = await done;
+  clearInterval(keepAlive);
   clearTimeout(retry);
   handle.stop();
   process.off('SIGINT', stop);
   process.off('SIGTERM', stop);
   return code;
+}
+
+/** Why the sign-in's renewal was refused, as the relay's last line (the server's words, made a sentence). */
+export function signedOutText(reason: string): string {
+  const words = reason.trim().replace(/[.;]+$/, '');
+  return `Stopped: ${words ? words[0]!.toLowerCase() + words.slice(1) : 'this computer’s sign-in to tavya ended'}.`;
+}
+const signedOutReason = (reason: string) => /account was closed/i.test(reason) ? 'account-closed' : 'revoked';
+
+/** What to do after a refused relay stops: sign in again (unless the account is gone). */
+export function refusedHint(reason: string | undefined, service: boolean): string {
+  if (reason === 'account-closed') return 'Nothing more can run on this account.';
+  return service ? 'Sign the service in again: `tavya relay --install` (it retries every 5 minutes meanwhile).'
+    : 'To route your agents’ browsing through this computer again: `tavya login`, then `tavya relay`.';
 }
 
 interface RelayView {

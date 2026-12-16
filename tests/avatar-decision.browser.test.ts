@@ -23,6 +23,8 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
         <main class="shot-main"><div class="msg agent"><div class="role">Agent</div><div class="md"><p>I need to sign in to App Store Connect to upload the build; I’ve asked for the Apple ID.</p></div></div><div id="app"></div></main>
         <aside class="tp-rail shot-rail" id="rail"></aside></div><div id="modal-root"></div><div id="toast"></div></body>` });
       if (url.pathname.startsWith('/fonts/')) return route.fulfill({ body: fs.readFileSync(`web${url.pathname}`) });
+      // The Authorizer's money pill (wiki features/approval-budgets): none set, so none shows.
+      if (url.pathname.endsWith('/approval-budgets')) return route.fulfill({ contentType: 'application/json', body: '{}' });
       throw new Error(`Unexpected request: ${url}`);
     });
     await page.goto('http://avatar.test/');

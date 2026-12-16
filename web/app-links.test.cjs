@@ -36,7 +36,7 @@ global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', 
 global.safeHref = (href) => href;
 for (const name of ['TASK_TABS', 'TASK_TAB_ALIASES', 'DEFAULT_LIST_QUERY', 'ORG_VIEWS', 'PROJECT_SCOPED_TABS']) eval(extractConst(name));
 for (const fn of ['taskTabOf', 'slugify', 'orgSlug', 'organizationBySlug', 'decodeRoutePart', 'fileRouteTarget', 'wikiViewFromQuery',
-  'filesViewFromQuery', 'attemptFromQuery', 'parseRoute', 'appRoutePath', 'isNewTabClick', 'installLinkRouter', 'renderMarkdown', 'renderConversationText',
+  'filesViewFromQuery', 'attemptFromQuery', 'parseRoute', 'appRoutePath', 'isNewTabClick', 'installLinkRouter', 'renderMarkdown', 'highlightFences', 'renderConversationText',
   'worldFileTarget', 'worldFileHref', 'projectBySlug', 'taskRecord', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref']) eval(extractFn(fn));
 
 let pass = 0, fail = 0;
@@ -68,7 +68,7 @@ eq(appRoutePath(undefined), null, 'no href');
 
 // ── Rendered links carry the marker the router listens for
 const md = renderMarkdown('See [#12](https://tavya.io/acme/web-site/tasks/12), [PR](https://github.com/a/b/pull/1) and [file](src/a.ts).');
-eq(/<a href="https:\/\/tavya\.io\/acme\/web-site\/tasks\/12" data-app-link target="_blank"/.test(md), true, 'markdown marks an absolute link');
+eq(/<a href="https:\/\/tavya\.io\/acme\/web-site\/tasks\/12" data-app-link [^>]*target="_blank"/.test(md), true, 'markdown marks an absolute link');
 eq(/<a href="#" data-md-local="src\/a.ts">/.test(md), true, 'a relative file link is left to the world-file resolver');
 eq(renderConversationText('[#12](https://tavya.io/acme/web-site/tasks/12)', 'agent', {}).includes('data-app-link'), true,
   'plain-text agent messages mark it too');

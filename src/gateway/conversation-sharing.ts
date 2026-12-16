@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
-import { DEFAULT_SITE_NAME } from '../domain/brand.js';
+import { DEFAULT_SITE_NAME, wordmarkHtml } from '../domain/brand.js';
 import type { Message } from '../domain/types.js';
 import { FeatureOffError, NotFoundError } from '../platform/errors.js';
 
@@ -75,7 +75,7 @@ export function publicConversationHtml(share?: ConversationShare, options: { sit
   <script defer src="/markdown.js"></script><script defer src="/shared-conversation.js"></script>
 </head><body class="shared-page">
   <header class="topbar shared-topbar">
-    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${name}</span></a>
+    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${wordmarkHtml(options.siteName ?? DEFAULT_SITE_NAME)}</span></a>
     <span class="spacer"></span>
     <nav aria-label="Main navigation">${options.signedIn
       ? '<a class="btn sm" href="/">Open workspace</a>'

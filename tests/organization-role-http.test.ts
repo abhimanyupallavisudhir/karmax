@@ -71,7 +71,7 @@ describe('organization role HTTP API', () => {
     expect((await request(url, { ...payload, name: 'Global', capabilities: ['settings:write'] })).status).toBe(403);
     expect((await request(url, { ...payload, capabilities: ['invented'] })).status).toBe(400);
     const foreign = (await store.createOrganization({ name: 'Foreign' }));
-    expect((await request(`/api/organizations/${foreign.id}/roles`)).status).toBe(403);
+    expect((await request(`/api/organizations/${foreign.id}/roles`)).status).toBe(404);
     principal.caps = ['organization:read'];
     expect((await request(url, { ...payload, name: 'Denied' })).status).toBe(403);
     expect((await (await request(url)).json() as any).canCreate).toBe(false);
