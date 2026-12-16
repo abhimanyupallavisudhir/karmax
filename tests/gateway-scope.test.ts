@@ -110,7 +110,8 @@ describe('gateway request scope for bare-id routes', () => {
     const before = await count();
     expect((await fetch(`${base}/api/projects/${mine}`, { headers: auth() })).status).toBe(200);
     expect(await count()).toBe(before);
-    expect((await fetch(`${base}/api/projects/${theirs}`, { headers: auth() })).status).toBe(403);
+    // Another tenant's project: not even its existence (wiki features/public-projects § Zero leakage).
+    expect((await fetch(`${base}/api/projects/${theirs}`, { headers: auth() })).status).toBe(404);
     expect(await count()).toBe(before + 1);
   });
 
@@ -121,9 +122,9 @@ describe('gateway request scope for bare-id routes', () => {
     const renamed = await fetch(`${base}/api/tags/${foreign.id}`, {
       method: 'PATCH', headers: auth(), body: JSON.stringify({ name: 'pwned' }),
     });
-    expect(renamed.status).toBe(403);
+    expect(renamed.status).toBe(404);
     const removed = await fetch(`${base}/api/tags/${foreign.id}`, { method: 'DELETE', headers: auth() });
-    expect(removed.status).toBe(403);
+    expect(removed.status).toBe(404);
     expect((await store.getTag(foreign.id))?.name).toBe('security');
 
     // The same call inside the token's own project is untouched.
@@ -154,7 +155,7 @@ describe('gateway request scope for bare-id routes', () => {
     expect(await editable.json()).toMatchObject({ project: true, projectDelete: false });
 
     const foreign = await fetch(`${base}/api/settings/access?projectId=${theirs}`, { headers: auth() });
-    expect(foreign.status).toBe(403);
+    expect(foreign.status).toBe(404);
   });
 
   it('exposes a hosted over-member downgrade as an explicit blocked entitlement state', async () => {
@@ -216,7 +217,7 @@ describe('gateway request scope for bare-id routes', () => {
       method: 'PATCH', headers: { authorization: `Bearer ${projectEditor}`, 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'Not mine' }),
     });
-    expect(denied.status).toBe(403);
+    expect(denied.status).toBe(404);
 
     const organizationEditor = (await tokens.mintPrincipal('user:a', ['organization:read', 'organization:edit'],
       undefined, 60_000, acmeId)).token;
@@ -481,7 +482,7 @@ describe('gateway request scope for bare-id routes', () => {
       ['DELETE', '', undefined],
     ] as const) {
       const response = await fetch(`${base}/api/views/${foreign.id}${suffix}`, { method, headers: auth(), body });
-      expect(response.status, `${method} /api/views/:id${suffix}`).toBe(403);
+      expect(response.status, `${method} /api/views/:id${suffix}`).toBe(404);
     }
     expect((await store.getView(foreign.id))?.name).toBe('Theirs');
 
@@ -502,11 +503,11 @@ describe('gateway request scope for bare-id routes', () => {
     expect(listed.map((v) => v.id)).toContain(view.id);
 
     const foreign = (await store.createView({ organizationId: otherOrg, name: 'Theirs', query: {} as any }));
-    expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { headers: auth() })).status).toBe(403);
+    expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { headers: auth() })).status).toBe(404);
     expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { method: 'POST', headers: auth(),
-      body: JSON.stringify({ name: 'smuggled', query: {} }) })).status).toBe(403);
+      body: JSON.stringify({ name: 'smuggled', query: {} }) })).status).toBe(404);
     for (const [method, body] of [['PATCH', JSON.stringify({ name: 'pwned' })], ['DELETE', undefined]] as const)
-      expect((await fetch(`${base}/api/views/${foreign.id}`, { method, headers: auth(), body })).status, method).toBe(403);
+      expect((await fetch(`${base}/api/views/${foreign.id}`, { method, headers: auth(), body })).status, method).toBe(404);
     expect((await store.getView(foreign.id))?.name).toBe('Theirs');
     expect((await fetch(`${base}/api/views/${view.id}`, { method: 'DELETE', headers: auth() })).status).toBe(200);
   });
@@ -578,7 +579,7 @@ describe('gateway request scope for bare-id routes', () => {
     const ok = await send(acmeTask.id, messenger);
     expect(ok.status).toBe(200);
     expect((await ok.json() as any).message).toMatchObject({ role: 'user', text: 'rebase please' });
-    expect((await send(otherTask.id, messenger)).status).toBe(403);
+    expect((await send(otherTask.id, messenger)).status).toBe(404);
     const signaller = (await tokens.mintPrincipal('user:a', ['task:read', 'task:signal'], mine, 60_000, acmeId)).token;
     expect((await send(acmeTask.id, signaller)).status).toBe(403);
   });
@@ -594,11 +595,11 @@ describe('gateway request scope for bare-id routes', () => {
     expect(listed.map((v) => v.id)).toContain(view.id);
 
     const foreign = (await store.createView({ organizationId: otherOrg, name: 'Theirs', query: {} as any }));
-    expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { headers: auth() })).status).toBe(403);
+    expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { headers: auth() })).status).toBe(404);
     expect((await fetch(`${base}/api/organizations/${otherOrg}/views`, { method: 'POST', headers: auth(),
-      body: JSON.stringify({ name: 'smuggled', query: {} }) })).status).toBe(403);
+      body: JSON.stringify({ name: 'smuggled', query: {} }) })).status).toBe(404);
     for (const [method, body] of [['PATCH', JSON.stringify({ name: 'pwned' })], ['DELETE', undefined]] as const)
-      expect((await fetch(`${base}/api/views/${foreign.id}`, { method, headers: auth(), body })).status, method).toBe(403);
+      expect((await fetch(`${base}/api/views/${foreign.id}`, { method, headers: auth(), body })).status, method).toBe(404);
     expect((await store.getView(foreign.id))?.name).toBe('Theirs');
     expect((await fetch(`${base}/api/views/${view.id}`, { method: 'DELETE', headers: auth() })).status).toBe(200);
   });

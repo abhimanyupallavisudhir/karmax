@@ -16,6 +16,12 @@
  *   the task for nobody: an event, an autonomous chain).
  * - `system`: tavya's own services.
  *
+ * And one that is not a bearer at all: `public`, anyone reading a public
+ * project or organization (wiki features/public-projects) — signed out, or
+ * signed in without access. It holds no capability and no role, not even
+ * Viewer: the engine answers it only `public-read` and refuses everything else
+ * before any rule or the capability step runs (engine.ts).
+ *
  * `id` is the principal a decision is recorded under (`decidingPrincipal`):
  * the one who acts, never the person an agent acts for (#1071).
  */
@@ -46,6 +52,16 @@ export interface Principal {
   /** Its bearer, for the capability step (which re-verifies on every use). */
   bearer?: string;
 }
+
+/** Anyone at all, with no bearer: reads only what is public (wiki features/public-projects). */
+export interface PublicPrincipal {
+  kind: 'public';
+  id: 'public';
+  interactive: false;
+}
+export const PUBLIC_PRINCIPAL: PublicPrincipal = Object.freeze({ kind: 'public', id: 'public', interactive: false });
+export type AnyPrincipal = Principal | PublicPrincipal;
+export const isPublicPrincipal = (principal: AnyPrincipal): principal is PublicPrincipal => principal.kind === 'public';
 
 /** The person speaking through a token, as a person's own session sees it. */
 function speakingPerson(token: ScopedToken): string | undefined {

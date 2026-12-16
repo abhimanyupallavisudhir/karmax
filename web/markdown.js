@@ -25,18 +25,21 @@
     // A fence's language becomes a class (`lang-form` is a message form, below).
     s = s.replace(/```([^\n]*)\n([\s\S]*?)```/g, (_, info, body) => {
       const lang = String(info).trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9-]/g, '');
-      return `\n${keep(`<pre class="md-code${lang ? ` lang-${lang}` : ''}"><code>${esc(body.replace(/\n$/, ''))}</code></pre>`)}\n`;
+      // An info string the class cannot hold (`ts title=x`, `TS`) rides along for Copy (web/selection-share.js).
+      const whole = String(info).trim();
+      return `\n${keep(`<pre class="md-code${lang ? ` lang-${lang}` : ''}"${whole && whole !== lang ? ` data-info="${esc(whole)}"` : ''}><code>${esc(body.replace(/\n$/, ''))}</code></pre>`)}\n`;
     });
     // Display math is a line of its own that scrolls sideways when too wide.
-    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => keep(`<span class="md-math md-display md-scroll">$$${esc(body)}$$</span>`));
-    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => keep(`<span class="md-math md-display md-scroll">\\[${esc(body)}\\]</span>`));
+    // Each formula keeps its TeX as written in data-tex: typesetting replaces its text, and Copy needs it back.
+    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (tex, body) => keep(`<span class="md-math md-display md-scroll" data-tex="${esc(tex)}">$$${esc(body)}$$</span>`));
+    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (tex, body) => keep(`<span class="md-math md-display md-scroll" data-tex="${esc(tex)}">\\[${esc(body)}\\]</span>`));
     s = s.replace(/`([^`\n]+)`/g, (_, body) => keep(`<code class="md-inline">${esc(body)}</code>`));
     // A line break inside inline math, but not a blank line (a paragraph break).
     const softBreak = String.raw`\\?\n(?![ \t]*\n)`;
     if (withMath) s = s.replace(new RegExp(String.raw`(?<!\\)\$(?![\s$])((?:\\[^\n]|[^\\$\n]|${softBreak})+?)(?<!\s)\$(?!\d)`, 'g'),
-      (_, body) => keep(`<span class="md-math">$${esc(body)}$</span>`));
+      (tex, body) => keep(`<span class="md-math" data-tex="${esc(tex)}">$${esc(body)}$</span>`));
     if (withMath) s = s.replace(new RegExp(String.raw`\\\(((?:[^\n]|${softBreak})+?)\\\)`, 'g'),
-      (_, body) => keep(`<span class="md-math">\\(${esc(body)}\\)</span>`));
+      (tex, body) => keep(`<span class="md-math" data-tex="${esc(tex)}">\\(${esc(body)}\\)</span>`));
     let html = mdBlocks(s, stash);
     html = html.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)] ?? '');
     return sanitizeMarkdownHtml(html, source);
@@ -72,7 +75,10 @@
           }
           if (el.tagName === 'A' && name === 'target' && value === '_blank') continue;
           if (el.tagName === 'A' && name === 'rel' && value === 'noopener noreferrer') continue;
-          if (el.tagName === 'A' && name === 'data-md-local') continue;
+          if (el.tagName === 'A' && (name === 'data-md-local' || name === 'data-md-href')) continue;
+          // What Copy needs that the markup does not hold (web/selection-share.js).
+          if ((el.tagName === 'SPAN' && name === 'data-tex') || (el.tagName === 'PRE' && name === 'data-info')) continue;
+          if ((el.tagName === 'UL' || el.tagName === 'OL') && name === 'data-marker' && /^[*+)]$/.test(value)) continue;
           // Images: web addresses load directly (no referrer); anything else
           // rides in data-md-src for the page showing it to resolve, else none shows.
           if (el.tagName === 'IMG' && name === 'src' && /^https?:\/\//i.test(value)) continue;
@@ -247,7 +253,9 @@
       return `<li>${mdInline(text).replace(/\n/g, '<br>')}</li>`;
     }).join('');
 
-    const attr = kind === 'ol' && startNum !== 1 ? ` start="${startNum}"` : '';
+    // A marker other than `-` / `1.` is kept for Copy.
+    const marker = kind === 'ol' ? first[2].slice(-1) : first[2];
+    const attr = `${kind === 'ol' && startNum !== 1 ? ` start="${startNum}"` : ''}${marker === '*' || marker === '+' || marker === ')' ? ` data-marker="${marker}"` : ''}`;
     return { html: `<${kind} class="md-list${loose ? ' md-loose' : ''}"${attr}>${li}</${kind}>`, next: end };
   }
 
@@ -329,11 +337,12 @@
       return alt;
     });
     x = x.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+[^)]*)?\)/g, (_, txt, href) => {
+      // data-md-href keeps the target as written: pages rewrite href (task links, cited files), Copy wants the source.
       if (/^(https?:|mailto:|\/)/i.test(href))
-        return keepLink(`<a href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
-      if (href[0] === '#') return keepLink(`<a href="${href}">${format(txt)}</a>`);
+        return keepLink(`<a href="${href}" data-md-href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
+      if (href[0] === '#') return keepLink(`<a href="${href}" data-md-href="${href}">${format(txt)}</a>`);
       if (!/^[a-z][a-z0-9+.-]*:/i.test(href)) return keepLink(`<a href="#" data-md-local="${href}">${format(txt)}</a>`);
-      return keepLink(`<a href="#" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
+      return keepLink(`<a href="#" data-md-href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
     });
     // Autolink bare http(s) URLs (explicit links are opaque placeholders now).
     // A closing emphasis marker adjacent to the URL belongs to the surrounding

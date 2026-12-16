@@ -127,8 +127,8 @@ async function cloneRepository(destination: string, repository: Manifest['reposi
   // `--config` is written into the new repository before it fetches, so the clone itself uses it.
   // A repository tavya hosts has no credentials but tavya's: its own sign-in, always.
   const hosted = hostedCloneUrl(repository.sshUrl, server);
-  const config = (hosted ? tavyaCredentialConfig(new URL(server).origin) : viaTavya ? tavyaCredentialConfig() : [])
-    .flatMap((entry) => ['--config', entry]);
+  const entries = hosted ? tavyaCredentialConfig(new URL(server).origin) : viaTavya ? tavyaCredentialConfig() : [];
+  const config = entries.flatMap((entry) => ['--config', entry]);
   const url = hosted ?? (viaTavya ? httpsUrl(repository.sshUrl) : repository.sshUrl);
   const progress = git_.start(repository.name);
   // Blobless: every commit and tree, but only the files of the checked-out commit; Git fetches older
@@ -139,6 +139,11 @@ async function cloneRepository(destination: string, repository: Manifest['reposi
   if (result.code !== 0 && repository.base && repository.base !== repository.branch) {
     // A task's wiki branch exists only once the task changed its wiki.
     result = await cloneAt(repository.base);
+  }
+  if (result.code !== 0 && /Remote branch .* not found/.test(result.stderr) && await emptyRemote(root, url, entries)) {
+    // No commits yet (a task just made it): an empty checkout on its branch, as Files shows it.
+    result = await git(root, ['clone', '-q', ...config, url, destination]);
+    if (result.code === 0) result = await git(destination, ['symbolic-ref', 'HEAD', `refs/heads/${repository.branch}`]);
   }
   git_.end(repository.name);
   if (result.code === 0) { out.progress.detail(`${repository.name}: cloned (${repository.branch})`); return true; }
@@ -183,6 +188,8 @@ async function updateRepository(dir: string, repository: Manifest['repositories'
     let fetched = await fetch(repository.branch);
     let branch = repository.branch;
     if (fetched.code !== 0 && repository.base) { branch = repository.base; fetched = await fetch(branch); }
+    // Origin has no commits yet: nothing to bring.
+    if (fetched.code !== 0 && await emptyRemote(dir, 'origin')) return 'up to date';
     if (fetched.code !== 0) { out.warn(`${repository.name}: fetch failed: ${gitReason(fetched.stderr)}`); return 'failed'; }
     const current = await currentBranch(dir);
     if (current !== branch) {
@@ -197,6 +204,12 @@ async function updateRepository(dir: string, repository: Manifest['repositories'
     }
     return (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim() === before ? 'up to date' : 'updated';
   } finally { tracker.end(repository.name); }
+}
+
+/** Whether `remote` has no branches at all: a repository nobody has pushed to yet. */
+async function emptyRemote(cwd: string, remote: string, config: string[] = []): Promise<boolean> {
+  const listed = await git(cwd, [...config.flatMap((entry) => ['-c', entry]), 'ls-remote', '--heads', remote]);
+  return listed.code === 0 && !listed.stdout.trim();
 }
 
 const GENERIC_HINT = 'Git uses your own GitHub credentials: check that you can access this repository.';

@@ -1872,7 +1872,7 @@ export class GitHubAppService {
       private: visibility === 'private', ...(visibility === 'internal' ? { visibility } : {}), auto_init: input.autoInit !== false });
     if (options.accountId) await this.assertUserAccount(userId, options.accountId);
     const created = await this.makeRepository(connection, userId, name, body, options.accountId);
-    return this.enrollRepository(connection, userId, created, input.defaultBranch, options.accountId);
+    return this.enrollRepository(connection, userId, created, emptyDefaultBranch(input), options.accountId);
   }
 
   /** Whether `userId` may have a repository made in `connection`'s account:
@@ -1953,7 +1953,7 @@ export class GitHubAppService {
         description: input.description?.trim().slice(0, 350) || undefined,
         private: input.private !== false, auto_init: input.autoInit !== false }));
     }
-    return this.enrollRepository(connection, userId, repository, input.defaultBranch);
+    return this.enrollRepository(connection, userId, repository, emptyDefaultBranch(input));
   }
 
   private repositoryName(input: string): string {
@@ -1963,6 +1963,8 @@ export class GitHubAppService {
     return name;
   }
 
+  /** `defaultBranch`: what an empty repository's first branch will be (see
+   * emptyDefaultBranch); otherwise GitHub's own default branch is recorded. */
   private async enrollRepository(connection: GitConnection, userId: string | undefined,
     created: GitHubRepositoryPayload, defaultBranch?: string, accountId?: string): Promise<Repository> {
     // Installation may have been limited to selected repositories. User
@@ -2433,4 +2435,15 @@ function repositoryCreationFailure(connection: GitConnection, name: string, erro
   if (/GitHub API 40[34]/.test(text))
     return new GitHubRepositoryCreationError(`GitHub didn't let ${BRAND} create ${login}/${name}. Reconnect GitHub on your profile and try again.`, 403);
   return error instanceof Error ? error : new Error(text);
+}
+
+/** The default branch tavya records for a repository it asks GitHub to make
+ * with `defaultBranch`, when that name will come true: GitHub's create API
+ * takes no branch name, but an empty repository's first pushed branch becomes
+ * its default, and tavya's first push is to the recorded one (publishInitialBase).
+ * A repository GitHub initialized already has its branch, so GitHub's
+ * `default_branch` is recorded instead: a recorded branch origin lacks made
+ * every read fail with "Remote branch … not found". */
+function emptyDefaultBranch(input: { defaultBranch?: string; autoInit?: boolean }): string | undefined {
+  return input.autoInit === false ? input.defaultBranch : undefined;
 }

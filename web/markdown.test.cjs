@@ -53,7 +53,7 @@ ok((renderMarkdown('- a\n\n- b\n\n- c', {}).match(/<ul/g) || []).length === 1, '
 ok(/<ol class="md-list" start="3"><li>three<\/li><li>four<\/li><\/ol>/.test(renderMarkdown('3. three\n4. four', {})), 'ordered list preserves its starting number');
 ok(/start="0"/.test(renderMarkdown('0. zero\n1. one', {})), 'ordered list starting at 0');
 // `)` markers are valid ordered lists too.
-ok(/<ol class="md-list"><li>a<\/li><li>b<\/li><\/ol>/.test(renderMarkdown('1) a\n2) b', {})), 'paren-style ordered markers');
+ok(/<ol class="md-list" data-marker="\)"><li>a<\/li><li>b<\/li><\/ol>/.test(renderMarkdown('1) a\n2) b', {})), 'paren-style ordered markers (the marker kept for Copy)');
 // Switching marker type starts a new list rather than merging.
 const mixed = renderMarkdown('1. a\n2. b\n- c\n- d', {});
 ok(/<ol[^>]*><li>a<\/li><li>b<\/li><\/ol>/.test(mixed) && /<ul[^>]*><li>c<\/li><li>d<\/li><\/ul>/.test(mixed), 'ordered then unordered are separate lists');
@@ -139,15 +139,15 @@ ok(
 
 // Math: left intact for MathJax when enabled; treated as plain text when off.
 const withMath = renderMarkdown('inline $a_b=c^2$ and $$x+y$$', { math: true });
-ok(withMath.includes('<span class="md-math">$a_b=c^2$</span>'), 'inline math span preserved raw');
-ok(withMath.includes('<span class="md-math md-display md-scroll">$$x+y$$</span>'), 'display math span preserved raw, in a box that scrolls');
+ok(withMath.includes('<span class="md-math" data-tex="$a_b=c^2$">$a_b=c^2$</span>'), 'inline math span preserved raw');
+ok(withMath.includes('<span class="md-math md-display md-scroll" data-tex="$$x+y$$">$$x+y$$</span>'), 'display math span preserved raw, in a box that scrolls');
 ok(!withMath.includes('<em>'), 'underscores inside math are not italicised');
 const withTexDelimiters = renderMarkdown(
   'Here \\(q_i\\) is reported.\n\n\\[\nV(q)=\\min_{r\\in\\operatorname{conv}(\\Omega)}\n\\sum_i D_{\\mathrm{KL}}\\!\\left(\\operatorname{Ber}(r_i)\\,\\middle\\|\\,\\operatorname{Ber}(q_i)\\right).\n\\]',
   { math: true },
 );
-ok(withTexDelimiters.includes('<span class="md-math">\\(q_i\\)</span>'), 'TeX inline delimiters preserved raw');
-ok(withTexDelimiters.includes('<span class="md-math md-display md-scroll">\\[\nV(q)=\\min_'), 'TeX display delimiters preserved raw');
+ok(withTexDelimiters.includes('<span class="md-math" data-tex="\\(q_i\\)">\\(q_i\\)</span>'), 'TeX inline delimiters preserved raw');
+ok(withTexDelimiters.includes('<span class="md-math md-display md-scroll" data-tex="\\[\nV(q)=\\min_') && withTexDelimiters.includes('">\\[\nV(q)=\\min_'), 'TeX display delimiters preserved raw');
 ok(withTexDelimiters.includes('\\operatorname{conv}(\\Omega)') && withTexDelimiters.includes('\\middle\\|'), 'TeX commands survive Markdown rendering');
 ok(!withTexDelimiters.includes('<em>'), 'underscores inside TeX-delimited math are not italicised');
 // Inline math may wrap onto the next line of its paragraph (an agent's prose is
@@ -156,18 +156,18 @@ const wrapped = renderMarkdown(
   'If $Y\\sim\np$, then\n$\\mathbb E[\\sum_{v\\in H}\\log p(v|\\mathrm{pa}_v)+\\tau\\sum_{v\\in Y}\\log\np(v|\\mathrm{pa}_v)]$ and \\(a_1\nb_2\\).',
   { math: true },
 );
-ok(wrapped.includes('<span class="md-math">$Y\\sim\np$</span>'), 'inline $…$ spans a soft line break');
-ok(wrapped.includes('<span class="md-math">$\\mathbb E[\\sum_{v\\in H}\\log p(v|\\mathrm{pa}_v)+\\tau\\sum_{v\\in Y}\\log\np(v|\\mathrm{pa}_v)]$</span>'),
+ok(wrapped.includes('<span class="md-math" data-tex="$Y\\sim\np$">$Y\\sim\np$</span>'), 'inline $…$ spans a soft line break');
+ok(wrapped.includes('<span class="md-math" data-tex="$\\mathbb E[\\sum_{v\\in H}\\log p(v|\\mathrm{pa}_v)+\\tau\\sum_{v\\in Y}\\log\np(v|\\mathrm{pa}_v)]$">$\\mathbb E[\\sum_{v\\in H}\\log p(v|\\mathrm{pa}_v)+\\tau\\sum_{v\\in Y}\\log\np(v|\\mathrm{pa}_v)]$</span>'),
   'a wrapped formula is kept whole');
-ok(wrapped.includes('<span class="md-math">\\(a_1\nb_2\\)</span>'), 'inline \\(…\\) spans a soft line break');
+ok(wrapped.includes('<span class="md-math" data-tex="\\(a_1\nb_2\\)">\\(a_1\nb_2\\)</span>'), 'inline \\(…\\) spans a soft line break');
 ok(!wrapped.includes('<em>'), 'underscores in wrapped math are not italicised');
 const paragraphs = renderMarkdown('costs $5\n\nnot math$ here', { math: true });
 ok(!paragraphs.includes('md-math') && paragraphs.includes('costs $5'), 'inline math never crosses a blank line');
 const currency = renderMarkdown('between $5 and $10, or $x$ and $y$2', { math: true });
-ok(currency.includes('between $5 and $10, or <span class="md-math">$x$</span>'), 'prices are not math');
+ok(currency.includes('between $5 and $10, or <span class="md-math" data-tex="$x$">$x$</span>'), 'prices are not math');
 ok(!currency.includes('$y$</span>'), 'a closing $ followed by a digit is not a delimiter');
 const escaped = renderMarkdown('pay \\$5 or \\$6 for $\\$x$', { math: true });
-ok(escaped.includes('pay $5 or $6 for <span class="md-math">$\\$x$</span>'), 'escaped dollars are literal, inside and outside math');
+ok(escaped.includes('pay $5 or $6 for <span class="md-math" data-tex="$\\$x$">$\\$x$</span>'), 'escaped dollars are literal, inside and outside math');
 const noMath = renderMarkdown('cost $5 and $10 today', { math: false });
 ok(noMath.includes('cost $5 and $10 today'), 'currency $ untouched when math is off');
 

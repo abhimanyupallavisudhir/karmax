@@ -287,7 +287,7 @@ describe('POST /api/speech/transcriptions', () => {
     expect((await post(alice, f.organization.id, Buffer.alloc(4 * 1024 * 1024), 'audio/wav')).status).toBe(413);
     expect((await post(alice, f.organization.id, wav(45), 'audio/wav')).status).toBe(413);
     // Not hers to spend.
-    expect((await post(alice, other, phrase('x'))).status).toBe(403);
+    expect((await post(alice, other, phrase('x'))).status).toBe(404);
     const spent = await post(aliceBroke, broke, phrase('x'));
     expect(spent.status).toBe(402);
     expect(((await spent.json()) as { error: string }).error).toMatch(/Out of credits/);
@@ -296,7 +296,7 @@ describe('POST /api/speech/transcriptions', () => {
       { headers: { authorization: `Bearer ${token}` } }).then(async (response) => [response.status, await response.json()]);
     expect(await ready(alice, f.organization.id)).toEqual([200, { ready: true }]);
     expect(await ready(aliceBroke, broke)).toEqual([200, { ready: false, reason: 'credit' }]);
-    expect((await ready(alice, other))[0]).toBe(403);
+    expect((await ready(alice, other))[0]).toBe(404);
     expect((await fetch(`${running.url}/api/speech/transcriptions?organizationId=${f.organization.id}`, { method: 'PUT', headers: { authorization: `Bearer ${alice}` } })).status).toBe(405);
     // 40 a minute per person, whichever organization pays: 6 so far (the 403 and 405 never reached it), 34 more, then refused.
     const answers: number[] = [];

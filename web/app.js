@@ -715,7 +715,8 @@ const PROJECT_SCOPED_TABS = ['tasks', 'queue', 'activity', 'files', 'wiki', 'set
 const projectTabOf = (segment) => segment === MEMORY_SEGMENT ? 'wiki' : PROJECT_SCOPED_TABS.includes(segment) ? segment : 'tasks';
 const projectTabSegment = (tab) => tab === 'wiki' ? MEMORY_SEGMENT : tab;
 const PROJECT_TAB_COMMANDS = { tasks: 'nav.tasks', queue: 'nav.queue', files: 'nav.files', wiki: 'nav.wiki', settings: 'nav.settings' };
-// The query a task list opens with: what needs the signed-in person.
+// The query a task list opens with: what needs the signed-in person (a public
+// view, read by no one in particular, opens on every active task: applyRoute).
 const DEFAULT_LIST_QUERY = 'for:me -is:archived';
 // Second-segment words that name an organization-level view rather than a project.
 const ORG_VIEWS = { insights: 'insights', settings: 'organization', inbox: 'inbox', memory: 'orgwiki', wiki: 'orgwiki', files: 'orgfiles' };
@@ -936,6 +937,7 @@ function currentPath() { return location.pathname + location.search; }
 // Navigate: update the URL then reconcile app state to it. `replace` swaps the
 // current history entry instead of pushing a new one.
 function go(path, opts = {}) {
+  if (S.publicView && !publicRouteAllowed(path)) { location.assign(path); return Promise.resolve(); }
   closeTaskFormPage();
   if (path !== currentPath()) {
     history[opts.replace ? 'replaceState' : 'pushState']({ kx: 1 }, '', path);
@@ -1032,6 +1034,14 @@ async function applyRoute() {
     if (!S.installationAccess) return go(globalRoute('insights'), { replace: true });
     closeTaskDom();
     S.tab = 'installation';
+    renderRail();
+    renderMain();
+    return;
+  }
+  if (r.name === 'global' && S.publicView) {
+    closeTaskDom();
+    S.tab = r.tab === 'orgwiki' ? 'orgwiki' : 'home';
+    S.projectId = null;
     renderRail();
     renderMain();
     return;
@@ -1163,7 +1173,8 @@ async function applyRoute() {
     S.searchResult = null;
     S.searchPending = false;
   }
-  const incomingListQuery = r.q ?? DEFAULT_LIST_QUERY;
+  // Nothing in a public view is "for" its reader: its default list is every active task.
+  const incomingListQuery = S.publicView && (r.q ?? DEFAULT_LIST_QUERY) === DEFAULT_LIST_QUERY ? ACTIVE_VIEW_QUERY : r.q ?? DEFAULT_LIST_QUERY;
   const projectOrganizationLoaded = sameProject && S.orgProjectId === pid;
   const canPaintCachedProject = !r.taskKey && !r.storeKey && projectOrganizationLoaded;
   // A project with nothing in memory to paint reads everything its page needs
@@ -3638,7 +3649,7 @@ function authorizerOptions() {
     ...S.organizationMembers.map((m) => ({ value: `user:${m.userId}`, label: principalLabel({ kind: 'user', userId: m.userId }) })),
     ...S.teams.map((t) => ({ value: `@team:${t.slug}`, label: `Team · ${t.name}` })),
     ...(S.avatars || []).filter((a) => a.callable).map((a) => ({ value: `authorizer:${a.id}`, label: `✦ ${a.name}` })),
-  ];
+  ].map((option) => ({ ...option, badge: approvalPillSlot(option.value) }));
 }
 // Whether you approve automatically in the current organization (loaded once per page).
 function myAutoApprove() {
@@ -3654,7 +3665,7 @@ function authorizerChipsHtml(value, { frozen = false } = {}) {
   const me = S.user?.id;
   return authorizerValueOf(value).map((selector) => {
     const auto = me && (selector === `user:${me}` || selector === '@creator') && myAutoApprove();
-    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
+    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${approvalPillSlot(selector)}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
   }).join('');
 }
 function authorizerFieldHtml(f, own, inherited, { frozen = false, live = '' } = {}) {
@@ -3723,6 +3734,136 @@ globalThis.document?.addEventListener('focusin', (event) => {
   });
   input.dispatchEvent(new Event('focus'));
 });
+
+// ── Approval budgets (wiki features/approval-budgets) ─────────────────────────
+// Beside an Authorizer, a compact pill with what it has left to approve
+// spending ($12.40), coloured by what is left of what it had at its last
+// top-up (≥ 50% green, 20–50% amber, < 20% red; nothing left is always red).
+// Unlimited shows none. A slot (`.ab-slot[data-ab]`) is filled wherever it is
+// rendered; a click opens its history and, for who may, Top up.
+const APPROVAL_PRINCIPAL = /^(user|avatar|task):[^\s,:]+$/;
+const APPROVAL_CACHE_MS = 30_000;
+function approvalPillTone(left, original) {
+  if (left <= 0 || original <= 0) return 'out';
+  const share = left / original;
+  return share >= 0.5 ? 'ok' : share >= 0.2 ? 'low' : 'out';
+}
+function approvalPrincipal(selector) {
+  const value = String(selector || '').replace(/^authorizer:/, 'avatar:').replace(/^task-agent:([^:]+):.*$/, 'task:$1');
+  return APPROVAL_PRINCIPAL.test(value) ? value : '';
+}
+// `add`: an unlimited one shows a quiet "+" for whoever may set it a budget (Settings → People, Profile).
+function approvalPillSlot(selector, { organizationId = '', add = false } = {}) {
+  const principal = approvalPrincipal(selector);
+  return principal ? `<span class="ab-slot" data-ab="${esc(principal)}"${organizationId ? ` data-ab-org="${esc(organizationId)}"` : ''}${add ? ' data-ab-add' : ''}></span>` : '';
+}
+function approvalDay(ts) { return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
+function approvalPillTip(view) {
+  return `${money(view.left, view.currency)} of ${money(view.original, view.currency)} left to approve ${view.automaticOnly ? 'automatically' : 'spending'}${view.toppedUpAt ? ` · topped up ${approvalDay(view.toppedUpAt)}` : ''}`;
+}
+function approvalPillHtml(view, { add = false, organizationId = '' } = {}) {
+  const org = organizationId ? ` data-ab-org="${esc(organizationId)}"` : '';
+  if (!view) return '';
+  if (view.unlimited) return add && view.canTopUp
+    ? `<button type="button" class="ab-pill ab-add" data-ab-open="${esc(view.principal)}"${org} title="Set an approval budget" aria-label="Set an approval budget">+$</button>` : '';
+  const tip = approvalPillTip(view);
+  return `<button type="button" class="ab-pill" data-tone="${esc(approvalPillTone(view.left, view.original))}" data-ab-open="${esc(view.principal)}"${org} title="${esc(tip)}" aria-label="${esc(tip)}">${esc(money(view.left, view.currency))}</button>`;
+}
+function approvalOrg(el) { return el?.dataset?.abOrg || S.organizationId || currentOrg()?.id || ''; }
+const approvalCache = new Map(); // `${org}|${principal}` → { view, at }
+let approvalFill = null;
+function scheduleApprovalPills() {
+  if (approvalFill) return;
+  approvalFill = setTimeout(() => { approvalFill = null; fillApprovalPills().catch(() => {}); }, 30);
+}
+async function fillApprovalPills(root = document) {
+  const slots = [...root.querySelectorAll('.ab-slot[data-ab]:not([data-ab-filled])')];
+  if (!slots.length) return;
+  const wanted = new Map(); // org → Set(principal)
+  for (const slot of slots) {
+    const org = approvalOrg(slot);
+    if (!org) continue;
+    const hit = approvalCache.get(`${org}|${slot.dataset.ab}`);
+    if (hit && Date.now() - hit.at < APPROVAL_CACHE_MS) continue;
+    if (!wanted.has(org)) wanted.set(org, new Set());
+    wanted.get(org).add(slot.dataset.ab);
+  }
+  await Promise.all([...wanted].map(async ([org, principals]) => {
+    const views = await api(`/api/organizations/${encodeURIComponent(org)}/approval-budgets?principals=${encodeURIComponent([...principals].join(','))}`).catch(() => ({}));
+    for (const principal of principals) approvalCache.set(`${org}|${principal}`, { view: views?.[principal] || null, at: Date.now() });
+  }));
+  for (const slot of slots) {
+    if (!slot.isConnected) continue;
+    const org = approvalOrg(slot);
+    slot.dataset.abFilled = '1';
+    slot.innerHTML = approvalPillHtml(approvalCache.get(`${org}|${slot.dataset.ab}`)?.view, { add: slot.hasAttribute('data-ab-add'), organizationId: slot.dataset.abOrg || '' });
+  }
+}
+/** Forget what is shown (after a top-up, a decision): every slot reads it again. */
+function refreshApprovalPills(org) {
+  for (const key of approvalCache.keys()) if (!org || key.startsWith(`${org}|`)) approvalCache.delete(key);
+  document.querySelectorAll('.ab-slot[data-ab-filled]').forEach((slot) => { if (!org || approvalOrg(slot) === org) delete slot.dataset.abFilled; });
+  scheduleApprovalPills();
+}
+function approvalTrailRow(entry) {
+  const sign = entry.amount > 0 ? '+' : entry.amount < 0 ? '−' : '';
+  const task = entry.task ? `<a data-spa href="${esc(taskUrl(entry.task.id, entry.task))}">${esc(entry.task.num != null ? `#${entry.task.num}` : entry.task.title)}</a>` : '';
+  const what = ({
+    'top-up': `${esc(entry.byLabel || '')}${entry.counterpartLabel && entry.counterpartLabel !== entry.byLabel ? ` · from ${esc(entry.counterpartLabel)}` : ''}`,
+    set: esc(entry.byLabel || ''),
+    give: `→ ${esc(entry.counterpartLabel || '')}`,
+    budget: `${esc(entry.byLabel || '')}${entry.note === 'unlimited' ? ' · unlimited' : ''}`,
+    unlimited: `${esc(entry.byLabel || '')} · unlimited`,
+    migration: '',
+    draw: `${task}${entry.byLabel ? ` · ${esc(entry.byLabel)}` : ''}`,
+    refund: `${task} ↩`,
+  })[entry.kind] ?? '';
+  return `<div class="ab-row" data-kind="${esc(entry.kind)}"><span class="ab-row-day">${esc(approvalDay(entry.at))}</span><span class="ab-row-amount">${entry.amount ? `${sign}${esc(money(Math.abs(entry.amount), entry.currency))}` : ''}</span><span class="ab-row-what">${what}</span></div>`;
+}
+function closeApprovalPopover() { document.querySelector('.ab-pop')?.remove(); }
+async function openApprovalPopover(pill) {
+  closeApprovalPopover();
+  const principal = pill.dataset.abOpen;
+  const org = approvalOrg(pill);
+  const pop = document.createElement('div');
+  pop.className = 'ab-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.innerHTML = '<div class="ab-pop-body">…</div>';
+  document.body.appendChild(pop);
+  const place = () => {
+    const r = pill.getBoundingClientRect();
+    pop.style.top = `${Math.round(r.bottom + 6 + window.scrollY)}px`;
+    pop.style.left = `${Math.round(Math.max(8, Math.min(r.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - pop.offsetWidth - 8)))}px`;
+  };
+  place();
+  const path = `/api/organizations/${encodeURIComponent(org)}/approval-budgets/${encodeURIComponent(principal)}`;
+  let view = approvalCache.get(`${org}|${principal}`)?.view;
+  let trail = [];
+  try { const read = await api(path); view = read; trail = read.trail || []; } catch { /* its history is theirs and payment readers' */ }
+  if (!pop.isConnected) return;
+  const head = view && !view.unlimited ? `<div class="ab-pop-head">${approvalPillHtml(view)}<span class="task-sub">${esc(approvalPillTip(view))}</span></div>` : '';
+  const topUp = view?.canTopUp ? `<form class="ab-topup"><input type="number" min="0.01" step="0.01" inputmode="decimal" class="ab-topup-amount" aria-label="Amount" placeholder="${esc(money(1000, view.currency || 'usd').replace(/[\d.,]+/, '…'))}" required><button class="btn sm primary" type="submit">${view.unlimited ? 'Set' : 'Top up'}</button>${view.pool?.startsWith('user:') && !view.unlimited ? '<button class="btn sm ab-unlimited" type="button" title="No approval budget: unlimited">∞</button>' : ''}</form>` : '';
+  pop.querySelector('.ab-pop-body').innerHTML = `${head}${trail.length ? `<div class="ab-trail">${trail.slice(0, 30).map(approvalTrailRow).join('')}</div>` : ''}${topUp}`;
+  place();
+  pop.querySelector('.ab-topup-amount')?.focus();
+  const done = (next) => { approvalCache.set(`${org}|${principal}`, { view: next, at: Date.now() }); refreshApprovalPills(org); closeApprovalPopover(); };
+  pop.querySelector('.ab-topup')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const amount = toMinorUnits(pop.querySelector('.ab-topup-amount').value, view.currency || 'usd');
+    try { done(await api(`${path}/top-up`, { method: 'POST', body: JSON.stringify({ amount }) })); toast('Topped up'); }
+    catch (error) { toast(plainError(error.message), true); }
+  });
+  pop.querySelector('.ab-unlimited')?.addEventListener('click', async () => {
+    try { done(await api(path, { method: 'DELETE' })); } catch (error) { toast(plainError(error.message), true); }
+  });
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const pill = event.target?.closest?.('[data-ab-open]');
+  if (pill) { event.preventDefault(); event.stopPropagation(); openApprovalPopover(pill); return; }
+  if (!event.target?.closest?.('.ab-pop')) closeApprovalPopover();
+}, true);
+globalThis.document?.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeApprovalPopover(); });
+if (globalThis.MutationObserver && globalThis.document?.body) new MutationObserver(scheduleApprovalPills).observe(document.body, { childList: true, subtree: true });
 
 // Read a form's values back out; only return fields CHANGED from inherited.
 function collectForm(root, fields) {
@@ -3939,6 +4080,7 @@ function normalizeComboOption(option) {
     value,
     label: String(option?.label ?? option?.displayName ?? value),
     description: String(option?.description ?? ''),
+    ...(option?.badge ? { badge: String(option.badge) } : {}),
   };
 }
 
@@ -4372,7 +4514,7 @@ function wireCombo(combo, getOptions, onChange, { multiple = false } = {}) {
       .filter((o) => o.value && !others.includes(o.value) && (!q || `${o.value} ${o.label} ${o.description}`.toLowerCase().includes(q)));
     menu.innerHTML = opts.length
       ? opts.map((o) => `<div class="combo-opt" data-v="${esc(o.value)}">
-          <div class="combo-opt-head"><span>${esc(o.label)}</span>${o.label !== o.value ? `<code>${esc(o.value)}</code>` : ''}</div>
+          <div class="combo-opt-head"><span>${esc(o.label)}${o.badge || ''}</span>${o.label !== o.value ? `<code>${esc(o.value)}</code>` : ''}</div>
           ${o.description ? `<div class="combo-opt-description">${esc(o.description)}</div>` : ''}
         </div>`).join('')
       : `<div class="combo-empty">No matching presets — free text is allowed</div>`;
@@ -4982,6 +5124,12 @@ function api(path, opts = {}) {
   const pending = api.pending ||= new Map();
   const defaults = api.defaults ||= new Map();
   const method = String(opts.method || 'GET').toUpperCase();
+  if (S.publicView) {
+    // A public view reads /api/public only, and writes nothing (fail-closed: never sent).
+    const mapped = method === 'GET' ? publicApiPath(path) : null;
+    if (!mapped) return Promise.reject(Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 }));
+    path = mapped;
+  }
   if (method !== 'GET') {
     pending.clear(); defaults.clear();
     return fetchApi(path, opts).finally(() => { pending.clear(); defaults.clear(); });
@@ -5534,7 +5682,7 @@ function messageCopyButton(text) {
 function messageForkButton(entry, v) {
   const message = entry.type === 'message' ? entry.message : undefined;
   const id = message?.id ?? entry.messageId;
-  if (!id || !entry.conversationRole || message?.role === 'system') return '';
+  if (!id || !entry.conversationRole || message?.role === 'system' || S.publicView) return '';
   let role = entry.conversationRole;
   if (sharedConversation(v)) {
     if (!message) role = entry.speaker || role;
@@ -5629,7 +5777,7 @@ function renderMarkdown(src, opts = {}) {
   const hit = cache.get(key);
   if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return hit; }
   // Absolute links may name a page of this console (installLinkRouter opens those in place).
-  const html = globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link');
+  const html = highlightFences(globalThis.KarmaxMarkdown.renderMarkdown(src, opts).replace(/<a href="((?:\/|https?:)[^"]*)"/g, '<a href="$1" data-app-link'));
   const size = key.length + html.length;
   if (size <= 64_000) {
     cache.set(key, html);
@@ -5644,6 +5792,110 @@ function renderMarkdown(src, opts = {}) {
 }
 function ensureMathJax() {
   return globalThis.KarmaxMarkdown.ensureMathJax();
+}
+
+// ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
+// web/selection-share.js draws the menu; the console says what each rendered
+// surface is (a message: who said it and when, its exact text; a file: its
+// path, language and text) and what a card's footer names. Design:
+// design/selection-share/DESIGN.md.
+function installSelectionMenu() {
+  globalThis.TavyaSelection?.install({
+    areas: '#ck-thread, #files-body',
+    roots: '.msg-text, .files-source-view',
+    describe: selectionSurface,
+    card: selectionCard,
+    brand: selectionBrand,
+    math: () => markdownEnabled() && mathjaxEnabled(),
+    typeset: (el) => ensureMathJax().then((ok) => (ok && window.MathJax?.typesetPromise ? window.MathJax.typesetPromise([el]) : null)).catch(() => null),
+  });
+}
+function selectionSurface(root) {
+  const file = root.closest('.files-content');
+  if (file) {
+    const shown = file.tavyaSource || {};
+    return { kind: root.classList.contains('files-source-view') ? 'code' : 'markdown', source: shown.text, lang: shown.lang || '', path: shown.path || '' };
+  }
+  const msg = root.closest('.msg');
+  const meta = msg?.querySelector(':scope > .msg-meta');
+  const role = meta?.querySelector('.role')?.textContent.trim() || '';
+  const ts = Date.parse(meta?.querySelector('time')?.getAttribute('datetime') || '') || null;
+  // "You" means nothing to whoever sees the copy: the person's name instead.
+  const who = role === 'You' ? S.user?.name || S.user?.email?.split('@')[0] || 'You' : role;
+  return { kind: root.classList.contains('md') ? 'markdown' : 'plain', source: meta?.querySelector('.msg-copy')?.dataset.copyMsg, who, ts, user: !!msg?.classList.contains('user') };
+}
+/** A card's footer: who and when, then where it was said (project · #num title) or the file's project and version. */
+function selectionCard(parts) {
+  const named = (list) => [...new Set(list.filter(Boolean))].join(', ');
+  const fileView = parts.some((part) => part.root.closest('.files-content'));
+  const day = (ts, withTime) => (ts ? new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}) }) : '');
+  if (fileView) {
+    const node = S.filesNode, project = projectById(filesProjectId());
+    const version = node?.source?.kind === 'repository' ? `${node.source.branch} · ${String(node.source.commit || '').slice(0, 7)}` : '';
+    const base = (parts[0].path || '').split('/').pop() || 'file';
+    return { foot: { who: version, where: project?.name || '' }, name: base.replace(/\.[^.]*$/, '') };
+  }
+  const v = S.view;
+  const record = taskRecord(v?.taskId);
+  const project = projectById(record?.projectId || v?.projectId || S.projectId);
+  const num = v?.num ?? record?.num;
+  const title = v?.title || record?.title || '';
+  const stamps = parts.map((part) => part.ts).filter(Boolean);
+  return {
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], parts.length === 1),
+      where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
+    name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
+  };
+}
+function selectionBrand() {
+  // The public address on a hosted install (tavya.io), else the installation's own name.
+  const host = location.hostname.replace(/^www\./, '');
+  return { mark: `/brand/icon-192.png${brandVersion ? `?v=${brandVersion}` : ''}`, name: S.meta?.hosted && !/^(?:localhost|[\d.]+)$/.test(host) ? host : siteName() };
+}
+
+// Fenced code that names a language is coloured as Files colours code, in the
+// HTML itself, so a repaint (and a selection kept across it) sees the same
+// text nodes. highlight.js loads only when such a block is first rendered;
+// then everything already drawn is drawn again, coloured. Colouring costs
+// about 1 ms per 40 lines (rendering the Markdown, a tenth of that), so each
+// block is coloured once (FENCE_COLOURED, whatever renderMarkdown's cache
+// keeps) and one longer than FENCE_COLOUR_MAX (~500 lines) stays plain.
+const FENCE_HTML = /<pre class="md-code lang-([a-z0-9-]+)"([^>]*)><code>([\s\S]*?)<\/code><\/pre>/g;
+const FENCE_COLOUR_MAX = 20_000;
+const FENCE_COLOURED = new Map();
+function highlightFences(html) {
+  if (!html.includes('<pre class="md-code lang-')) return html;
+  const hljs = globalThis.hljs;
+  if (!hljs) { requestHighlighter(html); return html; }
+  return html.replace(FENCE_HTML, (whole, lang, attrs, body) => {
+    if (lang === 'form' || lang === 'form-refused' || body.length > FENCE_COLOUR_MAX || !hljs.getLanguage(lang)) return whole;
+    const key = `${lang}\n${body}`;
+    let coloured = FENCE_COLOURED.get(key);
+    if (coloured === undefined) {
+      try { coloured = hljs.highlight(decodeMarkdownAttribute(body), { language: lang, ignoreIllegals: true }).value; } catch { coloured = null; }
+      FENCE_COLOURED.set(key, coloured);
+      if (FENCE_COLOURED.size > 300) FENCE_COLOURED.delete(FENCE_COLOURED.keys().next().value);
+    }
+    return coloured == null ? whole : `<pre class="md-code lang-${lang}"${attrs}><code>${coloured}</code></pre>`;
+  });
+}
+function requestHighlighter(html) {
+  if (requestHighlighter.pending) return;
+  // Only for a language highlight.js may know: `form` is a control, plain fences stay plain.
+  if (![...html.matchAll(FENCE_HTML)].some((match) => match[1] !== 'form' && match[1] !== 'form-refused')) return;
+  // file-view.js owns the one highlight.js loader; a page without it stays plain.
+  const load = globalThis.KarmaxFileView?.loadHighlighter;
+  if (!load) return;
+  requestHighlighter.pending = load().then((hljs) => {
+    if (!hljs) { requestHighlighter.pending = null; return; }
+    renderMarkdown.cache?.clear();
+    renderMarkdown.chars = 0;
+    for (const el of markdownSurfaces) {
+      if (el.isConnected) paintMarkdownSurface(el);
+      else markdownSurfaces.delete(el);
+    }
+    if (S.taskTab === 'checkin' && document.getElementById('ck-thread')) renderTaskPage();
+  });
 }
 function typesetMath(root) {
   const scope = root || document.getElementById('ck-thread');
@@ -6233,6 +6485,128 @@ function siteView(render) {
   return render();
 }
 
+// ── Public view (wiki features/public-projects) ──────────────────────────────
+// A public organization's or project's pages, read by anyone without access to
+// them — signed out, or signed in without being its member: the real console in
+// a read-only mode. It reads only /api/public (the twins of the member routes it
+// would read, which never look at a session), sends nothing else (api() refuses
+// any other request before it leaves the page), and draws no control that
+// writes. One mode per page load: leaving the organization loads the page anew.
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
+function publicApiPath(path) {
+  const value = String(path);
+  if (value.startsWith('/api/public/')) return value;
+  return PUBLIC_READS.test(value) ? `/api/public${value.slice(4)}` : null;
+}
+/** A URL the page uses as it is (an image, a download): in a public view, its public twin. */
+function apiUrl(path) { return S.publicView ? publicApiPath(path) || path : path; }
+function publicProjectOf(view, slug) { return view.projects.find((project) => project.slug === slug || project.id === slug) || null; }
+/** Whether a public view of `view` shows the page `r` names. */
+function publicPageOf(view, r) {
+  if (!r?.org || r.legacy || (r.org !== view.slug && !(view.previousSlugs || []).includes(r.org))) return false;
+  if (r.name === 'global') return r.tab === 'home' || (r.tab === 'orgwiki' && view.wiki);
+  return r.name === 'project' && !r.storeKey && !!publicProjectOf(view, r.slug) && PUBLIC_PROJECT_TABS.includes(r.tab || 'tasks');
+}
+function publicRouteAllowed(path) { return publicPageOf(S.publicView, parseRoute(path)); }
+
+/** The public organization a page of it names, when anyone may read that page; else null. */
+async function publicOrganizationFor(r) {
+  if (!r?.org || (r.name !== 'global' && r.name !== 'project') || r.legacy) return null;
+  try {
+    const response = await feedbackFetch(`/api/public/organizations/${encodeURIComponent(r.org)}`);
+    if (!response.ok) return null;
+    const view = await response.json();
+    // A page of it under an old name is read under its name now.
+    return publicPageOf({ ...view, previousSlugs: [r.org] }, r) ? { ...view, previousSlugs: r.org === view.slug ? [] : [r.org] } : null;
+  } catch { return null; }
+}
+
+/** Open the page in the public view of `view`; `signedIn`: the reader has an account (of their own elsewhere). */
+async function openPublicView(view, signedIn) {
+  S.publicView = { ...view, signedIn: !!signedIn };
+  S.token = null;
+  S.user = null;
+  S.organizations = [{ id: view.id, name: view.name, slug: view.slug, kind: 'team', plan: 'free', nameVisibility: 'members', public: true }];
+  S.projects = view.projects.map((project, order) => ({ id: project.id, name: project.name, organizationId: view.id, config: {}, order, public: true }));
+  S.organizationId = view.id;
+  const r = parseRoute(currentPath());
+  if (r.org && r.org !== view.slug) history.replaceState({ kx: 1 }, '', `/${encodeURIComponent(view.slug)}${location.pathname.slice(r.org.length + 1)}${location.search}${location.hash}`);
+  S.projectId = (r.name === 'project' && publicProjectOf(view, r.slug)?.id) || null;
+  document.documentElement.classList.add('public-view');
+  // Read-only pages of a public project are not for search engines (the gateway says so too).
+  const robots = document.querySelector('meta[name="robots"]') || document.head.appendChild(Object.assign(document.createElement('meta'), { name: 'robots' }));
+  robots.content = 'noindex, nofollow';
+  renderPublicViewShell();
+  installLinkRouter();
+  installInfoDotTips();
+  window.addEventListener('popstate', () => { if (backClosedOverlay()) return; applyRoute(); });
+  await applyRoute();
+  markConsoleReady();
+  return true;
+}
+
+function renderPublicViewShell() {
+  const view = S.publicView;
+  // Said to the reader: what this is to them (the glossary's 'public-project' says it to its owners).
+  const tip = 'Anyone can read this. Nothing can be changed here, and people, settings and secrets stay private.';
+  $('#app').innerHTML = `
+    <header class="public-bar" id="public-bar">
+      <button class="icon-btn mobile-menu" id="mobile-menu" aria-controls="rail" aria-label="Sidebar" aria-expanded="false">${ICON.menu}</button>
+      <a class="brand" href="/" aria-label="${esc(siteName())} home">${brandMark()}<span class="wordmark">${siteNameMarkup()}</span></a>
+      <span class="public-badge" title="${esc(tip)}">Public · Read-only</span>${policyTip(tip)}
+      <span class="spacer"></span>
+      ${view.signedIn ? `<a class="btn sm" id="public-open-workspace" href="/">Your workspace</a>`
+        : `<a class="btn sm" id="public-sign-in" href="/login">Sign in</a><a class="btn sm primary" id="public-get-started" href="/signup">Get started</a>`}
+    </header>
+    <div class="body">
+      <div class="rail public-rail" id="rail"><div class="rail-list" id="rail-list"></div></div>
+      <button class="rail-scrim" id="rail-scrim" aria-label="Close navigation"></button>
+      <div class="main"><div class="main-inner" id="main"></div></div>
+    </div>`;
+  // Signing in keeps this address: a member then sees the project as theirs.
+  $('#public-sign-in')?.addEventListener('click', (event) => {
+    if (isNewTabClick(event)) return;
+    event.preventDefault();
+    leavePublicView();
+    renderLogin();
+  });
+  const closeNav = () => { $('#rail')?.classList.remove('mobile-open'); $('#rail-scrim')?.classList.remove('visible'); $('#mobile-menu')?.setAttribute('aria-expanded', 'false'); };
+  $('#mobile-menu')?.addEventListener('click', () => {
+    const open = !$('#rail')?.classList.contains('mobile-open');
+    $('#rail')?.classList.toggle('mobile-open', open);
+    $('#rail-scrim')?.classList.toggle('visible', open);
+    $('#mobile-menu')?.setAttribute('aria-expanded', String(open));
+  });
+  $('#rail-scrim')?.addEventListener('click', closeNav);
+  $('#rail')?.addEventListener('click', (event) => { if (event.target.closest('a')) closeNav(); });
+}
+function leavePublicView() {
+  S.publicView = null;
+  document.documentElement.classList.remove('public-view');
+}
+
+/** The rail of a public view: the organization, its public projects, and its wiki when public. */
+function renderPublicRail() {
+  const rail = $('#rail-list');
+  const view = S.publicView;
+  if (!rail || !view) return;
+  const here = (active) => active ? ' aria-current="page"' : '';
+  rail.innerHTML = `<a class="rail-row public-rail-org" data-spa href="/${esc(encodeURIComponent(view.slug))}"${here(S.tab === 'home')}>${esc(view.name)}</a>
+    <nav class="public-rail-projects" aria-label="Projects">${view.projects.map((project) =>
+      `<a class="rail-row" data-spa data-project="${esc(project.id)}" href="${esc(projectRoute(project.id))}"${here(project.id === S.projectId && PROJECT_SCOPED_TABS.includes(S.tab))}>${ICON.project}<span>${esc(project.name)}</span></a>`).join('')}</nav>
+    ${view.wiki ? `<a class="rail-row" data-spa href="${esc(globalRoute('orgwiki'))}"${here(S.tab === 'orgwiki')}>${ICON.wiki || ''}<span>Memory</span></a>` : ''}`;
+}
+
+/** A public organization's page: its name and its public projects. */
+function publicHomeView() {
+  const view = S.publicView;
+  return `<div class="public-home"><h1>${esc(view.name)}</h1>
+    ${view.projects.length ? `<ul class="public-projects">${view.projects.map((project) =>
+      `<li><a class="public-project" data-spa href="${esc(projectRoute(project.id))}">${esc(project.name)}</a></li>`).join('')}</ul>` : ''}
+    ${view.wiki ? `<a class="public-project" data-spa href="${esc(globalRoute('orgwiki'))}">Memory</a>` : ''}</div>`;
+}
+
 async function boot() {
   // Public pages need no session, and must not read one: that provisions a
   // personal workspace and consumes the one-time git-onboarding flag. The
@@ -6294,11 +6668,19 @@ async function boot() {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
     if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
+    // A page of a public organization or project opens read-only, without an
+    // account (wiki features/public-projects); one that is not public asks to
+    // sign in at its own address, so signing in opens it there.
+    const authPage = ['/login', '/signup', '/mcp-callback', '/device', '/oauth/consent', '/link/chat'].includes(location.pathname);
+    const route = authPage ? null : parseRoute(currentPath());
+    const publicView = route && await publicOrganizationFor(route);
+    if (publicView) return openPublicView(publicView, false);
+    const organizationPage = !!route?.org && (route.name === 'global' || route.name === 'project') && !route.legacy;
     // The public root explains the product before asking for an account. Auth
     // callbacks, invitations and explicit auth routes still land directly on
     // the form they need, so a person following a link never has to hunt.
-    return siteView(S.pendingInvite || S.justVerified || S.signInError || ['/login', '/mcp-callback', '/device', '/oauth/consent', '/link/chat'].includes(location.pathname)
-      ? renderLogin : location.pathname === '/signup' ? renderSignup : renderLanding);
+    return siteView(S.pendingInvite || S.justVerified || S.signInError || (authPage && location.pathname !== '/signup')
+      ? renderLogin : location.pathname === '/signup' ? renderSignup : organizationPage ? renderLogin : renderLanding);
   }
   // Successful password/social auth returns to the public auth URL it started
   // from. Those URLs are not organizations; canonicalise before app routing.
@@ -6349,6 +6731,16 @@ async function boot() {
     throw e;
   }
   if (!S.organizationId) S.organizationId = S.defaultOrganizationId;
+  // A public organization's or project's page this person has no access to:
+  // its public view, as anyone reads it (wiki features/public-projects).
+  const asked = parseRoute(currentPath());
+  if (asked.org && !asked.legacy && (asked.name === 'global' || asked.name === 'project')) {
+    const known = organizationBySlug(asked.org);
+    if (!known || (asked.name === 'project' && !projectBySlug(asked.slug, known.id))) {
+      const publicView = await publicOrganizationFor(asked);
+      if (publicView) return openPublicView(publicView, true);
+    }
+  }
   // Load for the organization and project the URL names, not the defaults the
   // first route would switch away from at once (RQ-9, UI-8).
   const initialRoute = parseRoute(currentPath());
@@ -6425,6 +6817,7 @@ function installShellListeners() {
   installNewTabKeys();
   document.addEventListener('click', echoClickedShortcut, true);
   installLinkRouter();
+  installSelectionMenu();
   installTagRouter();
   installInfoDotTips();
   installComputerPriceFix();
@@ -7753,6 +8146,12 @@ const BRAND_ICON_CHOICES = [
  * available on landing, sign-in, setup and authenticated screens alike. */
 function siteName() { return S.meta?.siteName || 'tavya'; }
 function siteNameMarkup() { return esc(siteName()); }
+/** The wordmark beside the mark: tavya's own reads as its address, "tavya.io",
+ * the ".io" a quieter tone; an installation renamed by its admin shows its name. */
+function wordmarkMarkup() {
+  const name = siteName();
+  return name === 'tavya' ? 'tavya<span class="wordmark-tld">.io</span>' : esc(name);
+}
 
 function applyDocumentBrand() {
   applySkin(S.meta?.skin);
@@ -8000,7 +8399,7 @@ function renderShell() {
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
-          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${siteNameMarkup()}</span></a>
+          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${wordmarkMarkup()}</span></a>
           <button class="rail-icon rail-collapse" id="rail-collapse" type="button" aria-controls="rail" aria-label="Hide sidebar" title="Hide sidebar">${ICON.panel}</button>
         </div>
         <div class="rail-top">
@@ -8412,6 +8811,7 @@ function syncRailNav() {
 }
 
 function renderRail() {
+  if (S.publicView) return renderPublicRail();
   const rail = $('#rail-list');
   if (!rail) return;
   syncRailNav();
@@ -8711,13 +9111,14 @@ function renderMain() {
   const TAB_CONCEPTS = { files: 'files', wiki: 'wiki' };
   const projectScoped = PROJECT_SCOPED_TABS.includes(S.tab);
   const tabbar = projectScoped
-    ? `<div class="tabs">${tabs
+    ? `<div class="tabs">${(S.publicView ? PUBLIC_PROJECT_TABS : tabs)
         .map((t) => `<a class="tab ${S.tab === t ? 'active' : ''}" data-spa href="${projectRoute(proj?.id, t)}" data-tab="${t}"${PROJECT_TAB_COMMANDS[t] ? ` data-shortcut="${PROJECT_TAB_COMMANDS[t]}"` : ''}${TAB_CONCEPTS[t] ? ` title="${esc(conceptText(TAB_CONCEPTS[t]))}"` : ''}>${labels[t]}</a>`)
-        .join('')}${S.meta?.hosted ? `<span class="tabs-spacer"></span><button class="btn tool tabs-action" id="project-local-checkout" data-tool="Work locally" title="Check out this project on your computer" aria-label="Work locally">${ICON.laptop}<span class="tab-wide">Work locally</span></button>` : ''}</div>`
+        .join('')}${S.meta?.hosted && !S.publicView ? `<span class="tabs-spacer"></span><button class="btn tool tabs-action" id="project-local-checkout" data-tool="Work locally" title="Check out this project on your computer" aria-label="Work locally">${ICON.laptop}<span class="tab-wide">Work locally</span></button>` : ''}</div>`
     : '';
 
   let content = '';
-  if (isTaskListTab()) content = tasksView();
+  if (S.publicView && S.tab === 'home') content = publicHomeView();
+  else if (isTaskListTab()) content = tasksView();
   else if (S.tab === 'queue') content = queuesView();
   else if (S.tab === 'activity') content = activityView();
   else if (S.tab === 'insights') content = insightsView();
@@ -8739,7 +9140,7 @@ function renderMain() {
   main.innerHTML = tabbar + content;
   // Project tabs are real <a> links; installLinkRouter() handles the plain click.
   $('#project-local-checkout')?.addEventListener('click', () => openProjectCheckout(proj));
-  if (isTaskListTab()) wireTasksView();
+  if (isTaskListTab() && !(S.publicView && S.tab === 'home')) wireTasksView();
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
@@ -8753,7 +9154,7 @@ function renderMain() {
   if (S.tab === 'installation') wireInstallationSettings();
 
   restoreFocus(main, focusState);
-  updateBell();
+  if (!S.publicView) updateBell();
 }
 
 // ── tasks ────────────────────────────────────────────────────────────────────
@@ -8855,6 +9256,8 @@ async function loadOrgViews(organizationId = S.organizationId) {
 // Every view chip of the list in its order — For me, Active, the built-ins, the
 // Task store, then the saved ones. Their position is their number: `v 1` … `v 9`.
 function listViewChips(tab = S.tab) {
+  // A public view lists every task: nothing there is "for" its reader, and it has no store or saved views.
+  if (S.publicView) return [{ id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY }, BUILTIN_VIEWS.find((view) => view.id === 'builtin:archived')];
   const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
@@ -9766,7 +10169,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const why = attentionChip(t);
     // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
     const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
-      : avatar ? avatarChip() : statusHtml('Draft', 'draft');
+      : avatar ? `${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : statusHtml('Draft', 'draft');
     return `
     <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
@@ -10549,7 +10952,7 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     const open = expanded.has(t.id);
     return `<div class="pick-row" data-nav data-task="${t.id}">
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
         <div class="task-sub">${organizationWide && t.projectId !== S.projectId ? projectLabel(t) : ''}${statusHtml(chipLabel, tone)}${priorityFlag(t)}${tagChips(t, false)}</div>
       </div>
       ${mode === 'agent' ? `<span class="pk-caret">${open ? '▾' : '▸'}</span>` : ''}
@@ -13426,6 +13829,7 @@ function taskTabOf(segment) {
 // (a draft has no card yet: its rail offers none either).
 function visibleTaskTabs() {
   const draft = !!S.view?.state?.draft; // as defaultTaskTab reads it (a top-level draft opens the task form instead)
+  if (S.publicView) return TASK_TABS.filter((t) => t.key === 'checkin' || t.key === 'status');
   return TASK_TABS.filter((t) => (t.key !== 'timing' || S.meta?.timingEnabled === true) && (t.key !== 'status' || !draft));
 }
 
@@ -14166,6 +14570,8 @@ function uncoveredSpans(from, to, spans) {
 }
 
 async function refreshTaskHistory(taskId, options) {
+  // A public view shows the conversation, not its agents' steps (wiki features/public-projects).
+  if (S.publicView) return [];
   const quiet = !!options?.quiet;
   const rec = taskRecord(taskId);
   if (rec?.params?.draft || rec?.params?.repeatable) return [];
@@ -15860,7 +16266,9 @@ function reviewActionBtn(a, i, v) {
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
   // A spend asked of people can be ignored like any request (its to-do item's ✕).
   const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
+  // Beside Approve, what you have left to approve spending (nothing when unlimited).
+  const mine = isPayment && a.operation === 'approve' && S.user?.id ? approvalPillSlot(`user:${S.user.id}`) : '';
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${mine}${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -16273,12 +16681,24 @@ function keptReviewArtifact(taskId, artifact) {
 // one: the Review's (`POST /review-action`), or a Status item's attachments
 // (`POST /status/:item/attachment`, wiki features/task-status § Attachments).
 function reviewActionSource(v) {
+  if (S.publicView) return { actions: () => v.reviewInfo?.actions || [], call: ({ index }) => publicArtifact(v, (v.reviewInfo?.actions || [])[index]) };
   return { actions: () => v.reviewInfo?.actions || [],
     call: (body) => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+// A public view opens an attachment's saved copy, by its address under /api/public; what has none is not offered.
+const ARTIFACT_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', pdf: 'application/pdf', html: 'text/html',
+  md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', json: 'application/json' };
+async function publicArtifact(v, action) {
+  if (!action?.artifact) throw new Error('Not available here');
+  const name = String(action.target || action.label || 'Attachment').split('/').pop();
+  return { url: `/api/public/tasks/${encodeURIComponent(v.taskId)}/artifacts/${encodeURIComponent(action.artifact)}/${encodeURIComponent(name)}`,
+    name, mediaType: ARTIFACT_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream', artifact: action.artifact };
 }
 function statusAttachmentSource(v, itemId) {
   // The item as the page has it now: attaching again may have changed its list.
   const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  if (S.publicView) return { actions: () => item()?.attachments || [], call: ({ index }) => publicArtifact(v, (item()?.attachments || [])[index]) };
   return { actions: () => item()?.attachments || [],
     call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
 }
@@ -17019,6 +17439,8 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
   // On the Status tab the card is the page itself: the rail does not repeat it.
   const statusTab = S.taskTab === 'status';
   const todos = statusTab ? '' : statusSection(v);
+  // A public view: the card and where its work is, nothing editable and nothing of its computer or requests.
+  if (S.publicView) return `<div class="rail-inner public-task-rail">${todos}${subTasksSection(v)}</div>`;
   return `<div class="rail-inner">
     ${todos}
     ${agentNotesSection(v, rec)}
@@ -17245,7 +17667,7 @@ function conversationReviewInfo(v, resourcesShown = false) {
   // One count on the page: the rail's, not a second copy here.
   const caption = info.caption || (COUNT_ONLY_SUMMARY.test(String(info.summary || '').trim()) ? '' : info.summary);
   const atReview = v.stage === 'review';
-  const resources = atReview && !resourcesShown;
+  const resources = atReview && !resourcesShown && !S.publicView;
   if (!caption && !info.actions?.length && !info.links?.length && !info.html && !atReview) return '';
   const stalled = info.completion === 'stalled'
     ? '<div class="review-warn">⚠ The agent stopped without signalling completion — verify before confirming.</div>' : '';
@@ -17256,7 +17678,7 @@ function conversationReviewInfo(v, resourcesShown = false) {
       ? `<div class="review-gallery">${(info.actions || []).map((action, index) => isReviewTile(action) ? reviewTile(action, index) : '').join('')}</div>` : ''}${
       (info.actions || []).map((action, index) => isReviewTile(action) ? '' : reviewActionBtn(action, index, v)).join('')}${(info.links || []).map((link) => `<a class="btn sm" href="${esc(safeHref(taskLinkHref(link.url, taskLinkWriter(v))))}" target="_blank" rel="noopener">${esc(link.label)} ↗</a>`).join('')}</div><pre class="raw hidden" id="review-action-out"></pre>` : ''}
     ${info.html ? `<iframe id="review-info-frame" data-live-key="${esc(v.taskId)}:${contentKey(info.html)}" sandbox="allow-scripts" src="/api/tasks/${encodeURIComponent(v.taskId)}/review-info.html" title="Review details"></iframe>` : ''}
-    ${resources ? resourceReviewPlaceholder() : ''}${atReview ? '<div id="review-resource-inventory"></div>' : ''}
+    ${resources ? resourceReviewPlaceholder() : ''}${atReview && !S.publicView ? '<div id="review-resource-inventory"></div>' : ''}
   </div>`;
 }
 
@@ -18074,12 +18496,12 @@ function conversationBar(v, t) {
     <div class="ck-tools">
       ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
-      <button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
+      ${S.publicView ? '' : `<button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
       <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
-      ${taskPlacesLinks(v)}
-      ${S.meta?.hosted ? `<button type="button" class="btn tool" id="local-checkout" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
-      ${copy}
-      <button class="btn tool" id="save-task-template" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>
+      ${taskPlacesLinks(v)}`}
+      ${S.meta?.hosted && !S.publicView ? `<button type="button" class="btn tool" id="local-checkout" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
+      ${S.publicView ? '' : `${copy}
+      <button class="btn tool" id="save-task-template" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>`}
       <span class="tool-sep" aria-hidden="true"></span>
       ${conversationFullscreenButton()}
     </div>`;
@@ -18703,9 +19125,10 @@ function withTaskLinks(html, writer) {
   });
 }
 
-function worldFileAnchor(href) {
+// `written` is the target as the message wrote it, which Copy gives back (web/selection-share.js).
+function worldFileAnchor(href, written = '') {
   const wiki = !/\/tasks\/[^/]+\/file\?/.test(href);
-  return `<a href="${esc(href)}" class="world-file-link" target="_blank" rel="noopener" title="${wiki ? 'Open in Memory' : 'Open in Files'}">`;
+  return `<a href="${esc(href)}" class="world-file-link"${written ? ` data-md-href="${esc(written)}"` : ''} target="_blank" rel="noopener" title="${wiki ? 'Open in Memory' : 'Open in Files'}">`;
 }
 
 function decodeMarkdownAttribute(value) {
@@ -18733,9 +19156,10 @@ function annotateWorldFileLinks(html, v = S.view) {
   const writer = taskLinkWriter(v);
   return String(html).replace(/<a href="([^"]*)"([^>]*)>/g, (anchor, href, attrs) => {
     const local = attrs.match(/\sdata-md-local="([^"]*)"/);
-    const fileUrl = worldFileHref(decodeMarkdownAttribute(local ? local[1] : href), v);
+    const written = decodeMarkdownAttribute(local ? local[1] : href);
+    const fileUrl = worldFileHref(written, v);
     return fileUrl
-      ? worldFileAnchor(fileUrl)
+      ? worldFileAnchor(fileUrl, written)
       : withTaskLinks(anchor, writer);
   });
 }
@@ -19184,7 +19608,7 @@ function renderConversationEntry(entry, v = S.view) {
   if (entry.type === 'message') {
     const m = entry.message;
     const shared = sharedConversation(v);
-    const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
+    const role = shared || S.publicView ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
     const sender = messageLinkWriter(m, v);
     // A person's reply to a Status item: its quote, then what they said.
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
@@ -21078,7 +21502,7 @@ function statusSection(v) {
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
-    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
+    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
     ${sections}${archive}
     ${allDone ? todoAllDoneHtml(v, targets) : ''}
@@ -21647,7 +22071,7 @@ function openStatusTab(v, itemId, options) {
 function statusTabHtml(v) {
   return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
     <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
-      <button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button></div>
+      ${S.publicView ? '' : `<button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button>`}</div>
     <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-label="Status"></ul>
     <div class="status-foot" id="status-foot" hidden></div>
   </section>`;
@@ -21701,13 +22125,15 @@ function statusTabItemHtml(v, item, state) {
   const section = itemSection(item);
   const muted = derived && item.mayDecide === false;
   const struck = statusStruck(item);
-  const draggable = !derived && !struck;
+  // A public view reads the card: nothing on it moves, closes, ticks or replies.
+  const readOnly = !!S.publicView;
+  const draggable = !derived && !struck && !readOnly;
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
     : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
-  const mayDismiss = derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item);
+  const mayDismiss = !readOnly && (derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
+    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item));
   const dismiss = mayDismiss
     ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
@@ -21726,10 +22152,10 @@ function statusTabItemHtml(v, item, state) {
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
       ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
-    const seen = statusSeeable(item) ? (item.unseen || item.updated
+    const seen = statusSeeable(item) && !readOnly ? (item.unseen || item.updated
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
-    const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
+    const picker = section === 'work' && !derived && !readOnly ? statusPickerHtml(item, state) : '';
     // Reply and Mark as seen wrap as one: never apart on a narrow screen.
     const replyAndSeen = [statusReplyButton(item, reply, 'tab'), seen].filter(Boolean);
     const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
@@ -21819,7 +22245,7 @@ function statusFootHtml(v) {
   const prs = !allDone && targets.length ? `<ul class="todo-prs">${targets.map((target) => `<li class="todo-pr"><span class="todo-pr-name">${esc(target.label)}</span>${target.prs
     .map((pr) => pr?.url ? `<a href="${esc(safeHref(pr.url))}" target="_blank" rel="noopener" class="todo-pr-link">#${esc(pr.number)}</a>` : '').join(' ')}<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || '')}">${target.blocked ? 'Blocked' : 'In review'}</span></li>`).join('')}</ul>` : '';
   const widgets = renderWidgetGroups(S.widgets);
-  const resources = atReview ? '<div class="status-resources" data-status-resources></div>' : '';
+  const resources = atReview && !S.publicView ? '<div class="status-resources" data-status-resources></div>' : '';
   if (!review && !allDone && !prs && !widgets && !resources) return '';
   // The task's own Confirm is docked right below the tab (the page's actions):
   // "All done" offers its own only for what that one does not confirm, other
@@ -23101,6 +23527,8 @@ function messageSpeaker(m, v) {
   if (m.role === 'agent') return participantLabelOf(m.author || 'do', v);
   if (m.role === 'system') return 'System';
   if (messageOrigin(m) === 'platform') return siteName();
+  // A public view names people as the server does (their display names; never "You").
+  if (S.publicView) return m.authorLabel || 'Person';
   if (!m.author || (S.user?.id && m.author === `user:${S.user.id}`)) return 'You';
   // An agent's words outside its own replies (a stop) by its name now, not the one recorded.
   const agent = /^agent:(do|responder|confirm(?:-\d+)?|agent-\d+)$/.exec(m.author);
@@ -26559,7 +26987,8 @@ function confirmAvatar({ judge = false } = {}) {
 const FV = globalThis.KarmaxFileView;
 
 function filesApi(pid, filePath, raw = false, download = false, view = S.filesView) {
-  return `/api/projects/${encodeURIComponent(pid)}/files${raw ? '/raw' : ''}?path=${encodeURIComponent(filePath)}${filesViewQuery(view)}${download ? '&download=1' : ''}`;
+  const url = `/api/projects/${encodeURIComponent(pid)}/files${raw ? '/raw' : ''}?path=${encodeURIComponent(filePath)}${filesViewQuery(view)}${download ? '&download=1' : ''}`;
+  return S.publicView ? apiUrl(url) : url;
 }
 function filesState() { return (S.files ||= { cache: new Map(), sharing: new Map(), views: new Map(), artifacts: new Map() }); }
 function filesPageShows(pid, filePath, view = S.filesView) {
@@ -26575,7 +27004,7 @@ function filesUpRoute(pid, filePath) {
 // Going up is the address bar's crumbs (or Backspace): no separate Up button.
 function filesBarHtml({ pid, view, crumbs, tools = '' }) {
   return `<div class="files-bar">
-      ${pid ? `<button type="button" class="files-view-button" id="files-view" aria-haspopup="listbox" title="Show another branch, or a task’s files">${filesViewLabelHtml(pid, view)}</button>` : ''}
+      ${pid && !S.publicView ? `<button type="button" class="files-view-button" id="files-view" aria-haspopup="listbox" title="Show another branch, or a task’s files">${filesViewLabelHtml(pid, view)}</button>` : ''}
       <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${crumbs}</div>
       ${tools}
     </div>`;
@@ -26777,7 +27206,8 @@ async function wireFilesView(proj) {
   if (node.view && !filesState().views.get(pid)?.data) filesViews(pid).then(() => { if (shows() && S.filesNode === node) paintSource(); }, () => {});
   // A `from` link's view is the one the server resolved it to (or the default): label the picker by it.
   S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view };
-  $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
+  const viewButton = $('#files-view'); // none in a public view: it shows the default branches only
+  if (viewButton) viewButton.innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   FV.render($('#files-body'), node, {
@@ -28553,11 +28983,13 @@ async function openFilesShare(pid, filePath) {
 }
 
 function wikiScopeInfo(proj) {
-  if (proj) return { scope: 'project', id: proj.id, title: proj.name, base: `/api/projects/${encodeURIComponent(proj.id)}/wiki`,
+  // A public view reads its public twin (apiUrl).
+  const at = (url) => S.publicView ? apiUrl(url) : url;
+  if (proj) return { scope: 'project', id: proj.id, title: proj.name, base: at(`/api/projects/${encodeURIComponent(proj.id)}/wiki`),
     view: S.wikiView || '' };
   const org = currentOrg();
   if (!org) return null;
-  return { scope: 'organization', id: org.id, title: org.name, base: `/api/organizations/${encodeURIComponent(org.id)}/wiki`, view: '' };
+  return { scope: 'organization', id: org.id, title: org.name, base: at(`/api/organizations/${encodeURIComponent(org.id)}/wiki`), view: '' };
 }
 
 // "Project settings: `app`": organization and project pages look alike, so
@@ -29569,6 +30001,7 @@ function settingsView(proj) {
     <div class="settings-section-title" id="project-people"><div>People &amp; authorization</div></div>
     <div class="card"><div id="project-access">Loading…</div></div>
     <div class="card"><div id="project-conversation-sharing">Loading…</div></div>
+    ${proj.coordinator ? '' : '<div class="card"><div id="project-public-access">Loading…</div></div>'}
     <div class="settings-section-title" id="project-workflows"><div>Workflows ${policyTip(`The recipes this project's tasks run on, and their versions. New tasks start on the version chosen here; running tasks keep the version they started on. Latest follows platform releases.`)}</div></div>
     <div class="card" id="wf-pins-card">
       <div class="setting-rows" id="wf-pins-list">Loading…</div></div>
@@ -29848,6 +30281,57 @@ async function hydrateConversationSharing(scope, id) {
   } catch (error) { paneError(box, error, () => hydrateConversationSharing(scope, id)); }
 }
 
+// Public view-only projects (wiki features/public-projects): the organization
+// allows them in People & authorization, where each project is turned on too;
+// a project's own settings have the same switch. Every switch asks its PUT's
+// own route (`canManage`) and is shown only when it works.
+
+async function hydratePublicAccess(scope, id) {
+  const box = $(`#${scope}-public-access`);
+  if (!box) return;
+  const url = `/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/public-access`;
+  const toggle = (attrs, on, enabled, label) => `<input type="checkbox" class="toggle" ${attrs} aria-label="${esc(label)}" ${on ? 'checked' : ''} ${enabled ? '' : 'disabled'}>`;
+  const save = async (input, body, done) => {
+    input.disabled = true;
+    try { await api(url, { method: 'PUT', body: JSON.stringify(body) }); toast(done); }
+    catch (error) { input.checked = !input.checked; toast(error.message, true); }
+    finally { hydratePublicAccess(scope, id); }
+  };
+  try {
+    const access = await api(url);
+    if (!box.isConnected) return;
+    if (scope === 'project') {
+      const organization = organizationById(projectById(id)?.organizationId);
+      box.innerHTML = `<div class="setting-row"><span class="setting-label">Public, read-only ${conceptTip('public-project', 'Turn on public projects in Organization settings → People & authorization.')}</span>
+        <span class="setting-value">${toggle('id="project-public-toggle"', access.publicReadOnly, access.canManage === true, 'Public, read-only')}${access.publicReadOnly && !access.organizationAllows
+          ? ` <a class="setting-note" data-spa href="${esc(globalRoute('organization', organization))}#settings-people" title="Its organization does not allow public projects yet">Off for the organization</a>` : ''}</span></div>`;
+      const input = box.querySelector('input');
+      input.onchange = () => save(input, { publicReadOnly: input.checked }, input.checked ? 'Project is public' : 'Project is private');
+      return;
+    }
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Public projects ${conceptTip('public-project', 'Turn on each project below.')}</span>
+      <span class="setting-value">${toggle('id="public-projects-toggle"', access.publicProjects, access.canManage === true, 'Public projects')}</span></div>
+      ${access.publicProjects ? `${access.projects.map((project) => `<div class="setting-row setting-sub"><span class="setting-label">${esc(project.name)}</span>
+        <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>`).join('')}
+      <div class="setting-row setting-sub"><span class="setting-label">Memory ${policyTip('Also shows this organization’s Memory on its public page.')}</span>
+        <span class="setting-value">${toggle('id="public-wiki-toggle"', access.publicWiki, access.canManage === true, 'Public Memory')}</span></div>` : ''}`;
+    const allow = box.querySelector('#public-projects-toggle');
+    allow.onchange = () => save(allow, { publicProjects: allow.checked }, allow.checked ? 'Public projects allowed' : 'Public projects off');
+    const wiki = box.querySelector('#public-wiki-toggle');
+    if (wiki) wiki.onchange = () => save(wiki, { publicWiki: wiki.checked }, wiki.checked ? 'Memory is public' : 'Memory is private');
+    box.querySelectorAll('[data-public-project]').forEach((input) => {
+      input.onchange = async () => {
+        input.disabled = true;
+        try {
+          await api(`/api/projects/${encodeURIComponent(input.dataset.publicProject)}/public-access`, { method: 'PUT', body: JSON.stringify({ publicReadOnly: input.checked }) });
+          toast(input.checked ? 'Project is public' : 'Project is private');
+        } catch (error) { input.checked = !input.checked; toast(error.message, true); }
+        finally { hydratePublicAccess(scope, id); }
+      };
+    });
+  } catch (error) { paneError(box, error, () => hydratePublicAccess(scope, id)); }
+}
+
 // Early access (wiki features/early-access): features still rolling out reach
 // the organizations that turn this on first. The console gates one on
 // organizationById(S.organizationId)?.features, which /api/organizations fills.
@@ -29905,7 +30389,7 @@ async function hydrateOrganizationAutoApprove(organizationId) {
     const settings = await api(url);
     if (!box.isConnected) return;
     box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold. Off stops it at once.')}</span></div>`;
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once.')}</span></div>`;
     const input = box.querySelector('input');
     input.onchange = async () => {
       input.disabled = true;
@@ -31038,6 +31522,7 @@ function wireSettingsView(proj) {
   wireVaultCards(proj.organizationId, { projectId: proj.id });
   hydrateProjectConnections(proj);
   hydrateConversationSharing('project', proj.id);
+  hydratePublicAccess('project', proj.id);
   hydrateAvatarAvailability('project', proj.id);
   hydrateProjectSecrets(proj);
   hydrateProjectData(proj);
@@ -32586,7 +33071,7 @@ function decidedByHtml(request) {
   // Linked only when the console knows its project (it may be another project's).
   const task = maker.taskId && taskRecord(maker.taskId);
   const who = task ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(maker.label)}</a>` : esc(maker.label);
-  return `<span class="task-sub">by ${who}</span>`;
+  return `<span class="task-sub">by ${who}${approvalPillSlot(maker.by)}</span>`;
 }
 
 // An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
@@ -32614,7 +33099,7 @@ function avatarDecisionHtml(decision, options) {
   const text = `<span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}${decision.scope ? `<span class="avatar-decision-scope"> · ${esc(decision.scope)}</span>` : ''}`;
   const body = linked ? `<a class="avatar-decision-link" data-spa href="${esc(href)}" title="${esc(tip)}">${text}</a>`
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
-  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
+  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.taskId ? approvalPillSlot(`avatar:${decision.taskId}`) : ''}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
 // Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
@@ -32793,7 +33278,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       ${subTaskAskLine(request)}
       <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
-        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
+        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : `${esc(selector)}${approvalPillSlot(selector)}`;
       }).join(', ')}. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
@@ -32863,7 +33348,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
-        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
+        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : `${esc(selector)}${approvalPillSlot(selector)}`;
       }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
@@ -32901,8 +33386,8 @@ function repositoryAccessRequestRows(requests, { historyLimit = 20 } = {}) {
   </div>`;
   }).join('');
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent GitHub access decisions</div>${recent.map((request) =>
-    `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}">${esc(request.status)}</span>
-      <span class="mono">${esc(request.login)} → ${esc(request.slug)}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' || request.status === 'revoked' ? '' : 'done'}">${esc(request.status)}</span>
+      <span class="mono">${esc(request.login)} → ${esc(request.slug)}</span> ${authorizerRouteHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -36090,7 +36575,7 @@ function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
@@ -36686,7 +37171,7 @@ async function hydratePersonalAvatars() {
     <span class="setting-label">${esc(org.name)}</span>
     <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
+    </select>${org.avatarId ? approvalPillSlot(`avatar:${org.avatarId}`, { organizationId: org.organizationId }) : ''}` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
   </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
@@ -36701,7 +37186,7 @@ async function hydratePersonalAvatars() {
 // "Approve all I hold" (wiki features/task-authorizer): per organization, only you
 // set it, from your own session; it asks once before it turns on. Off in an
 // organization that disallows it. What it approved is listed, each with Revoke.
-const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
+const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
 async function hydrateAutoApprove() {
   const box = $('#profile-personal .personal-auto-approve');
   if (!box) return;
@@ -36714,7 +37199,7 @@ async function hydrateAutoApprove() {
     const off = !org.allowed;
     return `<div class="setting-row">
       <span class="setting-label">${esc(org.name)}</span>
-      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}</span>
+      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}${approvalPillSlot(`user:${S.user?.id}`, { organizationId: org.organizationId, add: true })}</span>
     </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
@@ -36723,7 +37208,7 @@ async function hydrateAutoApprove() {
   }).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
     const enabled = input.checked;
-    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
+    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant, including GitHub access to repositories you’re an admin of? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
     input.disabled = true;
     try {
       await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });
@@ -39592,6 +40077,7 @@ function organizationView() {
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+    <div class="card"><div class="setting-rows" id="organization-public-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
     <div class="card"><div class="section-h">Git &amp; GitHub ${conceptTip('repository')}</div><div id="org-github">Loading…</div></div>
@@ -39717,6 +40203,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     wireSettingsNavigation();
     hydrateSettingsAccess({ organizationId });
     hydrateConversationSharing('organization', organizationId);
+    hydratePublicAccess('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
     hydrateOrganizationAutoApprove(organizationId);
@@ -39796,7 +40283,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${approvalPillSlot(`user:${m.userId}`, { add: true })}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -41394,7 +41881,7 @@ function renderPublicShell(current, content) {
   document.body.classList.remove('landing-active');
   installPublicLinks();
   const link = (href, label) => `<a href="${href}" data-public${href === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
-  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${siteNameMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
+  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${wordmarkMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
     <div class="docs-layout"><nav class="docs-nav" aria-label="Documentation">
       ${['Docs', 'Guides'].map((group) => `<div class="docs-nav-group"><span>${group}</span>${sitePages().filter((page) => page.group === group).map((page) => link(page.path, page.label)).join('')}</div>`).join('')}
       <div class="docs-nav-group">${link('/compare', 'Compare')}${current.startsWith('/compare') ? `<div class="docs-nav-sub">${sitePages()
@@ -41677,7 +42164,7 @@ function renderLanding() {
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
-      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${site}</span></a>
+      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${wordmarkMarkup()}</span></a>
       <nav class="landing-nav-actions" aria-label="Site">
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
@@ -41688,6 +42175,7 @@ function renderLanding() {
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
+            <a href="/login" class="landing-menu-sign-in">Sign in</a>
             <a href="/docs" data-public>Docs</a>
             <a href="/pricing" data-public>Pricing</a>
             <a href="/download" data-public>Download</a>
@@ -41764,7 +42252,7 @@ function renderLanding() {
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${wordmarkMarkup()}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);
@@ -41823,7 +42311,7 @@ function renderAuth(intent) {
     + (S.sso ? `<button class="btn" id="sso-btn" type="button"${S.sso.unavailable ? ' disabled title="Company sign-in is temporarily unavailable. Try again in a few minutes."' : ''}>Continue with company SSO</button>` : '');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card auth-card">
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
     ${S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
     ${social ? `<div class="auth-social">${social}</div><div class="auth-err" id="social-err" role="alert">${S.signInError ? esc(S.signInError) : ''}</div><div class="auth-or"><span>or</span></div>` : ''}
@@ -42740,11 +43228,11 @@ function grantClientChip(client) {
 function grantFrame(inner) {
   document.body.classList.remove('landing-active');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card grant-card">
-    <div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>${inner}</div></div>`;
+    <div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>${inner}</div></div>`;
 }
 
 function grantDone(title, text) {
-  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>
+  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <h1 class="grant-title">${esc(title)}</h1><p class="task-sub">${esc(text)}</p><a class="btn" href="/">Open ${siteNameMarkup()}</a>`;
 }
 

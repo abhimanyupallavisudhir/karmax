@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -94,6 +95,38 @@ describe('hosted/local Git handoff', () => {
     expect(plan.pushScript).toContain(`git -C 'app' push origin '${branch}'`);
     expect(JSON.stringify(plan)).not.toMatch(/token|private.key|credential/i);
     (await store.close());
+  });
+
+  it.each(['main', 'master'])('its scripts clone and update a repository with no commits yet (HEAD %s) as an empty checkout', async (head) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-handoff-empty-'));
+    const store = (await Store.create(':memory:'));
+    try {
+      const organization = (await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' }));
+      const project = (await store.createProject('Empty', { worldProvider: 'e2b' }, organization.id));
+      await gitOrThrow(dir, ['init', '--bare', '-q', '-b', head, path.join(dir, 'github', 'acme', 'code.git')]);
+      const seed = path.join(dir, 'seed');
+      await gitOrThrow(dir, ['init', '-q', '-b', 'main', seed]);
+      await gitOrThrow(seed, ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-q', '--allow-empty', '-m', 'first']);
+      await gitOrThrow(dir, ['clone', '-q', '--bare', seed, path.join(dir, 'github', 'acme', 'app.git')]);
+      for (const [name, defaultBranch] of [['code', head], ['app', 'main']] as const) {
+        const repository = (await store.upsertRepository({ organizationId: organization.id, provider: 'github', providerId: name,
+          owner: 'acme', name, sshUrl: `git@github.com:acme/${name}.git`, defaultBranch, private: true }));
+        (await store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id }));
+      }
+      const plan = (await new WorldHandoffService(store, new WorldRegistry(), {} as any).projectCheckout(project.id));
+      fs.writeFileSync(path.join(dir, 'gitconfig'), `[url "file://${dir}/github/"]\n\tinsteadOf = git@github.com:\n`);
+      const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(dir, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+      const run = (script: string) => execFileSync('bash', ['-c', script], { cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      run(plan.cloneScript);
+      const code = path.join(dir, plan.workspace, 'code');
+      expect(fs.readdirSync(code)).toEqual(['.git']);
+      expect((await gitOrThrow(code, ['symbolic-ref', 'HEAD'])).trim()).toBe(`refs/heads/${head}`);
+      expect((await gitOrThrow(path.join(dir, plan.workspace, 'app'), ['log', '--format=%s'])).trim()).toBe('first');
+      run(plan.updateScript);
+    } finally {
+      (await store.close());
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('produces a default-branch checkout plan for a hosted project', async () => {

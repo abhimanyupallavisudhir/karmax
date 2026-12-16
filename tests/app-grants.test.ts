@@ -36,7 +36,8 @@ describe('app grants', () => {
     // The whole family is gone: the live access and refresh tokens too.
     expect(await grants.authenticate(second.accessToken)).toBeUndefined();
     expect(await grants.authenticate(first.accessToken)).toBeUndefined();
-    await expect(grants.refresh(second.refreshToken, 'tavya-cli')).rejects.toThrow(/invalid/i);
+    // Its client is told why (a relay says it when it stops), never just "invalid".
+    await expect(grants.refresh(second.refreshToken, 'tavya-cli')).rejects.toThrow('This sign-in was revoked or signed out elsewhere');
     expect(await grants.list('u1')).toEqual([]);
   });
 
@@ -74,8 +75,28 @@ describe('app grants', () => {
     expect(await grants.authenticate(accessToken)).toBeUndefined();
     const next = await grants.refresh(refreshToken, 'tavya-cli');
     vi.setSystemTime(Date.now() + GRANT_IDLE_TTL_MS + 1);
-    await expect(grants.refresh(next.refreshToken, 'tavya-cli')).rejects.toThrow(/invalid/i);
+    await expect(grants.refresh(next.refreshToken, 'tavya-cli')).rejects.toThrow('This sign-in expired');
     expect(await grants.list('u1')).toEqual([]);
+  });
+
+  it('a connection held open on a grant (a browsing relay) is a use: it stays live past its access token and slides, until revoked or the account closes', async () => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ['Date'] });
+    const grant = await cli();
+    const { refreshToken } = await grants.issue(grant);
+    // Three hours on: no access token of it is fresh, but the grant is, and the relay's use is noted.
+    vi.setSystemTime(1_000_000 + 3 * ACCESS_TOKEN_TTL_MS);
+    expect(await grants.inUse(grant.id, 'u1')).toBe(true);
+    expect((await grants.get(grant.id))?.expiresAt).toBe(Date.now() + GRANT_IDLE_TTL_MS);
+    expect(await grants.inUse(grant.id, 'someone-else')).toBe(false);
+    await store.kvSet('account-closed:u1', '1');
+    expect(await grants.inUse(grant.id, 'u1')).toBe(false);
+    await expect(grants.refresh(refreshToken, 'tavya-cli')).rejects.toThrow('The tavya account was closed');
+    await store.kvDelete('account-closed:u1');
+    await grants.revoke(grant.id);
+    expect(await grants.inUse(grant.id, 'u1')).toBe(false);
+    // A store that cannot answer is not an answer: it throws, and the relay is kept.
+    const failing = new AppGrants({ ...store, kvGet: async () => { throw new Error('connection terminated'); } } as any);
+    await expect(failing.inUse(grant.id, 'u1')).rejects.toThrow('connection terminated');
   });
 
   it('gives personal tokens a fixed expiry that use does not extend', async () => {
@@ -168,8 +189,11 @@ const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
       const [, , second] = await Promise.all([pgGrants.authenticate(first.accessToken), pgGrants.authenticate(first.accessToken),
         pgGrants.refresh(first.refreshToken, 'tavya-cli')]);
       expect(await pgGrants.authenticate(second.accessToken)).toBeDefined();
+      // A relay's re-check: live (and noted as a use) while the grant is.
+      expect(await pgGrants.inUse(grant.id, userId)).toBe(true);
       await expect(pgGrants.refresh(first.refreshToken, 'tavya-cli')).rejects.toThrow(/reuse/);
       expect(await pgGrants.authenticate(second.accessToken)).toBeUndefined();
+      expect(await pgGrants.inUse(grant.id, userId)).toBe(false);
       expect(await pgGrants.list(userId)).toEqual([]);
     } finally { await pg.close(); }
   });

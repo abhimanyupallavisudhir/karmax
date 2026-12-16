@@ -1,0 +1,71 @@
+/* Mockup styles for the selection menu and the screenshot card (design only). */
+.sel-menu {
+  position: absolute; z-index: 60; display: flex; gap: 2px; padding: 3px;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.08), 0 8px 24px -6px rgba(20,20,40,.22);
+}
+.sel-menu button {
+  display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--ink-2); cursor: pointer;
+}
+.sel-menu button:hover, .sel-menu button.hover { background: var(--tint); color: var(--ink); }
+.sel-menu button.done { color: var(--merged); }
+.sel-tip {
+  position: absolute; z-index: 61; padding: 4px 8px; border-radius: 6px; font: 500 12px/1.3 var(--font-ui);
+  background: var(--ink); color: var(--paper); white-space: nowrap;
+}
+/* After Screenshot: what was copied, and Download beside it. */
+.sel-shot { flex-direction: row; align-items: center; gap: 6px; padding: 5px; }
+.sel-shot .sel-thumb { position: relative; display: block; }
+.sel-shot .sel-thumb img { display: block; width: 168px; border-radius: 7px; border: 1px solid var(--line); }
+.sel-shot .sel-ok {
+  position: absolute; right: -5px; top: -5px; display: grid; place-items: center; width: 18px; height: 18px;
+  border-radius: 50%; background: var(--merged); color: var(--surface); box-shadow: 0 0 0 2px var(--surface);
+}
+.sel-shot .sel-actions { display: flex; flex-direction: column; gap: 2px; align-self: stretch; justify-content: flex-start; }
+
+/* ── The card ─────────────────────────────────────────────────────────── */
+.shot-frame {
+  display: inline-block; padding: 28px;
+  background:
+    radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 60%),
+    radial-gradient(120% 90% at 100% 100%, color-mix(in srgb, #c46bd9 18%, transparent), transparent 60%),
+    color-mix(in srgb, var(--accent) 8%, var(--paper));
+}
+.shot-card {
+  width: fit-content; min-width: 380px; max-width: 640px; box-sizing: border-box; padding: 22px 24px 14px; border-radius: 16px;
+  background: var(--surface); color: var(--ink); font-family: var(--font-ui);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent), 0 2px 4px rgba(20,20,50,.05), 0 18px 40px -12px rgba(30,30,80,.35);
+}
+.shot-card .msg-text { font-size: 15px; line-height: 1.6; }
+.shot-card .shot-part + .shot-part { margin-top: 16px; }
+.shot-card .shot-said { font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 4px; }
+.shot-card .shot-said time { font-weight: 450; color: var(--ink-3); margin-left: 6px; }
+.shot-card .msg-text.user { padding: 8px 12px; border-radius: 12px; background: var(--bubble); }
+.shot-foot {
+  display: flex; align-items: center; gap: 16px; margin-top: 18px; padding-top: 12px;
+  border-top: 1px solid var(--line); font-size: 12px; line-height: 1.4; color: var(--ink-3);
+}
+.shot-source { min-width: 0; flex: 1; display: grid; }
+.shot-source > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shot-source .shot-who { color: var(--ink-2); font-weight: 550; }
+.shot-brand { display: flex; align-items: center; gap: 7px; flex: none; color: var(--ink); }
+.shot-brand img { width: 20px; height: 20px; border-radius: 6px; }
+.shot-brand span { font-size: 15px; font-weight: 680; letter-spacing: -0.035em; font-variation-settings: "opsz" 32; }
+.shot-card .shot-path { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px; font: 500 12px/1.3 var(--font-mono); color: var(--ink-2); }
+.shot-card .files-code-mock { font: 12.5px/1.6 var(--font-mono); background: var(--tint); border-radius: 10px; padding: 10px 0; }
+.shot-card .files-code-mock div { display: flex; white-space: pre; }
+.shot-card .files-code-mock .ln { width: 40px; flex: none; text-align: right; padding-right: 14px; color: var(--ink-3); }
+
+/* A phone's own selection callout, drawn only to show where ours sits beside it. */
+.os-callout {
+  position: absolute; z-index: 70; display: flex; border-radius: 9px; overflow: hidden;
+  background: #2b2b2e; color: #fff; font: 500 14px/1 -apple-system, system-ui, sans-serif; box-shadow: 0 6px 20px rgba(0,0,0,.3);
+}
+.os-callout span { padding: 11px 13px; border-right: 1px solid rgba(255,255,255,.14); }
+.os-callout span:last-child { border-right: 0; }
+.os-caption { position: fixed; left: 12px; bottom: 12px; font: 500 12px var(--font-ui); color: var(--ink-3); }
+
+/* In the card a long line wraps instead of scrolling: an image cannot scroll. */
+.shot-card .md-code > code, .shot-card .md-scroll { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; mask-image: none; -webkit-mask-image: none; }
+.shot-card .files-code-mock div > span:last-child { white-space: pre-wrap; overflow-wrap: anywhere; }
