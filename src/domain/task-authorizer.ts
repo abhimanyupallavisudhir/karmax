@@ -91,8 +91,10 @@ export interface AuthorizerRoute {
 }
 
 /** The kinds of request "Approve all I hold" may approve. Spend, a person's
- *  own items, app connections and steps a person takes on GitHub never are. */
-export type AutoApprovableKind = 'permission' | 'authorization' | 'credential';
+ *  own items, app connections and installing the GitHub App never are; a
+ *  repository-access request only when the person administers that repository
+ *  on GitHub at that moment (src/integrations/repository-access.ts). */
+export type AutoApprovableKind = 'permission' | 'authorization' | 'credential' | 'repository-access';
 
 /** A person's opt-in, per organization (Profile → Personal). Only they set it, from their own session. */
 export const autoApproveKey = (userId: string, organizationId: string) => `auto-approve:${userId}:${organizationId}`;

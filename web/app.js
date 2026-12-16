@@ -29872,7 +29872,7 @@ async function hydrateOrganizationAutoApprove(organizationId) {
     const settings = await api(url);
     if (!box.isConnected) return;
     box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold. Off stops it at once.')}</span></div>`;
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once.')}</span></div>`;
     const input = box.querySelector('input');
     input.onchange = async () => {
       input.disabled = true;
@@ -32868,8 +32868,8 @@ function repositoryAccessRequestRows(requests, { historyLimit = 20 } = {}) {
   </div>`;
   }).join('');
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent GitHub access decisions</div>${recent.map((request) =>
-    `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}">${esc(request.status)}</span>
-      <span class="mono">${esc(request.login)} → ${esc(request.slug)}</span></div>`).join('')}</div>` : '';
+    `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' || request.status === 'revoked' ? '' : 'done'}">${esc(request.status)}</span>
+      <span class="mono">${esc(request.login)} → ${esc(request.slug)}</span> ${authorizerRouteHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -36668,7 +36668,7 @@ async function hydratePersonalAvatars() {
 // "Approve all I hold" (wiki features/task-authorizer): per organization, only you
 // set it, from your own session; it asks once before it turns on. Off in an
 // organization that disallows it. What it approved is listed, each with Revoke.
-const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
+const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
 async function hydrateAutoApprove() {
   const box = $('#profile-personal .personal-auto-approve');
   if (!box) return;
@@ -36690,7 +36690,7 @@ async function hydrateAutoApprove() {
   }).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
     const enabled = input.checked;
-    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
+    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant, including GitHub access to repositories you’re an admin of? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
     input.disabled = true;
     try {
       await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });

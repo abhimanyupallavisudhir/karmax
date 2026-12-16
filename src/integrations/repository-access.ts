@@ -1,6 +1,8 @@
 import type { Repository } from '../domain/types.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 import type { Store } from '../store/db.js';
 import type { GitHubAppService } from './github-app.js';
+import { autoApproverOf, noteAutoApproval, type AutoApprovalStore } from '../platform/task-authorizer.js';
 import { newId } from '../util/id.js';
 
 /**
@@ -13,6 +15,13 @@ import { newId } from '../util/id.js';
  * App, accepts the invitation as them and retries the task. A tavya role alone
  * never grants GitHub access: the approver must be an admin on GitHub, checked
  * again when they decide.
+ *
+ * A task's Authorizer who turned on "Approve all I hold" (wiki
+ * features/task-authorizer) approves a new request at once, when the task acts
+ * for them and GitHub says, at that moment, that they administer the
+ * repository: the same decision as their click, through the same check, and
+ * only that. Anything else — not an admin, no linked GitHub account, GitHub
+ * unreachable — leaves the request to people, as before. It never denies.
  */
 
 export interface RepositoryAccessRequest {
@@ -31,17 +40,22 @@ export interface RepositoryAccessRequest {
   /** The repository's GitHub admins among the organization's members. */
   approvers: Array<{ userId: string; login: string }>;
   recipients: string[];
-  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
+  /** `revoked`: an automatic approval taken back (POST /api/auto-approvals/:id/revoke). */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn' | 'revoked';
   /** Ignored: it notifies nobody, and stays decidable from the task's Approval requests. */
   dismissed?: { by: string; at: number };
-  resolution?: { action: 'approve' | 'deny'; by: string; at: number };
+  resolution?: { action: 'approve' | 'deny'; by: string; at: number;
+    /** GitHub's invitation when approving invited them rather than adding them (withdrawn by a revoke). */
+    invitationId?: number };
+  /** Approved at once under its Authorizer's "Approve all I hold" (`auto`), as the request's card shows it. */
+  authorizerRoute?: AuthorizerRoute;
   createdAt: number;
   /** Projected for display, never persisted. */
   task?: { id: string; num?: number; title: string; projectId: string };
 }
 
 type AccessApp = Pick<GitHubAppService, 'listUserAccounts' | 'repositoryCollaborators' | 'addRepositoryCollaborator'
-  | 'acceptRepositoryInvitation'>;
+  | 'acceptRepositoryInvitation'> & Partial<Pick<GitHubAppService, 'removeRepositoryCollaborator'>>;
 
 const prefix = (organizationId: string, taskId?: string) =>
   `repository-access:request:${organizationId}:${taskId === undefined ? '' : `${taskId}:`}`;
@@ -86,8 +100,8 @@ export async function tasksWithPendingRepositoryAccess(store: Pick<Store, 'kvEnt
 
 export class RepositoryAccessRequests {
   constructor(private deps: {
-    store: Pick<Store, 'transaction' | 'lock' | 'kvGet' | 'kvSet' | 'kvEntries' | 'appendEvent' | 'getTask' | 'getProject'
-      | 'getRepository' | 'listOrganizationMemberships'>;
+    store: Pick<Store, 'transaction' | 'lock' | 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'appendEvent' | 'getTask' | 'getProject'
+      | 'getRepository' | 'listOrganizationMemberships'> & AutoApprovalStore;
     githubApp: AccessApp;
     /** Run the task's failed stage again (its Retry). */
     retry?: (taskId: string) => Promise<unknown>;
@@ -140,8 +154,13 @@ export class RepositoryAccessRequests {
     const pending = (await this.requests(organizationId, { taskId: task.id, status: 'pending' }))
       .find((request) => request.repositoryId === input.repository.id && request.login.toLowerCase() === input.login.toLowerCase());
     if (pending) return pending;
-    const approvers = await this.approvers(input.repository, input.userId);
-    if (!approvers.length) return undefined;
+    // The repository's admins as GitHub lists them now; the person needing access is not asked about it.
+    const admins = await this.approvers(input.repository);
+    const approvers = admins.filter((approver) => approver.userId !== input.userId);
+    // Its Authorizer's "Approve all I hold", when it applies to this task now and they administer the repository.
+    const auto = await autoApproverOf(this.deps.store, task, organizationId).catch(() => undefined);
+    const autoApprover = auto && admins.some((admin) => admin.userId === auto.userId) ? auto : undefined;
+    if (!approvers.length && !autoApprover) return undefined;
     const request: RepositoryAccessRequest = {
       id: newId('repoaccess'), type: 'repository-access', organizationId, taskId: task.id, projectId: task.projectId,
       repositoryId: input.repository.id, slug: `${input.repository.owner}/${input.repository.name}`,
@@ -149,6 +168,16 @@ export class RepositoryAccessRequests {
       approvers, recipients: [...new Set(approvers.map((approver) => approver.userId))], status: 'pending', createdAt: Date.now(),
     };
     await this.deps.store.kvSet(keyOf(request), JSON.stringify(request));
+    if (autoApprover) {
+      // Quiet: nobody is told of a request approved at once.
+      const approved = await this.approveAutomatically(request, autoApprover);
+      if (approved) return approved;
+      // Nobody else to ask: exactly as without the opt-in, there is no request.
+      if (!approvers.length) {
+        await this.deps.store.kvDelete(keyOf(request));
+        return undefined;
+      }
+    }
     await this.record(task.id, 'repository-access.approval-requested', {
       requestId: request.id, slug: request.slug, login: request.login, recipients: request.recipients, urgency: 'high',
     });
@@ -178,6 +207,33 @@ export class RepositoryAccessRequests {
   /** An approver's decision. Approval gives access at once and retries the task. */
   async resolve(input: { organizationId: string; requestId: string; userId: string; action: 'approve' | 'deny' }):
   Promise<RepositoryAccessRequest & { retried: boolean }> {
+    return this.decide({ organizationId: input.organizationId, requestId: input.requestId, userId: input.userId, action: input.action });
+  }
+
+  /**
+   * Approve a new request at once as `approver.userId` under their "Approve all
+   * I hold": decided exactly as their click (`decide`), so GitHub is asked at
+   * that moment whether they administer the repository, and the request's own
+   * role is added, never more. Marked automatic on the request, audited under
+   * them and listed for them with a Revoke. Undefined when it did not approve
+   * (the request then goes to people as any request does).
+   */
+  private async approveAutomatically(request: RepositoryAccessRequest, approver: { userId: string; field: string[] }):
+  Promise<RepositoryAccessRequest | undefined> {
+    const at = Date.now();
+    const auto: AuthorizerRoute = { field: approver.field, asked: [`user:${approver.userId}`], auto: { userId: approver.userId, at } };
+    const approved = await this.decide({ organizationId: request.organizationId, requestId: request.id, userId: approver.userId,
+      action: 'approve' }, auto).catch(() => undefined);
+    if (!approved) return undefined;
+    await noteAutoApproval(this.deps.store, { kind: 'repository-access', requestId: request.id, taskId: request.taskId,
+      projectId: request.projectId, organizationId: request.organizationId, userId: approver.userId, at,
+      what: `GitHub write access to ${request.slug} for ${request.login}` });
+    const { retried: _retried, ...rest } = approved;
+    return rest;
+  }
+
+  private async decide(input: { organizationId: string; requestId: string; userId: string; action: 'approve' | 'deny' },
+    auto?: AuthorizerRoute): Promise<RepositoryAccessRequest & { retried: boolean }> {
     const found = (await this.requests(input.organizationId)).find((request) => request.id === input.requestId);
     if (!found) throw new AccessRequestError(404, `no GitHub access request ${input.requestId}`);
     // Decided already: that is the answer, before whether this caller could have.
@@ -191,17 +247,22 @@ export class RepositoryAccessRequests {
       const current = JSON.parse((await this.deps.store.kvGet(key)) ?? 'null') as RepositoryAccessRequest | null;
       if (!current || current.status !== 'pending') return undefined;
       const deciding = { ...current, status: input.action === 'approve' ? 'granted' : 'denied',
-        resolution: { action: input.action, by: input.userId, at: Date.now() } } as RepositoryAccessRequest;
+        resolution: { action: input.action, by: input.userId, at: Date.now() }, ...(auto ? { authorizerRoute: auto } : {}) } as RepositoryAccessRequest;
       await this.deps.store.kvSet(key, JSON.stringify(deciding));
       return { current, deciding };
     });
     if (!claimed) throw new AccessRequestError(409, `GitHub access request ${found.id} is already ${found.status}`);
-    const { current, deciding } = claimed;
+    const { current } = claimed;
+    let { deciding } = claimed;
     if (input.action === 'approve') {
       try {
         const repository = await this.deps.store.getRepository(current.repositoryId);
         if (!repository) throw new AccessRequestError(404, `repository ${current.slug} is no longer connected`);
         const added = await this.deps.githubApp.addRepositoryCollaborator(repository, current.login, current.role);
+        if (added.invitationId !== undefined) {
+          deciding = { ...deciding, resolution: { ...deciding.resolution!, invitationId: added.invitationId } };
+          await this.deps.store.kvSet(key, JSON.stringify(deciding));
+        }
         // Accepting as them makes access immediate; if GitHub refuses, the next
         // pull request accepts the pending invitation itself (openPr).
         if (added.invitationId !== undefined && current.accountId)
@@ -213,10 +274,45 @@ export class RepositoryAccessRequests {
     }
     await this.record(current.taskId, 'repository-access.approval-resolved', {
       requestId: current.id, action: input.action, by: input.userId, slug: current.slug, login: current.login,
+      ...(auto ? { auto: true } : {}),
     });
-    const retried = input.action === 'approve' && this.deps.retry
+    // Approved automatically, it is the opening pull request's own step that asked: it carries on, nothing failed to retry.
+    const retried = input.action === 'approve' && !auto && this.deps.retry
       ? await this.deps.retry(current.taskId).then(() => true, () => false) : false;
     return { ...deciding, retried };
+  }
+
+  /**
+   * Take back what an automatic approval gave (KarmaxApi.revokeAutoApproval):
+   * the collaborator it added leaves the repository, or its invitation is
+   * withdrawn, unless tavya gives them that access another way (a project's
+   * mirrored access, `stillGiven`) or someone changed their role since. The
+   * request becomes `revoked`; its card shows it.
+   */
+  async revokeAutomatic(input: { organizationId: string; requestId: string; by: string; at: number;
+    stillGiven?: (repositoryId: string, login: string) => Promise<boolean> }): Promise<RepositoryAccessRequest> {
+    const found = (await this.requests(input.organizationId)).find((request) => request.id === input.requestId);
+    if (!found) throw new AccessRequestError(404, `no GitHub access request ${input.requestId}`);
+    if (found.status !== 'granted' || !found.authorizerRoute?.auto) return found;
+    const repository = await this.deps.store.getRepository(found.repositoryId);
+    if (repository && this.deps.githubApp.removeRepositoryCollaborator && !(await input.stillGiven?.(repository.id, found.login))) {
+      const login = found.login.toLowerCase();
+      const role = (await this.deps.githubApp.repositoryCollaborators(repository))
+        .find((collaborator) => collaborator.login.toLowerCase() === login)?.role;
+      if (role === found.role) await this.deps.githubApp.removeRepositoryCollaborator(repository, found.login);
+      else if (!role && found.resolution?.invitationId !== undefined)
+        await this.deps.githubApp.removeRepositoryCollaborator(repository, found.login, found.resolution.invitationId).catch(() => undefined);
+    }
+    const key = keyOf(found);
+    return this.deps.store.transaction(async () => {
+      await this.deps.store.lock(`kv:${key}`);
+      const current = JSON.parse((await this.deps.store.kvGet(key)) ?? 'null') as RepositoryAccessRequest | null;
+      if (!current?.authorizerRoute?.auto) return found;
+      const next: RepositoryAccessRequest = { ...current, status: 'revoked',
+        authorizerRoute: { ...current.authorizerRoute, auto: { ...current.authorizerRoute.auto, revoked: { by: input.by, at: input.at } } } };
+      await this.deps.store.kvSet(key, JSON.stringify(next));
+      return next;
+    });
   }
 
   private async record(taskId: string, type: string, payload: Record<string, unknown>): Promise<void> {

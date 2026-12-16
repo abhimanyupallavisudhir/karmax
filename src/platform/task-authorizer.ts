@@ -13,6 +13,8 @@ import {
 import type { Store } from '../store/db.js';
 
 type AuthorizerStore = Pick<Store, 'getTask' | 'taskStart' | 'taskPersonUserId' | 'humanAudience' | 'kvGet' | 'kvSet' | 'kvEntries'>;
+/** What deciding whether "Approve all I hold" applies, and keeping what it approved, reads and writes. */
+export type AutoApprovalStore = AuthorizerStore & Pick<Store, 'appendAudit'>;
 
 const ENDED = ['done', 'cancelled', 'failed'];
 
@@ -104,6 +106,38 @@ export async function personAutoApproves(store: Pick<Store, 'kvGet'>, userId: st
 /** Whether a person's automatic approvals apply now: they opted in and the organization allows it. Read at every request. */
 export async function autoApprovesNow(store: Pick<Store, 'kvGet'>, userId: string, organizationId: string): Promise<boolean> {
   return (await personAutoApproves(store, userId, organizationId)) && (await organizationAllowsAutoApprove(store, organizationId));
+}
+
+/** Whether `userId`'s "Approve all I hold" still applies to `task` now: they opted in, the
+ *  organization allows it, and the task acts for them. Read at every request. */
+export async function autoApprovalApplies(store: Pick<Store, 'kvGet' | 'taskPersonUserId'>, task: TaskRecord, userId: string,
+  organizationId: string): Promise<boolean> {
+  return (await autoApprovesNow(store, userId, organizationId)) && (await store.taskPersonUserId(task.id)) === userId;
+}
+
+/**
+ * The person whose "Approve all I hold" may approve a request of `task` now,
+ * before whether they can grant it (the request kind's own rule decides that,
+ * at that moment): the person the task acts for, when its Authorizer field
+ * names them, they opted in and the organization allows it. Undefined for a
+ * task without the field (it routes as it always did) and for a task acting
+ * for someone else: nobody's opt-in is borrowed by naming them. The same rule
+ * as KarmaxApi.routeByAuthorizer's `auto`, for requests that route
+ * elsewhere (a repository's GitHub admins).
+ */
+export async function autoApproverOf(store: AuthorizerStore, task: TaskRecord, organizationId: string):
+Promise<{ userId: string; field: string[] } | undefined> {
+  const field = await taskAuthorizerField(store, task);
+  const person = field ? await store.taskPersonUserId(task.id) : undefined;
+  if (!field || !person || !(await authorizerNominees(store, task, field)).users.has(person)) return undefined;
+  return (await autoApprovalApplies(store, task, person, organizationId)) ? { userId: person, field } : undefined;
+}
+
+/** Keep an automatic approval: the person's list, and the audit log (`request.auto-approved`, under them). No notification. */
+export async function noteAutoApproval(store: Pick<Store, 'kvSet' | 'appendAudit'>, record: AutoApproval): Promise<void> {
+  await recordAutoApproval(store, record);
+  await store.appendAudit({ principalId: `user:${record.userId}`, action: 'request.auto-approved',
+    scopeKey: `project:${record.projectId}`, detail: { kind: record.kind, requestId: record.requestId, taskId: record.taskId } });
 }
 
 /** Keep one automatic approval for the person's list (Profile → Personal) and its Revoke. */

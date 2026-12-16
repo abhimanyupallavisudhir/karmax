@@ -202,7 +202,7 @@ import { conversationImportObjectKey } from '../store/conversation-imports.js';
 import { ensureProjectWikiRepositoryAsync, PROJECT_WIKI_BRANCH, setProjectWikiRemote } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, projectWikiRemoteReady } from '../wiki/project-wiki-remote.js';
 import { ProjectGithubAccess } from '../integrations/project-github-access.js';
-import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
+import { RepositoryAccessRequests, withdrawRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
@@ -1577,18 +1577,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         requestId: request.id, action: 'withdraw', reason: `${actor.login} can see ${slug} now` }));
   }
 
-  /** Ask the repository's GitHub admins to let `actor` see it; who was asked. */
-  async function requestRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<string[]> {
+  /** Ask the repository's GitHub admins to let `actor` see it: the request (`granted` when its
+   * Authorizer's "Approve all I hold" approved it at once), or undefined when nobody was asked. */
+  async function requestRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<RepositoryAccessRequest | undefined> {
     const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handle.id))?.projectId;
     const repository = await enrolledGithubRepository(projectId, slug);
-    if (!repository?.gitConnectionId || typeof deps.githubApp?.repositoryCollaborators !== 'function') return [];
-    const request = await new RepositoryAccessRequests({ store, githubApp: deps.githubApp })
+    if (!repository?.gitConnectionId || typeof deps.githubApp?.repositoryCollaborators !== 'function') return undefined;
+    return new RepositoryAccessRequests({ store, githubApp: deps.githubApp })
       .request({ taskId: handle.id, repository, userId: actor.userId, ...(actor.accountId ? { accountId: actor.accountId } : {}), login: actor.login })
       .catch((error) => {
         console.warn(`[karmax] could not ask for ${actor.login}'s access to ${slug}:`, error instanceof Error ? error.message : error);
         return undefined;
       });
-    return request?.approvers.map((approver) => approver.login) ?? [];
   }
 
   let repositoryAccess: ProjectGithubAccess | undefined;
@@ -7137,19 +7137,30 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           body: prBody(handle, details, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
             openedByApp.get(api)?.requestedBy),
         });
+        const hidden = (error: unknown) => error instanceof GithubApiError && error.status === 404 && !!api.actor;
+        // Invited, but never clicked GitHub's e-mail: accept as them, then once more.
+        const proposeAsActor = () => propose().catch(async (error) => {
+          if (hidden(error) && await acceptPendingInvitation(handle, api.actor!, slug)) return propose();
+          throw error;
+        });
         let opening: Awaited<ReturnType<typeof api.openOrUpdate>>;
         try {
-          opening = await propose().catch(async (error) => {
-            // Invited, but never clicked GitHub's e-mail: accept as them, then once more.
-            if (error instanceof GithubApiError && error.status === 404 && api.actor
-              && await acceptPendingInvitation(handle, api.actor, slug)) return propose();
-            throw error;
+          opening = await proposeAsActor().catch(async (error) => {
+            // GitHub answers a person who cannot see a private repository with 404.
+            if (!hidden(error)) throw error;
+            const actor = api.actor!;
+            const request = actor.invitationUrl ? undefined : await requestRepositoryAccess(handle, actor, slug);
+            if (request?.status !== 'granted')
+              throw repositoryAccessFailure(actor, slug, request?.approvers.map((approver) => approver.login) ?? []);
+            // Approved at once under its Authorizer's "Approve all I hold": once more, now that they can see it.
+            return proposeAsActor().catch((again) => {
+              if (!hidden(again)) throw again;
+              throw ApplicationFailure.create({ type: 'github-repository-access', nonRetryable: true,
+                message: `${actor.login} was given access to ${slug}, but GitHub doesn't show it to them yet. Retry in a minute.` });
+            });
           });
         } catch (error) {
-          // GitHub answers a person who cannot see a private repository with 404.
-          if (error instanceof GithubApiError && error.status === 404 && api.actor)
-            throw repositoryAccessFailure(api.actor, slug,
-              api.actor.invitationUrl ? [] : await requestRepositoryAccess(handle, api.actor, slug));
+          if (error instanceof ApplicationFailure) throw error;
           if (!refusedAsEmpty(error)) throw error;
           (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: `GitHub has no commits between ${base} and ${repo.branch}` }));
           continue;
