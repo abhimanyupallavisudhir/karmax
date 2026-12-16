@@ -6493,7 +6493,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -10072,10 +10072,10 @@ function seriesRow(t, where = '') {
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
-      <div class="task-right">
+      <div class="task-right">${S.publicView ? '' : `
         ${archived ? '' : `<button class="btn sm" data-runagain="${t.id}">Run again</button>`}
         ${archiveButtonHtml(t.id, archived, t.params?.triggerState === 'armed')}
-        <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
+        <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>`}
       </div>
       ${rowAskHtml(t)}
     </div>${runsHtml}`;
@@ -10152,10 +10152,10 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
-      <div class="task-right">
+      <div class="task-right">${S.publicView ? '' : `
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         ${archiveButtonHtml(t.id, false, true)}
-        <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
+        <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>`}
       </div>
       ${rowAskHtml(t)}
     </div>`;
@@ -10198,7 +10198,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   const ownAsk = !!why && !rowAsk(t)?.pullRequest;
   // Any task can be archived/un-archived — archiving only hides it from the list,
   // it never affects a running task's execution.
-  const archiveBtn = archiveButtonHtml(t.id, archived);
+  const archiveBtn = S.publicView ? '' : archiveButtonHtml(t.id, archived);
   // The lead is the most pressing of the row's statuses: an ask of a person
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
@@ -14079,6 +14079,41 @@ async function renderSeriesPage(rec) {
   });
 }
 
+// A task with no execution of its own (waiting for its trigger, or a series)
+// read publicly (wiki features/public-projects): its title, that it waits, its
+// schedule and its runs — what its public row carries, and nothing to change.
+async function renderPublicTriggerPage(rec) {
+  const series = isSeries(rec.params);
+  const runs = series ? await api(`/api/tasks/${encodeURIComponent(rec.id)}/runs`).catch(() => []) : [];
+  const main = $('#main');
+  if (!main || S.selected !== rec.id) return;
+  const schedule = triggerSummary(rec.params?.triggers);
+  main.innerHTML = `
+    <div class="task-page public-trigger-page">
+      <div class="tp-head">
+        <div class="row1">
+          <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back (Esc)" aria-label="Back">←</a>
+          ${rec.num != null ? `<span class="task-num">#${rec.num}</span>` : ''}
+          ${taskTitleHtml(rec.id, rec.title, false)}
+          ${series ? '<span class="chip">Repeatable</span>' : ''}
+        </div>
+        <div class="meta">
+          <span title="${esc(conceptText('armed'))}">${statusHtml('Waiting for trigger', 'waiting')}</span>
+          ${schedule ? `<span>${esc(schedule)}</span>` : ''}
+          ${series ? `<span>${runs.length} run${runs.length === 1 ? '' : 's'}</span>` : ''}
+        </div>
+      </div>
+      ${series ? `<div class="tp-body" id="tp-body" tabindex="-1"><div class="tp-content">
+        <div class="series-runs">
+          <h3 class="series-runs-h">Runs</h3>
+          ${runs.length ? runs.map(runPageRow).join('') : '<p class="task-sub" style="color:var(--ink-3);margin:2px 0">No runs yet.</p>'}
+        </div>
+      </div></div>` : ''}
+    </div>`;
+  $('#tp-back').addEventListener('click', plainClick(closeTask));
+  main.querySelectorAll('[data-runopen]').forEach((el) => wireTaskNav(el, () => el.dataset.runopen));
+}
+
 function runPageRow(r) {
   const v = r.lastView || {};
   return `<div class="run-row" data-runopen="${r.id}">${viewStatusHtml(v)}<span class="run-when">${new Date(r.createdAt).toLocaleString()}</span></div>`;
@@ -14774,6 +14809,10 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
   }
   markTaskAsksRead(taskId);
+  if (S.publicView && rec && !rec.lastView && taskUnstarted(rec.params)) {
+    await renderPublicTriggerPage(rec);
+    return;
+  }
   if (isSeries(rec?.params)) {
     await renderSeriesPage(rec);
     return;
@@ -14899,6 +14938,7 @@ async function refreshTask(reason = 'all') {
   // The series config page holds an editable form — don't live-refresh it (that
   // would clobber in-progress edits); it re-renders only on open / explicit save.
   if (isSeries(taskRecord(S.selected)?.params)) return;
+  if (S.publicView && taskUnstarted(taskRecord(S.selected)?.params)) return;
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
@@ -30652,8 +30692,10 @@ async function hydrateConversationSharing(scope, id) {
 
 // Public view-only projects (wiki features/public-projects): the organization
 // allows them in People & authorization, where each project is turned on too;
-// a project's own settings have the same switch. Every switch asks its PUT's
+// a project's own settings have the same switch. Under a public project's
+// switch, "Data too" also opens its data folders. Every switch asks its PUT's
 // own route (`canManage`) and is shown only when it works.
+const PUBLIC_DATA_TIP = 'Anyone can also open this project’s data folders (read-only).';
 
 async function hydratePublicAccess(scope, id) {
   const box = $(`#${scope}-public-access`);
@@ -30674,26 +30716,34 @@ async function hydratePublicAccess(scope, id) {
       box.innerHTML = `<div class="setting-row"><span class="setting-label">Public, read-only ${conceptTip('public-project', 'Turn on public projects in Organization settings → People & authorization.')}</span>
         <span class="setting-value">${toggle('id="project-public-toggle"', access.publicReadOnly, access.canManage === true, 'Public, read-only')}${access.publicReadOnly && !access.organizationAllows
           ? ` <a class="setting-note" data-spa href="${esc(globalRoute('organization', organization))}#settings-people" title="Its organization does not allow public projects yet">Off for the organization</a>` : ''}</span></div>`;
-      const input = box.querySelector('input');
+      if (access.publicReadOnly) box.insertAdjacentHTML('beforeend', `<div class="setting-row setting-sub"><span class="setting-label">Data too ${policyTip(PUBLIC_DATA_TIP)}</span>
+        <span class="setting-value">${toggle('id="project-public-data-toggle"', access.publicData, access.canManage === true, 'Data too')}</span></div>`);
+      const input = box.querySelector('#project-public-toggle');
       input.onchange = () => save(input, { publicReadOnly: input.checked }, input.checked ? 'Project is public' : 'Project is private');
+      const data = box.querySelector('#project-public-data-toggle');
+      if (data) data.onchange = () => save(data, { publicData: data.checked }, data.checked ? 'Data is public' : 'Data is private');
       return;
     }
     box.innerHTML = `<div class="setting-row"><span class="setting-label">Public projects ${conceptTip('public-project', 'Turn on each project below.')}</span>
       <span class="setting-value">${toggle('id="public-projects-toggle"', access.publicProjects, access.canManage === true, 'Public projects')}</span></div>
       ${access.publicProjects ? `${access.projects.map((project) => `<div class="setting-row setting-sub"><span class="setting-label">${esc(project.name)}</span>
-        <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>`).join('')}
+        <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>
+        ${project.publicReadOnly ? `<div class="setting-row setting-sub setting-sub-2"><span class="setting-label">Data too ${policyTip(PUBLIC_DATA_TIP)}</span>
+        <span class="setting-value">${toggle(`data-public-data="${esc(project.id)}"`, project.publicData, project.canManage === true, `${project.name}: data too`)}</span></div>` : ''}`).join('')}
       <div class="setting-row setting-sub"><span class="setting-label">Memory ${policyTip('Also shows this organization’s Memory on its public page.')}</span>
         <span class="setting-value">${toggle('id="public-wiki-toggle"', access.publicWiki, access.canManage === true, 'Public Memory')}</span></div>` : ''}`;
     const allow = box.querySelector('#public-projects-toggle');
     allow.onchange = () => save(allow, { publicProjects: allow.checked }, allow.checked ? 'Public projects allowed' : 'Public projects off');
     const wiki = box.querySelector('#public-wiki-toggle');
     if (wiki) wiki.onchange = () => save(wiki, { publicWiki: wiki.checked }, wiki.checked ? 'Memory is public' : 'Memory is private');
-    box.querySelectorAll('[data-public-project]').forEach((input) => {
+    box.querySelectorAll('[data-public-project], [data-public-data]').forEach((input) => {
+      const data = 'publicData' in input.dataset;
       input.onchange = async () => {
         input.disabled = true;
         try {
-          await api(`/api/projects/${encodeURIComponent(input.dataset.publicProject)}/public-access`, { method: 'PUT', body: JSON.stringify({ publicReadOnly: input.checked }) });
-          toast(input.checked ? 'Project is public' : 'Project is private');
+          await api(`/api/projects/${encodeURIComponent(input.dataset.publicProject || input.dataset.publicData)}/public-access`,
+            { method: 'PUT', body: JSON.stringify(data ? { publicData: input.checked } : { publicReadOnly: input.checked }) });
+          toast(data ? (input.checked ? 'Data is public' : 'Data is private') : input.checked ? 'Project is public' : 'Project is private');
         } catch (error) { input.checked = !input.checked; toast(error.message, true); }
         finally { hydratePublicAccess(scope, id); }
       };

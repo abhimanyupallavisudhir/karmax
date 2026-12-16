@@ -3,6 +3,12 @@
  * features/public-projects): projections built field by field from what is
  * stored, never a member's view with things taken out.
  *
+ * Tasks: every one but drafts (and those held for an approval, drafts too).
+ * One with no execution of its own — waiting for its trigger, or a repeatable
+ * series — shows only what its row needs: whether it repeats, that it waits,
+ * and its schedule triggers' timing; never its prompt, its other triggers
+ * (other tasks, events and their filters) or any other parameter.
+ *
  * Every read here first asks the permission engine `public-read` for the
  * public principal (src/platform/authz/rules/public.ts) and answers `undefined`
  * when it is refused — the routes turn that into the same 404 a resource that
@@ -11,7 +17,7 @@
  * saved Review artifacts, the default branches' files and the canonical wikis,
  * so anonymous traffic can never wake a sandbox or replay a history.
  */
-import { taskUnstarted } from '../domain/triggers.js';
+import { isSeries, normalizeTriggers, taskUnstarted, type ScheduleTrigger } from '../domain/triggers.js';
 import { parseQuery } from '../domain/query-language.js';
 import { evaluateQuery, pageOfResult, fieldCatalogue, type EvalResult } from '../domain/search.js';
 import { hiddenTaskFile } from '../domain/task-files.js';
@@ -29,8 +35,9 @@ export interface PublicProject { id: string; slug: string; name: string; organiz
 /** A field a public search may filter, sort or group by: only what a public row shows. */
 const PUBLIC_FIELDS = new Set(['title', 'num', 'workflow', 'status', 'stage', 'priority', 'tag', 'tag-type', 'tag-topic',
   'created', 'updated', 'conversation', 'is', 'parent']);
-/** Facets that read only public facts (`is:mine`, `is:asked`… read people). */
-const PUBLIC_FACETS = new Set(['open', 'done', 'archived', 'active', 'waiting', 'blocked', 'failed', 'cancelled', 'escalated', 'folded', 'subtask', 'parent', 'pr', 'tagged', 'untagged', 'prioritized']);
+/** Facets that read only public facts (`is:mine`, `is:asked`… read people; `is:triggered`, `is:blocked-on-deps` read triggers a row leaves out). */
+const PUBLIC_FACETS = new Set(['open', 'done', 'archived', 'active', 'waiting', 'blocked', 'failed', 'cancelled', 'escalated', 'folded', 'subtask', 'parent', 'pr', 'tagged', 'untagged', 'prioritized',
+  'armed', 'scheduled', 'recurring', 'series', 'run']);
 
 const EMAIL = /[^\s@]+@[^\s@]+/;
 /** A person as the public sees them: their display name, never an address. */
@@ -62,7 +69,7 @@ export class PublicView {
   constructor(private readonly deps: PublicViewDeps) {}
 
   /** Whether anyone may read it: the engine's `public-read`, for the public principal. */
-  async readable(scope: Scope, what?: 'organization-wiki'): Promise<boolean> {
+  async readable(scope: Scope, what?: 'organization-wiki' | 'project-data'): Promise<boolean> {
     return (await this.deps.engine.authorize(PUBLIC_PRINCIPAL, { kind: PUBLIC_READ, ...(what ? { what } : {}) }, scope)).allow;
   }
 
@@ -92,7 +99,7 @@ export class PublicView {
     return publicProject(project, project.organizationId ?? 'org_personal');
   }
 
-  /** Its started tasks, as list rows (the console's `GET /api/projects/:id/tasks`). */
+  /** Its tasks but drafts, as list rows (the console's `GET /api/projects/:id/tasks`). */
   async tasks(projectId: string, page: { limit?: number; offset?: number } = {}): Promise<{ tasks: TaskRecord[]; total: number } | undefined> {
     const rows = await this.rows(projectId, false);
     if (!rows) return undefined;
@@ -101,7 +108,7 @@ export class PublicView {
     return { tasks: rows.slice(offset, offset + limit), total: rows.length };
   }
 
-  /** A search of its started tasks: the query language, over public rows and public fields only. */
+  /** A search of its public tasks: the query language, over public rows and public fields only. */
   async search(projectId: string, query: string, page: { limit?: number; offset?: number } = {}): Promise<(EvalResult & { offset: number; limit: number }) | undefined> {
     const q = publicQuery(parseQuery(query));
     const needsConversation = q.filters?.some((clause) => clause.field === 'conversation') ?? false;
@@ -111,6 +118,13 @@ export class PublicView {
     const tags = await this.deps.store.listTagsAsync(projectId);
     const result = evaluateQuery(rows, q, { now: Date.now(), tags,
       projects: new Map([[project.id, { name: project.name, slug: slugify(project.name) }]]) });
+    // Each listed series' public runs, archived ones too: a list hides finished runs, so it cannot count them.
+    const listed = new Set(result.tasks.filter((task) => isSeries(task.params)).map((task) => task.id));
+    if (listed.size) {
+      const counts: Record<string, number> = {};
+      for (const task of rows) { const of = task.params?.runOf; if (typeof of === 'string' && listed.has(of)) counts[of] = (counts[of] ?? 0) + 1; }
+      result.runCounts = Object.fromEntries([...listed].map((id) => [id, counts[id] ?? 0]));
+    }
     const paged = pageOfResult(result, page);
     // Conversation text is only matched: rows never carry it.
     const strip = (task: TaskRecord): TaskRecord => needsConversation && task.lastView
@@ -130,27 +144,58 @@ export class PublicView {
 
   private async rows(projectId: string, includeConversation: boolean): Promise<TaskRecord[] | undefined> {
     if (!(await this.readable({ projectId }))) return undefined;
-    const started: TaskRecord[] = [];
+    const shown: TaskRecord[] = [];
     for await (const page of this.deps.store.taskReadPages(projectId, { includeArchived: true, includeConversation }))
-      for (const task of page) if (!taskUnstarted(task.params)) started.push(task);
-    // A parent is named only when it is a public task too: one of these.
-    const shown = new Set(started.map((task) => task.id));
-    return started.map((task) => this.row(task, includeConversation, !!task.parentTaskId && shown.has(task.parentTaskId)));
+      for (const task of page) if (publicTask(task)) shown.push(task);
+    // A parent is named only when it is a public task too, and a series only while it is live: one of these.
+    const ids = new Set(shown.map((task) => task.id));
+    const series = new Set(shown.filter((task) => isSeries(task.params)).map((task) => task.id));
+    return shown.map((task) => this.row(task, includeConversation, { parent: !!task.parentTaskId && ids.has(task.parentTaskId),
+      series: typeof task.params?.runOf === 'string' && series.has(task.params.runOf) }));
   }
 
-  /** A list row: what a row shows, nothing of who made it, its parameters or its notes. */
-  private row(task: TaskRecord, includeConversation: boolean, parentPublic: boolean): TaskRecord {
+  /** A list row: what a row shows, nothing of who made it, its parameters or its notes. One not started
+   * (waiting for its trigger, a series) also says whether it repeats, that it waits, and its schedule. */
+  private row(task: TaskRecord, includeConversation: boolean, shown: { parent: boolean; series: boolean }): TaskRecord {
     const view = task.lastView;
+    const unstarted = taskUnstarted(task.params);
+    const triggerState = task.params?.triggerState;
     return {
       id: task.id, ...(task.num != null ? { num: task.num } : {}), projectId: task.projectId, listId: task.listId, title: task.title,
       workflow: task.workflow, workflowVersion: task.workflowVersion, createdAt: task.createdAt, order: task.order,
       ...(task.statusChangedAt ? { statusChangedAt: task.statusChangedAt } : {}),
-      ...(parentPublic ? { parentTaskId: task.parentTaskId } : {}),
+      ...(shown.parent ? { parentTaskId: task.parentTaskId } : {}),
       ...(task.tags?.length ? { tags: task.tags } : {}),
       params: { ...(typeof task.params?.priority === 'number' ? { priority: task.params.priority } : {}),
-        ...(task.params?.archived ? { archived: true } : {}) },
+        ...(task.params?.archived ? { archived: true } : {}),
+        ...(shown.series ? { runOf: task.params!.runOf } : {}),
+        ...(unstarted ? { ...(task.params?.repeatable ? { repeatable: true } : {}),
+          ...(triggerState === 'armed' || triggerState === 'fired' ? { triggerState } : {}),
+          triggers: normalizeTriggers(task.params).flatMap(publicTrigger) } : {}) },
       ...(view ? { lastView: listView(view, includeConversation) } : {}),
     } as TaskRecord;
+  }
+
+  /** A public series' public runs, as list rows (the console's `GET /api/tasks/:id/runs`). */
+  async runs(taskId: string): Promise<TaskRecord[] | undefined> {
+    if (!(await this.readable({ taskId }))) return undefined;
+    const series = await this.deps.store.taskMetadataAsync(taskId);
+    if (!series) return undefined;
+    const live = isSeries(series.params);
+    const rows: TaskRecord[] = [];
+    for (const run of await this.deps.store.runsOf(taskId)) {
+      if (!publicTask(run) || run.projectId !== series.projectId) continue;
+      const parent = !!run.parentTaskId && await this.readable({ taskId: run.parentTaskId });
+      rows.push(this.row(run, false, { parent, series: live }));
+    }
+    return rows;
+  }
+
+  /** A task's number, for its address. */
+  async address(taskId: string): Promise<{ id: string; num?: number } | undefined> {
+    if (!(await this.readable({ taskId }))) return undefined;
+    const task = await this.deps.store.taskMetadataAsync(taskId);
+    return task ? { id: task.id, ...(task.num != null ? { num: task.num } : {}) } : undefined;
   }
 
   async taskByNum(projectId: string, num: number): Promise<{ id: string; num: number; projectId: string } | undefined> {
@@ -164,14 +209,16 @@ export class PublicView {
    * name only), its Status card's Answers, Info and work (never Needs you or a
    * request), its changed files and diff, and its Review's `open` attachments
    * by their saved copies (never a `run` command). Every message, whole: the
-   * route windows it as the console asks.
+   * route windows it as the console asks. `null`: public, but with no
+   * execution of its own yet (waiting for its trigger, a series), as members read it.
    */
-  async task(taskId: string): Promise<TaskView | undefined> {
+  async task(taskId: string): Promise<TaskView | null | undefined> {
     const { store } = this.deps;
     if (!(await this.readable({ taskId }))) return undefined;
     const task = await store.taskMetadataAsync(taskId);
+    if (!task) return undefined;
     const view = await store.taskSnapshotAsync(taskId);
-    if (!task || !view) return undefined;
+    if (!view) return null;
     const hidden = await this.hidden(task.projectId);
     const creator = task.createdBy?.kind === 'user' ? publicName(await store.userDisplayName(task.createdBy.userId)) : 'Person';
     const labels = new Map<string, string>();
@@ -250,6 +297,18 @@ export class PublicView {
     if (!saved || saved.taskId !== taskId || (saved.expiresAt != null && saved.expiresAt <= Date.now())) return undefined;
     return saved;
   }
+}
+
+/** Whether anyone may see the task in a public project: anything but a draft (`public-read` agrees). */
+function publicTask(task: TaskRecord): boolean {
+  return !task.params?.draft;
+}
+
+/** A trigger as anyone reads it: a schedule's timing only; one on other tasks or events is left out. */
+function publicTrigger(trigger: ReturnType<typeof normalizeTriggers>[number]): Array<Pick<ScheduleTrigger, 'kind' | 'cron' | 'at'>> {
+  if (trigger.kind !== 'schedule') return [];
+  return [{ kind: 'schedule', ...(typeof trigger.cron === 'string' ? { cron: trigger.cron } : {}),
+    ...(typeof trigger.at === 'number' ? { at: trigger.at } : {}) }];
 }
 
 function publicProject(project: Project, organizationId: string): PublicProject {

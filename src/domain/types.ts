@@ -759,6 +759,10 @@ export interface Project {
   /** Anyone may browse it, read-only, while its organization allows public
    * projects (wiki features/public-projects); never the co-ordinator project. */
   publicReadOnly?: true;
+  /** "Data too": its data folders are public as well (read-only, their current
+   * version), while the project itself is public. Members need
+   * `project:settings:read` for data, so it is an opt-in of its own. */
+  publicData?: true;
 }
 
 export interface ProjectConfig {
