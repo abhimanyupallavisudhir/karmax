@@ -5734,7 +5734,7 @@ export class Store {
   async listArmedTasks(): Promise<TaskRecord[]> {
     return ((await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
       executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId,
-      createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
+      createdBy, createdVia, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
       notes, lastView FROM tasks
       WHERE json_extract(params, '$.triggerState') = 'armed' ORDER BY createdAt`).all()) as any[])
       .map(rowToTask);

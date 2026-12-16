@@ -67,11 +67,17 @@ function installedSeries(task: TaskRecord): string | undefined {
 /**
  * Every boot, idempotent: each automation series tavya installed for nobody gets
  * its sponsor, and one whose sponsor has left the organization gets another, by
- * the same rule. A series whose sponsor is a member is left alone. The first
- * complete pass is the back-fill: its report is kept at SPONSOR_BACKFILL_KEY;
- * any later pass that changed something, at SPONSOR_REFRESH_KEY. A failure is
- * retried at the next boot. Runs are not touched: a finished run is history,
- * and landing never acts as a creator who left.
+ * the same rule. A series whose sponsor is a member is left alone.
+ *
+ * The first complete pass is the back-fill: it reads every task that names the
+ * repair template (a full scan of `tasks`, runs included, so every series made
+ * before sponsors is found, armed or not), and its report is kept at
+ * SPONSOR_BACKFILL_KEY. Later boots read only the armed tasks (as
+ * `ensureRecoveryTask` does): a disarmed series whose sponsor left can wait,
+ * since landing never acts as a creator who left and re-arming it is a
+ * person's act. A later pass that changed something keeps its report at
+ * SPONSOR_REFRESH_KEY. A failure is retried at the next boot. Runs are not
+ * touched: a finished run is history.
  */
 export async function sponsorAutomations(store: Store): Promise<SponsorReport> {
   const backfill = !(await store.kvGet(SPONSOR_BACKFILL_KEY));
@@ -82,7 +88,8 @@ export async function sponsorAutomations(store: Store): Promise<SponsorReport> {
       members.set(organizationId, new Set((await store.listOrganizationMemberships(organizationId)).map((membership) => membership.userId)));
     return members.get(organizationId)!;
   };
-  for (const task of await store.tasksWhoseParamsMention(REPAIR_TEMPLATE_ID)) {
+  const candidates = backfill ? await store.tasksWhoseParamsMention(REPAIR_TEMPLATE_ID) : await store.listArmedTasks();
+  for (const task of candidates) {
     try {
       const installer = installedSeries(task);
       if (!installer) continue;

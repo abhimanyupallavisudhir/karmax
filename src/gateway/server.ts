@@ -7335,8 +7335,9 @@ export class Gateway {
         }
         if (method === 'POST') {
           // Who a task is for is whoever creates it: its pull requests merge as
-          // them, so no caller may name someone else (only tavya's own installs do).
-          const { createdBy: _createdBy, ...b } = await this.body(req);
+          // them, so no request names someone else (createTask takes it only as
+          // a platform-internal argument).
+          const b = await this.body(req);
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
           const task = await api.createTask(token, { projectId, ...b }, receivedAt);

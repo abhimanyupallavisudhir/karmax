@@ -87,7 +87,7 @@ export class GithubEvents {
       // installed it; its authority stays the one above, none of theirs.
       const sponsor = await automationSponsor(this.deps.store, projectId, options.causedBy);
       const task = await this.deps.api.createTask(token, { projectId, title: repair.title, prompt: repair.prompt,
-        params: { ...repair.params, template: REPAIR_TEMPLATE_ID }, ...(sponsor ? { createdBy: { kind: 'user', userId: sponsor } } : {}) });
+        params: { ...repair.params, template: REPAIR_TEMPLATE_ID } }, undefined, sponsor ? { createdBy: { kind: 'user', userId: sponsor } } : {});
       await this.deps.store.kvSet(key, task.id);
     } catch (error) {
       await this.deps.store.kvDelete(key);

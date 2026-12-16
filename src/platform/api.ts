@@ -2539,8 +2539,6 @@ export class KarmaxApi {
       draft?: boolean;
       /** Job-shaped permission profile for every agent spawned by this workflow. */
       authorizationProfile?: string;
-      /** Who the task is for, when it is made on their behalf (a follow-up trigger's fork keeps its source's). */
-      createdBy?: PrincipalRef;
       /** Canonical level plus its project-list / organization / global scope. */
       authorization?: AuthorizationSelection;
       /** Act with the creator's own level and scope (their membership), not the
@@ -2597,6 +2595,10 @@ export class KarmaxApi {
     /** Platform-internal: the role an Authorizer called in from a route plays
      * (callAvatar). Never taken from a request. */
     internal: { avatarRole?: AvatarRole; person?: string;
+      /** Who the task is for when the platform makes it on their behalf: an automation's
+       * sponsor, a CEO draft's person, a trigger's continuation of its source. Its pull
+       * requests merge as them, so it is never taken from a request. */
+      createdBy?: PrincipalRef;
       /** A copy's source (continueTask): its max price and who set it, kept by the copy. */
       maxPriceFrom?: { price?: number; setter?: MaxPriceSetter } } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
@@ -2767,7 +2769,7 @@ export class KarmaxApi {
     // A task an agent creates is reviewed by that agent — itself while it
     // works, a fork of it after (ConfirmLayer.live) — unless it names its own
     // Review route: the project's Task defaults are written for people's tasks.
-    if (!args.createdBy && !Object.hasOwn(taskOverrides, 'confirm') && manifest.params.some((field) => field.name === 'confirm')) {
+    if (!internal.createdBy && !Object.hasOwn(taskOverrides, 'confirm') && manifest.params.some((field) => field.name === 'confirm')) {
       const review = await this.creatorReview(caller);
       // In another project too (an organization's CEO making a task in one of
       // its projects): its Reviewer is given that project (`withForkReach`),
@@ -2817,7 +2819,7 @@ export class KarmaxApi {
     const { title } = naming;
     if (naming.triggers) taskOverrides.triggers = naming.triggers as unknown as ValueMap[string];
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
-    const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
+    const createdBy = internal.createdBy ?? (await this.taskCreator(caller, project.id));
     const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
     const calledFor = this.calledFor(principal, (await this.humanBehind(caller)));
     const createdVia = await this.creationCredential(caller);
@@ -12372,9 +12374,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       credentialGrants: previous.credentialGrants,
       credentialPolicies: previous.credentialPolicies,
       permissionGrants: previous.permissionGrants,
-      ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}),
     }, undefined, { maxPriceFrom: { price: inheritedComputer(source.params)?.maxPriceMicrosPerHour,
-      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined } });
+      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
+      ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}) });
     if (holdsKeys) (await this.deps.store.moveKeyedRuns(taskId, continued.id));
     return continued;
   }

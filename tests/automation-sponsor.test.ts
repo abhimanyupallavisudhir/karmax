@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,10 +58,10 @@ async function platform(store: Store) {
 }
 
 /** The series as tavya installed it before sponsors: for nobody, made with the installer's authority. */
-async function oldSeries(store: Store, projectId: string, withVia: boolean) {
+async function oldSeries(store: Store, projectId: string, withVia: boolean, armed = true) {
   const repair = STORE_TASKS.find((entry) => entry.id === REPAIR_TEMPLATE_ID)!.task;
   return store.createTask({ projectId, title: repair.title, workflow: 'software-dev', workflowVersion: '1.30.0',
-    params: { ...repair.params, prompt: repair.prompt, template: REPAIR_TEMPLATE_ID, triggerState: 'armed',
+    params: { ...repair.params, prompt: repair.prompt, template: REPAIR_TEMPLATE_ID, ...(armed ? { triggerState: 'armed' } : { draft: true }),
       _authorization: { level: 'developer', scope: 'projects', principal: RECOVERY, projectIds: [projectId], capabilities: ['task:read'] } },
     ...(withVia ? { createdVia: { kind: 'system', principal: RECOVERY } } : {}) });
 }
@@ -101,6 +101,19 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     expect(await store.subscribersFor(series.id)).toEqual([]);
     expect(await store.taskSponsoredBy(series)).toBe(RECOVERY);
     expect(await store.taskCreatorUserId(series.id)).toBe('bo');
+  });
+
+  it('takes whom a task is for only from the platform, never from a caller\'s arguments', async () => {
+    const store = await open();
+    const { organization, site } = await people(store);
+    const { api, authorization, tokens } = await platform(store);
+    await authorization.grant('system:test', { principalId: 'user:bo', scopeKey: `project:${site.id}`, profileId: 'developer' });
+    const bo = (await tokens.mintPrincipal('user:bo', await authorization.capabilities('user:bo', site.id, organization.id),
+      site.id, undefined, organization.id)).token;
+    // As the HTTP route and MCP pass a request through: an extra createdBy naming the owner.
+    const task = await api.createTask(bo, { projectId: site.id, title: 'Mine', prompt: 'x', draft: true,
+      createdBy: { kind: 'user', userId: 'olga' } } as never);
+    expect((await store.getTask(task.id))!.createdBy).toEqual({ kind: 'user', userId: 'bo' });
   });
 
   it('keeps routine runs out of the sponsor\'s inbox (no For me, no ring) and asks them when it needs them', async () => {
@@ -148,6 +161,8 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     const { organization, site, bare } = await people(store);
     const recent = await oldSeries(store, site.id, true);
     const older = await oldSeries(store, bare.id, false);
+    // Turned off by its project: the back-fill still finds it (a full scan, once).
+    const off = await oldSeries(store, site.id, true, false);
     // What it must leave alone: a series a person installed, and the runs (history).
     const personal = await store.createTask({ projectId: site.id, title: 'Repair failed deploys', workflow: 'software-dev', workflowVersion: '1.30.0',
       params: { prompt: 'x', template: REPAIR_TEMPLATE_ID, triggers: [{ kind: 'event', type: 'github.workflow.failed', recurring: true }] },
@@ -159,8 +174,9 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     expect(first.backfilled).toEqual(expect.arrayContaining([
       { taskId: recent.id, projectId: site.id, to: 'pia', as: 'project owner' },
       { taskId: older.id, projectId: bare.id, to: 'olga', as: 'organization owner' },
+      { taskId: off.id, projectId: site.id, to: 'pia', as: 'project owner' },
     ]));
-    expect(first.backfilled).toHaveLength(2);
+    expect(first.backfilled).toHaveLength(3);
     expect(first).toMatchObject({ responsored: [], unsponsored: [], failures: [] });
     expect((await store.getTask(recent.id))!.createdBy).toEqual({ kind: 'user', userId: 'pia' });
     const backfilledOlder = (await store.getTask(older.id))!;
@@ -173,6 +189,8 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     expect(JSON.parse((await store.kvGet(SPONSOR_BACKFILL_KEY))!) as SponsorReport).toMatchObject({ backfilled: first.backfilled });
 
     // Idempotent: nothing more to do, and the back-fill's report is kept as it was.
+    // Later boots read only armed tasks: no scan of every task's params on the startup path.
+    const scan = vi.spyOn(store, 'tasksWhoseParamsMention');
     const kept = await store.kvGet(SPONSOR_BACKFILL_KEY);
     expect(await sponsorAutomations(store)).toMatchObject({ backfilled: [], responsored: [], failures: [] });
     expect(await store.kvGet(SPONSOR_BACKFILL_KEY)).toBe(kept);
@@ -186,6 +204,9 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     expect(JSON.parse((await store.kvGet(SPONSOR_REFRESH_KEY))!)).toMatchObject({ responsored: refreshed.responsored });
     expect(await sponsorAutomations(store)).toMatchObject({ backfilled: [], responsored: [] });
     expect(await store.kvGet(SPONSOR_BACKFILL_KEY)).toBe(kept);
+    // The turned-off one waits: landing never acts as someone who left, and turning it back on is a person's act.
+    expect((await store.getTask(off.id))!.createdBy).toEqual({ kind: 'user', userId: 'pia' });
+    expect(scan).not.toHaveBeenCalled();
   });
 
   it('lands a sponsored run its agent reviewed as the sponsor, and never names a creator that does not exist', async () => {
