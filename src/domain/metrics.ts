@@ -37,6 +37,9 @@ export const METRICS = {
   'turn.restart-cause': 'cause',
   /** dim: what grew (memory, disk, cpu), else "smaller". */
   'world.resized': 'what',
+  /** A turn its model provider failed (`turn.model-failure`, wiki features/metrics § Model failures), once per event.
+   * value: the requests the provider dropped in it. dim: modelFailureDim (kind, context bucket, effort, harness, model). */
+  'model.failure': 'failure',
   /** dim: infrastructure | shared | own (src/integrations/ci-triage.ts). */
   'ci.failure': 'class',
   /** dim: why it was rerun. */
@@ -62,7 +65,40 @@ export type MetricName = keyof typeof METRICS;
 
 /** The longest `dim` kept: no long text in any index. */
 export const DIM_MAX = 60;
-export const boundedDim = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, DIM_MAX);
+export const boundedDim = (value: unknown, max = DIM_MAX): string => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+/** A metric whose dim joins several fields keeps more: a model failure names its model last (modelFailureDim). */
+const DIM_LIMITS: Partial<Record<string, number>> = { 'model.failure': 120 };
+/** A fact's dim as stored: no long text in any index. */
+export const factDim = (metric: string, value: unknown): string => boundedDim(value, DIM_LIMITS[metric] ?? DIM_MAX);
+
+// ── model failures ─────────────────────────────────────────────────────────
+
+/** The task event a turn records when its model provider failed it (src/activities/core.ts). */
+export const MODEL_FAILURE_EVENT = 'turn.model-failure';
+/** provider-drop: the provider dropped its requests (5xx, 429, a dropped stream) and the turn was waited out;
+ * provider-stuck: stopped, failing again at the same context size; no-progress: stopped by the no-progress guard. */
+export const MODEL_FAILURE_KINDS = ['provider-drop', 'provider-stuck', 'no-progress'] as const;
+export type ModelFailureKind = typeof MODEL_FAILURE_KINDS[number];
+export interface ModelFailure { kind: ModelFailureKind; context: string; effort: string; harness: string; model: string }
+
+/** A conversation's size as a 100K-token bucket ('600K' holds 600,000–699,999), '' when unknown. */
+export function contextBucket(tokens: unknown): string {
+  const n = Number(tokens);
+  return Number.isFinite(n) && n > 0 ? `${Math.floor(n / 100_000) * 100}K` : '';
+}
+
+/** One `model.failure` fact's dim: the short fields first, so a long model name is what DIM_MAX cuts. */
+export function modelFailureDim(payload: Record<string, unknown>): string | undefined {
+  const kind = String(payload.kind ?? '');
+  if (!(MODEL_FAILURE_KINDS as readonly string[]).includes(kind)) return undefined;
+  const field = (value: unknown) => String(value ?? '').replace(/[|\s]+/g, '').slice(0, 80);
+  return factDim('model.failure', [kind, contextBucket(payload.context), field(payload.effort), field(payload.harness), field(payload.model)].join('|'));
+}
+
+export function parseModelFailureDim(dim: string): ModelFailure {
+  const [kind = '', context = '', effort = '', harness = '', model = ''] = dim.split('|');
+  return { kind: kind as ModelFailureKind, context, effort, harness, model };
+}
 
 // ── what is not work ───────────────────────────────────────────────────────
 
@@ -450,4 +486,4 @@ export function metricsReportPath(args: { organization_id?: unknown; days?: unkn
   return `/api/organizations/${encodeURIComponent(String(args?.organization_id ?? ''))}/metrics${q ? `?${q}` : ''}`;
 }
 
-export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, and how the tasks that ended did — each task once, by its final outcome: landed (a merged pull request or a report), failed (still failed, or cancelled while stopped), cancelled by decision — the landed share (landed ÷ landed + failed), tasks still open, and stops (each time a task stopped on an error, whatever came of it); median and p90 time to land; agent turns restarted (and how many of them a deploy of tavya restarted; restartsByCause splits them: deploy, restart, failure:tools / auth / sandbox / other, unknown); setup failures by cause; setup time (median and p90 from the computer asked for to ready, machine time in all and per task started, time by phase with the slowest, projects by setup time); computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches whose CI is red now (push runs of the newest commit), release runs failing (manual dispatches, reported apart); model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';
+export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, and how the tasks that ended did — each task once, by its final outcome: landed (a merged pull request or a report), failed (still failed, or cancelled while stopped), cancelled by decision — the landed share (landed ÷ landed + failed), tasks still open, and stops (each time a task stopped on an error, whatever came of it); median and p90 time to land; agent turns restarted (and how many of them a deploy of tavya restarted; restartsByCause splits them: deploy, restart, failure:tools / auth / sandbox / other, unknown); setup failures by cause; turns a model provider failed (modelFailures: provider-drop waited out, provider-stuck stopped at the same context size, no-progress stopped by the guard; by context bucket, effort, harness and model, with the requests dropped); setup time (median and p90 from the computer asked for to ready, machine time in all and per task started, time by phase with the slowest, projects by setup time); computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches whose CI is red now (push runs of the newest commit), release runs failing (manual dispatches, reported apart); model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';

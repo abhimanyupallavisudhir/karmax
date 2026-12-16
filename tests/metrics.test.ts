@@ -5,6 +5,7 @@ import { evaluateThresholds, MetricsLedger, metricsReport, MetricsWatch, readThr
 import {
   DEFAULT_THRESHOLDS, metricsReportPath, normalizeThresholds, parseSetupSummary, poissonTail, rateRose, ratioRose, setupCause, setupMachineMs,
   setupSummaryFromSteps, setupTimeRose, syntheticTask, thresholdProblems, type SetupSummary,
+  contextBucket, modelFailureDim, parseModelFailureDim,
 } from '../src/domain/metrics.js';
 import { SetupLog } from '../src/world/setup-log.js';
 import { factId, openIncident, openIncidents, readDays, readFacts, readOutcomes } from '../src/store/metrics.js';
@@ -218,6 +219,22 @@ describe('metrics vocabulary', () => {
     expect(thresholdProblems({ setupTime: { minutes: 0 }, restarts: { minutes: 3 } })).toEqual(['setupTime.minutes must be a positive number', 'restarts has no "minutes"']);
   });
 
+  it('names a model failure by kind, context bucket, effort, harness and model, the model last so it is what gets cut', () => {
+    expect(contextBucket(602_619)).toBe('600K');
+    expect(contextBucket(99_999)).toBe('0K');
+    expect(contextBucket(undefined)).toBe('');
+    const dim = modelFailureDim({ kind: 'provider-stuck', context: 704_472, effort: 'xhigh', harness: 'opencode', model: 'openrouter/google/gemini-4-neon' })!;
+    expect(dim).toBe('provider-stuck|700K|xhigh|opencode|openrouter/google/gemini-4-neon');
+    expect(parseModelFailureDim(dim)).toEqual({ kind: 'provider-stuck', context: '700K', effort: 'xhigh', harness: 'opencode', model: 'openrouter/google/gemini-4-neon' });
+    // An unknown kind is no fact; a missing field is empty, and a pipe in a field cannot shift the others.
+    expect(modelFailureDim({ kind: 'nonsense', harness: 'opencode' })).toBeUndefined();
+    expect(modelFailureDim({ kind: 'no-progress', harness: 'claude', model: 'a|b' })).toBe('no-progress|||claude|ab');
+    // Within the dim's limit, a long model name is cut, never the fields before it.
+    const long = modelFailureDim({ kind: 'provider-drop', context: 1_234_567, effort: 'high', harness: 'opencode', model: `openrouter/${'x'.repeat(78)}` })!;
+    expect(long.length).toBeLessThanOrEqual(120);
+    expect(parseModelFailureDim(long)).toMatchObject({ kind: 'provider-drop', context: '1200K', effort: 'high', harness: 'opencode' });
+  });
+
   it('builds the tool’s path', () => {
     expect(metricsReportPath({ organization_id: 'org_a', days: 30, project_id: 'proj_b', incidents: 'all' }))
       .toBe('/api/organizations/org_a/metrics?days=30&project=proj_b&incidents=all');
@@ -303,6 +320,67 @@ for (const name of BACKENDS) {
       await f.store.deleteTask(dropped.id);
       expect((await readFacts(f.store.db, f.organization.id, ['ci.rerun'], 0, Number.MAX_SAFE_INTEGER)).map((fact) => fact.dim)).toEqual(['infrastructure']);
       expect(await f.outcomes()).toEqual({ Shipped: 'landed/pr', 'Broken setup': 'open/stuck' });
+      await f.store.close();
+    });
+
+    it('counts turns a model provider failed as they are recorded, by kind, context, effort, harness and model, drops summed, once', async () => {
+      backend = name;
+      const f = await seed();
+      const arena = await f.task(f.web.id, 'Paper rewrite');
+      const again = await f.task(f.web.id, 'Paper rewrite, attempt 2');
+      const old = await f.task(f.api.id, 'Older');
+      const gemini = { harness: 'opencode', model: 'openrouter/google/gemini-4-neon', effort: 'xhigh' };
+      const failure = (taskId: string, payload: Record<string, unknown>, ts: number) => f.event(taskId, 'turn.model-failure', { role: 'do', ...gemini, ...payload }, ts);
+      await f.view(arena.id, { stage: 'do' }, NOW - 3 * DAY);
+      // Agent 1: the provider dropped six requests at ~600K, the turn was waited out; then stopped at the same size.
+      await failure(arena.id, { role: 'agent', participant: 'agent-1', kind: 'provider-drop', drops: 6, context: 602_619, error: '502 Network connection lost.' }, NOW - 2 * HOUR);
+      await failure(arena.id, { role: 'agent', participant: 'agent-1', kind: 'provider-stuck', drops: 1, context: 602_619 }, NOW - HOUR);
+      // Attempt 2's main agent at ~700K: three waited-out turns, then stopped.
+      for (const hours of [5, 4, 3]) await failure(again.id, { kind: 'provider-drop', drops: 6, context: 704_472 }, NOW - hours * HOUR);
+      await failure(again.id, { kind: 'provider-stuck', drops: 1, context: 704_472 }, NOW - 2 * HOUR);
+      // The guard on another model, its context unknown and nothing dropped; an unknown kind is not counted.
+      await failure(old.id, { harness: 'codex', model: 'gpt-6.3-astra', effort: 'high', kind: 'no-progress' }, NOW - 3 * DAY);
+      await failure(old.id, { kind: 'weird' }, NOW - 3 * DAY + MIN);
+      // Twenty days ago: outside a 14-day window, inside 30.
+      await failure(old.id, { kind: 'provider-drop', drops: 6, context: 350_000 }, NOW - 20 * DAY);
+      await f.ledger.project();
+
+      const facts = async () => (await f.days('model.failure')).map((row) => ({ dim: row.dim, count: row.count, total: row.total }))
+        .reduce((by, row) => ({ ...by, [row.dim]: { count: (by[row.dim]?.count ?? 0) + row.count, drops: (by[row.dim]?.drops ?? 0) + row.total } }),
+          {} as Record<string, { count: number; drops: number }>);
+      expect(await facts()).toEqual({
+        'provider-drop|600K|xhigh|opencode|openrouter/google/gemini-4-neon': { count: 1, drops: 6 },
+        'provider-stuck|600K|xhigh|opencode|openrouter/google/gemini-4-neon': { count: 1, drops: 1 },
+        'provider-drop|700K|xhigh|opencode|openrouter/google/gemini-4-neon': { count: 3, drops: 18 },
+        'provider-stuck|700K|xhigh|opencode|openrouter/google/gemini-4-neon': { count: 1, drops: 1 },
+        'no-progress||high|codex|gpt-6.3-astra': { count: 1, drops: 0 },
+        'provider-drop|300K|xhigh|opencode|openrouter/google/gemini-4-neon': { count: 1, drops: 6 },
+      });
+      // Written as recorded: each event is one fact, under its own id.
+      expect((await readFacts(f.store.db, f.organization.id, ['model.failure'], 0, Number.MAX_SAFE_INTEGER)).length).toBe(8);
+
+      // Read again from scratch: nothing is counted twice.
+      const before = await readDays(f.store.db, f.organization.id, 0, 1e9);
+      await f.store.kvDelete('metrics:cursor');
+      await f.ledger.project();
+      await f.ledger.project();
+      expect(await readDays(f.store.db, f.organization.id, 0, 1e9)).toEqual(before);
+
+      // The report over 14 days: the last week against the one before; twenty days ago is in neither.
+      const report = await metricsReport(f.store, f.organization.id, { days: 7, now: NOW });
+      const rows = report.reliability.modelFailures;
+      expect(rows.map((row) => [row.kind, row.context, row.effort, row.harness, row.model, row.now, row.prev, row.drops])).toEqual([
+        ['provider-drop', '700K', 'xhigh', 'opencode', 'openrouter/google/gemini-4-neon', 3, 0, 18],
+        ['provider-drop', '600K', 'xhigh', 'opencode', 'openrouter/google/gemini-4-neon', 1, 0, 6],
+        ['provider-stuck', '600K', 'xhigh', 'opencode', 'openrouter/google/gemini-4-neon', 1, 0, 1],
+        ['provider-stuck', '700K', 'xhigh', 'opencode', 'openrouter/google/gemini-4-neon', 1, 0, 1],
+        ['no-progress', '', 'high', 'codex', 'gpt-6.3-astra', 1, 0, 0],
+      ]);
+      // A 14-day window: the stops of the last 14 days, by model.
+      const fourteen = (await readFacts(f.store.db, f.organization.id, ['model.failure'], NOW - 14 * DAY, NOW + 1))
+        .filter((fact) => parseModelFailureDim(fact.dim).kind !== 'provider-drop');
+      expect(fourteen.length).toBe(3);
+      expect(new Set(fourteen.map((fact) => parseModelFailureDim(fact.dim).model))).toEqual(new Set(['openrouter/google/gemini-4-neon', 'gpt-6.3-astra']));
       await f.store.close();
     });
 
