@@ -30,7 +30,7 @@ import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
 import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
-import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
+import { MAX_REVIEW_ARTIFACT_BYTES, artifactShownByTask, releaseReviewArtifacts, savedReviewArtifact } from '../store/review-artifacts.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
@@ -130,6 +130,9 @@ import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, FILE_LINKS_OFF, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
+import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
+  PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
+  runningPreview, SHARED_LEASE_CREATOR, sharedPreviewCsp, sharedPreviewHtml, taskReviewShares, type ReviewShare } from './review-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
@@ -173,7 +176,7 @@ import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, app
 import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
-import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
+import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader, previewShareOrigin,
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
@@ -186,7 +189,7 @@ import { managedRepoPath } from '../world/worktree.js';
 import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
-import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
+import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
@@ -210,6 +213,9 @@ import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { SETTLES_REQUESTS } from '../platform/settled-requests.js';
 import { AuthorizationRequests } from '../platform/authorization-requests.js';
+import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
+import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
+import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
 import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
@@ -361,6 +367,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
+  // A person's own automation tips; each link's gate is asked as its own request (Gateway.automationTip).
+  if ((p === '/api/user/tips' || /^\/api\/user\/tips\/[a-z]+$/.test(p)) && method === 'POST') return 'none';
   // A signed-in person always owns their own Git identity. It is not an
   // organization credential grant and must remain editable after they join a
   // project only as a Developer (or before they join any project at all).
@@ -594,6 +602,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
+  // Public links to a task's Review attachments and live previews (wiki features/share-review-info):
+  // whoever reads the task sees them; making or revoking one is sharing the task (a preview also needs running it, checked inside).
+  if (/^\/api\/tasks\/[^/]+\/review-shares$/.test(p)) return read ? 'task:read' : 'task:conversation:share';
   if (/^\/api\/organizations\/[^/]+\/cli-git-credentials$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
@@ -981,6 +992,8 @@ const USER_CAPS = ['*'];
 const PREVIEW_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const MAX_PREVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_TERMINAL_TICKETS_PER_SESSION = 8;
+/** How long a preview link's check holds (its server still running, the link still live). */
+const SHARED_LEASE_CHECK_MS = 3_000;
 const PREVIEW_REQUEST_HEADERS = new Set([
   'accept', 'accept-language', 'content-type', 'if-match', 'if-modified-since',
   'if-none-match', 'if-unmodified-since', 'range', 'user-agent',
@@ -2099,6 +2112,8 @@ export class Gateway {
       if (!preview.ownHost && configuredPreviewOrigin()) return;
       const current = await this.deps.store.currentWorld(lease.worldId);
       if (!current || (current.generation ?? 1) !== lease.generation) return;
+      const shareId = leaseShareId(lease);
+      if (shareId) return (await this.sharedLeaseAllowed(lease)) ? `preview-share:${shareId}` : undefined;
       if (lease.tokenHash) {
         if (!previewTokenMatches(lease.tokenHash, previewCookieValue(req.headers.cookie, lease.id))) return;
       } else {
@@ -2563,6 +2578,7 @@ export class Gateway {
     // Repository applications are untrusted. In hosted mode they get an origin
     // that exposes only opaque preview leases, never Karmax API/static routes or
     // the reviewer's authenticated application cookies.
+    if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
     if (p.startsWith('/api/') && p !== '/api/health/live' && this.deps.runtimeReady?.() === false)
       return this.json(res, 503, { ok: false, error: 'runtime is not ready', ts: Date.now() });
@@ -2580,7 +2596,8 @@ export class Gateway {
     // preventing arbitrary public certificate issuance through the catch-all.
     if (p === '/api/tls/preview-allow' && req.method === 'GET') {
       const domain = (url.searchParams.get('domain') ?? '').trim().toLowerCase();
-      const allowed = (await this.deps.store.previewHostnameAllowed(domain));
+      const shareOrigin = previewShareOrigin();
+      const allowed = (await this.deps.store.previewHostnameAllowed(domain)) || (!!shareOrigin && domain === new URL(shareOrigin).hostname);
       // Counted toward Let's Encrypt's weekly limit (Installation → Service limits).
       if (allowed) await this.deps.store.recordPreviewCertificateRequest(domain).catch(() => {});
       res.writeHead(allowed ? 204 : 403, { 'cache-control': 'no-store', 'content-length': '0' });
@@ -2620,7 +2637,9 @@ export class Gateway {
     // A shared snapshot of project files: the page, and what it reads (no sign-in).
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
-      const share = req.method === 'GET' ? await publicFileShare(this.deps.store, sharedFilesPage[1]!) : undefined;
+      // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
+      const share = req.method === 'GET' ? await publicFileShare(this.deps.store, sharedFilesPage[1]!)
+        ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
@@ -3214,6 +3233,8 @@ export class Gateway {
         // Repositories tavya hosts can be made here (world/hosted-git.ts).
         hostsRepositories: Boolean(this.deps.hostedGit),
         hostLocal: this.hostLocal,
+        // A running app can be shared only where previews have their own domain (wiki features/share-review-info).
+        previewSharing: Boolean(previewShareOrigin()),
         siteName: (await this.siteName),
         skin: skinOf((await this.deps.store.getSettings('global', 'appearance'))),
         taskList: taskListOf((await this.deps.store.getSettings('global', 'appearance'))),
@@ -3748,6 +3769,22 @@ export class Gateway {
         const dismiss = keys(b.dismiss), undismiss = keys(b.undismiss);
         if (!dismiss || !undismiss) return this.json(res, 400, { error: 'dismiss and undismiss are lists of up to 50 keys (strings of up to 200 characters)' });
         return this.json(res, 200, (await store.updateUserPreferences(subject.userId, { dismiss, undismiss })));
+      }
+      // Automation tips (wiki features/automation-tips): whether one shows at this
+      // manual action, decided and counted here; what the person did with it.
+      if (p === '/api/user/tips' && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        return this.json(res, 200, { tip: await this.automationTip(req, authRecord, subject.userId, b).catch(() => null) });
+      }
+      const tipEvent = p.match(/^\/api\/user\/tips\/([a-z]+)$/);
+      if (tipEvent && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        const kind = tipEvent[1], event = b.event;
+        if (!isTipKind(kind) || !isTipEvent(event)) return this.json(res, 400, { error: `kind is ${TIP_KINDS.join('|')}; event is ${TIP_EVENTS.join('|')}` });
+        const place = typeof b.taskId === 'string' ? await this.tipPlace(req, authRecord, b.taskId) : undefined;
+        return this.json(res, 200, await new AutomationTips(store).event(subject.userId, kind, event, place, isTipLink(b.link) ? b.link : undefined));
       }
       if (p === '/api/user/onboarding' && (method === 'GET' || method === 'PUT')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -6877,6 +6914,82 @@ export class Gateway {
           : { scope: 'project', id: projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
         return this.json(res, 200, { enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
           settings, url: share ? shareUrl(share) : null, createdAt: share?.createdAt ?? null, kind: share?.kind ?? null });
+      }
+      // Public links to a task's Review attachments and live previews (wiki features/share-review-info).
+      const reviewShares = p.match(/^\/api\/tasks\/([^/]+)\/review-shares$/);
+      if (reviewShares) {
+        const taskId = reviewShares[1]!;
+        const task = await store.getTask(taskId);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        const organizationId = (await store.getProject(task.projectId))?.organizationId;
+        const scope = { taskId, projectId: task.projectId, organizationId };
+        const may = async (capability: Capability) => (await this.authz.check(token, capability, scope)).ok;
+        // A live preview gives whoever has the link the app's server: only a
+        // person makes one, never an agent, whatever it was granted (text an
+        // agent reads could otherwise talk it into publishing a console).
+        const person = callerIdentity.actor.kind === 'interactive-human' && !!callerIdentity.humanSubject
+          && authRecord.kind === 'human' && !(authRecord.taskId && authRecord.taskId !== '*');
+        const shareOrigin = previewShareOrigin();
+        const canShare = await may('task:conversation:share');
+        const canSharePreview = canShare && person && !!shareOrigin && await may('task:review:execute');
+        const policy = await sharingPolicy(store, task.projectId);
+        const describe = async (share: ReviewShare) => ({ key: share.key, kind: share.kind, createdAt: share.createdAt,
+          url: share.kind === 'file' ? `/share/files/${share.id}` : `${shareOrigin ?? ''}/p/${share.id}`,
+          ...(share.kind === 'file' ? { name: share.name, artifact: share.artifact } : { label: share.label, expiresAt: share.expiresAt,
+            expired: share.expiresAt! <= Date.now(), live: !!(await this.sharedPreviewNow(share)) }) });
+        if (method === 'GET' && !url.searchParams.has('key')) {
+          return this.json(res, 200, { enabled: policy.effective, canShare, canSharePreview,
+            shares: await Promise.all((await taskReviewShares(store, taskId)).map(describe)) });
+        }
+        const key = url.searchParams.get('key') ?? '';
+        if (method === 'DELETE') {
+          if (!key) return this.json(res, 400, { error: 'key is required' });
+          const old = await revokeReviewShare(store, taskId, key);
+          if (old?.kind === 'preview') await this.endSharedLeases(taskId, old.id);
+          if (old?.kind === 'file' && old.artifact) await releaseReviewArtifacts(store, this.deps.objects, taskId, [old.artifact]);
+          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'review.share.revoke', `task:${taskId}`, { key });
+          return this.json(res, 200, { revoked: true });
+        }
+        let share: ReviewShare | undefined;
+        if (method === 'POST') {
+          const body = await this.body(req);
+          if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
+          if (body.kind === 'file') {
+            const artifact = typeof body.artifact === 'string' ? body.artifact : '';
+            const saved = artifact.startsWith('review-') ? await store.getPromotedArtifact(artifact) : undefined;
+            if (!saved || saved.taskId !== taskId || !(await currentReviewShare(store, taskId, fileShareKey(artifact))
+              || await artifactShownByTask(store, taskId, artifact)))
+              return this.json(res, 404, { error: 'This attachment isn’t in the task’s Review or Status any more.' });
+            share = await createReviewShare(store, { kind: 'file', taskId, artifact, name: saved.name,
+              createdBy: actorPrincipal(callerIdentity.actor) });
+          } else if (body.kind === 'preview') {
+            if (!person) return this.json(res, 403, { error: 'Only a person can share a live preview, not an agent.' });
+            if (!shareOrigin) return this.json(res, 409, { error: 'Live previews can’t be shared on this installation: it has no preview domain.' });
+            if (!(await may('task:review:execute'))) return this.json(res, 403, { error: 'Sharing a live preview needs permission to run this task’s Review actions.' });
+            const label = typeof body.label === 'string' ? body.label : '';
+            if (!previewTarget(previewAction(task.lastView, label)))
+              return this.json(res, 404, { error: 'This task’s Review has no app by that name.' });
+            const userId = callerIdentity.humanSubject!.userId;
+            if (!(await previewShareAcknowledged(store, userId))) {
+              if (body.acknowledged !== true) return this.json(res, 400, { error: 'Confirm first: anyone with this link can use this app as you can.', acknowledge: true });
+              await acknowledgePreviewShare(store, userId);
+            }
+            const before = await currentReviewShare(store, taskId, previewShareKey(label));
+            share = await createReviewShare(store, { kind: 'preview', taskId, label, days: body.days === undefined ? undefined : Number(body.days),
+              createdBy: actorPrincipal(callerIdentity.actor) });
+            // An expired link it replaced: its lease goes with it.
+            if (before && before.id !== share.id) await this.endSharedLeases(taskId, before.id);
+          } else return this.json(res, 400, { error: 'kind is file or preview' });
+          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'review.share.create', `task:${taskId}`, { key: share.key });
+        } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        else share = key ? await currentReviewShare(store, taskId, key) : undefined;
+        const settings = policy.effective ? null : !policy.organization
+          ? { scope: 'organization', id: organizationId!, canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok }
+          : { scope: 'project', id: task.projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
+        const userId = callerIdentity.humanSubject?.userId;
+        return this.json(res, 200, { enabled: policy.effective, canShare, canSharePreview, settings,
+          acknowledged: userId ? await previewShareAcknowledged(store, userId) : false, days: PREVIEW_SHARE_DAYS,
+          ...(share ? await describe(share) : { url: null }) });
       }
       // Files Review attached that nothing superseded (wiki features/project-files).
       const projectArtifacts = p.match(/^\/api\/projects\/([^/]+)\/artifacts$/);
@@ -12686,7 +12799,7 @@ export class Gateway {
    * stay server-side. Request credentials are deliberately not forwarded: the
    * repository application receives only a small HTTP header allowlist. */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
-    port: number, requestPath: string, proxyBase: string) {
+    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {}, shareOrigin?: string) {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) return this.json(res, 404, { error: 'no world for this task' });
@@ -12699,8 +12812,18 @@ export class Gateway {
     let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
     try {
       const body = method === 'GET' || method === 'HEAD' ? undefined : await this.rawBody(req, MAX_PREVIEW_REQUEST_BYTES);
-      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-      const world = access?.world ?? await this.deps.worlds.open(handle);
+      let world: World;
+      if (shareOrigin === undefined) {
+        access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
+        world = access?.world ?? await this.deps.worlds.open(handle);
+      } else {
+        // A preview link's visitor never starts, wakes or keeps a computer
+        // running: it only rides on the lease the running server holds.
+        try {
+          access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake: false, borrowOnly: true }) : undefined;
+          world = access?.world ?? await this.deps.worlds.open(handle, { wake: false });
+        } catch { return this.previewStopped(req, res, 404, 'preview stopped', shareOrigin); }
+      }
       if (!world.fetchPort) throw new Error('this world provider does not expose remote previews');
       const forwarded: Record<string, string> = {};
       for (const name of PREVIEW_REQUEST_HEADERS) {
@@ -12721,6 +12844,7 @@ export class Gateway {
       headers['x-content-type-options'] = 'nosniff';
       if (!configuredPreviewOrigin() || !this.requestIsPreviewOrigin(req))
         headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
+      Object.assign(headers, extraHeaders);
       res.writeHead(response.status, headers);
       res.end(method === 'HEAD' ? undefined : response.body);
     } catch (error) {
@@ -12728,6 +12852,110 @@ export class Gateway {
       this.json(res, tooLarge ? 413 : 502,
         { error: tooLarge ? error.message : `preview unavailable: ${String((error as Error)?.message ?? error)}` });
     } finally { await access?.release(); }
+  }
+
+  /** Requests each preview link may make (wiki features/share-review-info). */
+  private previewLinkRate = new LinkRateLimiter();
+  /** A shared lease's last check, for {@link SHARED_LEASE_CHECK_MS}: a page loads hundreds of modules at once. */
+  private sharedLeaseChecks = new Map<string, { ok: boolean; until: number }>();
+
+  /** A preview link's app as it is now: the action's page and, if its server
+   * runs in the task's current world, that world and the server. */
+  private async sharedPreviewNow(share: ReviewShare) {
+    const store = this.deps.store;
+    const task = await store.getTask(share.taskId);
+    const target = previewTarget(previewAction(task?.lastView, share.label ?? ''));
+    const handle = task && target ? worldHandleForView(task.lastView, task.id, await store.effectiveProjectConfig(task.projectId)) : undefined;
+    if (!task || !target || !handle) return undefined;
+    const current = await store.currentWorld(handle.id);
+    if (!current) return undefined;
+    const generation = current.generation ?? 1;
+    const execution = runningPreview(await store.listExecutions(task.id), share.label!, generation);
+    return execution ? { task, target, handle, generation, execution } : undefined;
+  }
+
+  /** Whether a preview link's lease may answer now: the link is live and its
+   * action's server runs on that very port of that world. Nothing else, even
+   * another process listening there after the server stopped. */
+  private async sharedLeaseAllowed(lease: import('../domain/types.js').PreviewLease, now = Date.now()): Promise<boolean> {
+    const cached = this.sharedLeaseChecks.get(lease.id);
+    if (cached && cached.until > now) return cached.ok;
+    const share = await publicReviewShare(this.deps.store, leaseShareId(lease) ?? '', now);
+    const running = share?.kind === 'preview' ? await this.sharedPreviewNow(share) : undefined;
+    const ok = !!running && running.target.port === lease.port && running.handle.id === lease.worldId && running.generation === lease.generation;
+    if (this.sharedLeaseChecks.size > 5_000) this.sharedLeaseChecks.clear();
+    this.sharedLeaseChecks.set(lease.id, { ok, until: now + SHARED_LEASE_CHECK_MS });
+    return ok;
+  }
+
+  /** End a preview link's leases (the link was revoked). */
+  private async endSharedLeases(taskId: string, shareId: string): Promise<void> {
+    for (const lease of await this.deps.store.listPreviewLeases(taskId)) {
+      if (lease.revokedAt || lease.createdBy !== `${SHARED_LEASE_CREATOR}${shareId}`) continue;
+      await this.deps.store.revokePreviewLease(lease.id);
+      this.sharedLeaseChecks.delete(lease.id);
+    }
+  }
+
+  /** The lease a preview link frames its app through, made when first needed:
+   * no token (its unguessable host is the credential), no cookie, and no hold
+   * on the world, so a viewer never keeps a computer awake. */
+  private async sharedPreviewLease(share: ReviewShare, running: NonNullable<Awaited<ReturnType<Gateway['sharedPreviewNow']>>>,
+    now = Date.now()): Promise<import('../domain/types.js').PreviewLease> {
+    const store = this.deps.store;
+    const creator = `${SHARED_LEASE_CREATOR}${share.id}`;
+    for (const lease of await store.listPreviewLeases(share.taskId)) {
+      if (lease.createdBy !== creator || lease.revokedAt) continue;
+      if (lease.expiresAt > now && lease.worldId === running.handle.id && lease.generation === running.generation
+        && lease.port === running.target.port) return lease;
+      await store.revokePreviewLease(lease.id);
+    }
+    return store.createPreviewLease({ id: newId('preview'), organizationId: share.organizationId, projectId: share.projectId,
+      taskId: share.taskId, worldId: running.handle.id, generation: running.generation, port: running.target.port, public: true,
+      provider: running.handle.kind, createdBy: creator, createdAt: now, expiresAt: share.expiresAt! });
+  }
+
+  /** A request to a preview link's app (its lease's own host). */
+  private async serveSharedLease(req: http.IncomingMessage, res: http.ServerResponse, lease: import('../domain/types.js').PreviewLease,
+    appPath: string, redirectToRoot: boolean) {
+    const shareOrigin = previewShareOrigin();
+    const framing = { 'content-security-policy': `frame-ancestors ${shareOrigin ?? "'none'"}`, 'x-robots-tag': 'noindex, nofollow' };
+    if (!(await this.sharedLeaseAllowed(lease))) return this.previewStopped(req, res, 404, 'preview stopped', shareOrigin);
+    if (blockedPreviewPath(appPath)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...framing });
+      return void res.end('Not available on a shared preview.');
+    }
+    const wait = this.previewLinkRate.take(leaseShareId(lease)!);
+    if (wait) {
+      res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8', 'retry-after': String(wait), 'cache-control': 'no-store', ...framing });
+      return void res.end('Too many requests. Try again in a moment.');
+    }
+    if (redirectToRoot) {
+      res.writeHead(303, { location: appPath, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      return void res.end();
+    }
+    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing, shareOrigin ?? '');
+  }
+
+  /** The share host (share.<preview base>): a preview link's page, `/p/<id>`. */
+  private async serveSharePage(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+    const id = url.pathname.match(/^\/p\/([A-Za-z0-9_-]{43})\/?$/)?.[1];
+    const consoleOrigin = (() => { try { return new URL(process.env.KARMAX_PUBLIC_URL ?? '').origin; } catch { return ''; } })();
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }); return void res.end(); }
+    const share = id ? await publicReviewShare(this.deps.store, id) : undefined;
+    const running = share?.kind === 'preview' ? await this.sharedPreviewNow(share) : undefined;
+    let page: Parameters<typeof sharedPreviewHtml>[0] = share?.kind === 'preview' ? { state: 'stopped' } : { state: 'unavailable' };
+    let frameOrigin: string | undefined;
+    if (share && running) {
+      const lease = await this.sharedPreviewLease(share, running);
+      const frameUrl = previewLeaseUrl(lease, running.target.path);
+      frameOrigin = new URL(frameUrl).origin;
+      page = { state: 'live', frameUrl, fullUrl: frameUrl };
+    }
+    res.writeHead(page.state === 'unavailable' ? 404 : 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow', 'x-content-type-options': 'nosniff',
+      'content-security-policy': sharedPreviewCsp(consoleOrigin || "'none'", frameOrigin) });
+    res.end(req.method === 'HEAD' ? undefined : sharedPreviewHtml(page, { title: share?.label, siteName: await this.siteName, consoleOrigin }));
   }
 
   /** The lease a preview request is for, and the application path it asks
@@ -12762,6 +12990,7 @@ export class Gateway {
     const navigation = req.method === 'GET' || req.method === 'HEAD';
     // On its own host, a link that still names the lease in its path lands at the root.
     const moved = target.ownHost && target.prefixed;
+    if (leaseShareId(lease)) return this.serveSharedLease(req, res, lease, appPath, navigation && moved);
     if (lease.tokenHash) {
       const queryToken = url.searchParams.get('token') ?? '';
       const cookieToken = previewCookieValue(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined, lease.id);
@@ -12803,6 +13032,7 @@ export class Gateway {
     /** The connect-time decision, made again while the socket stays open. */
     let stillAllowed: () => Promise<boolean>;
     let previewProjectId: string | undefined;
+    let sharedLink: string | undefined;
     // On a preview origin every path belongs to the host's lease's application.
     const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
     const taskMatch = onPreviewOrigin ? null : url.pathname.match(/^\/api\/tasks\/([^/]+)\/preview\/(\d+)(\/.*)?$/);
@@ -12829,6 +13059,7 @@ export class Gateway {
         const current = await this.deps.store.previewLease(lease!.id);
         if (!current || current.revokedAt || current.expiresAt <= Date.now()) return false;
         if (((await this.deps.store.currentWorld(current.worldId))?.generation ?? 1) !== current.generation) return false;
+        if (leaseShareId(current)) return this.sharedLeaseAllowed(current);
         if (current.tokenHash) return true;
         const session = await this.auth(req, current.projectId, current.organizationId);
         return !!session && await this.sessionMay(session, 'task:read', current.projectId, current.taskId);
@@ -12838,7 +13069,13 @@ export class Gateway {
       if (!preview!.ownHost && configuredPreviewOrigin()) { browser.close(4404, 'preview expired'); return; }
       const current = (await this.deps.store.currentWorld(lease.worldId));
       if (!current || (current.generation ?? 1) !== lease.generation) { browser.close(4410, 'world changed'); return; }
-      if (lease.tokenHash) {
+      sharedLink = leaseShareId(lease);
+      if (sharedLink) {
+        // A preview link: no credential but the host; the same checks as its pages.
+        if (!(await this.sharedLeaseAllowed(lease))) { browser.close(4404, 'preview stopped'); return; }
+        if (blockedPreviewPath(preview!.appPath)) { browser.close(4403, 'not available on shared previews'); return; }
+        if (this.previewLinkRate.take(leaseShareId(lease)!)) { browser.close(4429, 'too many requests'); return; }
+      } else if (lease.tokenHash) {
         const queryToken = url.searchParams.get('token') ?? '';
         const cookieToken = previewCookieValue(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined, lease.id);
         if (!previewTokenMatches(lease.tokenHash, queryToken || cookieToken)) {
@@ -12858,10 +13095,19 @@ export class Gateway {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) { browser.close(4404, 'world unavailable'); return; }
-    const access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-    lifetime.add(() => access?.release());
-    if (lifetime.closed) return;
-    const world = access?.world ?? await this.deps.worlds.open(handle);
+    // A preview link's visitor rides only on the running server's lease, as its pages do.
+    const shared = Boolean(sharedLink);
+    let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
+    let world: World;
+    try {
+      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, shared ? { wake: false, borrowOnly: true } : {}) : undefined;
+      lifetime.add(() => access?.release());
+      if (lifetime.closed) return;
+      world = access?.world ?? await this.deps.worlds.open(handle, ...(shared ? [{ wake: false }] : []));
+    } catch (error) {
+      if (!shared) throw error;
+      lifetime.close(); browser.close(4404, 'preview stopped'); return;
+    }
     if (!world.previewSocketTarget) { lifetime.close(); browser.close(4400, 'provider has no WebSocket previews'); return; }
     let target: Awaited<ReturnType<NonNullable<typeof world.previewSocketTarget>>>;
     try { target = await world.previewSocketTarget(port, requestPath); }
@@ -13167,6 +13413,13 @@ export class Gateway {
   }
 
   /** On a preview origin: the current one or one previews moved away from. */
+  /** The preview links' page host (share.<preview base>), not a lease's. */
+  private requestIsShareHost(req: http.IncomingMessage): boolean {
+    const origin = previewShareOrigin();
+    if (!origin) return false;
+    try { return new URL(`http://${String(req.headers.host ?? '').trim()}`).hostname === new URL(origin).hostname; } catch { return false; }
+  }
+
   private requestIsPreviewOrigin(req: http.IncomingMessage): boolean {
     try {
       const requested = new URL(`http://${String(req.headers.host ?? '').trim()}`);
@@ -14364,9 +14617,35 @@ export class Gateway {
   /** `GET /api/shared-files/:share[/raw]?path=`: a public link's snapshot,
    * `path` relative to what was shared. Paths and sources are given relative
    * to it too, so nothing outside the shared path is named. */
+  /** A Review attachment's link as the shared-files page draws it: one file, named by itself. */
+  private async sharedAttachmentPage(id: string): Promise<Pick<FileShare, 'id' | 'path' | 'kind' | 'createdAt'> | undefined> {
+    const share = await publicReviewShare(this.deps.store, id);
+    return share?.kind === 'file' ? { id: share.id, path: share.name ?? 'Attachment', kind: 'file', createdAt: share.createdAt } : undefined;
+  }
+
+  /** `GET /api/shared-files/:share[/raw]` for a Review attachment's link: the saved copy it pinned. */
+  private async serveSharedAttachment(req: http.IncomingMessage, res: http.ServerResponse, url: URL, share: ReviewShare, raw: boolean): Promise<void> {
+    const artifact = share.artifact ? await this.deps.store.getPromotedArtifact(share.artifact) : undefined;
+    if (!artifact || artifact.taskId !== share.taskId) return this.json(res, 404, { error: 'Nothing there' });
+    if (url.searchParams.get('path')) return this.json(res, 404, { error: 'Nothing there' });
+    if (!raw) {
+      res.setHeader('cache-control', 'private, no-cache');
+      res.setHeader('x-robots-tag', 'noindex, nofollow');
+      return this.json(res, 200, { path: share.name ?? artifact.name, kind: 'file', source: { kind: 'project' }, size: artifact.bytes,
+        version: artifact.sha256, shared: { kind: 'file', createdAt: share.createdAt } });
+    }
+    res.setHeader('x-robots-tag', 'noindex, nofollow');
+    return this.serveSavedArtifact(req, res, { ...artifact, name: share.name ?? artifact.name },
+      { download: url.searchParams.has('download'), cache: 'private, no-cache' });
+  }
+
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
     const share = await publicFileShare(this.deps.store, id);
-    if (!share) return this.json(res, 404, { error: 'This link was revoked, or sharing was turned off.' });
+    if (!share) {
+      const attachment = await publicReviewShare(this.deps.store, id);
+      if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
+      return this.json(res, 404, { error: 'This link was revoked, or sharing was turned off.' });
+    }
     let inside: string[];
     try { inside = splitPath(url.searchParams.get('path') ?? ''); }
     catch (error) { return this.json(res, 404, { error: error instanceof Error ? error.message : String(error) }); }
@@ -14946,11 +15225,12 @@ export class Gateway {
     res.end(body);
   }
   /** A preview a person opened in a tab says it stopped; API clients keep JSON. */
-  private previewStopped(req: http.IncomingMessage, res: http.ServerResponse, status: number, error: string) {
+  private previewStopped(req: http.IncomingMessage, res: http.ServerResponse, status: number, error: string, frameAncestor?: string) {
     if (!String(req.headers.accept ?? '').includes('text/html')) return this.json(res, status, { error });
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
       'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
-      'content-security-policy': SERVER_PAGE_CSP });
+      // A preview link's frame shows it inside the link's page.
+      'content-security-policy': frameAncestor ? SERVER_PAGE_CSP.replace("frame-ancestors 'none'", `frame-ancestors ${frameAncestor}`) : SERVER_PAGE_CSP });
     res.end(PREVIEW_STOPPED_HTML);
   }
 
@@ -15149,6 +15429,126 @@ export class Gateway {
     const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
     const decision = await this.routeDecision(session.apiToken, record, session, method, url.pathname, url, scope);
     return { decision, scope, record, token: session.apiToken };
+  }
+
+  /** The caller's token for a task's own scope, as the gate mints it for that task's routes. */
+  private async taskScopedToken(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<string | undefined> {
+    const gate = await this.gateFor(req, authRecord, 'GET', `/api/tasks/${encodeURIComponent(taskId)}`).catch(() => undefined);
+    return gate && !('refused' in gate) && (!gate.decision.required || gate.decision.allowed) ? gate.token : undefined;
+  }
+
+  /** Where a tip was shown, if the caller may read its task. */
+  private async tipPlace(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<TipPlace | undefined> {
+    const token = await this.taskScopedToken(req, authRecord, taskId);
+    const task = token ? await this.deps.api.taskParams(token, taskId).catch(() => undefined) : undefined;
+    if (!task) return undefined;
+    const project = await this.deps.store.getProject(task.projectId);
+    return { organizationId: project?.organizationId ?? 'org_personal', projectId: task.projectId, taskId };
+  }
+
+  /**
+   * Whether an automation tip shows now, and its links (wiki
+   * features/automation-tips). Everything is decided here, never in the
+   * console: the moment must be a real manual action of this person (their
+   * Review or Responder-route question waiting on them, or a request they
+   * just approved that an Authorizer could have decided), the cap must allow
+   * it, and each link shows only when the gate of the request it leads to
+   * lets them make it (Shown = works) and its scope is not already an agent.
+   * No link, no tip. The action is counted whatever the answer.
+   */
+  private async automationTip(req: http.IncomingMessage, authRecord: ScopedToken, userId: string, body: Record<string, unknown>) {
+    const kind = body.kind;
+    if (!isTipKind(kind)) return null;
+    const store = this.deps.store, api = this.deps.api;
+    const tips = new AutomationTips(store);
+    if (await tips.muted(userId, kind)) return null;
+    const taskId = typeof body.taskId === 'string' ? body.taskId : '';
+    let task: TaskRecord | undefined, subject: string, view: TaskView | undefined, token: string | undefined;
+    if (kind === 'approve') {
+      const request = body.request as { type?: unknown; id?: unknown } | undefined;
+      const approved = typeof request?.id === 'string' && (request.type === 'permission' || request.type === 'authorization' || request.type === 'credential')
+        ? await this.approvedByHand(userId, request.type, request.id, typeof (request as { organizationId?: unknown }).organizationId === 'string'
+          ? String((request as { organizationId?: unknown }).organizationId) : undefined) : undefined;
+      if (!approved) return null;
+      task = await store.getTask(approved.taskId);
+      // A task's own Authorizer already being an agent, or one installed where it runs: nothing to suggest.
+      if (!task || !(await this.taskScopedToken(req, authRecord, task.id))) return null;
+      const field = await api.taskAuthorizer(task).catch(() => undefined);
+      if (field?.some((selector) => /^(?:avatar|task):/.test(selector))) return null;
+      if (await projectJudge(store, task.projectId) || await organizationJudgeReaching(store, task.projectId)) return null;
+      if (!(await store.avatarAvailability(task.projectId)).effective) return null;
+      subject = `${request!.type}:${request!.id}`;
+    } else {
+      token = taskId ? await this.taskScopedToken(req, authRecord, taskId) : undefined;
+      view = token ? await api.getTaskView(token, taskId).catch(() => undefined) : undefined;
+      task = view ? await store.getTask(taskId) : undefined;
+      if (!view || !task || view.status !== 'waiting' || view.waitingFor?.kind !== 'human') return null;
+      if (kind === 'review') {
+        if (view.stage !== 'review' || !view.todos?.reviewsForYou?.includes(taskId)) return null;
+      } else {
+        // Only a question its Responder route brought (an agent Responder could
+        // have answered it): never an escalation to named people, nor a request.
+        if ((view.waitingFor.reason ?? 'input') !== 'input' || view.waitingFor.route !== 'responder'
+          || !(view.todos?.items ?? []).some((item) => item.kind === 'question' && item.wait && item.mayDecide === true)) return null;
+      }
+      subject = taskId;
+    }
+    const verdict = await tips.count(userId, kind, subject);
+    if (verdict === 'not-yet') return null;
+    const project = await store.getProject(task.projectId);
+    if (!project) return null;
+    const organizationId = project.organizationId ?? 'org_personal';
+    const may = this.routeFlags(req, authRecord);
+    const projectSettings = `/api/settings/project/${encodeURIComponent(project.id)}/__common__`;
+    const links: TipLink[] = [];
+    if (kind === 'approve') {
+      // Installing it is the store's POST; it decides only once someone who may change the project's settings gave it all it asks for.
+      if (await may('POST', `/api/projects/${encodeURIComponent(project.id)}/task-store/avatar`) && await may('PATCH', projectSettings)) links.push('store');
+    } else {
+      const field = kind === 'review' ? 'confirm' : 'responder';
+      const getSettings = async (scope: string, workflow: string) => (await store.getSettings(scope, workflow));
+      // Unset at a scope is the built-in default, a person for both routes.
+      const organizationValue = (await globalSettingsFor(getSettings, task.workflow, organizationId))[field];
+      const projectValue = (await projectSettingsFor(getSettings, project, task.workflow))[field];
+      // A Review waiting on this person has a person's step by definition; a question
+      // may reach people after an agent Responder gave up, and then there is nothing to switch.
+      const own = kind === 'answer' ? (await api.taskParams(token!, task.id).catch(() => undefined))?.effective?.fields?.[field]?.value : undefined;
+      if (view!.editableParams?.includes(field) && !agentOnlyRoute(field, own)
+        && await may('PATCH', `/api/tasks/${encodeURIComponent(task.id)}/params`)) links.push('task');
+      if (!agentOnlyRoute(field, projectValue ?? organizationValue) && await may('PATCH', projectSettings)) links.push('project');
+      if (!agentOnlyRoute(field, organizationValue)
+        && await may('PATCH', `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`)) links.push('organization');
+    }
+    if (!links.length) return null;
+    if (verdict === 'due') await tips.shown(userId, kind, subject, { organizationId, projectId: project.id, taskId: task.id });
+    const organization = await store.getOrganization(organizationId).catch(() => undefined);
+    return { kind, subject, taskId: task.id, ...(task.num != null ? { taskNum: task.num } : {}), projectId: project.id, organizationId,
+      projectName: project.name, ...(organization?.name ? { organizationName: organization.name } : {}), links };
+  }
+
+  /** The request `type`/`id`, if `userId` approved it by hand in the last ten
+   *  minutes and it is one an Authorizer could have decided: a permission
+   *  (never one that spends), a held task's authorization, or an
+   *  organization's or project's vault item (never a person's own). */
+  private async approvedByHand(userId: string, type: 'permission' | 'authorization' | 'credential', id: string, organizationId?: string): Promise<{ taskId: string } | undefined> {
+    const store = this.deps.store;
+    const recent = (resolution: { by: string; at: number; action: string } | undefined) => !!resolution && resolution.action !== 'deny'
+      && resolution.by === `user:${userId}` && Date.now() - resolution.at < 10 * 60_000;
+    const organizations = organizationId ? [{ id: organizationId }] : await store.listOrganizations(userId);
+    for (const organization of organizations) {
+      if (type === 'permission') {
+        const request = (await new PermissionRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.authorizerRoute?.auto
+          && !request.capabilities.some((cap) => /^(?:use-card|payment):/.test(cap)) ? { taskId: request.taskId } : undefined;
+      } else if (type === 'authorization') {
+        const request = (await new AuthorizationRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && request.target.taskId ? { taskId: request.target.taskId } : undefined;
+      } else {
+        const request = (await new VaultItems(store, undefined, undefined, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.ownerUserId && request.taskId ? { taskId: request.taskId } : undefined;
+      }
+    }
+    return undefined;
   }
 
   /**

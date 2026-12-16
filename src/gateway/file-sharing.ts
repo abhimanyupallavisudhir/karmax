@@ -83,7 +83,7 @@ export async function publicFileShare(store: Store, id: string): Promise<FileSha
 const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 /** The public page's shell; web/shared-files.js draws the snapshot into it. */
-export function publicFilesHtml(share: FileShare | undefined, options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
+export function publicFilesHtml(share: Pick<FileShare, 'id' | 'path' | 'kind' | 'createdAt'> | undefined, options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
   const name = escape(options.siteName ?? DEFAULT_SITE_NAME);
   const title = share ? escape(share.path.split('/').filter(Boolean).pop() || 'Files') : 'Link unavailable';
   return `<!doctype html>
@@ -102,7 +102,7 @@ export function publicFilesHtml(share: FileShare | undefined, options: { siteNam
       : `<a class="shared-home" href="/">Home</a><a class="btn sm" href="/login">Sign in</a><a class="btn sm primary" href="/signup">Join ${name}</a>`}</nav>
   </header>
   <main class="shared-main shared-files-main">${share ? `
-    <div id="shared-files" data-share="${escape(share.id)}" data-root="${escape(share.path.split('/').filter(Boolean).pop() || 'Files')}"
+    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.kind)}" data-root="${escape(share.path.split('/').filter(Boolean).pop() || 'Files')}"
       data-created="${new Date(share.createdAt).toISOString()}"></div>` : `
     <section class="shared-unavailable"><div class="shared-eyebrow">Shared files</div>
       <h1>Link unavailable</h1><p>This link may have been revoked or sharing turned off.</p>

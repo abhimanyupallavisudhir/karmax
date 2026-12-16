@@ -166,6 +166,8 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
     const handle = h.client.workflow.getHandle(task.id);
     await expect.poll(async () => (await view(handle)).waitingFor, { timeout: 15_000 }).toMatchObject({
       kind: 'human', audience: ['user:a'],
+      // It came by the Responder route (wiki features/automation-tips): an agent Responder could have answered it.
+      route: 'responder',
     });
     expect((await view(handle)).editableParams).toContain('responder');
 
@@ -183,6 +185,9 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
     // instructions it was given (the mock acts on them: `@heard`).
     const answer = final.messages.find((message: any) => message.author === 'responder');
     expect(answer).toMatchObject({ role: 'agent', to: ['agent:do'] });
+    // One line says who took over the question the person was asked.
+    expect(final.messages.filter((message: any) => message.role === 'system' && /took over/.test(message.text ?? '')).map((message: any) => message.text))
+      .toEqual(['The agent Responder took over this question.']);
     expect(answer.text).toContain('heard:');
     expect((await git(repo, ['show', 'main:answer.txt'])).stdout).toContain('rerouted');
   });
@@ -212,6 +217,40 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
 
     await handle.signal('confirm');
     expect((await handle.result()).stage).toBe('done');
+  });
+
+  it('an agent Reviewer taking over a Review parked on a person says so in one line, and decides it', async () => {
+    const repo = await h.makeRepo('reroute-agent');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [routed({ taskId, repo, prompt: '@write a.txt :: hi\n@review done' }, [human('@creator')])],
+    });
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 15_000 }).toBe('human');
+    // A Review wait on people is never a Responder-route question.
+    expect((await view(handle)).waitingFor.route).toBeUndefined();
+    expect(await handle.executeUpdate('updateParams', { args: [{ confirm: { layers: [{ kind: 'agent', provider: 'mock', prompt: '@confirm confirm' }] } }] }))
+      .toEqual({ applied: ['confirm'] });
+    expect((await handle.result()).stage).toBe('done');
+    const notes = (await view(handle)).messages.filter((message: any) => /took over/.test(message.text ?? ''));
+    expect(notes.map((message: any) => [message.role, message.text])).toEqual([['system', 'An agent Reviewer took over this Review.']]);
+  });
+
+  it('a route edit that leaves a person in charge says nothing', async () => {
+    const repo = await h.makeRepo('reroute-quiet');
+    const taskId = newId('task');
+    const handle = await h.client.workflow.start('softwareDev', {
+      taskQueue: TASK_QUEUE,
+      workflowId: taskId,
+      args: [routed({ taskId, repo, prompt: '@write q.txt :: hi\n@review done' }, [human('@creator')])],
+    });
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 15_000 }).toBe('human');
+    await handle.executeUpdate('updateParams', { args: [{ confirm: { layers: [human('@owners')] } }] });
+    await expect.poll(async () => (await view(handle)).waitingFor?.audience, { timeout: 10_000 }).toEqual(['@owners']);
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+    expect((await view(handle)).messages.some((message: any) => /took over/.test(message.text ?? ''))).toBe(false);
   });
 
   it('emptying the route while the gate is parked auto-confirms it (the gate re-reads, not the queue)', async () => {

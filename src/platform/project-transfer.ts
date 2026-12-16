@@ -251,6 +251,10 @@ export class ProjectTransfers {
       for (const share of (await s.kvEntries(`conversation-share-index:${taskId}:`)).filter(e => e.key.startsWith(`conversation-share-index:${taskId}:`))) {
         (await s.kvDelete(`conversation-share:${share.value}`)); (await s.kvDelete(share.key));
       }
+      // Its Review's public links name the old organization: a move ends them.
+      for (const share of (await s.kvEntries(`review-share-index:${taskId}:`)).filter(e => e.key.startsWith(`review-share-index:${taskId}:`))) {
+        (await s.kvDelete(`review-share:${share.value}`)); (await s.kvDelete(share.key));
+      }
     }
     // Cancel outstanding grants and remove app sharing; keeping these keyed by
     // stable task/project IDs would resurrect source authority on a later move.
