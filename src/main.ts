@@ -287,6 +287,11 @@ async function main() {
     const moved = await (await import('./platform/task-authorizer-migration.js')).migrateJudgesToAuthorizerField(store);
     if (moved) console.log(`  • Task Authorizer: ${moved.settings.length} Task default(s) name their Authorizer, ${moved.kept.length} kept${moved.failures.length ? `; ${moved.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • Task Authorizer migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Approval budgets (wiki features/approval-budgets): Authorizers with no budget start at $10; people stay unlimited (once).
+  try {
+    const budgets = await (await import('./platform/approval-budget-migration.js')).migrateApprovalBudgets(store);
+    if (budgets) console.log(`  • Approval budgets: ${budgets.raised.length} Authorizer(s) start at $10, ${budgets.kept.length} kept their budget${budgets.failures.length ? `; ${budgets.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Approval budget migration failed (retried at the next boot): ${(error as Error).message}`); }
   // The github tool added GitHub capabilities to the built-in levels: grants stored before (Authorizers, running
   // tasks) get what their level gained, or they can no longer grant that level (once; wiki features/github-tool).
   try {

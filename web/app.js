@@ -3605,7 +3605,7 @@ function authorizerOptions() {
     ...S.organizationMembers.map((m) => ({ value: `user:${m.userId}`, label: principalLabel({ kind: 'user', userId: m.userId }) })),
     ...S.teams.map((t) => ({ value: `@team:${t.slug}`, label: `Team · ${t.name}` })),
     ...(S.avatars || []).filter((a) => a.callable).map((a) => ({ value: `authorizer:${a.id}`, label: `✦ ${a.name}` })),
-  ];
+  ].map((option) => ({ ...option, badge: approvalPillSlot(option.value) }));
 }
 // Whether you approve automatically in the current organization (loaded once per page).
 function myAutoApprove() {
@@ -3621,7 +3621,7 @@ function authorizerChipsHtml(value, { frozen = false } = {}) {
   const me = S.user?.id;
   return authorizerValueOf(value).map((selector) => {
     const auto = me && (selector === `user:${me}` || selector === '@creator') && myAutoApprove();
-    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
+    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${approvalPillSlot(selector)}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
   }).join('');
 }
 function authorizerFieldHtml(f, own, inherited, { frozen = false, live = '' } = {}) {
@@ -3690,6 +3690,136 @@ globalThis.document?.addEventListener('focusin', (event) => {
   });
   input.dispatchEvent(new Event('focus'));
 });
+
+// ── Approval budgets (wiki features/approval-budgets) ─────────────────────────
+// Beside an Authorizer, a compact pill with what it has left to approve
+// spending ($12.40), coloured by what is left of what it had at its last
+// top-up (≥ 50% green, 20–50% amber, < 20% red; nothing left is always red).
+// Unlimited shows none. A slot (`.ab-slot[data-ab]`) is filled wherever it is
+// rendered; a click opens its history and, for who may, Top up.
+const APPROVAL_PRINCIPAL = /^(user|avatar|task):[^\s,:]+$/;
+const APPROVAL_CACHE_MS = 30_000;
+function approvalPillTone(left, original) {
+  if (left <= 0 || original <= 0) return 'out';
+  const share = left / original;
+  return share >= 0.5 ? 'ok' : share >= 0.2 ? 'low' : 'out';
+}
+function approvalPrincipal(selector) {
+  const value = String(selector || '').replace(/^authorizer:/, 'avatar:').replace(/^task-agent:([^:]+):.*$/, 'task:$1');
+  return APPROVAL_PRINCIPAL.test(value) ? value : '';
+}
+// `add`: an unlimited one shows a quiet "+" for whoever may set it a budget (Settings → People, Profile).
+function approvalPillSlot(selector, { organizationId = '', add = false } = {}) {
+  const principal = approvalPrincipal(selector);
+  return principal ? `<span class="ab-slot" data-ab="${esc(principal)}"${organizationId ? ` data-ab-org="${esc(organizationId)}"` : ''}${add ? ' data-ab-add' : ''}></span>` : '';
+}
+function approvalDay(ts) { return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
+function approvalPillTip(view) {
+  return `${money(view.left, view.currency)} of ${money(view.original, view.currency)} left to approve ${view.automaticOnly ? 'automatically' : 'spending'}${view.toppedUpAt ? ` · topped up ${approvalDay(view.toppedUpAt)}` : ''}`;
+}
+function approvalPillHtml(view, { add = false, organizationId = '' } = {}) {
+  const org = organizationId ? ` data-ab-org="${esc(organizationId)}"` : '';
+  if (!view) return '';
+  if (view.unlimited) return add && view.canTopUp
+    ? `<button type="button" class="ab-pill ab-add" data-ab-open="${esc(view.principal)}"${org} title="Set an approval budget" aria-label="Set an approval budget">+$</button>` : '';
+  const tip = approvalPillTip(view);
+  return `<button type="button" class="ab-pill" data-tone="${esc(approvalPillTone(view.left, view.original))}" data-ab-open="${esc(view.principal)}"${org} title="${esc(tip)}" aria-label="${esc(tip)}">${esc(money(view.left, view.currency))}</button>`;
+}
+function approvalOrg(el) { return el?.dataset?.abOrg || S.organizationId || currentOrg()?.id || ''; }
+const approvalCache = new Map(); // `${org}|${principal}` → { view, at }
+let approvalFill = null;
+function scheduleApprovalPills() {
+  if (approvalFill) return;
+  approvalFill = setTimeout(() => { approvalFill = null; fillApprovalPills().catch(() => {}); }, 30);
+}
+async function fillApprovalPills(root = document) {
+  const slots = [...root.querySelectorAll('.ab-slot[data-ab]:not([data-ab-filled])')];
+  if (!slots.length) return;
+  const wanted = new Map(); // org → Set(principal)
+  for (const slot of slots) {
+    const org = approvalOrg(slot);
+    if (!org) continue;
+    const hit = approvalCache.get(`${org}|${slot.dataset.ab}`);
+    if (hit && Date.now() - hit.at < APPROVAL_CACHE_MS) continue;
+    if (!wanted.has(org)) wanted.set(org, new Set());
+    wanted.get(org).add(slot.dataset.ab);
+  }
+  await Promise.all([...wanted].map(async ([org, principals]) => {
+    const views = await api(`/api/organizations/${encodeURIComponent(org)}/approval-budgets?principals=${encodeURIComponent([...principals].join(','))}`).catch(() => ({}));
+    for (const principal of principals) approvalCache.set(`${org}|${principal}`, { view: views?.[principal] || null, at: Date.now() });
+  }));
+  for (const slot of slots) {
+    if (!slot.isConnected) continue;
+    const org = approvalOrg(slot);
+    slot.dataset.abFilled = '1';
+    slot.innerHTML = approvalPillHtml(approvalCache.get(`${org}|${slot.dataset.ab}`)?.view, { add: slot.hasAttribute('data-ab-add'), organizationId: slot.dataset.abOrg || '' });
+  }
+}
+/** Forget what is shown (after a top-up, a decision): every slot reads it again. */
+function refreshApprovalPills(org) {
+  for (const key of approvalCache.keys()) if (!org || key.startsWith(`${org}|`)) approvalCache.delete(key);
+  document.querySelectorAll('.ab-slot[data-ab-filled]').forEach((slot) => { if (!org || approvalOrg(slot) === org) delete slot.dataset.abFilled; });
+  scheduleApprovalPills();
+}
+function approvalTrailRow(entry) {
+  const sign = entry.amount > 0 ? '+' : entry.amount < 0 ? '−' : '';
+  const task = entry.task ? `<a data-spa href="${esc(taskUrl(entry.task.id, entry.task))}">${esc(entry.task.num != null ? `#${entry.task.num}` : entry.task.title)}</a>` : '';
+  const what = ({
+    'top-up': `${esc(entry.byLabel || '')}${entry.counterpartLabel && entry.counterpartLabel !== entry.byLabel ? ` · from ${esc(entry.counterpartLabel)}` : ''}`,
+    set: esc(entry.byLabel || ''),
+    give: `→ ${esc(entry.counterpartLabel || '')}`,
+    budget: `${esc(entry.byLabel || '')}${entry.note === 'unlimited' ? ' · unlimited' : ''}`,
+    unlimited: `${esc(entry.byLabel || '')} · unlimited`,
+    migration: '',
+    draw: `${task}${entry.byLabel ? ` · ${esc(entry.byLabel)}` : ''}`,
+    refund: `${task} ↩`,
+  })[entry.kind] ?? '';
+  return `<div class="ab-row" data-kind="${esc(entry.kind)}"><span class="ab-row-day">${esc(approvalDay(entry.at))}</span><span class="ab-row-amount">${entry.amount ? `${sign}${esc(money(Math.abs(entry.amount), entry.currency))}` : ''}</span><span class="ab-row-what">${what}</span></div>`;
+}
+function closeApprovalPopover() { document.querySelector('.ab-pop')?.remove(); }
+async function openApprovalPopover(pill) {
+  closeApprovalPopover();
+  const principal = pill.dataset.abOpen;
+  const org = approvalOrg(pill);
+  const pop = document.createElement('div');
+  pop.className = 'ab-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.innerHTML = '<div class="ab-pop-body">…</div>';
+  document.body.appendChild(pop);
+  const place = () => {
+    const r = pill.getBoundingClientRect();
+    pop.style.top = `${Math.round(r.bottom + 6 + window.scrollY)}px`;
+    pop.style.left = `${Math.round(Math.max(8, Math.min(r.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - pop.offsetWidth - 8)))}px`;
+  };
+  place();
+  const path = `/api/organizations/${encodeURIComponent(org)}/approval-budgets/${encodeURIComponent(principal)}`;
+  let view = approvalCache.get(`${org}|${principal}`)?.view;
+  let trail = [];
+  try { const read = await api(path); view = read; trail = read.trail || []; } catch { /* its history is theirs and payment readers' */ }
+  if (!pop.isConnected) return;
+  const head = view && !view.unlimited ? `<div class="ab-pop-head">${approvalPillHtml(view)}<span class="task-sub">${esc(approvalPillTip(view))}</span></div>` : '';
+  const topUp = view?.canTopUp ? `<form class="ab-topup"><input type="number" min="0.01" step="0.01" inputmode="decimal" class="ab-topup-amount" aria-label="Amount" placeholder="${esc(money(1000, view.currency || 'usd').replace(/[\d.,]+/, '…'))}" required><button class="btn sm primary" type="submit">${view.unlimited ? 'Set' : 'Top up'}</button>${view.pool?.startsWith('user:') && !view.unlimited ? '<button class="btn sm ab-unlimited" type="button" title="No approval budget: unlimited">∞</button>' : ''}</form>` : '';
+  pop.querySelector('.ab-pop-body').innerHTML = `${head}${trail.length ? `<div class="ab-trail">${trail.slice(0, 30).map(approvalTrailRow).join('')}</div>` : ''}${topUp}`;
+  place();
+  pop.querySelector('.ab-topup-amount')?.focus();
+  const done = (next) => { approvalCache.set(`${org}|${principal}`, { view: next, at: Date.now() }); refreshApprovalPills(org); closeApprovalPopover(); };
+  pop.querySelector('.ab-topup')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const amount = toMinorUnits(pop.querySelector('.ab-topup-amount').value, view.currency || 'usd');
+    try { done(await api(`${path}/top-up`, { method: 'POST', body: JSON.stringify({ amount }) })); toast('Topped up'); }
+    catch (error) { toast(plainError(error.message), true); }
+  });
+  pop.querySelector('.ab-unlimited')?.addEventListener('click', async () => {
+    try { done(await api(path, { method: 'DELETE' })); } catch (error) { toast(plainError(error.message), true); }
+  });
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const pill = event.target?.closest?.('[data-ab-open]');
+  if (pill) { event.preventDefault(); event.stopPropagation(); openApprovalPopover(pill); return; }
+  if (!event.target?.closest?.('.ab-pop')) closeApprovalPopover();
+}, true);
+globalThis.document?.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeApprovalPopover(); });
+if (globalThis.MutationObserver && globalThis.document?.body) new MutationObserver(scheduleApprovalPills).observe(document.body, { childList: true, subtree: true });
 
 // Read a form's values back out; only return fields CHANGED from inherited.
 function collectForm(root, fields) {
@@ -3906,6 +4036,7 @@ function normalizeComboOption(option) {
     value,
     label: String(option?.label ?? option?.displayName ?? value),
     description: String(option?.description ?? ''),
+    ...(option?.badge ? { badge: String(option.badge) } : {}),
   };
 }
 
@@ -4339,7 +4470,7 @@ function wireCombo(combo, getOptions, onChange, { multiple = false } = {}) {
       .filter((o) => o.value && !others.includes(o.value) && (!q || `${o.value} ${o.label} ${o.description}`.toLowerCase().includes(q)));
     menu.innerHTML = opts.length
       ? opts.map((o) => `<div class="combo-opt" data-v="${esc(o.value)}">
-          <div class="combo-opt-head"><span>${esc(o.label)}</span>${o.label !== o.value ? `<code>${esc(o.value)}</code>` : ''}</div>
+          <div class="combo-opt-head"><span>${esc(o.label)}${o.badge || ''}</span>${o.label !== o.value ? `<code>${esc(o.value)}</code>` : ''}</div>
           ${o.description ? `<div class="combo-opt-description">${esc(o.description)}</div>` : ''}
         </div>`).join('')
       : `<div class="combo-empty">No matching presets — free text is allowed</div>`;
@@ -7825,6 +7956,12 @@ const BRAND_ICON_CHOICES = [
  * available on landing, sign-in, setup and authenticated screens alike. */
 function siteName() { return S.meta?.siteName || 'tavya'; }
 function siteNameMarkup() { return esc(siteName()); }
+/** The wordmark beside the mark: tavya's own reads as its address, "tavya.io",
+ * the ".io" a quieter tone; an installation renamed by its admin shows its name. */
+function wordmarkMarkup() {
+  const name = siteName();
+  return name === 'tavya' ? 'tavya<span class="wordmark-tld">.io</span>' : esc(name);
+}
 
 function applyDocumentBrand() {
   applySkin(S.meta?.skin);
@@ -8072,7 +8209,7 @@ function renderShell() {
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
-          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${siteNameMarkup()}</span></a>
+          <a class="brand" id="brand-home" data-spa data-shortcut="nav.home" href="${esc(homeRoute())}" title="Home">${brandMark()}<span class="wordmark">${wordmarkMarkup()}</span></a>
           <button class="rail-icon rail-collapse" id="rail-collapse" type="button" aria-controls="rail" aria-label="Hide sidebar" title="Hide sidebar">${ICON.panel}</button>
         </div>
         <div class="rail-top">
@@ -9838,7 +9975,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const why = attentionChip(t);
     // "Needs approval" says whose move it is; "Waiting for approval" would repeat it.
     const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
-      : avatar ? avatarChip() : statusHtml('Draft', 'draft');
+      : avatar ? `${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : statusHtml('Draft', 'draft');
     return `
     <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
@@ -10621,7 +10758,7 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
     const open = expanded.has(t.id);
     return `<div class="pick-row" data-nav data-task="${t.id}">
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${t.params?.archived ? ' <span class="chip">Archived</span>' : ''}${t.params?.repeatable ? ' <span class="chip">Repeatable</span>' : ''}${t.params?.avatar ? ` ${avatarChip()}${approvalPillSlot(`avatar:${t.id}`)}` : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}</div>
         <div class="task-sub">${organizationWide && t.projectId !== S.projectId ? projectLabel(t) : ''}${statusHtml(chipLabel, tone)}${priorityFlag(t)}${tagChips(t, false)}</div>
       </div>
       ${mode === 'agent' ? `<span class="pk-caret">${open ? '▾' : '▸'}</span>` : ''}
@@ -15932,7 +16069,9 @@ function reviewActionBtn(a, i, v) {
     return `<a class="btn sm" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener" title="${title}">${label}</a>`;
   // A spend asked of people can be ignored like any request (its to-do item's ✕).
   const ignore = isPayment && a.operation === 'approve' ? waitDismissHtml(v, (item) => item.kind === 'spend' && item.requestId === a.requestId) : '';
-  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
+  // Beside Approve, what you have left to approve spending (nothing when unlimited).
+  const mine = isPayment && a.operation === 'approve' && S.user?.id ? approvalPillSlot(`user:${S.user.id}`) : '';
+  return `<button class="btn sm review-action" data-idx="${i}" data-kind="${esc(a.kind)}" title="${title}">${label}</button>${mine}${ignore}${isPayment && a.operation === 'approve' ? avatarDecisionHtml(a.avatarDecision) : ''}`;
 }
 
 /** Ask for one line of text. With `options.toggle` ({label, tip}) it also offers
@@ -32660,7 +32799,7 @@ function decidedByHtml(request) {
   // Linked only when the console knows its project (it may be another project's).
   const task = maker.taskId && taskRecord(maker.taskId);
   const who = task ? `<a data-spa href="${esc(taskUrl(task.id, task))}">${esc(maker.label)}</a>` : esc(maker.label);
-  return `<span class="task-sub">by ${who}</span>`;
+  return `<span class="task-sub">by ${who}${approvalPillSlot(maker.by)}</span>`;
 }
 
 // An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
@@ -32688,7 +32827,7 @@ function avatarDecisionHtml(decision, options) {
   const text = `<span class="avatar-decision-mark" aria-hidden="true">✦</span>${esc(label)}${decision.scope ? `<span class="avatar-decision-scope"> · ${esc(decision.scope)}</span>` : ''}`;
   const body = linked ? `<a class="avatar-decision-link" data-spa href="${esc(href)}" title="${esc(tip)}">${text}</a>`
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
-  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
+  return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.taskId ? approvalPillSlot(`avatar:${decision.taskId}`) : ''}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
 // Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
@@ -32867,7 +33006,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       ${subTaskAskLine(request)}
       <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
-        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
+        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : `${esc(selector)}${approvalPillSlot(selector)}`;
       }).join(', ')}. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
@@ -32937,7 +33076,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
       <div class="task-sub">${esc(request.reason)}</div>
       <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
-        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
+        return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : `${esc(selector)}${approvalPillSlot(selector)}`;
       }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
@@ -36164,7 +36303,7 @@ function renderAppSignIn(error = '') {
   document.body.classList.remove('landing-active');
   document.title = `Sign in · ${siteName()}`;
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card app-sign-in">
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <button class="btn primary" id="app-sign-in" type="button" title="Opens your browser. New here? Create your account there.">Sign in</button>
     <p class="auth-err" id="app-sign-in-err" role="alert">${esc(error)}</p>
   </div></div>`;
@@ -36760,7 +36899,7 @@ async function hydratePersonalAvatars() {
     <span class="setting-label">${esc(org.name)}</span>
     <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
+    </select>${org.avatarId ? approvalPillSlot(`avatar:${org.avatarId}`, { organizationId: org.organizationId }) : ''}` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
   </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
@@ -36788,7 +36927,7 @@ async function hydrateAutoApprove() {
     const off = !org.allowed;
     return `<div class="setting-row">
       <span class="setting-label">${esc(org.name)}</span>
-      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}</span>
+      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}${approvalPillSlot(`user:${S.user?.id}`, { organizationId: org.organizationId, add: true })}</span>
     </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
@@ -39870,7 +40009,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       renderOrganizationRoles();
       $('#org-members').innerHTML = S.organizationMembers.length ? S.organizationMembers.map((m) => {
         const current = m.authorization || { level: m.profileId || 'viewer', scope: 'organization' };
-        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
+        return `<div class="member-row authz-member-row" data-org-member="${esc(m.userId)}">${personMarkup(m.userId, m.user)}${m.protectedOwner ? '<span class="chip" title="Recovery ownership is protected; authorization remains editable">Owner</span>' : ''}${approvalPillSlot(`user:${m.userId}`, { add: true })}${authorizationEditorHtml(`org-authorization-${m.userId}`, current, authorizationProjects)}${m.userId === S.user?.id ? '' : `<button class="btn sm org-member-sign-out" type="button" title="Stop every task acting for them here and revoke their tokens for this organization">Stop tasks</button>`}<button class="icon-btn org-member-remove" type="button" title="Remove from organization" aria-label="Remove ${esc(userName(m.userId, m.user))}">×</button></div>`;
       }).join('') : '<span class="task-sub">No members.</span>';
       const [teamMembers, invitationList] = await Promise.all([
         Promise.all(S.teams.map((team) => read(`teams/${team.id}/members`).catch(() => []).then((members) => ({ team, members })))),
@@ -41468,7 +41607,7 @@ function renderPublicShell(current, content) {
   document.body.classList.remove('landing-active');
   installPublicLinks();
   const link = (href, label) => `<a href="${href}" data-public${href === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
-  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${siteNameMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
+  $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${wordmarkMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
     <div class="docs-layout"><nav class="docs-nav" aria-label="Documentation">
       ${['Docs', 'Guides'].map((group) => `<div class="docs-nav-group"><span>${group}</span>${sitePages().filter((page) => page.group === group).map((page) => link(page.path, page.label)).join('')}</div>`).join('')}
       <div class="docs-nav-group">${link('/compare', 'Compare')}${current.startsWith('/compare') ? `<div class="docs-nav-sub">${sitePages()
@@ -41751,7 +41890,7 @@ function renderLanding() {
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
-      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${site}</span></a>
+      <a class="landing-brand" href="/" aria-label="${site} home">${brandMark()}<span>${wordmarkMarkup()}</span></a>
       <nav class="landing-nav-actions" aria-label="Site">
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
@@ -41762,6 +41901,7 @@ function renderLanding() {
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
+            <a href="/login" class="landing-menu-sign-in">Sign in</a>
             <a href="/docs" data-public>Docs</a>
             <a href="/pricing" data-public>Pricing</a>
             <a href="/download" data-public>Download</a>
@@ -41838,7 +41978,7 @@ function renderLanding() {
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${wordmarkMarkup()}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);
@@ -41897,7 +42037,7 @@ function renderAuth(intent) {
     + (S.sso ? `<button class="btn" id="sso-btn" type="button"${S.sso.unavailable ? ' disabled title="Company sign-in is temporarily unavailable. Try again in a few minutes."' : ''}>Continue with company SSO</button>` : '');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card auth-card">
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
-    <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
+    <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
     ${S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
     ${social ? `<div class="auth-social">${social}</div><div class="auth-err" id="social-err" role="alert">${S.signInError ? esc(S.signInError) : ''}</div><div class="auth-or"><span>or</span></div>` : ''}
@@ -42814,11 +42954,11 @@ function grantClientChip(client) {
 function grantFrame(inner) {
   document.body.classList.remove('landing-active');
   $('#app').innerHTML = `<div class="login-wrap"><div class="login-card grant-card">
-    <div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>${inner}</div></div>`;
+    <div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>${inner}</div></div>`;
 }
 
 function grantDone(title, text) {
-  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()} ${siteNameMarkup()}</div>
+  $('.grant-card').innerHTML = `<div class="brand grant-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     <h1 class="grant-title">${esc(title)}</h1><p class="task-sub">${esc(text)}</p><a class="btn" href="/">Open ${siteNameMarkup()}</a>`;
 }
 

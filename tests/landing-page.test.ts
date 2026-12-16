@@ -24,10 +24,10 @@ describe('public landing page', () => {
     const ui = await landing();
     const { page } = ui;
     expect(await page.title()).toBe('tavya — the best agent workspace for all your work');
-    expect(await page.locator('.landing-nav .landing-brand span').textContent()).toBe('tavya');
+    expect(await page.locator('.landing-nav .landing-brand > span').textContent()).toBe('tavya.io');
     expect(await page.locator('#lp-film').getAttribute('aria-label')).toBe('tavya’s launch film, 1:33');
     expect(await page.locator('.lp-end .landing-start').innerText()).toBe('Start free');
-    expect(await page.locator('.landing-footer .landing-brand span').textContent()).toBe('tavya');
+    expect(await page.locator('.landing-footer .landing-brand > span').textContent()).toBe('tavya.io');
     // The issue-tracker URL is a repository identifier, not branding.
     expect(await page.locator('.landing-page').innerText()).not.toMatch(/krmax/i);
     expect(ui.errors).toEqual([]);
