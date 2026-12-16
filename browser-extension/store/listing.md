@@ -140,7 +140,7 @@ None are granted at install. Only the one site the user gives a sign-in for is r
 ### Test instructions
 
 ```
-Sign in with the test account below at https://tavya.io. Its organization has Early access on, which the extension needs. Pin the extension, open it, click "Sign in to tavya" (Server: https://tavya.io), sign in with the same account and click Allow. In tavya, open the project "Website", click "New task…" and run: "Open example.com in my browser and tell me its title." The task's computer takes a few minutes to start. A card on the task asks you to allow example.com: click "Allow site". The agent's tab opens in a group "tavya #N" in a window of its own, the popup shows that group with a Stop agents button and lists what the agent did under Activity, and the agent answers "Example Domain".
+Sign in at tavya.io with this account (its organization has Early access on). Open the extension, click "Sign in to tavya", sign in, click Allow. In tavya, open the project "Website" and run a new task: "Open example.com in my browser and tell me its title." Its computer takes a few minutes to start. On the card asking for example.com, click "Allow site". The agent's tab opens in a group "tavya #N" in its own window; the popup shows it, Stop agents and Activity. It answers "Example Domain".
 ```
 
 ## Distribution
