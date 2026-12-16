@@ -6546,6 +6546,7 @@ function installShellListeners() {
   if (installShellListeners.installed) return;
   installShellListeners.installed = true;
   bindKeys();
+  installNewTabKeys();
   document.addEventListener('click', echoClickedShortcut, true);
   installLinkRouter();
   installTagRouter();
@@ -6671,7 +6672,7 @@ async function loadInbox(changed) {
   const before = S.inboxState;
   S.inbox = S.organizations.flatMap((organization) => parts.get(organization.id) || []);
   S.inboxState = inboxState(S.inbox);
-  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, urgencyRank(item.urgency)]));
+  S.announcedInbox = new Map(S.inbox.map((item) => [item.id, { rank: urgencyRank(item.urgency), at: Number(item.createdAt || 0) }]));
   // What arrives about the task in front of the person is read as it arrives,
   // and is not announced to someone already looking at it…
   const arrived = inboxArrivals(seen, S.inbox);
@@ -6714,6 +6715,7 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
       'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+      'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-updated',
       'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
@@ -7055,6 +7057,8 @@ async function searchOnce(flight) {
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
     S.searchResultKey = key;
+    // For me carries how many drafts of yours the list holds: the Drafts chip says so in every view of it.
+    if (typeof r.drafts === 'number') S.draftCounts = { ...S.draftCounts, [scope]: r.drafts };
     S.searchFailed = false;
     S.searchTimedOut = false;
     S.searchPending = false;
@@ -7238,6 +7242,9 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+  // An environment change asking for approval (wiki features/project-environment), and one riding with Review.
+  'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-proposed',
+  'environment.change-updated',
   // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
@@ -7516,6 +7523,7 @@ function connectWs() {
     if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
+    if (ev.type.startsWith('environment.')) environmentReviewCache.delete(ev.taskId);
     if (S.selected && ev.taskId === S.selected) {
       if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
@@ -8146,7 +8154,7 @@ function renderShell() {
       <div class="main"><div class="main-inner" id="main"></div></div>
     </div>
     <span class="ws-offline hidden" id="ws-offline" role="status">Reconnecting — live updates paused</span>
-    <kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd>
+    <div class="key-dock"><kbd class="key-echo" id="key-echo" aria-hidden="true"></kbd><button class="newtab-chip" id="newtab-chip" type="button" aria-live="polite" hidden></button></div>
     <aside class="hosted-onboarding" id="hosted-onboarding" aria-live="polite" hidden></aside>`;
   $('#rail-palette').addEventListener('click', openPalette);
   $('#rail-new-task').addEventListener('click', () => openNewTaskForm());
@@ -8154,6 +8162,8 @@ function renderShell() {
   $('#mobile-ask').addEventListener('click', () => askTavya());
   $('#rail-help').addEventListener('click', openHelp);
   $('#key-echo').addEventListener('animationend', () => echoKeys('')); // faded out
+  $('#newtab-chip').addEventListener('click', () => setNewTab('')); // a click turns it off
+  setNewTab(NEW_TAB.mode); // the shell redrawn: the chip shows what is on
   wireVerificationBanner();
   checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
@@ -8921,6 +8931,7 @@ function effectiveQuery(q, facets = ['run', 'subtask']) {
 // can't be deleted (no ✕). Keep the queries in step with the facets in src/domain/search.ts.
 // Views filter the list; grouping lives in the Group menu, so no view only groups.
 const BUILTIN_VIEWS = [
+  { id: 'builtin:drafts', name: 'Drafts', query: 'is:my-draft -is:archived' },
   { id: 'builtin:scheduled', name: 'Scheduled', query: 'is:scheduled -is:archived sort:nextRun-asc' },
   { id: 'builtin:series', name: 'Repeatable', query: 'is:series -is:archived' },
   { id: 'builtin:archived', name: 'Archived', query: 'is:archived' },
@@ -8935,6 +8946,7 @@ const BUILTIN_VIEWS = [
 const ACTIVE_VIEW_QUERY = '-is:archived';
 const ACTIVE_VIEW = '__active__'; // the chip for every task that isn't archived
 const FOR_ME_VIEW = '__for_me__'; // the default chip: what waits on you
+const DRAFTS_VIEW = 'builtin:drafts'; // beside it: your drafts, which ask nothing
 // The task store lists ready-made tasks, not the project's: the console answers
 // `is:store` itself (the rest of the query filters the store by its words).
 const STORE_VIEW = '__store__';
@@ -8971,10 +8983,12 @@ async function loadOrgViews(organizationId = S.organizationId) {
 function listViewChips(tab = S.tab) {
   // A public view lists every task: nothing there is "for" its reader, and it has no store or saved views.
   if (S.publicView) return [{ id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY }, BUILTIN_VIEWS.find((view) => view.id === 'builtin:archived')];
+  const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
+    drafts,
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
-    ...BUILTIN_VIEWS,
+    ...builtins,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
     ...savedViews(tab).map((v) => ({ id: v.id, name: v.name, icon: v.icon, query: stringifyQuery(v.query || {}), saved: true })),
   ];
@@ -8989,9 +9003,11 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [DRAFTS_VIEW]: conceptText('drafts'), [STORE_VIEW]: conceptText('task-store') };
+  const drafts = S.draftCounts?.[listScope()];
   const chips = listViewChips().map((v, i) => {
-    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
+    const count = v.id === DRAFTS_VIEW && drafts ? ` <span class="view-count">${drafts}</span>` : '';
+    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${count}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
     return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
@@ -9133,7 +9149,8 @@ function tasksView() {
   const count = flat.length;
   const more = r && r.total > r.tasks.length ? r.total - r.tasks.length : 0;
   const canShowMore = more && r.tasks.length < LIST_MAX;
-  const notices = inboxNoticesHtml();
+  const noticeRows = inboxNoticeRows();
+  const notices = noticeRows.length > 0;
   const store = isStoreQuery(S.search);
   let body;
   // Rows sit on one surface, ruled between (`.task-list`): a list, not a stack of cards.
@@ -9152,7 +9169,9 @@ function tasksView() {
         return `<h2 class="task-group-heading">${esc(g.label)} <span class="task-group-count">${gt.length} task${gt.length === 1 ? '' : 's'}</span></h2>${gt.map((t) => row(t)).join('')}`;
       }).join(''));
   } else {
-    body = list(flat.map((t) => row(t)).join(''));
+    // A task's place in the order: how loudly it asks, and when (the server's sort keys).
+    const keyed = flat.map((t) => ({ urgency: urgencyRank(r?.urgency?.[t.id]), at: r?.updated?.[t.id] || 0, html: row(t) }));
+    body = list(withInboxNotices(keyed, noticeRows));
   }
   // Every empty list is one muted line; the query it ran is in the search box.
   const empty = S.searchFailed
@@ -9184,13 +9203,13 @@ function tasksView() {
         <span class="search-ic">⌕</span>
         <input id="task-search" class="task-search" data-shortcut="nav.search" spellcheck="false" autocomplete="off" value="${esc(boxText)}"
           placeholder="Search tasks" aria-label="Search and filter tasks" />
-        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}</span>`}
+        ${S.searchPending ? '<span class="search-pending" role="status">Searching…</span>' : store ? '' : `<span class="search-count">${more ? `${count} of ${r.total}` : count} task${(more ? r.total : count) === 1 ? '' : 's'}${noticeRows.length ? ` · ${noticeRows.length} notice${noticeRows.length === 1 ? '' : 's'}` : ''}</span>`}
         ${policyTip('Type words to search, or filters: status:active  -tag:bug  priority:>=2  group:stage  sort:updated-desc')}
         ${boxText ? `<button class="search-x" id="q-clear" title="Clear (Esc)">✕</button>` : ''}
       </div>
       <div class="organizer-row">${viewsBar()}${queryToolbarHtml(S.search || '', 'q', trailing)}</div>
     </div>
-    ${notices ? `<div class="task-list">${notices}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
+    ${notices && (store || groups) ? `<div class="task-list">${inboxNoticesHtml()}</div>` : ''}${store ? body : body || empty}${!store && canShowMore
       ? `<button type="button" class="btn sm list-more" id="list-more"${S.searchPending ? ' disabled' : ''}>Show ${Math.min(more, LIST_PAGE)} more</button>` : ''}${storeRecsHtml()}`;
 }
 
@@ -9555,7 +9574,12 @@ function attentionChip(t) {
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
     : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
-  return statusHtml(label, 'human', { title, className: `attention ${kind}` });
+  return statusHtml(label, 'human', { title, className: `attention ${kind}` }) + rowUrgencyHtml(t);
+}
+// A row that asks loudly (high, critical) says so, as a notice does; quieter ones say nothing.
+function rowUrgencyHtml(t) {
+  const urgency = S.searchResult?.urgency?.[t.id];
+  return urgency && urgencyRank(urgency) >= urgencyRank('high') ? urgencyChip(urgency) : '';
 }
 // A row's project as a slug — `project` within an organization, `org/project`
 // on the bell's page, whose rows span every organization. A label, not a status:
@@ -13758,13 +13782,15 @@ function addAttemptButton(cls = '') {
 // Follow the rendered links so keyboard navigation uses the same pinned routes
 // and tab selection as clicking an attempt card. A draft's form floats above its
 // task page, so the form's own switcher wins.
-function cycleAttempt(delta) {
-  if (!S.selected || !S.view) return;
+// The attempt card { / } reach (a link to that attempt's page), or null.
+function adjacentAttemptCard(delta) {
+  if (!S.selected || !S.view) return null;
   const cards = [...($('#tf-page') || document).querySelectorAll('[data-attempt-select]')];
   const index = cards.findIndex((card) => card.dataset.attemptSelect === S.selected);
-  if (cards.length < 2 || index < 0) return;
-  cards[(index + delta + cards.length) % cards.length].click();
+  if (cards.length < 2 || index < 0) return null;
+  return cards[(index + delta + cards.length) % cards.length];
 }
+function cycleAttempt(delta) { adjacentAttemptCard(delta)?.click(); }
 
 function wireAttempts(v) {
   document.querySelectorAll('[data-attempt-principal]').forEach((button) => {
@@ -14816,23 +14842,27 @@ function captureConversationScroll(thread) {
   // The message box, the thread's end, holds still while someone writes in it
   // (output arriving above pushes the conversation up, not the caret away) and
   // while it is all that shows.
+  // Pinned, the box shows but the end is not in its place: the reader's row holds.
   const end = thread.querySelector(':scope > .ck-end');
-  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const endShown = !!end && !composerPinned(thread) && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
   const writing = endShown && end.contains(document.activeElement);
   const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
     .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
     key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
-// One button back to the end of the conversation — the latest, the message box,
-// the actions: offered while that end is out of view (an IntersectionObserver
-// on it, not a scroll handler), marked when something arrived since. Where the
-// box takes a message it is "Write a message": the thread glides down and the
-// box takes focus with its draft as it was; else it is ↓ Latest. Wired once per
-// thread, painted on every render.
+// Read back up a conversation, its end — the latest, the message box, the
+// actions — is out of view (an IntersectionObserver on it, not a scroll
+// handler), and two buttons float at the thread's bottom: Reply here opens the
+// message box where you are, and ↓ Latest goes down to the end, marked when
+// something arrived since. Wired once per thread, painted on every render.
+//
+// Reply here pins the box (pinComposer): the one message box, not a copy, made
+// sticky to the bottom of the thread, so you keep reading and scrolling while
+// you write. Scrolled down to where it belongs, it is there already: sticky
+// lets go of it in its own place, and the pin ends (wiki features/task-page).
 function wireConversationEnd(thread, arrived) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
+  if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
   if (!thread.endWired) {
     thread.endWired = true;
     // Away: no part of the end shows above the thread's last 24px.
@@ -14843,13 +14873,25 @@ function wireConversationEnd(thread, arrived) {
       paintConversationEnd(thread);
     }, { root: thread, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
-    // to the visual viewport): the caret of the box being written in stays above it.
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
-    }).observe(thread);
+    // to the visual viewport): the caret of the box being written in stays
+    // above it — a pinned box is above it already, the thread fit to what shows.
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        const active = document.activeElement;
+        if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+        if (composerPinned(thread)) measurePinnedComposer(thread);
+      }).observe(thread);
+      // The pinned box grows as it is written in: ↓ Latest stays above it.
+      thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
+    }
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+    }, { passive: true });
     thread.addEventListener('click', (event) => {
-      if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      if (event.target.closest('.ck-reply')) pinComposer(thread);
+      else if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
+      else if (event.target.closest('.ck-unpin')) unpinComposer(thread);
     });
   }
   // A render may draw the end anew: watch the one on the page.
@@ -14858,6 +14900,16 @@ function wireConversationEnd(thread, arrived) {
     if (thread.endTarget) thread.endObserver.unobserve(thread.endTarget);
     thread.endTarget = end;
     if (end) thread.endObserver.observe(end);
+  }
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (thread.composeObserver && compose !== thread.composeTarget) {
+    if (thread.composeTarget) thread.composeObserver.unobserve(thread.composeTarget);
+    thread.composeTarget = compose;
+    if (compose) thread.composeObserver.observe(compose);
+  }
+  if (composerPinned(thread)) {
+    if (!conversationComposer(thread)) unpinComposer(thread, false);
+    else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
   }
   paintConversationEnd(thread, arrived);
 }
@@ -14868,40 +14920,117 @@ function conversationEndAway(thread) {
     : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
 }
 function conversationComposer(thread) {
-  return thread.querySelector(':scope > .ck-end .followup-input:not([disabled])');
+  return thread?.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
-  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!button) return;
-  const away = conversationEndAway(thread);
+  const latest = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!latest) return;
+  const reply = thread.querySelector(':scope > .ck-latest-dock > .ck-reply');
+  const pinned = composerPinned(thread);
+  // Pinned, the box shows but its place, the end, does not.
+  const away = pinned || conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
-  if (button.hidden !== !away) button.hidden = !away;
-  button.classList.toggle('unread', !!thread.unseenOutput);
-  const write = !!conversationComposer(thread);
-  if (button.dataset.kind !== (write ? 'write' : 'latest')) {
-    button.dataset.kind = write ? 'write' : 'latest';
-    button.innerHTML = write ? ICON.compose : ICON.arrowDown;
+  if (latest.hidden !== !away) latest.hidden = !away;
+  latest.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
+  if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  if (reply) {
+    const offered = away && !pinned && !!conversationComposer(thread);
+    if (reply.hidden !== !offered) reply.hidden = !offered;
+    const hint = commandHint('Reply here', 'task.followUp');
+    if (reply.title !== hint) { reply.title = hint; reply.setAttribute('aria-label', hint); }
   }
-  const label = write ? commandHint(thread.unseenOutput ? 'New messages · Write a message' : 'Write a message', 'task.followUp')
-    : thread.unseenOutput ? 'New messages' : 'Latest';
-  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
 }
-// Down to the end (instantly for a reader who asked for less motion), and into
-// the message box, its draft and caret as they were: a caret never placed goes
-// after the draft. The box is focused quietly, so nothing cuts the glide short.
+// ↓ Latest: down to the end (instantly for a reader who asked for less motion).
+// A pinned box rides down with it and settles in its place.
 function goToConversationEnd(thread) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   thread.scrollTo({ top: thread.scrollHeight, behavior: still ? 'auto' : 'smooth' });
-  const input = conversationComposer(thread);
-  if (input) {
-    input.quietFocus = true;
-    input.focus({ preventScroll: true });
-    input.quietFocus = false;
-    if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
-  }
   thread.unseenOutput = false;
   paintConversationEnd(thread);
+}
+
+// ── The message box, pinned where you read ───────────────────────────────────
+// Pinned, the end of the thread is `position: sticky` to the thread's bottom,
+// its inset set so the box itself sits on the bottom edge and the actions under
+// it hang below, out of sight (styles.css .ck-thread.pinned). Nothing is copied
+// and nothing moves in the page: the draft, caret, attachments and recipient
+// chip are the box's own. The state lives on the thread, which every repaint
+// keeps (patchConversationEnd).
+function composerPinned(thread) {
+  return !!thread?.classList.contains('pinned');
+}
+function pinComposer(thread) {
+  const input = conversationComposer(thread);
+  if (!input) return false;
+  thread.classList.add('pinned');
+  measurePinnedComposer(thread);
+  // Quietly: a focus would otherwise bring the box's place into view.
+  input.quietFocus = true;
+  input.focus({ preventScroll: true });
+  input.quietFocus = false;
+  if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
+  keepCaretInBox(input);
+  paintConversationEnd(thread);
+  return true;
+}
+// `refocus`: the keyboard goes back to the page — the box is out of sight now.
+function unpinComposer(thread, refocus = true) {
+  if (!composerPinned(thread)) return;
+  thread.classList.remove('pinned');
+  const end = thread.querySelector(':scope > .ck-end');
+  // Back in its place, the end is away or not now, not when the observer next reports.
+  if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
+  if (refocus && end?.contains(document.activeElement)) {
+    document.activeElement.blur();
+    thread.focus({ preventScroll: true });
+  }
+  paintConversationEnd(thread);
+}
+// Esc, or ✕: an empty pinned box goes away. One being written stays until it
+// is sent or scrolled home.
+function unpinEmptyComposer() {
+  const thread = document.getElementById('ck-thread');
+  if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
+  unpinComposer(thread);
+  return true;
+}
+function pinnedComposerEmpty(thread) {
+  const box = thread.querySelector(':scope > .ck-end .followup-box');
+  const input = box?.querySelector('.followup-input');
+  return !!input && !input.value.trim() && !box.querySelector('.img-chip, .file-chip');
+}
+// Home: the end is no longer held up off its place (its top is where the
+// thread above it ends), so it is in its place, and the pin ends unseen.
+function mergePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const above = end?.previousElementSibling;
+  if (!above) return;
+  const place = above.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(end).marginTop) || 0);
+  if (end.getBoundingClientRect().top >= place - 1) unpinComposer(thread, false);
+}
+// What the pinned box's CSS needs: how far the end reaches below the box (the
+// actions, which hang out of sight), the thread's bottom padding (a sticky
+// inset counts from inside it), the box's height (↓ Latest floats above it)
+// and the thread's height (the box grows to 40% of it, then scrolls).
+function measurePinnedComposer(thread) {
+  const end = thread.querySelector(':scope > .ck-end');
+  const compose = end?.querySelector(':scope > .ck-compose');
+  if (!compose) return;
+  const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
+  set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
+  set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
+  set('--pin-box', compose.offsetHeight);
+  set('--pin-room', thread.clientHeight);
+}
+// The pinned box scrolls inside once it is as tall as it may be: its caret stays in it.
+function keepCaretInBox(ta) {
+  if (ta.scrollHeight <= ta.clientHeight) return;
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = caretOffset(ta);
+  if (top + line > ta.scrollTop + ta.clientHeight) ta.scrollTop = top + line - ta.clientHeight + (parseFloat(getComputedStyle(ta).paddingBottom) || 0);
+  else if (top < ta.scrollTop) ta.scrollTop = top;
 }
 function lastConversationKey(thread) {
   const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
@@ -14930,6 +15059,8 @@ function settleConversation(thread, fresh, before) {
   // A new answer while the task is open (not the one it opened on), once.
   const spoken = S.spokenAnswers || (S.spokenAnswers = {});
   if (last && target !== last.key && spoken[key] !== target) { spoken[key] = target; readAloud(answer); }
+  // Writing in the pinned box, the reader is reading where they are: the answer waits, marked on ↓ Latest.
+  if (!fresh && composerPinned(thread)) { landings[key] = { key: target, top: thread.scrollTop }; return; }
   const untouched = !!last && !!before && Math.abs(before.top - last.top) < 2;
   if (!fresh && (target === last?.key || !(before?.atBottom || untouched))) return;
   const question = thread.querySelector('[data-land-question]');
@@ -16526,11 +16657,11 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
   if (!wrap || v.stage !== 'review') return;
   const isCurrent = beginAsyncElementRender(wrap);
   try {
-    const all = await loadResourceReview(v, force);
+    const [all, environment] = await Promise.all([loadResourceReview(v, force), loadEnvironmentReview(v, force)]);
     // Until its copies are compared (as it enters Review), none is known to have changed.
     const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
-    if (!items.length) {
+    if (!items.length && !environment) {
       wrap.classList.add('hidden');
       wrap.innerHTML = '';
       return;
@@ -16538,7 +16669,7 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
     const thread = wrap.closest?.('.ck-thread');
     const atBottom = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
     wrap.classList.remove('hidden');
-    wrap.innerHTML = `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
+    wrap.innerHTML = `${environment ? environmentReviewHtml(v, environment) : ''}${!items.length ? '' : `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
       if (item.candidate?.state === 'discarded')
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
@@ -16551,8 +16682,9 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
       return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>`}`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
+    if (environment) wireEnvironmentReview(v, environment, wrap);
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {
       const item = items.find((entry) => entry.resource.id === button.dataset.resourceId);
       const key = `${v.taskId}/${item.resource.id}`;
@@ -16616,6 +16748,57 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
       wireResourceReview(v, true);
     });
   }
+}
+// The environment change riding with a Review (wiki features/project-environment): its diff and runs, applied on
+// confirmation unless excluded. Read with the resources, and from the same cache's lifetime.
+const environmentReviewCache = new Map();
+function loadEnvironmentReview(v, force = false) {
+  const cached = environmentReviewCache.get(v.taskId);
+  if (!force && cached && cached.view.stage === v.stage && (cached.view === v || (v.updatedAt != null && cached.view.updatedAt === v.updatedAt))) return cached.promise;
+  const entry = { view: v };
+  entry.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes`)
+    .then((changes) => changes.filter((change) => change.via === 'review' && change.status === 'pending').at(-1) || null, () => null);
+  environmentReviewCache.set(v.taskId, entry);
+  return entry.promise;
+}
+function environmentReviewHtml(v, change) {
+  const fields = environmentChangeFields(change);
+  const [checked, why] = environmentCheckState(change);
+  const frozen = !!v.state?.applyingResources || !!change.confirmed;
+  return `<div class="resource-review-heading"><b>Environment</b> ${policyTip('Every new task’s computer is made with it. Applied on confirmation unless excluded, once its new commands pass their check.')}</div>
+    <div class="resource-review-list environment-review" data-environment-change="${esc(change.id)}"><div class="resource-review-row"><div class="resource-review-name"><b>${esc(fields)}</b><span class="task-sub environment-check environment-check-${esc(change.checkState)}"${why ? ` title="${esc(why)}"` : ''}>${esc(checked)}</span>${change.held ? `<span class="task-sub">${esc(change.held)}</span>` : ''}</div><div class="resource-review-controls"><span class="task-sub resource-selection-state">${change.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm environment-exclude" aria-pressed="${!!change.excluded}" ${frozen ? 'disabled' : ''}>${change.excluded ? 'Include' : 'Exclude'}</button></div></div>
+    <details class="environment-diff" open><summary>Changes</summary><div class="md">${renderMessageBody([change.why, change.diff].filter(Boolean).join('\n\n'))}</div></details></div>`;
+}
+// Its check, in a word or two, and why (a tooltip): tavya re-runs the Install and Boot commands it adds; Setup's check is its build.
+function environmentCheckState(change) {
+  const count = change.checks.length;
+  const commands = `${count} new command${count === 1 ? '' : 's'}`;
+  if (change.checkState === 'checking') return ['Checking…', `Re-running ${commands} in the task’s computer`];
+  if (change.checkState === 'failed') return ['✗ Check failed', change.checkNote || ''];
+  if (change.checkState === 'not-checked') return ['Not checked', change.checkNote || ''];
+  if (count) return [`✓ ${commands} checked`, ''];
+  return change.change.setup ? ['Setup: checked by its build', 'The image build applying it is its check'] : ['Removes commands only', ''];
+}
+// "Setup and Install in app": the fields a change names.
+function environmentChangeFields(change) {
+  const names = [...(change.change.setup ? ['Setup'] : []), ...Object.keys(change.change.install || {}).map((name) => `Install in ${name}`), ...(change.change.boot ? ['Boot'] : [])];
+  return names.length <= 1 ? names[0] || 'Environment' : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}
+function wireEnvironmentReview(v, change, wrap) {
+  const button = wrap.querySelector('.environment-exclude');
+  if (!button) return;
+  const key = `${v.taskId}/environment:${change.id}`;
+  button.addEventListener('click', async () => {
+    if (resourceChoiceWrites.has(key)) return;
+    const write = { excluded: !change.excluded };
+    button.disabled = true; button.textContent = 'Saving…';
+    write.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes/${encodeURIComponent(change.id)}/selection`, {
+      method: 'PUT', body: JSON.stringify({ excluded: write.excluded }),
+    }).finally(() => { resourceChoiceWrites.delete(key); environmentReviewCache.delete(v.taskId); });
+    resourceChoiceWrites.set(key, write);
+    try { await write.promise; } catch (error) { toast(error.message, true); }
+    wireResourceReview(v, true, wrap);
+  });
 }
 async function waitResourceChoices(taskId) {
   while ([...resourceChoiceWrites.keys()].some((key) => key.startsWith(`${taskId}/`))) {
@@ -17668,7 +17851,7 @@ function conversationPane(v, t) {
   const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+    ? `<div class="ck-compose"><button type="button" class="ck-unpin" title="Close" aria-label="Close">${ICON.dismiss}</button><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
         field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
@@ -17679,9 +17862,10 @@ function conversationPane(v, t) {
     : '';
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
-  // the whole height, and one button (wireConversationEnd) brings them back.
+  // the whole height. Read back, Reply here opens the box where you are, and
+  // ↓ Latest goes back down (wireConversationEnd).
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button><button type="button" class="ck-fab ck-latest" hidden title="Jump to latest" aria-label="Jump to latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -20787,6 +20971,7 @@ const TODO_KINDS = {
   spend: ['$', 'Spending request'],
   'repository-access': ['⎇', 'GitHub access request'],
   relay: ['⌂', 'Browsing through your computer'],
+  environment: ['⚙', 'Environment change'],
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
@@ -20932,13 +21117,13 @@ function todoMarkHtml(item, where) {
 // or dropped line, and its mark-seen tick.
 function statusTagsHtml(item, where) {
   const tags = [];
-  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
+  if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you marked it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
   // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
-  if (item.unseen && statusSeeable(item))
+  if ((item.unseen || item.updated) && statusSeeable(item))
     tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
   return tags.join('');
 }
@@ -21426,7 +21611,7 @@ async function dismissTodo(v, item) {
   // A card item of its own: a step put aside for everyone, anything else put away for the reader.
   if (!todoIsDerived(item)) {
     const step = itemSection(item) === 'you';
-    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, seenAt: Date.now() });
+    todoPatchLocal(v, item.id, step ? { status: 'dropped' } : { putAway: true, archived: true, unseen: false, updated: false, seenAt: Date.now() });
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(item.id)}/dismiss`, { method: 'POST', body: '{}' });
       toast(step ? 'Not now' : 'Put away');
@@ -21667,9 +21852,9 @@ function statusTabItemHtml(v, item, state) {
   const by = todoByline(item);
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
-    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. Back if it changes.';
+    : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
   const mayDismiss = !readOnly && (derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway);
+    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item));
   const dismiss = mayDismiss
     ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
@@ -21680,12 +21865,15 @@ function statusTabItemHtml(v, item, state) {
     // A question's answer is its Reply (below), like any item's.
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
-      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+      ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
+        // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
+        ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
+        : `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
       ? `<button type="button" class="btn sm ghost" data-todo-edit="${esc(item.id)}">Edit</button><button type="button" class="btn sm ghost danger" data-todo-delete="${esc(item.id)}">Delete</button>` : '';
-    const seen = statusSeeable(item) && !readOnly ? (item.unseen
+    const seen = statusSeeable(item) && !readOnly ? (item.unseen || item.updated
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived && !readOnly ? statusPickerHtml(item, state) : '';
@@ -22958,11 +23146,13 @@ function wireFollowupSizing(ta, key) {
       // shrinks the box; the thread keeps its place while the box is measured.
       const thread = ta.closest('#ck-thread');
       const scrollTop = thread?.scrollTop;
+      const inner = ta.scrollTop;
       ta.style.height = 'auto';
       const border = ta.offsetHeight - ta.clientHeight;
       ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = 0;
+      // Pinned, the box stops growing at 40% of the thread and scrolls inside (keepCaretInBox).
+      ta.scrollTop = composerPinned(thread) ? inner : 0;
       if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
@@ -22995,6 +23185,8 @@ function wireFollowupSizing(ta, key) {
 function revealCaret(ta) {
   const thread = ta.closest('#ck-thread');
   if (!thread) return;
+  // A pinned box is on screen wherever the thread is: the reader's place stays.
+  if (composerPinned(thread)) { keepCaretInBox(ta); return; }
   const view = thread.getBoundingClientRect();
   // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
   const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
@@ -23625,13 +23817,14 @@ function followContinuation(v, result) {
 }
 // Put a sent reply on screen at once — even if this browser's event WebSocket
 // is reconnecting; the durable WS copy is de-duplicated by conversationEntries
-// once it lands — then show the end of the conversation and refresh.
-function showSentReply(v, role, result, repaint = true) {
+// once it lands — then show the end of the conversation and refresh. `stay`:
+// sent from the box pinned where the reader is, they stay there (↓ Latest marks it).
+function showSentReply(v, role, result, repaint = true, stay = false) {
   if (result?.message && !S.taskEvents.some((event) => event.type === 'conversation.message' && event.payload?.message?.id === result.message.id)) {
     S.taskEvents.push({ type: 'conversation.message', taskId: v.taskId, ts: result.message.ts, payload: { role: result.role || role, message: result.message } });
   }
   if (!repaint) return;
-  S.conversationSent = `${v.taskId}/${role}`;
+  if (!stay) S.conversationSent = `${v.taskId}/${role}`;
   renderTaskPage();
   setTimeout(refreshTask, 250);
   setTimeout(refreshTasks, 400);
@@ -23677,6 +23870,9 @@ function wireFollowups(v) {
       if (btn.disabled) return;
       btn.disabled = true;
       box.setAttribute('aria-busy', 'true');
+      // Sent from the box pinned where the reader is: they stay where they are.
+      const pinnedThread = () => { const thread = box.closest('#ck-thread') || document.getElementById('ck-thread'); return composerPinned(thread) ? thread : null; };
+      const stay = !!pinnedThread();
       // Attachments still uploading go with this message: Send shows it is waiting for them.
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
@@ -23739,7 +23935,9 @@ function wireFollowups(v) {
         if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
         toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
           ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
-        showSentReply(v, role, null);
+        const pinned = pinnedThread();
+        if (pinned) unpinComposer(pinned);
+        showSentReply(v, role, null, true, stay);
       } catch (e) { toast(e.message, true); }
       finally {
         if (waiting) finishActionFeedback(waiting, sent);
@@ -24882,7 +25080,7 @@ function insightComputeTile(data, tile) {
   if (!c || !(c.totals.activeSeconds || c.totals.diskGbHours || c.previous.activeSeconds || c.credit)) return '';
   const time = insDuration(c.totals.activeSeconds * 1000);
   if (!c.money) return tile('Compute', 'Time machines ran for your tasks', time, insDelta(c.totals.activeSeconds, c.previous.activeSeconds, data.days));
-  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed compute is charged to your credit at ${c.multiplier}× list.`,
+  return tile('Compute', `What providers bill for your tasks' machines and disks, at list price (${time} of machine time). Managed computers are charged to your credit at ${c.multiplier}× list.`,
     insMoney(c.totals.listMicros), insDelta(c.totals.listMicros, c.previous.listMicros, data.days),
     c.totals.chargedMicros ? `${insMoney(c.totals.chargedMicros)} charged` : `${time} machine`);
 }
@@ -25173,7 +25371,7 @@ function insightComputeHtml(data) {
   return `<section class="card ins-card ins-compute"><div class="ins-card-h"><span>Compute</span>${seg}</div>
     <table class="ins-table"><thead><tr><th><span class="sr-only">${esc(by)}</span></th><th class="num ins-time-col" title="Time machines ran">Machine</th>
       ${c.money ? '<th class="num" title="What the provider bills, at its list price">List</th>' : ''}
-      ${charged ? `<th class="num" title="Charged to your compute credit: managed compute at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
+      ${charged ? `<th class="num" title="Charged to your credit: managed computers at ${c.multiplier}× list">Charged</th>` : ''}</tr></thead>
     <tbody>${body}</tbody></table></section>`;
 }
 
@@ -25325,7 +25523,7 @@ function insightCreditHtml(data) {
       axis: [[0, date(0)], [days - 1, date(days - 1)]],
       tip: (i) => `<div class="ins-tip-h">${esc(date(i))}</div>${i <= today ? insTipRow('Charged so far', insMoney(spent[i]), 'var(--accent)')
         : insTipRow('At this pace', insMoney(projection[i]), 'var(--accent)')}${insTipRow('Credit', insMoney(total))}` })}
-    <div class="ins-foot" title="Managed compute is charged at ${data.compute.multiplier}× the provider's list price; your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
+    <div class="ins-foot" title="Managed computers are charged at ${data.compute.multiplier}× the provider's list price; models, images, speech and apps at cost plus fees. Your own accounts never use credit">${esc(`${insMoney(Math.max(0, credit.availableMicros))} left${pace > 0 && spent[today] + pace * (days - 1 - today) > total ? ` · runs out ~${date(Math.min(days - 1, Math.ceil(Math.max(0, total - spent[today]) / pace) + today))}` : ''}`)}</div></section>`;
 }
 
 // Where provider "Any" put this organization's computers, and why.
@@ -25545,6 +25743,10 @@ function operationsHtml(m) {
     <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
   const d = (c, better) => insDelta(c.now, c.prev, days, better);
   const topCause = r.setupByCause.find((cause) => cause.now);
+  // Why agent turns restarted (metrics restartsByCause), in a tooltip's words.
+  const RESTART_CAUSE_WORDS = { deploy: 'tavya updates', restart: 'tavya restarts', 'failure:tools': 'tools didn’t start',
+    'failure:auth': 'sign-in refused', 'failure:sandbox': 'computer failed', 'failure:other': 'other failures',
+    'failure:unknown': 'failures (kind not recorded)', unknown: 'not recorded' };
   const CAUSE_SHORT = { credit: 'out of credit', capacity: 'no computer free', disk: 'disk full', clone: 'clone failed', branch: 'branch missing',
     restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
   const failures = ci.failures;
@@ -25556,7 +25758,8 @@ function operationsHtml(m) {
       t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
     tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
       t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
-    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert',
+    tile('Restarts', `Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert${
+      (r.restartsByCause || []).some((c) => c.now) ? `. Why: ${r.restartsByCause.filter((c) => c.now).map((c) => `${insNum(c.now)} ${RESTART_CAUSE_WORDS[c.cause] || c.cause}`).join(', ')}` : ''}`,
       pct(r.restartRate.now), d(r.restartRate, 'down'),
       `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns${r.deployRestarts?.now ? `, ${insNum(r.deployRestarts.now)} at deploys` : ''}`,
       series(m.daily.series.restarts)),
@@ -30230,6 +30433,8 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// What an Install field is for, on its ⓘ: tavya does not run these itself (wiki features/project-environment).
+const INSTALL_TIP = 'Your agents run these before building or testing; ready images run them ahead.';
 // The Environment card's recipe as its fields show it.
 function environmentRecipe(box) {
   const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
@@ -30270,7 +30475,7 @@ async function hydrateProjectEnvironment(proj) {
       <div class="project-form-grid">
         <label class="form-row wide"><span>Base image <small>(optional)</small></span><input id="environment-image" list="environment-image-options" value="${esc(spec?.image || '')}" placeholder="Use provider default"></label>
         <div class="form-row wide"><span><label for="environment-setup">Setup commands</label> ${policyTip('Baked into builds, before any repository is checked out.')}</span><textarea id="environment-setup" rows="3" placeholder="sudo apt-get install -y postgresql-client">${esc((spec?.setup || []).join('\n'))}</textarea></div>
-        ${installRepos.map((name) => `<label class="form-row wide"><span>Install in ${esc(name)}</span><textarea data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></label>`).join('')}
+        ${installRepos.map((name, index) => `<div class="form-row wide"><span><label for="environment-install-${index}">Install in ${esc(name)}</label> ${policyTip(INSTALL_TIP)}</span><textarea id="environment-install-${index}" data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></div>`).join('')}
         <div class="form-row wide"><span><label for="environment-boot">Boot commands</label> ${policyTip('Run as each task starts.')}</span><textarea id="environment-boot" rows="3" placeholder="npm run db:migrate&#10;python manage.py migrate&#10;uv run python manage.py migrate">${esc((spec?.boot || []).join('\n'))}</textarea></div>
         <label class="switch form-row wide"><input id="environment-docker" type="checkbox" ${spec?.includeDocker ? 'checked' : ''}><span><b>Include Docker ${policyTip('Needed when per-task services run as containers.')}</b></span></label>
       </div>
@@ -31804,9 +32009,12 @@ async function hydratePersonalRelay(card) {
   const r = view.relay || {};
   const attr = 'data-relay-sharing';
   const since = r.since ? new Date(r.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
+  const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
+  const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
   const status = r.online
-    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(r.version || '')}">${esc(r.label || 'A computer')}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
-    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
+    ? `<span class="relay-dot on" aria-hidden="true"></span><span class="personal-what"><span class="personal-name" title="${esc(computersTip)}">${esc(computers.map((c) => c.label).join(', '))}</span><span class="personal-sites setting-muted">${esc(r.connections ? `${r.connections} connection${r.connections === 1 ? '' : 's'} now` : `On since ${since}`)}</span></span>`
+    : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay'}</span></span>`;
   box.innerHTML = `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
@@ -33432,6 +33640,8 @@ async function hydratePersonalApps(card) {
 // every agent in them, the sites agents may use and what they did there.
 const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
   type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
+// "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
+const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
 const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'] };
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
@@ -33467,7 +33677,7 @@ async function hydratePersonalBrowser(card) {
     const task = entry.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: entry.taskId, num: entry.taskNum }))}" data-spa>#${esc(entry.taskNum)}</a>` : `#${esc(entry.taskNum ?? '?')}`;
     const [chip, tone] = BROWSER_OUTCOME_CHIP[entry.outcome] || [];
     return `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(entry.ts).toLocaleString())}">${esc(fmtAgo(entry.ts))}</time>${task}
-      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.site ? ` <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
+      <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.target ? ` “${esc(entry.target)}”` : ''}${entry.site ? `${entry.target || !BROWSER_SITE_OBJECT.has(entry.action) ? ' on' : ''} <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
@@ -34874,8 +35084,11 @@ function markInboxItemReadLocally(item) {
   updateBell();
 }
 // Routine updates (outcomes of tasks you follow) never count toward the badge.
+// It counts what the Inbox lists unread: a row per task (however many of its
+// asks are new) and per notice, so the number matches the rows marked new.
 function inboxUnreadCount() {
-  return (S.inbox || []).filter((item) => item.unread && item.kind !== 'update').length;
+  return new Set((S.inbox || []).filter((item) => item.unread && item.kind !== 'update')
+    .map((item) => isInboxNotice(item) ? `notice:${item.id}` : item.taskId)).size;
 }
 function taskHasUnreadAsk(taskId) {
   return (S.inbox || []).some((item) => item.unread && item.kind !== 'update' && item.taskId === taskId);
@@ -34950,32 +35163,56 @@ function inboxTitle(item, fallback = item.kind) {
 // Every priority is explicit; color and bars make the urgent levels scannable.
 function urgencyChip(urgency) {
   const level = URGENCY_LEVELS[urgencyRank(urgency)];
-  return `<span class="urgency-chip ${level}" aria-label="${level} urgency"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
+  return `<span class="urgency-chip ${level}" aria-label="${level} urgency" title="${esc(conceptText('urgency'))}"><span class="priority-bars" aria-hidden="true">${'▮'.repeat(urgencyRank(level) + 1)}</span> ${level}</span>`;
 }
 
 // Asks that are not a task's — a sign-in to renew, storage over its limit, an
 // Avatar or resource to approve — head the bell's For me list.
+// A notice is about something other than a task: it has a `subject` (sign-ins,
+// service limits, credits…) and a made-up `taskId` (`credential:…`,
+// `service-limit:…`), or no task at all. The page lists every one the bell counts.
+function isInboxNotice(item) {
+  return item.kind !== 'update' && (!!item.subject || !item.taskId) && (item.actionable || item.unread);
+}
 function inboxNotices() {
-  return (S.inbox || []).filter((item) => item.actionable && item.kind !== 'update' && !item.taskId && !item.task)
+  return (S.inbox || []).filter(isInboxNotice)
     .sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency) || b.createdAt - a.createdAt);
 }
 function inboxNoticesHtml() {
-  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return '';
-  return inboxNotices().map((item) => {
-    const projectId = item.subject?.projectId;
-    const organization = organizationById(item.organizationId);
-    const where = (projectId && projectLabel({ projectId }))
-      || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
-    return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
-      ${statusHtml('', 'human', { className: 'task-lead' })}
-      <div class="task-main">
-        <div class="task-title">${esc(inboxTitle(item))}</div>
-        <div class="task-sub">${where}</div>
-      </div>
-      <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
-      <div class="task-right">${urgencyChip(item.urgency)}</div>
-    </div>`;
-  }).join('');
+  return inboxNoticeRows().map((row) => row.html).join('');
+}
+// Each notice's row, with where it sorts among the tasks: by urgency, then time.
+function inboxNoticeRows() {
+  if (S.tab !== 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW) return [];
+  return inboxNotices().map((item) => ({ urgency: urgencyRank(item.urgency), at: item.createdAt || 0, html: inboxNoticeHtml(item) }));
+}
+function inboxNoticeHtml(item) {
+  const projectId = item.subject?.projectId;
+  const organization = organizationById(item.organizationId);
+  const where = (projectId && projectLabel({ projectId }))
+    || (organization ? `<span class="task-project" title="${esc(organization.name)}"><span class="task-project-org">${esc(orgSlug(organization))}</span></span>` : '');
+  return `<div class="task-row inbox-row ${item.unread ? 'unread' : ''}" data-inbox="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(inboxTitle(item))}">
+    ${statusHtml('', 'human', { className: 'task-lead' })}
+    <div class="task-main">
+      <div class="task-title">${esc(inboxTitle(item))}</div>
+      <div class="task-sub">${where}</div>
+    </div>
+    <div class="task-state">${statusHtml(inboxRowLabel(item), 'human', { className: `attention ${item.kind}` })}</div>
+    <div class="task-right">${urgencyChip(item.urgency)}</div>
+  </div>`;
+}
+// One list, most urgent first, then newest (the server's `for:` order): the
+// notices go between the task rows where their urgency and time put them.
+function withInboxNotices(rows, notices) {
+  if (!notices.length) return rows.map((row) => row.html).join('');
+  const out = [];
+  let next = 0;
+  for (const row of rows) {
+    while (next < notices.length && (notices[next].urgency > row.urgency
+      || (notices[next].urgency === row.urgency && notices[next].at >= row.at))) out.push(notices[next++].html);
+    out.push(row.html);
+  }
+  return [...out, ...notices.slice(next).map((notice) => notice.html)].join('');
 }
 // A notice links to what it is about, so it opens in a new tab too (and still
 // counts as read); a plain click marks it read and navigates in place.
@@ -36101,15 +36338,41 @@ async function appSignIn() {
   if (keepsToken && answer.deviceToken) await signIn.saveDeviceToken({ token: answer.deviceToken }).catch(() => {});
   return boot();
 }
+// Who answered a push: the push service as people know it (the push log, wiki features/push-and-voice § Push log).
+function pushServiceName(service) {
+  const host = String(service || '');
+  if (host === 'Firebase' || /(^|\.)(googleapis|google)\.com$/.test(host)) return 'Google';
+  if (/(^|\.)push\.apple\.com$/.test(host)) return 'Apple';
+  if (/(^|\.)push\.services\.mozilla\.com$/.test(host)) return 'Mozilla';
+  if (/(^|\.)notify\.windows\.com$/.test(host)) return 'Microsoft';
+  return host === 'desktop app' ? 'the app' : host || 'the push service';
+}
+// What became of a push, in a few words: "taken by Google", "refused (403)".
+function pushOutcomeText(send) {
+  const by = pushServiceName(send.service);
+  if (send.outcome === 'accepted') return send.service === 'desktop app' ? 'shown by the app' : `taken by ${by}`;
+  if (send.outcome === 'gone') return `${by} no longer knows it`;
+  if (send.outcome === 'skipped') return 'app not running';
+  return `${send.outcome === 'refused' ? 'refused' : 'failed'}${send.status ? ` (${send.status})` : ''}`;
+}
+// A device's last push: when, and what its push service did with it; the tooltip says what "taken" means.
+function pushLastSendHtml(device) {
+  const send = device.lastSend;
+  if (!send) return device.lastPushedAt ? `Last alert ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`;
+  const tip = send.outcome === 'accepted' && send.service !== 'desktop app'
+    ? `${pushServiceName(send.service)} took the alert for this device. If it didn’t show, check the device’s notification settings for ${siteName()} and its browser.`
+    : send.detail || pushOutcomeText(send);
+  return `<span class="push-last-send${send.outcome === 'accepted' ? '' : ' warn'}" title="${esc(tip)}">${send.test ? 'Test alert' : 'Last alert'} ${esc(fmtAgo(send.at))} · ${esc(pushOutcomeText(send))}</span>`;
+}
 function pushDevicesHtml(devices, current, blocked = false) {
   const others = devices.filter((device) => device.id !== current?.id);
   return `<div class="setting-row" id="push-device-row">
       <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
-      <span class="setting-value"></span>
+      <span class="setting-value setting-muted">${current?.lastSend ? pushLastSendHtml(current) : ''}</span>
       <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
-      <span class="setting-value setting-muted">${device.lastPushedAt ? `Last push ${esc(fmtAgo(device.lastPushedAt))}` : `Added ${esc(fmtAgo(device.createdAt))}`}</span>
+      <span class="setting-value setting-muted">${pushLastSendHtml(device)}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop push to ${esc(device.label || 'this device')}" title="Stop push to ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
     </div>`).join('')}`;
 }
@@ -36176,9 +36439,17 @@ function setNotifyPref(level, behaviour, on) {
 }
 // Announce new asks and priority increases after the first list; opening the
 // app must never replay the backlog as a burst of notifications.
+// A row seen before arrives again when it got louder, or was asked anew (a newer
+// createdAt: #1494's second SMS code, as critical as the first, showed nothing).
 function inboxArrivals(previous, items) {
-  return previous ? items.filter((item) => item.unread && (!previous.has(item.id)
-    || (previous instanceof Map && urgencyRank(item.urgency) > previous.get(item.id)))) : [];
+  return previous ? items.filter((item) => {
+    if (!item.unread) return false;
+    if (!previous.has(item.id)) return true;
+    const seen = previous instanceof Map ? previous.get(item.id) : undefined;
+    if (seen === undefined) return false;
+    return typeof seen === 'number' ? urgencyRank(item.urgency) > seen
+      : urgencyRank(item.urgency) > seen.rank || Number(item.createdAt || 0) > seen.at;
+  }) : [];
 }
 // `here`: asks about the task on screen (read as they arrived): no system popup
 // over the page they are on (the in-app alert shows in its place), and their
@@ -36889,7 +37160,7 @@ function notificationsCard() {
         <span class="urgency-chip ${level}">${level.charAt(0).toUpperCase() + level.slice(1)}</span>
         ${behaviours.map((behaviour) => { const server = SERVER_BEHAVIOURS.includes(behaviour.key); return `<span><input type="checkbox" data-notify="${level}:${behaviour.key}"
           aria-label="${behaviour.label} for ${level} urgency" ${behaviour.key === 'email' && !emailReady ? `title="${esc(headTip.email)}"` : ''} ${(server ? serverValue(behaviour.key, level) : prefs[level][behaviour.key]) ? 'checked' : ''} ${server && (behaviour.key === 'email' && !emailReady || S.deliveryPreferences?.organizationId !== S.organizationId) ? 'disabled' : ''}/></span>`; }).join('')}
-        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification">Test</button></span>
+        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification here, and to your devices if Push is on">Test</button></span>
       </div>`).join('')}
     </div>
     <div class="setting-rows ruled">
@@ -36953,17 +37224,30 @@ function wireNotificationsCard() {
     if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
       Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
-  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', () => {
+  $('#main').querySelectorAll('[data-notify-test]').forEach((button) => button.addEventListener('click', async () => {
     const level = button.dataset.notifyTest;
     const behaviour = notifyPrefs()[level];
     if (behaviour.visual) showVisualNotification({ id: `test-${level}`, urgency: level, kind: 'escalated', task: { title: `Test ${level} notification` } });
     if (behaviour.sound) playNotificationSound(level);
     const shown = behaviour.notify && showSystemNotification({ id: `test-${level}`, urgency: level,
       kind: 'escalated', task: { title: `Test ${level} notification` } });
-    toast(behaviour.notify && !shown
-      ? 'Allow notifications in this browser to see the popup.'
-      : behaviour.notify || behaviour.sound || behaviour.visual ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
-    behaviour.notify && !shown);
+    // Pushed at this level: every device of theirs rings too, and says what its push service did
+    // (#1494: FCM took two alerts that neither device showed). Its popup here replaces the one above (same tag).
+    let sent = [];
+    if ($('#main').querySelector(`[data-notify="${level}:push"]`)?.checked) {
+      button.disabled = true;
+      try { sent = (await api('/api/user/push-test', { method: 'POST', body: JSON.stringify({ urgency: level }) })).sent; }
+      catch (error) { if (error.status !== 409) return toast(error.message, true); }
+      finally { button.disabled = false; }
+      wirePushDevices().catch(() => {});
+    }
+    const failed = sent.filter((send) => send.outcome !== 'accepted');
+    const here = behaviour.notify || behaviour.sound || behaviour.visual;
+    toast(failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.`
+      : behaviour.notify && !shown && !sent.length ? 'Allow notifications in this browser to see the popup.'
+      : sent.length ? `Sent a ${level} notification${here ? ' here and' : ''} to ${sent.length} device${sent.length === 1 ? '' : 's'}.`
+      : here ? `Sent a ${level} notification.` : `${level} notifications are silent.`,
+    failed.length > 0 || (behaviour.notify && !shown && !sent.length));
   }));
   $('#notify-permission')?.addEventListener('click', async () => {
     try { await Notification.requestPermission(); } catch {}
@@ -38312,7 +38596,7 @@ function openModelGatewayDialog(gateway, onSaved) {
       <label class="form-row"><span>API key</span><input class="gateway-key" type="password" autocomplete="off" placeholder="${gateway?.keyConfigured ? 'Saved · leave blank to keep' : 'Key the gateway accepts'}"></label>
       <label class="form-row"><span>Models ${policyTip('As Claude Code or Codex names them, comma-separated')}</span>
         <input class="gateway-models" value="${esc((gateway?.models || []).join(', '))}" placeholder="claude-opus-5-5, claude-haiku-5-5, gpt-6.1-sol"></label>
-      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price; organizations pay this × their compute markup')}</span>
+      <label class="form-row"><span>Price × list ${policyTip('× each model’s API list price: what this gateway costs you. Organizations pay it plus payment fees')}</span>
         <input class="gateway-price" type="number" min="0.01" max="100" step="0.01" value="${esc(String(gateway?.priceMultiplier ?? 1))}"></label>
       <label class="switch"><input class="toggle gateway-enabled" type="checkbox" ${gateway?.enabled ? 'checked' : ''}>Offer to organizations</label></div>
     <div class="modal-actions">${gateway ? '<button class="btn danger gateway-delete" type="button">Delete</button>' : ''}<span class="label-row-fill"></span><button class="btn gateway-cancel" type="button">Cancel</button><button class="btn primary gateway-save" type="button">Save</button></div></div>`;
@@ -38866,7 +39150,7 @@ function planBillingMarkup(e, state) {
       <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
     ${giftRows}
-    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
+    ${computePrice ? planRow('markup', 'Markup', `Over what providers charge for this organization's computers. Models and what agents buy stay at cost plus fees, or this if lower. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
@@ -40096,7 +40380,7 @@ function newProject(options) {
   const renderInstall = () => {
     const typed = Object.fromEntries([...host.querySelectorAll('[data-install]')].map((field) => [field.dataset.install, field.value]));
     const names = [...new Set(projectRepositories().map(repositoryCheckoutName))];
-    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
+    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)} ${policyTip(INSTALL_TIP)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
   };
   const renderGit = () => {
     const box = $in('.np-git');
@@ -40329,12 +40613,19 @@ function fuzzyScore(q, s) {
 
 // -- the assembled registry ---------------------------------------------------
 // A command that goes somewhere: its `href` is where, so the palette offers it
-// as a link (it opens in a new tab too) and running it goes there in place.
+// as a link (it opens in a new tab too), a tapped Shift opens it in a new tab
+// (runCommand), and running it goes there in place. Every command that opens a
+// place declares `href` (web/keynav.test.cjs fails on one that navigates without);
+// `href` may answer null where the command opens nothing this time.
 function navCommand(href) { return { href, run: () => go(href()) }; }
 // Host commands. `key` is only the fallback — the binding of record comes from
 // the server's command registry (S.contributions), so packages can rebind ids.
 const HOST_COMMANDS = [
-  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', run: () => openPalette() },
+  // The palette picks the place: a pending new tab waits for its pick (keepsNewTab).
+  { id: 'nav.commandPalette', title: 'Command palette', key: 'meta+k', group: 'General', keepsNewTab: true, run: () => openPalette() },
+  // A tapped Shift / two taps (not keybindings: the tap detector runs them); here for the palette.
+  { id: 'nav.newTabNext', title: 'Open the next in a new tab', key: null, sub: '⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab('armed') },
+  { id: 'nav.newTabLock', title: 'Open all in new tabs', key: null, sub: '⇧ ⇧', group: 'General', keepsNewTab: true, available: () => !narrowViewport(), run: () => setNewTab(NEW_TAB.mode === 'locked' ? '' : 'locked') },
   { id: 'help.keyboard', title: 'Keyboard shortcuts', key: '?', group: 'General', run: () => openHelp() },
   // Opens the task form, in the project new tasks go to (Home's choice, else the open project).
   // `n` picks a template (0, the Task defaults, is Enter); `N` skips the picker.
@@ -40342,7 +40633,7 @@ const HOST_COMMANDS = [
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
   // On a settings page / searches its settings; elsewhere, the tasks.
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => {
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', inPlace: true, run: () => {
     const settings = settingsSearchField();
     if (settings) { settings.focus(); settings.select(); return; }
     if (!isTaskListTab()) switchTab('tasks');
@@ -40382,8 +40673,9 @@ function allCommands() {
   const add = (c) => out.push({ available: true, ...c, keys: c.keybinding ? parseKeybinding(c.keybinding) : null });
   for (const h of HOST_COMMANDS) {
     const d = declared.get(h.id);
-    add({ id: h.id, title: d?.title || h.title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      ...(h.available ? { available: h.available() } : {}) });
+    const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
+    add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
   viewCommands().forEach(add);
@@ -40394,12 +40686,15 @@ function allCommands() {
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
   const rail = inRail();
   const listy = ['tasks', 'home', 'queue'].includes(S.tab) && !rail;
-  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
-  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
+  // With a task open, j/k open the next task: a place (its address), so a tapped Shift opens it in a new tab.
+  add({ id: 'list.next', title: 'Next task / row', keybinding: 'j', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(1) : null), run: () => (S.selected ? openAdjacentTask(1) : moveCursor(1)) });
+  add({ id: 'list.prev', title: 'Previous task / row', keybinding: 'k', group: 'List', palette: false, available: listy || (!rail && !!S.selected),
+    href: () => (S.selected ? adjacentTaskHref(-1) : null), run: () => (S.selected ? openAdjacentTask(-1) : moveCursor(-1)) });
   add({ id: 'list.next.arrow', title: 'Next task / row', keybinding: 'ArrowDown', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(1) });
   add({ id: 'list.prev.arrow', title: 'Previous task / row', keybinding: 'ArrowUp', group: 'List', palette: false, help: false, available: listy && !S.selected, run: () => moveCursor(-1) });
-  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
-  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, run: openCursorRow });
+  add({ id: 'list.open', title: 'Open selected row', keybinding: 'o', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
+  add({ id: 'list.open.enter', title: 'Open selected row', keybinding: 'Enter', group: 'List', palette: false, help: false, available: listy && !S.selected && !!S.cursorId, href: () => rowHref(cursorRow()), run: openCursorRow });
   add({ id: 'list.archive', title: 'Archive / unarchive selected row', keybinding: 'e', group: 'List', palette: false, available: listy && !S.selected && !!S.cursorId, run: archiveCursorRow });
   // Projects rail (after g p): j/k walk projects + global entries, ↵ selects,
   // Esc returns. Same keys as the list — the two contexts are exclusive.
@@ -40407,16 +40702,16 @@ function allCommands() {
   add({ id: 'rail.prev', title: 'Previous project', keybinding: 'k', group: 'Projects', palette: false, available: rail, run: () => moveRail(-1) });
   add({ id: 'rail.next.arrow', title: 'Next project', keybinding: 'ArrowDown', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(1) });
   add({ id: 'rail.prev.arrow', title: 'Previous project', keybinding: 'ArrowUp', group: 'Projects', palette: false, help: false, available: rail, run: () => moveRail(-1) });
-  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, run: () => document.activeElement?.click() });
-  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, run: () => document.activeElement?.click() });
+  add({ id: 'rail.open', title: 'Switch to project / open entry', keybinding: 'Enter', group: 'Projects', palette: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
+  add({ id: 'rail.open.o', title: 'Switch to project / open entry', keybinding: 'o', group: 'Projects', palette: false, help: false, available: rail, href: () => linkHref(document.activeElement), run: () => document.activeElement?.click() });
   // Task-page navigation (host grammar, like j/k): u goes back to the list
   // (Gmail-style — Esc does too, once overlays are popped), [ / ] switch the
   // page's views, { / } its attempts, i the details rail, t the terminal. Documented in the help panel's static "On a task page" section
   // (help: false here) so they're discoverable before a page is open.
   add({ id: 'task.back', title: 'Back to the list', keybinding: 'u', group: 'Task', help: false, available: !!S.selected, run: () => closeTask(), href: () => taskBackRoute() });
   const attemptsAvailable = !!(S.selected && S.view && document.querySelectorAll('[data-attempt-select]').length > 1);
-  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
-  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
+  add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(-1)), run: () => cycleAttempt(-1) });
+  add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, href: () => linkHref(adjacentAttemptCard(1)), run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
   add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
   add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
@@ -40534,8 +40829,16 @@ function openActionForm(a) {
 
 // Focus the selected conversation's follow-up box — the box lives per-agent on
 // the Check-in tab, so switch there first if another tab is showing.
+// f: into the message box — read back up the conversation, opened where you are (Reply here).
 function focusFollowup() {
   if (S.taskTab !== 'checkin') setTaskTab('checkin');
+  const thread = document.getElementById('ck-thread');
+  const input = conversationComposer(thread);
+  if (input && (composerPinned(thread) || conversationEndAway(thread))) {
+    if (composerPinned(thread)) input.focus({ preventScroll: true });
+    else pinComposer(thread);
+    return;
+  }
   document.querySelector('.followup-input:not([disabled])')?.focus();
 }
 
@@ -40562,6 +40865,8 @@ function cursorRow() { return cursorRows().find((r) => rowKey(r) === S.cursorId)
 // link router only fires for anchors), so click that; draft rows carry their
 // own click handler on the div, so fall back to the row itself.
 function openListRow(row) { if (row) (row.querySelector('a.row-link') || row).click(); }
+// Where a row's link goes (a draft row has none: it opens the form).
+function rowHref(row) { return linkHref(row?.querySelector('a.row-link')); }
 function openCursorRow() { openListRow(cursorRow()); }
 function archiveCursorRow() { cursorRow()?.querySelector('[data-archive],[data-unarchive]')?.click(); }
 // With a task page open, j/k walk the same task order the list shows — when the
@@ -40576,11 +40881,15 @@ function taskOrder() {
     .slice().sort(byLastUpdate)
     .map((t) => t.id);
 }
-function openAdjacentTask(delta) {
+function adjacentTask(delta) {
   const order = taskOrder();
   // A key pressed before the previous step's page opened continues from its target.
   const i = order.indexOf(S.taskWalkTarget || S.selected);
-  const next = order[i < 0 ? 0 : i + delta];
+  return order[i < 0 ? 0 : i + delta] || null;
+}
+function adjacentTaskHref(delta) { const next = adjacentTask(delta); return next ? taskUrl(next) : null; }
+function openAdjacentTask(delta) {
+  const next = adjacentTask(delta);
   if (!next) return;
   S.cursorId = S.taskWalkTarget = next;
   goToTask(next);
@@ -40690,7 +40999,7 @@ function toolbarButtons() {
 function toolbarCommands() {
   return toolbarButtons().slice(0, 9).map((b, i) => ({
     id: `tool.${i + 1}`, title: b.dataset.tool, keybinding: `. ${i + 1}`, group: 'Toolbar', help: false,
-    target: b, run: () => b.click(),
+    target: b, href: () => linkHref(b), run: () => b.click(),
   }));
 }
 
@@ -40778,6 +41087,131 @@ function submitsByKey(button) {
   return !!field && submitTarget(field) === button;
 }
 
+// -- Shift tap: open in a new tab (wiki features/keyboard-shortcuts § New tab) --
+// Shift pressed and released alone (within NEW_TAB_TAP_MS, nothing else pressed,
+// no mouse button, wheel or IME composition, not in a field) arms "the next
+// shortcut that opens a place opens it in a new tab"; two taps within
+// NEW_TAB_DOUBLE_MS lock it on until two taps again (or Esc). A held Shift (⇧T,
+// capitals, Shift+click, Shift+wheel) is never a tap. One rule decides what
+// opens a place: the command's `href` (runCommand), or for Enter on a focused
+// link or list row, where that link goes. Per page: a new tab starts unlocked.
+const NEW_TAB_TAP_MS = 500;
+const NEW_TAB_DOUBLE_MS = 400;
+const NEW_TAB_IDLE_MS = 2000;
+const NEW_TAB = { mode: '', held: false, clean: false, down: 0, lastTap: 0, before: '', pointer: false, timer: 0, choosing: false, pushes: 0 };
+const NEW_TAB_TIPS = {
+  armed: 'The next shortcut opens in a new tab · Esc cancels',
+  locked: 'Shortcuts open in new tabs · ⇧ ⇧ or Esc to stop',
+};
+function setNewTab(mode) {
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.mode = mode;
+  NEW_TAB.lastTap = 0; // a tap after Esc, a pick or a click starts afresh
+  NEW_TAB.choosing = false;
+  if (mode === 'armed') NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+  const chip = typeof document !== 'undefined' && document.getElementById('newtab-chip');
+  if (!chip) return;
+  chip.hidden = !mode;
+  chip.classList.toggle('locked', mode === 'locked');
+  chip.title = NEW_TAB_TIPS[mode] || '';
+  chip.setAttribute('aria-label', NEW_TAB_TIPS[mode] || '');
+  chip.innerHTML = mode ? `${mode === 'locked' ? ICON.lock : ''}<span>⇧ new tab</span>` : '';
+}
+/** The one-shot is spent (a lock stays). */
+function consumeNewTab() { if (NEW_TAB.mode === 'armed') setNewTab(''); }
+/** A key while armed restarts its idle time, unless a chooser (the palette) holds it. */
+function newTabActivity() {
+  if (NEW_TAB.mode !== 'armed' || NEW_TAB.choosing) return;
+  clearTimeout(NEW_TAB.timer);
+  NEW_TAB.timer = setTimeout(() => setNewTab(''), NEW_TAB_IDLE_MS);
+}
+// From the key event itself, so the browser counts it as the person's gesture.
+// In the desktop app this opens a tavya window on that page (desktop/src/main.cjs).
+function openInNewTab(url) { window.open(url, '_blank', 'noopener'); }
+/** Where a link element goes, or null: not a link, a same-page `#…`, script or download. */
+function linkHref(el) {
+  const a = el?.closest?.('a[href]');
+  const raw = a?.getAttribute('href');
+  if (!a || !raw || raw.startsWith('#') || /^javascript:/i.test(raw) || a.hasAttribute('download')) return null;
+  return a.href;
+}
+function commandHref(command) {
+  try { return command.href?.() || null; } catch { return null; }
+}
+/** Run a registry command: with a new tab pending, one that opens a place opens it there instead. */
+function runCommand(command, { keys = '', newTab = !!NEW_TAB.mode } = {}) {
+  const href = newTab ? commandHref(command) : null;
+  if (command.keepsNewTab && NEW_TAB.mode === 'armed') { clearTimeout(NEW_TAB.timer); NEW_TAB.choosing = true; }
+  else consumeNewTab();
+  if (keys) echoKeys(href ? `⇧ ${keys}` : keys, href ? `${command.title} · new tab` : command.title);
+  if (href) return openInNewTab(href);
+  // The rule's guard: a command that adds a page to the history opens a place, so it
+  // must say where (`href`) — else a tapped Shift could not send it to a new tab.
+  // `inPlace` marks the few that move this page only to do their work here (/ searches).
+  const from = currentPath(), pushes = NEW_TAB.pushes;
+  const result = command.run();
+  if (!command.href && !command.inPlace && NEW_TAB.pushes !== pushes && currentPath() !== from) {
+    const error = new Error(`The shortcut ${command.id} opens a place but declares no href (web/app.js runCommand)`);
+    if (typeof reportError === 'function') reportError(error); else console.error(error);
+  }
+  return result;
+}
+function newTabShiftDown(e) {
+  if (e.repeat) return;
+  if (NEW_TAB.held) { NEW_TAB.clean = false; return; } // both Shifts: a layout switch, not a tap
+  NEW_TAB.held = true;
+  NEW_TAB.down = e.timeStamp;
+  NEW_TAB.clean = !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && !NEW_TAB.pointer
+    && !takesTypedKeys(e.target) && !narrowViewport();
+}
+function newTabShiftUp(e) {
+  const tap = NEW_TAB.held && NEW_TAB.clean && e.timeStamp - NEW_TAB.down <= NEW_TAB_TAP_MS && !e.isComposing && !takesTypedKeys(e.target);
+  NEW_TAB.held = NEW_TAB.clean = false;
+  if (!tap) return;
+  if (NEW_TAB.lastTap && e.timeStamp - NEW_TAB.lastTap <= NEW_TAB_DOUBLE_MS) return setNewTab(NEW_TAB.before === 'locked' ? '' : 'locked');
+  const before = NEW_TAB.mode;
+  // One tap arms, one more (later) disarms; a lock needs two taps to undo.
+  if (before !== 'locked') setNewTab(before ? '' : 'armed');
+  NEW_TAB.before = before;
+  NEW_TAB.lastTap = e.timeStamp;
+}
+// Esc pops the topmost layer first: an open dialog or full screen, then this.
+function newTabEscape(e) {
+  const covered = takesTypedKeys(e.target) || !!topSurface() || !!$('.ck-fullscreen');
+  if (NEW_TAB.mode === 'armed' || !covered) setNewTab('');
+  if (covered) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  resetChord();
+}
+function installNewTabKeys() {
+  if (installNewTabKeys.done) return;
+  installNewTabKeys.done = true;
+  // Counts the pages added to the history, for runCommand's guard.
+  const push = history.pushState;
+  history.pushState = function pushState(...args) { NEW_TAB.pushes++; return push.apply(this, args); };
+  // Capture, on the window: before any handler that stops a key, so a held Shift is always seen.
+  addEventListener('keydown', (e) => {
+    if (e.key === 'Shift') return newTabShiftDown(e);
+    if (NEW_TAB.held) NEW_TAB.clean = false;
+    NEW_TAB.lastTap = 0; // Shift, a key, Shift is not a double tap
+    if (!NEW_TAB.mode || isBareModifier(e.key)) return;
+    if (e.key === 'Escape') return newTabEscape(e);
+    newTabActivity();
+  }, true);
+  addEventListener('keyup', (e) => { if (e.key === 'Shift') newTabShiftUp(e); }, true);
+  // A Shift+click or Shift+wheel (sideways scrolling) holds Shift for the mouse.
+  const pointer = (e) => { NEW_TAB.pointer = e.buttons !== 0; NEW_TAB.lastTap = 0; if (NEW_TAB.held) NEW_TAB.clean = false; };
+  addEventListener('pointerdown', pointer, true);
+  addEventListener('pointerup', pointer, true);
+  addEventListener('pointercancel', () => { NEW_TAB.pointer = false; }, true);
+  addEventListener('wheel', () => { if (NEW_TAB.held) NEW_TAB.clean = false; }, { capture: true, passive: true });
+  // Leaving the window (a key up we never see) drops a pending tap and the one-shot; a lock stays.
+  const away = () => { NEW_TAB.held = NEW_TAB.clean = NEW_TAB.pointer = false; NEW_TAB.lastTap = 0; consumeNewTab(); };
+  addEventListener('blur', away);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) away(); });
+}
+
 // -- the dispatcher ------------------------------------------------------------
 const CHORD = { pending: [], timer: 0 };
 function resetChord() { CHORD.pending = []; clearTimeout(CHORD.timer); clearPendingEcho(); hideChordHints(); }
@@ -40815,7 +41249,7 @@ function dispatchKey(e) {
   e.preventDefault();
   const exact = candidates.find((c) => c.keys.length === CHORD.pending.length + 1);
   const longer = candidates.some((c) => c.keys.length > CHORD.pending.length + 1);
-  if (exact && !longer) { resetChord(); echoKeys(fmtKeys(exact.keybinding), exact.title); exact.run(); return true; }
+  if (exact && !longer) { resetChord(); runCommand(exact, { keys: fmtKeys(exact.keybinding) }); return true; }
   CHORD.pending.push(snap); // a chord prefix ('g' …) — wait briefly for the rest
   echoKeys(fmtKeys(candidates[0].keybinding).split(' ').slice(0, CHORD.pending.length).join(' '), '', true);
   // The controls the prefix can reach show their next key; reading them takes longer.
@@ -40846,6 +41280,12 @@ function bindKeys() {
     // close themselves, so Esc must not also pop whatever lies beneath them.
     const dialogOpen = !!document.querySelector('body > .modal-overlay');
     const overlayOpen = dialogOpen || $('#overlay-root').childElementCount > 0 || $('#modal-root').childElementCount > 0;
+    // Esc puts an empty pinned message box away (one being written stays).
+    if (e.key === 'Escape' && !overlayOpen && unpinEmptyComposer()) {
+      e.preventDefault();
+      resetChord();
+      return;
+    }
     if (e.key === 'Escape' && !overlayOpen && $('.ck-fullscreen')) {
       e.preventDefault();
       resetChord();
@@ -40867,6 +41307,19 @@ function bindKeys() {
     // Focus wins over global commands for plain Enter, including inside an
     // overlay. Native controls need no help; custom tabindex/role controls do.
     const focusedAction = focusedEnterAction(e, t);
+    // A tapped Shift: Enter on a focused link (a Files row, a link in a dialog) or
+    // list row opens where it goes in a new tab; on a plain button it just presses it.
+    if (focusedAction && NEW_TAB.mode) {
+      const control = focusedAction === 'click' ? t.closest('[role="button"], [tabindex="0"]') : t;
+      const href = control.matches('#main .task-row, #main .queue-item') ? rowHref(control) : linkHref(control);
+      consumeNewTab();
+      if (href) {
+        e.preventDefault();
+        resetChord();
+        openInNewTab(href);
+        return;
+      }
+    }
     if (focusedAction === 'native') return;
     if (focusedAction === 'click') {
       e.preventDefault();
@@ -40899,7 +41352,8 @@ function openPalette() {
   </div></div>`;
   const input = $('#pal-in');
   const list = $('#pal-list');
-  const close = () => (root.remove());
+  // Closed without a pick, a new tab it was holding is dropped.
+  const close = () => { root.remove(); if (NEW_TAB.choosing) consumeNewTab(); };
   let items = [];
   let active = 0;
   const GROUP_ORDER = { Task: 0, General: 1, Navigation: 2, List: 3 };
@@ -40912,7 +41366,7 @@ function openPalette() {
       const score = fuzzyScore(q, c.title);
       if (score < 0) continue;
       // The open task's own commands need no workflow name beside them.
-      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, run: c.run, href: c.href?.() });
+      items.push({ group: c.group, title: c.title, kbd: c.keybinding, sub: c.sub, danger: c.danger, score, id: c.id, run: c.run, href: commandHref(c), keepsNewTab: c.keepsNewTab, inPlace: c.inPlace });
     }
     items.sort((a, b) => (GROUP_ORDER[a.group] ?? 9) - (GROUP_ORDER[b.group] ?? 9) || b.score - a.score);
     items = items.slice(0, 14);
@@ -40929,13 +41383,19 @@ function openPalette() {
     }).join('') || `<div class="pal-empty">No matches</div>`;
     list.querySelector('.opt.active')?.scrollIntoView({ block: 'nearest' });
   };
-  const run = (i) => { const it = items[i]; if (!it) return; close(); if (it.kbd) echoKeys(fmtKeys(it.kbd), it.title); it.run(); };
+  // Shift+Enter, or a tapped Shift before ⌘K, opens a place in a new tab.
+  const run = (i, newTab = !!NEW_TAB.mode) => {
+    const it = items[i];
+    if (!it) return;
+    close();
+    runCommand({ ...it, href: it.href ? () => it.href : undefined }, { keys: it.kbd ? fmtKeys(it.kbd) : '', newTab });
+  };
   input.addEventListener('input', build);
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); close(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(items.length - 1, active + 1); draw(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); draw(); }
-    else if (e.key === 'Enter') { e.preventDefault(); run(active); }
+    else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); run(active, e.shiftKey || !!NEW_TAB.mode); }
   });
   // A command that goes somewhere is a link: a modified click opens it in a new tab.
   list.addEventListener('click', (e) => { const o = e.target.closest('.opt'); if (o) plainClick(() => run(Number(o.dataset.i)))(e); });
@@ -40965,6 +41425,8 @@ function openHelp() {
   const group = (g) => cmds.filter((c) => c.group === g);
   const sections = [
     ['General', rows(group('General'))
+      + row('⇧', 'Open the next in a new tab')
+      + row('⇧ ⇧', 'Open all in new tabs · again to stop')
       + row(fmtKeys('meta+Enter'), 'Save, apply or send')
       + row('Esc', 'Close · leave a field · exit full screen')],
     ['Navigation', rows(group('Navigation'))],
@@ -41318,7 +41780,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour), and for the AI models agents use through ${esc(siteName())} and what they buy through it (images, video, speech, apps), at what ${esc(siteName())} pays for them plus payment fees. The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
@@ -41334,37 +41796,33 @@ function openPublicAuth(path, render) {
 
 // ── public landing ───────────────────────────────────────────────────────────
 // The landing wears the console's look (light or dark, default or classic), like
-// Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
-// visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
+// Docs and Pricing: the line and the launch film, what has been built with tavya, where
+// other agents stop (each pictured by the console in the visitor's look: screenshots in
+// web/media/landing/<name>-light|dark.webp from design/landing-v3, and parts drawn with the
+// console's own pieces), how it compares, why it is safe, the questions, the last word.
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
 const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
-// Its words (how a task goes, the autonomous company, what every task gets, how it
-// compares, what people say, the questions) are web/site.js's, which the gateway reads too.
+// Its words are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
+const LANDING_SHOT_SIZES = { 'fan-out': [319, 367], vault: [960, 420], models: [650, 357], files: [742, 304] };
+// The Built-with pictures, as the launch film's closing gallery shows them: its stills and Pramāṇa's page (their pixel sizes).
+const LANDING_BUILT_SIZES = { tavya: [752, 292], pramana: [1540, 640], video: [752, 312], photos: [752, 310] };
 
-// Shared grouped comparison table for the landing page and /compare.
+// Shared grouped comparison table for the landing page and /compare: green ✓, amber ◐, red ✕.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
-  const { compare, compareCell } = globalThis.KarmaxSite;
+  const { compare, compareCell, compareMark } = globalThis.KarmaxSite;
   const colSpan = compare.products.length + 1;
+  // What each tone says to a screen reader, before a label.
+  const spoken = { yes: 'Yes', partial: 'Partly', no: 'No', limit: 'No' };
   const compared = (value) => {
-    const parsed = compareCell(value);
-    if (parsed.tone === 'yes') {
-      return parsed.text
-        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
-    }
-    if (parsed.tone === 'no') {
-      return parsed.text
-        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
-        : '<td class="no"><span aria-label="No">✕</span></td>';
-    }
-    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+    const { tone, text } = compareCell(value);
+    const cls = tone === 'limit' ? 'no' : tone;
+    if (!text) return `<td class="${cls}"><span aria-label="${spoken[tone]}">${compareMark[tone]}</span></td>`;
+    return `<td class="${cls} note"><span class="cmp-badge"><i aria-hidden="true">${compareMark[tone]}</i> <span class="sr-only">${spoken[tone]}: </span>${esc(text)}</span></td>`;
   };
   const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
   const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
@@ -41373,35 +41831,54 @@ function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMa
     <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
   </table>`;
 }
+// The three tones, in words, under a comparison.
+function compareLegend() {
+  return '<span class="cmp-legend" aria-hidden="true"><span class="yes">✓ Yes</span><span class="partial">◐ Partly</span><span class="no">✕ No</span></span>';
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
   const { landing, compare, source } = globalThis.KarmaxSite;
   const film = landingFilmCut();
-  const [stepsTitle, steps] = landing.steps;
-  const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
-  const [featuresTitle, features] = landing.features;
-  // A heading whose last words are the point: "Build the *autonomous company*".
-  const pointed = (title, words) => esc(title).replace(new RegExp(`${words}$`), `<em>${words}</em>`);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [exploreLabel, exploreHref] = landing.explore;
   // A screenshot in the visitor's look: the light and dark one, CSS shows one.
   const shot = (name, alt) => {
     const [width, height] = LANDING_SHOT_SIZES[name];
-    return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    return `<div class="lp-shot">${['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('')}</div>`;
   };
-  const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const icon = (paths) => `<svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+  const icons = { mail: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="m3 5.5 7 5 7-5"/>'),
+    card: icon('<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M2.5 8.5h15M5.5 12.5h3"/>') };
+  // The parts each picture adds to its screenshot, drawn with the console's pieces.
+  const parts = {
+    models: () => `<ol class="lp-thread">${landing.thread.map(([harness, name, text]) => `<li><b><i class="lp-harness" data-harness="${harness}"></i>${esc(name)}</b><p>${esc(text)}</p></li>`).join('')}</ol>`,
+    vault: () => `<ul class="lp-moments">${landing.agency.map(([kind, title, detail, outcome]) => `<li>${icons[kind]}<span><b>${esc(title)}</b><small>${esc(detail)}</small></span><i>${esc(outcome)}</i></li>`).join('')}</ul>`,
+    'fan-out': () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`,
+  };
+  const figure = (name, alt) => name === 'team'
+    ? `<figure class="lp-figure" aria-label="${esc(alt)}"><ul class="lp-team">${landing.team.map(([initials, who, level, note]) => `<li><i aria-hidden="true">${esc(initials)}</i><span><b>${esc(who)}</b>${note ? `<small>${esc(note)}</small>` : ''}</span><em>${esc(level)}</em></li>`).join('')}</ul></figure>`
+    : `<figure class="lp-figure" data-name="${name}">${shot(name, alt)}${parts[name]?.() || ''}</figure>`;
+  const builtArt = (name, alt) => {
+    const [width, height] = LANDING_BUILT_SIZES[name];
+    return `<img src="/media/landing/built-${name}.webp" alt="${esc(alt)}" width="${width}" height="${height}" loading="lazy" decoding="async">`;
+  };
+  const comparison = compare.groups.length ? `<section class="lp-compare" id="compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
         <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
-        <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
+        <p class="lp-compare-foot">${compareLegend()}<span>${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></span></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
-  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
-    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
+  const heroMeta = ['Open source (AGPL-3.0)',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free trial for ${trial.trialDays} days, no card needed`] : []), 'Self-host or managed cloud'].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
+  const external = '<span class="lp-out" aria-hidden="true">↗</span>';
   installPublicLinks();
   document.body.classList.add('landing-active');
   document.title = `${siteName()} — the best agent workspace for all your work`;
@@ -41415,7 +41892,7 @@ function renderLanding() {
         <a href="/download" class="landing-text-link">Download</a>
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
-        <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <a class="landing-start" id="landing-start" href="/signup">Start free</a>
         <details class="landing-menu">
           <summary aria-label="Menu">${menuIcon}</summary>
           <div class="landing-menu-panel">
@@ -41432,9 +41909,10 @@ function renderLanding() {
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
         <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
-        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
+        <p class="lp-lede">${esc(landing.lede)}</p>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
+          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" id="landing-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
         </div>
         <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
@@ -41444,35 +41922,37 @@ function renderLanding() {
         </figure>
       </section>
 
-      <section class="lp-steps" aria-labelledby="lp-steps-title">
-        <h2 id="lp-steps-title">${esc(stepsTitle)}</h2>
-        <ol>${steps.map(([name, title, line, alt]) => `
-          <li class="lp-step"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot">${shot(name, alt)}</figure></li>`).join('')}
-        </ol>
-      </section>
-
-      <section class="lp-auto" aria-labelledby="lp-auto-title">
-        <h2 id="lp-auto-title">${pointed(autonomyTitle, 'autonomous company')}</h2>
-        <p class="lp-auto-lede">${esc(autonomyLine)}</p>
-        <div class="lp-auto-grid">${autonomy.map(([name, title, line, alt]) => `
-          <article class="lp-auto-card"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot"${name === 'automations' ? ` aria-label="${esc(alt)}"` : ''}>${name === 'automations' ? automations() : shot(name, alt)}</figure></article>`).join('')}
-        </div>
-      </section>
-
-      <section class="lp-features" aria-labelledby="lp-features-title">
-        <h2 id="lp-features-title">${esc(featuresTitle)}</h2>
-        <div class="lp-grid">${features.map(([name, title, line, alt]) => `
-          <article class="lp-feature"><h3>${esc(title)}</h3>
-            <p>${esc(line)}</p>
-            <figure class="lp-shot"${name === 'fan-out' ? ' data-anchor="center"' : ''}>${shot(name, alt)}</figure></article>`).join('')}
-        </div>
+      <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
+        <h2 id="lp-built-title">${esc(builtTitle)}</h2>
+        <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          return `
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+        }).join('')}
+        </ul>
       </section>
 
       ${comparison}
 
-      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
-        <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>` : ''}
+      <section class="lp-caps" aria-labelledby="lp-caps-title">
+        <h2 id="lp-caps-title">${esc(capTitle)}</h2>
+        ${capabilities.map(([name, label, title, line, points, alt]) => `
+        <article class="lp-cap" data-name="${name}">
+          <div class="lp-cap-text">
+            <p class="lp-kicker">${esc(label)}</p>
+            <h3>${esc(title)}</h3>
+            <p>${esc(line)}</p>
+            <ul class="lp-points">${points.map((point) => `<li>${esc(point)}</li>`).join('')}</ul>
+          </div>
+          ${figure(name, alt)}
+        </article>`).join('')}
+      </section>
+
+      <section class="lp-trust" aria-labelledby="lp-trust-title">
+        <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
+        <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
+        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+      </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
@@ -41483,15 +41963,16 @@ function renderLanding() {
 
       <section class="lp-end" aria-labelledby="lp-end-title">
         <div class="lp-end-mark" aria-hidden="true">${brandMark()}</div>
-        <h2 id="lp-end-title">Just do things.</h2>
+        <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Get started with ${site}</a>
-          <a class="lp-ghost" href="/pricing">See pricing</a>
+          <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
+          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
     </main>
 
-    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p>Just do things.</p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
+    <footer class="landing-footer"><a class="landing-brand" href="/">${brandMark()}<span>${site}</span></a><p><i lang="sa-Latn">-tavya</i> (Sanskrit): <em>that which is to be done.</em></p><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/compare" data-public>Compare</a><a href="/about" data-public>About</a><a href="/changelog" data-public>Changelog</a><a href="/legal">Policies</a><a href="/legal/security">Security</a><a href="${source}">GitHub ↗</a></footer>
   </div>`;
 
   const signIn = () => openPublicAuth('/login', renderLogin);

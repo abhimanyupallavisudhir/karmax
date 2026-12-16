@@ -361,6 +361,35 @@ interface PushDeviceBase {
   createdAt: number;
   /** The last time a push service accepted a message for it. */
   lastPushedAt?: number;
+  /** The last push sent to it and what its push service answered (the push log, 7 days). */
+  lastSend?: PushSendRecord;
+}
+
+/**
+ * One push to one device and its push service's answer (wiki
+ * features/push-and-voice § Push log): `accepted` (2xx: the service took it;
+ * whether the device showed it is the device's), `gone` (404/410, the device
+ * was removed), `refused` (400/403/413: our request, the device kept),
+ * `retry` (429/5xx/network), `skipped` (a desktop app not running).
+ */
+export interface PushSend {
+  deviceId: string;
+  kind: PushSubscriptionRecord['kind'];
+  label?: string;
+  /** The push service: its host for a browser (fcm.googleapis.com, web.push.apple.com, …), Firebase for a phone app, desktop app. */
+  service: string;
+  outcome: 'accepted' | 'gone' | 'refused' | 'retry' | 'skipped';
+  /** The push service's HTTP status, for a browser. */
+  status?: number;
+  detail?: string;
+}
+
+/** A push log row: a send, when, and what it was about (an inbox row, or a test alert). */
+export interface PushSendRecord extends Omit<PushSend, 'kind' | 'label'> {
+  at: number;
+  inboxId?: string;
+  taskId?: string;
+  test?: boolean;
 }
 
 /** A browser receiving Web Push (RFC 8030): its subscription. `keys` (p256dh,
@@ -1306,6 +1335,8 @@ export interface TaskList {
 export interface AttentionAsk {
   kinds: string[];
   at: number;
+  /** The loudest of them (`urgencyRank`: 0 low … 3 critical); absent ⇒ normal. */
+  urgency?: number;
   /** Asks only the task's pull requests make (SPEC §11.1): the task itself is not waiting on them. */
   pullRequests?: Array<{ checkout: string; kind: string }>;
 }
@@ -2293,12 +2324,14 @@ export interface TaskView {
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
      * `merge` an authority the task lacks; `ci` a CI failure landing could
-     * not settle by itself (Retry CI is Confirm, or send it to the agent).
+     * not settle by itself (Retry CI is Confirm, or send it to the agent);
+     * `request` a request listed under Needs you by itself (turning on a
+     * person's browsing relay), which its wait does not list again.
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | 'request' | AccountWaitReason;
     /** `github`: the task repairing the failure this wait is about. */
     repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);

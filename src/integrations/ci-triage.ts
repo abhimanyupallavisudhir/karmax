@@ -24,12 +24,16 @@ export type Cause =
   /** A step that is not a test ran out of time: the job never reached its tests. */
   | 'setup-timeout'
   /** GitHub cancelled the job (a runner shutdown, a concurrency group). */
-  | 'interrupted';
+  | 'interrupted'
+  /** Pushing the release image to the container registry (GHCR) failed. */
+  | 'image-registry'
+  /** Something on the runner held a port the job's own server needs. */
+  | 'port-held';
 
 /** Causes outside the code under test: the network, mirrors, the runner, the test harness's Temporal. */
 export const INFRASTRUCTURE: ReadonlySet<Cause> = new Set<Cause>([
   'github-download', 'apt-mirror', 'docker-hub', 'npm-registry', 'temporal-server-gone', 'runner-lost', 'account-locked',
-  'runner-setup', 'setup-timeout', 'interrupted',
+  'runner-setup', 'setup-timeout', 'interrupted', 'image-registry', 'port-held',
 ]);
 
 /** Failures that depend on the time or the runner as much as on the code, so
@@ -41,22 +45,36 @@ const RERUN_MAY_CLEAR: ReadonlySet<Cause> = new Set<Cause>(['test-failure', 'unh
 
 const LOG_RULES: Array<[Cause, RegExp]> = [
   ['account-locked', /account is locked due to a billing issue/],
-  ['github-download', /curl: \(\d+\).*(returned error: (5\d\d|6\d\d|429)|github\.com.*Could not connect)|restic: downloading .*HTTP \d{3}|fetch\.sh: .*gave up/],
+  ['github-download', /curl: \(\d+\).*(returned error: (5\d\d|6\d\d|429)|github\.com.*Could not connect)|restic: downloading .*HTTP \d{3}|(fetch\.sh|wal-g): .*gave up/],
   // apt-get exits 100 on these; Playwright's install-deps wraps the same apt run (CI #3401, #3402).
   ['apt-mirror', /E: (Failed to fetch|Unable to fetch)|Temporary failure resolving|Hash Sum mismatch|is no longer signed|Could not connect to \S*(archive|security|ports)\.ubuntu\.com|Failed to install browser dependencies/],
   ['docker-hub', /toomanyrequests|unauthorized: authentication required|TLS handshake timeout|failed to resolve source metadata for docker\.io/],
   ['npm-registry', /npm (ERR!|error) (code (ETIMEDOUT|ECONNRESET|E5\d\d|EAI_AGAIN)|network)/],
   ['temporal-server-gone', /Namespace \S+ was not found or otherwise could not be described.*(Connection refused|tcp connect error)|Runtime singleton has already been instantiated|Temporal dev server \S+ exited unexpectedly/],
   ['runner-lost', /The runner has received a shutdown signal|lost communication with the server/],
+  // GHCR answered the release image's push with an outage (master CI #4114, #4165).
+  ['image-registry', /error from registry: (unavailable|internal server error|service unavailable)|failed to copy: failed to do request: \w+ "https:\/\/ghcr\.io\/.*(connection reset by peer|i\/o timeout|EOF)/],
+  // The turnkey edge on the runner's network: some runners hold 127.0.0.2:443
+  // (`outbound-proxy`), which fails Caddy's bind of every address (task #1142).
+  ['port-held', /listen tcp [^\s:]*:\d+: bind: address already in use[\s\S]*Caddy failed to start/],
   ['shard-timeout', /has timed out after \d+ minutes/],
 ];
 
 /** A job log without colour codes or the timestamp GitHub puts before each line. */
 const plain = (log: string) => log.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
 
+/** A download retry that a later attempt may have made good is not a failure:
+ * curl's error before fetch.sh's (or the wal-g build's) "download failed
+ * (attempt n/N)", and fetch-restic's "…; retrying". Only a "gave up" or
+ * fetch-restic's last error says the download failed (CI #4119's Temporal CLI rode out three 504s,
+ * then a test failed: task #1142). */
+const withoutRecoveredRetries = (text: string) => text
+  .replace(/^.*curl: \(\d+\).*\n(?=.*(fetch\.sh|wal-g): .*: download failed \(attempt \d+\/\d+\))/gm, '')
+  .replace(/^.*restic: downloading .*; retrying$/gm, '');
+
 /** The cause of one failed job, from the step that failed and the job's log. */
 export function classifyFailure(step: string, log: string): Cause {
-  const text = plain(log);
+  const text = withoutRecoveredRetries(plain(log));
   if (/npm run typecheck/.test(step)) return 'typecheck';
   if (/npm run lint/.test(step)) return 'lint';
   if (/audit-check/.test(step)) return 'audit-advisory';
@@ -283,6 +301,8 @@ const CAUSE_WORDS: Record<Cause, string> = {
   'runner-setup': 'GitHub could not set up the job',
   'setup-timeout': 'a setup step ran out of time before the tests started',
   interrupted: 'GitHub cancelled the job',
+  'image-registry': 'pushing the release image failed: the container registry did not answer',
+  'port-held': 'something on GitHub’s runner held a port the stack needs',
   'shard-timeout': 'the tests ran out of time',
   'audit-advisory': 'the dependency audit failed (a new security advisory)',
   typecheck: 'the type check failed',

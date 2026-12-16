@@ -44,9 +44,12 @@ it('the task list names a draft by what its prompt says now, after it was backsp
 
     await step('the list shows the new words', async () => {
       await page.locator('#tf-close').click();
+      // A draft asks nothing: the Drafts chip beside For me counts and lists it.
+      const chip = page.locator('.view-chip[data-view="builtin:drafts"]');
+      await expect.poll(() => chip.locator('.view-count').textContent({ timeout: 500 }).catch(() => '')).toBe('1');
+      await chip.click();
       const row = page.locator('.task-row[data-draft] .task-title');
-      // The project's CEO leads the list (wiki features/coordinator § CEOs); then the draft, by its words.
-      await expect.poll(() => row.allInnerTexts()).toEqual([expect.stringContaining('CEO (Project Co-ordinator)'), expect.stringContaining('Add a dark mode')]);
+      await expect.poll(() => row.allInnerTexts()).toEqual([expect.stringContaining('Add a dark mode')]);
       if (process.env.KARMAX_SCREENSHOT) await page.screenshot({ path: process.env.KARMAX_SCREENSHOT });
     });
     expect(errors).toEqual([]);

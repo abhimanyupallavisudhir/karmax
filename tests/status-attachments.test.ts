@@ -172,10 +172,10 @@ describe.each((POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite']) as Backend[])
     expect(next.changedAt).toBeGreaterThan(first.changedAt);
     expect(await f.saved()).toEqual([next.attachments![0]!.artifact]);
     expect(await f.objectExists(chartKey)).toBe(false);
-    // Changed since the reader looked: Updated, in "changed since you last looked".
+    // Changed since the reader marked it: tagged Updated, still seen (only a reply of theirs makes an edit news).
     const seenBy = await f.api.listTodos(viewer, f.task.id);
-    expect(seenBy.items.find((entry) => entry.id === 'q')).toMatchObject({ unseen: true, updated: true });
-    expect(seenBy.unseen).toBe(1);
+    expect(seenBy.items.find((entry) => entry.id === 'q')).toMatchObject({ updated: true, seenAt: expect.any(Number) });
+    expect(seenBy.unseen).toBe(0);
     const audit = (await f.store.db.prepare("SELECT detail FROM audit_log WHERE action = 'todo.updated' ORDER BY seq DESC LIMIT 1").get()) as any;
     expect(JSON.parse(audit.detail).attachments).toEqual([{ kind: 'open', label: 'Report', target: 'report.md', artifact: next.attachments![0]!.artifact }]);
 

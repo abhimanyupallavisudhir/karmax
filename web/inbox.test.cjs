@@ -41,10 +41,12 @@ global.organizationById = (id) => S.organizations.find((o) => o.id === id);
 global.projectById = (id) => S.projects.find((p) => p.id === id);
 global.formatBytes = (n) => `${n} B`;
 global.syncDocumentTitle = () => {};
+global.conceptText = () => 'How loudly it needs you';
+global.limitAmount = (n, unit) => `${n} ${unit}`;
 
 eval(extractConst('URGENCY_LEVELS').replace('const URGENCY_LEVELS =', 'global.URGENCY_LEVELS ='));
-for (const name of ['urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'inboxRowLabel', 'inboxTitle', 'urgencyChip', 'updateBell',
-  'inboxNotices', 'statusHtml', 'inboxNoticesHtml', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel']) eval(extractFn(name));
+for (const name of ['urgencyRank', 'isInboxNotice', 'inboxUnreadCount', 'taskHasUnreadAsk', 'inboxRowLabel', 'inboxTitle', 'urgencyChip', 'updateBell',
+  'inboxNotices', 'statusHtml', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel']) eval(extractFn(name));
 
 let pass = 0;
 let fail = 0;
@@ -78,21 +80,45 @@ ok(urgencyRank('nonsense') === urgencyRank('normal'), 'an unknown level reads as
 ok(urgencyChip('low').includes('aria-label="low urgency"'), 'low urgency has an accessible label (urgency, not the task’s priority)');
 ok(urgencyChip('invalid').includes('normal urgency'), 'unknown urgency safely defaults to normal');
 
-// Asks that are not a task's head For me, most urgent first.
+// Asks that are not a task's head For me, most urgent first. These are the
+// shapes GET /api/inbox returns: a notice carries a made-up taskId
+// (`credential:…`, `service-limit:…`; Store.syncCredentialInbox) and no task
+// header, or no taskId at all. Until #1495 only the last kind was listed, so
+// the owner's critical sign-in and R2 notices were counted by the bell and shown nowhere.
 const notice = (id, extra) => ({ id, kind: 'approval-requested', unread: true, actionable: true, urgency: 'normal', organizationId: 'o1', createdAt: 1, ...extra });
 S.inbox = [
   item('1', 'review-requested', true),
-  notice('cred', { subject: { kind: 'credential', provider: 'claude', account: 'ops', reason: 'signed-out' } }),
+  notice('cred', { kind: 'escalated', taskId: 'credential:login:o1:claude:ops', subject: { kind: 'credential', credentialKey: 'login:o1:claude:ops', provider: 'claude', account: 'ops', reason: 'signed-out' } }),
   notice('avatar', { urgency: 'critical', subject: { kind: 'credential', provider: 'claude', account: 'Design <helper>', reason: 'signed-out', projectId: 'project_1' } }),
-  notice('old', { actionable: false, subject: { kind: 'credential', provider: 'x', account: 'y', reason: 'signed-out' } }),
+  notice('r2', { kind: 'escalated', urgency: 'critical', unread: false, createdAt: 0, taskId: 'service-limit:cloudflare-r2.storage:95:2026-12-15',
+    subject: { kind: 'service-limit', service: 'cloudflare-r2', serviceName: 'Cloudflare R2', label: 'Storage', level: 95, used: 95, limit: 100, unit: 'GB' } }),
+  notice('read-news', { actionable: false, unread: false, subject: { kind: 'credential', provider: 'x', account: 'y', reason: 'signed-out' } }),
+  notice('unread-news', { actionable: false, subject: { kind: 'credential', provider: 'x', account: 'z', reason: 'signed-out' } }),
 ];
-ok(inboxNotices().map((x) => x.id).join(',') === 'avatar,cred', `only live asks without a task, urgency first (got ${inboxNotices().map((x) => x.id)})`);
+ok(inboxNotices().map((x) => x.id).join(',') === 'avatar,r2,cred,unread-news',
+  `every notice the bell counts or that still asks, whatever id it carries; urgency, then newest (got ${inboxNotices().map((x) => x.id)})`);
+ok(!inboxNotices().some((x) => x.taskId === 'task_1'), 'a task\'s ask is its task\'s row, never a notice');
+// The badge and the page agree: one count per unread row the page draws (a
+// notice, or a task however many of its asks are new).
+S.inbox.push(item('1b', 'mentioned', true, { taskId: 'task_1', task: { id: 'task_1', num: 1, title: 'Task 1', projectId: 'project_1' } }));
+updateBell();
+const unreadNotices = inboxNotices().filter((x) => x.unread).length;
+const unreadTaskRows = new Set(S.inbox.filter((x) => x.unread && x.kind !== 'update' && !isInboxNotice(x)).map((x) => x.taskId)).size;
+ok(badge.textContent === unreadNotices + unreadTaskRows && badge.textContent === 4,
+  `the bell counts exactly the unread rows the page lists (bell ${badge.textContent}, rows ${unreadNotices + unreadTaskRows})`);
+S.inbox.pop();
 const html = inboxNoticesHtml();
 ok(/class="task-row inbox-row unread" data-inbox="avatar" tabindex="0"/.test(html), 'a notice is a focusable task row');
 ok(html.includes('Design &lt;helper&gt;') && !html.includes('Design <helper>'), 'it says what is asked, escaped');
 ok(html.includes('<span class="task-project-org">acme/</span>karmax-tools'), 'it names organization and project as a slug');
 ok(/<span class="task-project" title="Acme &amp; Co"><span class="task-project-org">acme<\/span><\/span>/.test(html), 'an organization-wide ask names just its organization');
 ok(html.indexOf('data-inbox="avatar"') < html.indexOf('data-inbox="cred"'), 'the critical notice comes first');
+ok(html.includes('Cloudflare R2 at 95% of its limit'), 'a service-limit notice is listed with what it says');
+
+// Notices take their place among the tasks: urgency first, then time.
+const rows = [{ urgency: 3, at: 50, html: 'T-crit' }, { urgency: 2, at: 40, html: 'T-high' }, { urgency: 1, at: 30, html: 'T-norm' }];
+const merged = withInboxNotices(rows, [{ urgency: 3, at: 60, html: 'N-crit-new' }, { urgency: 2, at: 10, html: 'N-high-old' }, { urgency: 0, at: 99, html: 'N-low' }]);
+ok(merged === 'N-crit-newT-critT-highN-high-oldT-normN-low', `one order for tasks and notices (got ${merged})`);
 S.search = '';
 ok(inboxNoticesHtml() === '', 'notices belong to For me');
 S.search = 'for:me'; S.tab = 'home';

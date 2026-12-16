@@ -368,11 +368,12 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
+  const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+    log: (line) => console.warn(`[push] ${line}`) });
   const deliveryAdapters = {
     browser: new BrowserDeliveryAdapter(),
-    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
-      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
-      log: (line) => console.warn(`[push] ${line}`) }),
+    push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
   };
@@ -523,6 +524,7 @@ async function main() {
     // Exactly the channels wired into the DeliveryDispatcher above, so the console
     // can disable a switch it cannot honour instead of reporting a false "saved".
     pushKeys,
+    pushTest: (userId: string, urgency: import('./domain/types.js').Urgency) => pushDelivery.test(userId, urgency),
     nativePush,
     desktopPush,
     deliveryChannels: [
@@ -702,6 +704,16 @@ async function main() {
     }, 3600_000);
     historyTimer.unref();
     startupJobs.push(() => historyTimer.run());
+  }
+  // Everything but tavya's computers is charged at cost from this release's
+  // first boot on (task #1484): recorded once, said at every boot.
+  {
+    const { COMPUTE_PRICE_MULTIPLIER, passThroughMultiplier } = await import('./domain/entitlements.js');
+    const rates = { openrouter: passThroughMultiplier('openrouter'), other: passThroughMultiplier(''), computers: COMPUTE_PRICE_MULTIPLIER };
+    const { since, recorded } = await store.startPassThroughPricing(Date.now(), rates);
+    const x = (n: number) => `×${Math.round(n * 10_000) / 10_000}`;
+    console.log(`  • Pricing: models, generation, dictation and app tools at cost + fees since ${new Date(since).toISOString()}`
+      + `${recorded ? ' (from this boot)' : ''} (OpenRouter ${x(rates.openrouter)}, other ${x(rates.other)}); computers ${x(rates.computers)}`);
   }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),
@@ -886,6 +898,8 @@ async function main() {
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
     // An Authorizer's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
     await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Authorizer calls:', error));
+    // Environment changes a restart caught mid-check or mid-build (src/platform/environment-change-checks.ts).
+    await api.followEnvironmentChanges().catch((error) => console.warn('  • Could not follow environment changes:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -904,7 +918,10 @@ async function main() {
       // stay pending with nobody asked (#1208). After reconciling, which
       // settles a decide task that failed without publishing.
       .then(() => api.settleAvatarCalls())
-      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error));
+      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error))
+      // A confirmed environment change whose checks passed, a build that ended (in the worker, or by Build now).
+      .then(() => api.followEnvironmentChanges())
+      .then(() => undefined, (error) => console.warn('  • Could not follow environment changes:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 

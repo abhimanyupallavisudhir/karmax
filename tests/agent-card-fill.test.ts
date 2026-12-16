@@ -5,7 +5,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { BudgetService } from '../src/autonomy/payments.js';
-import * as credentialFill from '../src/autonomy/fill.js';
 import * as cardFill from '../src/autonomy/card-fill.js';
 import * as connectionRuntime from '../src/mcp/connections/runtime.js';
 import * as remoteProcess from '../src/agent/remote-process.js';
@@ -27,8 +26,8 @@ it.each([
   // This world runs on the host while shaped as a cloud sandbox; a sandbox's
   // bootstrap would link its managed Node into the host's /usr/local/bin.
   vi.spyOn(remoteProcess, 'prewarmRemoteAgentHome').mockImplementation(() => {});
-  const fillViaCdp = vi.spyOn(credentialFill, 'fillViaCdp').mockResolvedValue({ origin: 'https://shop.example.com' });
-  const fillCardInWorld = vi.spyOn(cardFill, 'fillCardInWorld').mockResolvedValue({ origin: 'https://shop.example.com' });
+  const fillCardViaCdp = vi.spyOn(cardFill, 'fillCardViaCdp').mockResolvedValue({ origin: 'https://shop.example.com', masked: true });
+  const fillCardInWorld = vi.spyOn(cardFill, 'fillCardInWorld').mockResolvedValue({ origin: 'https://shop.example.com', masked: true });
   const ownBrowser = vi.spyOn(taskBrowser, 'localTaskBrowserUrl').mockReturnValue('http://127.0.0.1:45999');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-card-routing-'));
   vi.stubEnv('KARMAX_HOME', dir);
@@ -57,9 +56,9 @@ it.each([
     await core.runAgentTurn({ taskId: task.id, role: 'do', worldHandle: shaped, messages: [],
       task: { projectId: project.id, title: task.title, prompt: '', project: {}, workflow: 'just-do' } as any });
     expect(fillCardInWorld).toHaveBeenCalledTimes(inWorld ? 1 : 0);
-    expect(fillViaCdp).toHaveBeenCalledTimes(inWorld ? 0 : 3);
-    for (const [, call] of fillCardInWorld.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:9222');
-    for (const [call] of fillViaCdp.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:45999');
+    expect(fillCardViaCdp).toHaveBeenCalledTimes(inWorld ? 0 : 1);
+    for (const [, call] of fillCardInWorld.mock.calls) expect(call.cdpUrl).toBe('http://127.0.0.1:19222');
+    for (const [call] of fillCardViaCdp.mock.calls) expect(call).toMatchObject({ cdpUrl: 'http://127.0.0.1:45999', domain: 'shop.example.com' });
     expect(ownBrowser.mock.calls).toEqual(inWorld ? [] : [[task.id]]);
   } finally {
     open.mockRestore();

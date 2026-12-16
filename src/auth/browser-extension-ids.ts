@@ -7,12 +7,18 @@ import fs from 'node:fs';
  * these extensions can sign in as the `tavya-browser` client. The unpacked
  * extension's ID follows from the public key in its manifest (stable for every
  * install from tavya.io/download); the Chrome Web Store and Edge Add-ons give
- * listed copies IDs of their own, named in KARMAX_BROWSER_EXTENSION_IDS.
+ * listed copies IDs of their own: STORE_EXTENSION_IDS, and any more (a test
+ * listing, another store) named in KARMAX_BROWSER_EXTENSION_IDS.
  */
 export function extensionIdFromKey(publicKeyBase64: string): string {
   const hex = crypto.createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64')).digest('hex').slice(0, 32);
   return [...hex].map((digit) => String.fromCharCode(97 + parseInt(digit, 16))).join('');
 }
+
+/** The listed copies' IDs (wiki ops/chrome-web-store): the store assigns one when the item is first uploaded. */
+export const STORE_EXTENSION_IDS = {
+  chrome: 'mhonfehplnhlolcnadgcpiablgmdiclc',
+} as const;
 
 let bundled: string | undefined | null = null;
 export function bundledExtensionId(): string | undefined {
@@ -26,7 +32,7 @@ export function bundledExtensionId(): string | undefined {
 
 export function browserExtensionIds(): string[] {
   const listed = (process.env.KARMAX_BROWSER_EXTENSION_IDS ?? '').split(',').map((id) => id.trim()).filter((id) => /^[a-p]{32}$/.test(id));
-  return [...new Set([bundledExtensionId(), ...listed].filter((id): id is string => !!id))];
+  return [...new Set([bundledExtensionId(), ...Object.values(STORE_EXTENSION_IDS), ...listed].filter((id): id is string => !!id))];
 }
 
 export const browserRedirectUris = () => browserExtensionIds().map((id) => `https://${id}.chromiumapp.org/signed-in`);

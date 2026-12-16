@@ -13,7 +13,7 @@ afterEach(() => { vi.restoreAllMocks(); });
 // this host — and the agent has no say in which.
 it.each([
   ['local', { worldPath: '/tmp/fill-world', branch: 'karmax/fill' }, 'http://127.0.0.1:45999'],
-  ['container', { world: { kind: 'container', id: 'x', root: '/tmp/fill-world', branch: 'karmax/fill', base: 'main' } }, 'http://127.0.0.1:9222'],
+  ['container', { world: { kind: 'container', id: 'x', root: '/tmp/fill-world', branch: 'karmax/fill', base: 'main' } }, 'http://127.0.0.1:19222'],
 ] as const)('fills the %s task’s own browser', async (_name, placement, expected) => {
   const store = await Store.create(':memory:');
   try {

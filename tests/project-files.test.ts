@@ -156,7 +156,9 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   // Off until the organization turns public links on (the conversations setting).
   expect(await (await shares('site/src', maintainer)).json()).toMatchObject({ enabled: false, canShare: true, url: null,
     settings: { scope: 'organization', canManage: false } });
-  expect((await shares('site/src', maintainer, 'POST')).status).toBe(403);
+  const off = await shares('site/src', maintainer, 'POST');
+  expect(off.status).toBe(409);
+  expect(await off.json()).toMatchObject({ code: 'feature_off' });
   await f.store.kvSet(`conversation-sharing:organization:${f.project.organizationId}`, 'enabled');
   // Sharing project files is its own capability: Project maintainers and up.
   expect((await shares('site/src', developer, 'POST')).status).toBe(403);

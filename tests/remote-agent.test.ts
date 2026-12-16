@@ -657,6 +657,33 @@ describe('remote subscription agents', () => {
     expect(world.files.get('.karmax-injection/agent/chrome-cdp-launcher.mjs')?.toString()).toContain('--remote-debugging-port');
   });
 
+  // #1456: the agent's own Chrome in a job held the browser's port. The
+  // launcher's preflight names that before the agent starts, so the turn goes
+  // on without the browser at once (not as a failure retried), saying why.
+  it('leaves out a browser its launcher\'s preflight says cannot start, with the reason', async () => {
+    localHome = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-remote-browser-blocked-'));
+    fs.writeFileSync(path.join(localHome, '.claude.json'), JSON.stringify({ mcpServers: {
+      'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] },
+    } }));
+    const world = fakeWorld(false, true);
+    const exec = world.exec.bind(world);
+    const preflights: Array<{ command: string; env?: Record<string, string> }> = [];
+    world.exec = async (command, args, options) => {
+      if (!options?.env?.KARMAX_CDP_PREFLIGHT) return exec(command, args, options);
+      preflights.push({ command: [command, ...args].join(' '), env: options.env });
+      return { code: 0, stderr: '', stdout: `${JSON.stringify({ blocked: { reason: 'port',
+        message: 'port 19222, which your browser tools\' browser uses, is held by your job job-18f48038 (chrome, pid 46128): stop it (stop_job) or start your own browser on another port' } })}\n` };
+    };
+    const seeded = await seedRemoteAgentHome(world, 'claude', localHome);
+    expect(seeded.browserMcp).toBeUndefined();
+    expect(seeded.unavailableTools).toEqual(['chrome-devtools']);
+    expect(seeded.unavailableReasons?.['chrome-devtools']).toContain('held by your job job-18f48038');
+    // The very launcher the agent would run, with its environment.
+    expect(preflights).toEqual([{ command: `${seeded.runtimeBin}/node /workspace/.karmax-injection/agent/chrome-cdp-launcher.mjs`,
+      env: expect.objectContaining({ KARMAX_CDP_PORT: '19222', KARMAX_CDP_KEEP_ALIVE: '1',
+        KARMAX_CDP_USER_DATA_DIR: '/workspace/.karmax-injection/agent/browser-profile', KARMAX_CDP_PREFLIGHT: '1' }) }]);
+  });
+
   // A person signs into a site for the agent through a desktop world's noVNC
   // view (then save_session keeps it), so there the agent's browser must be
   // the visible one; a headless world keeps it headless.

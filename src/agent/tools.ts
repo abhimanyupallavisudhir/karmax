@@ -442,20 +442,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id; merchant in request_spend must be the checkout domain.',
+      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Use the returned request_id within 30 minutes of the grant (or of its approval, however late that came); merchant in request_spend must be the checkout domain.'
+      + ' The number and CVC are typed into the page, never given to you, then masked (masked: true): screenshots show dots and snapshots leave those fields out. Never read the filled fields\' values (e.g. with evaluate_script), and when masked is false take no screenshot of the form: either would put the card in your context.'
+      + ' A separate year field gets two digits when it takes two (maxlength 2, YY). @tab stays on the box a checkout moves focus to by itself once a field is complete.'
+      + ' Only text inputs are filled: choose dropdowns (country, a month/year select) and type a state/region, which the card does not carry, with your browser tools.',
     parameters: {
       type: 'object',
       properties: {
         request_id: { type: 'string' },
         number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field with the browser tool.' },
-        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing.' },
+        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing (not when the checkout already moved focus on).' },
         expiry_selector: { type: 'string', description: 'Combined MM/YY field. Use this or both month/year selectors. @tab advances once from the prior field.' },
         exp_month_selector: { type: 'string' },
         exp_year_selector: { type: 'string' },
         line1_selector: { type: 'string', description: 'Optional billing street field; filled only when the card carries a billing address.' },
         city_selector: { type: 'string', description: 'Optional billing city field.' },
         postal_code_selector: { type: 'string', description: 'Optional billing postal/ZIP field.' },
-        country_selector: { type: 'string', description: 'Optional billing country field.' },
+        country_selector: { type: 'string', description: 'Optional billing country text field (a country dropdown is not filled).' },
       },
       required: ['request_id', 'number_selector', 'cvc_selector'],
     },
@@ -590,6 +593,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         publish: { type: 'string', enum: ['discard', 'review'], description: 'Future changes to writable snapshot resources; defaults to review.' },
       },
       required: ['name'],
+    },
+  },
+  {
+    name: 'propose_environment_change',
+    description:
+      "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+    parameters: {
+      type: 'object',
+      properties: {
+        setup: { type: 'array', items: { type: 'string' }, description: 'The whole new Setup list.' },
+        install: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } },
+          description: 'Per repository name, its whole new Install list ([] removes it).' },
+        boot: { type: 'array', items: { type: 'string' }, description: 'The whole new Boot list.' },
+        why: { type: 'string', description: 'One or two sentences for the reviewer: what needs it.' },
+        now: { type: 'boolean', description: 'Ask for approval now instead of with your Review.' },
+      },
+      required: [],
     },
   },
   {
@@ -791,7 +811,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
@@ -872,7 +892,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Fields: status, stage, priority, tag (a/b path matches descendants), workflow, created, updated, num, '
       + 'is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), '
       + 'trigger, schedule, nextRun, dependsOn:#N / blocks:#N, and any workflow param via `param.<key>`. '
-      + '`for:me` / `for:<name|email>` = tasks waiting on that person plus their drafts; `project:<id|slug|name>`. '
+      + '`for:me` / `for:<name|email>` = tasks waiting on that person (most urgent first; never drafts: `is:my-draft` lists yours); `project:<id|slug|name>`. '
       + 'Add `sort:priority-desc` and `group:tag`. An empty query returns everything. '
       + 'Pass organization_id instead of project_id to search every project of the organization you can read.',
     parameters: { type: 'object', properties: { project_id: { type: 'string' }, organization_id: { type: 'string' }, query: { type: 'string' } } },
@@ -925,8 +945,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'reorder_queue',
-    description: 'Prioritize a task in a merge queue domain.',
-    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['domain', 'task_id'] },
+    description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).',
+    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['task_id'] },
   },
   {
     name: 'propose_workflow_edit',
@@ -1453,7 +1473,7 @@ export const WORLD_TOOL_NAMES = new Set([
   ...SDK_NATIVE_TOOLS,
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
-  'verify_resource_revision', 'propose_project_resource',
+  'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
   // They drive the browser in the world.
   'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
@@ -1891,6 +1911,13 @@ export function platformToolHandlers(
             : { kind: 'environment', name: String(args.target_environment) },
       });
       await ctx.createReviewInfo({ summary: `Project resource proposed: ${String(args.name ?? '')}. Included on confirmation unless excluded.`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
+      return JSON.stringify(result);
+    },
+    async propose_environment_change(args) {
+      const result = await platformRequest('POST', '/api/agent/environment-changes', {
+        ...(args?.setup !== undefined ? { setup: args.setup } : {}), ...(args?.install !== undefined ? { install: args.install } : {}),
+        ...(args?.boot !== undefined ? { boot: args.boot } : {}), ...(args?.why ? { why: String(args.why) } : {}),
+        ...(args?.now === true ? { now: true } : {}) });
       return JSON.stringify(result);
     },
     async generate(args) {

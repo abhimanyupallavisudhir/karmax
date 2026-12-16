@@ -34,6 +34,18 @@ export class ConflictError extends Error {
 }
 
 /**
+ * What the request asks for is switched off here: by the installation (timing),
+ * an organization or a project (public links). Nothing failed and no grant
+ * would change it — only someone who manages that setting can — so it is a 409
+ * with its own code: never a 500 reported as tavya's bug (tavya-error
+ * 1c86f3f510e6d956), and never a 403, which an agent reads as "permission
+ * denied" and answers by asking for a grant.
+ */
+export class FeatureOffError extends ConflictError {
+  override code = 'feature_off';
+}
+
+/**
  * A whole-form save meant for a draft or an armed task reached it after it
  * started (its trigger fired meanwhile): its params are now the workflow's,
  * which takes in-flight edits only. A 409 the console answers by showing the
