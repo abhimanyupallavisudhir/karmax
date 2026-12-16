@@ -133,7 +133,8 @@ import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, 
 import { createFileShare, FILE_LINKS_OFF, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
   PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
-  runningPreview, SHARED_LEASE_CREATOR, sharedPreviewCsp, sharedPreviewHtml, taskReviewShares, type ReviewShare } from './review-sharing.js';
+  runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
+  type ReviewShare } from './review-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
@@ -12771,7 +12772,7 @@ export class Gateway {
    * mean reading the whole object for each seek. */
   private async serveSavedArtifact(req: http.IncomingMessage, res: http.ServerResponse,
     artifact: { objectKey: string; sha256: string; bytes: number; mediaType: string; name: string },
-    options: { download?: boolean; cache?: string } = {}) {
+    options: { download?: boolean; cache?: string; publicLink?: boolean } = {}) {
     const objects = this.deps.objects;
     if (!objects) return this.json(res, 503, { error: 'artifact storage is unavailable' });
     const integrity = new Error('artifact integrity check failed');
@@ -12791,7 +12792,7 @@ export class Gateway {
       return stream.body;
     } };
     try {
-      await sendArtifact(req, res, source, { ...artifactHeaders(artifact.mediaType, artifact.name, options.download),
+      await sendArtifact(req, res, source, { ...(options.publicLink ? publicLinkHeaders : artifactHeaders)(artifact.mediaType, artifact.name, options.download),
         'cache-control': options.cache ?? 'private, no-store' });
     } catch (error) {
       if (res.headersSent) return void res.destroy();
@@ -12804,7 +12805,8 @@ export class Gateway {
    * stay server-side. Request credentials are deliberately not forwarded: the
    * repository application receives only a small HTTP header allowlist. */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
-    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {}, shareOrigin?: string) {
+    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {},
+    sharedLease?: import('../domain/types.js').PreviewLease) {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) return this.json(res, 404, { error: 'no world for this task' });
@@ -12818,7 +12820,7 @@ export class Gateway {
     try {
       const body = method === 'GET' || method === 'HEAD' ? undefined : await this.rawBody(req, MAX_PREVIEW_REQUEST_BYTES);
       let world: World;
-      if (shareOrigin === undefined) {
+      if (!sharedLease) {
         access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
         world = access?.world ?? await this.deps.worlds.open(handle);
       } else {
@@ -12827,7 +12829,7 @@ export class Gateway {
         try {
           access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake: false, borrowOnly: true }) : undefined;
           world = access?.world ?? await this.deps.worlds.open(handle, { wake: false });
-        } catch { return this.previewStopped(req, res, 404, 'preview stopped', shareOrigin); }
+        } catch { return this.sharedPreviewGone(req, res, sharedLease); }
       }
       if (!world.fetchPort) throw new Error('this world provider does not expose remote previews');
       const forwarded: Record<string, string> = {};
@@ -12920,12 +12922,13 @@ export class Gateway {
       provider: running.handle.kind, createdBy: creator, createdAt: now, expiresAt: share.expiresAt! });
   }
 
-  /** A request to a preview link's app (its lease's own host). */
+  /** A request to a preview link's app (its lease's own host): the app as it
+   * is, the whole page, with nothing of tavya's around it. */
   private async serveSharedLease(req: http.IncomingMessage, res: http.ServerResponse, lease: import('../domain/types.js').PreviewLease,
     appPath: string, redirectToRoot: boolean) {
-    const shareOrigin = previewShareOrigin();
-    const framing = { 'content-security-policy': `frame-ancestors ${shareOrigin ?? "'none'"}`, 'x-robots-tag': 'noindex, nofollow' };
-    if (!(await this.sharedLeaseAllowed(lease))) return this.previewStopped(req, res, 404, 'preview stopped', shareOrigin);
+    const framing = { 'content-security-policy': SHARED_APP_FRAMING, 'x-robots-tag': 'noindex, nofollow' };
+    if (lease.revokedAt || lease.expiresAt <= Date.now() || !(await this.sharedLeaseAllowed(lease)))
+      return this.sharedPreviewGone(req, res, lease);
     if (blockedPreviewPath(appPath)) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...framing });
       return void res.end('Not available on a shared preview.');
@@ -12939,28 +12942,46 @@ export class Gateway {
       res.writeHead(303, { location: appPath, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       return void res.end();
     }
-    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing, shareOrigin ?? '');
+    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing, lease);
   }
 
-  /** The share host (share.<preview base>): a preview link's page, `/p/<id>`. */
+  /** A preview link's lease whose app isn't there now: "not running" with a
+   * way back to the link (which finds the app wherever it runs next), or
+   * "unavailable" once the link itself no longer works. */
+  private async sharedPreviewGone(req: http.IncomingMessage, res: http.ServerResponse, lease: import('../domain/types.js').PreviewLease) {
+    const share = await publicReviewShare(this.deps.store, leaseShareId(lease) ?? '');
+    const origin = previewShareOrigin();
+    return this.sharedPreviewPage(req, res, 404, share?.kind === 'preview' && origin
+      ? { state: 'stopped', retryUrl: `${origin}/p/${share.id}` } : { state: 'unavailable' });
+  }
+
+  /** {@link sharedPreviewHtml} to a browser; API clients (an app's own fetches) get JSON. */
+  private sharedPreviewPage(req: http.IncomingMessage, res: http.ServerResponse, status: number, page: SharedPreviewState) {
+    const html = req.method === 'HEAD' || String(req.headers.accept ?? '').includes('text/html');
+    if (!html) return this.json(res, status, { error: page.state === 'stopped' ? 'preview stopped' : 'preview link unavailable' });
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+      'x-robots-tag': 'noindex, nofollow', 'x-content-type-options': 'nosniff', 'content-security-policy': SHARED_PREVIEW_PAGE_CSP });
+    res.end(req.method === 'HEAD' ? undefined : sharedPreviewHtml(page));
+  }
+
+  /** The share host (share.<preview base>): a preview link, `/p/<id>`. While
+   * its app runs, the link sends the visitor to it, on the link's own lease
+   * host; otherwise it says why there is nothing to see. */
   private async serveSharePage(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
     const id = url.pathname.match(/^\/p\/([A-Za-z0-9_-]{43})\/?$/)?.[1];
-    const consoleOrigin = (() => { try { return new URL(process.env.KARMAX_PUBLIC_URL ?? '').origin; } catch { return ''; } })();
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }); return void res.end(); }
     const share = id ? await publicReviewShare(this.deps.store, id) : undefined;
     const running = share?.kind === 'preview' ? await this.sharedPreviewNow(share) : undefined;
-    let page: Parameters<typeof sharedPreviewHtml>[0] = share?.kind === 'preview' ? { state: 'stopped' } : { state: 'unavailable' };
-    let frameOrigin: string | undefined;
     if (share && running) {
       const lease = await this.sharedPreviewLease(share, running);
-      const frameUrl = previewLeaseUrl(lease, running.target.path);
-      frameOrigin = new URL(frameUrl).origin;
-      page = { state: 'live', frameUrl, fullUrl: frameUrl };
+      // Just seen running: the lease host must not answer from an older "stopped".
+      this.sharedLeaseChecks.delete(lease.id);
+      res.writeHead(302, { location: previewLeaseUrl(lease, running.target.path), 'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow' });
+      return void res.end();
     }
-    res.writeHead(page.state === 'unavailable' ? 404 : 200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow', 'x-content-type-options': 'nosniff',
-      'content-security-policy': sharedPreviewCsp(consoleOrigin || "'none'", frameOrigin) });
-    res.end(req.method === 'HEAD' ? undefined : sharedPreviewHtml(page, { title: share?.label, siteName: await this.siteName, consoleOrigin }));
+    return this.sharedPreviewPage(req, res, share?.kind === 'preview' ? 200 : 404,
+      share?.kind === 'preview' ? { state: 'stopped', retryUrl: url.pathname } : { state: 'unavailable' });
   }
 
   /** The lease a preview request is for, and the application path it asks
@@ -12984,18 +13005,19 @@ export class Gateway {
   private async serveLeasedPreview(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
     const target = await this.previewTarget(req, url);
     const lease = target?.lease;
-    if (!target || !lease || lease.revokedAt || lease.expiresAt <= Date.now()) return this.previewStopped(req, res, 404, 'preview not found or expired');
     // With a preview origin configured, a lease is served on its own host only.
-    if (!target.ownHost && configuredPreviewOrigin()) return this.previewStopped(req, res, 404, 'preview not found or expired');
-    const current = (await this.deps.store.currentWorld(lease.worldId));
-    if (!current || (current.generation ?? 1) !== lease.generation) return this.previewStopped(req, res, 410, 'preview world generation is no longer current');
+    if (target && lease && !target.ownHost && configuredPreviewOrigin()) return this.previewStopped(req, res, 404, 'preview not found or expired');
     const query = new URLSearchParams(url.searchParams);
     query.delete('token');
-    const appPath = `${target.appPath}${query.size ? `?${query}` : ''}`;
+    const appPath = `${target?.appPath ?? '/'}${query.size ? `?${query}` : ''}`;
     const navigation = req.method === 'GET' || req.method === 'HEAD';
     // On its own host, a link that still names the lease in its path lands at the root.
-    const moved = target.ownHost && target.prefixed;
-    if (leaseShareId(lease)) return this.serveSharedLease(req, res, lease, appPath, navigation && moved);
+    const moved = !!target?.ownHost && !!target.prefixed;
+    // A preview link's lease, even an ended one, answers as the link would (wiki features/share-review-info).
+    if (lease && leaseShareId(lease)) return this.serveSharedLease(req, res, lease, appPath, navigation && moved);
+    if (!target || !lease || lease.revokedAt || lease.expiresAt <= Date.now()) return this.previewStopped(req, res, 404, 'preview not found or expired');
+    const current = (await this.deps.store.currentWorld(lease.worldId));
+    if (!current || (current.generation ?? 1) !== lease.generation) return this.previewStopped(req, res, 410, 'preview world generation is no longer current');
     if (lease.tokenHash) {
       const queryToken = url.searchParams.get('token') ?? '';
       const cookieToken = previewCookieValue(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined, lease.id);
@@ -14641,7 +14663,7 @@ export class Gateway {
     }
     res.setHeader('x-robots-tag', 'noindex, nofollow');
     return this.serveSavedArtifact(req, res, { ...artifact, name: share.name ?? artifact.name },
-      { download: url.searchParams.has('download'), cache: 'private, no-cache' });
+      { download: url.searchParams.has('download'), cache: 'private, no-cache', publicLink: true });
   }
 
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
@@ -14672,7 +14694,7 @@ export class Gateway {
         return this.json(res, 200, { ...node, shared: { kind: share.kind, createdAt: share.createdAt } });
       }
       return await this.projectFiles().open(share.projectId, full, { data: true, pins: share.pins },
-        (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download')));
+        (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download'), true));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
       const message = error instanceof Error ? error.message : String(error);
@@ -14684,7 +14706,8 @@ export class Gateway {
 
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
-  private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
+  private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean,
+    publicLink = false): Promise<void> {
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
     if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
@@ -14714,7 +14737,7 @@ export class Gateway {
     const writeHead = (head: Buffer) => {
       headWritten = true;
       const type = media ?? (head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8');
-      res.writeHead(partial ? 206 : 200, { ...artifactHeaders(type, name, download), 'cache-control': 'private, no-cache',
+      res.writeHead(partial ? 206 : 200, { ...(publicLink ? publicLinkHeaders : artifactHeaders)(type, name, download), 'cache-control': 'private, no-cache',
         'accept-ranges': 'bytes', 'content-length': String(file.size ? end - start + 1 : 0),
         ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}) });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
@@ -15230,12 +15253,10 @@ export class Gateway {
     res.end(body);
   }
   /** A preview a person opened in a tab says it stopped; API clients keep JSON. */
-  private previewStopped(req: http.IncomingMessage, res: http.ServerResponse, status: number, error: string, frameAncestor?: string) {
+  private previewStopped(req: http.IncomingMessage, res: http.ServerResponse, status: number, error: string) {
     if (!String(req.headers.accept ?? '').includes('text/html')) return this.json(res, status, { error });
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
-      // A preview link's frame shows it inside the link's page.
-      'content-security-policy': frameAncestor ? SERVER_PAGE_CSP.replace("frame-ancestors 'none'", `frame-ancestors ${frameAncestor}`) : SERVER_PAGE_CSP });
+      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow', 'content-security-policy': SERVER_PAGE_CSP });
     res.end(PREVIEW_STOPPED_HTML);
   }
 
@@ -15886,6 +15907,16 @@ export function untrustedContentHeaders(mediaType: string, filename: string): Re
 export function artifactHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
   const headers = untrustedContentHeaders(mediaType, filename);
   return download ? { ...headers, 'content-disposition': headers['content-disposition']!.replace(/^inline/, 'attachment') } : headers;
+}
+
+/** {@link artifactHeaders} for a public link's file (a shared file or Review
+ *  attachment, served on the console's own origin): a document that can run
+ *  script or draw a form (HTML, SVG) is only ever a download there, never a page
+ *  at tavya's address (wiki features/share-review-info § No tavya chrome). An
+ *  `<img>` still draws an SVG: images ignore Content-Disposition and run no script. */
+export function publicLinkHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
+  if (!ACTIVE_DOCUMENT_MEDIA.test(mediaType)) return artifactHeaders(mediaType, filename, download);
+  return { ...artifactHeaders(mediaType, filename, true), 'content-security-policy': "sandbox; default-src 'none'" };
 }
 
 /** For the gateway's own static pages (callbacks, a stopped preview): markup and

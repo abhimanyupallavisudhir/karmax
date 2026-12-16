@@ -42,6 +42,13 @@ When an agent needs something (a decision, a password, a permission, a payment),
 
 When the agent finishes, the task moves to **Review**. Read the changes, open the live preview or any outputs, then **Confirm** to merge, or reply with what to change. Reviews can also be assigned to another person or to an agent.
 
+### Share what you review
+
+To show someone without a tavya account, press **Share** on an attachment or beside a running app's **Stop**, then **Create public link**. Public links must be turned on for the organization and project (the setting for shared conversations).
+
+- **An attachment** opens on a page of tavya.io as a fixed copy. Images, video, PDFs and text show there. An HTML or SVG file is only offered as a download (an SVG still shows as a picture), so no page can run at tavya's address.
+- **A running app** opens at its link as the app alone, with nothing of tavya around it, while it runs. Only a person can share one, never an agent. The link lasts 1 day by default (or 7 or 30), never starts or wakes the computer, and blocks known developer-tool paths. When the app isn't running, the link shows a plain "Not running right now" page. **Stop sharing** ends a link at once.
+
 ## 7. Bring your team
 
 Invite people from **Settings → People & authorization**. Everyone in a project can see its GitHub repositories automatically, with no invitation to accept. Teammates without a GitHub account can still run tasks and confirm them: tavya opens and merges their pull requests for them, as their role allows (**Developer** lands their own tasks, **Project maintainer** anyone's).
