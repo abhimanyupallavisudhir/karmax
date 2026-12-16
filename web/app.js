@@ -49162,7 +49162,7 @@ function renderLanding() {
         <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
-          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" id="landing-final-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
           <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
