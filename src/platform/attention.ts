@@ -31,9 +31,9 @@ import type { RequestRecord } from '../domain/task-asks.js';
 export const ATTENTION_EVENT_TYPES = [
   'view.updated', 'conversation.message', 'task.transition-requested', 'task.confirmation-voted', 'review.updated',
   'permission.approval-requested', 'authorization.approval-requested', 'credential.approval-requested', 'repository-access.approval-requested',
-  'mcp.elicitation-requested', 'connection.requested', 'spend.approval-requested',
+  'mcp.elicitation-requested', 'connection.requested', 'spend.approval-requested', 'environment.approval-requested',
   'permission.approval-resolved', 'authorization.approval-resolved', 'credential.approval-resolved', 'repository-access.approval-resolved',
-  'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved',
+  'mcp.elicitation-resolved', 'connection.resolved', 'spend.approval-resolved', 'environment.approval-resolved',
 ] as const;
 const RAISES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-requested') || type === 'connection.requested'));
 const RESOLVES = new Set<string>(ATTENTION_EVENT_TYPES.filter((type) => type.endsWith('-resolved') || type === 'connection.resolved'));
@@ -114,7 +114,7 @@ function signalTouch(signal: string, wait: Wait | undefined, params: Record<stri
 }
 
 const REQUEST_KIND: Record<string, TouchKind> = {
-  permission: 'approval', authorization: 'approval', credential: 'approval', 'repository-access': 'approval', 'mcp.elicitation': 'approval',
+  permission: 'approval', authorization: 'approval', credential: 'approval', 'repository-access': 'approval', 'mcp.elicitation': 'approval', environment: 'approval',
   connection: 'connect', spend: 'spend',
 };
 const requestFamily = (type: string) => type.replace(/\.approval-(?:requested|resolved)$|\.(?:requested|resolved)$/, '').replace(/-(?:requested|resolved)$/, '');

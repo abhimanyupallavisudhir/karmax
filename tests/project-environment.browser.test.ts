@@ -39,6 +39,8 @@ it('discovers and saves install commands per repository in Project Settings → 
     const install = (name: string) => page.locator(`[data-environment-install="${name}"]`);
     await expect.poll(() => install('api').inputValue()).toBe('uv sync');
     expect(await install('web').inputValue()).toBe('');
+    // Each Install field says on its ⓘ that tavya does not run it: its agents do (wiki features/project-environment).
+    expect(await page.locator('#project-environment-box .info-dot[title^="Your agents run these before building or testing"]').count()).toBe(2);
     await page.click('#environment-propose');
     await expect.poll(() => install('web').inputValue()).toBe('npm ci\nnpx playwright install --with-deps chromium');
     expect(await install('api').inputValue()).toBe('uv sync');

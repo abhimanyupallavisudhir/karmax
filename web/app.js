@@ -6558,6 +6558,7 @@ function inboxEventChanges(ev) {
       'authorization.approval-requested', 'authorization.approval-resolved', 'authorization.approval-dismissed',
       'repository-access.approval-requested', 'repository-access.approval-resolved',
       'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+      'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-updated',
       'avatar.decision-called', 'avatar.decision-missing'].includes(ev.type);
 }
 // How long until `owner`'s next background read: `delay` gathers a burst, and
@@ -7084,6 +7085,9 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
+  // An environment change asking for approval (wiki features/project-environment), and one riding with Review.
+  'environment.approval-requested', 'environment.approval-resolved', 'environment.approval-dismissed', 'environment.change-proposed',
+  'environment.change-updated',
   // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
@@ -7362,6 +7366,7 @@ function connectWs() {
     if (ev.type === 'review.updated' || ev.type === 'checkpoint.created' || ev.type.startsWith('resource.')) {
       resourceReviewCache.delete(ev.taskId); resourceInventoryCache.delete(ev.taskId);
     }
+    if (ev.type.startsWith('environment.')) environmentReviewCache.delete(ev.taskId);
     if (S.selected && ev.taskId === S.selected) {
       if (ev.type.startsWith('spend.') || ev.type.startsWith('payment.')) automatic('payments', () => $('#tp-payments')?.refreshSpent?.());
       if (ev.type !== 'agent.output') {
@@ -16476,11 +16481,11 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
   if (!wrap || v.stage !== 'review') return;
   const isCurrent = beginAsyncElementRender(wrap);
   try {
-    const all = await loadResourceReview(v, force);
+    const [all, environment] = await Promise.all([loadResourceReview(v, force), loadEnvironmentReview(v, force)]);
     // Until its copies are compared (as it enters Review), none is known to have changed.
     const items = all.filter((item) => resourceReviewNeedsAction(item, all) && !(item.pendingInspection && v.status === 'active'));
     if (!isCurrent()) return;
-    if (!items.length) {
+    if (!items.length && !environment) {
       wrap.classList.add('hidden');
       wrap.innerHTML = '';
       return;
@@ -16488,7 +16493,7 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
     const thread = wrap.closest?.('.ck-thread');
     const atBottom = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
     wrap.classList.remove('hidden');
-    wrap.innerHTML = `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
+    wrap.innerHTML = `${environment ? environmentReviewHtml(v, environment) : ''}${!items.length ? '' : `<div class="resource-review-heading"><b>Data</b> ${conceptTip('data')}${items.some((item) => item.automaticReview === false) ? '' : '<span class="task-sub">Included on confirmation</span>'}</div><div class="resource-review-list">${items.map((item) => {
       if (item.candidate?.state === 'discarded')
         return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(item.candidate.sourcePath || item.resource.name)}</b></div><div class="resource-review-controls"><span class="task-sub" style="color:var(--danger)" title="${esc(`Couldn’t save a snapshot: ${item.candidate.error}`)}">Not saved</span></div></div>`;
       const resource = item.resource;
@@ -16501,8 +16506,9 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
         ? `<button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="${item.candidate ? 'adopt' : 'promote'}">${item.candidate ? 'Adopt' : 'Update'}</button><button class="btn sm resource-legacy" data-resource-id="${esc(resource.id)}" data-action="discard">Discard</button>`
         : `${resourceNotSaved(item) ? `<span class="task-sub resource-not-saved" style="color:var(--danger)" title="${esc(`Couldn’t save it: ${item.candidate.error}`)}">Not saved</span>` : ''}<span class="task-sub resource-selection-state">${item.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm resource-exclude" data-resource-id="${esc(resource.id)}" aria-label="${item.excluded ? 'Include' : 'Exclude'} ${esc(resource.name)}" aria-pressed="${!!item.excluded}" ${item.selectionFrozen || v.state?.applyingResources ? 'disabled' : ''}>${item.excluded ? 'Include' : 'Exclude'}</button>`;
       return `<div class="resource-review-row"><div class="resource-review-name"><b>${esc(resource.name)}</b><span class="task-sub">${resourceChangeSize(item)}<span class="resource-review-path" title="${esc(detail)}">${esc(target || detail)}</span></span></div><div class="resource-review-controls">${controls}</div></div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>`}`;
     if (atBottom) thread.scrollTop = thread.scrollHeight;
+    if (environment) wireEnvironmentReview(v, environment, wrap);
     wrap.querySelectorAll('.resource-exclude').forEach((button) => {
       const item = items.find((entry) => entry.resource.id === button.dataset.resourceId);
       const key = `${v.taskId}/${item.resource.id}`;
@@ -16566,6 +16572,57 @@ async function wireResourceReview(v, force = false, wrap = document.getElementBy
       wireResourceReview(v, true);
     });
   }
+}
+// The environment change riding with a Review (wiki features/project-environment): its diff and runs, applied on
+// confirmation unless excluded. Read with the resources, and from the same cache's lifetime.
+const environmentReviewCache = new Map();
+function loadEnvironmentReview(v, force = false) {
+  const cached = environmentReviewCache.get(v.taskId);
+  if (!force && cached && cached.view.stage === v.stage && (cached.view === v || (v.updatedAt != null && cached.view.updatedAt === v.updatedAt))) return cached.promise;
+  const entry = { view: v };
+  entry.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes`)
+    .then((changes) => changes.filter((change) => change.via === 'review' && change.status === 'pending').at(-1) || null, () => null);
+  environmentReviewCache.set(v.taskId, entry);
+  return entry.promise;
+}
+function environmentReviewHtml(v, change) {
+  const fields = environmentChangeFields(change);
+  const [checked, why] = environmentCheckState(change);
+  const frozen = !!v.state?.applyingResources || !!change.confirmed;
+  return `<div class="resource-review-heading"><b>Environment</b> ${policyTip('Every new task’s computer is made with it. Applied on confirmation unless excluded, once its new commands pass their check.')}</div>
+    <div class="resource-review-list environment-review" data-environment-change="${esc(change.id)}"><div class="resource-review-row"><div class="resource-review-name"><b>${esc(fields)}</b><span class="task-sub environment-check environment-check-${esc(change.checkState)}"${why ? ` title="${esc(why)}"` : ''}>${esc(checked)}</span>${change.held ? `<span class="task-sub">${esc(change.held)}</span>` : ''}</div><div class="resource-review-controls"><span class="task-sub resource-selection-state">${change.excluded ? 'Excluded' : 'Included'}</span><button class="btn sm environment-exclude" aria-pressed="${!!change.excluded}" ${frozen ? 'disabled' : ''}>${change.excluded ? 'Include' : 'Exclude'}</button></div></div>
+    <details class="environment-diff" open><summary>Changes</summary><div class="md">${renderMessageBody([change.why, change.diff].filter(Boolean).join('\n\n'))}</div></details></div>`;
+}
+// Its check, in a word or two, and why (a tooltip): tavya re-runs the Install and Boot commands it adds; Setup's check is its build.
+function environmentCheckState(change) {
+  const count = change.checks.length;
+  const commands = `${count} new command${count === 1 ? '' : 's'}`;
+  if (change.checkState === 'checking') return ['Checking…', `Re-running ${commands} in the task’s computer`];
+  if (change.checkState === 'failed') return ['✗ Check failed', change.checkNote || ''];
+  if (change.checkState === 'not-checked') return ['Not checked', change.checkNote || ''];
+  if (count) return [`✓ ${commands} checked`, ''];
+  return change.change.setup ? ['Setup: checked by its build', 'The image build applying it is its check'] : ['Removes commands only', ''];
+}
+// "Setup and Install in app": the fields a change names.
+function environmentChangeFields(change) {
+  const names = [...(change.change.setup ? ['Setup'] : []), ...Object.keys(change.change.install || {}).map((name) => `Install in ${name}`), ...(change.change.boot ? ['Boot'] : [])];
+  return names.length <= 1 ? names[0] || 'Environment' : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}
+function wireEnvironmentReview(v, change, wrap) {
+  const button = wrap.querySelector('.environment-exclude');
+  if (!button) return;
+  const key = `${v.taskId}/environment:${change.id}`;
+  button.addEventListener('click', async () => {
+    if (resourceChoiceWrites.has(key)) return;
+    const write = { excluded: !change.excluded };
+    button.disabled = true; button.textContent = 'Saving…';
+    write.promise = api(`/api/tasks/${encodeURIComponent(v.taskId)}/environment-changes/${encodeURIComponent(change.id)}/selection`, {
+      method: 'PUT', body: JSON.stringify({ excluded: write.excluded }),
+    }).finally(() => { resourceChoiceWrites.delete(key); environmentReviewCache.delete(v.taskId); });
+    resourceChoiceWrites.set(key, write);
+    try { await write.promise; } catch (error) { toast(error.message, true); }
+    wireResourceReview(v, true, wrap);
+  });
 }
 async function waitResourceChoices(taskId) {
   while ([...resourceChoiceWrites.keys()].some((key) => key.startsWith(`${taskId}/`))) {
@@ -20736,6 +20793,7 @@ const TODO_KINDS = {
   spend: ['$', 'Spending request'],
   'repository-access': ['⎇', 'GitHub access request'],
   relay: ['⌂', 'Browsing through your computer'],
+  environment: ['⚙', 'Environment change'],
   review: ['✓', 'Review'],
   'review-named': ['✓', 'Review'],
 };
@@ -21627,7 +21685,10 @@ function statusTabItemHtml(v, item, state) {
     // A question's answer is its Reply (below), like any item's.
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
-      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+      ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
+        // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
+        ? `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" disabled title="${esc(action.tip || '')}">${esc(action.label)}</button>${action.tip ? policyTip(action.tip) : ''}`
+        : `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -30134,6 +30195,8 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// What an Install field is for, on its ⓘ: tavya does not run these itself (wiki features/project-environment).
+const INSTALL_TIP = 'Your agents run these before building or testing; ready images run them ahead.';
 // The Environment card's recipe as its fields show it.
 function environmentRecipe(box) {
   const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
@@ -30174,7 +30237,7 @@ async function hydrateProjectEnvironment(proj) {
       <div class="project-form-grid">
         <label class="form-row wide"><span>Base image <small>(optional)</small></span><input id="environment-image" list="environment-image-options" value="${esc(spec?.image || '')}" placeholder="Use provider default"></label>
         <div class="form-row wide"><span><label for="environment-setup">Setup commands</label> ${policyTip('Baked into builds, before any repository is checked out.')}</span><textarea id="environment-setup" rows="3" placeholder="sudo apt-get install -y postgresql-client">${esc((spec?.setup || []).join('\n'))}</textarea></div>
-        ${installRepos.map((name) => `<label class="form-row wide"><span>Install in ${esc(name)}</span><textarea data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></label>`).join('')}
+        ${installRepos.map((name, index) => `<div class="form-row wide"><span><label for="environment-install-${index}">Install in ${esc(name)}</label> ${policyTip(INSTALL_TIP)}</span><textarea id="environment-install-${index}" data-environment-install="${esc(name)}" rows="2" placeholder="npm ci&#10;npx playwright install --with-deps chromium">${esc((spec?.install?.[name] || []).join('\n'))}</textarea></div>`).join('')}
         <div class="form-row wide"><span><label for="environment-boot">Boot commands</label> ${policyTip('Run as each task starts.')}</span><textarea id="environment-boot" rows="3" placeholder="npm run db:migrate&#10;python manage.py migrate&#10;uv run python manage.py migrate">${esc((spec?.boot || []).join('\n'))}</textarea></div>
         <label class="switch form-row wide"><input id="environment-docker" type="checkbox" ${spec?.includeDocker ? 'checked' : ''}><span><b>Include Docker ${policyTip('Needed when per-task services run as containers.')}</b></span></label>
       </div>
@@ -40076,7 +40139,7 @@ function newProject(options) {
   const renderInstall = () => {
     const typed = Object.fromEntries([...host.querySelectorAll('[data-install]')].map((field) => [field.dataset.install, field.value]));
     const names = [...new Set(projectRepositories().map(repositoryCheckoutName))];
-    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
+    $in('.np-install').innerHTML = names.map((name) => `<label class="form-row"><span>Install in ${esc(name)} ${policyTip(INSTALL_TIP)}</span><textarea data-install="${esc(name)}" aria-label="Install in ${esc(name)}" rows="2" spellcheck="false" placeholder="npm ci">${esc(typed[name] || '')}</textarea></label>`).join('');
   };
   const renderGit = () => {
     const box = $in('.np-git');

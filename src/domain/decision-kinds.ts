@@ -10,7 +10,7 @@ export type DecisionKind =
   | 'question' | 'attention'
   | 'permission' | 'authorization' | 'credential'
   | 'connection' | 'account' | 'project-account'
-  | 'spend' | 'repository-access' | 'elicitation' | 'relay'
+  | 'spend' | 'repository-access' | 'elicitation' | 'relay' | 'environment'
   | 'review' | 'review-named';
 
 export interface DecisionKindInfo {
@@ -49,6 +49,9 @@ export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = 
   // Another person's task asks to browse through someone's computer (wiki
   // features/browsing-relay): its owner, or the Authorizer they chose, alone decides.
   relay: { label: 'Browsing through your computer', decidedBy: 'owner', dismiss: 'ignore', events: ['relay.approval-requested'] },
+  // An environment change a task that will not reach Review soon asks for (wiki features/project-environment):
+  // whoever may change the project's settings applies it; its Authorizer is asked first.
+  environment: { label: 'Environment change', decidedBy: 'authority', dismiss: 'ignore', events: ['environment.approval-requested'] },
   // (Any `…review-requested` event too: src/store/db.ts isReviewRequestEvent.)
   review: { label: 'Review', decidedBy: 'authority', events: ['view.updated:review', 'review.requested', 'software-dev.review-requested'] },
   'review-named': { label: 'Review by named reviewers', decidedBy: 'owner', events: ['view.updated:review', 'review.requested'] },

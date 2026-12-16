@@ -234,6 +234,11 @@ async function seedEveryKind(f: Awaited<ReturnType<typeof fixture>>, kind: Decis
     // Browsing through Ann's computer (wiki features/browsing-relay): hers alone to decide.
     case 'relay': return void await f.store.kvSet('relay:request:rrq_1', JSON.stringify({ id: 'rrq_1', taskId, projectId: f.project.id, organizationId: org,
       owner: 'owner', requester: 'dev', why: 'The shop blocks cloud servers', status: 'pending', createdAt: now, updatedAt: now }));
+    // An environment change asking for approval (wiki features/project-environment): whoever may change the project's settings.
+    case 'environment': return void await f.store.kvSet(`environment-change:${taskId}:env_1`, JSON.stringify({ id: 'env_1', taskId, projectId: f.project.id,
+      organizationId: org, change: { setup: ['apt-get install -y texlive'] }, before: { setup: [] },
+      checks: [], checkState: 'passed',
+      via: 'approval', status: 'pending', audience: ['@creator'], createdAt: now, updatedAt: now }));
     case 'review': case 'review-named': return;
   }
 }

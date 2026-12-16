@@ -6393,3 +6393,9 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .agent-activity.compact .btn.sm { padding: 1px 8px; font-size: var(--fs-11); }
 .agent-activity.compact .activity-title { flex: 0 1 auto; white-space: normal; overflow: visible; text-overflow: clip; }
 .agent-activity.compact .activity-head > :is(.info-dot, .btn) { flex: none; }
+
+/* An environment change riding with a Review (wiki features/project-environment): its row, then its diff. */
+.environment-diff { padding:4px 0 8px; border-bottom:1px solid var(--line); }
+.environment-diff > summary { cursor:pointer; font-size:var(--fs-12); color:var(--ink-3); }
+.environment-diff .md pre { margin:6px 0; font-size:var(--fs-12); }
+.environment-check-failed { color:var(--danger-ink); }
