@@ -121,10 +121,6 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
     headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
   } else if (file.split(path.sep).join('/').endsWith(`/${PDF_WORKER}`)) {
     headers['content-security-policy'] = PDF_WORKER_CONTENT_SECURITY_POLICY;
-  } else if (/\.woff2?$/.test(file)) {
-    // Fonts load in CORS mode: a shared preview's page (on the preview domain)
-    // uses the console's stylesheet, and with it these.
-    headers['access-control-allow-origin'] = '*';
   }
   return headers;
 }

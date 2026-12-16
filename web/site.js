@@ -8,7 +8,7 @@
   // `updated` is the sitemap's <lastmod>: change it when the page's content changes.
   const page = (path, file, title, group, updated, label = title) => ({ path, file, title, group, updated, label });
   const pages = [
-    page('/docs', 'docs/getting-started.md', 'Getting started', 'Docs', '2026-12-13'),
+    page('/docs', 'docs/getting-started.md', 'Getting started', 'Docs', '2026-12-16'),
     page('/docs/how-it-works', 'docs/how-it-works.md', 'How it works', 'Docs', '2026-11-14'),
     page('/docs/computers', 'docs/computers.md', 'Cloud computers', 'Docs', '2026-12-13'),
     page('/docs/chat-bots', 'docs/chat-bots.md', 'Chat bots', 'Docs', '2026-10-27'),
@@ -35,7 +35,7 @@
     page('/compare/terragon', 'compare/terragon.md', 'tavya as a Terragon alternative', 'Compare', '2026-11-14', 'Terragon'),
     page('/download', 'download.md', 'Download tavya', 'Site', '2026-11-28', 'Download'),
     page('/about', 'about.md', 'About tavya', 'Site', '2026-12-15', 'About'),
-    page('/changelog', 'changelog.md', 'Changelog', 'Site', '2026-12-07'),
+    page('/changelog', 'changelog.md', 'Changelog', 'Site', '2026-12-16'),
   ];
 
   // The landing (web/app.js renderLanding; src/gateway/public-pages.ts says the same for readers that run no script).

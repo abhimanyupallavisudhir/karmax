@@ -12,9 +12,10 @@ import { FILE_LINKS_OFF } from './file-sharing.js';
  *   snapshot, the saved copy it was made from (`artifact`, content-addressed),
  *   shown on the shared-files page (/share/files/<id>) like a shared file;
  * - a live preview (a `run` action with `server`): the app that action runs,
- *   while it runs, framed by a page on the preview domain's share host
- *   (share.<preview base>/p/<id>) through a preview lease of the link's own.
- *   It expires (1, 7 or 30 days) and can never start, wake or keep anything.
+ *   while it runs. Its link (share.<preview base>/p/<id>) sends the visitor
+ *   to a preview lease of the link's own, where the app is the whole page:
+ *   no tavya header or bar around it. It expires (1, 7 or 30 days) and can
+ *   never start, wake or keep anything.
  *
  * One link per item (`key`), stored like file and conversation links
  * (`review-share:<id>`, indexed by `review-share-index:<task>:<key>`), and
@@ -244,52 +245,32 @@ export class LinkRateLimiter {
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
-export type SharedPreviewState =
-  | { state: 'live'; frameUrl: string; fullUrl: string }
-  | { state: 'stopped' }
-  | { state: 'unavailable' };
+/** What a preview link answers instead of its app: it isn't running now, or
+ * the link no longer works (unknown, revoked, expired, sharing turned off). */
+export type SharedPreviewState = { state: 'stopped'; retryUrl: string } | { state: 'unavailable' };
 
 /**
- * The page a preview link opens, on the share host: tavya's header and a thin
- * bar above the app, which is framed from its own lease host, never altered.
- * Its styles come from the console's origin; it runs no script of its own.
+ * The page a preview link shows when there is no app to send its visitor to.
+ * Plain and unbranded, like the app it stands in for: a page on the preview
+ * domain never carries tavya's name, logo or sign-in, so nothing an app
+ * draws there can borrow them (wiki features/share-review-info § No tavya
+ * chrome). Markup and inline styles only; nothing to submit, never framed.
  */
-export function sharedPreviewHtml(preview: SharedPreviewState, options: { title?: string; siteName: string; consoleOrigin: string }): string {
-  const name = escape(options.siteName);
-  const home = escape(options.consoleOrigin);
-  const title = preview.state === 'unavailable' ? 'Link unavailable' : escape(options.title || 'Live preview');
-  const tip = 'An app an AI agent runs in a task. It isn’t checked: never enter a password here.';
-  const bar = preview.state === 'unavailable' ? '' : `
-  <div class="preview-share-bar"><span class="preview-share-state${preview.state === 'live' ? ' live' : ''}"><i aria-hidden="true"></i><span class="preview-share-label">${preview.state === 'live' ? 'Live preview' : 'Stopped'}</span></span>
-    <b>${title}</b><button type="button" class="info-dot" title="${escape(tip)}" aria-label="${escape(tip)}">ⓘ</button>
-    <span class="spacer"></span>${preview.state === 'live' ? `<a href="${escape(preview.fullUrl)}" rel="noopener noreferrer" title="Open without this bar"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg><span class="preview-share-label">Full page</span></a>` : ''}</div>`;
-  const body = preview.state === 'live'
-    ? `<iframe class="preview-share-frame" src="${escape(preview.frameUrl)}" title="${title}" referrerpolicy="no-referrer"
-    sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
-    allow="clipboard-write; fullscreen"></iframe>`
-    : preview.state === 'stopped'
-      ? `<main class="shared-main"><section class="shared-unavailable"><div class="shared-eyebrow">Live preview</div>
-    <h1>Not running right now</h1><p>It shows here whenever the app runs in its task again.</p><a class="btn" href="">Try again</a></section></main>`
-      : `<main class="shared-main"><section class="shared-unavailable"><div class="shared-eyebrow">Live preview</div>
-    <h1>Link unavailable</h1><p>This link may have expired, been revoked, or sharing turned off.</p><a class="btn" href="${home}/">Go to ${name}</a></section></main>`;
+export function sharedPreviewHtml(preview: SharedPreviewState): string {
+  const [title, text, retry] = preview.state === 'stopped'
+    ? ['Not running right now', 'This app shows here whenever it runs again.', `<a href="${escape(preview.retryUrl)}">Try again</a>`]
+    : ['Link unavailable', 'This link may have expired or been turned off.', ''];
   return `<!doctype html>
-<html lang="en"><head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>${title} · ${name}</title>
-  <link rel="icon" href="${home}/brand/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="${home}/styles.css"><link rel="stylesheet" href="${home}/shared-conversation.css">
-</head><body class="shared-page preview-share-page">
-  <header class="topbar shared-topbar">
-    <a class="brand" href="${home}/" aria-label="${name} home"><img class="mark" src="${home}/brand/icon-192.png" alt=""><span>${name}</span></a>
-    <span class="spacer"></span>
-    <nav aria-label="Main navigation"><a class="shared-home" href="${home}/">Home</a><a class="btn sm" href="${home}/login">Sign in</a><a class="btn sm primary" href="${home}/signup">Join ${name}</a></nav>
-  </header>${bar}
-  ${body}
-</body></html>`;
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<title>${title}</title><style>body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;
+font:15px/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas}main{max-width:26rem;padding:2rem;text-align:center}
+h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0 0 1rem;opacity:.7}a{color:LinkText}</style></head>
+<body><main><h1>${title}</h1><p>${text}</p>${retry}</main></body></html>`;
 }
 
-/** What the share page may load: the console's styles and images, and its one frame. */
-export function sharedPreviewCsp(consoleOrigin: string, frameOrigin?: string): string {
-  return `default-src 'none'; style-src ${consoleOrigin} 'unsafe-inline'; img-src ${consoleOrigin} data:; font-src ${consoleOrigin}; `
-    + `frame-src ${frameOrigin ?? "'none'"}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
-}
+/** {@link sharedPreviewHtml}'s policy: its own inline styles, nothing else. */
+export const SHARED_PREVIEW_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/** A shared app's own framing policy: it may frame itself, nobody else may frame it. */
+export const SHARED_APP_FRAMING = "frame-ancestors 'self'";
