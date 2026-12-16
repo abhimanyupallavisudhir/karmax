@@ -34,7 +34,7 @@ import { VaultItems, type VaultItem } from '../autonomy/vault-items.js';
 import { parseSavedSession, sessionDomainError } from '../autonomy/browser-session.js';
 import { cookieBelongs, originBelongs, MAX_SESSION_BYTES, type SavedSession } from '../../browser-extension/lib/session.js';
 import { isEnvelope, type PublicJwk, type SealedEnvelope } from '../../browser-extension/lib/seal.js';
-import { sensitive, type SensitiveSites } from '../../browser-extension/lib/policy.js';
+import { refusedSignIn, sensitive, type SensitiveSites } from '../../browser-extension/lib/policy.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { handoverKey, restoreInWorld, signOutInWorld, HandoverHelperError, type WorldRestore } from '../autonomy/world-handover.js';
 import { HANDOVER_SHARING, MAX_SEALED_BYTES, handoverNotice, type HandoverScope, type SignInHandover } from '../domain/sign-in-handover.js';
@@ -75,7 +75,8 @@ export interface GivenSignIn {
   task?: { id: string; num?: number; title?: string; projectId?: string };
   lastUse?: { at: number; outcome: 'restored' | 'rejected' | 'expired' | 'failed'; why?: string };
 }
-export interface SiteRisk { reason: string; learned: boolean }
+/** `refused`: never given (Google): moving it cannot work and may sign the person out of their own browser. */
+export interface SiteRisk { reason: string; learned: boolean; refused?: boolean }
 
 /** The extension's copy of a session: shape, site and size checked before it is kept. */
 function checkedSession(raw: unknown, site: string): SavedSession {
@@ -107,6 +108,8 @@ export class SignInHandovers {
 
   /** Will this site likely turn away a sign-in used from another computer? Known sites, and ones that did before. */
   async risk(site: string): Promise<SiteRisk | undefined> {
+    const refused = refusedSignIn(sites as SensitiveSites, site);
+    if (refused) return { reason: refused, learned: false, refused: true };
     const moved = (sites as SensitiveSites & { movedSessions: { domains: string[]; categories: string[] } }).movedSessions;
     const covers = (entry: string) => site === entry || site.endsWith(`.${entry}`);
     const category = sensitive(sites as SensitiveSites, site, (h) => getDomain(h, { allowPrivateDomains: true }) ?? h);
@@ -184,6 +187,9 @@ export class SignInHandovers {
     const { task } = await this.eligible(userId, input.taskId);
     const site = String(input.site ?? '');
     if (this.siteOf(`https://${site}/`) !== site) throw new ValidationError(`${site} is not a site of its own`);
+    // Never kept, whatever the extension offered (an older copy still offers Give): the copy would be signed out, and maybe the person too.
+    const refused = refusedSignIn(sites as SensitiveSites, site);
+    if (refused) throw new ValidationError(refused);
     const scope: HandoverScope = input.scope === 'mine' ? 'mine' : 'task';
     let secret: string;
     let count: { cookies?: number } = {};

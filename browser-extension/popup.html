@@ -44,6 +44,11 @@
 
   <form class="give" id="give" hidden aria-labelledby="give-title">
     <p class="give-title" id="give-title">Your <span class="mono" id="give-site"></span> sign-in</p>
+    <div class="give-refused" id="give-refused" hidden>
+      <p id="give-refused-text"></p>
+      <button type="button" class="give-go" id="give-use-here">Let agents use it in your browser</button>
+    </div>
+    <div id="give-fields">
     <div class="give-row">
       <label for="give-task">To</label>
       <select id="give-task"></select>
@@ -57,6 +62,7 @@
       <span class="tip" id="give-scope-tip" tabindex="0" role="note" aria-label="About this choice">?</span>
     </div>
     <p class="risk" id="give-risk" hidden><span id="give-risk-text"></span> <span class="tip" id="give-risk-tip" tabindex="0" role="note" aria-label="Why">?</span></p>
+    </div>
     <div class="give-actions">
       <button type="submit" class="give-go" id="give-go">Give sign-in</button>
       <button type="button" class="link" id="give-cancel">Cancel</button>
