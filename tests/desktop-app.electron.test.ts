@@ -51,6 +51,15 @@ async function launchAgain(...args: string[]): Promise<{ code: number | null; si
 }
 /** What the system browser was asked to open (shell.openExternal, recorded in main). */
 const opened = () => app.evaluate(() => (globalThis as any).__opened as string[]);
+/**
+ * The main window shows itself on ready-to-show, when its first frame is drawn: an event, not a time. On a fresh CI
+ * runner the first launch draws that frame about 1.4 s after the page has loaded (software GL under Xvfb, cold);
+ * later launches draw it at load. So wait for the event itself (the test's own timeout still bounds it).
+ */
+const mainWindowShown = () => app.evaluate(({ BrowserWindow }) => {
+  const main = BrowserWindow.getAllWindows()[0]!;
+  return main.isVisible() || new Promise<boolean>((resolve) => main.once('show', () => resolve(main.isVisible())));
+});
 
 describe.skipIf(!runnable)('the desktop app', () => {
   beforeAll(async () => {
@@ -93,8 +102,8 @@ describe.skipIf(!runnable)('the desktop app', () => {
   });
 
   it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
-    // The main window shows on ready-to-show, which a slow runner reaches after the first test.
-    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    // A slow runner draws the main window's first frame only after the first test.
+    expect(await mainWindowShown()).toBe(true);
     const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
     const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
     await child.waitForLoadState('domcontentloaded');

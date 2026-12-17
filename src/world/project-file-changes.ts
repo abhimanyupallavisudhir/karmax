@@ -73,6 +73,9 @@ export class StorageQuotaError extends FileAccessError {
 export interface StoredUpload { attachmentId: string; content: string[]; size: number }
 
 /** Why a repository refuses what a resumable upload brings (the console shows it on hover). */
+/** A Files-only token's keep: secret (src/platform/files-only.ts): it changes files, never the project's secrets. */
+export const SECRETS_NOT_FROM_FILES_ONLY = 'A Files-only token (an app password, a desktop app’s) changes files, not secrets: keep this as a secret from the console instead.';
+
 export const LARGE_FILES_IN_DATA = 'Large files belong in data: keep this file as data (a repository takes files of up to 512 MB in one request).';
 
 export interface ApplyOptions {
@@ -82,6 +85,8 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
+  /** May the caller keep secrets (keep: secret), beyond `mayKeep`? A Files-only token may not (src/platform/files-only.ts). */
+  maySecret?: () => Promise<boolean>;
   /** How the change came (the file activity log's `via`): an offline edit, a sync client (the desktop apps, WebDAV), or Files (default). */
   via?: FileChangeVia;
 }
@@ -191,7 +196,7 @@ export interface UploadPlan {
   why?: string;
   /** Already in data: nothing else is possible. */
   fixed?: true;
-  /** In data, but it looks like credentials: asked about, left out until chosen. */
+  /** It looks like credentials and isn't recommended as a secret (inside data, or the caller can't keep secrets): asked about, left out until chosen. */
   secret?: true;
 }
 
@@ -199,14 +204,18 @@ export interface UploadPlan {
 export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 
 /** The recommendation for one file, from its name, size and whether Git ignores it. Pure. */
-export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean }): UploadPlan {
+export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean; secrets?: boolean }): UploadPlan {
   const name = path.split('/').pop() ?? path;
   // Inside data (a project's top level too) a file that looks like credentials is still never uploaded unasked:
   // the dialog shows it, left out until its person chooses to upload it.
   if (facts.inData) return likelySecret(name) && !exampleEnvironmentFile(name)
     ? { path, keep: 'data', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', fixed: true, secret: true }
     : { path, keep: 'data', why: 'Inside data', fixed: true };
-  if (likelySecret(name) && !exampleEnvironmentFile(name)) return { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
+  // A caller who may not keep secrets (a Files-only token, a share-holder) is never offered one: it looks like credentials,
+  // so it is asked about and left out until chosen, as inside data.
+  if (likelySecret(name) && !exampleEnvironmentFile(name)) return facts.secrets === false
+    ? { path, keep: 'git', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', secret: true }
+    : { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
   if (facts.ignored) return { path, keep: 'data', why: 'Git ignores it' };
   if (size >= LARGE_FILE_BYTES) return { path, keep: 'data', why: 'Over 50 MB' };
   if (sqliteDatabase(name)) return { path, keep: 'data', why: 'A database' };
@@ -438,7 +447,8 @@ export class ProjectFileChanges {
 
   /** Where each upload (`path` where it lands, `size`) is best kept, in a
    * branch view: in Git, as data, or as a secret (`planUpload`). */
-  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>): Promise<UploadPlan[]> {
+  /** Where each upload is best kept; `secrets`: whether the caller may keep secrets (ApplyOptions.maySecret's answer), never offered otherwise. */
+  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>, options: { secrets: boolean }): Promise<UploadPlan[]> {
     const places = await this.deps.files.writePlaces(projectId, view);
     if (places.kind === 'world') return items.map((item) => ({ path: item.path, keep: 'git' }));
     const valid = items.filter((item) => { try { return splitPath(item.path).length > 0; } catch { return false; } });
@@ -448,7 +458,7 @@ export class ProjectFileChanges {
       const segments = splitPath(item.path);
       // At the top level of a project that can hold files there, a file becomes its top-level data.
       const inData = Boolean(placeOf(segments, places.mounts, places.checkouts).mount) || (open && outsidePlaces(segments, places));
-      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path) });
+      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path), secrets: options.secrets });
     });
   }
 
@@ -632,6 +642,7 @@ export class ProjectFileChanges {
       if (!this.deps.keeping) throw new FileAccessError('Data and secrets can’t be changed on this server.');
       if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data and secrets needs project settings access (project:settings:write).');
     }
+    if (secrets.length && options.maySecret && !(await options.maySecret())) throw new FileAccessError(SECRETS_NOT_FROM_FILES_ONLY);
     const result: FileChangeResult = { commits: [] };
     // Secrets first: nothing that holds them ever reaches Git.
     for (const secret of secrets)

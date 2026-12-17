@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { LINK_UPLOAD_LIMITS, LINK_UPLOAD_RESERVE_MS, LinkUploads } from '../src/gateway/link-uploads.js';
 import { ProjectFileChanges, StorageQuotaError } from '../src/world/project-file-changes.js';
+import { locationRepositoryBytes } from '../src/store/repository-usage.js';
 
 /**
  * Upload-only links take resumable uploads (wiki features/project-files §
@@ -35,6 +36,7 @@ async function postgresStore(): Promise<string> {
   return url.toString();
 }
 
+const MiB = 1024 * 1024;
 const LINK_GONE = { error: 'This link expired or was revoked, or sharing was turned off.' };
 const metadata = (fields: Record<string, string>) => Object.entries(fields).map(([key, value]) => `${key} ${Buffer.from(value).toString('base64')}`).join(',');
 
@@ -71,7 +73,8 @@ async function fixture() {
   const patch = (location: string, at: number, bytes: Buffer) =>
     call('PATCH', location, undefined, bytes, { ...tus, 'content-type': 'application/offset+octet-stream', 'upload-offset': String(at) });
   const terminate = (location: string) => call('DELETE', location, undefined, undefined, tus);
-  const savedAs = (answer: { headers: Headers }) => { const value = answer.headers.get('upload-saved-as'); return value === null ? null : decodeURIComponent(value); };
+  /** Whether the drop box answered that it took the file (Upload-Received), never naming what it was saved as. */
+  const received = (answer: { headers: Headers }) => { expect(answer.headers.get('upload-saved-as')).toBeNull(); return answer.headers.get('upload-received') === '1'; };
   const raw = (where: string) => call('GET', projectRoute(`/files/raw?path=${encodeURIComponent(where)}`), maintainer);
   const names = async (folder: string) => (await call('GET', projectRoute(`/files?path=${encodeURIComponent(folder)}`), maintainer)).body.entries.map((entry: any) => entry.name).sort();
   /** One request through link `id` announcing 400 MiB, cut after `sent` bytes; resolves once the gateway counted what it read. */
@@ -89,7 +92,7 @@ async function fixture() {
     expect(await count(sent)).toBe(1);
   };
   const relocate = (location: string, to: string) => location.replace(/\/api\/shared-files\/[^/]+\//, `/api/shared-files/${to}/`);
-  return { ...f, organizationId, maintainer, admin, call, projectRoute, link, create, created, head, patch, terminate, savedAs, raw, names, relocate, cutDrop };
+  return { ...f, organizationId, maintainer, admin, call, projectRoute, link, create, created, head, patch, terminate, received, raw, names, relocate, cutDrop };
 }
 
 /** Send `bytes` as one PATCH at `at`, then cut the connection after `keep` of them reached the socket. */
@@ -134,19 +137,19 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
       if (answer.status === 200 && Number(answer.headers.get('upload-offset')) > 1024 * 1024) { offset = Number(answer.headers.get('upload-offset')); break; }
     }
     expect(offset).toBeGreaterThan(1024 * 1024);
-    expect((await f.head(location)).headers.get('upload-saved-as')).toBeNull();
+    expect(f.received(await f.head(location))).toBe(false);
     // The last part saves it: a.txt is taken (the guest can't see it), so it lands as "a (1).txt", never replacing it.
     const last = await f.patch(location, offset, bytes.subarray(offset));
     expect(last.status, last.text).toBe(204);
-    expect([last.headers.get('upload-offset'), f.savedAs(last)]).toEqual([String(bytes.length), 'a (1).txt']);
+    expect([last.headers.get('upload-offset'), f.received(last)]).toEqual([String(bytes.length), true]);
     expect((await f.raw('site/data/raw/pages/a.txt')).text).toBe('alpha\n');
     const stored = await fetch(`${f.server.url}${f.projectRoute('/files/raw?path=site/data/raw/pages/a%20(1).txt')}`, { headers: { authorization: `Bearer ${f.maintainer}` } });
     expect(Buffer.from(await stored.arrayBuffer()).equals(bytes)).toBe(true);
     // Done is remembered: an answer lost on the way is asked again (HEAD, or the last PATCH again), and nothing is saved twice.
     const again = await f.head(location);
-    expect([again.status, again.headers.get('upload-offset'), f.savedAs(again)]).toEqual([200, String(bytes.length), 'a (1).txt']);
+    expect([again.status, again.headers.get('upload-offset'), f.received(again)]).toEqual([200, String(bytes.length), true]);
     const repeat = await f.patch(location, bytes.length, Buffer.alloc(0));
-    expect([repeat.status, f.savedAs(repeat)]).toEqual([204, 'a (1).txt']);
+    expect([repeat.status, f.received(repeat)]).toEqual([204, true]);
     expect(await f.names('site/data/raw/pages')).toEqual(['a (1).txt', 'a.txt', 'b.csv']);
     // Recorded as the link's, as one-request drops are.
     const log = await f.call('GET', f.projectRoute(`/files/activity?path=${encodeURIComponent('site/data/raw/pages/a (1).txt')}`), f.maintainer);
@@ -156,6 +159,28 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     expect(await f.store.db.prepare('SELECT COUNT(*) AS n FROM resumable_uploads').get()).toEqual({ n: 0 });
   }, 180_000);
 
+  it('tells the guest only that a file was received, never the name it got; members see that name in the activity log', async () => {
+    const f = await fixture();
+    const id = await f.link('site/data/raw/pages');
+    // a.txt is taken: the guest's a.txt lands as "a (1).txt", which would say a.txt exists if it were told.
+    const once = await f.call('POST', `/api/shared-files/${id}/uploads?name=a.txt`, undefined, 'dropped\n', { 'content-type': 'application/octet-stream' });
+    expect([once.status, once.body]).toEqual([200, { received: true, size: 8 }]);
+    expect(once.text).not.toMatch(/\(1\)/);
+    const location = await f.created(id, 6, 'a.txt');
+    const done = await f.patch(location, 0, Buffer.from('parts\n'));
+    expect([done.status, f.received(done), done.text]).toEqual([204, true, '']);
+    expect([...done.headers.keys()].join(' ')).not.toMatch(/name|saved-as/);
+    const asked = await f.head(location);
+    expect([asked.status, f.received(asked)]).toEqual([200, true]);
+    expect(await f.names('site/data/raw/pages')).toEqual(['a (1).txt', 'a (2).txt', 'a.txt', 'b.csv']);
+    // Members see each file under the name it got, as the link's.
+    const log = await f.call('GET', f.projectRoute(`/files/activity?path=${encodeURIComponent('site/data/raw/pages')}`), f.maintainer);
+    expect(log.status, log.text).toBe(200);
+    const added = log.body.activity.filter((row: any) => row.op === 'add');
+    expect(added.map((row: any) => row.path.split('/').pop()).sort()).toEqual(['a (1).txt', 'a (2).txt']);
+    expect(JSON.stringify(added)).toMatch(/Upload link|link:/);
+  }, 180_000);
+
   it('writes only under the link\'s path: a name keeps its last part, and nothing the guest sends names another place', async () => {
     const f = await fixture();
     const id = await f.link('site/data/raw/pages');
@@ -163,7 +188,8 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
       // `path` (the signed-in route's field) is ignored here: the link decides where.
       const location = (await f.create(id, 3, { filename: name, path: 'site/src/app.ts', keep: 'data', dataFolder: 'site/src' })).headers.get('location')!;
       const done = await f.patch(location, 0, Buffer.from('abc'));
-      expect([name, done.status, f.savedAs(done)]).toEqual([name, 204, expected]);
+      expect([name, done.status, f.received(done)]).toEqual([name, 204, true]);
+      expect(await f.names('site/data/raw/pages')).toContain(expected);
     }
     expect(await f.names('site/data/raw/pages')).toEqual(['a.txt', 'b.csv', 'evil.sh', 'win.txt', 'x.bin']);
     expect((await f.raw('site/src/app.ts')).text).not.toBe('abc');
@@ -201,7 +227,7 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     expect([(await f.patch(third, 0, Buffer.alloc(10))).body, (await f.create(fresh, 5, { filename: 'd.bin' })).body]).toEqual([LINK_GONE, LINK_GONE]);
     await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
     const done = await f.patch(third, 0, Buffer.alloc(10));
-    expect([done.status, f.savedAs(done)]).toEqual([204, 'c.bin']);
+    expect([done.status, f.received(done)]).toEqual([204, true]);
     expect(await f.names('site/data/raw/pages')).toEqual(['a.txt', 'b.csv', 'c.bin']);
   }, 180_000);
 
@@ -252,8 +278,8 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     const tooBig = await f.create(id, 19_001, { filename: 'big.bin' });
     expect([tooBig.status, tooBig.body]).toEqual([507, { error: 'Not enough storage: the organization’s storage quota is used up.' }]);
     const location = await f.created(id, 12_000, 'big.bin');
-    // 12,000 not yet sent are spoken for.
-    expect((await f.create(id, 8_000, { filename: 'other.bin' })).status).toBe(507);
+    // A guest's 12,000 not yet sent speak for nothing (only what arrives counts): another guest upload is made.
+    expect((await f.create(id, 8_000, { filename: 'other.bin' })).status).toBe(201);
     // No room for the part itself: refused, nothing kept.
     usage.retainedBytes = 21_000;
     const refused = await f.patch(location, 0, crypto.randomBytes(12_000));
@@ -265,10 +291,108 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     expect([full.status, full.headers.get('upload-offset'), full.body]).toEqual([507, '12000', { error: 'Not enough storage: the organization’s storage quota is used up.' }]);
     save.mockRestore();
     const waiting = await f.head(location);
-    expect([waiting.status, waiting.headers.get('upload-offset'), f.savedAs(waiting)]).toEqual([200, '12000', null]);
+    expect([waiting.status, waiting.headers.get('upload-offset'), f.received(waiting)]).toEqual([200, '12000', false]);
     // Room again: the last PATCH, empty, saves it.
     const saved = await f.patch(location, 12_000, Buffer.alloc(0));
-    expect([saved.status, f.savedAs(saved)]).toEqual([204, 'big.bin']);
+    expect([saved.status, f.received(saved)]).toEqual([204, true]);
+  }, 180_000);
+
+  /**
+   * The organization's quota as the real meter counts it, for data at site/located: what its repository stores
+   * (resource_repository_usage, as bytes arrive) on top of `base`. Returns the room left beside members' open uploads.
+   */
+  async function quotaOf(f: Awaited<ReturnType<typeof fixture>>, quotaBytes: number, base = 1000) {
+    vi.spyOn(f.store, 'storageLocationUsageForQuota').mockImplementation(async (_location, over) => {
+      const retainedBytes = base + await locationRepositoryBytes(f.store.db, f.organizationId, 'loc', false);
+      const value = { locationId: 'loc', retainedBytes, quotaBytes, availableBytes: Math.max(0, quotaBytes - retainedBytes) };
+      over(value);
+      return value;
+    });
+    await f.store.createResourceAttachment({ organizationId: f.organizationId, projectId: f.project.id,
+      name: 'located', driver: 'volume@1', target: { kind: 'path', path: 'located' }, access: 'write', isolation: 'fork',
+      source: {}, credentialHandles: [], publish: 'review', storageLocationId: 'loc' });
+    const member = (size: number, name: string) => fetch(`${f.server.url}${f.projectRoute('/files/uploads')}`, { method: 'POST', headers: { authorization: `Bearer ${f.maintainer}`,
+      'tus-resumable': '1.0.0', 'upload-length': String(size), 'upload-metadata': metadata({ path: `site/located/${name}` }) } });
+    const memberPatch = (location: string, at: number, bytes: Buffer) => f.call('PATCH', location, f.maintainer, bytes,
+      { 'tus-resumable': '1.0.0', 'content-type': 'application/offset+octet-stream', 'upload-offset': String(at) });
+    const stored = async () => base + await locationRepositoryBytes(f.store.db, f.organizationId, 'loc', false);
+    return { member, memberPatch, stored, room: async () => quotaBytes - await stored() };
+  }
+
+  it('lets no guest hold members\' room: a link upload declaring all of it and sending nothing never makes a member\'s write fail', async () => {
+    const f = await fixture();
+    const q = await quotaOf(f, 2_000_000);
+    const id = await f.link('site/located');
+    // The guest declares every byte left, twice over through two uploads, and sends nothing.
+    const room = await q.room();
+    await f.created(id, room, 'hog.bin');
+    await f.created(id, room, 'hog2.bin');
+    // A member's resumable upload of all of it is made, sent and written; so is a one-request write.
+    const made = await q.member(room - 200_000, 'member.bin');
+    expect(made.status, await made.text()).toBe(201);
+    const location = made.headers.get('location')!;
+    const bytes = crypto.randomBytes(room - 200_000);
+    expect((await q.memberPatch(location, 0, bytes)).status).toBe(204);
+    const written = await f.call('POST', f.projectRoute('/files/changes'), f.maintainer, { changes: [{ op: 'write', path: 'site/located/member.bin', upload: location.split('/').pop() }] });
+    expect(written.status, written.text).toBe(200);
+    const small = await f.call('POST', f.projectRoute('/files/changes'), f.maintainer, { changes: [{ op: 'write', path: 'site/located/note.txt', text: 'still room\n' }] });
+    expect(small.status, small.text).toBe(200);
+  }, 180_000);
+
+  it('keeps guests inside the quota and out of members\' open uploads, however many uploads they spread it over', async () => {
+    const f = await fixture();
+    const q = await quotaOf(f, 3_000_000);
+    const id = await f.link('site/located');
+    // A member's upload speaks for 1,000,000 bytes not yet sent.
+    const made = await q.member(1_000_000, 'member.bin');
+    expect(made.status).toBe(201);
+    const room = await q.room() - 1_000_000;
+    // Declaring more than the room beside it is refused at once; declaring it over many uploads is not (declarations hold nothing)…
+    expect((await f.create(id, room + 1, { filename: 'too-big.bin' })).status).toBe(507);
+    const uploads = [];
+    for (let n = 0; n < 4; n++) uploads.push(await f.created(id, Math.floor(room * 0.6), `part-${n}.bin`));
+    // …but what arrives counts. Two sent at once: never both (each counts the other's part arriving).
+    const size = Math.floor(room * 0.6);
+    const together = await Promise.all(uploads.slice(0, 2).map((location) => f.patch(location, 0, crypto.randomBytes(size))));
+    expect(together.filter((answer) => answer.status === 204).length).toBeLessThanOrEqual(1);
+    for (const answer of together.filter((answer) => answer.status !== 204))
+      expect([answer.status, answer.headers.get('upload-offset'), answer.body]).toEqual([507, '0', { error: 'Not enough storage: the organization’s storage quota is used up.' }]);
+    // One after another: one fits in all, the rest are refused (507, nothing of them kept).
+    const statuses = together.map((answer) => answer.status);
+    for (const [at, location] of uploads.entries()) if (statuses[at] !== 204) statuses[at] = (await f.patch(location, 0, crypto.randomBytes(size))).status;
+    expect(statuses.filter((status) => status === 204)).toHaveLength(1);
+    expect(statuses.filter((status) => status === 507)).toHaveLength(3);
+    expect(await q.stored()).toBeLessThanOrEqual(3_000_000 - 1_000_000);
+    // The member's upload goes in whole, and is written.
+    const location = made.headers.get('location')!;
+    expect((await q.memberPatch(location, 0, crypto.randomBytes(1_000_000))).status).toBe(204);
+    const written = await f.call('POST', f.projectRoute('/files/changes'), f.maintainer, { changes: [{ op: 'write', path: 'site/located/member.bin', upload: location.split('/').pop() }] });
+    expect(written.status, written.text).toBe(200);
+  }, 180_000);
+
+  it('resumes a guest\'s half-done upload under the quota: through a dropped connection and a pause, every byte once', async () => {
+    const f = await fixture();
+    const q = await quotaOf(f, 40 * MiB);
+    const id = await f.link('site/located');
+    const bytes = crypto.randomBytes(20 * MiB + 11);
+    const location = await f.created(id, bytes.length, 'big.bin');
+    // A member's upload takes all but 9.5 MiB of the room the guest's file leaves: what the guest sent is counted once
+    // (as stored; a resumed part stores its last uncut chunk again, ≤ 8 MiB, until a prune), never again as declared.
+    expect((await q.member(await q.room() - bytes.length - 9.5 * MiB, 'member.bin')).status).toBe(201);
+    expect((await f.patch(location, 0, bytes.subarray(0, 6 * MiB))).status).toBe(204);
+    await patchThenDrop(`${f.server.url}${location}`, 6 * MiB, bytes.subarray(6 * MiB), 6 * MiB);
+    let offset = 0;
+    for (const until = Date.now() + 10_000; Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      const answer = await f.head(location);
+      if (answer.status === 200 && Number(answer.headers.get('upload-offset')) > 10 * MiB) { offset = Number(answer.headers.get('upload-offset')); break; }
+    }
+    expect(offset).toBeGreaterThan(10 * MiB);
+    // Left a while (past the link's reservation): it goes on from where it stopped.
+    await f.store.db.prepare('UPDATE resumable_uploads SET updatedAt = updatedAt - ? WHERE id = ?').run(LINK_UPLOAD_RESERVE_MS + 1_000, location.split('/').pop()!);
+    const last = await f.patch(location, offset, bytes.subarray(offset));
+    expect([last.status, f.received(last)], last.text).toEqual([204, true]);
+    const read = await fetch(`${f.server.url}${f.projectRoute('/files/raw?path=site/located/big.bin')}`, { headers: { authorization: `Bearer ${f.maintainer}` } });
+    expect(Buffer.from(await read.arrayBuffer()).equals(bytes)).toBe(true);
   }, 180_000);
 
   it('saves exactly once when the record of a save was lost (a crash between the version and the record)', async () => {
@@ -279,7 +403,7 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     expect((await f.patch(location, 0, Buffer.from('once!\n'))).status).toBe(502);
     record.mockRestore();
     const retried = await f.patch(location, 6, Buffer.alloc(0));
-    expect([retried.status, f.savedAs(retried)]).toEqual([204, 'once.txt']);
+    expect([retried.status, f.received(retried)]).toEqual([204, true]);
     expect(await f.names('site/data/raw/pages')).toEqual(['a.txt', 'b.csv', 'once.txt']);
   }, 180_000);
 
