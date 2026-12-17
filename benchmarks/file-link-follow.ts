@@ -42,21 +42,20 @@ async function measure(name: string, store: Store) {
     for (let from = 0; from < count; from += 200_000) {
       const size = Math.min(200_000, count - from);
       await db.prepare(`INSERT INTO file_activity (id, projectId, place, path, pathHash, op, fromPath, fromPathHash, kind, version, at, actor, via)
-        ${series(size)} ${select.replaceAll('N', `(n + ${from})`)}`).run();
+        ${series(size)} ${select.replaceAll('#', `(n + ${from})`)}`).run();
     }
   };
   const text = (expression: string) => db.dialect === 'postgres' ? `CAST(${expression} AS TEXT)` : expression;
-  await fill(FILES, `SELECT 'fa_' || ${text('N')}, '${PROJECT}', '${PLACE}', 'corpus/' || ${text('N')}, 'h' || ${text('N')}, 'add', NULL, NULL, 'file', 'rev_1', 1700000000000 + N, 'task:t1', 'task' FROM g`);
-  await fill(EDITS, `SELECT 'fc_' || ${text('N')}, '${PROJECT}', '${PLACE}', 'corpus/' || ${text(`N % ${Math.max(1, Math.round(40_000 * SCALE))}`)}, 'h' || ${text(`N % ${Math.max(1, Math.round(40_000 * SCALE))}`)}, 'change', NULL, NULL, 'file', 'rev_c' || ${text('N / 1000')}, 1710000000000 + N, 'task:t2', 'task' FROM g`);
-  await fill(5_000, `SELECT 'fm_' || ${text('N')}, '${PROJECT}', '${PLACE}', 'corpus/moved/m' || ${text('N')}, 'm' || ${text('N')}, 'move', 'corpus/old/m' || ${text('N')}, NULL, 'file', 'rev_m', 1720000000000 + N, 'user:u', 'files' FROM g`);
-  await fill(5_000, `SELECT 'fd_' || ${text('N')}, '${PROJECT}', '${PLACE}', 'corpus/gone/d' || ${text('N')}, 'd' || ${text('N')}, 'delete', NULL, NULL, 'file', 'rev_d', 1720000100000 + N, 'user:u', 'files' FROM g`);
-  await fill(OTHERS, `SELECT 'fo_' || ${text('N')}, 'proj_' || ${text('N % 2000')}, 'site', 'src/f' || ${text('N')}, 'o' || ${text('N')}, 'add', NULL, NULL, 'file', 'c' || ${text('N')}, 1700000000000 + N, 'user:u', 'files' FROM g`);
+  await fill(FILES, `SELECT 'fa_' || ${text('#')}, '${PROJECT}', '${PLACE}', 'corpus/' || ${text('#')}, 'h' || ${text('#')}, 'add', NULL, NULL, 'file', 'rev_1', 1700000000000 + #, 'task:t1', 'task' FROM g`);
+  await fill(EDITS, `SELECT 'fc_' || ${text('#')}, '${PROJECT}', '${PLACE}', 'corpus/' || ${text(`# % ${Math.max(1, Math.round(40_000 * SCALE))}`)}, 'h' || ${text(`# % ${Math.max(1, Math.round(40_000 * SCALE))}`)}, 'change', NULL, NULL, 'file', 'rev_c' || ${text('# / 1000')}, 1710000000000 + #, 'task:t2', 'task' FROM g`);
+  await fill(5_000, `SELECT 'fm_' || ${text('#')}, '${PROJECT}', '${PLACE}', 'corpus/moved/m' || ${text('#')}, 'm' || ${text('#')}, 'move', 'corpus/old/m' || ${text('#')}, NULL, 'file', 'rev_m', 1720000000000 + #, 'user:u', 'files' FROM g`);
+  await fill(5_000, `SELECT 'fd_' || ${text('#')}, '${PROJECT}', '${PLACE}', 'corpus/gone/d' || ${text('#')}, 'd' || ${text('#')}, 'delete', NULL, NULL, 'file', 'rev_d', 1720000100000 + #, 'user:u', 'files' FROM g`);
+  await fill(OTHERS, `SELECT 'fo_' || ${text('#')}, 'proj_' || ${text('# % 2000')}, 'site', 'src/f' || ${text('#')}, 'o' || ${text('#')}, 'add', NULL, NULL, 'file', 'c' || ${text('#')}, 1700000000000 + #, 'user:u', 'files' FROM g`);
   const fillSeconds = (performance.now() - started) / 1000;
   if (db.dialect === 'postgres') await db.exec('ANALYZE file_activity');
   const rows = Number((await db.prepare('SELECT COUNT(*) AS n FROM file_activity').get() as { n: number }).n);
 
-  // As a log written before the column: the backfill of old moves, as at boot.
-  await db.prepare('UPDATE file_activity SET fromPathHash = NULL WHERE fromPathHash IS NOT NULL').run();
+  // As a log written before the column (the fill left every fromPathHash empty): the backfill of old moves, as at boot.
   await db.exec('DROP INDEX IF EXISTS idx_file_activity_from');
   await store.kvDelete(FROM_PATH_HASH_DONE);
   const backfill = await backfillFromPathHash(db, store, { pauseMs: 5 });
