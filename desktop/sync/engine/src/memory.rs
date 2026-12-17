@@ -98,6 +98,20 @@ impl MemoryRemote {
     /// Someone else writes a file (logged, as Files and tasks are).
     pub fn put(&self, path: &str, bytes: &[u8]) -> String { self.with(|s| write_node(s, path, bytes, true)) }
 
+    /// A file of these bytes, shared rather than copied (benchmarks: a 5 GiB file without a second 5 GiB).
+    pub fn put_arc(&self, path: &str, bytes: Arc<Vec<u8>>) -> String {
+        self.with(|s| {
+            let existed = s.nodes.contains_key(path);
+            make_folders(s, paths::parent(path));
+            s.versions += 1;
+            let version = format!("c{}", s.versions);
+            let size = bytes.len() as u64;
+            s.nodes.insert(path.into(), Node::File { bytes, version: version.clone(), modified: now() });
+            log(s, path, if existed { "change" } else { "add" }, None, "file", Some(version.clone()), Some(size));
+            version
+        })
+    }
+
     /// A version made without log rows (a save the log could not name).
     pub fn put_unlogged(&self, path: &str, bytes: &[u8]) -> String { self.with(|s| write_node(s, path, bytes, false)) }
 

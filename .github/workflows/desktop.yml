@@ -42,7 +42,7 @@ on:
         type: boolean
         default: true
       benchmark:
-        description: Measure tavya in File Explorer at size (100,000 files, 10,000 log rows, 5 GiB; ~15 min)
+        description: Measure tavya in File Explorer at size (100,000 files, 10,000 log rows, 5 GiB)
         type: boolean
         default: false
   push:
@@ -503,19 +503,21 @@ jobs:
         working-directory: .
         shell: bash
         env:
+          # The server reads its data with the restic binary here: tavya's own reader is built for the Linux server.
+          KARMAX_RESTIC_NATIVE: '0'
           TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
         timeout-minutes: 15
         run: npx vitest run tests/files-explorer.test.ts
       # On request (a manual run's `benchmark`, or "[bench]" in the pull request's title): results in the artifact,
       # committed to benchmarks/results/ by hand.
-      - name: Measure tavya in File Explorer (benchmarks/files-explorer.ts)
-        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
+      - name: Measure tavya in File Explorer (tavya-files bench)
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
         working-directory: .
         shell: bash
-        env:
-          TAVYA_FILES_EXE: ${{ github.workspace }}/desktop/sync/target/release/tavya-files.exe
-        timeout-minutes: 40
-        run: npx tsx benchmarks/files-explorer.ts --files 100000 --rows 10000 --big-gib 5 --out "$RUNNER_TEMP/files-explorer.json"
+        timeout-minutes: 30
+        run: |
+          desktop/sync/target/release/tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder "$USERPROFILE/tavya-bench" | tee "$RUNNER_TEMP/files-explorer.json"
+          node -e "const r = require(process.argv[1]); if (r.error) { console.error(r.error); process.exit(1) }" "$RUNNER_TEMP/files-explorer.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
         with:

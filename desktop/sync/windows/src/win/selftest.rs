@@ -85,6 +85,16 @@ impl Fs {
         let v = self.op(&["list", &Self::p(dir)])?;
         Ok(v["names"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default())
     }
+    /// (count, ms inside the child) of listing a folder.
+    fn count(&self, dir: &Path) -> Result<(u64, f64), String> {
+        let v = self.op(&["list", &Self::p(dir)])?;
+        Ok((v["count"].as_u64().unwrap_or(0), v["ms"].as_f64().unwrap_or(0.0)))
+    }
+    /// ms inside the child of reading `length` bytes at `offset`.
+    fn timed_read(&self, file: &Path, offset: u64, length: u64) -> Result<(u64, f64), String> {
+        let v = self.op(&["read", &Self::p(file), &offset.to_string(), &length.to_string()])?;
+        Ok((v["len"].as_u64().unwrap_or(0), v["ms"].as_f64().unwrap_or(0.0)))
+    }
     /// (length, fnv) of what reading gives: the whole file, or `length` bytes at `offset`.
     fn read(&self, file: &Path, range: Option<(u64, u64)>) -> Result<(u64, String), String> {
         let (o, l) = range.map(|(o, l)| (o.to_string(), l.to_string())).unwrap_or_default();
@@ -101,12 +111,19 @@ impl Fs {
 
 /// One file-system call for `Fs`, run in its own process: `fsop list|read|write|rename|delete|mkdir|exists …`.
 pub fn fsop(args: &[String]) -> Value {
+    let started = Instant::now();
+    let mut value = fsop_inner(args);
+    if let Some(object) = value.as_object_mut() { object.insert("ms".into(), json!(started.elapsed().as_secs_f64() * 1000.0)); }
+    value
+}
+
+fn fsop_inner(args: &[String]) -> Value {
     let arg = |n: usize| args.get(n).cloned().unwrap_or_default();
     let outcome: Result<Value, std::io::Error> = (|| Ok(match arg(0).as_str() {
         "list" => {
             let mut names: Vec<String> = std::fs::read_dir(arg(1))?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
             names.sort();
-            json!({ "names": names })
+            json!({ "count": names.len(), "names": if names.len() > 1000 { Vec::new() } else { names } })
         }
         "read" => {
             use std::io::{Read, Seek, SeekFrom};
@@ -339,4 +356,88 @@ fn scenario(run: &mut Run, fs: &Fs, folder: &Path, state_dir: &Path, remote: &Me
 /// to look a sync root there up by id: UNABLE_TO_MASK_PATH).
 pub fn default_base() -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("tavya-selftest")
+}
+
+/// The Cloud Files layer at size on this Windows (`tavya-files bench`): Explorer's view of it, timed inside another
+/// process as an app would see it, over the engine's in-memory tavya (no network or server: what Windows and this layer
+/// add; the server's own share is measured by benchmarks/files-sync-engine.ts). A folder of `files` files opened
+/// (FETCH_PLACEHOLDERS: every page, placeholders in batches), `rows` new files tavya added to a folder open here (pull →
+/// placeholders), and a file of `big_gib` GiB read by its first, last and a 64 MiB range (FETCH_DATA by range).
+pub fn bench(base: &Path, fs_exe: &Path, files: u32, rows: u32, big_gib: u64) -> Result<Value, String> {
+    let fs = Fs { exe: fs_exe.to_path_buf() };
+    let tag = format!("bench-{}", std::process::id());
+    let folder = base.join(&tag);
+    let state_dir = base.join(format!("{tag}.state"));
+    let remote = MemoryRemote::new();
+    remote.add_place("top", "", "data", true);
+    let t = Instant::now();
+    for n in 0..files { remote.put(&format!("big/IMG_{n:06}.jpg"), format!("photo {n}").as_bytes()); }
+    // Zeros, allocated lazily by the system: only the pages read are ever touched.
+    remote.put_arc("video.mov", Arc::new(vec![0u8; (big_gib << 30) as usize]));
+    let setup_ms = t.elapsed().as_millis() as u64;
+    let sid = register::user_sid().map_err(|e| e.message())?;
+    let id = register::sync_root_id(&sid, &tag);
+    let icon = std::env::current_exe().map(|p| format!("{},0", p.display())).unwrap_or_default();
+    register::register(&id, &folder.to_string_lossy(), "tavya bench", &icon, None).map_err(|e| e.message())?;
+    let engine = SyncEngine::with_remote(Box::new(remote.clone()), &state_dir.to_string_lossy(), "Bench PC").map_err(|e| e.to_string())?;
+    let root = Root { project_id: tag.clone(), name: "bench".into(), server: "memory".into(), device: "Bench PC".into(),
+        folder: folder.to_string_lossy().into(), sync_root_id: id.clone() };
+    let session = Session::new(root, engine, &state_dir)?;
+    let outcome = (|| -> Result<Value, String> {
+        session.connect().map_err(|e| e.message())?;
+        let sink = session.clone();
+        let _watcher = watch::Watcher::start(&session.folder, move |event| match event {
+            watch::Event::Changed(path) => sink.changed(path),
+            watch::Event::Overflow => sink.overflowed(),
+        }).map_err(|e| e.message())?;
+        let runner = session.clone();
+        std::thread::spawn(move || runner.run());
+        fs.list(&folder)?;
+        // ── opening a folder of `files` files ──
+        let (count, first_ms) = fs.count(&folder.join("big"))?;
+        let (again, again_ms) = fs.count(&folder.join("big"))?;
+        if count != files as u64 || again != count { return Err(format!("listed {count}, then {again}, of {files}")); }
+        // ── `rows` files tavya added to a folder open here ──
+        remote.put("burst/first.txt", b"first");
+        session.poke();
+        wait("the burst folder", Duration::from_secs(60), || fs.exists(&folder.join("burst").join("first.txt")))?;
+        fs.list(&folder.join("burst"))?;
+        for n in 0..rows { remote.put(&format!("burst/f{n:05}.txt"), format!("row {n}").as_bytes()); }
+        let t = Instant::now();
+        session.poke();
+        wait("the new placeholders", Duration::from_secs(600), || fs.count(&folder.join("burst")).map(|c| c.0 == rows as u64 + 1).unwrap_or(false))?;
+        let apply_ms = t.elapsed().as_secs_f64() * 1000.0;
+        // ── a `big_gib` GiB file ──
+        let video = folder.join("video.mov");
+        let size = big_gib << 30;
+        let (_, first_mib_ms) = fs.timed_read(&video, 0, 1 << 20)?;
+        let (_, last_mib_ms) = fs.timed_read(&video, size - (1 << 20), 1 << 20)?;
+        let (got, range_ms) = fs.timed_read(&video, 1 << 30, 64 << 20)?;
+        if got != 64 << 20 { return Err(format!("read {got} of 64 MiB")); }
+        let mib_per_s = 64.0 / (range_ms / 1000.0);
+        let on_disk = cf::on_disk(&video.to_string_lossy()).unwrap_or(0);
+        Ok(json!({
+            "list": { "files": files, "firstOpenMs": first_ms, "againMs": again_ms },
+            "apply": { "rows": rows, "signalToPlaceholdersMs": apply_ms },
+            "open": { "sizeGiB": big_gib, "first1MiBMs": first_mib_ms, "last1MiBMs": last_mib_ms, "range64MiBMs": range_ms,
+                "readMiBps": mib_per_s, "wholeFileEstimateS": (size as f64 / (1 << 20) as f64) / mib_per_s, "onDiskAfterMiB": on_disk as f64 / (1 << 20) as f64 },
+        }))
+    })();
+    session.disconnect();
+    let _ = register::unregister(&id);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let result = outcome?;
+    Ok(json!({ "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "windows": windows_version(), "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        "setupMs": setup_ms, "providerPeakMiB": peak_mib(), "remote": "in-memory tavya (tavya_sync::memory)", "results": result }))
+}
+
+/// This process's peak working set (it is the provider here).
+fn peak_mib() -> f64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb); }
+    counters.PeakWorkingSetSize as f64 / (1 << 20) as f64
 }

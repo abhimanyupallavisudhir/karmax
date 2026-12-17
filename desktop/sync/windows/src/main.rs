@@ -6,6 +6,7 @@
 //!   tavya-files remove --project P             → {removed, revoked, kept?}: its token is revoked at tavya
 //!   tavya-files uninstall                      every project out of File Explorer (the installer's uninstall)
 //!   tavya-files status | signal | reload | quit | folder --project P | state <path> | registered
+//!   tavya-files bench [--files N] [--rows N] [--big-gib N] [--folder DIR]   the layer at size over an in-memory tavya
 //!   tavya-files selftest [--folder DIR] [--report FILE]  a sync root end to end over an in-memory tavya (CI: unpackaged and in the MSIX)
 
 use serde_json::{json, Value};
@@ -38,6 +39,12 @@ fn command(args: &[String]) -> Result<Value, String> {
         "state" => Ok(service::state(args.get(1).map(String::as_str).unwrap_or(""))),
         "registered" => Ok(service::registered()),
         "fsop" => Ok(tavya_cloud_files::win::selftest::fsop(&args[1..])),
+        "bench" => {
+            let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let number = |name: &str, default: u64| flag(args, name).and_then(|v| v.parse().ok()).unwrap_or(default);
+            tavya_cloud_files::win::selftest::bench(&base, &exe, number("--files", 100_000) as u32, number("--rows", 10_000) as u32, number("--big-gib", 5))
+        }
         "selftest" => {
             let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
