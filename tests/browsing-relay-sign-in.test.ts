@@ -172,9 +172,14 @@ describe('a deploy', () => {
       return kvGet(key);
     }) as typeof store.kvGet;
     gateway.deps.runtimeReady = ready;
-    await until(() => undecided() >= 2, 30_000, 'two undecided admissions');
-    expect(handle.status().status).toBe('offline');
-    expect(events.filter((e) => e.type === 'status' && e.status === 'offline').map((e) => e.detail)).toContain('tavya asked to try again shortly; reconnecting.');
+    // Each undecided admission is answered 1013 "try again later", which the relay hears as an offline status and
+    // a jittered retry — never as a refusal. (The gateway logs the warning before it answers, and the relay is
+    // `connecting` again half a second later, so its status at any one instant is no evidence: count what it heard.)
+    const toldToRetry = () => events.filter((e) => e.type === 'status' && e.status === 'offline'
+      && e.detail === 'tavya asked to try again shortly; reconnecting.').length;
+    await until(() => undecided() >= 2 && toldToRetry() >= 2, 30_000, 'two undecided admissions, each heard as "try again"');
+    expect(statuses()).not.toContain('refused');
+    expect(statuses()).not.toContain('stopped');
     // 4. Ready: back online, the same sign-in, no renewal spent, never refused.
     store.kvGet = kvGet;
     await until(() => handle.status().status === 'online', 15_000, 'online after the deploy');
