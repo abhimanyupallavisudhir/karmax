@@ -23,6 +23,9 @@ if (process.env.TAVYA_FILES_EXE && process.platform === 'win32' && !runs) throw 
 // this very process, so a synchronous call (readdirSync…) would block the server's answer until the callback times out.
 const exists = (at: string) => fsp.access(at).then(() => true, () => false);
 
+/** What the provider said (its log), added to a wait that runs out. */
+let explain = () => '';
+
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
@@ -31,7 +34,7 @@ async function until<T>(what: string, check: () => T | Promise<T>, ms = 60_000):
   let last: unknown;
   for (;;) {
     try { const value = await check(); if (value) return value; } catch (error) { last = error; }
-    if (Date.now() - started > ms) throw new Error(`${what}: not within ${ms / 1000}s${last ? ` (${String(last)})` : ''}`);
+    if (Date.now() - started > ms) throw new Error(`${what}: not within ${ms / 1000}s${last ? ` (${String(last)})` : ''}${explain()}`);
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
@@ -50,6 +53,7 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     // In the user's profile, as real sync roots are: Windows won't look up one under the hidden AppData.
     const folders = fs.mkdtempSync(path.join(os.homedir(), 'tavya-files-folders-'));
     const env = { ...process.env, TAVYA_FILES_HOME: home, TAVYA_FILES_FOLDERS: folders };
+    explain = () => { try { return `\nprovider.log:\n${fs.readFileSync(path.join(home, 'provider.log'), 'utf8').slice(-20_000)}`; } catch { return '\n(no provider.log)'; } };
     const helper = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
       const child = execFile(exe, args, { env, maxBuffer: 16 * 1024 * 1024, timeout: 120_000 }, (error, stdout, stderr) => {
         try { resolve(JSON.parse(String(stdout).trim().split('\n').pop()!)); } catch { reject(new Error(`${error?.message}\n${stdout}\n${stderr}`)); }

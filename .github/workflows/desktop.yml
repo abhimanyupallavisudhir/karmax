@@ -471,10 +471,17 @@ jobs:
           $helper = Join-Path $package.InstallLocation 'app\resources\tavya-files.exe'
           if (-not (Test-Path $helper)) { throw "no $helper" }
           $report = "$env:RUNNER_TEMP\msix-selftest.json"
-          Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId 'tavya' -Command $helper `
-            -Args "selftest --folder $env:RUNNER_TEMP\msix --report $report"
-          $deadline = (Get-Date).AddMinutes(10)
-          while (-not (Test-Path $report) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          # Started inside the package (its identity); once more if no report comes (the launch itself is Windows').
+          foreach ($attempt in 1, 2) {
+            Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId 'tavya' -Command $helper `
+              -Args "selftest --folder $env:RUNNER_TEMP\msix$attempt --report $report"
+            $deadline = (Get-Date).AddMinutes(6)
+            while (-not (Test-Path $report) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $report) { break }
+            Write-Output "no report after attempt $attempt; running: $((Get-Process tavya-files -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ', ')"
+            Get-ChildItem "$env:LOCALAPPDATA\Packages\$($package.PackageFamilyName)" -Recurse -Filter provider.log -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "── $($_.FullName)"; Get-Content $_.FullName -Tail 60 }
+            Get-Process tavya-files -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
           if (-not (Test-Path $report)) { throw 'the self-test in the MSIX wrote no report' }
           Get-Content $report
           $result = Get-Content $report -Raw | ConvertFrom-Json

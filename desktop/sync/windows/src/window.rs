@@ -24,6 +24,20 @@ pub fn fetch_window(required_offset: u64, required_length: u64, optional_offset:
     (start, end.saturating_sub(start))
 }
 
+/// The end of a window starting at `start`, its read-ahead stopped where a download of the same file already in flight
+/// (`others`, as `(start, end)`) begins. Windows asks for the next pages while the first are still coming; each fetching
+/// 8 MiB ahead would fetch the same bytes several times (seen on the Windows runner: 1, 2, 4, 6 MiB… each with 8 MiB
+/// ahead). What the request itself needs is always fetched.
+pub fn clip_ahead(start: u64, required_end: u64, end: u64, size: u64, others: &[(u64, u64)]) -> u64 {
+    let must = required_end.div_ceil(ALIGN).saturating_mul(ALIGN).min(size).max(start).min(end);
+    let mut limit = end;
+    for &(other_start, other_end) in others {
+        if other_end <= must || other_start >= limit { continue; }
+        limit = other_start.max(must);
+    }
+    limit
+}
+
 /// The transfers for `(offset, length)`: each ≤ 1 MiB and 4 KiB-aligned, the last one ending at the window's end
 /// (which is aligned, or the end of the file).
 pub fn transfers(offset: u64, length: u64) -> Vec<(u64, u64)> {
@@ -62,6 +76,25 @@ mod tests {
         assert_eq!(fetch_window(5000, 100, 0, 0, gb5), (4096, READ_AHEAD));
         // The required range is always covered, even past the read-ahead.
         assert_eq!(fetch_window(0, 20 << 20, 0, 0, gb5), (0, 20 << 20));
+    }
+
+    #[test]
+    fn read_ahead_stops_at_downloads_in_flight() {
+        let mib = 1u64 << 20;
+        let gb5 = 5u64 << 30;
+        // Nothing else in flight: the whole window.
+        assert_eq!(clip_ahead(0, 65_536, 8 * mib, gb5, &[]), 8 * mib);
+        // Another download further on, beyond the window: untouched.
+        assert_eq!(clip_ahead(0, 65_536, 8 * mib, gb5, &[(8 * mib, 16 * mib)]), 8 * mib);
+        // One starting inside the read-ahead: stop there.
+        assert_eq!(clip_ahead(0, 65_536, 8 * mib, gb5, &[(4 * mib, 12 * mib)]), 4 * mib);
+        // One already covering what is asked: only what is asked (aligned), no read-ahead.
+        assert_eq!(clip_ahead(mib, mib + 65_536, 9 * mib, gb5, &[(0, 8 * mib)]), mib + 65_536);
+        assert_eq!(clip_ahead(mib, mib + 1000, 9 * mib, gb5, &[(0, 8 * mib)]), mib + 4096);
+        // Behind it only: untouched.
+        assert_eq!(clip_ahead(16 * mib, 16 * mib + 10, 24 * mib, gb5, &[(0, 8 * mib)]), 24 * mib);
+        // The end of the file stays the end.
+        assert_eq!(clip_ahead(gb5 - 4096, gb5 - 10, gb5, gb5, &[(gb5 - 4096, gb5)]), gb5);
     }
 
     #[test]

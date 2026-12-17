@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tavya_sync::{Cancel, Item, ItemChanges, ItemKind, SyncEngine, SyncError};
@@ -62,6 +62,9 @@ pub struct Session {
     /// Paths tavya refused for a reason retrying can't fix at once (a full storage, no write access): tried again
     /// when tavya's log says something changed, or every ten minutes — never in a loop.
     blocked: Mutex<HashSet<String>>,
+    /// Downloads in flight, per item: `(start, end, ticket)`, so one's read-ahead stops where another's begins.
+    downloading: Mutex<HashMap<String, Vec<(u64, u64, u64)>>>,
+    tickets: AtomicU64,
 }
 
 impl Session {
@@ -72,7 +75,7 @@ impl Session {
         Ok(Arc::new(Session { root, folder, engine, index, state_dir: state_dir.to_path_buf(), saves: Mutex::new(Saves::new()),
             ours: Mutex::new(HashSet::new()), cancels: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()),
             wake: (Mutex::new(false), Condvar::new()), stopped: AtomicBool::new(false), connection: AtomicI64::new(0), problem: Mutex::new(None),
-            blocked: Mutex::new(HashSet::new()) }))
+            blocked: Mutex::new(HashSet::new()), downloading: Mutex::new(HashMap::new()), tickets: AtomicU64::new(0) }))
     }
 
     fn full(&self, path: &str) -> String { if path.is_empty() { self.folder.clone() } else { format!("{}\\{}", self.folder, names::to_local(path)) } }
@@ -230,6 +233,15 @@ impl Session {
             return;
         };
         let (offset, length) = window::fetch_window(required.0, required.1, optional.0, optional.1, size);
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+        let length = {
+            let mut downloading = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
+            let mine = downloading.entry(identity.id.clone()).or_default();
+            let others: Vec<(u64, u64)> = mine.iter().map(|d| (d.0, d.1)).collect();
+            let end = window::clip_ahead(offset, required.0.saturating_add(required.1).min(size), offset + length, size, &others);
+            mine.push((offset, end, ticket));
+            end - offset
+        };
         let cancel = Arc::new(Cancel::default());
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).entry(request.transfer).or_default().push(cancel.clone());
         let mut out = Handover { request, at: offset, buffer: Vec::with_capacity(window::TRANSFER as usize), handing: Default::default() };
@@ -238,6 +250,10 @@ impl Session {
             .and_then(|item| { out.flush().map_err(|e| SyncError::Failed { message: e.to_string() })?; Ok(item) });
         super::service::log(&format!("fetch {}: {offset}+{length} in {} ms ({} ms handing over)", identity.id, started.elapsed().as_millis(), out.handing.as_millis()));
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&request.transfer);
+        {
+            let mut downloading = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mine) = downloading.get_mut(&identity.id) { mine.retain(|d| d.2 != ticket); if mine.is_empty() { downloading.remove(&identity.id); } }
+        }
         match result {
             Ok(_) => self.set_problem(None),
             Err(error) => {
@@ -539,7 +555,10 @@ impl Session {
         if path.is_empty() || path.split('/').any(names::local_only) { return Settled::Done; }
         let Ok(meta) = std::fs::symlink_metadata(full) else { return Settled::Done };
         if meta.file_type().is_symlink() { return Settled::Done; }
-        let state = match cf::state_at(full) { Ok(state) => state, Err(_) => return Settled::Later };
+        let state = match cf::state_at(full) {
+            Ok(state) => state,
+            Err(error) => { super::service::log(&format!("change {path}: its state: {}", error.message())); return Settled::Later }
+        };
         match state {
             Some(state) => {
                 if meta.is_dir() {
@@ -590,7 +609,12 @@ impl Session {
         // An app still writing it: later.
         if in_use(full) { return Settled::Later; }
         let changes = ItemChanges { contents: Some(full.to_string()), ..Default::default() };
-        match self.engine.modify(identity.id.clone(), identity.base_version(), changes, None, None) {
+        let result = self.engine.modify(identity.id.clone(), identity.base_version(), changes, None, None);
+        super::service::log(&format!("edit {path} ({}): {}", identity.id, match &result {
+            Ok(done) => format!("now {}{}", done.item.content_version, if done.conflict_copy.is_some() { ", a conflict copy" } else { "" }),
+            Err(error) => format!("{error:?}"),
+        }));
+        match result {
             Ok(done) => {
                 self.set_problem(None);
                 match done.conflict_copy {
@@ -650,6 +674,7 @@ impl Session {
             None => self.engine.create(parent, name.clone(), if folder { ItemKind::Folder } else { ItemKind::File },
                 (!folder).then(|| full.to_string()), None, None).map(|i| (i, None)),
         };
+        super::service::log(&format!("new {path}: {}", match &result { Ok((item, _)) => format!("{} {}", item.id, item.content_version), Err(error) => format!("{error:?}") }));
         match result {
             Ok((item, conflict)) => {
                 self.set_problem(None);
