@@ -2950,9 +2950,9 @@ export class KarmaxApi {
           ...(wikiRepository ? [`${wikiRepository.owner}/${wikiRepository.name}`] : []),
         ])];
         const accountId = githubAccountId;
-        const creatorCanMerge = Boolean(accountId && slugs.length && (await Promise.all(slugs.map((slug) =>
-          this.deps.githubApp!.repositoryPermission(createdBy.userId, slug, accountId).catch(() => undefined))))
-          .every((permission) => permission?.canMerge));
+        // GitHub not answering throws (GitHubUnreachableError) and so warns of
+        // nothing: only GitHub's own no is worth a warning.
+        const creatorCanMerge = Boolean(accountId && (await canMergeAll(this.deps.githubApp, createdBy.userId, slugs, accountId)));
         if (!creatorCanMerge && slugs.length) {
           const confirmer = manifest.params.find((field) => field.type === 'confirmer');
           const layers = confirmer ? confirmLayersOf(resolved[confirmer.name] as any) : [];
@@ -2961,9 +2961,7 @@ export class KarmaxApi {
           for (const userId of routedUsers) {
             const reviewerAccount = (await this.deps.githubApp.activeUserAccountId(userId));
             if (!reviewerAccount) continue;
-            const permissions = await Promise.all(slugs.map((slug) =>
-              this.deps.githubApp!.repositoryPermission(userId, slug, reviewerAccount).catch(() => undefined)));
-            if (permissions.every((permission) => permission?.canMerge)) { routedEligible = true; break; }
+            if (await canMergeAll(this.deps.githubApp, userId, slugs, reviewerAccount)) { routedEligible = true; break; }
           }
           if (!routedEligible) {
             const warning = 'The task creator cannot merge every GitHub repository and no selected human Review step currently routes to a connected person who can. The task may proceed, but it will stop at Merge for an eligible human.';

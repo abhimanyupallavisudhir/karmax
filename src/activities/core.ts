@@ -169,7 +169,7 @@ import {
 } from '../integrations/ci-triage.js';
 import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
-import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
+import { GitHubUnreachableError, githubRefused, mergeCapableUsers, mergePermission } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
 import { openTaskRequests } from '../platform/settled-requests.js';
@@ -1722,7 +1722,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       || repositories[0]!.defaultBranch || 'main';
     const organizationId = (await store.getProject(task.projectId))?.organizationId;
     for (const userId of candidates) {
-      if ((await app.activeUserAccountId(userId).catch(() => undefined))
+      if ((await app.activeUserAccountId(userId))
         || (typeof app.hasLinkedUserAccount === 'function' && await app.hasLinkedUserAccount(userId))) continue;
       const caps = await deps.authorization.capabilitiesAsync(`user:${userId}`, task.projectId, organizationId);
       if (!allows(caps, `merge-into:${target}`)) continue;
@@ -7432,6 +7432,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
+      // GitHub could not say who may merge: this landing step is retried (the
+      // workflow's GitHub backoff), and nobody is asked as if they could not
+      // (#1006: one dropped call put the creator's own task in front of them).
+      const couldNotCheck = (error: unknown): GitHubMergeAuthorization => ({
+        status: 'retryable-error', prs, detail: GitHubUnreachableError.from(error).message,
+      });
       let actorUserId: string | undefined;
       let actorPermissions = new Map<string, GitHubRepositoryPermission>();
       for (const userId of candidates) {
@@ -7450,7 +7456,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let eligible = true;
         const permissions = new Map<string, GitHubRepositoryPermission>();
         for (const ref of prs.filter((candidate) => !candidate.merged && !candidate.headRepository)) {
-          const permission = await deps.githubApp.repositoryPermission(userId, ref.slug, accountId).catch(() => undefined);
+          let permission: GitHubRepositoryPermission | undefined;
+          try { permission = await mergePermission(deps.githubApp, userId, ref.slug, accountId); }
+          catch (error) { return couldNotCheck(error); }
           if (!permission?.canMerge) { eligible = false; break; }
           permissions.set(ref.slug, permission);
         }
@@ -7463,10 +7471,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // person has; anyone who linked GitHub is judged by GitHub's instead.
       let landedByApp: Awaited<ReturnType<typeof appLanding>>;
       if (!actorUserId) {
-        landedByApp = await appLanding(task, candidates, prs).catch((error) => {
+        try { landedByApp = await appLanding(task, candidates, prs); }
+        catch (error) {
+          if (!githubRefused(error)) return couldNotCheck(error);
           console.warn(`[karmax] could not prepare an App merge for ${handle.id}:`, error instanceof Error ? error.message : error);
-          return undefined;
-        });
+        }
         if (landedByApp) { actorUserId = landedByApp.userId; actorPermissions = landedByApp.permissions; }
       }
 
@@ -7474,8 +7483,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // This scan is advisory only (for the reviewer picker); it is the same
         // answer GET /api/tasks/:id/merge-eligibility gives. Revalidation above
         // always happens again immediately before a real merge request.
-        const eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
-          [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
+        let eligibleUserIds: string[];
+        try {
+          eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
+            [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
+        } catch (error) {
+          if (!(error instanceof GitHubUnreachableError)) throw error;
+          return couldNotCheck(error);
+        }
         (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
           ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
         // Why nobody it acts for lands it, naming only someone who exists.
@@ -7601,12 +7616,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
        * installation. When GitHub refuses, `why` names the permission it
        * lacks, and where (the App's registration or its installation). */
       const markDraftReady = async (ref: TaskPullRequest, nodeId: string,
-        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string }> => {
+        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string } | { ready: false; unreachable: unknown }> => {
         if (!inspection.connectionId)
           return { ready: false, why: `its GitHub App is not installed on ${ref.slug}, and ${BRAND} never uses a person's GitHub account for this` };
         let result: Awaited<ReturnType<GithubPrApi['markReadyForReview']>>;
         try { result = await inspection.api.markReadyForReview(nodeId); }
         catch (error) {
+          // GitHub not answering is retried, never put to a person.
+          if (!githubRefused(error)) return { ready: false, unreachable: error };
           result = { ready: false, message: error instanceof Error ? error.message : String(error),
             forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
         }
@@ -8390,6 +8407,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               status: 'waiting', prs: current, actorUserId,
               detail: `${BRAND} marked pull request ${ref.slug}#${ref.number} ready for review; waiting for its checks.`,
             };
+            if (marked && 'unreachable' in marked) return errorDecision(marked.unreachable, current);
             return {
               status: 'needs-human', prs: current, actorUserId,
               detail: `Pull request ${ref.slug}#${ref.number} is a draft${marked ? ` and ${BRAND} could not mark it ready: ${marked.why}` : ''}. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
