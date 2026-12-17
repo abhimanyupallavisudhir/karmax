@@ -235,10 +235,6 @@ async function waitTask(id: string, what: string, ms: number, done: (task: any) 
   }, 3000);
 }
 const atReview = (task: any) => task.stage === 'review';
-async function conversationText(id: string): Promise<string> {
-  const reply = await call('GET', `/api/tasks/${id}/conversation?role=do`);
-  return (reply.messages ?? []).map((message: any) => message.text ?? '').join('\n');
-}
 async function events(id: string): Promise<any[]> {
   const all: any[] = [];
   let since = 0;
@@ -336,10 +332,6 @@ function manifestText(map: Map<string, { sha: string; size: number }>): string {
   return [...map].sort(([a], [b]) => a < b ? -1 : 1).map(([rel, { sha, size }]) => `${sha}\t${size}\t${rel}`).join('\n') + '\n';
 }
 const totalBytes = (map: Map<string, { size: number }>) => [...map.values()].reduce((sum, { size }) => sum + size, 0);
-async function currentRevision(): Promise<any> {
-  const resource = await call('GET', `/api/projects/${s.projectId}/resources/${s.resourceId}`);
-  return { current: resource.currentRevisionId, revisions: resource.revisions ?? [] };
-}
 const mockParams = { 'agent:do': { provider: 'mock', mcpConnections: [] } };
 /** A mock-agent task; `lines` are its directives. Waits for Review. */
 async function mockTask(title: string, lines: string[], ms = 1_800_000): Promise<{ id: string; task: any }> {
@@ -612,7 +604,7 @@ async function main() {
     }
     const folder = 'corpus/s04/b07';
     list.push({ op: 'delete', path: `${DATA}/${folder}` });
-    for (const key of [...exp!.keys()]) if (key.startsWith(`${folder}/`)) deletedFiles.push(key);
+    for (const key of exp!.keys()) if (key.startsWith(`${folder}/`)) deletedFiles.push(key);
     const started = Date.now();
     const result = await changes(list);
     numbers.editBatch = { edits: edited.length, deletes: deletedFiles.length, ms: Date.now() - started };
