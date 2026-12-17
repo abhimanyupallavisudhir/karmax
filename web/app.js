@@ -29062,18 +29062,19 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     // In a branch view, what is not for Git (secrets, large or ignored files, big folders) is asked about first.
     if (!view.startsWith('task:')) {
       const plans = [];
-      let canKeep = false;
+      let canKeep = false, canKeepSecrets = false;
       for (let at = 0; at < items.length; at += UPLOAD_ROUND.files) {
         const planned = await api(`/api/projects/${encodeURIComponent(pid)}/files/plan${filesViewQuery(view, '?')}`,
           { method: 'POST', body: JSON.stringify({ items: items.slice(at, at + UPLOAD_ROUND.files).map((item) => ({ path: FV.join(dir, item.rel), size: item.file.size })) }) });
         plans.push(...(planned.items || []));
         canKeep = !!planned.canKeep;
+        canKeepSecrets = !!planned.canKeepSecrets;
         if (tray.cancelled) return;
       }
       const byPath = new Map(plans.map((plan) => [plan.path, plan]));
       items = recommendLargeFolders(items.map((item) => ({ ...item, plan: byPath.get(FV.join(dir, item.rel)) || { keep: 'git' } })));
       if (items.some((item) => (item.plan.keep !== 'git' && !item.plan.fixed) || item.plan.secret)) {
-        items = await chooseUploadPlaces(dir, items, canKeep);
+        items = await chooseUploadPlaces(dir, items, canKeep, canKeepSecrets);
         if (!items?.length) return tray.remove();
       }
     }
@@ -29229,7 +29230,7 @@ function uploadRows(dir, items) {
   }
   return rows;
 }
-function chooseUploadPlaces(dir, items, canKeep) {
+function chooseUploadPlaces(dir, items, canKeep, canKeepSecrets = canKeep) {
   return new Promise((resolve) => {
     const rows = uploadRows(dir, items);
     for (const row of rows) {
@@ -29250,7 +29251,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
         <span class="files-upload-name"><span class="files-name" title="${esc(FV.join(dir, row.name))}">${esc(row.name)}${row.folder ? '/' : ''}</span>
           <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${(row.recommended !== 'git' && row.why && !row.fixed) || row.secret ? ` · ${esc(row.why)}` : ''}</span></span>
         <span class="segmented sm files-upload-keep" role="radiogroup" aria-label="Keep ${esc(row.name)} in">${choices.map((keep) => {
-          const disabled = keep !== 'git' && !canKeep && !row.fixed;
+          const disabled = keep !== 'git' && !row.fixed && (!canKeep || (keep === 'secret' && !canKeepSecrets));
           return `<button type="button" role="radio" data-keep="${keep}" aria-checked="${row.keep === keep}" aria-pressed="${row.keep === keep}"${disabled ? ' disabled' : ''}
             title="${esc(disabled ? noAccess : `${KEEP_TIPS[keep]}${keep === row.recommended ? ' (recommended)' : ''}`)}">${KEEP_LABELS[keep]}${keep === row.recommended ? '<span class="files-upload-rec" aria-hidden="true"></span>' : ''}</button>`;
         }).join('')}</span>

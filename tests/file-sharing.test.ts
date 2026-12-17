@@ -424,12 +424,14 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
     const drop = (name: string, bytes: string) => f.call('POST', `/api/shared-files/${id}/uploads?name=${encodeURIComponent(name)}`, undefined, bytes,
       { 'content-type': 'application/octet-stream' });
     const one = await drop('hello.txt', 'hello\n');
-    expect(one).toEqual(expect.objectContaining({ status: 200, body: { name: 'hello.txt', size: 6 } }));
-    // A name already there is never overwritten (the uploader cannot see it): the new file gets another name.
-    expect((await drop('hello.txt', 'again\n')).body.name).toBe('hello (1).txt');
-    expect((await drop('a.txt', 'not alpha\n')).body.name).toBe('a (1).txt');
+    // Received, and nothing more: the name it got would say which names are there (CEO review of #1368).
+    expect(one).toEqual(expect.objectContaining({ status: 200, body: { received: true, size: 6 } }));
+    // A name already there is never overwritten (the uploader cannot see it): the new file gets another name, untold.
+    expect((await drop('hello.txt', 'again\n')).body).toEqual({ received: true, size: 6 });
+    expect((await drop('a.txt', 'not alpha\n')).body).toEqual({ received: true, size: 10 });
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/a (1).txt')).text).toBe('not alpha\n');
     // A name with a path keeps its last part only.
-    expect((await drop('../../evil.sh', 'x')).body.name).toBe('evil.sh');
+    expect((await drop('../../evil.sh', 'x')).body).toEqual({ received: true, size: 1 });
     expect((await f.raw(f.maintainer, 'site/data/raw/pages/hello.txt')).text).toBe('hello\n');
     expect((await f.raw(f.maintainer, 'site/data/raw/pages/hello (1).txt')).text).toBe('again\n');
     expect((await f.raw(f.maintainer, 'site/data/raw/pages/a.txt')).text).toBe('alpha\n');

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
 import type { Store } from '../store/db.js';
-import type { FileUploadRow } from '../store/file-uploads.js';
+import { LINK_PRINCIPAL_PREFIX, type FileUploadRow } from '../store/file-uploads.js';
 import {
   getLinkUpload, insertLinkUpload, linkUploadsFreeAt, linkUploadUsage, recordLinkUploadSaved, setLinkUploadSaving, setLinkUploadSize, type LinkUploadKey,
 } from '../store/link-uploads.js';
@@ -29,13 +29,21 @@ export { LINK_UPLOAD_RESERVE_MS } from '../store/link-uploads.js';
  *   name nobody has there ("name (1)"…): never replacing anything.
  * - Saved by the part that completes it, under the upload's lease, and the name
  *   it got recorded (`file_link_uploads.savedAs`), so an answer lost on the way
- *   is answered again, not saved twice.
+ *   is answered again, not saved twice. The guest is told only that it was
+ *   received (`Upload-Received: 1`; one request: `{received, size}`), never
+ *   that name: "a (1).txt" would say a.txt is there. Members see it in the
+ *   file activity log, as the link's.
  * - Rate-limited per link and per address (`LINK_UPLOAD_LIMITS`): each file is
  *   let in while both are under their files and bytes for the window, so one
  *   file of any size can go, and after it the link waits. The bytes are what
  *   arrived: an upload holds what it declared only while it goes on
  *   (LINK_UPLOAD_RESERVE_MS), so declaring a huge file and leaving it, or
  *   giving it up, never holds the link.
+ * - The organization's quota: a guest's declared size holds nothing members
+ *   could use (src/store/file-uploads.ts `outstandingUploadBytes`); its bytes
+ *   count as they arrive, and a part goes only into room members' open uploads
+ *   have not spoken for (ResumableUploads.receive). Nothing a guest declares or
+ *   leaves unfinished makes a member's write fail.
  */
 
 /** A window's files and bytes, per link and per address (IPv6: its /64). Tests change them. */
@@ -50,7 +58,7 @@ const NO_UPLOAD = 'No such upload.';
 
 /** Who did it, as the activity and audit logs name a link (never its secret). */
 export function linkActor(link: FileLink): string {
-  return `link:${crypto.createHash('sha256').update(link.id).digest('hex').slice(0, 16)}`;
+  return `${LINK_PRINCIPAL_PREFIX}${crypto.createHash('sha256').update(link.id).digest('hex').slice(0, 16)}`;
 }
 
 /** A dropped file's name: its last part, without control characters; nothing for `.`/`..`/empty. */
@@ -158,7 +166,7 @@ export class LinkUploads {
     } catch (error) { this.refuse(answer, error); }
   }
 
-  /** `HEAD` (its offset; once saved, the name it got), `PATCH` (a part; the last one saves it) or `DELETE` of one upload, through its link. */
+  /** `HEAD` (its offset; once saved, `Upload-Received`), `PATCH` (a part; the last one saves it) or `DELETE` of one upload, through its link. */
   async request(req: http.IncomingMessage, res: http.ServerResponse, method: string, id: string, uploadId: string): Promise<void> {
     const answer = tusAnswer(req, res, method);
     try {
@@ -168,8 +176,9 @@ export class LinkUploads {
         const record = await getLinkUpload(this.deps.store.db, uploadId);
         return record?.link === actor && record.projectId === link.projectId && record.savedAs !== undefined ? record : undefined;
       };
-      const done = (record: { size: number; savedAs?: string }, status: number) =>
-        answer(status, { 'upload-offset': String(record.size), 'upload-length': String(record.size), 'upload-saved-as': encodeURIComponent(record.savedAs!) });
+      // Received, and nothing more: the name it got would tell the guest which names the folder already has (members see it in the activity log).
+      const done = (record: { size: number }, status: number) =>
+        answer(status, { 'upload-offset': String(record.size), 'upload-length': String(record.size), 'upload-received': '1' });
       if (method === 'HEAD') {
         const upload = await uploads.get(uploadId, actor, link.projectId);
         if (!upload) { const record = await saved(); return record ? done(record, 200) : answer(404, {}); }
@@ -196,14 +205,13 @@ export class LinkUploads {
       req.setTimeout(UPLOAD_STALL_MS, () => req.destroy());
       const upload = await uploads.receive(uploadId, actor, link.projectId, Number(offset), req, declared);
       if (upload.received < upload.size) return answer(204, { 'upload-offset': String(upload.received), 'upload-expires': new Date(upload.expiresAt).toUTCString() });
-      let name: string;
-      try { name = await this.save(link, actor, upload); }
+      try { await this.save(link, actor, upload); }
       catch (error) {
         // Every byte is here; the save waits (for room, say): the last PATCH again, empty, saves it.
         const { status, message, headers } = this.reason(error);
         return answer(status, { ...headers, 'upload-offset': String(upload.size) }, message);
       }
-      return done({ size: upload.size, savedAs: name }, 204);
+      return done({ size: upload.size }, 204);
     } catch (error) {
       // A request read to its end is destroyed too (autoDestroy): only a gone response has no one to answer.
       if (res.headersSent || res.destroyed) return void res.end();
@@ -274,12 +282,12 @@ export class LinkUploads {
       staged = await this.deps.stage((async function* () { for await (const chunk of req) { arrived += (chunk as Buffer).length; yield chunk as Buffer; } })(), link, actor);
       await setLinkUploadSize(this.deps.store.db, row, staged.size);
       const source = staged;
-      const saved = await this.place(link, name, async (candidate) => {
+      await this.place(link, name, async (candidate) => {
         await this.deps.write(link, [link.path, candidate].filter(Boolean).join('/'), { file: source.file, size: source.size }, actor);
         await recordLinkUploadSaved(this.deps.store.db, row, candidate);
         await this.deps.landed(link, actor, candidate, source.size);
       });
-      return json(200, { name: saved, size: staged.size });
+      return json(200, { received: true, size: staged.size });
     } catch (error) {
       // Cut off or refused before it was all here: what arrived counts, not what it announced.
       if (record && !staged) await setLinkUploadSize(this.deps.store.db, record, arrived).catch(() => undefined);

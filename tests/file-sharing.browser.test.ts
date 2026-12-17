@@ -203,8 +203,12 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
       { name: 'old.txt', mimeType: 'text/plain', buffer: Buffer.from('mine') },
     ]);
     await drop.page.locator('.shared-drop-file.done', { hasText: 'invoice.pdf' }).waitFor();
-    await drop.page.locator('.shared-drop-file.done', { hasText: 'Uploaded as old (1).txt' }).waitFor();
+    // Saved as "old (1).txt" beside the file the guest can't see, and never told so: that name would say old.txt is there.
+    await drop.page.locator('.shared-drop-file.done', { hasText: 'old.txt' }).waitFor();
+    expect(await drop.page.locator('.shared-drop-file', { hasText: 'old.txt' }).locator('.shared-drop-state').innerText()).toBe('Uploaded');
+    expect(await drop.page.locator('body').innerText()).not.toContain('(1)');
     expect(await f.raw('grace', f.shared.id, 'Inbox/old.txt')).toBe('private\n');
+    expect(await f.raw('grace', f.shared.id, 'Inbox/old (1).txt')).toBe('mine');
     await drop.shoot('drop');
     expect(drop.errors).toEqual([]);
   });
