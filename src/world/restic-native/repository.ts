@@ -34,6 +34,12 @@ export interface ReaderStats { indexFiles: number; trees: number; blobs: number;
 
 /** Coalesced reads of adjacent blobs stop at this many bytes. */
 const GROUP_BYTES = 16 * 1024 * 1024;
+/** Trees read together ({@link NativeRepository.trees}) may skip this many
+ * bytes between them in one read: about what one more request costs in time
+ * (R2 answers in ~60 ms, at ~13 MiB/s a stream). */
+const TREE_GAP_BYTES = 512 * 1024;
+/** Reads of a {@link NativeRepository.trees} call in flight at once. */
+const TREE_READS = 8;
 /** Reads of a file kept in flight ahead of the one being sent, while the
  * process's read budget (read-budget.ts) has room. */
 const READ_AHEAD = 3;
@@ -198,16 +204,58 @@ export class NativeRepository {
     if (known) return known;
     const pending = this.loading.get(key);
     if (pending) return pending;
-    const load = (async () => {
-      const plain = await this.blob(id, 'tree');
-      this.stats.trees++;
-      const parsed = JSON.parse(plain.toString('utf8')) as { nodes?: TreeNode[] | null };
-      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
-      treeCache.set(key, nodes, plain.length * TREE_HEAP_FACTOR);
-      return nodes;
-    })().finally(() => this.loading.delete(key));
+    const load = (async () => this.parsedTree(key, await this.blob(id, 'tree')))().finally(() => this.loading.delete(key));
     this.loading.set(key, load);
     return load;
+  }
+
+  /** Load many trees (a diff's next level) into `treeCache`, those it lacks
+   * in as few store reads as their places allow: restic writes a backup's
+   * trees together in tree packs, so a level of hundreds of folders is a
+   * read or two, not one each. `tree` then finds them. */
+  async trees(ids: Iterable<string>): Promise<void> {
+    const wanted: Array<{ id: string; key: string; entry: IndexEntry }> = [];
+    for (const id of new Set(ids)) {
+      const key = `${this.config.id}:${id}`;
+      if (treeCache.get(key) || this.loading.has(key)) continue;
+      wanted.push({ id, key, entry: await this.entry(id, 'tree') });
+    }
+    wanted.sort((a, b) => (a.entry.pack < b.entry.pack ? -1 : a.entry.pack > b.entry.pack ? 1 : a.entry.offset - b.entry.offset));
+    const groups: Array<typeof wanted> = [];
+    for (const blob of wanted) {
+      const group = groups.at(-1), tail = group?.at(-1)?.entry;
+      if (group && tail && tail.pack === blob.entry.pack && blob.entry.offset >= tail.offset + tail.length
+        && blob.entry.offset - (tail.offset + tail.length) <= TREE_GAP_BYTES
+        && blob.entry.offset + blob.entry.length - group[0]!.entry.offset <= GROUP_BYTES) group.push(blob);
+      else groups.push([blob]);
+    }
+    const read = async (group: typeof wanted) => {
+      const plains = this.fetch(group);
+      // Each tree is loading from the moment its read starts: a `tree` call meanwhile waits for it.
+      const loads = group.map(({ key }, at) => {
+        const load = plains.then((parts) => this.parsedTree(key, parts[at]!)).finally(() => this.loading.delete(key));
+        this.loading.set(key, load);
+        load.catch(() => {});
+        return load;
+      });
+      await Promise.all(loads);
+    };
+    const running = new Set<Promise<void>>();
+    for (const group of groups) {
+      if (running.size >= TREE_READS) await Promise.race(running);
+      const reading: Promise<void> = read(group).finally(() => running.delete(reading));
+      reading.catch(() => {}); // thrown below (or by the race), never unhandled
+      running.add(reading);
+    }
+    await Promise.all(running);
+  }
+
+  private parsedTree(key: string, plain: Buffer): TreeNode[] {
+    this.stats.trees++;
+    const parsed = JSON.parse(plain.toString('utf8')) as { nodes?: TreeNode[] | null };
+    const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+    treeCache.set(key, nodes, plain.length * TREE_HEAP_FACTOR);
+    return nodes;
   }
 
   /** The node at `segments` under the tree `root` (none for the root itself,

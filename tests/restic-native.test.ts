@@ -626,6 +626,34 @@ describe('tree diff', () => {
     expect((await diffTrees(repository, undefined, to)).filter((change) => change.after?.type === 'file')).toHaveLength(25);
     expect(await diffTrees(repository, [from], [from])).toEqual([]);
   }, 60_000);
+
+  it('reads many folders in a few store reads, not one each (restic keeps a backup’s trees together)', async () => {
+    // A world's first save of 20k files in ~425 folders spent 4.5–6.8 s on one
+    // ranged GET per folder (the round trip, benchmarks/results/files-roundtrip-2026-12-17.md).
+    const fixture = makeRepository({ version: 2 });
+    for (let s = 0; s < 20; s++) for (let b = 0; b < 20; b++) {
+      fs.mkdirSync(path.join(fixture.source, `corpus/s${s}/b${b}`), { recursive: true });
+      fs.writeFileSync(path.join(fixture.source, `corpus/s${s}/b${b}/doc.json`), `{"s":${s},"b":${b}}`);
+    }
+    const snapshot = fixture.snapshot();
+    treeCache.clear();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const root = (await repository.snapshot(snapshot)).tree;
+    const requests = repository.stats.requests;
+    const changes = await diffTrees(repository, undefined, root);
+    expect(changes.filter((change) => change.after?.type === 'file')).toHaveLength(400);
+    expect(changes.filter((change) => change.after?.type === 'dir')).toHaveLength(421);
+    // 422 trees in four levels: one read per level, not one per tree.
+    expect(repository.stats.requests - requests).toBeLessThanOrEqual(8);
+    // What is cached already is not read again; one changed file reads only its way down.
+    expect(await diffTrees(repository, root, root)).toEqual([]);
+    fs.writeFileSync(path.join(fixture.source, 'corpus/s7/b7/doc.json'), 'changed');
+    const next = (await repository.snapshot(fixture.snapshot())).tree;
+    treeCache.clear();
+    const fresh = await NativeRepository.open(fixture.backend, PASSWORD);
+    expect((await diffTrees(fresh, root, next)).map((change) => `${change.op} ${change.path}`)).toEqual(['change corpus/s7/b7/doc.json']);
+    expect(fresh.stats.trees).toBeLessThanOrEqual(8);
+  }, 60_000);
 });
 
 describe('the blob index', () => {
