@@ -32299,6 +32299,11 @@ async function openFilesShare(pid, filePath) {
   };
   const draw = () => {
     const settings = state.settings;
+    // Can edit changes only the repository or data folder it is made in: say so where a folder holds others.
+    const inside = state.readOnlyInside || [];
+    const editTip = inside.length ? `${inside.includes('repository') && inside.includes('data') ? 'Repositories and data folders'
+      : inside.includes('repository') ? 'Repositories' : 'Data folders'} inside stay read-only` : '';
+    const editAttr = editTip ? ` title="${esc(editTip)}"` : '';
     const settingsUrl = settings?.scope === 'organization'
       ? `${globalRoute('organization', organizationById(settings.id))}#organization-conversation-sharing`
       : `${projectRoute(settings?.id, 'settings')}#project-conversation-sharing`;
@@ -32311,8 +32316,8 @@ async function openFilesShare(pid, filePath) {
       return `<li class="files-share-person${person.expired ? ' expired' : ''}" data-grant="${esc(person.id)}" data-access="${esc(person.access)}">
         <span class="files-share-avatar" aria-hidden="true">${shareInitial(label)}</span>
         <span class="files-share-who"><span class="files-share-name">${esc(label)}</span>${sub ? `<span class="files-share-sub">${esc(sub)}</span>` : ''}</span>
-        <select data-person aria-label="What ${esc(label)} can do, and until when"><optgroup label="Access"><option value="read"${person.access === 'read' ? ' selected' : ''}>Can view</option>
-          <option value="write"${person.access === 'write' ? ' selected' : ''}>Can edit</option></optgroup>${shareExpiryChoicesHtml(person.expiresAt && !person.expired)}
+        <select data-person aria-label="What ${esc(label)} can do, and until when"${person.access === 'write' ? editAttr : ''}><optgroup label="Access"><option value="read"${person.access === 'read' ? ' selected' : ''}>Can view</option>
+          <option value="write"${editAttr}${person.access === 'write' ? ' selected' : ''}>Can edit</option></optgroup>${shareExpiryChoicesHtml(person.expiresAt && !person.expired)}
           <option value="remove">Remove</option></select></li>`;
     }).join('');
     const links = state.links || [];
@@ -32343,7 +32348,7 @@ async function openFilesShare(pid, filePath) {
       <form class="files-share-add" data-add>
         <input data-people list="files-share-people-options" autocomplete="off" placeholder="Add people by name or email" aria-label="People to share with">
         <datalist id="files-share-people-options"></datalist>
-        <select data-access aria-label="What they can do"><option value="read">Can view</option><option value="write">Can edit</option></select>
+        <select data-access aria-label="What they can do"><option value="read">Can view</option><option value="write"${editAttr}>Can edit</option></select>
         <button class="btn sm primary" data-share-people>Share</button>
       </form>
       ${peopleRows ? `<ul class="files-share-people">${peopleRows}</ul>` : ''}
@@ -32357,6 +32362,8 @@ async function openFilesShare(pid, filePath) {
         `<li><a data-spa href="${esc(filesRoute(pid, other.path))}" data-goto>${esc(other.path || projectSlug(project))}</a><span class="files-share-sub">${esc(other.label)}</span>
           <span class="files-spacer"></span><button type="button" class="icon-btn" data-stop-other="${esc(other.stop)}" aria-label="Stop sharing ${esc(other.path)} (${esc(other.label)})" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : ''}
       <footer class="files-share-foot"><button type="button" class="btn sm" data-close-done>Done</button></footer>`;
+    const accessChoice = dialog.querySelector('[data-access]');
+    accessChoice?.addEventListener('change', () => { accessChoice.title = accessChoice.value === 'write' ? editTip : ''; });
     people.then((members) => {
       const list = dialog.querySelector('#files-share-people-options');
       if (list) list.innerHTML = (members || []).filter((member) => member.user?.email).map((member) =>

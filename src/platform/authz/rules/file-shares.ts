@@ -15,7 +15,8 @@
  * its files be shared outside (an Organization setting, on by default).
  */
 import type { Store } from '../../../store/db.js';
-import { granteeProjectGrants } from '../../../store/file-shares.js';
+import { granteeProjectGrants, type GrantRoot } from '../../../store/file-shares.js';
+import { ShareCreators, type CreatorReach } from '../../file-share-creators.js';
 import { coveringRoots, shareWrites, type ShareRoot } from '../../../domain/file-shares.js';
 import type { AuthorizationEngine, Rule } from '../engine.js';
 import { allowed, refused, step } from '../decision.js';
@@ -90,14 +91,25 @@ async function agentReaches(store: Store, token: ScopedToken, projectId: string)
  * person's, or nothing is shared.
  *
  * Cost (benchmarks/file-shares.ts): one indexed read of the person's grants
- * in the project, and — only when there are some — the project's organization,
- * the person's membership there and the organization's setting.
+ * in the project, and — only when there are some — one read of what each
+ * distinct sharer holds there now (a share lasts only while its sharer reads
+ * what it shares: src/platform/file-share-creators.ts), the project's
+ * organization, the person's membership there and the organization's setting.
  */
 export async function fileShareRoots(engine: AuthorizationEngine, principal: Principal, projectId: string, now = Date.now()): Promise<ShareRoot[]> {
   const store = engine.store;
   const person = sharesPerson(principal);
   if (!store || !person) return [];
-  const grants = await granteeProjectGrants(store.db, `user:${person}`, projectId, now);
+  const held = await granteeProjectGrants(store.db, `user:${person}`, projectId, now);
+  if (!held.length) return [];
+  // Each opens only while its sharer reads what it shares now (data only while they read data): review 4a.
+  const creators = new ShareCreators({ store, ...(engine.authorization ? { authorization: engine.authorization } : {}) });
+  const seen = new Map<string, Promise<CreatorReach>>();
+  const grants: GrantRoot[] = [];
+  for (const grant of held) {
+    const reach = await creators.reach(grant.createdBy, projectId, seen);
+    if (reach.read) grants.push(reach.data ? grant : { ...grant, data: false });
+  }
   if (!grants.length) return [];
   const reach = shareReach(principal.token);
   if (!allows(reach, 'repository:read')) return [];

@@ -378,6 +378,7 @@
   "tests/file-lock.test.ts": 0.9,
   "tests/file-search-store.test.ts": 12.0,
   "tests/file-search.test.ts": 55.0,
+  "tests/file-share-edit-tip.browser.test.ts": 20,
   "tests/file-shares-store.test.ts": 13.4,
   "tests/file-sharing-sessions.test.ts": 14.3,
   "tests/file-sharing.browser.test.ts": 12.3,

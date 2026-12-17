@@ -89,7 +89,9 @@ export interface FileGrant {
 }
 
 /** What the permission engine needs of a grant: where, how, and until when. */
-export type GrantRoot = Pick<FileGrant, 'id' | 'path' | 'kind' | 'access' | 'data' | 'expiresAt'>;
+export type GrantRoot = Pick<FileGrant, 'id' | 'path' | 'kind' | 'access' | 'data' | 'expiresAt'> & {
+  /** Who shared it: it opens only while they read what it shares (src/platform/file-share-creators.ts). */
+  createdBy?: string };
 
 export interface FileLinkPins { repositories: Record<string, string>; data: Record<string, string | null> }
 
@@ -147,12 +149,12 @@ export function granteeKey(grantee: string): string {
  * index lookup (`idx_file_grants_grantee`); a person holds a handful per project.
  */
 export async function granteeProjectGrants(db: SqlDatabase, grantee: string, projectId: string, now: number): Promise<GrantRoot[]> {
-  const rows = await db.prepare('SELECT id, path, kind, access, data, expiresAt FROM file_grants WHERE grantee = ? AND projectId = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)')
+  const rows = await db.prepare('SELECT id, path, kind, access, data, expiresAt, createdBy FROM file_grants WHERE grantee = ? AND projectId = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)')
     .all(grantee, projectId, now) as Row[];
   return rows.map((row) => {
     const expiresAt = optionalNumber(row.expiresAt);
     return { id: String(row.id), path: String(row.path), kind: row.kind === 'folder' ? 'folder' : 'file', access: row.access === 'write' ? 'write' : 'read',
-      data: Number(row.data) === 1, ...(expiresAt !== undefined ? { expiresAt } : {}) } as GrantRoot;
+      data: Number(row.data) === 1, ...(expiresAt !== undefined ? { expiresAt } : {}), createdBy: String(row.createdBy) } as GrantRoot;
   });
 }
 
