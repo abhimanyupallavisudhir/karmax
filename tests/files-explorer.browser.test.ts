@@ -85,7 +85,7 @@ it('adds a project to File Explorer with a token for its Files, then shows and r
       expect(added[0].expiresAt).toBeGreaterThan(Date.now() + 360 * 86_400_000);
     });
     await step('what stops it syncing is said beside Show in File Explorer', async () => {
-      await page.evaluate(() => (window as any).__explorer.problem((window as any).__explorer.calls.find(([op]: any) => op === 'add')[1].projectId, 'Your organization’s tavya storage is full.'));
+      await page.evaluate(() => (globalThis as any).__explorer.problem((globalThis as any).__explorer.calls.find(([op]: any) => op === 'add')[1].projectId, 'Your organization’s tavya storage is full.'));
       // The status is read again when the picker opens after a while; here, at once (a fresh page).
       await page.reload();
       await page.locator('#files-view').click();
