@@ -183,7 +183,14 @@ public final class FinderExtension: NSObject, NSFileProviderReplicatedExtension 
                            completionHandler: @escaping (Error?) -> Void) -> Foundation.Progress {
         let progress = Foundation.Progress(totalUnitCount: 1)
         run(progress, { engine in
-            try engine.delete(id: Ids.engine(identifier), baseVersion: Versions.content(version), recursive: options.contains(.recursive))
+            do {
+                try engine.delete(id: Ids.engine(identifier), baseVersion: Versions.content(version), recursive: options.contains(.recursive))
+            } catch let error as SyncError {
+                // Refused for what Finder had not shown: it reads that now (the engine's next pull says "changed"), so the
+                // folder comes back with it, even with the app closed.
+                if case .DeletionRejected = error { self.queue.async { self.pullAndSignal() } }
+                throw error
+            }
             completionHandler(nil)
         }, failed: { completionHandler($0) })
         return progress

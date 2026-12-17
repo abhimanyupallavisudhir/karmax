@@ -1168,6 +1168,21 @@ export class ProjectResourceService {
     });
   }
 
+  /** The writes of `round` whose folder deletes (`seen`) find nothing logged inside since; the others refused (409). */
+  private async refuseUnseen(attachment: ResourceAttachment, round: PendingFileWrite[]): Promise<PendingFileWrite[]> {
+    const kept: PendingFileWrite[] = [];
+    for (const write of round) {
+      let refused: string | undefined;
+      for (const edit of write.batch)
+        if (edit.op === 'delete' && edit.seen !== undefined && await this.store.fileActivityChangedUnder(attachment.projectId, attachment.id, edit.path, edit.seen)) {
+          refused = edit.path; break;
+        }
+      if (refused === undefined) kept.push(write);
+      else write.reject(new EditRefused(`${refused.split('/').pop()} changed since you saw it.`, 'conflict'));
+    }
+    return kept;
+  }
+
   /**
    * Put back files or folders of earlier versions (Versions and Trash, wiki
    * planned/files-drive D3, D4): each item's node, read from its version
@@ -1258,12 +1273,17 @@ export class ProjectResourceService {
   }
 
   private async writeFileRound(attachmentId: string, asked: PendingFileWrite[]): Promise<void> {
-    const round = await this.oncePerTrashItem(asked);
+    let round = await this.oncePerTrashItem(asked);
     if (!round.length) return;
     for (let attempt = 0; ; attempt++) {
       const attachment = await this.requiredAttachment(attachmentId);
       if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
       const current = attachment.currentRevisionId ? await this.store.getResourceRevision(attachment.currentRevisionId) : undefined;
+      // A folder deleted as a sync client last saw it (`seen`): refused if anything at or under it was logged since. The log
+      // holds every version up to `current` (their rows commit with them); a version made after it fails this round's
+      // promotion, and the round is written again on it and checked again (wiki planned/files-drive P4-2).
+      round = await this.refuseUnseen(attachment, round);
+      if (!round.length) return;
       if (current && current.engine !== RESTIC_ENGINE)
         throw new Error(`${attachment.name} is still being converted to the current storage format; try again in an hour.`);
       const restic = this.restic;

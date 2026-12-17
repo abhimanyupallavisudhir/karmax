@@ -278,7 +278,7 @@ function start() {
           await deviceToken.clear();
           const kept = (await finder?.methods.removeAll().catch(() => null))?.kept ?? [];
           // Edits not yet in tavya were moved out of Finder, never deleted: say where.
-          if (kept.length) notify('Edits kept on this Mac', 'Not yet in tavya. Click to open them.', () => shell.openPath(kept[0]));
+          if (kept.length) notify('Edits kept on this Mac', 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
         },
       },
     });

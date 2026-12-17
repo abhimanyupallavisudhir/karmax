@@ -119,9 +119,13 @@ describe.skipIf(!built)('the sync engine against a real server', () => {
     expect(await f.sync(['rm', 'site/data/raw/new-name.txt'])).toEqual({ deleted: 'site/data/raw/new-name.txt' });
     const trash = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/trash`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any;
     expect(JSON.stringify(trash)).toContain('new-name.txt');
+    // A folder: deleted as the engine last read the log (it sends where it read to; tavya refuses if anything landed inside since).
+    await f.sync(['ls', 'site/data/raw/pages']);
+    expect(await f.sync(['rm', 'site/data/raw/pages'])).toEqual({ deleted: 'site/data/raw/pages' });
+    expect((await f.get('site/data/raw/pages', f.maintainer)).status).toBe(404);
     // Every write the engine made is logged as a sync client's.
     const synced = (await f.rows()).filter((row) => row.via === 'sync').map((row) => row.path);
-    expect(synced).toEqual(expect.arrayContaining(['pages/new.txt', 'pages/video.mov', 'pages/a (conflict, Test Mac).txt', 'new-name.txt']));
+    expect(synced).toEqual(expect.arrayContaining(['pages/new.txt', 'pages/video.mov', 'pages/a (conflict, Test Mac).txt', 'new-name.txt', 'pages']));
   });
 
   it('reads its own changes back from the log as its own: a rename keeps its item, a name used again stays', async () => {

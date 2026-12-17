@@ -54,8 +54,10 @@ export type FileChange =
     /** A resumable upload's bytes, stored already in its data (then `source` is unused). */
     stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  /** Into Trash. `expect`: the version the file must still be (a sync client's delete of what it last saw); else 409. */
-  | { op: 'delete'; path: string; expect?: string }
+  /** Into Trash. `expect`: the version the file must still be (a sync client's delete of what it last saw); else 409.
+   * `seen` (data only): the activity log's seq a sync client has read to; a folder is deleted only if nothing at or
+   * under it was logged since (else 409), checked under the data's lock (planned/files-drive P4-2). */
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   /** From this view, or `fromView` (a paste from another view or the default). */
   | { op: 'copy' | 'move'; from: string; to: string; fromView?: FileView };
 
@@ -101,6 +103,9 @@ export interface FileChangeResult {
   /** Each data place changed, by its id: the version made, which its rows in the activity log carry, so a sync client
    * knows those rows for its own (planned/files-drive P4-2). */
   revisions?: Record<string, string>;
+  /** Each data place changed, by its id: where its version's rows sit in the activity log (their `seq`), so a sync client
+   * knows which rows it reads are older than its own change and which newer (planned/files-drive P4-2). */
+  seqs?: Record<string, number>;
 }
 
 /** Where a kept file goes, inside its repository's folder. */
@@ -113,7 +118,10 @@ export interface FileKeeping {
   /** Change a resource's files natively: one batch, applied whole (or refused
    * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
    * when this version cannot be changed so (then `restore` and `save` do it). */
-  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string } | void>;
+  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void>;
+  /** Whether the activity log holds a change at or under `path` (inside the resource) after `seq`: a folder delete's
+   * `seen`, checked when the data is changed by restoring and saving it (the native writer checks under its lock). */
+  changedSince?(attachmentId: string, path: string, seq: number): Promise<boolean>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
@@ -157,7 +165,7 @@ interface GitPlace { name: string; segments: string[]; role: 'development' | 'pr
 export type DataOp =
   | { op: 'write'; path: string; source: string; expect?: string | null; stored?: { content: string[]; size: number } }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string; expect?: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 /** One index operation inside a checkout. */
@@ -496,7 +504,7 @@ export class ProjectFileChanges {
         uploads.push({ rel: tmp, source: change.source });
         ops.push({ op: 'write', path: guard(change.path), tmp, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       } else if (change.op === 'copy' || change.op === 'move') ops.push({ op: change.op, from: guard(change.from), to: guard(change.to) });
-      else if (change.op === 'delete' && change.expect !== undefined) throw new FileAccessError('A delete in a task’s files can’t name a version: delete it without one.');
+      else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) throw new FileAccessError('A delete in a task’s files can’t name a version: delete it without one.');
       else ops.push({ op: change.op, path: guard((change as { path: string }).path) });
     }
     const access = await this.deps.openWorld(places.taskId, places.handle);
@@ -599,13 +607,16 @@ export class ProjectFileChanges {
           // An editor's save checks the version it opened, as in Git.
           if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
           addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
-        } else if (change.op === 'delete' && change.expect !== undefined) {
-          // A sync client deletes only the version it saw (checked again under the data's lock).
-          await this.checkDeleted(projectId, view, change.path, change.expect, options);
-          addData(at.mount, { op: 'delete', path: at.inside, expect: change.expect });
+        } else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) {
+          // A sync client deletes only the version it saw, or a folder only as it saw it (`seen`: nothing logged inside
+          // since); both checked under the data's lock.
+          if (change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
+          addData(at.mount, { op: 'delete', path: at.inside, ...(change.expect !== undefined ? { expect: change.expect } : {}),
+            ...(change.seen !== undefined ? { seen: change.seen } : {}) });
         } else addData(at.mount, { op: change.op, path: at.inside } as DataOp);
         continue;
       }
+      if (change.op === 'delete' && change.seen !== undefined) throw new FileAccessError('Only a folder of data can be deleted as last seen in the log.');
       if (change.op === 'delete' && change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
       if (change.op === 'write') add(at.place, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       else add(at.place, { op: change.op as 'mkdir' | 'delete', path: at.inside });
@@ -640,6 +651,7 @@ export class ProjectFileChanges {
       for (const [inside, version] of Object.entries(written?.versions ?? {}))
         (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;
       if (written?.revision) (result.revisions ??= {})[mount.id] = written.revision;
+      if (written?.seq !== undefined) (result.seqs ??= {})[mount.id] = written.seq;
     }
     for (const [place, ops] of byRepository) {
       const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
@@ -664,7 +676,7 @@ export class ProjectFileChanges {
 
   /** One new version of a data resource: natively, its changes alone;
    * otherwise its current one restored, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string } | void> {
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void> {
     const keeping = this.deps.keeping!;
     const stored = ops.some((op) => op.op === 'write' && op.stored);
     if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
@@ -696,6 +708,10 @@ export class ProjectFileChanges {
       return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
     }
     const { revisionId } = await keeping.restore(mount.id, root, DATA_EDIT_MAX);
+    // A folder deleted as a sync client last saw it: nothing logged inside since. Saved only on the version restored, so
+    // nothing logged after this check slips in.
+    for (const op of ops) if (op.op === 'delete' && op.seen !== undefined && (!keeping.changedSince || await keeping.changedSince(mount.id, op.path, op.seen)))
+      throw new FileConflictError(`${mount.name}: ${op.path.split('/').pop()} changed since you saw it.`);
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
     const steps: Array<Record<string, unknown>> = [];
     for (const [at, op] of ops.entries()) {
@@ -848,7 +864,7 @@ export class ProjectFileChanges {
 type LocalChange =
   | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string; stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string; expect?: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 interface IndexEntry { mode: string; object: string; path: string }

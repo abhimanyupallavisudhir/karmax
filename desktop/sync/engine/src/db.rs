@@ -60,15 +60,19 @@ const SCHEMA: &str = "
   );
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS own (place TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
-    read INTEGER NOT NULL DEFAULT 0, op TEXT NOT NULL DEFAULT '', dest TEXT, PRIMARY KEY (place, version, path));
+    read INTEGER NOT NULL DEFAULT 0, op TEXT NOT NULL DEFAULT '', dest TEXT, seq INTEGER, PRIMARY KEY (place, version, path));
+  -- Paths an item left (moved away, or gone) at a rev: a listing fetched before then must not bring it back there.
+  CREATE TABLE IF NOT EXISTS vacated (path TEXT NOT NULL, rev INTEGER NOT NULL, at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS vacated_path ON vacated(path, rev);
 ";
 
 /// A change this engine made: the data version it made and the paths it named. Its rows in the log are this engine's
 /// own, applied already.
-pub fn note_own(conn: &Connection, place: &str, version: &str, paths: &[OwnPath], at: i64) -> rusqlite::Result<()> {
+/// `seq`: where its rows sit in the log (when the server says), so a row read later is known older or newer than it.
+pub fn note_own(conn: &Connection, place: &str, version: &str, seq: Option<u64>, paths: &[OwnPath], at: i64) -> rusqlite::Result<()> {
     for own in paths {
-        conn.execute("INSERT OR IGNORE INTO own (place, version, path, at, op, dest) VALUES (?, ?, ?, ?, ?, ?)",
-            rusqlite::params![place, version, own.path, at, own.op, own.dest])?;
+        conn.execute("INSERT OR IGNORE INTO own (place, version, path, at, op, dest, seq) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![place, version, own.path, at, own.op, own.dest, seq.map(|n| n as i64)])?;
     }
     Ok(())
 }
@@ -89,10 +93,12 @@ pub fn is_own(conn: &Connection, place: &str, version: &str, path: &str, from: O
     Ok(own)
 }
 
-/// Changes of ours not yet read back from the log, oldest first: a row read before them is older than they are.
-pub fn pending_own(conn: &Connection) -> rusqlite::Result<Vec<OwnPath>> {
-    let mut statement = conn.prepare_cached("SELECT path, op, dest FROM own WHERE read = 0 AND op != '' ORDER BY at, rowid")?;
-    let rows = statement.query_map([], |row| {
+/// Changes of ours newer than a log row at `seq` in the log, oldest first: those it is older than. A change whose place
+/// in the log the server did not say (an older server) counts while not yet read back (a row read before it is older).
+pub fn pending_own(conn: &Connection, seq: Option<u64>) -> rusqlite::Result<Vec<OwnPath>> {
+    let mut statement = conn.prepare_cached("SELECT path, op, dest FROM own WHERE op != ''
+        AND ((seq IS NOT NULL AND ?1 IS NOT NULL AND seq > ?1) OR ((seq IS NULL OR ?1 IS NULL) AND read = 0)) ORDER BY at, rowid")?;
+    let rows = statement.query_map([seq.map(|n| n as i64)], |row| {
         let op: String = row.get(1)?;
         let op: &'static str = match op.as_str() { "write" => "write", "delete" => "delete", "mkdir" => "mkdir", "move" => "move", _ => "moved" };
         Ok(OwnPath { path: row.get(0)?, op, dest: row.get(2)? })
@@ -117,7 +123,8 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(SCHEMA)?;
     // State files from before a column was added.
-    for (table, column, kind) in [("items", "told", "INTEGER NOT NULL DEFAULT 0"), ("places", "shape", "TEXT"), ("own", "read", "INTEGER NOT NULL DEFAULT 0"), ("own", "op", "TEXT NOT NULL DEFAULT ''"), ("own", "dest", "TEXT")] {
+    for (table, column, kind) in [("items", "told", "INTEGER NOT NULL DEFAULT 0"), ("places", "shape", "TEXT"), ("own", "read", "INTEGER NOT NULL DEFAULT 0"),
+        ("own", "op", "TEXT NOT NULL DEFAULT ''"), ("own", "dest", "TEXT"), ("own", "seq", "INTEGER")] {
         let has: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"), [column], |r| r.get(0))?;
         if has == 0 { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?; }
     }
@@ -235,7 +242,23 @@ pub fn tombstone(conn: &Connection, item: &Row) -> rusqlite::Result<()> {
     conn.execute("UPDATE items SET deleted = 1 WHERE deleted = 0 AND path > ? AND path < ?", params![low, high])?;
     let rev = next_rev(conn)?;
     conn.execute("UPDATE items SET deleted = 1, rev = ? WHERE id = ?", params![rev, item.id])?;
+    vacate(conn, &item.path, rev)
+}
+
+fn vacate(conn: &Connection, path: &str, rev: i64) -> rusqlite::Result<()> {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    conn.execute("INSERT INTO vacated (path, rev, at) VALUES (?, ?, ?)", params![path, rev, at])?;
     Ok(())
+}
+
+/// Whether an item left `path` (moved away or gone) after `rev`.
+pub fn vacated_after(conn: &Connection, path: &str, rev: i64) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM vacated WHERE path = ? AND rev > ?)", params![path, rev], |r| r.get(0))
+}
+
+/// Forgets paths vacated before `before` (ms): no listing takes that long.
+pub fn forget_vacated(conn: &Connection, before: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM vacated WHERE at < ?", [before]).map(|_| ())
 }
 
 /// An item moved to `to` under `parent` (keeping its id); everything inside it follows.
@@ -248,7 +271,7 @@ pub fn relocate(conn: &Connection, item: &Row, parent: &Row, to: &str) -> rusqli
     let rev = next_rev(conn)?;
     conn.execute("UPDATE items SET path = ?, name = ?, parent = ?, rev = ? WHERE id = ?",
         params![to, crate::paths::name(to), parent.id, rev, item.id])?;
-    Ok(())
+    vacate(conn, &item.path, rev)
 }
 
 /// A known item's facts changed (after a write of ours, or a log row).

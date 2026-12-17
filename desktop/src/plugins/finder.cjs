@@ -53,12 +53,17 @@ function finderPlugin({ native, origin, shell, fetch: fetcher = globalThis.fetch
   /** Folders of edits that removals kept (reveal opens only these). */
   const keptFolders = new Set();
 
-  /** Takes a domain out of Finder; the folder its edits not yet uploaded were moved to, if any. */
-  async function remove(projectId) {
+  /** Takes a domain out of Finder; the folder its edits not yet uploaded were moved to, if any. If macOS refuses, nothing
+   * changes and it throws, unless `signingOut`: then the token is still revoked and forgotten (no copy stays usable),
+   * and the engine's state stays with the domain (it still holds what Finder shows). */
+  async function remove(projectId, { signingOut = false } = {}) {
     const signIn = config(projectId);
-    const kept = await native.remove(projectId).catch((error) => { log(`finder: removing ${projectId} failed: ${error.message}`); return undefined; });
+    let kept, failed;
+    try { kept = await native.remove(projectId); } catch (error) { failed = error; log(`finder: removing ${projectId} failed: ${error.message}`); }
+    if (failed && !signingOut) throw { code: 'failed', message: 'Couldn’t remove it from Finder. Try again.' };
     await revoke(signIn?.token);
     native.keychainDelete(projectId);
+    if (failed) return undefined;
     const state = native.stateDirectory(projectId);
     if (state) fs.rmSync(state, { recursive: true, force: true });
     if (typeof kept === 'string' && kept) { keptFolders.add(kept); return kept; }
@@ -113,7 +118,7 @@ function finderPlugin({ native, origin, shell, fetch: fetcher = globalThis.fetch
       },
       removeAll: async () => {
         const kept = [];
-        for (const domain of await domains().catch(() => [])) { const folder = await remove(domain.projectId); if (folder) kept.push(folder); }
+        for (const domain of await domains().catch(() => [])) { const folder = await remove(domain.projectId, { signingOut: true }); if (folder) kept.push(folder); }
         if (availability.ok) for (const folder of await native.removeAll().catch(() => [])) if (folder) { keptFolders.add(folder); kept.push(folder); }
         return { kept };
       },

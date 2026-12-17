@@ -56,6 +56,8 @@ pub struct Change {
     pub content_id: Option<String>,
     pub size: Option<u64>,
     pub at: i64,
+    /// Its place in the log's order (a change's answer says its own: `Committed::seqs`); None from a server before it.
+    pub seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,8 +144,9 @@ pub struct Staged { pub id: String, pub reusable: bool }
 pub enum Op {
     Write { path: String, staged: Staged, expect: Expect },
     Mkdir { path: String },
-    /// Into tavya's Trash; a file only if it is still version `expect` (what the person saw), else Conflict.
-    Delete { path: String, expect: Option<String> },
+    /// Into tavya's Trash; a file only if it is still version `expect` (what the person saw), a folder only if nothing at
+    /// or under it was logged after the cursor `seen` (the log the engine read before deciding); else Conflict.
+    Delete { path: String, expect: Option<String>, seen: Option<String> },
     Move { from: String, to: String },
 }
 
@@ -161,7 +164,7 @@ impl Op {
     }
 }
 
-/// What a change made: a written file's version (when the server says), and each data place's version it made (place
-/// id → version), which the log's rows of this change carry.
+/// What a change made: a written file's version (when the server says), each data place's version it made (place
+/// id → version), which the log's rows of this change carry, and where those rows sit in the log (place id → seq).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Committed { pub version: Option<String>, pub revisions: Vec<(String, String)> }
+pub struct Committed { pub version: Option<String>, pub revisions: Vec<(String, String)>, pub seqs: Vec<(String, u64)> }

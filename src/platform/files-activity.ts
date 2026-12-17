@@ -120,6 +120,8 @@ export interface SyncChange {
   at: number;
   actor: string;
   via: FileActivityVia;
+  /** Its place in the log's order (a change's answer says its own: `seqs`). */
+  seq: number;
 }
 
 export interface SyncFeed { cursor: string; more: boolean; places: SyncPlace[]; changes: SyncChange[] }
@@ -336,7 +338,7 @@ export class FilesActivity {
       if (!view) continue;
       changes.push({ place: row.place, path: view.filesPath, op: view.op, kind: view.kind, version: view.version, at: view.at, actor: view.actor, via: view.via,
         ...(view.fromFilesPath !== undefined ? { fromPath: view.fromFilesPath } : {}), ...(view.contentId !== undefined ? { contentId: view.contentId } : {}),
-        ...(view.size !== undefined ? { size: view.size } : {}) });
+        ...(view.size !== undefined ? { size: view.size } : {}), seq: row.seq });
     }
     return { cursor: formatFeedCursor(page.next), more: page.more, places, changes };
   }

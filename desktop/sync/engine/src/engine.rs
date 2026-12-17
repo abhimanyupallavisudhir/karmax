@@ -210,18 +210,29 @@ impl Engine {
         self.start()?;
         let folder = Self::live(&self.db(), container)?;
         if folder.kind != ItemKind::Folder { return Err(SyncError::NotFound { message: format!("{} is not a folder", folder.path) }); }
-        let (gen, after) = match page.and_then(|p| p.split_once(':')) {
-            Some((gen, after)) => (gen.parse().map_err(|_| SyncError::Failed { message: "unknown page".into() })?, Some(after.to_string())),
-            None => (db::next_counter(&self.db(), "gen")?, None),
+        // A page names the listing's generation and the rev the state stood at when its first page was asked for.
+        let unknown = || SyncError::Failed { message: "unknown page".into() };
+        let (gen, since, after) = match page.and_then(|p| p.split_once(':')) {
+            Some((head, after)) => {
+                let (gen, since) = match head.split_once('.') {
+                    Some((gen, since)) => (gen.parse().map_err(|_| unknown())?, since.parse().map_err(|_| unknown())?),
+                    None => (head.parse().map_err(|_| unknown())?, i64::MAX), // a page from before `since` was kept
+                };
+                (gen, since, Some(after.to_string()))
+            }
+            None => { let conn = self.db(); (db::next_counter(&conn, "gen")?, db::meta_i64(&conn, "rev")?, None) }
         };
-        let (rows, next) = self.list_page(&folder, gen, after.as_deref())?;
+        let (rows, next) = self.list_page(&folder, gen, since, after.as_deref())?;
         let conn = self.db();
         let layout = self.layout(&conn)?;
-        Ok(ItemPage { items: self.hand(&conn, &layout, &rows.iter().collect::<Vec<_>>())?, next_page: next.map(|n| format!("{gen}:{n}")) })
+        Ok(ItemPage { items: self.hand(&conn, &layout, &rows.iter().collect::<Vec<_>>())?, next_page: next.map(|n| format!("{gen}.{since}:{n}")) })
     }
 
-    /// One page of `folder` into the state: from the server inside data, from the places on the way to data.
-    fn list_page(&self, folder: &Row, gen: i64, after: Option<&str>) -> Result<(Vec<Row>, Option<String>), SyncError> {
+    /// One page of `folder` into the state: from the server inside data, from the places on the way to data. `since`: the
+    /// rev the state stood at before the listing's first page was asked for. What changed here after it (a change of
+    /// ours, a log row applied) is newer than the listing and kept as it is: never written back to what the listing says,
+    /// never brought back where it left, never taken for gone because the listing lacks it.
+    fn list_page(&self, folder: &Row, gen: i64, since: i64, after: Option<&str>) -> Result<(Vec<Row>, Option<String>), SyncError> {
         let layout = self.layout(&self.db())?;
         if !layout.visible(&folder.path) { return Err(SyncError::NotFound { message: format!("{} is not synced", folder.path) }); }
         let (entries, next): (Vec<(String, Facts)>, Option<String>) = if layout.data_owner(&folder.path).is_some() {
@@ -255,6 +266,8 @@ impl Engine {
             }
             (entries, None)
         };
+        // Applied as log rows and changes of ours are: one at a time (a change of ours is noted before this reads the state).
+        let _apply = self.applying.lock().unwrap_or_else(|p| p.into_inner());
         let conn = self.db();
         let tx = conn.unchecked_transaction()?;
         let Some(folder) = db::by_id(&tx, folder.id)?.filter(|row| !row.deleted) else { return Err(SyncError::NotFound { message: "The folder went".into() }) };
@@ -262,11 +275,17 @@ impl Engine {
         let mut rows = Vec::with_capacity(entries.len());
         for (name, facts) in &entries {
             if !paths::valid_name(name) { continue; }
+            let path = paths::join(&folder.path, name);
+            match db::by_path(&tx, &path)? {
+                Some(row) if row.rev > since => { rows.push(row); continue; } // changed here since the listing was read
+                None if db::vacated_after(&tx, &path, since)? => continue,     // moved away or gone since
+                _ => {}
+            }
             rows.push(db::upsert(&tx, &folder, name, facts, gen)?.0);
         }
         if next.is_none() {
-            // The whole folder was read: what it no longer holds is gone.
-            for child in db::children(&tx, folder.id)? { if child.seen_gen != gen { db::tombstone(&tx, &child)?; } }
+            // The whole folder was read: what it no longer holds is gone (unless it came after the listing was read).
+            for child in db::children(&tx, folder.id)? { if child.seen_gen != gen && child.rev <= since { db::tombstone(&tx, &child)?; } }
         }
         tx.commit()?;
         Ok((rows, next))
@@ -274,10 +293,10 @@ impl Engine {
 
     /// Lists a folder again, whole (when the log can't say what changed in it).
     fn relist(&self, folder: &Row) -> Result<(), SyncError> {
-        let gen = db::next_counter(&self.db(), "gen")?;
+        let (gen, since) = { let conn = self.db(); (db::next_counter(&conn, "gen")?, db::meta_i64(&conn, "rev")?) };
         let mut after: Option<String> = None;
         loop {
-            let (_, next) = match self.list_page(folder, gen, after.as_deref()) {
+            let (_, next) = match self.list_page(folder, gen, since, after.as_deref()) {
                 Err(SyncError::NotFound { .. }) => return Ok(()), // it went (tombstoned)
                 other => other?,
             };
@@ -287,8 +306,23 @@ impl Engine {
 
     // ── changes ─────────────────────────────────────────────────────────────
 
-    /// Reads the log from the cursor and applies it; returns whether the OS should ask what changed.
+    /// Reads the log from the cursor and applies it; returns whether the OS should ask what changed (also when a pull made
+    /// inside a delete or a refused write changed something the OS has not been asked to read since).
     pub fn pull(&self) -> Result<PullResult, SyncError> {
+        let mut result = self.pull_now()?;
+        let conn = self.db();
+        if db::meta_i64(&conn, "unsignalled")? != 0 { result.changed = true; db::set_meta(&conn, "unsignalled", "0")?; }
+        Ok(result)
+    }
+
+    /// A pull made on the way to something else (a folder delete, a refused write): what it changed waits for the next
+    /// `pull` to say so, which the OS layer runs and signals on.
+    fn pull_inline(&self) -> Result<(), SyncError> {
+        if self.pull_now()?.changed { db::set_meta(&self.db(), "unsignalled", "1")?; }
+        Ok(())
+    }
+
+    fn pull_now(&self) -> Result<PullResult, SyncError> {
         self.start()?;
         let _pull = self.pulling.lock().unwrap_or_else(|p| p.into_inner());
         let began = now_ms();
@@ -324,7 +358,7 @@ impl Engine {
                 // Our own change, applied when it was made: read back after later ones, it would act on what is gone.
                 if db::is_own(&tx, &change.place, &change.version, &change.path, change.from_path.as_deref())? { result.applied += 1; continue; }
                 // Older than a change of ours not yet read back: as it stands after ours (or nothing, if ours replaced it).
-                let Some(change) = rebase(change, &db::pending_own(&tx)?) else { result.applied += 1; continue };
+                let Some(change) = rebase(change, &db::pending_own(&tx, change.seq)?) else { result.applied += 1; continue };
                 let effect = self.apply_change(&tx, &layout, &change)?;
                 result.applied += 1;
                 match effect {
@@ -366,6 +400,7 @@ impl Engine {
         db::purge_tombstones(&conn, TOMBSTONES_KEPT)?;
         db::settle_own(&conn, began - OWN_SETTLED_MS)?;
         db::forget_own(&conn, began - OWN_KEPT_MS)?;
+        db::forget_vacated(&conn, began - OWN_KEPT_MS)?;
         result.changed = db::meta_i64(&conn, "rev")? != before;
         Ok(result)
     }
@@ -568,7 +603,7 @@ impl Engine {
 
     /// A write tavya refused for lack of rights: the places are read again (their capabilities change for the OS).
     fn refresh_on<T>(&self, result: Result<T, RemoteError>) -> Result<T, SyncError> {
-        if let Err(RemoteError::Forbidden(_)) = &result { let _ = self.pull(); }
+        if let Err(RemoteError::Forbidden(_)) = &result { let _ = self.pull_inline(); }
         result.map_err(SyncError::from)
     }
 
@@ -580,7 +615,8 @@ impl Engine {
         let committed = self.remote.commit(op)?;
         let conn = self.db();
         for (place, version) in &committed.revisions {
-            if let Err(error) = db::note_own(&conn, place, version, &named, now_ms()) { eprintln!("tavya sync: noting our own change: {error}"); }
+            let seq = committed.seqs.iter().find(|(p, _)| p == place).map(|(_, seq)| *seq);
+            if let Err(error) = db::note_own(&conn, place, version, seq, &named, now_ms()) { eprintln!("tavya sync: noting our own change: {error}"); }
         }
         Ok(committed)
     }
@@ -777,21 +813,26 @@ impl Engine {
             return Err(SyncError::Failed { message: format!("{} isn’t empty.", row.name) });
         }
         let rejected = |name: &str| SyncError::DeletionRejected { message: format!("{name} changed on tavya since; it was not deleted.") };
-        let (row, expect) = match row.kind {
+        let (row, expect, seen) = match row.kind {
             ItemKind::File => {
                 let expect = base_version.filter(|v| !v.is_empty()).map(str::to_string).or_else(|| Some(row.version.clone()).filter(|v| !v.is_empty()));
-                (row, expect)
+                (row, expect, None)
             }
             ItemKind::Folder => {
-                self.pull()?;
+                // What changed inside that the OS has not shown the person: refused here; what changes after the log was
+                // read: refused by tavya (`seen`, checked under the data's lock). The OS reads the rest at its next signal.
+                self.pull_inline()?;
                 let row = match Self::live(&self.db(), id) { Ok(row) => row, Err(SyncError::NotFound { .. }) => return Ok(()), Err(e) => return Err(e) };
-                if !db::untold_within(&self.db(), &row.path)?.is_empty() { return Err(rejected(&row.name)); }
-                (row, None)
+                if !db::untold_within(&self.db(), &row.path)?.is_empty() {
+                    db::set_meta(&self.db(), "unsignalled", "1")?;
+                    return Err(rejected(&row.name));
+                }
+                (row, None, db::meta(&self.db(), "cursor")?)
             }
         };
-        match self.commit(Op::Delete { path: row.path.clone(), expect }) {
+        match self.commit(Op::Delete { path: row.path.clone(), expect, seen }) {
             Ok(_) | Err(RemoteError::NotFound(_)) => {}
-            Err(RemoteError::Conflict(_)) => return Err(rejected(&row.name)),
+            Err(RemoteError::Conflict(_)) => { db::set_meta(&self.db(), "unsignalled", "1")?; return Err(rejected(&row.name)); }
             Err(error) => return self.refresh_on(Err(error)),
         }
         let conn = self.db();

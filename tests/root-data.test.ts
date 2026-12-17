@@ -103,9 +103,9 @@ describe('the top level over the API', () => {
     // New file, new folder, upload, rename, delete: at the top level and in a folder.
     expect((await f.change(f.maintainer, [{ op: 'write', path: 'Photos/beach.txt', text: 'sand\n', expect: null }])).status).toBe(200);
     // A data write answers what each written file is now (its content identity: the version a sync client keeps; F3)
-    // and the revision each written place is at (so a sync client knows its own rows in the log).
+    // and the revision each written place is at, and where it sits in the log (so a sync client knows its own rows there).
     expect((await f.change(f.maintainer, [{ op: 'write', path: 'todo.md', text: '- one\n', expect: null }])).body)
-      .toEqual({ commits: [], data: [{ name: 'Files' }], versions: { 'todo.md': expect.stringMatching(/^[0-9a-f]{40,64}$/) }, revisions: { [(await f.topLevel())[0]!.id]: expect.any(String) } });
+      .toEqual({ commits: [], data: [{ name: 'Files' }], versions: { 'todo.md': expect.stringMatching(/^[0-9a-f]{40,64}$/) }, revisions: { [(await f.topLevel())[0]!.id]: expect.any(String) }, seqs: { [(await f.topLevel())[0]!.id]: expect.any(Number) } });
     expect((await f.change(f.maintainer, [{ op: 'move', from: 'todo.md', to: 'done.md' }])).status).toBe(200);
     expect((await f.change(f.maintainer, [{ op: 'move', from: 'Photos/beach.txt', to: 'Photos/sea.txt' }])).status).toBe(200);
     expect((await f.change(f.maintainer, [{ op: 'delete', path: 'report.pdf' }])).status).toBe(200);

@@ -25,8 +25,10 @@ import type { RepositoryWriter } from './writer.js';
 export type TreeEdit =
   | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null; mtime?: number }
   | { op: 'mkdir'; path: string }
-  /** `expect`: the content identity the file must still have (a sync client deletes only what it saw). */
-  | { op: 'delete'; path: string; expect?: string }
+  /** `expect`: the content identity the file must still have (a sync client deletes only what it saw). `seen`: the
+   * activity log's seq a sync client read to (a folder deleted as it saw it); the version's writer checks it against the
+   * log (ResourceService.changeFiles), not this editor. */
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string }
   | GraftEdit;
 

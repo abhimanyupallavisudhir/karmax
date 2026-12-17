@@ -156,6 +156,46 @@ describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
     expect((await f.list('site/data/raw/pages')).status).toBe(200);
   });
 
+  it('deletes a folder only as a sync client saw it (`seen`: nothing logged inside since the cursor it read to)', async () => {
+    const f = await fixture(store);
+    const cursor = async () => (await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/sync`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any).cursor as string;
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/keep/a.txt', text: 'a\n' }, { op: 'write', path: 'site/data/raw/gone/b.txt', text: 'b\n' },
+      { op: 'write', path: 'site/data/raw/deep/x/y.txt', text: 'y\n' }] })).status).toBe(200);
+    const seen = await cursor();
+    // Someone adds a file inside after the client read the log: refused, nothing deleted.
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/keep/new.txt', text: 'new\n' }] })).status).toBe(200);
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/keep', seen }] })).status).toBe(409);
+    expect((await f.list('site/data/raw/keep/new.txt')).status).toBe(200);
+    // Deeper down, or moved in, counts too; a move out does not (nothing the folder holds is lost).
+    expect((await f.change({ changes: [{ op: 'move', from: 'site/data/raw/keep/new.txt', to: 'site/data/raw/deep/x/new.txt' }] })).status).toBe(200);
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/deep', seen }] })).status).toBe(409);
+    // Nothing logged inside since: deleted, into Trash, even though other folders changed.
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/gone', seen }] })).status).toBe(200);
+    expect((await f.list('site/data/raw/gone')).status).toBe(404);
+    expect((await f.rows()).find((row) => row.path === 'gone' && row.op === 'delete')).toBeTruthy();
+    // From the cursor after the changes: deleted.
+    const later = await cursor();
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/keep', seen: later }] })).status).toBe(200);
+    // A cursor it never gave is refused, not ignored; `seen` is only for data.
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/deep', seen: 'nonsense' }] })).status).toBe(400);
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/docs', seen: later }] })).status).toBe(403);
+    expect((await f.list('site/data/raw/deep')).status).toBe(200);
+  });
+
+  it('says where its change sits in the log (`seqs`), as each row read forward does (`seq`)', async () => {
+    const f = await fixture(store);
+    const sync = async (query = '') => (await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/sync${query}`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any);
+    const start = (await sync()).cursor as string;
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/one.txt', text: '1' }] })).status).toBe(200);
+    const mine = await f.change({ via: 'sync', changes: [{ op: 'write', path: 'site/data/raw/two.txt', text: '2' }] });
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/three.txt', text: '3' }] })).status).toBe(200);
+    const rows = (await sync(`?cursor=${encodeURIComponent(start)}`)).changes as any[];
+    const seqOf = (name: string) => rows.find((row) => row.path === `site/data/raw/${name}`)!.seq as number;
+    expect(mine.body.seqs).toEqual({ [f.data.id]: seqOf('two.txt') });
+    expect(seqOf('one.txt')).toBeLessThan(seqOf('two.txt'));
+    expect(seqOf('three.txt')).toBeGreaterThan(seqOf('two.txt'));
+  });
+
   it('reads the log forward from a cursor: Files paths, moves, the places and whether each may be written', async () => {
     const f = await fixture(store);
     const sync = async (query: string, token = f.maintainer) => {

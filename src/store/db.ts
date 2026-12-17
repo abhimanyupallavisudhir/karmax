@@ -153,7 +153,7 @@ import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from 
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
-import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, type FeedCursor } from './file-activity.js';
+import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
@@ -8363,6 +8363,16 @@ export class Store {
     const final = await this.seqWatermark('file_activity_batches');
     if (final < 0) throw new Error('The file activity log is busy: try again.');
     return activityHead(this.db, final);
+  }
+
+  /** Whether the file activity log holds a change of `place` at or under `path` after `seq` (a sync client's folder delete). */
+  async fileActivityChangedUnder(projectId: string, place: string, path: string, seq: number): Promise<boolean> {
+    return changedUnder(this.db, projectId, place, path, seq);
+  }
+
+  /** Where a version's rows sit in the file activity log (their seq), if it logged any. */
+  async fileActivityVersionSeq(projectId: string, place: string, version: string): Promise<number | undefined> {
+    return versionSeq(this.db, projectId, place, version);
   }
 
   /** Which of a place's `versions` the file activity log holds. */

@@ -35,8 +35,12 @@ struct State {
     short_download_after: Option<u64>,
     /// The next change is made, but its answer never arrives (once).
     lose_next_reply: bool,
-    /// Each listing takes this long.
+    /// Each listing takes this long after it read the folder (its answer on the way back).
     list_delay: std::time::Duration,
+    /// Someone writes this file just before the next change is made (once).
+    put_before_next_commit: Option<(String, Vec<u8>)>,
+    /// The next change's rows are not in the log this client reads (once); its answer still says where they sit.
+    hide_next_commit_rows: bool,
     /// Calls made, by kind.
     calls: BTreeMap<&'static str, u64>,
     unauthorized: bool,
@@ -111,13 +115,16 @@ impl MemoryRemote {
         });
     }
 
-    pub fn expire_cursors(&self) { self.with(|s| s.expired_below = s.seq + 1); }
+    /// Every cursor given so far is past the log (a server restored from a backup); the next head is a new one.
+    pub fn expire_cursors(&self) { self.with(|s| { s.seq += 1; s.expired_below = s.seq; }); }
     pub fn fail_next_write(&self, error: RemoteError) { self.with(|s| s.fail_next_write = Some(error)); }
     pub fn refuse_writes(&self, error: Option<RemoteError>) { self.with(|s| s.refuse_writes = error); }
     pub fn drop_next_download_after(&self, bytes: u64) { self.with(|s| s.drop_download_after = Some(bytes)); }
     pub fn end_next_download_after(&self, bytes: u64) { self.with(|s| s.short_download_after = Some(bytes)); }
     pub fn lose_next_reply(&self) { self.with(|s| s.lose_next_reply = true); }
     pub fn slow_lists(&self, delay: std::time::Duration) { self.with(|s| s.list_delay = delay); }
+    pub fn put_before_next_commit(&self, path: &str, bytes: &[u8]) { self.with(|s| s.put_before_next_commit = Some((path.into(), bytes.to_vec()))); }
+    pub fn hide_next_commit_rows(&self) { self.with(|s| s.hide_next_commit_rows = true); }
     pub fn sign_out(&self) { self.with(|s| s.unauthorized = true); }
     pub fn calls(&self, kind: &str) -> u64 { self.with(|s| s.calls.get(kind).copied().unwrap_or(0)) }
 
@@ -146,8 +153,9 @@ fn log(s: &mut State, path: &str, op: &str, from: Option<&str>, kind: &str, cont
     let version = format!("r{}", s.versions);
     for p in s.places.iter_mut().filter(|p| p.place == place) { p.version = Some(version.clone()); p.logged = Some(true); }
     s.seq += 1;
-    let change = Change { place, path: path.into(), op: op.into(), from_path: from.map(str::to_string), kind: kind.into(), version, content_id: content, size, at: now() };
     let seq = s.seq;
+    let change = Change { place, path: path.into(), op: op.into(), from_path: from.map(str::to_string), kind: kind.into(), version, content_id: content, size, at: now(),
+        seq: Some(seq) };
     s.log.push((seq, change));
 }
 
@@ -229,18 +237,20 @@ impl Remote for MemoryRemote {
     }
 
     fn list(&self, path: &str, after: Option<&str>, limit: u32) -> Result<Listing, RemoteError> {
-        self.count("list")?;
-        let delay = self.with(|s| s.list_delay);
-        if !delay.is_zero() { std::thread::sleep(delay); }
-        self.with(|s| {
-            if !path.is_empty() && !matches!(s.nodes.get(path), Some(Node::Folder)) { return Err(RemoteError::NotFound(format!("Nothing at {path}"))); }
+        // Counted and read in one step (a test that sees the count knows the folder was read), answered after the delay.
+        let (listing, delay) = self.with(|s| {
+            *s.calls.entry("list").or_default() += 1;
+            if s.unauthorized { return (Err(RemoteError::Unauthorized), s.list_delay); }
+            if !path.is_empty() && !matches!(s.nodes.get(path), Some(Node::Folder)) { return (Err(RemoteError::NotFound(format!("Nothing at {path}"))), s.list_delay); }
             let mut entries: Vec<RemoteEntry> = s.nodes.iter()
                 .filter(|(k, _)| !k.is_empty() && paths::parent(k) == path && after.is_none_or(|a| paths::name(k) > a))
                 .map(|(k, n)| entry_of(s, k, n)).collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             let next = if entries.len() > limit as usize { entries.truncate(limit as usize); entries.last().map(|e| e.name.clone()) } else { None };
-            Ok(Listing { entries, next })
-        })
+            (Ok(Listing { entries, next }), s.list_delay)
+        });
+        if !delay.is_zero() { std::thread::sleep(delay); }
+        listing
     }
 
     fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, RemoteError> {
@@ -289,6 +299,7 @@ impl Remote for MemoryRemote {
     fn commit(&self, op: Op) -> Result<Committed, RemoteError> {
         self.count("commit")?;
         self.with(|s| {
+            if let Some((path, bytes)) = s.put_before_next_commit.take() { write_node(s, &path, &bytes, true); }
             let logged = s.log.len();
             let version = match op {
                 Op::Write { path, staged, expect } => {
@@ -309,8 +320,17 @@ impl Remote for MemoryRemote {
                     make_folders(s, &path);
                     None
                 }
-                Op::Delete { path, expect } => {
+                Op::Delete { path, expect, seen } => {
                     if !data_place(s, &path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
+                    // As the server checks `seen`: anything of the place logged at or under the folder since (a folder row above
+                    // it counts: its changes were folded into it).
+                    if let Some(seen) = &seen {
+                        let after: u64 = seen.parse().map_err(|_| RemoteError::Refused(400, "seen".into()))?;
+                        let place = data_place(s, &path).map(|p| p.place.clone());
+                        let changed = s.log.iter().filter(|(seq, c)| *seq > after && Some(&c.place) == place.as_ref())
+                            .any(|(_, c)| paths::within(&c.path, &path) || (c.kind == "folder" && c.op != "delete" && paths::within(&path, &c.path)));
+                        if changed { return Err(RemoteError::Conflict(format!("{} changed since you saw it.", paths::name(&path)))); }
+                    }
                     match (s.nodes.get(&path), &expect) {
                         (None, _) => return Err(RemoteError::NotFound(format!("Nothing at {path}"))),
                         (Some(Node::File { version, .. }), Some(expect)) if version != expect => return Err(RemoteError::Conflict(format!("{} changed since you opened it.", paths::name(&path)))),
@@ -332,8 +352,13 @@ impl Remote for MemoryRemote {
                 let made = (change.place.clone(), change.version.clone());
                 if !revisions.contains(&made) { revisions.push(made); }
             }
+            let seqs: Vec<(String, u64)> = s.log[logged..].iter().map(|(seq, change)| (change.place.clone(), *seq)).fold(Vec::new(), |mut all, made| {
+                if !all.iter().any(|(place, _)| *place == made.0) { all.push(made); }
+                all
+            });
+            if std::mem::take(&mut s.hide_next_commit_rows) { s.log.truncate(logged); }
             if std::mem::take(&mut s.lose_next_reply) { return Err(RemoteError::Unavailable("The answer never came.".into())); }
-            Ok(Committed { version, revisions })
+            Ok(Committed { version, revisions, seqs })
         })
     }
 }

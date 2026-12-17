@@ -120,7 +120,7 @@ import { FilesSearch } from '../platform/files-search.js';
 import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
 import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
-import { FilesActivity, SyncCursorError, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -14192,7 +14192,13 @@ export class Gateway {
         const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
         const versions: Record<string, string> = {};
         for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
-        return { versions, revision: revisionId };
+        // Where the version's rows sit in the log: a sync client knows which rows it reads are older than its change.
+        const seq = await store.fileActivityVersionSeq(attachment.projectId, id, revisionId);
+        return { versions, revision: revisionId, ...(seq !== undefined ? { seq } : {}) };
+      },
+      changedSince: async (id, inside, seq) => {
+        const attachment = await store.getResourceAttachment(id);
+        return !attachment || store.fileActivityChangedUnder(attachment.projectId, id, inside, seq);
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -14920,9 +14926,12 @@ export class Gateway {
     if (op === 'mkdir' || op === 'delete') {
       const where = named(raw.path);
       if (!where) return { error: `${op} needs a path`, status: 400 };
-      if (op === 'delete' && raw.expect !== undefined) {
-        if (typeof raw.expect !== 'string' || !raw.expect) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
-        return { op, path: where, expect: raw.expect };
+      if (op === 'delete' && (raw.expect !== undefined || raw.seen !== undefined)) {
+        if (raw.expect !== undefined && (typeof raw.expect !== 'string' || !raw.expect)) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
+        // A sync client's folder delete: the cursor of the log it read to (GET …/files/sync); nothing inside logged since.
+        const seen = raw.seen === undefined ? undefined : typeof raw.seen === 'string' ? parseFeedCursor(raw.seen) : undefined;
+        if (raw.seen !== undefined && !seen) return { error: 'A delete’s seen is a cursor from …/files/sync.', status: 400 };
+        return { op, path: where, ...(raw.expect !== undefined ? { expect: raw.expect as string } : {}), ...(seen ? { seen: seen.id ? seen.seq - 1 : seen.seq } : {}) }; // mid-version: all of it counts as unseen
       }
       return { op, path: where };
     }

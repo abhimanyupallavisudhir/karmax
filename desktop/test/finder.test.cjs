@@ -10,7 +10,7 @@ const { finderPlugin, loadNative } = require('../src/plugins/finder.cjs');
 const { plan, signedEntitlements } = require('../scripts/finder.cjs');
 
 function fakeNative({ available = { ok: true } } = {}) {
-  const state = { domains: new Map(), keychain: new Map(), signals: [], calls: [], dirty: new Set() };
+  const state = { domains: new Map(), keychain: new Map(), signals: [], calls: [], dirty: new Set(), stuck: new Set() };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finder-state-'));
   return {
     state, dir,
@@ -18,7 +18,12 @@ function fakeNative({ available = { ok: true } } = {}) {
     domains: async () => [...state.domains].map(([id, name]) => ({ id, name })),
     add: async (id, name) => { state.calls.push(['add', id, name]); state.domains.set(id, name); },
     // A domain holding an edit not yet uploaded: the system keeps it in a folder of its own (removeDomain's preserve mode).
-    remove: async (id) => { state.calls.push(['remove', id]); state.domains.delete(id); return state.dirty.has(id) ? `/Users/ana/Kept/${id}` : undefined; },
+    remove: async (id) => {
+      state.calls.push(['remove', id]);
+      if (state.stuck.has(id)) throw new Error('NSFileProviderErrorDomain -2001');
+      state.domains.delete(id);
+      return state.dirty.has(id) ? `/Users/ana/Kept/${id}` : undefined;
+    },
     removeAll: async () => { state.calls.push(['removeAll']); state.domains.clear(); return []; },
     signal: async (id) => { state.signals.push(id); },
     folder: async (id) => `/Users/ana/Library/CloudStorage/tavya-${id}`,
@@ -124,4 +129,23 @@ test('packaging: the extension goes in unsigned for pull requests, signed only w
   assert.match(entitlements, /<string>44ZRFP3FWD\.io\.tavya\.app\.finder<\/string>/);
   assert.match(entitlements, /<string>group\.io\.tavya\.sync<\/string>/);
   assert.match(entitlements, /com\.apple\.security\.app-sandbox/);
+});
+
+test('a removal macOS refuses changes nothing (the console says so); at sign-out the token still goes, the edits stay', async () => {
+  const { native, plugin, revoked } = setup();
+  await plugin.methods.add({ projectId: 'proj_1', name: 'A', token: 'tvp_a' });
+  const state = native.stateDirectory('proj_1');
+  fs.writeFileSync(path.join(state, 'state.sqlite'), 'ids');
+  native.state.stuck.add('proj_1');
+  // Removing one project: refused as a whole: still in Finder, still signed in, its state kept.
+  await assert.rejects(plugin.methods.remove({ projectId: 'proj_1' }), { code: 'failed' });
+  assert.equal(native.state.domains.has('proj_1'), true);
+  assert.equal(native.state.keychain.has('proj_1'), true);
+  assert.equal(fs.existsSync(path.join(state, 'state.sqlite')), true);
+  assert.deepEqual(revoked, []);
+  // Signing out: no token of it may stay usable, but the engine's state (and so edits Finder still holds) stays.
+  await plugin.methods.removeAll();
+  assert.deepEqual(revoked.map(([, token]) => token), ['tvp_a']);
+  assert.equal(native.state.keychain.has('proj_1'), false);
+  assert.equal(fs.existsSync(path.join(state, 'state.sqlite')), true);
 });

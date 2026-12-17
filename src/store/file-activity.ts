@@ -102,6 +102,31 @@ export async function activityFeed(db: SqlDatabase, projectId: string, cursor: F
   return { rows, next: head > cursor.seq || (head === cursor.seq && cursor.id !== undefined) ? { seq: head } : cursor, more: false };
 }
 
+/** The most rows {@link changedUnder} reads; past them, it answers "changed" (a sync client reads the log just before). */
+export const CHANGED_UNDER_SCAN = 10_000;
+
+/**
+ * Whether the log holds a change of `place` at or under `path` (inside the place; '' is all of it) after `seq`: a sync
+ * client deletes a folder only as it saw it, having read the log to `seq` (wiki planned/files-drive P4-2). A folder row
+ * above `path` counts too (its changes were folded into it); a move out of it does not (nothing it holds is lost).
+ * Reads only rows after `seq`, by the log's (projectId, seq) index, at most {@link CHANGED_UNDER_SCAN} of them: more
+ * than that answers true.
+ */
+export async function changedUnder(db: SqlDatabase, projectId: string, place: string, path: string, seq: number, scan = CHANGED_UNDER_SCAN): Promise<boolean> {
+  const rows = await db.prepare('SELECT place, path, kind, op FROM file_activity WHERE projectId = ? AND seq > ? ORDER BY seq, id LIMIT ?')
+    .all(projectId, seq, scan + 1) as Array<{ place: string; path: string; kind: string; op: string }>;
+  if (rows.length > scan) return true;
+  const within = (inner: string, outer: string) => outer === '' || inner === outer || inner.startsWith(`${outer}/`);
+  return rows.some((row) => row.place === place
+    && (within(row.path, path) || (row.kind === 'folder' && row.op !== 'delete' && within(path, row.path))));
+}
+
+/** Where a version's rows sit in the log (their seq), if it logged any. */
+export async function versionSeq(db: SqlDatabase, projectId: string, place: string, version: string): Promise<number | undefined> {
+  const row = await db.prepare('SELECT seq FROM file_activity_batches WHERE projectId = ? AND place = ? AND version = ?').get(projectId, place, version) as { seq: number } | undefined;
+  return row ? Number(row.seq) : undefined;
+}
+
 /** The newest batch at or below `final` (0: none yet). */
 export async function activityHead(db: SqlDatabase, final: number): Promise<number> {
   const row = await db.prepare('SELECT MAX(seq) AS seq FROM file_activity_batches WHERE seq <= ?').get(final) as { seq: number | null } | undefined;

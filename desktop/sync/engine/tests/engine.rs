@@ -578,25 +578,107 @@ fn a_file_kept_as_data_on_its_own_shows_as_a_file() {
 
 #[test]
 fn saves_go_on_while_a_pull_lists_folders_again() {
-    // Listing a big folder again can take seconds; a save must not wait for it.
+    // Listing a big folder again can take seconds; a save must not wait for it, and the listing (read before the save)
+    // must not undo it here: neither write the file back to what the listing said nor take a new file for gone.
     let f = fixture();
     let a = f.open("site/data/raw/pages/a.txt");
+    let pages = f.at("site/data/raw/pages");
     f.open("site/data/raw");
     f.remote.expire_cursors();
     f.remote.slow_lists(std::time::Duration::from_millis(400));
+    let lists = f.remote.calls("list");
     std::thread::scope(|scope| {
         let pulling = scope.spawn(|| f.engine.pull().unwrap());
-        while f.remote.calls("list") == 0 || f.remote.calls("feed") < 2 { std::thread::yield_now(); }
-        let lists = f.remote.calls("list");
-        while f.remote.calls("list") == lists { std::thread::yield_now(); }
+        // The relist reads the top level, site/data/raw, then pages: the third listing has read pages when it is counted.
+        while f.remote.calls("list") < lists + 3 { std::thread::yield_now(); }
         let started = std::time::Instant::now();
         f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(f.file("during", b"saved during a relist")), ..Default::default() }, None, None).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(300), "the save waited {:?}", started.elapsed());
+        f.engine.create(&pages.id, "new.txt", ItemKind::File, Some(&f.file("new", b"made during a relist")), None, None).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(300), "the saves waited {:?}", started.elapsed());
         assert!(!pulling.is_finished(), "still listing");
         pulling.join().unwrap();
     });
     f.remote.slow_lists(std::time::Duration::ZERO);
     assert_eq!(f.remote.bytes("site/data/raw/pages/a.txt").unwrap(), b"saved during a relist");
+    // Here too: the version saved, and the new file, as tavya has them.
+    assert_eq!(f.at("site/data/raw/pages/a.txt").content_version, f.remote.version("site/data/raw/pages/a.txt").unwrap());
+    let new = f.engine.item_at("site/data/raw/pages/new.txt").unwrap().expect("not taken for gone");
+    assert_eq!(new.content_version, f.remote.version("site/data/raw/pages/new.txt").unwrap());
+    // And nothing undone reaches the OS on the next read of the log.
+    let anchor = f.engine.current_anchor().unwrap();
+    assert_eq!(f.engine.pull().unwrap().relisted, 0);
+    let changes = f.all_changes(&anchor);
+    assert!(changes.deleted.is_empty() && changes.updated.is_empty(), "{changes:?}");
+    assert_eq!(f.names(&pages.id), vec!["a.txt", "new.txt"]);
+}
+
+#[test]
+fn a_listing_read_before_a_move_or_delete_here_does_not_bring_it_back() {
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    let pages = f.at("site/data/raw/pages");
+    f.remote.put("site/data/raw/pages/b.txt", b"bee");
+    f.engine.pull().unwrap();
+    let b = f.at("site/data/raw/pages/b.txt");
+    f.remote.slow_lists(std::time::Duration::from_millis(300));
+    let lists = f.remote.calls("list");
+    std::thread::scope(|scope| {
+        // Finder lists pages again (its listing read before the changes below), while the person renames one file and deletes another.
+        let listing = scope.spawn(|| f.engine.enumerate(&pages.id, None).unwrap());
+        while f.remote.calls("list") == lists { std::thread::yield_now(); }
+        f.engine.modify(&a.id, None, &ItemChanges { name: Some("renamed.txt".into()), ..Default::default() }, None, None).unwrap();
+        f.engine.delete(&b.id, Some(&b.content_version), false).unwrap();
+        listing.join().unwrap();
+    });
+    f.remote.slow_lists(std::time::Duration::ZERO);
+    assert!(f.engine.item_at("site/data/raw/pages/a.txt").unwrap().is_none(), "the old name is not back");
+    assert!(f.engine.item_at("site/data/raw/pages/b.txt").unwrap().is_none(), "the deleted file is not back");
+    assert_eq!(f.at("site/data/raw/pages/renamed.txt").id, a.id);
+}
+
+#[test]
+fn a_folder_delete_is_refused_by_tavya_when_something_lands_inside_after_the_log_was_read() {
+    let f = fixture();
+    let pages = f.open("site/data/raw/pages");
+    // Someone adds a file between the engine's read of the log and its delete: tavya refuses (nothing goes to Trash unseen).
+    f.remote.put_before_next_commit("site/data/raw/pages/late.txt", b"late");
+    assert!(matches!(f.engine.delete(&pages.id, None, true).unwrap_err(), SyncError::DeletionRejected { .. }));
+    assert!(f.remote.exists("site/data/raw/pages/late.txt") && f.remote.exists("site/data/raw/pages/a.txt"));
+    // The OS is told to read what changed, so it brings the folder back with the new file.
+    let anchor = f.engine.current_anchor().unwrap();
+    assert!(f.engine.pull().unwrap().changed);
+    let changes = f.all_changes(&anchor);
+    assert!(changes.updated.iter().any(|item| item.path == "site/data/raw/pages/late.txt"), "{changes:?}");
+    // Changes elsewhere don't hold it back.
+    f.remote.put_before_next_commit("notes.txt", b"elsewhere");
+    f.engine.delete(&pages.id, None, true).unwrap();
+    assert!(!f.remote.exists("site/data/raw/pages"));
+}
+
+#[test]
+fn a_refused_folder_delete_has_the_os_read_what_it_had_not_shown() {
+    let f = fixture();
+    let pages = f.open("site/data/raw/pages");
+    assert!(!f.engine.pull().unwrap().changed);
+    f.remote.put("site/data/raw/pages/added.txt", b"added since");
+    // The delete reads the log itself (and finds the new file): refused. Nothing new is left to read, yet the next pull
+    // says "changed", so the OS layer signals and Finder brings the folder back with the file (even with the app closed).
+    assert!(matches!(f.engine.delete(&pages.id, None, true).unwrap_err(), SyncError::DeletionRejected { .. }));
+    assert!(f.engine.pull().unwrap().changed);
+    assert!(!f.engine.pull().unwrap().changed, "said once");
+}
+
+#[test]
+fn someones_newer_change_is_applied_even_before_ours_is_read_back() {
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    // Our save, whose rows this client is not (yet) shown; someone's save after it, in the log after ours.
+    f.remote.hide_next_commit_rows();
+    f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(f.file("ours", b"ours")), ..Default::default() }, None, None).unwrap();
+    let theirs = f.remote.put("site/data/raw/pages/a.txt", b"theirs, later");
+    f.engine.pull().unwrap();
+    // Theirs is newer than ours (the log says where each sits): here it is theirs, not ours kept until a relist.
+    assert_eq!(f.at("site/data/raw/pages/a.txt").content_version, theirs);
 }
 
 #[test]

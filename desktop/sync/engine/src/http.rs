@@ -173,7 +173,7 @@ impl Remote for Http {
             changes: body["changes"].as_array().map(|list| list.iter().map(|c| Change {
                 place: text(&c["place"]), path: text(&c["path"]), op: text(&c["op"]), from_path: c["fromPath"].as_str().map(str::to_string),
                 kind: text(&c["kind"]), version: text(&c["version"]), content_id: c["contentId"].as_str().map(str::to_string),
-                size: c["size"].as_u64(), at: c["at"].as_i64().unwrap_or(0),
+                size: c["size"].as_u64(), at: c["at"].as_i64().unwrap_or(0), seq: c["seq"].as_u64(),
             }).collect()).unwrap_or_default(),
         })
     }
@@ -217,15 +217,21 @@ impl Remote for Http {
                 json!({ "op": "write", "path": path, "upload": staged.id, "expect": expect })
             }
             Op::Mkdir { path } => json!({ "op": "mkdir", "path": path }),
-            Op::Delete { path, expect: Some(expect) } => json!({ "op": "delete", "path": path, "expect": expect }),
-            Op::Delete { path, expect: None } => json!({ "op": "delete", "path": path }),
+            Op::Delete { path, expect, seen } => {
+                let mut change = json!({ "op": "delete", "path": path });
+                if let Some(expect) = expect { change["expect"] = json!(expect); }
+                if let Some(seen) = seen { change["seen"] = json!(seen); }
+                change
+            }
             Op::Move { from, to } => json!({ "op": "move", "from": from, "to": to }),
         };
         let body = self.changes(json!([change]))?;
         let version = match &op { Op::Write { path, .. } => body["versions"][path.as_str()].as_str().map(str::to_string), _ => None };
         let revisions = body["revisions"].as_object().map(|places| places.iter()
             .filter_map(|(place, revision)| revision.as_str().map(|r| (place.clone(), r.to_string()))).collect()).unwrap_or_default();
-        Ok(Committed { version, revisions })
+        let seqs = body["seqs"].as_object().map(|places| places.iter()
+            .filter_map(|(place, seq)| seq.as_u64().map(|n| (place.clone(), n))).collect()).unwrap_or_default();
+        Ok(Committed { version, revisions, seqs })
     }
 }
 
