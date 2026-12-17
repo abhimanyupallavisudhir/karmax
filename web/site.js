@@ -295,8 +295,7 @@
       ['auto-top-up', 'Auto top-up', 'Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set.', 'compute top-up'],
     ]],
     ['Where to look', [
-      ['for-me', 'For me', 'Tasks waiting on you: questions, reviews, approvals, assignments, mentions and steps. The bell shows them in every organization; every count is this one.', 'for:me, bell, Inbox (its former name), /api/inbox'],
-      ['drafts', 'Drafts', 'Tasks you saved and haven’t run yet.', 'is:my-draft'],
+      ['for-me', 'For me', 'What waits on you: questions, reviews, approvals, assignments, mentions and steps, then your drafts. The bell shows every organization; counts skip drafts.', 'for:me, drafts, is:my-draft, bell, Inbox (its former name), /api/inbox'],
       ['todo', 'Status card', 'A task’s summary of what you need to know now: what needs you, answers to your questions, notes, and the agent’s work.', 'to-do list, update_status, tavya task status'],
       ['parameters', 'Parameters', 'A task’s settings: its agents, computer, authorization, triggers and budget. Some stay editable while it runs.'],
       ['priority', 'Priority', 'Which task gets model quota first when logins are busy; quota is kept back for higher priorities. Skip the queue runs a held task now.', 'priority:>=2, run-now (API)'],

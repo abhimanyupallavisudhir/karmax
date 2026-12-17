@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Worker } from '@temporalio/worker';
 import { startStubTaskWorker, historyChain } from './helpers/stub-task-worker.js';
 import { LANDING_HOLD_UNDECIDED } from '../src/workflows/software-dev.js';
+import { GitHubUnreachableError } from '../src/integrations/github-merge-rights.js';
 
 /**
  * #1230 (2026-12-04): three tasks the CEO created (#1202, #1210, #1214) were
@@ -244,4 +245,30 @@ describe('landing holds go to the agent the task answers to (real Temporal, stub
       await owner.terminate().catch(() => undefined);
     }
   }, 90_000);
+
+  // #1006: a permission check GitHub did not answer is retried; once the retry
+  // budget is spent, the person asked hears that GitHub could not be reached,
+  // never that someone cannot merge.
+  it('says GitHub could not be reached when permission checks fail past the retry budget', async () => {
+    const unreachable = { status: 'retryable-error',
+      detail: new GitHubUnreachableError('acme/app', 'GitHub API 502: Bad Gateway').message };
+    reset([unreachable]);
+    const id = 'hold-permission-unreachable';
+    const handle = await start(id, { githubPollMs: 1, confirm: { layers: [{ kind: 'human', audience: ['@creator'] }] } });
+    try {
+      await expect.poll(() => peopleAsked(id).length, { timeout: 75_000, interval: 250 }).toBeGreaterThan(0);
+      expect(landings).toBe(16);
+      const { detail } = peopleAsked(id)[0].waitingFor;
+      expect(detail).toBe('GitHub could not be reached to check merge access for acme/app (GitHub API 502: Bad Gateway).'
+        + ' GitHub failed 16 consecutive times; retry after fixing the connection, or send a follow-up to return this task to Do.');
+      expect(detail).not.toMatch(/cannot merge|merge access must confirm/i);
+      // A person's Confirm lands it once GitHub answers again.
+      script = [{ status: 'merged' }];
+      await handle.signal('confirm');
+      expect((await handle.result()).stage).toBe('done');
+      await replays(id);
+    } finally {
+      await handle.terminate().catch(() => undefined);
+    }
+  }, 120_000);
 });

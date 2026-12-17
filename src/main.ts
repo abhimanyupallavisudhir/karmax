@@ -304,6 +304,13 @@ async function main() {
     const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
     if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
+  // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
+  try {
+    const sponsors = await (await import('./platform/automation-sponsor.js')).sponsorAutomations(store);
+    if (sponsors.backfilled.length || sponsors.responsored.length || sponsors.unsponsored.length || sponsors.failures.length)
+      console.log(`  • Automation sponsors: ${sponsors.backfilled.length} series given one, ${sponsors.responsored.length} whose sponsor left given another${sponsors.unsponsored.length ? `, ${sponsors.unsponsored.length} with nobody to sponsor them` : ''}${sponsors.failures.length ? `; ${sponsors.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Automation sponsors failed (retried at the next boot): ${(error as Error).message}`); }
   // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
   // and open decide tasks, untouched, take the new word (once).
   try {
@@ -803,11 +810,17 @@ async function main() {
   const coordinatorRevival = new AsyncInterval(() => api.reviveFailedCoordinators().then(() => undefined), 5 * 60_000);
   coordinatorRevival.unref();
   startupJobs.push(() => coordinatorRevival.run());
-  // Every organization has a CEO project, and every project a CEO (src/platform/ceo.ts);
-  // those made before that get theirs here.
+  // Every organization has a CEO project and its CEO there (src/platform/ceo.ts);
+  // those made before that get theirs here. Projects' CEOs come from the Task store.
   startupJobs.push(async () => {
-    const { ensureEveryCeo, refreshCoordinatorPrompts } = await import('./platform/ceo.js');
+    const { ensureEveryCeo, refreshCoordinatorPrompts, removeUntouchedProjectCeoDrafts, CEO_DRAFTS_REMOVED_KEY } = await import('./platform/ceo.js');
     await ensureEveryCeo({ api, store, tokens });
+    // The CEO drafts projects used to get, nobody touched: counted, and removed once allowed (wiki features/coordinator § CEOs).
+    if (!(await store.kvGet(CEO_DRAFTS_REMOVED_KEY))) {
+      const report = await removeUntouchedProjectCeoDrafts(store);
+      if (report.removed.length || report.kept.length)
+        console.log(`[karmax] project CEO drafts: ${report.removed.length} untouched ${report.applied ? 'removed' : 'to remove (not allowed yet)'}, ${report.kept.length} kept`);
+    }
     // Role prompts nobody edited take the current role text (wiki features/coordinator § Role prompt).
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });

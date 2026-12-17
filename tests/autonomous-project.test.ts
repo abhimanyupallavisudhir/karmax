@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { untouchedCeoDraft } from '../src/platform/ceo.js';
+import { projectCeo } from '../src/platform/ceo.js';
 import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,7 +62,7 @@ async function agentToken(f: Awaited<ReturnType<typeof fixture>>, taskId: string
 const stored = (params: Record<string, unknown>) => params._authorization as { principal?: string; level?: string; scope?: string; projectIds?: string[]; capabilities?: string[] };
 
 describe('autonomous project', () => {
-  it('sets up an Authorizer with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget and a co-ordinator draft', async () => {
+  it('sets up an Authorizer with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget, and installs its CEO as a co-ordinator draft', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     expect(autonomy).toMatchObject({ scope: 'project', wikiPage: { scope: 'project', path: AUTONOMY_WIKI_PATH } });
@@ -89,9 +89,11 @@ describe('autonomous project', () => {
     expect(autonomy.budget).toEqual({ scope: 'project', amount: 5000, currency: 'usd' });
     expect(await f.store.getSettings(f.project.id, 'payments')).toEqual({ budget: 5000, currency: 'usd' });
 
-    // The co-ordinator: a permanent co-ordinator draft holding the same authority, and that budget.
+    // The co-ordinator: the project's CEO, which it had none of (#1520), installed as the caller's
+    // draft (they describe the goal, then run it): a permanent co-ordinator holding the same authority, and that budget.
     const coordinator = (await f.store.getTask(autonomy.coordinatorTaskId))!;
     expect(coordinator.title).toBe('Project CEO');
+    expect((await projectCeo(f.store, f.project.id))!.id).toBe(coordinator.id);
     expect(coordinator.params).toMatchObject({ draft: true, coordinator: { wakeHours: 24 }, multiPr: true,
       paymentPolicy: { budget: 5000, currency: 'usd' } });
     expect(coordinator.params['agent:do']).toBeUndefined();
@@ -261,10 +263,10 @@ describe('autonomous project', () => {
     f.api.saveWikiPageResolved = async () => { throw new Error('wiki offline'); };
     await f.store.setSettings(f.project.id, '__common__', { otherAttempts: 'keep' });
     await expect(f.api.makeAutonomous(f.owner, f.project.id)).rejects.toThrow('wiki offline');
-    // Only the project's own CEO is left, as untouched as it was: no Authorizer, and no CEO with its authority.
+    // Nothing is left: no Authorizer, and no CEO (it had none).
     const left = (await f.store.listTasks(f.project.id)).filter((task) => task.params.avatar || task.params.coordinator);
-    expect(left).toHaveLength(1);
-    expect(await untouchedCeoDraft(f.store, left[0]!)).toBe(true);
+    expect(left).toEqual([]);
+    expect(await projectCeo(f.store, f.project.id)).toBeUndefined();
     expect(await f.store.getSettings(f.project.id, '__common__')).toEqual({ otherAttempts: 'keep' });
     f.api.saveWikiPageResolved = original;
     expect((await f.api.makeAutonomous(f.owner, f.project.id)).scope).toBe('project');

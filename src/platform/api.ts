@@ -72,7 +72,7 @@ import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
-import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
+import { CEO_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
 import { newId } from '../util/id.js';
@@ -181,7 +181,7 @@ import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords
 import { DECIDER_RULES, requestDecider, routeWhy, type RequestDecider } from './request-decider.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
-import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
+import { CEO_PRINCIPAL, ensureCeo, projectCeo, retiredCeoKey, startCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
@@ -303,7 +303,6 @@ function withoutCoordinatorCancel(actions: TaskView['actions'], task?: Pick<Task
   return task && coordinatorSetting(task.params) ? actions.filter((action) => action.name !== 'cancel' && action.name !== 'finish') : [...actions];
 }
 /** A CEO a person retired, with its project: Restore makes it the CEO again. */
-const retiredCeoKey = (taskId: string) => `ceo:retired:${taskId}`;
 // Human-facing stage names. `do` is the replay-stable internal key; a person
 // reads it as "Working" (the console's stageLabel says the same).
 const stageName = (stage: string) => stage === 'human'
@@ -1798,9 +1797,11 @@ export class KarmaxApi {
     let source = sourceId ? await this.deps.store.taskMetadataAsync(sourceId) : undefined;
     if (source && source.projectId !== task.projectId)
       source = await this.requireAsPerson(token, 'get_task', { projectId: source.projectId, taskId: source.id }).then(() => source, () => undefined);
+    const sponsoredBy = await this.deps.store.taskSponsoredBy(task);
     return {
       ...(createdBy ? { createdBy } : {}),
       ...(createdVia ? { via: createdVia } : {}),
+      ...(sponsoredBy ? { sponsoredBy } : {}),
       ...(source ? { task: { id: source.id, projectId: source.projectId, ...(source.num != null ? { num: source.num } : {}), title: source.title } } : {}),
     };
   }
@@ -2539,8 +2540,6 @@ export class KarmaxApi {
       draft?: boolean;
       /** Job-shaped permission profile for every agent spawned by this workflow. */
       authorizationProfile?: string;
-      /** Who the task is for, when it is made on their behalf (a follow-up trigger's fork keeps its source's). */
-      createdBy?: PrincipalRef;
       /** Canonical level plus its project-list / organization / global scope. */
       authorization?: AuthorizationSelection;
       /** Act with the creator's own level and scope (their membership), not the
@@ -2597,6 +2596,10 @@ export class KarmaxApi {
     /** Platform-internal: the role an Authorizer called in from a route plays
      * (callAvatar). Never taken from a request. */
     internal: { avatarRole?: AvatarRole; person?: string;
+      /** Who the task is for when the platform makes it on their behalf: an automation's
+       * sponsor, a CEO draft's person, a trigger's continuation of its source. Its pull
+       * requests merge as them, so it is never taken from a request. */
+      createdBy?: PrincipalRef;
       /** A copy's source (continueTask): its max price and who set it, kept by the copy. */
       maxPriceFrom?: { price?: number; setter?: MaxPriceSetter } } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
@@ -2767,7 +2770,7 @@ export class KarmaxApi {
     // A task an agent creates is reviewed by that agent — itself while it
     // works, a fork of it after (ConfirmLayer.live) — unless it names its own
     // Review route: the project's Task defaults are written for people's tasks.
-    if (!args.createdBy && !Object.hasOwn(taskOverrides, 'confirm') && manifest.params.some((field) => field.name === 'confirm')) {
+    if (!internal.createdBy && !Object.hasOwn(taskOverrides, 'confirm') && manifest.params.some((field) => field.name === 'confirm')) {
       const review = await this.creatorReview(caller);
       // In another project too (an organization's CEO making a task in one of
       // its projects): its Reviewer is given that project (`withForkReach`),
@@ -2817,7 +2820,7 @@ export class KarmaxApi {
     const { title } = naming;
     if (naming.triggers) taskOverrides.triggers = naming.triggers as unknown as ValueMap[string];
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
-    const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
+    const createdBy = internal.createdBy ?? (await this.taskCreator(caller, project.id));
     const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
     const calledFor = this.calledFor(principal, (await this.humanBehind(caller)));
     const createdVia = await this.creationCredential(caller);
@@ -2948,9 +2951,9 @@ export class KarmaxApi {
           ...(wikiRepository ? [`${wikiRepository.owner}/${wikiRepository.name}`] : []),
         ])];
         const accountId = githubAccountId;
-        const creatorCanMerge = Boolean(accountId && slugs.length && (await Promise.all(slugs.map((slug) =>
-          this.deps.githubApp!.repositoryPermission(createdBy.userId, slug, accountId).catch(() => undefined))))
-          .every((permission) => permission?.canMerge));
+        // GitHub not answering throws (GitHubUnreachableError) and so warns of
+        // nothing: only GitHub's own no is worth a warning.
+        const creatorCanMerge = Boolean(accountId && (await canMergeAll(this.deps.githubApp, createdBy.userId, slugs, accountId)));
         if (!creatorCanMerge && slugs.length) {
           const confirmer = manifest.params.find((field) => field.type === 'confirmer');
           const layers = confirmer ? confirmLayersOf(resolved[confirmer.name] as any) : [];
@@ -2959,9 +2962,7 @@ export class KarmaxApi {
           for (const userId of routedUsers) {
             const reviewerAccount = (await this.deps.githubApp.activeUserAccountId(userId));
             if (!reviewerAccount) continue;
-            const permissions = await Promise.all(slugs.map((slug) =>
-              this.deps.githubApp!.repositoryPermission(userId, slug, reviewerAccount).catch(() => undefined)));
-            if (permissions.every((permission) => permission?.canMerge)) { routedEligible = true; break; }
+            if (await canMergeAll(this.deps.githubApp, userId, slugs, reviewerAccount)) { routedEligible = true; break; }
           }
           if (!routedEligible) {
             const warning = 'The task creator cannot merge every GitHub repository and no selected human Review step currently routes to a connected person who can. The task may proceed, but it will stop at Merge for an eligible human.';
@@ -5296,6 +5297,7 @@ export class KarmaxApi {
     const project = (await this.deps.store.getProject(projectId));
     if (!project) throw new NotFoundError(`no project ${projectId}`);
     const judge = (await projectJudge(this.deps.store, projectId));
+    const ceo = await projectCeo(this.deps.store, projectId);
     const tasks = (await this.deps.store.listTasks(projectId));
     const repositories = (await this.deps.store.listProjectRepositories(projectId));
     const has: Record<StoreNeed, boolean> = {
@@ -5310,6 +5312,8 @@ export class KarmaxApi {
         repeatable: storeTaskRepeatable({ task }),
         // The project's Authorizer is one per project: an autonomous project's from before the store too.
         installed: template.id === JUDGE_TEMPLATE_ID ? (judge ? [judge.task.id] : [])
+          // So is its CEO: the one it has, started or not, however it came.
+          : template.id === CEO_TEMPLATE_ID ? (ceo ? [ceo.id] : [])
           : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
@@ -5374,6 +5378,12 @@ export class KarmaxApi {
     // The project's Authorizer is one per project: installing it again opens it.
     const judge = templateId === JUDGE_TEMPLATE_ID ? (await projectJudge(this.deps.store, projectId)) : undefined;
     if (judge) return judge.task;
+    // So is its CEO: installing starts it (or the one it has), and a second install opens it.
+    if (templateId === CEO_TEMPLATE_ID) {
+      const userId = (await this.deps.tokens.verify(token))?.humanSubject?.userId;
+      return startCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId,
+        { ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}), reason: 'Install the CEO' });
+    }
     const task = this.storeTaskIn(template, project);
     const { params, ...rest } = overrides;
     // The authority its agent needs, in this project (or organization); a caller
@@ -7463,32 +7473,34 @@ export class KarmaxApi {
   }
 
   /** Retire a permanent co-ordinator: cancel it, exactly as Cancel would (its
-   * sub-tasks and open pull requests with it). A project's CEO is replaced
-   * at once by a new CEO draft, as boot would replace it, so the project
-   * shows a CEO to start (wiki features/coordinator § Retiring). */
+   * sub-tasks and open pull requests with it). A CEO retired is none from now
+   * (`retiredCeoKey`): a project is left without one, to install again from the
+   * Task store when someone wants one; the organization's CEO project gets a
+   * new CEO draft at once, as boot would give it (wiki features/coordinator § Retiring). */
   private async retireCoordinator(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskView> {
     const ceo = await this.isProjectCeo(task);
     await this.deliverSignal('signal_task', token, task.id, SIG.cancel);
     if (ceo) {
       (await this.deps.store.kvSet(retiredCeoKey(task.id), task.projectId));
       const userId = caller.humanSubject?.userId;
-      await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
-        { retired: task.id, ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) })
-        .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
+      if ((await this.deps.store.getProject(task.projectId))?.coordinator)
+        await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
+          userId ? { createdBy: { kind: 'user' as const, userId } } : {})
+          .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
     }
     return (await this.getTaskView(token, task.id, { live: true }))!;
   }
 
   /** A retired CEO restored (Restore Working) is its project's CEO again,
-   * while the draft that replaced it is still untouched: a retirement undone. */
+   * unless another CEO took its place and someone has started or written to it
+   * (an untouched draft the organization's got is a retirement undone). */
   private async reinstateRetiredCeo(task: TaskRecord): Promise<void> {
     const key = retiredCeoKey(task.id);
     if ((await this.deps.store.kvGet(key)) !== task.projectId) return;
     (await this.deps.store.kvDelete(key));
     const current = await this.deps.store.kvGet(CEO_KEY(task.projectId));
-    if (current?.startsWith('creating:')) return;
+    if (current === task.id || current?.startsWith('creating:')) return;
     const replacement = current ? await this.deps.store.getTask(current) : undefined;
-    // Someone has started, or written to, the CEO that replaced it: that one stays.
     const kept = replacement && replacement.lastView?.status !== 'cancelled' && !(await untouchedCeoDraft(this.deps.store, replacement));
     if (kept || !(await this.deps.store.kvCompareAndSet(CEO_KEY(task.projectId), current, task.id))) return;
     if (replacement?.params?.draft) (await this.deps.store.deleteTask(replacement.id));
@@ -11466,7 +11478,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const counts: Record<string, number> = {};
     // A CEO is in every For me list for good, so it would put a 1 by every
     // project for ever: the numbers count what came to wait on someone instead.
-    const counted = result.tasks.filter((task) => !isCeo(task, { ceos }));
+    // So are one's own drafts, which wait on nobody.
+    const onlyDraft = (id: string) => !!result.reasons?.[id]?.length && result.reasons[id]!.every((why) => why === 'draft');
+    const counted = result.tasks.filter((task) => !isCeo(task, { ceos }) && !onlyDraft(task.id));
     for (const task of counted) counts[task.projectId] = (counts[task.projectId] ?? 0) + 1;
     // The same counts by organization: the bell's For me number is their sum
     // over every organization, so it equals each one's sidebar total added up.
@@ -12426,9 +12440,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       credentialGrants: previous.credentialGrants,
       credentialPolicies: previous.credentialPolicies,
       permissionGrants: previous.permissionGrants,
-      ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}),
     }, undefined, { maxPriceFrom: { price: inheritedComputer(source.params)?.maxPriceMicrosPerHour,
-      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined } });
+      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
+      ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}) });
     if (holdsKeys) (await this.deps.store.moveKeyedRuns(taskId, continued.id));
     return continued;
   }

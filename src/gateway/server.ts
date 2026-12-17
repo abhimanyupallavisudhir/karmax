@@ -6,7 +6,7 @@ import { Readable as NodeReadable } from 'node:stream';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
@@ -53,7 +53,7 @@ import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
-import { PublicReads } from './public-read.js';
+import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
@@ -183,6 +183,7 @@ import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCook
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
+import { GitHubUnreachableError, githubRefused } from '../integrations/github-merge-rights.js';
 import { CHAT_CREDENTIALS } from '../integrations/chat-platforms.js';
 import { GITHUB_APP_PUBLIC_URL_KEY, GitHubInstallationNotAdministeredError,
   type GithubVaultPushEvent } from '../integrations/github-app.js';
@@ -1175,7 +1176,7 @@ export class Gateway {
       projectFiles: () => this.projectFiles(),
       hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId),
       clientAddress: (req) => this.clientAddress(req),
-      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download),
+      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download, false, PUBLIC_HEADERS),
       sendArtifact: (req, res, artifact, download) => this.serveSavedArtifact(req, res, artifact, { download }),
       sendBytes: (res, name, data) => {
         const type = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? (path.extname(name).toLowerCase() === '.svg' ? 'image/svg+xml' : 'application/octet-stream');
@@ -1227,7 +1228,7 @@ export class Gateway {
       const project = await store.getProject(scope.projectId);
       if (!project) throw new Error('project not found');
       const organization = await store.getOrganization(project.organizationId ?? 'org_personal');
-      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, organizationAllows: !!organization?.publicProjects,
+      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, publicData: !!project.publicData, organizationAllows: !!organization?.publicProjects,
         effective: await this.publicView().readable({ projectId: project.id }), canManage: !project.coordinator && await projectPut(project.id) };
     }
     const organization = await store.getOrganization(scope.organizationId);
@@ -1236,6 +1237,7 @@ export class Gateway {
     return { organizationId: organization.id, publicProjects: !!organization.publicProjects, publicWiki: !!organization.publicWiki,
       canManage: await may('PUT', `/api/organizations/${encodeURIComponent(organization.id)}/public-access`),
       projects: await Promise.all(projects.map(async (project) => ({ id: project.id, name: project.name, publicReadOnly: !!project.publicReadOnly,
+        publicData: !!project.publicData,
         effective: !!(organization.publicProjects && project.publicReadOnly), canManage: await projectPut(project.id) }))) };
   }
 
@@ -3450,9 +3452,11 @@ export class Gateway {
               await store.setOrganizationPublicAccess(id, { ...(change.publicProjects !== undefined ? { publicProjects: change.publicProjects } : {}),
                 ...(change.publicWiki !== undefined ? { publicWiki: change.publicWiki } : {}) });
             } else {
-              const value = flag('publicReadOnly');
-              if (value === null || value === undefined) return this.json(res, 400, { error: 'publicReadOnly is true or false' });
-              await store.setProjectPublicReadOnly(id, value);
+              const change = { publicReadOnly: flag('publicReadOnly'), publicData: flag('publicData') };
+              if (change.publicReadOnly === null || change.publicData === null || (change.publicReadOnly === undefined && change.publicData === undefined))
+                return this.json(res, 400, { error: 'publicReadOnly and publicData are true or false' });
+              if (change.publicReadOnly !== undefined) await store.setProjectPublicReadOnly(id, change.publicReadOnly);
+              if (change.publicData !== undefined) await store.setProjectPublicData(id, change.publicData);
             }
           }
           return this.json(res, 200, await this.publicAccess(organization ? { organizationId: id } : { projectId: id }, this.routeFlags(req, authRecord)));
@@ -5293,8 +5297,7 @@ export class Gateway {
             if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-          await this.installDefaultTasks(project);
-          await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+          await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
@@ -5966,8 +5969,7 @@ export class Gateway {
           if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-        await this.installDefaultTasks(project);
-        await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+        await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
@@ -7257,7 +7259,11 @@ export class Gateway {
           if (!accountId) continue;
           const permissions = await Promise.all(repositories.map(async (slug) => {
             try { return await this.deps.githubApp!.repositoryPermission(userId, slug, accountId); }
-            catch (error) { errors[userId] = error instanceof Error ? error.message : String(error); return undefined; }
+            catch (error) {
+              // Only GitHub's own no leaves someone out; not reaching it is a 503.
+              if (!githubRefused(error)) throw GitHubUnreachableError.from(error, slug);
+              errors[userId] = error instanceof Error ? error.message : String(error); return undefined;
+            }
           }));
           if (permissions.every((permission) => permission?.canMerge)) eligibleUserIds.push(userId);
         }
@@ -7343,6 +7349,9 @@ export class Gateway {
           return this.json(res, 200, listed);
         }
         if (method === 'POST') {
+          // Who a task is for is whoever creates it: its pull requests merge as
+          // them, so no request names someone else (createTask takes it only as
+          // a platform-internal argument).
           const b = await this.body(req);
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
@@ -12131,41 +12140,23 @@ export class Gateway {
    * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
-    images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
+    images?: ImageRef[], files?: FileRef[]): Promise<StartedCeo | undefined> {
     const { api, store, tokens } = this.deps;
     const userId = caller.humanSubject?.userId;
-    const ceo = await ensureCeo({ api, store, tokens }, projectId, userId ? { createdBy: { kind: 'user', userId } } : {});
-    if (!ceo.params?.draft) {
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    const existing = await projectCeo(store, projectId);
+    if (existing && !existing.params?.draft) {
       // Telling a CEO what to do is acting with its authority: only someone who holds all of it may.
-      const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
+      const held = (existing.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
+      try { await api.followUpAsSender(token, existing.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
-      return (await store.getTask(ceo.id)) ?? ceo;
+      return (await store.getTask(existing.id)) ?? existing;
     }
-    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
-    if (!String(ceo.params?.prompt ?? '').trim()) {
-      // A draft from before the role was its prompt: it starts with its role.
-      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
-      try {
-        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
-          { keepArmed: false, allowAttenuation: true });
-      } finally { await tokens.revoke(writer); }
-    }
-    try {
-      const started = await api.queueTask(token, ceo.id);
-      await api.keepMessageFor(token, ceo.id, ask);
-      return (await store.getTask(ceo.id)) ?? started;
-    } catch (error) {
-      if (!(error instanceof AuthorizationGrantError)) throw error;
-      const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
-        authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
-        audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
-      await api.keepMessageFor(token, ceo.id, ask);
-      return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
-    }
+    return startCeo({ api, store, tokens }, token, projectId, { message: ask,
+      ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}),
+      reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
   }
 
   /** Agents' replies (a turn's output) in one organization from now on, so a
@@ -12196,8 +12187,9 @@ export class Gateway {
     };
   }
 
-  /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
-   * project. Best effort: the project stands without it, and boot makes it. */
+  /** The organization's CEO draft in its CEO project (src/platform/ceo.ts), for
+   * the person who made the organization. Best effort: the organization stands
+   * without it, and boot makes it. Other projects get theirs from the Task store. */
   private async giveCeo(projectId: string, userId?: string): Promise<void> {
     try { await ensureCeo({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens }, projectId,
       userId ? { createdBy: { kind: 'user', userId } } : {}); }
@@ -12212,11 +12204,12 @@ export class Gateway {
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async installDefaultTasks(project: import('../domain/types.js').Project): Promise<void> {
+  /** `causedBy`: the person whose action installs them (who made the project), their sponsor. */
+  async installDefaultTasks(project: import('../domain/types.js').Project, causedBy?: string): Promise<void> {
     // Repositories tavya hosts run no GitHub workflows to repair. Moved to
     // GitHub, the project gets it with its first failure (recordFailures).
     if (landsByPushOnTavya(project.config.repos)) return;
-    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal'); }
+    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal', causedBy ? { causedBy } : {}); }
     catch (error) { console.warn(`[karmax] could not install the repair task in ${project.id}:`, error instanceof Error ? error.message : error); }
   }
 
@@ -14724,9 +14717,9 @@ export class Gateway {
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean,
-    publicLink = false): Promise<void> {
+    publicLink = false, headers: Record<string, string> = {}): Promise<void> {
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
-    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
+    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag, ...headers }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
     const wanted = req.headers['if-match'];
     if (typeof wanted === 'string' && wanted.trim() !== '*' && !wanted.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
@@ -14745,7 +14738,7 @@ export class Gateway {
     const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
     if (range === null) {
       file.stop(); file.done.catch(() => {});
-      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes' }).end();
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes', ...headers }).end();
       return;
     }
     const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
@@ -14756,7 +14749,7 @@ export class Gateway {
       const type = media ?? (head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8');
       res.writeHead(partial ? 206 : 200, { ...(publicLink ? publicLinkHeaders : artifactHeaders)(type, name, download), 'cache-control': 'private, no-cache',
         'accept-ranges': 'bytes', 'content-length': String(file.size ? end - start + 1 : 0),
-        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}) });
+        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}), ...headers });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
     };
     let offset = 0;

@@ -27,6 +27,7 @@ const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
+import { sponsoredBy } from '../domain/automation-sponsor.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
@@ -2077,6 +2078,8 @@ export class Store {
     if (!projectCols.some((c) => c.name === 'coordinator')) (await this.db.exec('ALTER TABLE projects ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0'));
     // Public read-only browsing (wiki features/public-projects): a project's own opt-in, effective only while its organization allows it.
     if (!projectCols.some((c) => c.name === 'publicReadOnly')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicReadOnly INTEGER NOT NULL DEFAULT 0'));
+    // Its data folders too ("Data too"): effective only while the project is public.
+    if (!projectCols.some((c) => c.name === 'publicData')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicData INTEGER NOT NULL DEFAULT 0'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_coordinator ON projects(organizationId) WHERE coordinator = 1'));
     if (!cols.some((c) => c.name === 'credentialSelections')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN credentialSelections TEXT'));
     if (!cols.some((c) => c.name === 'conversation')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversation TEXT'));
@@ -3457,6 +3460,17 @@ export class Store {
       // The co-ordinator project holds the organization's own work (Ask, metrics, people's attention).
       if (publicReadOnly && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
       (await this.db.prepare('UPDATE projects SET publicReadOnly=? WHERE id=?').run(publicReadOnly ? 1 : 0, id));
+      return (await this.getProject(id))!;
+    });
+  }
+
+  /** "Data too": a public project's data folders are public as well; nothing while the project itself is not public. */
+  async setProjectPublicData(id: string, publicData: boolean): Promise<Project> {
+    return this.db.transaction(async () => {
+      const project = await this.getProject(id);
+      if (!project) throw new Error('project not found');
+      if (publicData && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
+      (await this.db.prepare('UPDATE projects SET publicData=? WHERE id=?').run(publicData ? 1 : 0, id));
       return (await this.getProject(id))!;
     });
   }
@@ -5241,7 +5255,8 @@ export class Store {
     await this.db.prepare('UPDATE tasks SET credentialSelections = ? WHERE id = ?').run(JSON.stringify(selections), t.id);
     // A pull request of its task (SPEC §11.1) is part of it, not a numbered task.
     if (!input.intentId && !input.params.draft && !pullRequestOf(t)) t.num = (await this.allocateTaskNum(t.projectId, t.id));
-    if (t.createdBy?.kind === 'user') (await this.subscribeTask(t.id, t.createdBy));
+    // A task tavya made for its sponsor stays quiet for them: it reaches them only when it asks.
+    if (t.createdBy?.kind === 'user' && !(await this.taskSponsoredBy(t))) (await this.subscribeTask(t.id, t.createdBy));
     if (t.assignee) (await this.subscribeTask(t.id, t.assignee));
     if (!input.intentId) {
       (await this.db.prepare('INSERT INTO task_intents (id, principalAttemptId, confirmer, createdAt) VALUES (?, ?, ?, ?)')
@@ -5732,7 +5747,7 @@ export class Store {
   async listArmedTasks(): Promise<TaskRecord[]> {
     return ((await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
       executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId,
-      createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
+      createdBy, createdVia, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
       notes, lastView FROM tasks
       WHERE json_extract(params, '$.triggerState') = 'armed' ORDER BY createdAt`).all()) as any[])
       .map(rowToTask);
@@ -6228,6 +6243,22 @@ export class Store {
     else (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ?').run(title, manual ? 1 : 0, taskId));
   
     });
+  }
+
+  /** The installer that made `task` for its sponsor, its creator (src/domain/automation-sponsor.ts);
+   *  a run is its series'. Undefined for a task a person made. */
+  async taskSponsoredBy(task: Pick<TaskRecord, 'createdBy' | 'createdVia' | 'params'>): Promise<string | undefined> {
+    if (task.createdBy?.kind !== 'user') return undefined;
+    const runOf = typeof task.params?.runOf === 'string' ? task.params.runOf : undefined;
+    return sponsoredBy(task, runOf ? (await this.getTask(runOf)) : undefined);
+  }
+
+  /** Make `userId` the sponsor of an automation `createdVia` installed (wiki
+   *  features/events-and-automations § Who an automation is for). Not subscribed:
+   *  it reaches them only when it asks them something. */
+  async setTaskSponsor(taskId: string, userId: string, createdVia: TaskCreatedVia): Promise<void> {
+    (await this.db.prepare('UPDATE tasks SET createdBy = ?, createdVia = ? WHERE id = ?')
+      .run(JSON.stringify({ kind: 'user', userId }), JSON.stringify(createdVia), taskId));
   }
 
   /** Set the human notes on a task (cosmetic, UI-only; empty string clears them). */
@@ -14529,7 +14560,7 @@ function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unk
 function rowToProject(r: any): Project {
   return { id: r.id, organizationId: r.organizationId ?? 'org_personal', name: r.name, createdAt: r.createdAt, config: JSON.parse(r.config), order: r.ord ?? 0,
     ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}),
-    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}) };
+    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}), ...(Number(r.publicData) ? { publicData: true as const } : {}) };
 }
 
 /** The organization's wiki repository, in the key-value store. */

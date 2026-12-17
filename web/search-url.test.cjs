@@ -93,8 +93,6 @@ eval(extractFn('normalizeQuery'));
 eval(extractConst('ACTIVE_VIEW_QUERY'));
 eval(extractConst('ACTIVE_VIEW'));
 eval(extractConst('FOR_ME_VIEW'));
-eval(extractConst('DRAFTS_VIEW'));
-global.listScope = () => 'tasks';
 eval(extractConst('STORE_VIEW'));
 eval(extractConst('STORE_VIEW_QUERY'));
 eval(extractFn('isStoreQuery'));
@@ -186,16 +184,6 @@ eq(activeChips('-is:archived'), ['__active__'], '-is:archived lights “Active�
 eq(activeChips(''), [], 'an empty query (archived included) lights nothing');
 eq(activeChips('for:me -is:archived'), ['__for_me__'], 'the default query lights “For me”');
 ok(viewsBar().indexOf('__for_me__') < viewsBar().indexOf('__active__'), '“For me” comes first, then “Active”');
-// Drafts ask nothing, so they are not For me (#1495): their own chip sits beside it, with how many you have.
-ok(viewsBar().indexOf('__for_me__') < viewsBar().indexOf('builtin:drafts') && viewsBar().indexOf('builtin:drafts') < viewsBar().indexOf('__active__'),
-  '“Drafts” sits between “For me” and “Active”');
-eq(activeChips('is:my-draft -is:archived'), ['builtin:drafts'], 'its query lights it');
-ok(/data-view="builtin:drafts"[^>]*>Drafts</.test(viewsBar()), 'no count while none is known');
-S.draftCounts = { tasks: 3 };
-ok(/data-view="builtin:drafts"[^>]*>Drafts <span class="view-count">3<\/span></.test(viewsBar()), 'the count For me returned shows on the chip');
-S.draftCounts = { other: 5 };
-ok(!viewsBar().includes('view-count'), 'another list’s count is not this one’s');
-delete S.draftCounts;
 ok(/data-view="__active__"[^>]*title="-is:archived"[^>]*>Active</.test(viewsBar()), 'the chip is called “Active” and shows its query on hover');
 ok(!/>≡ All</.test(viewsBar()), 'there is no “All” chip');
 eq(activeChips('tag:bug priority:>=2'), ['V1'], 'a query narrowing a view keeps that view lit');

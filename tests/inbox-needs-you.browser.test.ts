@@ -4,8 +4,8 @@
 // never-started drafts — and his own 3 drafts, above his 4 real asks: 42 rows.
 // Its four critical notices (sign-ins, Cloudflare R2 at 95%) were counted by
 // the bell but shown nowhere. The Inbox now lists only what waits on the
-// person, notices included, most urgent first, then newest; drafts are the
-// Drafts chip's, with their count on it.
+// person, notices included, most urgent first, then newest. #1520 put his own
+// drafts back, after all of that (the owner missed them); never a CEO's.
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import path from 'node:path';
 import type { Browser } from 'playwright';
@@ -19,7 +19,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await g?.close(); await browser?.close(); });
 
-it('lists what needs the owner and nothing else: loudest first, notices among the tasks, drafts one chip away', async () => {
+it('lists what needs the owner, loudest first, notices among the tasks, then his own drafts: no CEO', async () => {
   const seed = await seedOwnerInbox(g);
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.95', viewport: { width: 1280, height: 900 } });
   const shots = process.env.KARMAX_SCREENSHOT_DIR;
@@ -28,7 +28,7 @@ it('lists what needs the owner and nothing else: loudest first, notices among th
     const rows = page.locator('#main .task-list .task-row');
     const listed = async () => await rows.evaluateAll((els) => els.map((el) => {
       const inbox = el.getAttribute('data-inbox');
-      return { kind: inbox ? 'notice' : 'task', id: inbox || el.getAttribute('data-id') || el.getAttribute('data-draft') || '',
+      return { kind: inbox ? 'notice' : el.getAttribute('data-draft') ? 'draft' : 'task', id: inbox || el.getAttribute('data-id') || el.getAttribute('data-draft') || '',
         label: el.querySelector('.task-state .status-label')?.textContent?.trim() || '',
         urgency: el.querySelector('.urgency-chip')?.className.replace('urgency-chip', '').trim() || 'normal' };
     }));
@@ -40,13 +40,14 @@ it('lists what needs the owner and nothing else: loudest first, notices among th
       await expect.poll(async () => (await listed()).length, { timeout: 15_000 }).toBe(seed.expected.length);
     });
     expect(await listed()).toEqual(seed.expected);
-    // No CEO the owner can merely reach, and none of his drafts.
+    // No CEO the owner can merely reach, nor one the platform made for him.
     const ids = (await listed()).map((row) => row.id);
-    for (const id of [...seed.ceos, ...seed.drafts]) expect(ids).not.toContain(id);
-    // The bell counts exactly the unread rows the page draws.
+    for (const id of seed.ceos) expect(ids).not.toContain(id);
+    // The bell counts exactly the unread rows the page draws: never a draft.
+    const asks = seed.expected.filter((row) => row.kind !== 'draft').length;
     const unread = await page.locator('#main .task-list .task-row.unread').count();
     await expect.poll(async () => Number(await page.locator('#bell-badge').innerText())).toBe(unread);
-    expect(unread).toBe(seed.expected.length);
+    expect(unread).toBe(asks);
     // The search box counts both kinds of row it lists.
     const notices = seed.expected.filter((row) => row.kind === 'notice').length;
     expect(await page.locator('#main .search-count').innerText()).toBe(`${seed.expected.length - notices} tasks · ${notices} notices`);
@@ -56,24 +57,18 @@ it('lists what needs the owner and nothing else: loudest first, notices among th
     expect(await page.locator(`#main [data-id="${seed.expected[4]!.id}"] .urgency-chip`).count()).toBe(0);
     if (shots) await page.screenshot({ path: path.join(shots, 'inbox-after.png') });
 
-    await step('Drafts sits beside For me with how many there are, and lists them', async () => {
-      const chip = page.locator('.view-chip[data-view="builtin:drafts"]');
-      expect((await chip.textContent())?.replace(/\s+/g, ' ').trim()).toBe('Drafts 3');
-      expect(await chip.getAttribute('title')).toBe('Tasks you saved and haven’t run yet.');
-      const chips = await page.locator('.views-bar .view-chip').evaluateAll((els) => els.map((el) => el.getAttribute('data-view')));
-      expect(chips.slice(0, 3)).toEqual(['__for_me__', 'builtin:drafts', '__active__']);
-      await chip.click();
-      await page.waitForURL(/\/inbox\?q=is:my-draft\+-is:archived$/);
-      await expect.poll(async () => (await rows.evaluateAll((els) => els.map((el) => el.getAttribute('data-draft')))).sort())
-        .toEqual([...seed.drafts].sort());
-      if (shots) await page.screenshot({ path: path.join(shots, 'inbox-drafts.png') });
-    });
+    // No Drafts chip: they are in For me. `is:my-draft` still lists only them.
+    const chips = await page.locator('.views-bar .view-chip').evaluateAll((els) => els.map((el) => el.getAttribute('data-view')));
+    expect(chips.slice(0, 2)).toEqual(['__for_me__', '__active__']);
+    expect(chips).not.toContain('builtin:drafts');
 
     await step('an organization\'s own list still leads with its CEO', async () => {
       await page.goto(`${g.url}/${seed.organization.slug}`);
       await page.locator('#main .task-row').first().waitFor();
       expect(await page.locator('#main .task-row').first().innerText()).toContain('CEO');
-      expect((await page.locator('.view-chip[data-view="builtin:drafts"]').textContent())?.replace(/\s+/g, ' ').trim()).toBe('Drafts 3');
+      // …and lists his drafts in it, after what asks him.
+      for (const id of seed.drafts) await page.locator(`#main .task-row[data-draft="${id}"]`).waitFor();
+      if (shots) await page.screenshot({ path: path.join(shots, 'org-home-for-me.png') });
     });
     expect(errors).toEqual([]);
   } finally { await context.close(); }

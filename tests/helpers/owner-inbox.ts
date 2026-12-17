@@ -8,14 +8,15 @@ import { CEO_KEY } from '../../src/domain/coordinator.js';
  * started. They hold three drafts of their own and a handful of real asks, and
  * the operator notices (sign-ins, service limits) carry the made-up task ids
  * production gives them. Before #1495 this Inbox listed 42 rows, 33 of them
- * drafts, and none of the notices.
+ * drafts, and none of the notices. Since #1520 his own drafts are back, after
+ * everything that asks him; the CEO drafts are still none of his.
  */
 export interface OwnerInbox {
   owner: { id: string; email: string };
   password: string;
   organization: { id: string; slug: string };
-  /** The rows the Inbox should list, most urgent first, then newest. */
-  expected: Array<{ kind: 'task' | 'notice'; id: string; label: string; urgency: string }>;
+  /** The rows the Inbox should list, most urgent first, then newest; then his drafts, newest first (#1520). */
+  expected: Array<{ kind: 'task' | 'notice' | 'draft'; id: string; label: string; urgency: string }>;
   drafts: string[];
   ceos: string[];
 }
@@ -41,7 +42,7 @@ export async function seedOwnerInbox(g: HostedGateway, options: { organizations?
   const ceos: string[] = [];
   const ceoOf = async (organizationId: string, ownerId: string, startedCeo: boolean) => {
     const { project } = await store.ensureOrganizationCoordinatorProject(organizationId);
-    const ceo = await task(project.id, 'CEO (Organization Co-ordinator)', { draft: !startedCeo, coordinator: { wakeHours: 24 },
+    const ceo = await task(project.id, 'CEO', { draft: !startedCeo, coordinator: { wakeHours: 24 },
       _authorization: { principal: 'system:ceo' } }, { kind: 'user', userId: ownerId });
     if (startedCeo) await view(ceo.id, ceo.title, 'do', 'waiting', { kind: 'timer' }, minutes(5 * 60));
     await store.kvSet(CEO_KEY(project.id), ceo.id);
@@ -110,6 +111,7 @@ export async function seedOwnerInbox(g: HostedGateway, options: { organizations?
       { kind: 'task', id: views.id, label: 'Needs you: review', urgency: 'normal' },
       { kind: 'task', id: promotion.id, label: 'Needs you: review', urgency: 'normal' },
       { kind: 'task', id: question.id, label: 'Needs you: an answer', urgency: 'normal' },
+      ...[...drafts].reverse().map((id) => ({ kind: 'draft' as const, id, label: 'Draft', urgency: 'normal' })),
     ],
   };
 }
