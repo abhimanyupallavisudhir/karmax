@@ -47,6 +47,8 @@ export type TaskCreatedVia =
 export interface TaskCreator {
   createdBy?: PrincipalRef;
   via?: TaskCreatedVia;
+  /** The installer that made it for `createdBy`, its sponsor (src/domain/automation-sponsor.ts). */
+  sponsoredBy?: string;
   task?: { id: string; projectId: string; num?: number; title: string };
 }
 

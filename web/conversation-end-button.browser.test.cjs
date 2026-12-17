@@ -4,9 +4,10 @@
 // scroll position does not move — pinned to the thread's bottom, so you keep
 // reading and scrolling while you write. Scrolled down to where the box belongs,
 // the two are one: the same box, its draft and caret as they were, nothing
-// jumping. Sent from there, you stay where you were. An empty pinned box goes
-// away on Esc or ✕; one being written stays. ↓ Latest is its own button: it
-// goes down to the end. Desktop (a shared conversation with its recipient
+// jumping. Sent from there, you stay where you were. While it is open, Reply
+// here is ✕ in the same place (task #1530): it closes the box, draft kept and
+// nothing moving, and f toggles the same way; an empty box also goes away on
+// Esc. ↓ Latest is its own button: it goes down to the end. Desktop (a shared conversation with its recipient
 // chip), a phone with its keyboard open, and a conversation with no box.
 // Run: node web/conversation-end-button.browser.test.cjs   (SCREENSHOT_DIR=<dir> also saves screenshots)
 const assert = require('node:assert/strict');
@@ -74,15 +75,13 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     const box = ta?.closest('.prompt-field');
     const t = thread.getBoundingClientRect();
     const vv = window.visualViewport ? window.visualViewport.height : innerHeight;
-    const unpin = thread.querySelector('.ck-unpin');
     return {
       scrollTop: thread.scrollTop, gap: thread.scrollHeight - thread.scrollTop - thread.clientHeight, threadHeight: thread.clientHeight,
       thread: { top: t.top, bottom: Math.min(t.bottom, vv) },
       pinned: thread.classList.contains('pinned'),
       boxes: document.querySelectorAll('.followup-input').length,
-      reply: { shown: shown(reply), label: reply?.getAttribute('aria-label'), title: reply?.title, rect: reply && rect(reply) },
+      reply: { shown: shown(reply), label: reply?.getAttribute('aria-label'), title: reply?.title, rect: reply && rect(reply), icon: reply?.innerHTML },
       latest: { shown: shown(latest), label: latest?.getAttribute('aria-label'), title: latest?.title, unread: !!latest?.classList.contains('unread'), rect: rect(latest) },
-      unpin: shown(unpin),
       box: box && rect(box), field: ta && rect(ta), focused: !!ta && document.activeElement === ta,
       value: ta?.value, caret: ta && [ta.selectionStart, ta.selectionEnd], inner: ta && ta.scrollHeight - ta.clientHeight,
       chip: thread.querySelector('.recipient-chip, .composer-recipient, [data-recipient-chip]')?.textContent?.trim() ?? null,
@@ -159,6 +158,7 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
 
     // Reply here: the box opens where the reader is; the thread does not move.
     const top = s.scrollTop;
+    const readBack = s;
     await clickAt(page, '.ck-reply');
     s = await state(page);
     assert.equal(s.scrollTop, top, `${scheme}: Reply here leaves the scroll position exactly where it is`);
@@ -171,9 +171,15 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     assert.equal(s.boxes, 1, 'one box, not a copy');
     assert.equal(s.chip, chip, 'with its recipient chip');
     assert.equal(s.foot, 'hidden', 'the actions under it stay out of sight');
-    assert.equal(s.reply.shown, false, 'Reply here gives way to the box');
-    assert.ok(s.latest.shown && s.latest.rect.bottom <= s.box.top, `↓ Latest stays, above the box (${s.latest.rect.bottom} ≤ ${s.box.top})`);
-    assert.ok(s.unpin, 'an empty pinned box offers ✕');
+    // Reply here is now ✕, where it was: the same button, only its icon and name change.
+    assert.ok(s.reply.shown, `${scheme}: the button stays while the box is open`);
+    assert.equal(s.reply.label, 'Close message box (f)');
+    assert.equal(s.reply.title, s.reply.label);
+    assert.notEqual(s.reply.icon, readBack.reply.icon, 'its icon is ✕');
+    assert.deepEqual(s.reply.rect, readBack.reply.rect, `${scheme}: in the same place, the same size`);
+    assert.ok(s.reply.rect.left >= s.box.right && s.latest.rect.left >= s.box.right, 'beside the box, covering none of it');
+    assert.ok(s.latest.shown, '↓ Latest stays');
+    assert.equal(await page.locator('.ck-unpin').count(), 0, 'one ✕, not a second on the box');
     await shot(page, `desktop-${scheme}-3-reply-here.png`);
 
     // Writing there keeps the reader where they are.
@@ -181,7 +187,7 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     s = await state(page);
     assert.equal(s.scrollTop, top, `${scheme}: typing does not scroll the thread`);
     assert.equal(s.value, DRAFT);
-    assert.equal(s.unpin, false, 'a box being written has no ✕');
+    assert.equal(s.reply.label, 'Close message box (f)', 'a box being written can be closed too');
     // …and reading on: the thread scrolls under the box, which stays put and keeps focus.
     const boxTop = s.box.top;
     await page.locator('#ck-thread .thread').hover();
@@ -197,6 +203,34 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     await page.keyboard.press('Escape');
     s = await state(page);
     assert.ok(s.pinned && !s.focused, `${scheme}: Esc with a draft keeps it pinned`);
+
+    // ✕ closes it, draft and all kept, and nothing moves; Reply here brings it back as it was.
+    const before = s.scrollTop;
+    await clickAt(page, '.ck-reply');
+    await page.waitForTimeout(250);
+    s = await state(page);
+    assert.ok(!s.pinned && !s.focused, `${scheme}: ✕ closes the box`);
+    assert.equal(s.scrollTop, before, `${scheme}: ✕ leaves the scroll position exactly where it is`);
+    assert.equal(s.value, DRAFT, `${scheme}: ✕ keeps the draft`);
+    assert.equal(s.chip, chip, 'and its recipient chip');
+    assert.ok(s.reply.shown && s.reply.label === 'Reply here (f)' && s.reply.icon === readBack.reply.icon, `${scheme}: Reply here again (${s.reply.label})`);
+    assert.deepEqual(s.reply.rect, readBack.reply.rect, 'in the same place');
+    await shot(page, `desktop-${scheme}-3-closed-with-draft.png`);
+    await clickAt(page, '.ck-reply');
+    s = await state(page);
+    assert.ok(s.pinned && s.focused && s.value === DRAFT && s.scrollTop === before, `${scheme}: Reply here reopens it with the draft`);
+    assert.deepEqual(s.caret, [4, 4], 'its caret where it was left');
+
+    // The keyboard toggles the same way: Esc leaves the box, f closes it, f opens it again.
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('f');
+    s = await state(page);
+    assert.ok(!s.pinned && s.value === DRAFT && s.scrollTop === before, `${scheme}: f closes the open box, draft kept`);
+    assert.equal(s.reply.label, 'Reply here (f)');
+    await page.keyboard.press('f');
+    s = await state(page);
+    assert.ok(s.pinned && s.focused && s.value === DRAFT && s.scrollTop === before, `${scheme}: f opens it again`);
+    assert.equal(s.reply.label, 'Close message box (f)');
     await clickAt(page, '.followup-input');
     await page.locator('.followup-input').evaluate((ta) => ta.setSelectionRange(4, 4));
 
@@ -243,7 +277,7 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     assert.ok(s.reply.shown, 'Reply here is back');
     assert.equal(page.url(), 'http://console.test/org/workspace/tasks/1', 'Esc did not also leave the page');
     await clickAt(page, '.ck-reply');
-    await clickAt(page, '.ck-unpin');
+    await clickAt(page, '.ck-reply');
     s = await state(page);
     assert.ok(!s.pinned && s.scrollTop === still, `${scheme}: ✕ closes it`);
 
@@ -310,11 +344,31 @@ const DRAFT = 'Half a thought about the hero\nwhile reading the pricing part';
     await page.keyboard.type('Reading on while I write');
     s = await state(page);
     assert.ok(Math.abs(s.scrollTop - top) < 2 && onScreen(s), `phone ${scheme}: typing keeps both where they are`);
+    assert.ok(s.reply.shown && s.reply.label.startsWith('Close message box'), `phone ${scheme}: Reply here is ✕ (${s.reply.label})`);
+    assert.equal(s.reply.rect.width, 44, 'the same size');
+    assert.ok(s.reply.rect.bottom <= s.box.top, `phone ${scheme}: above the box, covering none of it (${s.reply.rect.bottom} ≤ ${s.box.top})`);
     await shot(page, `phone-${scheme}-2-pinned.png`);
+    // ✕ closes it, draft kept, the thread where it was; Reply here brings it back.
+    const pinnedTop = s.scrollTop;
+    const x = await page.locator('.ck-reply').evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    await page.touchscreen.tap(x.x, x.y);
+    await page.evaluate(() => window.showKeyboard());
+    await page.waitForTimeout(300);
+    s = await state(page);
+    assert.ok(!s.pinned && s.value === 'Reading on while I write', `phone ${scheme}: ✕ closes the box, draft kept`);
+    assert.ok(Math.abs(s.scrollTop - pinnedTop) < 2, `phone ${scheme}: the thread did not move (${pinnedTop} → ${s.scrollTop})`);
+    assert.ok(s.reply.shown && s.reply.label.startsWith('Reply here'), `phone ${scheme}: Reply here again`);
+    await shot(page, `phone-${scheme}-3-closed.png`);
+    const again = await page.locator('.ck-reply').evaluate((el) => { const b = el.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; });
+    await page.touchscreen.tap(again.x, again.y);
+    await page.evaluate(() => window.showKeyboard(Math.round(innerHeight * 0.55)));
+    await page.waitForTimeout(300);
+    s = await state(page);
+    assert.ok(s.pinned && s.focused && s.value === 'Reading on while I write', `phone ${scheme}: open again with the draft`);
     await scrollHome(page);
     s = await state(page);
     assert.ok(!s.pinned && s.value === 'Reading on while I write' && s.focused && onScreen(s), `phone ${scheme}: home, one box, draft intact (${JSON.stringify(s)})`);
-    await shot(page, `phone-${scheme}-3-home.png`);
+    await shot(page, `phone-${scheme}-4-home.png`);
     assert.deepEqual(errors, []);
     await context.close();
   };
