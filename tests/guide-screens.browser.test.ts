@@ -210,8 +210,8 @@ const SCENES: Record<string, (page: Page) => Promise<void>> = {
     await cards.getByText('Team travel').waitFor();
     await cards.getByRole('button', { name: 'Approve' }).waitFor();
     // The pane cannot scroll a card edge to the top with the cards' end in view, so the window
-    // is as tall as the cards from Credential requests down: no row cut at either edge.
-    const above = await page.getByText('Credential requests').first().evaluate((label) => {
+    // is as tall as the cards from Vault requests down: no row cut at either edge.
+    const above = await page.getByText('Vault requests').first().evaluate((label) => {
       const card = label.closest('.card');
       let pane = card.parentElement;
       while (pane && pane.scrollHeight <= pane.clientHeight) pane = pane.parentElement;
@@ -221,7 +221,7 @@ const SCENES: Record<string, (page: Page) => Promise<void>> = {
       return card.getBoundingClientRect().top - (pane?.getBoundingClientRect().top ?? 0) - Math.max(0, Math.min(gap, 32)) / 2;
     });
     await page.setViewportSize({ width: 1280, height: Math.round(800 - above) });
-    await page.getByText('Credential requests').first().evaluate((label) => label.closest('.card')?.scrollIntoView({ block: 'start' }));
+    await page.getByText('Vault requests').first().evaluate((label) => label.closest('.card')?.scrollIntoView({ block: 'start' }));
   },
   // Files Git ignores: a project's secrets and data.
   'ignored-files': async (page) => {
