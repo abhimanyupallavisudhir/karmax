@@ -215,10 +215,12 @@ describe('with people', () => {
 
   it('stops at its expiry without anything running, and changes when its owner changes it', async () => {
     const f = await fixture();
-    const made = await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() + 1_500 });
+    // Far enough ahead that a loaded machine still reaches the server before it passes.
+    const expiresAt = Date.now() + 5_000;
+    const made = await f.share('site/docs', ['user:bob'], 'read', { expiresAt });
     expect(made.status).toBe(200);
     expect((await f.files(f.bob, 'site/docs')).status).toBe(200);
-    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiresAt - Date.now()) + 100));
     expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
     // A date already past is refused; no expiry at all is fine.
     expect((await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() - 1 })).status).toBe(400);
