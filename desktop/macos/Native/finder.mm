@@ -3,8 +3,9 @@
 // extension, so this runs inside the app's main process; and the domain's sign-in goes into the
 // keychain group the extension reads (the app group, data-protection keychain).
 //
-//   domains() → Promise<[{id, name}]>     add(id, name) → Promise     remove(id) → Promise
-//   removeAll() → Promise                  signal(id) → Promise        folder(id) → Promise<path>
+//   domains() → Promise<[{id, name}]>     add(id, name) → Promise     signal(id) → Promise    folder(id) → Promise<path>
+//   remove(id) → Promise<path|undefined>   removeAll() → Promise<[path]>
+//     (a removed domain's files not yet uploaded are kept, by the system, in the folder each path names)
 //   keychainSet(id, json) → true           keychainGet(id) → json|null keychainDelete(id) → true
 //   stateDirectory(id) → path|null         available() → {ok, reason?}
 //
@@ -53,6 +54,7 @@ struct Call {
   NSError *error = nil;
   NSArray<NSDictionary *> *domains = nil;
   NSString *path = nil;
+  NSArray<NSString *> *paths = nil;
 };
 
 static NSFileProviderDomain *Domain(const std::string &key, const std::string &name) {
@@ -70,6 +72,19 @@ static NSFileProviderDomain *Existing(const std::string &key) {
   }];
   dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
   return found;
+}
+
+/// Removes a domain, keeping what it holds that tavya doesn't have yet (edits not uploaded): the system moves those
+/// files to a folder it names, never deleting them. Returns that folder's path (nil when nothing needed keeping).
+static NSString *RemoveKeepingEdits(NSFileProviderDomain *domain, NSError **failure) {
+  __block NSString *kept = nil;
+  __block NSError *error = nil;
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  [NSFileProviderManager removeDomain:domain mode:NSFileProviderDomainRemovalModePreserveDirtyUserData
+                    completionHandler:^(NSURL *preserved, NSError *removing) { kept = preserved.path; error = removing; dispatch_semaphore_signal(done); }];
+  dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+  if (failure) *failure = error;
+  return kept;
 }
 
 static void Execute(napi_env, void *data) {
@@ -91,13 +106,25 @@ static void Execute(napi_env, void *data) {
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     } else if (call->op == "remove") {
       NSFileProviderDomain *domain = Existing(call->key);
-      if (domain) {
-        [NSFileProviderManager removeDomain:domain completionHandler:finish];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-      }
+      NSError *error = nil;
+      if (domain) call->path = RemoveKeepingEdits(domain, &error);
+      failure = error;
     } else if (call->op == "removeAll") {
-      [NSFileProviderManager removeAllDomainsWithCompletionHandler:finish];
+      // One by one (removeAllDomains has no mode that keeps edits).
+      __block NSArray<NSFileProviderDomain *> *all = @[];
+      [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *error) {
+        all = domains ?: @[];
+        finish(error);
+      }];
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+      NSMutableArray<NSString *> *kept = [NSMutableArray array];
+      for (NSFileProviderDomain *domain in all) {
+        NSError *error = nil;
+        NSString *path = RemoveKeepingEdits(domain, &error);
+        if (path) [kept addObject:path];
+        if (error && !failure) failure = error;
+      }
+      call->paths = kept;
     } else if (call->op == "signal" || call->op == "folder") {
       NSFileProviderDomain *domain = Existing(call->key);
       NSFileProviderManager *manager = domain ? [NSFileProviderManager managerForDomain:domain] : nil;
@@ -140,6 +167,12 @@ static void Complete(napi_env env, napi_status, void *data) {
       napi_set_named_property(env, entry, "name", String(env, domain[@"name"]));
       napi_set_element(env, list, at++, entry);
     }
+    napi_resolve_deferred(env, call->deferred, list);
+  } else if (call->paths) {
+    napi_value list;
+    napi_create_array_with_length(env, call->paths.count, &list);
+    uint32_t at = 0;
+    for (NSString *path in call->paths) napi_set_element(env, list, at++, String(env, path));
     napi_resolve_deferred(env, call->deferred, list);
   } else if (call->path) {
     napi_resolve_deferred(env, call->deferred, String(env, call->path));

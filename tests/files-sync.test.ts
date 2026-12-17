@@ -138,6 +138,24 @@ describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
     expect(stale.status).toBe(409);
   });
 
+  it('deletes a file only as the version a sync client saw (`expect`), into Trash', async () => {
+    const f = await fixture(store);
+    const seen = await f.version('site/data/raw/pages/a.txt');
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/pages/a.txt', text: 'changed elsewhere\n', expect: seen }] })).status).toBe(200);
+    // What the client saw is no longer the file: refused, nothing deleted.
+    const stale = await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/pages/a.txt', expect: seen }] });
+    expect(stale.status).toBe(409);
+    expect((await f.list('site/data/raw/pages/a.txt')).status).toBe(200);
+    // The version it has now: deleted.
+    const now = await f.version('site/data/raw/pages/a.txt');
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/pages/a.txt', expect: now }] })).status).toBe(200);
+    expect((await f.list('site/data/raw/pages/a.txt')).status).toBe(404);
+    // A folder has no version to name; a version that isn't a string is refused, not ignored.
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/pages', expect: 'x' }] })).status).toBe(409);
+    expect((await f.change({ via: 'sync', changes: [{ op: 'delete', path: 'site/data/raw/pages', expect: 42 }] })).status).toBe(400);
+    expect((await f.list('site/data/raw/pages')).status).toBe(200);
+  });
+
   it('reads the log forward from a cursor: Files paths, moves, the places and whether each may be written', async () => {
     const f = await fixture(store);
     const sync = async (query: string, token = f.maintainer) => {

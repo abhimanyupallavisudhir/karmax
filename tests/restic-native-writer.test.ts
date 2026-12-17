@@ -369,6 +369,9 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(await refused([{ op: 'write', path: 'gone.txt', source: fromBytes('x'), expect: 'some-version' }])).toEqual({ message: 'gone.txt was deleted since you opened it.', kind: 'conflict' });
     expect(await refused([{ op: 'delete', path: 'nothing/here' }])).toEqual({ message: 'Nothing at nothing', kind: 'missing' });
     expect(await refused([{ op: 'delete', path: 'nope.txt' }])).toEqual({ message: 'Nothing at nope.txt', kind: 'missing' });
+    // A sync client's delete names the version it saw: another one, or a folder, is refused under the lock.
+    expect(await refused([{ op: 'delete', path: 'b.txt', expect: 'not-its-version' }])).toEqual({ message: 'b.txt changed since you opened it.', kind: 'conflict' });
+    expect(await refused([{ op: 'delete', path: 'a', expect: 'not-its-version' }])).toEqual({ message: 'a changed since you opened it.', kind: 'conflict' });
     expect(await refused([{ op: 'move', from: 'a', to: 'a/inside' }])).toEqual({ message: 'A folder can’t go inside itself.', kind: 'conflict' });
     expect(await refused([{ op: 'copy', from: 'a', to: 'b.txt' }])).toEqual({ message: 'b.txt already exists.', kind: 'conflict' });
     expect(await refused([{ op: 'mkdir', path: '.git/hooks' }])).toEqual({ message: 'That path can’t be changed.', kind: 'refused' });
@@ -382,6 +385,7 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(Object.keys(listing(f.restore(two.snapshot!))).sort()).toEqual(['a/', 'a/file.txt', 'b.txt', 'second.txt']);
     // An editor's save with the version it opened is applied.
     const node = JSON.parse(f.restic(['cat', '--no-lock', 'tree', base.id])).nodes.find((entry: { name: string }) => entry.name === 'b.txt');
+    expect((await edit([{ op: 'delete', path: 'b.txt', expect: contentIdentity(node.content) }])).results[0]!.ok).toBe(true);
     expect((await edit([{ op: 'write', path: 'b.txt', source: fromBytes('b2\n'), expect: contentIdentity(node.content) }])).results[0]!.ok).toBe(true);
     // Nothing applied at all: no version.
     expect((await edit([{ op: 'delete', path: 'nope' }])).snapshot).toBeUndefined();

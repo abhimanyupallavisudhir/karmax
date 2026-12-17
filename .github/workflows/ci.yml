@@ -198,6 +198,24 @@ jobs:
             WEBDAV_INTEROP_REPORT="$RUNNER_TEMP/webdav-interop.json" npx vitest run tests/webdav-interop.test.ts
           cat "$RUNNER_TEMP/webdav-interop.json"
 
+      # The desktop sync engine (desktop/sync; wiki features/project-files § Desktop sync (macOS)) against this
+      # commit's server: Files' routes are its contract, so every change runs it, on one shard (elsewhere the file
+      # finds no engine and says it skipped). The runner has cargo; ~1 minute with the cache, ~3 cold.
+      - if: matrix.shard == 3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-ci-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-ci-
+      - name: The sync engine against this server
+        if: matrix.shard == 3
+        run: |
+          (cd desktop/sync && cargo build --locked --release -p tavya-sync-cli)
+          TAVYA_SYNC_CLI="$GITHUB_WORKSPACE/desktop/sync/target/release/tavya-sync" npx vitest run tests/files-sync-engine.test.ts
+
       # Authenticated pulls (node:22, node:22-slim in the Docker suites) avoid
       # Docker Hub's anonymous rate limit. Fork pull requests get no secrets,
       # so they skip this, and a failed login (Docker Hub's authenticated path

@@ -449,3 +449,176 @@ fn applies_ten_thousand_log_rows_quickly() {
     eprintln!("applied 10,000 log rows in {took:?}");
     assert!(took.as_secs() < 30, "{took:?}");
 }
+
+// ── review of 2026-12-17: answers lost, downloads cut short, re-imports, deletes of what wasn't seen ─────────────
+
+#[test]
+fn a_write_whose_answer_was_lost_is_adopted_on_the_next_try_not_copied() {
+    // The change was made but its answer never came: the OS tries again from the same version, tavya answers 409 (it
+    // holds our bytes now). Same contents: ours, no "(conflict, …)" copy.
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    let edit = f.file("lost", b"alpha, saved once");
+    f.remote.lose_next_reply();
+    let lost = f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(edit.clone()), ..Default::default() }, None, None).unwrap_err();
+    assert!(matches!(lost, SyncError::Offline { .. }), "{lost:?}");
+    let again = f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(edit), ..Default::default() }, None, None).unwrap();
+    assert!(again.conflict_copy.is_none(), "{:?}", again.conflict_copy);
+    assert_eq!(again.item.content_version, f.remote.version("site/data/raw/pages/a.txt").unwrap());
+    assert_eq!(f.remote.bytes("site/data/raw/pages/a.txt").unwrap(), b"alpha, saved once");
+    assert!(!f.remote.exists("site/data/raw/pages/a (conflict, Ana’s Mac).txt"));
+    // A new file the same way.
+    let pages = f.at("site/data/raw/pages");
+    let new = f.file("new", b"brand new");
+    f.remote.lose_next_reply();
+    assert!(f.engine.create(&pages.id, "new.txt", ItemKind::File, Some(&new), None, None).is_err());
+    let made = f.engine.create(&pages.id, "new.txt", ItemKind::File, Some(&new), None, None).unwrap();
+    assert_eq!(made.name, "new.txt");
+    assert!(!f.remote.exists("site/data/raw/pages/new (conflict, Ana’s Mac).txt"));
+    // A real conflict of the same size still keeps both.
+    let current = f.at("site/data/raw/pages/a.txt");
+    f.remote.put("site/data/raw/pages/a.txt", b"ALPHA, SAVED ONCE");
+    let raced = f.engine.modify(&a.id, Some(&current.content_version), &ItemChanges { contents: Some(f.file("same-size-2", b"alpha, saved ONCE")), ..Default::default() }, None, None).unwrap();
+    assert!(raced.conflict_copy.is_some());
+    assert_eq!(f.remote.bytes("site/data/raw/pages/a.txt").unwrap(), b"ALPHA, SAVED ONCE");
+}
+
+#[test]
+fn reimporting_adopts_tavyas_file_only_when_the_contents_are_the_same() {
+    // After the system rebuilt its domain it hands back the files it had. One unchanged: the same item, nothing sent.
+    // One edited here and never uploaded (even of the same size): both kept, tavya's untouched.
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    let pages = f.at("site/data/raw/pages");
+    let stages = f.remote.calls("stage");
+    let same = f.engine.create(&pages.id, "a.txt", ItemKind::File, Some(&f.file("same", b"alpha")), None, None).unwrap();
+    assert_eq!((same.id.as_str(), same.content_version.as_str()), (a.id.as_str(), a.content_version.as_str()));
+    assert_eq!(f.remote.calls("stage"), stages, "unchanged: nothing uploaded");
+    let edited = f.engine.create(&pages.id, "a.txt", ItemKind::File, Some(&f.file("edited", b"ALPHA")), None, None).unwrap();
+    assert_eq!(edited.name, "a (conflict, Ana’s Mac).txt");
+    assert_eq!(f.remote.bytes("site/data/raw/pages/a.txt").unwrap(), b"alpha");
+    assert_eq!(f.remote.bytes("site/data/raw/pages/a (conflict, Ana’s Mac).txt").unwrap(), b"ALPHA");
+    // A folder: the same folder.
+    let folder = f.engine.create(&f.at("site/data/raw").id, "pages", ItemKind::Folder, None, None, None).unwrap();
+    assert_eq!(folder.id, pages.id);
+}
+
+#[test]
+fn a_download_cut_short_is_never_taken_for_the_whole_file() {
+    let f = fixture();
+    let big = f.open("site/data/raw/big.bin");
+    let out = f.dir.join("short.out");
+    f.remote.end_next_download_after(1_000);
+    f.engine.fetch(&big.id, &out.to_string_lossy(), None, None).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), f.remote.bytes("site/data/raw/big.bin").unwrap(), "resumed to its end");
+}
+
+#[test]
+fn deleting_a_folder_keeps_what_the_person_had_not_seen() {
+    let f = fixture();
+    let pages = f.open("site/data/raw/pages");
+    let anchor = f.engine.current_anchor().unwrap();
+    // Added on tavya after Finder last heard: the delete is refused (the OS brings the folder back with it).
+    f.remote.put("site/data/raw/pages/added.txt", b"added since");
+    let error = f.engine.delete(&pages.id, None, true).unwrap_err();
+    assert!(matches!(error, SyncError::DeletionRejected { .. }), "{error:?}");
+    assert!(f.remote.exists("site/data/raw/pages/added.txt"));
+    // The engine has it now, but the OS has not been told: still refused.
+    assert!(matches!(f.engine.delete(&pages.id, None, true).unwrap_err(), SyncError::DeletionRejected { .. }));
+    // Once the OS heard of it, the person's delete takes the folder (into tavya's Trash).
+    f.all_changes(&anchor);
+    f.engine.delete(&pages.id, None, true).unwrap();
+    assert!(!f.remote.exists("site/data/raw/pages"));
+    // A folder Finder never opened goes whole: the person deleted it as they saw it.
+    f.remote.put("site/data/raw/closed/inside.txt", b"never listed");
+    f.engine.pull().unwrap();
+    let raw = f.at("site/data/raw");
+    f.names(&raw.id);
+    f.engine.delete(&f.at("site/data/raw/closed").id, None, true).unwrap();
+    assert!(!f.remote.exists("site/data/raw/closed"));
+    // A file changed since the version the OS deletes: refused by tavya itself (no check-then-delete gap).
+    let big = f.at("site/data/raw/big.bin");
+    f.remote.put("site/data/raw/big.bin", b"changed");
+    let stats = f.remote.calls("stat");
+    assert!(matches!(f.engine.delete(&big.id, Some(&big.content_version), false).unwrap_err(), SyncError::DeletionRejected { .. }));
+    assert_eq!(f.remote.calls("stat"), stats, "tavya checked the version itself");
+    assert!(f.remote.exists("site/data/raw/big.bin"));
+}
+
+#[test]
+fn a_move_into_a_folder_the_os_never_opened_takes_the_item_out_of_view() {
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    f.remote.mkdir("site/data/raw/closed");
+    f.engine.pull().unwrap();
+    let anchor = f.engine.current_anchor().unwrap();
+    f.remote.rename("site/data/raw/pages/a.txt", "site/data/raw/closed/a.txt");
+    f.engine.pull().unwrap();
+    let changes = f.all_changes(&anchor);
+    assert!(changes.deleted.contains(&a.id), "gone from pages for the OS: {changes:?}");
+    assert!(!changes.updated.iter().any(|i| i.id == a.id));
+    // Opened later: there, with its id.
+    assert_eq!(f.names(&f.at("site/data/raw/closed").id), vec!["a.txt"]);
+}
+
+#[test]
+fn a_file_kept_as_data_on_its_own_shows_as_a_file() {
+    let f = fixture();
+    f.remote.add_file_place("model", "site/model.bin", b"weights", true);
+    f.engine.pull().unwrap();
+    assert_eq!(f.names(&f.open("site").id), vec!["data", "model.bin"]);
+    let model = f.at("site/model.bin");
+    assert_eq!((model.kind, model.size), (ItemKind::File, 7));
+    assert_eq!(model.content_version, f.remote.version("site/model.bin").unwrap());
+    assert!(model.capabilities.write_contents && !model.capabilities.rename && !model.capabilities.delete);
+    let out = f.dir.join("model.out");
+    f.engine.fetch(&model.id, &out.to_string_lossy(), None, None).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"weights");
+}
+
+#[test]
+fn saves_go_on_while_a_pull_lists_folders_again() {
+    // Listing a big folder again can take seconds; a save must not wait for it.
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    f.open("site/data/raw");
+    f.remote.expire_cursors();
+    f.remote.slow_lists(std::time::Duration::from_millis(400));
+    std::thread::scope(|scope| {
+        let pulling = scope.spawn(|| f.engine.pull().unwrap());
+        while f.remote.calls("list") == 0 || f.remote.calls("feed") < 2 { std::thread::yield_now(); }
+        let lists = f.remote.calls("list");
+        while f.remote.calls("list") == lists { std::thread::yield_now(); }
+        let started = std::time::Instant::now();
+        f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(f.file("during", b"saved during a relist")), ..Default::default() }, None, None).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(300), "the save waited {:?}", started.elapsed());
+        assert!(!pulling.is_finished(), "still listing");
+        pulling.join().unwrap();
+    });
+    f.remote.slow_lists(std::time::Duration::ZERO);
+    assert_eq!(f.remote.bytes("site/data/raw/pages/a.txt").unwrap(), b"saved during a relist");
+}
+
+#[test]
+fn someones_change_read_after_a_later_change_of_ours_lands_where_ours_left_it() {
+    let f = fixture();
+    let a = f.open("site/data/raw/pages/a.txt");
+    let pages = f.at("site/data/raw/pages");
+    // Changed on tavya, then deleted here (as the version tavya had) before the log was read: it stays deleted.
+    f.remote.put("site/data/raw/pages/a.txt", b"theirs");
+    f.engine.delete(&a.id, Some(&f.remote.version("site/data/raw/pages/a.txt").unwrap()), false).unwrap();
+    f.engine.pull().unwrap();
+    assert!(f.engine.item_at("site/data/raw/pages/a.txt").unwrap().is_none(), "no phantom");
+    // Added inside a folder on tavya, then the folder moved here before the log was read: it is inside the moved folder.
+    f.remote.put("site/data/raw/pages/added.txt", b"added");
+    let moved = f.engine.modify(&pages.id, None, &ItemChanges { name: Some("archive".into()), ..Default::default() }, None, None).unwrap().item;
+    f.engine.pull().unwrap();
+    assert_eq!(moved.id, pages.id);
+    assert!(f.engine.item_at("site/data/raw/pages/added.txt").unwrap().is_none());
+    assert_eq!(f.at("site/data/raw/archive/added.txt").path, "site/data/raw/archive/added.txt");
+    assert_eq!(f.names(&pages.id), vec!["added.txt"]);
+    // Rows after ours are newer: applied as they come.
+    f.remote.put("site/data/raw/archive/later.txt", b"later");
+    f.engine.pull().unwrap();
+    assert!(f.engine.item_at("site/data/raw/archive/later.txt").unwrap().is_some());
+}

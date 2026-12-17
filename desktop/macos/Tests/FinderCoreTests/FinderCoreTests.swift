@@ -199,6 +199,29 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(observer.deleted, [made!.itemIdentifier])
     }
 
+    func testReimportingAdoptsOnlyTheSameBytesAndKeepsAnEditNeverUploaded() throws {
+        let notes = named(try list(.rootContainer), "notes.txt")
+        let template = FinderItem(Item(id: "", parentId: "root", name: "notes.txt", kind: .file, size: 5, modifiedMs: 0, contentVersion: "",
+                                       metadataVersion: "", capabilities: Capabilities(read: true, writeContents: true, addChildren: false, rename: true, reparent: true, delete: true), path: ""))
+        func reimport(_ bytes: String) throws -> NSFileProviderItem? {
+            let source = dir.appendingPathComponent(UUID().uuidString)
+            try Data(bytes.utf8).write(to: source)
+            let done = expectation(description: "reimported")
+            var got: NSFileProviderItem?
+            _ = fp.createItem(basedOn: template, fields: [.contents, .filename], contents: source, options: [.mayAlreadyExist], request: NSFileProviderRequest()) { item, _, _, error in
+                XCTAssertNil(error); got = item; done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            return got
+        }
+        // The bytes tavya has: that same item.
+        XCTAssertEqual(try reimport("notes")?.itemIdentifier, notes.itemIdentifier)
+        // Edited here, never uploaded, of the same size: kept beside tavya's, never taken for it.
+        let edited = try reimport("NOTES")
+        XCTAssertNotEqual(edited?.itemIdentifier, notes.itemIdentifier)
+        XCTAssertEqual(edited?.filename, "notes (conflict, Test Mac).txt")
+    }
+
     func testPartialReadsGiveTheRangeAtItsOffset() throws {
         let photo = named(try list(named(try list(.rootContainer), "photos").itemIdentifier), "trip.jpg")
         let done = expectation(description: "partial")

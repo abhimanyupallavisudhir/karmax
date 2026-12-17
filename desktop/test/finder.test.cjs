@@ -10,15 +10,16 @@ const { finderPlugin, loadNative } = require('../src/plugins/finder.cjs');
 const { plan, signedEntitlements } = require('../scripts/finder.cjs');
 
 function fakeNative({ available = { ok: true } } = {}) {
-  const state = { domains: new Map(), keychain: new Map(), signals: [], calls: [] };
+  const state = { domains: new Map(), keychain: new Map(), signals: [], calls: [], dirty: new Set() };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finder-state-'));
   return {
     state, dir,
     available: () => available,
     domains: async () => [...state.domains].map(([id, name]) => ({ id, name })),
     add: async (id, name) => { state.calls.push(['add', id, name]); state.domains.set(id, name); },
-    remove: async (id) => { state.calls.push(['remove', id]); state.domains.delete(id); },
-    removeAll: async () => { state.calls.push(['removeAll']); state.domains.clear(); },
+    // A domain holding an edit not yet uploaded: the system keeps it in a folder of its own (removeDomain's preserve mode).
+    remove: async (id) => { state.calls.push(['remove', id]); state.domains.delete(id); return state.dirty.has(id) ? `/Users/ana/Kept/${id}` : undefined; },
+    removeAll: async () => { state.calls.push(['removeAll']); state.domains.clear(); return []; },
     signal: async (id) => { state.signals.push(id); },
     folder: async (id) => `/Users/ana/Library/CloudStorage/tavya-${id}`,
     keychainSet: (id, json) => { state.keychain.set(id, json); return true; },
@@ -75,6 +76,22 @@ test('removing a project revokes its token, forgets it and deletes the engine’
   assert.equal(native.state.domains.size, 0);
   assert.equal(native.state.keychain.size, 0);
   assert.deepEqual(revoked.map(([, token]) => token), ['tvp_a', 'tvp_b']);
+});
+
+test('removing a project or signing out never loses an edit not yet in tavya: it says where the system kept it', async () => {
+  const { native, plugin, opened } = setup();
+  await plugin.methods.add({ projectId: 'proj_1', name: 'A', token: 'tvp_a' });
+  await plugin.methods.add({ projectId: 'proj_2', name: 'B', token: 'tvp_b' });
+  await plugin.methods.add({ projectId: 'proj_3', name: 'C', token: 'tvp_c' });
+  native.state.dirty.add('proj_1');
+  native.state.dirty.add('proj_3');
+  assert.deepEqual(await plugin.methods.remove({ projectId: 'proj_1' }), { removed: 'proj_1', kept: '/Users/ana/Kept/proj_1' });
+  assert.deepEqual(await plugin.methods.reveal({ path: '/Users/ana/Kept/proj_1' }), { path: '/Users/ana/Kept/proj_1' });
+  assert.deepEqual(opened, ['/Users/ana/Kept/proj_1']);
+  // Only a folder a removal named opens.
+  await assert.rejects(plugin.methods.reveal({ path: '/etc' }), { code: 'invalid' });
+  assert.deepEqual(await plugin.methods.removeAll(), { kept: ['/Users/ana/Kept/proj_3'] });
+  assert.equal(native.state.domains.size, 0);
 });
 
 test('shows a project in Finder and signals it on request', async () => {

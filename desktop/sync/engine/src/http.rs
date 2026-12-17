@@ -27,7 +27,11 @@ pub struct Http {
     /// `<server>/api/projects/<project>/files`
     base: String,
     token: Arc<dyn TokenSource>,
+    /// The token as last read (the keychain is read again only when tavya says it is no longer good: 401).
+    cached: std::sync::Mutex<Option<String>>,
 }
+
+type Response = ureq::http::Response<ureq::Body>;
 
 impl Http {
     pub fn new(server: &str, project_id: &str, token: Arc<dyn TokenSource>) -> Http {
@@ -43,22 +47,37 @@ impl Http {
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .build()
             .into();
-        Http { agent, base: format!("{}/api/projects/{}/files", server.trim_end_matches('/'), enc(project_id)), token }
+        Http { agent, base: format!("{}/api/projects/{}/files", server.trim_end_matches('/'), enc(project_id)), token, cached: Default::default() }
     }
 
+    /// The `authorization` header: the token as last read, else read now.
     fn auth(&self) -> Result<String, RemoteError> {
-        self.token.token().filter(|t| !t.is_empty()).map(|t| format!("Bearer {t}")).ok_or(RemoteError::Unauthorized)
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached.is_none() { *cached = self.token.token().filter(|t| !t.is_empty()); }
+        cached.as_ref().map(|t| format!("Bearer {t}")).ok_or(RemoteError::Unauthorized)
+    }
+
+    /// One request, sent with the token; if tavya answers 401, once more with the token read again (the app renewed it).
+    fn send(&self, request: impl Fn(String) -> Result<Response, ureq::Error>) -> Result<Response, RemoteError> {
+        let used = self.auth()?;
+        let response = request(used.clone()).map_err(transport)?;
+        if response.status().as_u16() != 401 { return Ok(response); }
+        {
+            let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+            if cached.as_ref().map(|t| format!("Bearer {t}")).as_deref() == Some(used.as_str()) { *cached = None; }
+        }
+        let fresh = self.auth()?;
+        if fresh == used { return Ok(response); }
+        request(fresh).map_err(transport)
     }
 
     fn get_json(&self, url: &str) -> Result<Value, RemoteError> {
-        let response = self.agent.get(url).header("authorization", self.auth()?).header("accept", "application/json").call().map_err(transport)?;
-        json_of(response)
+        json_of(self.send(|auth| self.agent.get(url).header("authorization", auth).header("accept", "application/json").call())?)
     }
 
     fn post_json(&self, url: &str, body: &Value) -> Result<Value, RemoteError> {
-        let response = self.agent.post(url).header("authorization", self.auth()?).header("content-type", "application/json")
-            .send(body.to_string()).map_err(transport)?;
-        json_of(response)
+        let body = body.to_string();
+        json_of(self.send(|auth| self.agent.post(url).header("authorization", auth).header("content-type", "application/json").send(body.as_str()))?)
     }
 
     /// One batch of Files changes, logged as a sync client's.
@@ -74,17 +93,17 @@ impl Http {
             let mut bytes = Vec::with_capacity(size as usize);
             File::open(source).map_err(local)?.read_to_end(&mut bytes).map_err(local)?;
             if transfer.cancelled() { return Err(RemoteError::Cancelled); }
-            let response = self.agent.post(&format!("{}/uploads", self.base)).header("authorization", self.auth()?)
-                .header("content-type", "application/octet-stream").send(&bytes[..]).map_err(transport)?;
+            let url = format!("{}/uploads", self.base);
+            let response = self.send(|auth| self.agent.post(&url).header("authorization", auth).header("content-type", "application/octet-stream").send(&bytes[..]))?;
             let body = json_of(response)?;
             transfer.progress(size, size);
             return body["upload"].as_str().map(|id| (id.to_string(), false)).ok_or_else(|| RemoteError::Unavailable("The server did not name the upload.".into()));
         }
         // Resumable (tus 1.0, features/project-files § Resumable uploads): parts chunked into the data as they arrive.
         let metadata = format!("path {}", base64::engine::general_purpose::STANDARD.encode(path));
-        let response = self.agent.post(&format!("{}/uploads", self.base)).header("authorization", self.auth()?)
-            .header("tus-resumable", "1.0.0").header("upload-length", size.to_string()).header("upload-metadata", metadata)
-            .send_empty().map_err(transport)?;
+        let create = format!("{}/uploads", self.base);
+        let response = self.send(|auth| self.agent.post(&create).header("authorization", auth)
+            .header("tus-resumable", "1.0.0").header("upload-length", size.to_string()).header("upload-metadata", metadata.as_str()).send_empty())?;
         let status = response.status().as_u16();
         if status != 201 { return Err(json_of(response).err().unwrap_or(RemoteError::Refused(status, "The upload was refused.".into()))); }
         let location = response.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -96,16 +115,16 @@ impl Http {
         let mut failures = 0;
         while offset < size {
             if transfer.cancelled() {
-                let _ = self.agent.delete(&url).header("authorization", self.auth()?).header("tus-resumable", "1.0.0").call();
+                let _ = self.send(|auth| self.agent.delete(&url).header("authorization", auth).header("tus-resumable", "1.0.0").call());
                 return Err(RemoteError::Cancelled);
             }
             let length = PART.min(size - offset);
             let mut part = vec![0u8; length as usize];
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).map_err(local)?;
             file.read_exact(&mut part).map_err(local)?;
-            let sent = self.agent.patch(&url).header("authorization", self.auth()?).header("tus-resumable", "1.0.0")
+            let sent = self.send(|auth| self.agent.patch(&url).header("authorization", auth).header("tus-resumable", "1.0.0")
                 .header("upload-offset", offset.to_string()).header("content-type", "application/offset+octet-stream")
-                .send(&part[..]);
+                .send(&part[..]));
             match sent {
                 Ok(response) if response.status().as_u16() == 204 => {
                     offset = header_u64(&response, "upload-offset").unwrap_or(offset + length);
@@ -121,7 +140,7 @@ impl Http {
                 Err(error) => {
                     // A dropped connection: ask where the server is, and go on from there.
                     failures += 1;
-                    if failures > 5 { return Err(transport(error)); }
+                    if failures > 5 { return Err(error); }
                     std::thread::sleep(Duration::from_millis(500 * failures));
                     offset = self.offset_of(&url)?;
                 }
@@ -131,7 +150,7 @@ impl Http {
     }
 
     fn offset_of(&self, url: &str) -> Result<u64, RemoteError> {
-        let response = self.agent.head(url).header("authorization", self.auth()?).header("tus-resumable", "1.0.0").call().map_err(transport)?;
+        let response = self.send(|auth| self.agent.head(url).header("authorization", auth).header("tus-resumable", "1.0.0").call())?;
         if response.status().as_u16() != 200 { return Err(error_of(response.status().as_u16(), "The upload is gone.".into())); }
         header_u64(&response, "upload-offset").ok_or_else(|| RemoteError::Unavailable("The server did not say where the upload is.".into()))
     }
@@ -148,7 +167,7 @@ impl Remote for Http {
             cursor: body["cursor"].as_str().unwrap_or_default().to_string(),
             more: body["more"].as_bool().unwrap_or(false),
             places: body["places"].as_array().map(|list| list.iter().map(|p| Place {
-                place: text(&p["place"]), path: text(&p["path"]), kind: text(&p["kind"]),
+                place: text(&p["place"]), path: text(&p["path"]), kind: text(&p["kind"]), shape: p["shape"].as_str().map(str::to_string),
                 version: p["version"].as_str().map(str::to_string), logged: p["logged"].as_bool(), writable: p["writable"].as_bool().unwrap_or(false),
             }).collect()).unwrap_or_default(),
             changes: body["changes"].as_array().map(|list| list.iter().map(|c| Change {
@@ -198,7 +217,8 @@ impl Remote for Http {
                 json!({ "op": "write", "path": path, "upload": staged.id, "expect": expect })
             }
             Op::Mkdir { path } => json!({ "op": "mkdir", "path": path }),
-            Op::Delete { path } => json!({ "op": "delete", "path": path }),
+            Op::Delete { path, expect: Some(expect) } => json!({ "op": "delete", "path": path, "expect": expect }),
+            Op::Delete { path, expect: None } => json!({ "op": "delete", "path": path }),
             Op::Move { from, to } => json!({ "op": "move", "from": from, "to": to }),
         };
         let body = self.changes(json!([change]))?;
@@ -213,36 +233,55 @@ impl Http {
     /// A download of `path` from `offset`, of the version `expect` when given.
     pub fn download_version(&self, path: &str, offset: u64, length: Option<u64>, expect: Option<&str>, out: &mut dyn Write, transfer: &mut dyn Transfer)
         -> Result<Downloaded, RemoteError> {
-        let mut request = self.agent.get(&format!("{}/raw?path={}&download=1", self.base, enc(path))).header("authorization", self.auth()?);
-        if offset > 0 || length.is_some() {
-            let range = match length { Some(n) => format!("bytes={offset}-{}", offset + n.max(1) - 1), None => format!("bytes={offset}-") };
-            request = request.header("range", range);
-        }
-        if let Some(version) = expect { request = request.header("if-match", format!("\"{version}\"")); }
-        let mut response = request.call().map_err(transport)?;
+        let url = format!("{}/raw?path={}&download=1", self.base, enc(path));
+        let ranged = offset > 0 || length.is_some();
+        let range = match length { Some(n) => format!("bytes={offset}-{}", offset + n.max(1) - 1), None => format!("bytes={offset}-") };
+        let if_match = expect.map(|version| format!("\"{version}\""));
+        let mut response = self.send(|auth| {
+            let mut request = self.agent.get(&url).header("authorization", auth);
+            if ranged { request = request.header("range", range.as_str()); }
+            if let Some(tag) = &if_match { request = request.header("if-match", tag.as_str()); }
+            request.call()
+        })?;
         let status = response.status().as_u16();
         if status == 412 { return Err(RemoteError::Conflict("It changed while downloading.".into())); }
         if status == 416 { return Ok(Downloaded { version: etag(&response), size: offset }); }
         if status != 200 && status != 206 { return Err(json_of(response).err().unwrap_or(RemoteError::Refused(status, "Download refused".into()))); }
         let version = etag(&response);
         transfer.started(version.as_deref());
-        let size = match response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok()) {
-            Some(total) => total,
-            None => header_u64(&response, "content-length").unwrap_or(0),
+        let content_range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let body_length = header_u64(&response, "content-length");
+        // What the answer holds: 206, the bytes from where its Content-Range says (it must be where we asked); 200, the
+        // whole file (a server or proxy that ignored the range), whose bytes before `offset` are skipped, never appended.
+        let (size, skip) = if status == 206 {
+            let range = content_range.as_deref().and_then(parse_content_range)
+                .ok_or_else(|| RemoteError::Unavailable("The server's answer didn't say which bytes it holds.".into()))?;
+            if range.0 != offset { return Err(RemoteError::Unavailable(format!("The server answered from byte {} instead of {offset}.", range.0))); }
+            (range.1, 0)
+        } else {
+            (body_length.ok_or_else(|| RemoteError::Unavailable("The server's answer didn't say the file's size.".into()))?, offset)
         };
-        // From 0 the server answers 200 with everything: the offset asked for is where this starts.
-        let start = if status == 206 { offset } else { 0 };
+        let end = length.map_or(size, |n| offset.saturating_add(n).min(size));
         let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
         let mut buffer = vec![0u8; 1 << 20];
-        let mut done = start;
-        loop {
+        let (mut skipped, mut done) = (0u64, offset);
+        while done < end {
             if transfer.cancelled() { return Err(RemoteError::Cancelled); }
             let n = reader.read(&mut buffer).map_err(|e| RemoteError::Unavailable(format!("The download stopped: {e}")))?;
             if n == 0 { break; }
-            out.write_all(&buffer[..n]).map_err(local)?;
-            done += n as u64;
-            transfer.progress(done, size);
+            let mut chunk = &buffer[..n];
+            if skipped < skip {
+                let drop = (skip - skipped).min(chunk.len() as u64);
+                skipped += drop;
+                chunk = &chunk[drop as usize..];
+            }
+            let take = (end - done).min(chunk.len() as u64) as usize;
+            out.write_all(&chunk[..take]).map_err(local)?;
+            done += take as u64;
+            if take > 0 { transfer.progress(done, size); }
         }
+        // Short of what was asked: the connection ended early (the caller resumes from `done`).
+        if done < end { return Err(RemoteError::Unavailable(format!("The download stopped at byte {done} of {end}."))); }
         Ok(Downloaded { version, size })
     }
 }
@@ -262,6 +301,14 @@ fn text(v: &Value) -> String { v.as_str().unwrap_or_default().to_string() }
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 fn enc(text: &str) -> String { utf8_percent_encode(text, COMPONENT).to_string() }
+
+/// `bytes <first>-<last>/<size>`: (first, size).
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (span, size) = rest.split_once('/')?;
+    let (first, _) = span.split_once('-')?;
+    Some((first.trim().parse().ok()?, size.trim().parse().ok()?))
+}
 
 fn etag(response: &ureq::http::Response<ureq::Body>) -> Option<String> {
     response.headers().get("etag").and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("W/").trim_matches('"').to_string())

@@ -35,11 +35,18 @@ pub const TOMBSTONES_KEPT: i64 = 100_000;
 /// How long a change of ours is known as ours after a pull began: a pull reads the log to its end, but a row written
 /// beside a slower transaction shows only once that one ends (the server's watermark), so not forgotten at once.
 const OWN_KEPT_MS: i64 = 3_600_000;
+/// A change of ours older than this when a pull began has had its rows read (or never will: they were not shown), so
+/// rows at its paths are no longer taken for older than it.
+const OWN_SETTLED_MS: i64 = 300_000;
 
 pub struct Engine {
     remote: Box<dyn Remote>,
     db: Mutex<Connection>,
+    /// One pull at a time (held across its reads of the log and listings; saves never wait for it).
     pulling: Mutex<()>,
+    /// Applying log rows vs. making a change: a change's rows are known for ours before any pull applies them. Held
+    /// only while rows are applied (local, short) and while a change is committed (short: its bytes are staged before).
+    applying: Mutex<()>,
     device: String,
     page: u32,
 }
@@ -120,7 +127,7 @@ fn folder_facts() -> Facts { Facts { kind: ItemKind::Folder, size: 0, modified: 
 impl Engine {
     /// An engine over `remote`, keeping its state in `state` (a SQLite file; created when missing).
     pub fn open(remote: Box<dyn Remote>, state: &str, device: &str) -> Result<Engine, SyncError> {
-        Ok(Engine { remote, db: Mutex::new(db::open(state)?), pulling: Mutex::new(()), device: device.to_string(), page: PAGE })
+        Ok(Engine { remote, db: Mutex::new(db::open(state)?), pulling: Mutex::new(()), applying: Mutex::new(()), device: device.to_string(), page: PAGE })
     }
 
     /// Smaller listing pages (tests).
@@ -130,13 +137,25 @@ impl Engine {
 
     fn layout(&self, conn: &Connection) -> Result<Layout, SyncError> { Ok(Layout { places: db::places(conn)? }) }
 
-    fn to_item(&self, conn: &Connection, layout: &Layout, row: &Row) -> Item {
-        let _ = conn;
+    fn to_item(&self, layout: &Layout, row: &Row) -> Item {
         Item {
             id: item_id(row.id), parent_id: item_id(row.parent.unwrap_or(ROOT)), name: row.name.clone(), kind: row.kind, size: row.size,
             modified_ms: row.modified, content_version: row.version.clone(), metadata_version: row.rev.to_string(),
             capabilities: layout.capabilities(row), path: row.path.clone(),
         }
+    }
+
+    /// Rows handed to the OS: as items, each noted as told as it is now (what the person may have seen: `delete`).
+    fn hand(&self, conn: &Connection, layout: &Layout, rows: &[&Row]) -> Result<Vec<Item>, SyncError> {
+        let tx = conn.unchecked_transaction()?;
+        db::told(&tx, rows)?;
+        tx.commit()?;
+        Ok(rows.iter().map(|row| self.to_item(layout, row)).collect())
+    }
+
+    fn hand_one(&self, conn: &Connection, row: &Row) -> Result<Item, SyncError> {
+        let layout = self.layout(conn)?;
+        Ok(self.hand(conn, &layout, &[row])?.remove(0))
     }
 
     fn live(conn: &Connection, id: &str) -> Result<Row, SyncError> {
@@ -152,6 +171,7 @@ impl Engine {
         let _pull = self.pulling.lock().unwrap_or_else(|p| p.into_inner());
         if db::meta(&self.db(), "cursor")?.is_some() { return Ok(()); }
         let feed = self.remote.feed(None, FEED_PAGE)?;
+        let _apply = self.applying.lock().unwrap_or_else(|p| p.into_inner());
         let conn = self.db();
         let tx = conn.unchecked_transaction()?;
         self.apply_places(&tx, &feed.places)?;
@@ -164,15 +184,14 @@ impl Engine {
     pub fn item(&self, id: &str) -> Result<Item, SyncError> {
         let conn = self.db();
         let row = Self::live(&conn, id)?;
-        let layout = self.layout(&conn)?;
-        Ok(self.to_item(&conn, &layout, &row))
+        self.hand_one(&conn, &row)
     }
 
     /// The live item at a Files path (the CLI and tests find items by path).
     pub fn item_at(&self, path: &str) -> Result<Option<Item>, SyncError> {
         let conn = self.db();
         let layout = self.layout(&conn)?;
-        Ok(db::by_path(&conn, path)?.map(|row| self.to_item(&conn, &layout, &row)))
+        Ok(db::by_path(&conn, path)?.map(|row| self.to_item(&layout, &row)))
     }
 
     /// The live item named `name` in folder `parent`, if the engine knows one (an OS re-importing what it already had).
@@ -180,7 +199,7 @@ impl Engine {
         let conn = self.db();
         let folder = Self::live(&conn, parent)?;
         let layout = self.layout(&conn)?;
-        Ok(db::by_path(&conn, &paths::join(&folder.path, name))?.map(|row| self.to_item(&conn, &layout, &row)))
+        Ok(db::by_path(&conn, &paths::join(&folder.path, name))?.map(|row| self.to_item(&layout, &row)))
     }
 
     // ── items ───────────────────────────────────────────────────────────────
@@ -198,7 +217,7 @@ impl Engine {
         let (rows, next) = self.list_page(&folder, gen, after.as_deref())?;
         let conn = self.db();
         let layout = self.layout(&conn)?;
-        Ok(ItemPage { items: rows.iter().map(|row| self.to_item(&conn, &layout, row)).collect(), next_page: next.map(|n| format!("{gen}:{n}")) })
+        Ok(ItemPage { items: self.hand(&conn, &layout, &rows.iter().collect::<Vec<_>>())?, next_page: next.map(|n| format!("{gen}:{n}")) })
     }
 
     /// One page of `folder` into the state: from the server inside data, from the places on the way to data.
@@ -224,9 +243,17 @@ impl Engine {
             }).collect();
             (entries, listing.next)
         } else {
+            // A folder on the way to data: what leads there, and data kept as one file here (as the server has it).
             let names: BTreeSet<String> = layout.places.iter().filter(|p| p.kind == "data" && paths::strictly_within(&p.path, &folder.path))
                 .map(|p| paths::next_segment(&folder.path, &p.path).to_string()).collect();
-            (names.into_iter().map(|name| (name, folder_facts())).collect(), None)
+            let mut entries = Vec::with_capacity(names.len());
+            for name in names {
+                let path = paths::join(&folder.path, &name);
+                let file = layout.places.iter().any(|p| p.kind == "data" && p.path == path && p.shape.as_deref() == Some("file"));
+                if !file { entries.push((name, folder_facts())); continue; }
+                if let Some(facts) = self.remote.stat(&path)?.as_ref().and_then(facts_of) { entries.push((name, facts)); }
+            }
+            (entries, None)
         };
         let conn = self.db();
         let tx = conn.unchecked_transaction()?;
@@ -271,11 +298,13 @@ impl Engine {
         let mut folder_gone: Vec<String> = Vec::new();
         loop {
             let cursor = db::meta(&self.db(), "cursor")?;
+            // Read without holding back saves; applied after any save in flight has noted its rows for ours.
             let feed = match self.remote.feed(cursor.as_deref(), FEED_PAGE) {
                 Err(RemoteError::CursorExpired) => {
                     // The server's log no longer reaches the cursor (restored from a backup): start again from where it
                     // stands, and list again every folder the OS knows.
                     let head = self.remote.feed(None, FEED_PAGE)?;
+                    let _apply = self.applying.lock().unwrap_or_else(|p| p.into_inner());
                     let conn = self.db();
                     let tx = conn.unchecked_transaction()?;
                     self.apply_places(&tx, &head.places)?;
@@ -286,6 +315,7 @@ impl Engine {
                 }
                 other => other?,
             };
+            let _apply = self.applying.lock().unwrap_or_else(|p| p.into_inner());
             let conn = self.db();
             let tx = conn.unchecked_transaction()?;
             relist.extend(self.apply_places(&tx, &feed.places)?);
@@ -293,7 +323,9 @@ impl Engine {
             for change in &feed.changes {
                 // Our own change, applied when it was made: read back after later ones, it would act on what is gone.
                 if db::is_own(&tx, &change.place, &change.version, &change.path, change.from_path.as_deref())? { result.applied += 1; continue; }
-                let effect = self.apply_change(&tx, &layout, change)?;
+                // Older than a change of ours not yet read back: as it stands after ours (or nothing, if ours replaced it).
+                let Some(change) = rebase(change, &db::pending_own(&tx)?) else { result.applied += 1; continue };
+                let effect = self.apply_change(&tx, &layout, &change)?;
                 result.applied += 1;
                 match effect {
                     Effect::Relist(path) => relist.push(path),
@@ -304,6 +336,7 @@ impl Engine {
             db::set_meta(&tx, "cursor", &feed.cursor)?;
             tx.commit()?;
             drop(conn);
+            drop(_apply);
             if !feed.more { break; }
         }
         // A folder row that says "delete" may be the folder itself or (folded) only files in it: ask.
@@ -331,6 +364,7 @@ impl Engine {
         }
         let conn = self.db();
         db::purge_tombstones(&conn, TOMBSTONES_KEPT)?;
+        db::settle_own(&conn, began - OWN_SETTLED_MS)?;
         db::forget_own(&conn, began - OWN_KEPT_MS)?;
         result.changed = db::meta_i64(&conn, "rev")? != before;
         Ok(result)
@@ -345,11 +379,11 @@ impl Engine {
             // `relisted`: the data's version the state is known to hold (its rows applied, or its folders listed again). A
             // version the log has no rows for stays apart from it until pull lists that place again.
             let relisted = if p.logged == Some(false) { known.and_then(|k| k.relisted.clone()) } else { p.version.clone() };
-            PlaceRow { place: p.place.clone(), path: p.path.clone(), kind: p.kind.clone(), writable: p.writable, version: p.version.clone(), relisted }
+            PlaceRow { place: p.place.clone(), path: p.path.clone(), kind: p.kind.clone(), writable: p.writable, version: p.version.clone(), relisted, shape: p.shape.clone() }
         }).collect();
         if rows == old { return Ok(Vec::new()); }
         db::replace_places(conn, &rows)?;
-        let shape = |list: &[PlaceRow]| list.iter().map(|p| (p.place.clone(), p.path.clone(), p.kind.clone())).collect::<BTreeSet<_>>();
+        let shape = |list: &[PlaceRow]| list.iter().map(|p| (p.place.clone(), p.path.clone(), p.kind.clone(), p.shape.clone())).collect::<BTreeSet<_>>();
         let mut relist = Vec::new();
         for place in &rows {
             if let Some(before) = old.iter().find(|o| o.place == place.place) {
@@ -410,7 +444,7 @@ impl Engine {
             (_, "file") => {
                 if let Some(parent) = known_folder(paths::parent(path))? {
                     let existing = db::by_path(conn, path)?;
-                    // A row older than what we hold (our own write, already applied) changes nothing.
+                    // What we hold already (a write of ours whose answer said this version) changes nothing.
                     if existing.as_ref().is_some_and(|row| row.version == file_facts.version && row.size == file_facts.size) { return Ok(Effect::Done); }
                     db::upsert(conn, &parent, paths::name(path), &file_facts, existing.map_or(parent.list_gen, |row| row.seen_gen))?;
                 }
@@ -438,12 +472,15 @@ impl Engine {
         let rows = db::changed_after(&conn, rev, id, limit.max(1))?;
         let mut listed: HashMap<i64, bool> = HashMap::new();
         let mut page = ChangePage { updated: Vec::new(), deleted: Vec::new(), anchor: String::new(), more: rows.len() as u32 >= limit.max(1) };
+        let mut shown_rows = Vec::new();
         for row in &rows {
             if row.deleted { page.deleted.push(item_id(row.id)); continue; }
             let parent = row.parent.unwrap_or(ROOT);
             let shown = row.id == ROOT || *listed.entry(parent).or_insert_with(|| db::by_id(&conn, parent).ok().flatten().is_some_and(|p| p.listed && !p.deleted));
-            if shown { page.updated.push(self.to_item(&conn, &layout, row)); }
+            // In a folder the OS never opened (moved there, or added there): gone from what the OS shows, until it opens it.
+            if shown { shown_rows.push(row); } else if row.told > 0 { page.deleted.push(item_id(row.id)); }
         }
+        page.updated = self.hand(&conn, &layout, &shown_rows)?;
         page.anchor = match (page.more, rows.last()) {
             (true, Some(last)) => format!("{epoch}:{}:{}", last.rev, last.id),
             _ => format!("{epoch}:{}:{}", db::meta_i64(&conn, "rev")?, i64::MAX),
@@ -468,7 +505,10 @@ impl Engine {
                 let mut counter = Counting { inner: &mut out, count: 0 };
                 let expect = watch.version.clone();
                 match self.remote.download(&row.path, written, None, expect.as_deref(), &mut counter, &mut watch) {
-                    Ok(done) => { written += counter.count; break Ok((done.version.or(watch.version.clone()), done.size.max(written))); }
+                    // Whole only when every byte of the file came: an answer that ended early is resumed from where it ended.
+                    Ok(done) if written + counter.count == done.size => { break Ok((done.version.or(watch.version.clone()), done.size)); }
+                    Ok(done) if written + counter.count < done.size && attempts < 4 && watch.version.is_some() => { written += counter.count; attempts += 1; }
+                    Ok(done) => break Err(RemoteError::Unavailable(format!("The download ended at byte {} of {}.", written + counter.count, done.size))),
                     Err(RemoteError::Unavailable(_)) if attempts < 4 && watch.version.is_some() => {
                         written += counter.count;
                         attempts += 1;
@@ -494,9 +534,8 @@ impl Engine {
         if let Some(version) = version.filter(|v| *v != current.version || size != current.size) {
             db::update_facts(&conn, current.id, size, current.modified, &version)?;
         }
-        let layout = self.layout(&conn)?;
         let row = db::by_id(&conn, current.id)?.expect("known");
-        Ok(self.to_item(&conn, &layout, &row))
+        self.hand_one(&conn, &row)
     }
 
     /// Bytes `offset`..`offset + length` of a file into `destination`, at the same offset (an OS that hydrates part of a file).
@@ -511,7 +550,7 @@ impl Engine {
             .map_err(|e| match e { RemoteError::Conflict(_) => SyncError::Failed { message: "That version is no longer the file’s.".into() }, other => other.into() })?;
         let conn = self.db();
         let layout = self.layout(&conn)?;
-        let mut item = self.to_item(&conn, &layout, &row);
+        let mut item = self.to_item(&layout, &row);
         if let Some(v) = done.version { item.content_version = v; }
         item.size = done.size;
         Ok(item)
@@ -536,11 +575,10 @@ impl Engine {
     /// One change to tavya, noted as this engine's own in the same step: a pull never sees its rows before they are
     /// known for ours (it waits for the commit, which is short: bytes are staged before).
     fn commit(&self, op: Op) -> Result<Committed, RemoteError> {
-        let _pull = self.pulling.lock().unwrap_or_else(|p| p.into_inner());
-        let paths: Vec<String> = op.paths().into_iter().map(str::to_string).collect();
+        let _apply = self.applying.lock().unwrap_or_else(|p| p.into_inner());
+        let named = op.paths();
         let committed = self.remote.commit(op)?;
         let conn = self.db();
-        let named: Vec<&str> = paths.iter().map(String::as_str).collect();
         for (place, version) in &committed.revisions {
             if let Err(error) = db::note_own(&conn, place, version, &named, now_ms()) { eprintln!("tavya sync: noting our own change: {error}"); }
         }
@@ -576,6 +614,29 @@ impl Engine {
         Err(SyncError::Failed { message: "Too many conflicting copies of this file.".into() })
     }
 
+    /// Whether tavya's file at `path` (of `version` when known, `size` bytes) holds exactly the bytes of `local`: compared as
+    /// it downloads, stopping at the first difference. A write whose answer was lost, or a file the OS hands back after
+    /// rebuilding its domain, is then tavya's already, not a conflict.
+    fn same_contents(&self, path: &str, version: Option<&str>, size: u64, local: &str) -> Result<bool, SyncError> {
+        if std::fs::metadata(local)?.len() != size { return Ok(false); }
+        let mut compare = Compare { local: std::io::BufReader::new(File::open(local)?), differs: false };
+        let mut watch = Watch::new(None, None);
+        match self.remote.download(path, 0, None, version, &mut compare, &mut watch) {
+            Ok(done) => Ok(!compare.differs && done.size == size && compare.at_end()?),
+            Err(_) if compare.differs => Ok(false),
+            Err(RemoteError::Conflict(_)) | Err(RemoteError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// tavya's file at `path`, if it holds exactly `local`'s bytes: its facts.
+    fn tavyas_if_same(&self, path: &str, local: &str) -> Result<Option<RemoteEntry>, SyncError> {
+        match self.remote.stat(path)? {
+            Some(server) if server.kind == EntryKind::File && self.same_contents(path, server.version.as_deref(), server.size, local)? => Ok(Some(server)),
+            _ => Ok(None),
+        }
+    }
+
     fn record_file(&self, parent: &Row, path: &str, source: &str, version: &str) -> Result<Row, SyncError> {
         let size = std::fs::metadata(source)?.len();
         let conn = self.db();
@@ -600,21 +661,36 @@ impl Engine {
             }
             ItemKind::File => {
                 let source = contents.ok_or_else(|| SyncError::Failed { message: "A new file needs its contents.".into() })?;
+                // A file the engine knows here already (the OS re-importing what it had): the same bytes are that item, sent nowhere.
+                let known = db::by_path(&self.db(), &path)?.filter(|r| r.kind == ItemKind::File);
+                if let Some(known) = &known {
+                    if self.same_contents(&path, Some(known.version.as_str()).filter(|v| !v.is_empty()), known.size, source)? {
+                        let conn = self.db();
+                        let row = db::by_id(&conn, known.id)?.filter(|r| !r.deleted).unwrap_or_else(|| known.clone());
+                        return self.hand_one(&conn, &row);
+                    }
+                }
                 let mut watch = Watch::new(progress, cancel);
                 let mut staged = None;
                 match self.put(&path, source, Expect::Absent, &mut watch, &mut staged) {
                     Ok(version) => self.record_file(&folder, &path, source, &version)?,
-                    Err(RemoteError::Conflict(_)) => {
-                        let (copy, version) = self.put_conflict_copy(&path, source, &mut watch, &mut staged)?;
-                        self.record_file(&folder, &copy, source, &version)?
-                    }
+                    // The name is taken: by our own write whose answer was lost (the same bytes: ours), else by another file (keep both).
+                    Err(RemoteError::Conflict(_)) => match self.tavyas_if_same(&path, source)? {
+                        Some(server) => self.record_file(&folder, &path, source, &server.version.unwrap_or_default())?,
+                        None => {
+                            let (copy, version) = self.put_conflict_copy(&path, source, &mut watch, &mut staged)?;
+                            // tavya's file keeps the name: the OS hears of it again (it may hold an older one, or none).
+                            let conn = self.db();
+                            if let Some(theirs) = db::by_path(&conn, &path)? { db::touch(&conn, &[theirs.id])?; }
+                            drop(conn);
+                            self.record_file(&folder, &copy, source, &version)?
+                        }
+                    },
                     Err(error) => return self.refresh_on(Err(error)),
                 }
             }
         };
-        let conn = self.db();
-        let layout = self.layout(&conn)?;
-        Ok(self.to_item(&conn, &layout, &row))
+        self.hand_one(&self.db(), &row)
     }
 
     /// A rename or move and/or new contents. New contents are written over the version the edit started from
@@ -668,6 +744,10 @@ impl Engine {
                             conflict_copy = Some(copy.path);
                         }
                     }
+                    // tavya holds exactly these bytes: our own write, whose answer was lost. Nothing to keep twice.
+                    Some(server) if server.kind == EntryKind::File && self.same_contents(&row.path, server.version.as_deref(), server.size, source)? => {
+                        db::update_facts(&self.db(), row.id, server.size, server.modified, &server.version.unwrap_or_default())?;
+                    }
                     // Changed on tavya meanwhile: both are kept.
                     Some(server) => {
                         let (copy, version) = self.put_conflict_copy(&row.path, source, &mut watch, &mut staged)?;
@@ -681,30 +761,37 @@ impl Engine {
             }
         }
         let conn = self.db();
-        let layout = self.layout(&conn)?;
-        let item = self.to_item(&conn, &layout, &db::by_id(&conn, row.id)?.expect("known"));
-        let conflict_copy = match conflict_copy { Some(path) => db::by_path(&conn, &path)?.map(|r| self.to_item(&conn, &layout, &r)), None => None };
+        let item = self.hand_one(&conn, &db::by_id(&conn, row.id)?.expect("known"))?;
+        let conflict_copy = match conflict_copy { Some(path) => db::by_path(&conn, &path)?.map(|r| self.hand_one(&conn, &r)).transpose()?, None => None };
         Ok(Modified { item, conflict_copy })
     }
 
-    /// Into tavya's Trash. A file changed on tavya since `base_version` is not deleted (the OS gets it back).
+    /// Into tavya's Trash, only as the person saw it. A file: only the version the OS had (`base_version`; tavya checks it
+    /// as it deletes). A folder: the log is read first, and if anything inside changed that the OS has not been handed (a
+    /// file added on tavya since, a change not yet shown), nothing is deleted: the OS brings the folder back with it.
+    /// Folders inside it the OS never opened go whole, as the person saw them (closed).
     pub fn delete(&self, id: &str, base_version: Option<&str>, recursive: bool) -> Result<(), SyncError> {
         let row = match Self::live(&self.db(), id) { Ok(row) => row, Err(SyncError::NotFound { .. }) => return Ok(()), Err(e) => return Err(e) };
         if !self.layout(&self.db())?.capabilities(&row).delete { return Err(SyncError::ReadOnly { message: format!("You can’t delete {}.", row.name) }); }
         if row.kind == ItemKind::Folder && !recursive && !db::children(&self.db(), row.id)?.is_empty() {
             return Err(SyncError::Failed { message: format!("{} isn’t empty.", row.name) });
         }
-        if let (ItemKind::File, Some(base)) = (row.kind, base_version.filter(|v| !v.is_empty())) {
-            match self.remote.stat(&row.path)? {
-                Some(server) if server.version.as_deref().is_some_and(|v| v != base) => {
-                    return Err(SyncError::DeletionRejected { message: format!("{} changed on tavya since; it was not deleted.", row.name) });
-                }
-                None => { db::tombstone(&self.db(), &row)?; return Ok(()); }
-                _ => {}
+        let rejected = |name: &str| SyncError::DeletionRejected { message: format!("{name} changed on tavya since; it was not deleted.") };
+        let (row, expect) = match row.kind {
+            ItemKind::File => {
+                let expect = base_version.filter(|v| !v.is_empty()).map(str::to_string).or_else(|| Some(row.version.clone()).filter(|v| !v.is_empty()));
+                (row, expect)
             }
-        }
-        match self.commit(Op::Delete { path: row.path.clone() }) {
+            ItemKind::Folder => {
+                self.pull()?;
+                let row = match Self::live(&self.db(), id) { Ok(row) => row, Err(SyncError::NotFound { .. }) => return Ok(()), Err(e) => return Err(e) };
+                if !db::untold_within(&self.db(), &row.path)?.is_empty() { return Err(rejected(&row.name)); }
+                (row, None)
+            }
+        };
+        match self.commit(Op::Delete { path: row.path.clone(), expect }) {
             Ok(_) | Err(RemoteError::NotFound(_)) => {}
+            Err(RemoteError::Conflict(_)) => return Err(rejected(&row.name)),
             Err(error) => return self.refresh_on(Err(error)),
         }
         let conn = self.db();
@@ -714,6 +801,46 @@ impl Engine {
 }
 
 enum Effect { Done, Relist(String), FolderMaybeGone(String) }
+
+/// Someone's change, read from the log before changes of ours made after it (`pending`, oldest first), as it applies to
+/// the state those made: at a moved folder's new path; nothing where ours wrote over it or deleted it (the state already
+/// holds what ours made, and the row would bring back what is gone).
+fn rebase(change: &Change, pending: &[db::OwnPath]) -> Option<Change> {
+    let mut change = change.clone();
+    let moved = |path: &str, from: &str, to: &str| if paths::within(path, from) { Some(format!("{to}{}", &path[from.len()..])) } else { None };
+    for own in pending {
+        match own.op {
+            "write" if change.path == own.path && change.from_path.is_none() => return None,
+            "delete" if paths::within(&change.path, &own.path) => return None,
+            // Moved out of what we deleted before we did: its source is gone already.
+            "delete" if change.from_path.as_deref().is_some_and(|from| paths::within(from, &own.path)) => change.from_path = None,
+            "move" => {
+                let to = own.dest.as_deref().unwrap_or_default();
+                if let Some(path) = moved(&change.path, &own.path, to) { change.path = path; }
+                if let Some(from) = change.from_path.as_deref().and_then(|from| moved(from, &own.path, to)) { change.from_path = Some(from); }
+            }
+            _ => {}
+        }
+    }
+    Some(change)
+}
+
+/// Compares what is written with a local file, failing at the first difference.
+struct Compare { local: std::io::BufReader<File>, differs: bool }
+
+impl Compare {
+    fn at_end(&mut self) -> std::io::Result<bool> { Ok(std::io::Read::read(&mut self.local, &mut [0u8; 1])? == 0) }
+}
+
+impl Write for Compare {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut mine = vec![0u8; buf.len()];
+        let same = std::io::Read::read_exact(&mut self.local, &mut mine).is_ok() && mine == buf;
+        if !same { self.differs = true; return Err(std::io::Error::other("the contents differ")); }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
 
 struct Counting<'a> { inner: &'a mut File, count: u64 }
 

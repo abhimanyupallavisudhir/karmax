@@ -7150,7 +7150,10 @@ export class Gateway {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof SyncCursorError) return this.json(res, error.expired ? 410 : 400, { error: message, ...(error.expired ? { code: 'cursor_expired' } : {}) });
-          return this.json(res, error instanceof FileNotFoundError ? 404 : 502, { error: message });
+          if (error instanceof FileNotFoundError) return this.json(res, 404, { error: 'Nothing here' });
+          // Anything else is the server's: logged here, never told (it may name what the caller can't see).
+          console.error(`files/sync ${projectId}:`, error);
+          return this.json(res, 502, { error: 'Couldn’t read the project’s changes: try again.' });
         }
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
@@ -14911,7 +14914,12 @@ export class Gateway {
     }
     if (op === 'mkdir' || op === 'delete') {
       const where = named(raw.path);
-      return where ? { op, path: where } : { error: `${op} needs a path`, status: 400 };
+      if (!where) return { error: `${op} needs a path`, status: 400 };
+      if (op === 'delete' && raw.expect !== undefined) {
+        if (typeof raw.expect !== 'string' || !raw.expect) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
+        return { op, path: where, expect: raw.expect };
+      }
+      return { op, path: where };
     }
     if (op === 'copy' || op === 'move') {
       const from = named(raw.from), to = named(raw.to);

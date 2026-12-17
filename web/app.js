@@ -28219,9 +28219,11 @@ async function showInFinder(pid) {
 }
 async function removeFromFinder(pid) {
   try {
-    await finderSync()?.remove({ projectId: pid });
+    const done = await finderSync()?.remove({ projectId: pid });
     finderStatus.cached = null;
-    toast('Removed from Finder');
+    // Edits not yet in tavya were moved to a folder on this Mac, never deleted.
+    if (done?.kept) toast('Removed from Finder · edits kept on this Mac', false, { label: 'Show', fn: () => finderSync()?.reveal({ path: done.kept }).catch(() => {}) });
+    else toast('Removed from Finder');
   } catch (error) { toast(error.message || String(error), true); }
 }
 // A month before a project's token ends, a new one replaces it (the app revokes the old).
@@ -28249,7 +28251,7 @@ async function finderViewOptions(pid) {
   const added = status.domains.some((domain) => domain.projectId === pid);
   return added
     ? [{ group: 'This device', value: 'finder:show', search: 'finder mac show open sync', html: `<span title="${esc(FINDER_TIP)}">Show in Finder</span>` },
-      { group: 'This device', value: 'finder:remove', search: 'finder mac remove stop sync', html: `<span title="Takes it out of Finder. Nothing in tavya changes.">Remove from Finder</span>` }]
+      { group: 'This device', value: 'finder:remove', search: 'finder mac remove stop sync', html: `<span title="Takes it out of Finder. Edits not yet in tavya stay on this Mac.">Remove from Finder</span>` }]
     : [{ group: 'This device', value: 'finder:add', search: 'finder mac add sync drive desktop', html: `<span title="${esc(FINDER_TIP)}">Add to Finder</span>` }];
 }
 

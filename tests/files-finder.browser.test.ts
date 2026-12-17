@@ -26,7 +26,9 @@ function fakeMacApp(available: boolean) {
   const finder = {
     status: async () => (calls.push(['status', null]), available ? { available: true, domains: [...domains.values()] } : { available: false, reason: 'This build of the app isn’t signed for Finder.', domains: [] }),
     add: async (o: any) => { calls.push(['add', o]); domains.set(o.projectId, { projectId: o.projectId, name: o.name, expiresAt: o.expiresAt }); return { added: o.projectId }; },
-    remove: async (o: any) => { calls.push(['remove', o]); domains.delete(o.projectId); return { removed: o.projectId }; },
+    // An edit not yet uploaded: macOS moved it to a folder of kept edits rather than deleting it.
+    remove: async (o: any) => { calls.push(['remove', o]); domains.delete(o.projectId); return { removed: o.projectId, kept: '/Users/ada/Library/Application Support/FileProvider/Preserved/Holiday' }; },
+    reveal: async (o: any) => { calls.push(['reveal', o]); return { path: o.path }; },
     show: async (o: any) => { calls.push(['show', o]); return { path: '/Users/ada/Library/CloudStorage/tavya' }; },
     signal: async (o: any) => { calls.push(['signal', o]); return {}; },
     removeAll: async () => { calls.push(['removeAll', null]); domains.clear(); return {}; },
@@ -85,8 +87,16 @@ it('adds a project to Finder with a token for its Files, then shows and removes 
       await page.locator('.files-view-menu [role="option"]', { hasText: 'Show in Finder' }).click();
       await expect.poll(async () => (await page.evaluate('window.__finder.calls') as Array<[string, any]>).some(([op]) => op === 'show')).toBe(true);
       await page.locator('#files-view').click();
-      await page.locator('.files-view-menu [role="option"]', { hasText: 'Remove from Finder' }).click();
-      await page.locator('.toast', { hasText: 'Removed from Finder' }).waitFor();
+      const remove = page.locator('.files-view-menu [role="option"]', { hasText: 'Remove from Finder' });
+      expect(await remove.locator('[title]').getAttribute('title')).toMatch(/Edits not yet in tavya stay on this Mac/);
+      await remove.click();
+    });
+    await step('removing keeps edits not yet in tavya, and says where', async () => {
+      const toast = page.locator('.toast', { hasText: 'Removed from Finder · edits kept on this Mac' });
+      await toast.waitFor();
+      await toast.locator('button', { hasText: 'Show' }).click();
+      await expect.poll(async () => (await page.evaluate('window.__finder.calls') as Array<[string, any]>).filter(([op]) => op === 'reveal').map(([, o]) => o.path))
+        .toEqual(['/Users/ada/Library/Application Support/FileProvider/Preserved/Holiday']);
       await page.locator('#files-view').click();
       await page.locator('.files-view-menu [role="option"]', { hasText: 'Add to Finder' }).waitFor();
     });

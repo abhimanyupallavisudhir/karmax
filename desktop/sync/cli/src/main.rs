@@ -118,7 +118,13 @@ fn run(engine: &SyncEngine, command: &[String]) -> Result<Value, SyncError> {
             let parent = open(engine, folder)?;
             Ok(item(&engine.modify(source.id, None, ItemChanges { name: Some(name.into()), parent_id: Some(parent.id), contents: None }, None, None)?.item))
         }
-        "rm" => { let target = open(engine, &arg(1))?; engine.delete(target.id, Some(target.content_version), true)?; Ok(json!({ "deleted": arg(1) })) }
+        "rm" => {
+            // The version the person saw (an OS passes its own; TAVYA_BASE_VERSION stands in for it), else the one listed now.
+            let target = open(engine, &arg(1))?;
+            let base = std::env::var("TAVYA_BASE_VERSION").ok().unwrap_or(target.content_version);
+            engine.delete(target.id, Some(base), true)?;
+            Ok(json!({ "deleted": arg(1) }))
+        }
         "bench-list" => {
             let folder = open(engine, &arg(1))?;
             let started = Instant::now();

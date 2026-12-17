@@ -141,16 +141,13 @@ public final class FinderExtension: NSObject, NSFileProviderReplicatedExtension 
         let kind: ItemKind = type?.conforms(to: .folder) == true ? .folder : .file
         let parent = Ids.engine(itemTemplate.parentItemIdentifier)
         run(progress, { engine in
-            // Re-importing what the domain already had (after the system rebuilt it): the same item, not a copy.
-            let localSize: Int? = (try? url?.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-            if options.contains(.mayAlreadyExist), let existing = try engine.childNamed(parent: parent, name: name),
-               existing.kind == kind, kind == .folder || localSize.map({ UInt64(max(0, $0)) }) == existing.size {
-                completionHandler(FinderItem(existing), [], false, nil)
-                return
-            }
+            // Also how the system re-imports what the domain had (`.mayAlreadyExist`): the engine compares the bytes, so a
+            // file tavya holds exactly is that same item (nothing sent), and one edited here and never uploaded is kept
+            // beside tavya's as a conflict copy, never reported as tavya's.
             let item = try engine.create(parent: parent, name: name, kind: kind, contents: kind == .file ? url?.path : nil,
                                          progress: ProgressBridge(progress), cancel: cancel)
             // A name taken meanwhile: tavya kept both, and this file comes back under its conflict copy's name.
+            if item.name != name { self.signalWorkingSet() }
             completionHandler(FinderItem(item), [], false, nil)
         }, failed: { completionHandler(nil, [], false, $0) })
         return progress

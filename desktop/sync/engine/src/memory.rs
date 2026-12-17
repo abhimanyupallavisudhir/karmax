@@ -31,6 +31,12 @@ struct State {
     refuse_writes: Option<RemoteError>,
     /// The next download stops after this many bytes (once).
     drop_download_after: Option<u64>,
+    /// The next download ends early after this many bytes, as if complete (once): a server or proxy that cut it short.
+    short_download_after: Option<u64>,
+    /// The next change is made, but its answer never arrives (once).
+    lose_next_reply: bool,
+    /// Each listing takes this long.
+    list_delay: std::time::Duration,
     /// Calls made, by kind.
     calls: BTreeMap<&'static str, u64>,
     unauthorized: bool,
@@ -65,8 +71,17 @@ impl MemoryRemote {
     /// A place of the project: `data` (with a folder at `path`), `repository` or `wiki`.
     pub fn add_place(&self, place: &str, path: &str, kind: &str, writable: bool) {
         self.with(|s| {
-            s.places.push(Place { place: place.into(), path: path.into(), kind: kind.into(), version: None, logged: None, writable });
+            let shape = (kind == "data").then(|| "directory".to_string());
+            s.places.push(Place { place: place.into(), path: path.into(), kind: kind.into(), shape, version: None, logged: None, writable });
             if !path.is_empty() { make_folders(s, path); }
+        });
+    }
+
+    /// A data place of one file (a file kept as data where it is, e.g. in a repository's folder).
+    pub fn add_file_place(&self, place: &str, path: &str, bytes: &[u8], writable: bool) {
+        self.with(|s| {
+            s.places.push(Place { place: place.into(), path: path.into(), kind: "data".into(), shape: Some("file".into()), version: None, logged: None, writable });
+            write_node(s, path, bytes, true);
         });
     }
 
@@ -100,6 +115,9 @@ impl MemoryRemote {
     pub fn fail_next_write(&self, error: RemoteError) { self.with(|s| s.fail_next_write = Some(error)); }
     pub fn refuse_writes(&self, error: Option<RemoteError>) { self.with(|s| s.refuse_writes = error); }
     pub fn drop_next_download_after(&self, bytes: u64) { self.with(|s| s.drop_download_after = Some(bytes)); }
+    pub fn end_next_download_after(&self, bytes: u64) { self.with(|s| s.short_download_after = Some(bytes)); }
+    pub fn lose_next_reply(&self) { self.with(|s| s.lose_next_reply = true); }
+    pub fn slow_lists(&self, delay: std::time::Duration) { self.with(|s| s.list_delay = delay); }
     pub fn sign_out(&self) { self.with(|s| s.unauthorized = true); }
     pub fn calls(&self, kind: &str) -> u64 { self.with(|s| s.calls.get(kind).copied().unwrap_or(0)) }
 
@@ -212,6 +230,8 @@ impl Remote for MemoryRemote {
 
     fn list(&self, path: &str, after: Option<&str>, limit: u32) -> Result<Listing, RemoteError> {
         self.count("list")?;
+        let delay = self.with(|s| s.list_delay);
+        if !delay.is_zero() { std::thread::sleep(delay); }
         self.with(|s| {
             if !path.is_empty() && !matches!(s.nodes.get(path), Some(Node::Folder)) { return Err(RemoteError::NotFound(format!("Nothing at {path}"))); }
             let mut entries: Vec<RemoteEntry> = s.nodes.iter()
@@ -231,8 +251,8 @@ impl Remote for MemoryRemote {
     fn download(&self, path: &str, offset: u64, length: Option<u64>, expect: Option<&str>, out: &mut dyn Write, transfer: &mut dyn Transfer)
         -> Result<Downloaded, RemoteError> {
         self.count("download")?;
-        let (bytes, version, cut) = self.with(|s| match s.nodes.get(path) {
-            Some(Node::File { bytes, version, .. }) => Ok((bytes.clone(), version.clone(), s.drop_download_after.take())),
+        let (bytes, version, cut, short) = self.with(|s| match s.nodes.get(path) {
+            Some(Node::File { bytes, version, .. }) => Ok((bytes.clone(), version.clone(), s.drop_download_after.take(), s.short_download_after.take())),
             _ => Err(RemoteError::NotFound(format!("Nothing at {path}"))),
         })?;
         if expect.is_some_and(|e| e != version) { return Err(RemoteError::Conflict("It changed while downloading.".into())); }
@@ -244,6 +264,7 @@ impl Remote for MemoryRemote {
             if transfer.cancelled() { return Err(RemoteError::Cancelled); }
             let step = (end - at).min(64 * 1024);
             if let Some(cut) = cut { if at + step > offset + cut { out.write_all(&bytes[at as usize..(offset + cut) as usize]).unwrap(); return Err(RemoteError::Unavailable("dropped".into())); } }
+            if let Some(short) = short { if at + step > offset + short { out.write_all(&bytes[at as usize..(offset + short) as usize]).unwrap(); return Ok(Downloaded { version: Some(version), size }); } }
             out.write_all(&bytes[at as usize..(at + step) as usize]).map_err(|e| RemoteError::Refused(0, e.to_string()))?;
             at += step;
             transfer.progress(at, size);
@@ -288,9 +309,14 @@ impl Remote for MemoryRemote {
                     make_folders(s, &path);
                     None
                 }
-                Op::Delete { path } => {
+                Op::Delete { path, expect } => {
                     if !data_place(s, &path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
-                    if !s.nodes.contains_key(&path) { return Err(RemoteError::NotFound(format!("Nothing at {path}"))); }
+                    match (s.nodes.get(&path), &expect) {
+                        (None, _) => return Err(RemoteError::NotFound(format!("Nothing at {path}"))),
+                        (Some(Node::File { version, .. }), Some(expect)) if version != expect => return Err(RemoteError::Conflict(format!("{} changed since you opened it.", paths::name(&path)))),
+                        (Some(Node::Folder), Some(_)) => return Err(RemoteError::Conflict(format!("{} changed since you opened it.", paths::name(&path)))),
+                        _ => {}
+                    }
                     remove_node(s, &path);
                     None
                 }
@@ -306,6 +332,7 @@ impl Remote for MemoryRemote {
                 let made = (change.place.clone(), change.version.clone());
                 if !revisions.contains(&made) { revisions.push(made); }
             }
+            if std::mem::take(&mut s.lose_next_reply) { return Err(RemoteError::Unavailable("The answer never came.".into())); }
             Ok(Committed { version, revisions })
         })
     }

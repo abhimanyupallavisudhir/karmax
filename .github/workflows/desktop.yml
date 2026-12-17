@@ -12,9 +12,11 @@ name: Desktop
 # Each signing step checks its secrets and skips with a notice naming the
 # missing ones. Secrets and where they come from: desktop/README.md.
 # tavya in Finder (desktop/macos over the sync engine desktop/sync): the linux job
-# tests the engine (cargo test) and runs it against a local gateway; the mac job
-# builds it for both architectures, runs the extension's XCTest suite, and embeds
-# the File Provider extension in the app (signed only with its profiles).
+# tests the engine (cargo test) when desktop/sync changed; the mac job builds it for
+# both architectures, runs the extension's XCTest suite, and embeds the File
+# Provider extension in the app (signed only with its profiles). The engine against
+# a real server (tests/files-sync-engine.test.ts) runs in CI on every change, since
+# the server's routes are its contract.
 
 
 on:
@@ -31,9 +33,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/files-sync-engine.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/files-sync-engine.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -64,6 +66,7 @@ jobs:
       pull-requests: read
     outputs:
       mac: ${{ steps.filter.outputs.mac }}
+      sync: ${{ steps.filter.outputs.sync }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,9 +86,15 @@ jobs:
               - 'desktop/package.json'
               - 'desktop/package-lock.json'
               - '.github/workflows/desktop.yml'
+            sync:
+              - 'desktop/sync/**'
+              - '.github/workflows/desktop.yml'
 
   linux:
     name: linux (test, AppImage + .deb)
+    needs: changes
+    # Also on a manual run, when `changes` is skipped.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -110,6 +119,7 @@ jobs:
         working-directory: desktop
         run: npm test
       - name: Sync engine cache
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sync == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -118,10 +128,11 @@ jobs:
             desktop/sync/target
           key: sync-linux-${{ hashFiles('desktop/sync/Cargo.lock') }}
           restore-keys: sync-linux-
-      # The engine's own tests (an in-memory tavya), then its CLI for the test against a real gateway below.
+      # The engine's own tests (an in-memory tavya and a minimal HTTP server), only when the engine changed.
       - name: Sync engine (cargo test)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sync == 'true'
         working-directory: desktop/sync
-        run: cargo test --locked -p tavya-sync && cargo build --locked --release -p tavya-sync-cli
+        run: cargo test --locked -p tavya-sync
       # The end-to-end test boots a real gateway from the repository's own code.
       - name: Install the server (for the end-to-end test)
         run: npm ci --no-audit --no-fund && npm rebuild node-pty
@@ -133,10 +144,6 @@ jobs:
           sudo apt-get install -y -q libfuse2t64 || sudo apt-get install -y -q libfuse2
       - name: The app, end to end (Xvfb, against a local gateway)
         run: xvfb-run -a npx vitest run tests/desktop-app.electron.test.ts tests/offline-files.electron.test.ts tests/stylesheet-heal.electron.test.ts
-      - name: The sync engine against a local gateway
-        env:
-          TAVYA_SYNC_CLI: ${{ github.workspace }}/desktop/sync/target/release/tavya-sync
-        run: npx vitest run tests/files-sync-engine.test.ts
       - name: Build AppImage and .deb (x64, arm64)
         working-directory: desktop
         run: npm run dist:linux

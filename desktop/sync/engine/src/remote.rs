@@ -34,6 +34,8 @@ pub struct Place {
     pub path: String,
     /// `data`, `repository` or `wiki`.
     pub kind: String,
+    /// Data: `directory` (a folder of files) or `file` (one file, at `path`).
+    pub shape: Option<String>,
     pub version: Option<String>,
     /// Data: whether the log holds its current version's rows (false: re-list it).
     pub logged: Option<bool>,
@@ -140,17 +142,21 @@ pub struct Staged { pub id: String, pub reusable: bool }
 pub enum Op {
     Write { path: String, staged: Staged, expect: Expect },
     Mkdir { path: String },
-    /// Into tavya's Trash.
-    Delete { path: String },
+    /// Into tavya's Trash; a file only if it is still version `expect` (what the person saw), else Conflict.
+    Delete { path: String, expect: Option<String> },
     Move { from: String, to: String },
 }
 
 impl Op {
-    /// The paths the change names (whose log rows are the change's own).
-    pub fn paths(&self) -> Vec<&str> {
+    /// The paths the change names (whose log rows are the change's own), and what it did at each.
+    pub fn paths(&self) -> Vec<crate::db::OwnPath> {
+        use crate::db::OwnPath;
+        let one = |path: &String, op| vec![OwnPath { path: path.clone(), op, dest: None }];
         match self {
-            Op::Write { path, .. } | Op::Mkdir { path } | Op::Delete { path } => vec![path],
-            Op::Move { from, to } => vec![from, to],
+            Op::Write { path, .. } => one(path, "write"),
+            Op::Mkdir { path } => one(path, "mkdir"),
+            Op::Delete { path, .. } => one(path, "delete"),
+            Op::Move { from, to } => vec![OwnPath { path: from.clone(), op: "move", dest: Some(to.clone()) }, OwnPath { path: to.clone(), op: "moved", dest: None }],
         }
     }
 }

@@ -25,7 +25,8 @@ import type { RepositoryWriter } from './writer.js';
 export type TreeEdit =
   | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null; mtime?: number }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  /** `expect`: the content identity the file must still have (a sync client deletes only what it saw). */
+  | { op: 'delete'; path: string; expect?: string }
   | { op: 'copy' | 'move'; from: string; to: string }
   | GraftEdit;
 
@@ -163,6 +164,8 @@ export class TreeEditor {
       const { folder, name } = await this.place(edit.path, false, changes);
       const node = folder.nodes.get(name);
       if (!node) throw new EditRefused(`Nothing at ${edit.path}`, 'missing');
+      if (edit.expect !== undefined && (node.type !== 'file' || contentIdentity(contents(node)) !== edit.expect))
+        throw new EditRefused(`${edit.path.split('/').pop()} changed since you opened it.`, 'conflict');
       const counted = await this.count(node);
       this.remove(folder, name);
       this.add(edit.path, -counted.files, -counted.bytes);

@@ -6,9 +6,11 @@
 // the keychain group the extension reads — never the app's own device token, whose refresh token rotates on
 // every use (two processes refreshing it would revoke it).
 //   status() → {available, reason?, domains: [{projectId, name, expiresAt}]}
-//   add({projectId, name, token, expiresAt}) → {added}      remove({projectId}) → {removed}
+//   add({projectId, name, token, expiresAt}) → {added}      remove({projectId}) → {removed, kept?}
 //   show({projectId}) → opens it in Finder                  signal({projectId}) → asks it to read tavya's log now
-//   removeAll() → every domain gone, every token revoked (sign-out)
+//   removeAll() → {kept: [path]}: every domain gone, every token revoked (sign-out)
+//   reveal({path}) → opens a folder of kept edits (only one a removal named)
+// Removing a domain never loses an edit not yet in tavya: macOS moves such files to a folder (`kept`) instead.
 'use strict';
 const fs = require('node:fs');
 const os = require('node:os');
@@ -48,13 +50,19 @@ function finderPlugin({ native, origin, shell, fetch: fetcher = globalThis.fetch
       body: new URLSearchParams({ token }).toString() }).catch((error) => log(`finder: revoking a token failed: ${error.message}`));
   }
 
+  /** Folders of edits that removals kept (reveal opens only these). */
+  const keptFolders = new Set();
+
+  /** Takes a domain out of Finder; the folder its edits not yet uploaded were moved to, if any. */
   async function remove(projectId) {
-    const kept = config(projectId);
-    await native.remove(projectId).catch((error) => log(`finder: removing ${projectId} failed: ${error.message}`));
-    await revoke(kept?.token);
+    const signIn = config(projectId);
+    const kept = await native.remove(projectId).catch((error) => { log(`finder: removing ${projectId} failed: ${error.message}`); return undefined; });
+    await revoke(signIn?.token);
     native.keychainDelete(projectId);
     const state = native.stateDirectory(projectId);
     if (state) fs.rmSync(state, { recursive: true, force: true });
+    if (typeof kept === 'string' && kept) { keptFolders.add(kept); return kept; }
+    return undefined;
   }
 
   const unavailable = () => { throw { code: 'unavailable', message: availability.reason || 'Finder isn’t available here.' }; };
@@ -83,8 +91,14 @@ function finderPlugin({ native, origin, shell, fetch: fetcher = globalThis.fetch
       },
       remove: async ({ projectId }) => {
         if (!valid(projectId)) throw { code: 'invalid', message: 'Needs a project.' };
-        await remove(projectId);
-        return { removed: projectId };
+        const kept = await remove(projectId);
+        return { removed: projectId, ...(kept ? { kept } : {}) };
+      },
+      reveal: async ({ path: folder }) => {
+        if (!keptFolders.has(folder)) throw { code: 'invalid', message: 'Not a folder of kept edits.' };
+        const failed = await shell.openPath(folder);
+        if (failed) throw { code: 'failed', message: failed };
+        return { path: folder };
       },
       show: async ({ projectId }) => {
         if (!availability.ok) unavailable();
@@ -98,9 +112,10 @@ function finderPlugin({ native, origin, shell, fetch: fetcher = globalThis.fetch
         return {};
       },
       removeAll: async () => {
-        for (const domain of await domains().catch(() => [])) await remove(domain.projectId);
-        if (availability.ok) await native.removeAll().catch(() => {});
-        return {};
+        const kept = [];
+        for (const domain of await domains().catch(() => [])) { const folder = await remove(domain.projectId); if (folder) kept.push(folder); }
+        if (availability.ok) for (const folder of await native.removeAll().catch(() => [])) if (folder) { keptFolders.add(folder); kept.push(folder); }
+        return { kept };
       },
     },
     stop: () => { if (timer) timers.clearInterval(timer); },

@@ -11,10 +11,12 @@ import { projectActivity } from '../src/store/file-activity.js';
 // boundary") against a real gateway: its `tavya-sync` CLI lists, downloads, uploads (one request
 // and resumable), renames, deletes into Trash and keeps both on a conflict, through Files' own
 // API. The macOS File Provider extension calls the same engine. Needs the CLI built
-// (`cargo build --release -p tavya-sync-cli` in desktop/sync; desktop.yml does) — skipped without it.
+// (`cargo build --release -p tavya-sync-cli` in desktop/sync; ci.yml does on one shard) — skipped without it.
 
 const cli = process.env.TAVYA_SYNC_CLI ?? path.resolve('desktop/sync/target/release/tavya-sync');
 const built = fs.existsSync(cli);
+// Named (CI builds it for this run): never skipped silently.
+if (process.env.TAVYA_SYNC_CLI && !built) throw new Error(`TAVYA_SYNC_CLI names no engine: ${cli}`);
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -93,8 +95,13 @@ describe.skipIf(!built)('the sync engine against a real server', () => {
     expect(large.item.size).toBe(bytes.length);
     expect(crypto.createHash('sha256').update(await f.read('site/data/raw/pages/video.mov')).digest('hex')).toBe(crypto.createHash('sha256').update(bytes).digest('hex'));
     // An edit from the version it started from.
+    const before = (await (await f.get('site/data/raw/pages/a.txt', f.maintainer)).json()).version;
     const edited = await f.sync(['put', 'site/data/raw/pages/a.txt', f.file('a1.txt', 'alpha, edited on the Mac\n')]);
     expect(edited.conflictCopy).toBeNull();
+    // The same bytes again from the version before (the answer to a save was lost, and the OS tries again): ours, no copy.
+    const again = await f.sync(['put', 'site/data/raw/pages/a.txt', f.file('a1-again.txt', 'alpha, edited on the Mac\n')], { env: { TAVYA_BASE_VERSION: before } });
+    expect(again.conflictCopy).toBeNull();
+    expect(again.item.version).toBe(edited.item.version);
     // Someone else changed it meanwhile: both kept, the Mac's beside it.
     expect(await f.change([{ op: 'write', path: 'site/data/raw/pages/a.txt', text: 'theirs\n' }])).toBe(200);
     const raced = await f.sync(['put', 'site/data/raw/pages/a.txt', f.file('a2.txt', 'ours\n')], { env: { TAVYA_BASE_VERSION: edited.item.version } });
@@ -105,6 +112,10 @@ describe.skipIf(!built)('the sync engine against a real server', () => {
     const moved = await f.sync(['mv', 'site/data/raw/pages/new.txt', 'site/data/raw/new-name.txt']);
     expect(moved.id).toBe(made.item.id);
     expect((await f.read('site/data/raw/new-name.txt')).toString()).toBe('from the Mac\n');
+    // Changed on tavya since the engine saw it: tavya refuses the delete (the version it names is not the file's).
+    expect(await f.change([{ op: 'write', path: 'site/data/raw/new-name.txt', text: 'changed on tavya\n' }])).toBe(200);
+    expect(await f.sync(['rm', 'site/data/raw/new-name.txt'], { env: { TAVYA_BASE_VERSION: moved.version } })).toMatchObject({ error: 'deletion-rejected' });
+    expect((await f.read('site/data/raw/new-name.txt')).toString()).toBe('changed on tavya\n');
     expect(await f.sync(['rm', 'site/data/raw/new-name.txt'])).toEqual({ deleted: 'site/data/raw/new-name.txt' });
     const trash = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/trash`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any;
     expect(JSON.stringify(trash)).toContain('new-name.txt');

@@ -54,7 +54,8 @@ export type FileChange =
     /** A resumable upload's bytes, stored already in its data (then `source` is unused). */
     stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  /** Into Trash. `expect`: the version the file must still be (a sync client's delete of what it last saw); else 409. */
+  | { op: 'delete'; path: string; expect?: string }
   /** From this view, or `fromView` (a paste from another view or the default). */
   | { op: 'copy' | 'move'; from: string; to: string; fromView?: FileView };
 
@@ -155,7 +156,8 @@ interface GitPlace { name: string; segments: string[]; role: 'development' | 'pr
  * `expect`: the content identity a write replaces (an editor's save), or null for a new file. */
 export type DataOp =
   | { op: 'write'; path: string; source: string; expect?: string | null; stored?: { content: string[]; size: number } }
-  | { op: 'delete' | 'mkdir'; path: string }
+  | { op: 'mkdir'; path: string }
+  | { op: 'delete'; path: string; expect?: string }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 /** One index operation inside a checkout. */
@@ -494,6 +496,7 @@ export class ProjectFileChanges {
         uploads.push({ rel: tmp, source: change.source });
         ops.push({ op: 'write', path: guard(change.path), tmp, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       } else if (change.op === 'copy' || change.op === 'move') ops.push({ op: change.op, from: guard(change.from), to: guard(change.to) });
+      else if (change.op === 'delete' && change.expect !== undefined) throw new FileAccessError('A delete in a task’s files can’t name a version: delete it without one.');
       else ops.push({ op: change.op, path: guard((change as { path: string }).path) });
     }
     const access = await this.deps.openWorld(places.taskId, places.handle);
@@ -596,9 +599,14 @@ export class ProjectFileChanges {
           // An editor's save checks the version it opened, as in Git.
           if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
           addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
+        } else if (change.op === 'delete' && change.expect !== undefined) {
+          // A sync client deletes only the version it saw (checked again under the data's lock).
+          await this.checkDeleted(projectId, view, change.path, change.expect, options);
+          addData(at.mount, { op: 'delete', path: at.inside, expect: change.expect });
         } else addData(at.mount, { op: change.op, path: at.inside } as DataOp);
         continue;
       }
+      if (change.op === 'delete' && change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
       if (change.op === 'write') add(at.place, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       else add(at.place, { op: change.op as 'mkdir' | 'delete', path: at.inside });
     }
@@ -638,6 +646,12 @@ export class ProjectFileChanges {
       if (commit) result.commits.push({ repository: place.name, branch: place.branch, commit });
     }
     return result;
+  }
+
+  /** A delete that names the version it saw: still that version, else 409 (gone: 404). Data checks it again under its lock. */
+  private async checkDeleted(projectId: string, view: FileView, where: string, expect: string, options: ApplyOptions): Promise<void> {
+    const current = await this.deps.files.stat(projectId, where, { data: options.data, view });
+    if (current.kind !== 'file' || current.version !== expect) throw new FileConflictError(`${where.split('/').pop()} changed since you opened it.`);
   }
 
   private async checkDataVersion(projectId: string, view: FileView, where: string, expect: string | null, options: ApplyOptions): Promise<void> {
@@ -834,7 +848,7 @@ export class ProjectFileChanges {
 type LocalChange =
   | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string; stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  | { op: 'delete'; path: string; expect?: string }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 interface IndexEntry { mode: string; object: string; path: string }

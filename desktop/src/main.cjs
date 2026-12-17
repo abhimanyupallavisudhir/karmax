@@ -274,7 +274,12 @@ function start() {
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
         ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
         // Signing out also takes every project out of Finder and revokes their tokens.
-        clearDeviceToken: async () => { await deviceToken.clear(); await finder?.methods.removeAll().catch(() => {}); },
+        clearDeviceToken: async () => {
+          await deviceToken.clear();
+          const kept = (await finder?.methods.removeAll().catch(() => null))?.kept ?? [];
+          // Edits not yet in tavya were moved out of Finder, never deleted: say where.
+          if (kept.length) notify('Edits kept on this Mac', 'Not yet in tavya. Click to open them.', () => shell.openPath(kept[0]));
+        },
       },
     });
     bridge.register('TavyaRelay', {
@@ -422,7 +427,9 @@ function openExternal(url) {
   } catch { /* not a URL */ }
 }
 
-function notify(title, body) {
+function notify(title, body, onClick) {
   if (!Notification.isSupported()) return log(title, body);
-  new Notification({ title, body, silent: true }).show();
+  const notification = new Notification({ title, body, silent: true });
+  if (onClick) notification.on('click', onClick);
+  notification.show();
 }
