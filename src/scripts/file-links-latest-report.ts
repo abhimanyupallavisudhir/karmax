@@ -32,9 +32,9 @@ import { paths } from '../config/paths.js';
 import { deploymentConfig, hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
 import { isPostgresTarget, openSqlDatabase } from '../store/sql.js';
 import { Store } from '../store/db.js';
-import { Vault, movedToDatabase } from '../autonomy/vault.js';
+import { RETIRED_VAULT, Vault } from '../autonomy/vault.js';
 import { DatabaseVault } from '../autonomy/vault-database.js';
-import { databaseKek } from '../autonomy/vault-backend.js';
+import { databaseKek, vaultMoved } from '../autonomy/vault-backend.js';
 import { CredentialBroker } from '../autonomy/broker.js';
 import { LocalObjectStore, S3ObjectStore, managedS3Options } from '../store/objects.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -62,8 +62,10 @@ const store = new Store(target);
 store.db = db;
 try {
   const files = process.argv.includes('--no-paths') ? undefined : await (async () => {
-    const vault = movedToDatabase(p.vault)
-      ? await DatabaseVault.open(db, { kek: databaseKek(p.vault, { readOnly: true }), readOnly: true })
+    // As the app opens it (openSecretVault): on PostgreSQL the vault is rows of the database once moved there (data epoch 5).
+    if (db.dialect === 'postgres' && !(await vaultMoved(db))) throw new Error('the vault has not moved into the database yet: run this with the release that runs here');
+    const vault = db.dialect === 'postgres'
+      ? await DatabaseVault.open(db, { kek: databaseKek(p.vault, { readOnly: true }), readOnly: true, retired: path.join(p.vault, RETIRED_VAULT) })
       : new Vault(p.vault, { readOnly: true });
     const broker = new CredentialBroker(vault);
     const objects = process.env.KARMAX_OBJECT_STORE === 's3' ? new S3ObjectStore(managedS3Options()) : new LocalObjectStore(p.objects);
