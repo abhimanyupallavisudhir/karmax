@@ -13,8 +13,8 @@ export type WritableKind = 'data' | 'index' | 'snapshots' | 'locks';
 /**
  * Where a repository's files are: listed, read whole, or read in part (a
  * blob's bytes out of a pack). The reader needs nothing else; the writer
- * (writer.ts) also adds files, and removes only its own locks: a repository
- * is append-only to it, as to a world.
+ * (writer.ts) also adds files, and removes only its own locks and, after a
+ * failed write, the packs it stored itself that no index lists yet.
  */
 export interface RepositoryBackend {
   list(kind: Exclude<FileKind, 'config'>): Promise<string[]>;
@@ -22,10 +22,13 @@ export interface RepositoryBackend {
   /** `length` bytes from `offset` of a file; `signal` aborting abandons the read. */
   readRange(kind: FileKind, name: string, offset: number, length: number, signal?: AbortSignal): Promise<Buffer>;
   /** Add a file named by its content's SHA-256. `quota`: refuse it over the
-   * organization's storage quota (RepositoryQuotaExceeded). */
-  write?(kind: WritableKind, name: string, data: Buffer, options?: { quota?: boolean }): Promise<void>;
+   * organization's storage quota (RepositoryQuotaExceeded). `signal`
+   * aborting gives the write up (the writer's stall deadline). */
+  write?(kind: WritableKind, name: string, data: Buffer, options?: { quota?: boolean; signal?: AbortSignal }): Promise<void>;
   /** Remove a lock this process wrote. */
   unlock?(name: string): Promise<void>;
+  /** Remove a pack this process stored that no index lists (a failed write's: RepositoryWriter.abandon). */
+  remove?(kind: 'data', name: string): Promise<void>;
 }
 
 /** The organization's storage quota has no room for a file. */
@@ -51,13 +54,18 @@ export class RepositoryFileMissing extends Error {
 export class StoreBackend implements RepositoryBackend {
   constructor(private readonly deps: { store: Pick<Store, 'listRepositoryFiles' | 'repositoryFile'>; objects: () => Promise<ObjectStore>; repository: string;
     /** How a file is added as the repository server adds one (resource-repository.ts storeRepositoryFile). */
-    write?: (kind: WritableKind, name: string, data: Buffer, options: { quota: boolean }) => Promise<void>;
-    unlock?: (name: string) => Promise<void> }) {
-    if (deps.write) this.write = (kind, name, data, options) => deps.write!(kind, name, data, { quota: options?.quota ?? false });
+    write?: (kind: WritableKind, name: string, data: Buffer, options: { quota: boolean; signal?: AbortSignal }) => Promise<void>;
+    unlock?: (name: string) => Promise<void>;
+    /** How a file is removed as the repository server removes one (its row, then its object). */
+    remove?: (kind: 'data', name: string) => Promise<void> }) {
+    if (deps.write) this.write = (kind, name, data, options) => deps.write!(kind, name, data,
+      { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) });
     if (deps.unlock) this.unlock = (name) => deps.unlock!(name);
+    if (deps.remove) this.remove = (kind, name) => deps.remove!(kind, name);
   }
   readonly write?: RepositoryBackend['write'];
   readonly unlock?: RepositoryBackend['unlock'];
+  readonly remove?: RepositoryBackend['remove'];
 
   async list(kind: Exclude<FileKind, 'config'>): Promise<string[]> {
     return (await this.deps.store.listRepositoryFiles(this.deps.repository, kind)).map((file) => file.name);
@@ -143,6 +151,10 @@ export class DirectoryBackend implements RepositoryBackend {
 
   async unlock(name: string): Promise<void> {
     await fs.promises.rm(this.file('locks', name), { force: true });
+  }
+
+  async remove(kind: 'data', name: string): Promise<void> {
+    await fs.promises.rm(this.file(kind, name), { force: true });
   }
 
   private file(kind: FileKind, name: string): string {

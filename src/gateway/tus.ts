@@ -48,7 +48,10 @@ export function tusAnswer(req: http.IncomingMessage, res: http.ServerResponse, m
   const declared = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : undefined;
   const drop = () => {
     if (method !== 'PATCH' || req.readableEnded) return;
-    if (declared !== undefined && declared <= UPLOAD_DRAIN_MAX) req.resume(); else { res.setHeader('connection', 'close'); req.resume(); }
+    // A body read in part (a part refused after its first bytes: its async iterator listens for 'readable')
+    // no longer flows on resume(), and would hold the connection: it closes instead.
+    if (declared !== undefined && declared <= UPLOAD_DRAIN_MAX && !req.listenerCount('readable')) req.resume();
+    else { res.setHeader('connection', 'close'); req.resume(); }
   };
   return (status: number, headers: Record<string, string>, error?: string) => {
     drop();

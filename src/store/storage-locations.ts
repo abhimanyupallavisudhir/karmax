@@ -182,7 +182,9 @@ class PrefixedObjectStore implements ObjectStore {
     if (inner.head) this.head = (key, options) => inner.head!(this.key(key), options);
     if (inner.getStream) this.getStream = (key, range) => inner.getStream!(this.key(key), range);
   }
-  put(key: string, data: Buffer, contentType?: string): Promise<void> { return this.inner.put(this.key(key), data, contentType); }
+  put(key: string, data: Buffer, contentType?: string, options?: { signal?: AbortSignal }): Promise<void> {
+    return this.inner.put(this.key(key), data, contentType, options);
+  }
   get(key: string): Promise<Buffer> { return this.inner.get(this.key(key)); }
   delete(key: string, options?: ObjectRequestOptions): Promise<void> { return this.inner.delete(this.key(key), options); }
   private key(key: string): string { return this.prefix ? `${this.prefix}/${key}` : key; }

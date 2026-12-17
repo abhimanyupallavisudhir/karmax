@@ -147,11 +147,12 @@ import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, listingPageOf, pageListing, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
-import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
+import { RESUMABLE_OFF, ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
+import { nativeReads } from '../world/restic-native/index.js';
 import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
 import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
@@ -7560,7 +7561,7 @@ export class Gateway {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409 : error instanceof StorageQuotaError ? 507
-            : error instanceof FileAccessError || error instanceof ResourceTooLargeError ? 403 : 502, { error: message });
+            : error instanceof FileAccessError || error instanceof ResourceTooLargeError ? 403 : error instanceof UploadError ? error.status : 502, { error: message });
         } finally {
           fs.rmSync(scratch, { recursive: true, force: true });
           for (const id of used) this.dropFileUpload(id);
@@ -15423,6 +15424,8 @@ export class Gateway {
       store,
       accounts: this.deps.fileImports?.accounts ?? this.importAccounts(),
       target: async (projectId, destination, caller) => {
+        // The escape hatch (KARMAX_RESTIC_NATIVE=0): an import writes natively only (one under way waits, FileImports.storageError).
+        if (!nativeReads()) throw new ImportRefusal('Imports are off on this server for now: try again later.', 503);
         try {
           const place = await this.fileChanges(() => caller.principal).uploadTarget(projectId, { kind: 'default' }, `${destination}/.import`,
             { keep: 'data', dataFolder: destination }, { data: true, mayKeep: async () => true });
@@ -16196,7 +16199,8 @@ export class Gateway {
         try { return await this.fileChanges(() => linkActor(link)).uploadTarget(link.projectId, view, where, {}, { data: true, mayKeep: async () => true }); }
         catch (error) {
           // Native writes turned off: the drop page sends files in one request instead.
-          if (error instanceof FileAccessError && error.message === RESUMABLE_UNAVAILABLE) throw new UploadError(error.message, 501);
+          if ((error instanceof FileAccessError && error.message === RESUMABLE_UNAVAILABLE) || (error instanceof UploadError && error.message === RESUMABLE_OFF))
+            throw new UploadError(error.message, 501);
           throw error;
         }
       },
