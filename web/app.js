@@ -41918,8 +41918,8 @@ async function enhanceDownloadPage() {
   const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
   const version = $('#download-version');
   if (!version) return;
-  // No release yet, or none with this computer's file yet (Windows' first): coming soon.
-  if (latest && (!latest.version || !latest.files?.[target.file])) {
+  // No release yet; or, for Windows (which joined after the first releases), none with its installer yet: coming soon.
+  if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
   } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');

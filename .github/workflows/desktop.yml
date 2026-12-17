@@ -483,6 +483,13 @@ jobs:
           Remove-AppxPackage -Package $package.PackageFullName
       # The provider against a real tavya on this Windows: the gateway from this repository's own code (restic's Windows
       # build for the server's own commands), tests/files-explorer.test.ts driving tavya-files.exe and the file system.
+      # restic's Windows build for the server's own commands (src/world/restic-release.json pins it; the same digest).
+      - uses: ./.github/actions/pinned-download
+        if: ${{ !cancelled() }}
+        with:
+          url: https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip
+          sha256: da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d
+          path: ${{ runner.temp }}/restic.zip
       - name: Install the server (for the end-to-end test)
         id: server
         if: ${{ !cancelled() }}
@@ -490,12 +497,8 @@ jobs:
         shell: bash
         run: |
           npm ci --no-audit --no-fund
-          version="$(node -p "require('./src/world/restic-release.json').version")"
-          curl -sSfL -o "$RUNNER_TEMP/restic.zip" "https://github.com/restic/restic/releases/download/v$version/restic_${version}_windows_amd64.zip"
-          # From stdin: on Windows sha256sum escapes a path with backslashes (and prefixes its hash with one).
-          sha="$(sha256sum < "$RUNNER_TEMP/restic.zip" | cut -d' ' -f1)"
-          expected="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
-          [ "$sha" = "$expected" ] || { echo "::error::restic for Windows does not match its pinned digest"; exit 1; }
+          pinned="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
+          [ "$pinned" = da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d ] || { echo "::error::restic-release.json moved on: update the Windows restic download above"; exit 1; }
           powershell -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$RUNNER_TEMP/restic.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP/restic")'"
           echo "KARMAX_RESTIC=$(cygpath -w "$(ls "$RUNNER_TEMP"/restic/restic*.exe)")" >> "$GITHUB_ENV"
       - name: tavya in File Explorer against a real server (vitest)
