@@ -3,7 +3,7 @@ import { identitySqliteDatabase } from '../store/identity-sqlite.js';
 import { keepLostConnectionsCaught, PatientPool } from '../store/async-sql.js';
 import { betterAuth } from 'better-auth';
 import { admin, genericOAuth } from 'better-auth/plugins';
-import { createAuthEndpoint } from 'better-auth/api';
+import { createAuthEndpoint, isAPIError } from 'better-auth/api';
 import { setSessionCookie } from 'better-auth/cookies';
 import { getMigrations } from 'better-auth/db/migration';
 import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
@@ -28,6 +28,18 @@ export interface IdentityUser {
 export interface IdentitySession {
   session: { id: string; userId: string; expiresAt: Date | string };
   user: IdentityUser;
+}
+
+/** A session could not be checked (the identity database unreachable, a
+ * timeout): not the same as having none. Answered 503, so the console keeps
+ * the person signed in and tries again instead of showing the sign-in page. */
+export class SessionUnavailableError extends Error {
+  readonly status = 503;
+  readonly code = 'session_unavailable';
+  constructor(cause: unknown) {
+    super('Could not check your session. Try again in a moment.', { cause });
+    this.name = 'SessionUnavailableError';
+  }
 }
 
 /** The outbound-email surface identity needs for confirmation / reset mail.
@@ -556,10 +568,33 @@ export class IdentityService {
     return { profile, authentication: { providers: (await this.providersForUser(userId)).sort() } };
   }
 
-  async session(headers: Headers): Promise<IdentitySession | undefined> {
-    const result = await this.auth.api.getSession({ headers }).catch(() => null);
-    if (result?.user && await this.accountClosed?.(String(result.user.id))) return undefined;
-    return result?.session && result?.user ? result as IdentitySession : undefined;
+  /**
+   * The person a request's session cookie names; undefined only when there is
+   * definitely none (no cookie, unknown, expired, revoked). A lookup that could
+   * not answer (the database away, a timeout) throws SessionUnavailableError:
+   * "signed out" must never stand for "could not check", or every hiccup signs
+   * people out (task #1551).
+   *
+   * `setCookie` is the session cookie Better Auth renews when it rolls the
+   * session forward (once per `updateAge`). The caller must send it: the row's
+   * expiry moves on in the database either way, but the browser keeps the
+   * cookie it got at sign-in, which dies `expiresIn` after it — so without it a
+   * person active every day was signed out exactly 14 days after signing in.
+   */
+  async session(headers: Headers): Promise<(IdentitySession & { setCookie?: string[] }) | undefined> {
+    let result: Awaited<ReturnType<typeof this.auth.api.getSession>>;
+    let responseHeaders: Headers | undefined;
+    try {
+      ({ response: result, headers: responseHeaders } = await this.auth.api.getSession({ headers, returnHeaders: true }));
+    } catch (error) {
+      // Better Auth's own "no such session" (one deleted while it was being rolled forward).
+      if (isAPIError(error) && error.statusCode === 401) return undefined;
+      throw new SessionUnavailableError(error);
+    }
+    if (!result?.session || !result?.user) return undefined;
+    if (await this.accountClosed?.(String(result.user.id))) return undefined;
+    const setCookie = responseHeaders?.getSetCookie?.() ?? [];
+    return { ...(result as IdentitySession), ...(setCookie.length ? { setCookie } : {}) };
   }
 
   async signIn(email: string, password: string, headers?: Headers): Promise<Response> {
