@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import {
   claimFileUpload, countOpenFileUploads, fileUploadContent, fileUploadPartTrees, getFileUpload, insertFileUpload, listFileUploads, outstandingUploadBytes,
-  recordFileUploadPart, releaseFileUploadClaim, renewFileUploadClaim, type FileUploadRow,
+  linkPrincipal, recordFileUploadPart, releaseFileUploadClaim, renewFileUploadClaim, type FileUploadRow,
 } from '../store/file-uploads.js';
 import { RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from './restic-native/index.js';
 
@@ -84,8 +84,11 @@ export class ResumableUploads {
   private now(): number { return (this.deps.now ?? Date.now)(); }
 
   /** A new upload: within the person's open uploads, and its declared size
-   * within the organization's quota beside what other open uploads still
-   * have to send (decided on exact totals: a stale one never refuses). */
+   * within the organization's quota beside what members' open uploads still
+   * have to send (decided on exact totals: a stale one never refuses). A
+   * guest's (an upload link's) is checked the same way, but once made speaks
+   * for nothing: its bytes count as they arrive (`receive`), so declaring the
+   * quota and sending nothing holds no member back. */
   async create(request: UploadRequest): Promise<FileUploadRow> {
     const { store } = this.deps;
     const now = this.now();
@@ -142,6 +145,12 @@ export class ResumableUploads {
     const remaining = upload.size - upload.received;
     const release = () => releaseFileUploadClaim(store.db, id, by).catch(() => undefined);
     if (length !== undefined && length > remaining) { await release(); throw new UploadError(`This upload has ${remaining} bytes left to send.`, 413, upload.received); }
+    // A guest's part: only into room that members' open uploads have not spoken for, nor other guests' parts arriving now.
+    const incoming = Math.min(length ?? remaining, remaining);
+    if (linkPrincipal(principal) && incoming > 0) {
+      try { await this.guestRoom(upload, incoming, now); }
+      catch (error) { await release(); throw error; }
+    }
     // The first bytes first: a part with none changes nothing (and stores nothing).
     const iterator = bounded(body, remaining)[Symbol.asyncIterator]();
     let first: IteratorResult<Uint8Array>;
@@ -174,6 +183,16 @@ export class ResumableUploads {
       if (error instanceof RepositoryLockLost) throw new UploadError('The storage stopped answering: send this part again.', 503, upload.received);
       throw error;
     } finally { clearInterval(renew); }
+  }
+
+  /** Room for `incoming` more bytes of a guest's upload beside members' open uploads and other guests' parts arriving now
+   * (their declared rest: a guest's part never runs into room a member's upload holds); else 507. */
+  private async guestRoom(upload: FileUploadRow, incoming: number, now: number): Promise<void> {
+    const place = await this.deps.storage.uploadPlace(upload.attachmentId);
+    if (!place.storageLocationId) return;
+    const spoken = await outstandingUploadBytes(this.deps.store.db, upload.organizationId, now, { except: upload.id });
+    const over = (usage: { retainedBytes: number; quotaBytes?: number | null }) => usage.quotaBytes != null && usage.retainedBytes + spoken + incoming > usage.quotaBytes;
+    if (over(await this.deps.store.storageLocationUsageForQuota(place.storageLocationId, over))) throw new UploadError(NO_ROOM, 507, upload.received);
   }
 
   /** Give an upload up: it and what it stored go (the next prune reclaims the bytes). */
