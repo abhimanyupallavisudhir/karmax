@@ -124,9 +124,7 @@ const URGENCY_PARAMETER = {
 /** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
 const HEADLINE_PARAMETER = {
   type: 'string',
-  maxLength: 120,
-  description: 'Optional: what a phone notification says, as a short request to the person (≤60 characters, e.g. "Approve the launch plan"). '
-    + 'No numbers, codes, amounts, links, emails or phone numbers: they are removed. Default: a fixed line such as "Reply to #12".',
+  description: 'Notification title, ≤60 chars, no numbers or links.',
 } as const;
 
 /**

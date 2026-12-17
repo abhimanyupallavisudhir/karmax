@@ -155,12 +155,14 @@ it('a background tab still counts and announces what asks for its person', async
     await expect.poll(() => sockets.length).toBe(1);
     const before = ui.calls.length;
     inbox = [{ id: 'i1', organizationId: 'o', taskId: 't1', kind: 'escalated', urgency: 'high', unread: true, actionable: true,
-      task: { id: 't1', num: 7, title: 'Pick the launch date', projectId: 'p' } }];
+      task: { id: 't1', num: 7, title: 'Pick the launch date', projectId: 'p' },
+      // What the inbox API adds (src/domain/alert-text.ts): the same words and tag as the push.
+      alert: { title: 'Reply to #7', body: 'Pick the launch date', tag: 'tavya:t1' } }];
     // Work the hidden page does not show changes nothing; an ask is fetched and announced.
     sockets[0]!.send(JSON.stringify({ type: 'agent.activity', taskId: 't1', projectId: 'p', payload: {} }));
     sockets[0]!.send(JSON.stringify({ type: 'task.escalated', taskId: 't1', projectId: 'p', payload: {} }));
     await expect.poll(() => ui.page.title()).toMatch(/^\(1\) /);
-    expect(await ui.run('window.announced')).toEqual(['Pick the launch date — HIGH · #7 · escalated']);
+    expect(await ui.run('window.announced')).toEqual(['Reply to #7 — Pick the launch date']);
     // Only the inbox was read: the list and the sidebar wait until someone looks.
     expect(ui.calls.slice(before).map((call) => call.path.split('?')[0])).toEqual(['/api/inbox']);
     await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['counts', 'search']);
