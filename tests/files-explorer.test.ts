@@ -124,7 +124,7 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     const trash = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/trash`, { headers: { authorization: `Bearer ${token}` } })).json();
     expect(JSON.stringify(trash)).toContain('renamed.csv');
 
-    stage('tavya's change');
+    stage("tavya's change");
     // tavya's changes reach the placeholders (the app signals; the provider also reads the log every minute).
     expect(await change([{ op: 'write', path: 'site/data/raw/pages/from-web.txt', text: 'from the web' }])).toBe(200);
     await helper(['signal']);
