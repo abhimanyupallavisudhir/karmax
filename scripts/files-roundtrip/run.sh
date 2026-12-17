@@ -15,7 +15,7 @@ REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 ROOT=${RT_ROOT:-/opt/rt}
 name=${1:?branch or master}; sha=${2:?sha}; shift 2
 NODE_IMAGE=node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
-OUT=$ROOT/results/$name-${sha:0:12}
+OUT=$ROOT/results/${RT_LABEL:-$name}-${sha:0:12}   # RT_LABEL: another results folder (e.g. timing-master)
 rm -rf "$OUT"; mkdir -p "$OUT"
 
 # The pinned restic, as worlds check it.

@@ -39,6 +39,10 @@ const WORLD_BIG_MB = Number(option('world-big-mb', '1200'));
 const UPLOAD_BIG_BYTES = Number(option('upload-big-bytes', String(2.5 * 1024 ** 3)));
 const UPLOAD_MID_BYTES = Number(option('upload-mid-bytes', String(400 * 1024 ** 2)));
 const CONCURRENT_BYTES = Number(option('concurrent-bytes', String(600 * 1024 ** 2)));
+/** `--timing-rounds N`: only what branch and master can both do, N times, each round in a
+ *  project of its own (so a restore restores only that round's data): the world save, a NEW
+ *  task's restore of it, one small edit, one 400 MiB one-request upload. */
+const TIMING_ROUNDS = Number(option('timing-rounds', '0'));
 fs.mkdirSync(out, { recursive: true });
 
 // ---------------------------------------------------------------- recording
@@ -61,8 +65,12 @@ class StepFailed extends Error {}
  *  prerequisites failed is NOT RUN (never passed). */
 async function step<T>(name: string, run: () => Promise<T>, opts: { needs?: unknown[] } = {}): Promise<T | undefined> {
   if (opts.needs?.some((value) => value === undefined || value === false)) {
-    steps.push({ name, status: 'NOT RUN', detail: 'a step it depends on failed' });
-    log(`NOT RUN  ${name}`); save();
+    // Already listed as NOT RUN with its reason (master's steps it cannot run): once.
+    const code = name.split(' ')[0];
+    if (!steps.some((entry) => entry.status === 'NOT RUN' && entry.name.split(' ')[0] === code)) {
+      steps.push({ name, status: 'NOT RUN', detail: 'a step it depends on failed' });
+      log(`NOT RUN  ${name}`); save();
+    }
     return undefined;
   }
   const started = Date.now();
@@ -350,6 +358,82 @@ function atEscape(text: string): string {
 const here = path.dirname(new URL(import.meta.url).pathname);
 const GEN = atEscape(fs.readFileSync(path.join(here, 'world-gen.py'), 'utf8'));
 const VERIFY = atEscape(fs.readFileSync(path.join(here, 'world-verify.py'), 'utf8'));
+
+// ---------------------------------------------------------------- timing rounds (branch vs master)
+async function timing(rounds: number) {
+  const password = `rt-${randomBytes(12).toString('hex')}`;
+  const setup = await step('setup: administrator, organization (Team gift), mock agent, local E2B', async () => {
+    await call('POST', '/api/setup', { name: 'Round Trip Owner', email: `owner-${tag}@roundtrip.invalid`, password });
+    s.orgId = (await call('POST', '/api/organizations', { name: `Round Trip ${tag}` })).id;
+    const gift = await request('POST', `/api/organizations/${s.orgId}/subscription/gift`, { json: { plan: 'team', seats: 1 }, headers: { 'idempotency-key': `roundtrip-gift-${tag}` } });
+    check(gift.status === 200 || gift.status === 201, `gift → ${gift.status}`);
+    await call('PUT', `/api/profiles?organizationId=${s.orgId}`, { role: 'do', provider: 'mock', mcpConnections: [] });
+    await call('PUT', `/api/organizations/${s.orgId}/world-providers/e2b`, { apiKey: `e2b_${randomBytes(20).toString('hex')}`, name: 'Local E2B stand-in' });
+    return `organization ${s.orgId}`;
+  });
+  const results: Record<string, number | undefined>[] = [];
+  for (let round = 1; round <= rounds; round++) {
+    const row: Record<string, number | undefined> = { round };
+    results.push(row);
+    const project = await step(`T${round}.0 project with writable data`, async () => {
+      s.projectId = (await call('POST', `/api/organizations/${s.orgId}/projects`, { name: `${PROJECT} t${round}` })).id;
+      await call('PUT', `/api/settings/project/${s.projectId}/software-dev`, { values: mockParams });
+      s.resourceId = (await call('POST', `/api/projects/${s.projectId}/resources`, { name: RESOURCE, driver: 'volume@1', access: 'write',
+        isolation: 'fork', publish: 'review', target: { kind: 'path', path: DATA } })).id;
+      return `project ${s.projectId}, data ${s.resourceId}`;
+    }, { needs: [setup] });
+    const written = await step(`T${round}.1 world writes ${SMALL_FILES} small files + 3 medium + one ${WORLD_BIG_MB} MiB file`, async () => {
+      const { id } = await mockTask(`Timing ${round}: write`, [`@write rt-gen.py :: ${GEN}`, `@run python3 rt-gen.py ${DATA} ${SMALL_FILES} ${WORLD_BIG_MB} A.tsv`]);
+      const failed = await commandFailures(id);
+      check(!failed.length, `a command failed: ${failed.join(' | ')}`);
+      s.taskA = id;
+      return `task ${id}`;
+    }, { needs: [project] });
+    const saved = await step(`T${round}.2 world save`, async () => {
+      const started = Date.now();
+      const reply = await call('POST', `/api/tasks/${s.taskA}/resources/${s.resourceId}/promote`, {});
+      row.worldSaveMs = Date.now() - started;
+      check(reply.revision?.id, 'no revision');
+      return `${row.worldSaveMs} ms, ${reply.summary?.added} files`;
+    }, { needs: [written] });
+    await step(`T${round}.3 a NEW task restores it`, async () => {
+      const { id } = await mockTask(`Timing ${round}: restore`, [`@run du -sb ${DATA}`]);
+      const restored = (await events(id)).find((event) => event.type === 'world.resource-restored' && (event.payload ?? event.data)?.attachmentId === s.resourceId);
+      row.restoreMs = (restored?.payload ?? restored?.data)?.durationMs;
+      check(typeof row.restoreMs === 'number', 'no world.resource-restored event');
+      return `${row.restoreMs} ms`;
+    }, { needs: [saved] });
+    await step(`T${round}.4 one small edit through Files`, async () => {
+      const started = Date.now();
+      await changes([{ op: 'write', path: `${DATA}/corpus/s10/b10/doc010.json`, text: `{"round":${round}}\n` }]);
+      row.smallEditMs = Date.now() - started;
+      return `${row.smallEditMs} ms`;
+    }, { needs: [saved] });
+    await step(`T${round}.5 one-request upload of ${(UPLOAD_MID_BYTES / 1024 ** 2).toFixed(0)} MiB into data`, async () => {
+      const started = Date.now();
+      const upload = await oneRequestUpload(`mid-${round}`, UPLOAD_MID_BYTES);
+      row.midSendMs = Date.now() - started;
+      const sent = Date.now();
+      await changes([{ op: 'write', path: `${DATA}/media/upload-mid.bin`, upload }]);
+      row.midWriteMs = Date.now() - sent;
+      row.midTotalMs = Date.now() - started;
+      return `send ${row.midSendMs} ms, write ${row.midWriteMs} ms`;
+    }, { needs: [saved] });
+    numbers.timing = results;
+    save();
+  }
+  const keys = ['worldSaveMs', 'restoreMs', 'smallEditMs', 'midSendMs', 'midWriteMs', 'midTotalMs'];
+  const median = (values: number[]) => { const sorted = [...values].sort((a, b) => a - b); return sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)] : undefined; };
+  numbers.timingSummary = Object.fromEntries(keys.map((key) => {
+    const values = results.map((row) => row[key]).filter((value): value is number => typeof value === 'number');
+    return [key, { values, median: median(values), min: values.length ? Math.min(...values) : undefined, max: values.length ? Math.max(...values) : undefined }];
+  }));
+  numbers.endedAt = new Date().toISOString();
+  numbers.verdict = steps.every((entry) => entry.status === 'passed') ? 'all passed' : `${steps.filter((entry) => entry.status === 'FAILED').length} failed, ${steps.filter((entry) => entry.status === 'NOT RUN').length} not run`;
+  save();
+  log(`DONE: ${numbers.verdict} ${JSON.stringify(numbers.timingSummary)}`);
+  if (numbers.verdict !== 'all passed') process.exitCode = 1;
+}
 
 // ---------------------------------------------------------------- the run
 async function main() {
@@ -689,4 +773,4 @@ async function main() {
   if (numbers.verdict !== 'all passed') process.exitCode = 1;
   void verified; void pruned; void concurrent; void bigRead; void range; void versions; void smallEdit; void midUpload;
 }
-main().catch((error) => { log(`ABORTED: ${error instanceof Error ? error.stack : String(error)}`); save(); process.exit(1); });
+(TIMING_ROUNDS > 0 ? timing(TIMING_ROUNDS) : main()).catch((error) => { log(`ABORTED: ${error instanceof Error ? error.stack : String(error)}`); save(); process.exit(1); });
