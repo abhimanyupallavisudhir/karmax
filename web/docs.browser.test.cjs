@@ -46,14 +46,15 @@ const site = globalThis.KarmaxSite;
     assert.equal(await page.locator('.docs-page h1').textContent(), 'Getting started');
     assert.ok(!requests.includes('GET /api/session'), 'a public page does not read (and so provision) a session');
     assert.deepEqual(await nav(), [
-      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'], ['Browser extension', '/docs/browser-extension'], ['Glossary', '/docs/glossary'],
+      ['Getting started', '/docs'], ['How it works', '/docs/how-it-works'], ['Cloud computers', '/docs/computers'], ['Chat bots', '/docs/chat-bots'], ['tavya CLI', '/docs/cli'], ['Browser extension', '/docs/browser-extension'], ['Security architecture', '/docs/security-architecture'], ['Glossary', '/docs/glossary'],
       ['Claude Code in the cloud', '/docs/claude-code-in-the-cloud'], ['Parallel agents', '/docs/parallel-agents'], ['Schedules and events', '/docs/scheduled-tasks'],
       ['Agent review', '/docs/agent-review'], ['Agent payments', '/docs/agent-payments'], ['Files Git ignores', '/docs/ignored-files'], ['Self-hosting', '/docs/self-hosting'],
+      ['Use cases', '/use-cases'], ['Pramāṇa', '/use-cases/pramana'], ['OversightArena', '/use-cases/oversight-arena'], ['The launch film', '/use-cases/launch-film'],
       ['Compare', '/compare'],
       ['Pricing', '/pricing'],
       ['Policies', '/legal'], ['Terms of Service', '/legal/terms'], ['Privacy Policy', '/legal/privacy'],
       ['Download', '/download'], ['About', '/about'], ['Changelog', '/changelog'],
-    ], 'one sidebar: the docs and guides, the comparison, pricing, every policy, then Download, About and the changelog');
+    ], 'one sidebar: the docs and guides, the use cases, the comparison, pricing, every policy, then Download, About and the changelog');
     assert.equal(await current(), 'Getting started');
     assert.match(await page.title(), /Getting started · Fixture/);
     if (shots) await page.screenshot({ path: path.join(shots, 'docs-getting-started.png'), fullPage: true });
@@ -132,6 +133,15 @@ const site = globalThis.KarmaxSite;
         }
       }
     }
+
+    // A guide's screenshot is a light and a dark picture, of which the page's look shows one.
+    await page.goto('http://console.test/docs/agent-payments');
+    const guideShot = page.locator('.docs-page figure.docs-shot');
+    await guideShot.waitFor({ state: 'attached' });
+    assert.deepEqual(await guideShot.locator('img').evaluateAll((imgs) => imgs.map((img) => [img.className, new URL(img.src).pathname, img.alt !== '', getComputedStyle(img).display !== 'none'])),
+      [['lp-light', '/media/guides/agent-payments-light.webp', true, true], ['lp-dark', '/media/guides/agent-payments-dark.webp', false, false]],
+      'the light picture shows, and its dark twin waits, unnamed, for the dark look');
+    assert.equal(await guideShot.evaluate((figure) => figure.parentElement.tagName), 'ARTICLE', 'the figure is not wrapped in a paragraph');
 
     // The comparison draws the landing's table, with the rows only it has, and its sidebar lists each product's page.
     await page.goto('http://console.test/compare');

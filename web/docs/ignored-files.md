@@ -58,6 +58,8 @@ A folder is kept as data. `tavya add` refuses a path Git tracks. `tavya untrack`
 
 In the project's **Settings**, **Secrets** lists each secret as a **.env line**, **Private file** or **Environment variable**, with write-only values. **Data** lists each item's path inside a task, and whether it is **Read-only** or a **Writable copy**.
 
+![A project's Secrets and Data in its settings]({{origin}}/media/guides/ignored-files-light.webp)
+
 ## Next
 
 - [tavya CLI](/docs/cli)

@@ -3161,6 +3161,7 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .lp-trust-foot { margin-top: 14px; text-align: center; font-size: var(--fs-14); }
 .lp-trust-foot a { color: var(--l-accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--l-accent) 40%, transparent); text-underline-offset: 2px; }
 .lp-trust-foot a:hover { text-decoration-color: currentColor; }
+.lp-built-foot { margin-top: 18px; }
 
 /* How it compares: grouped rows, green ✓, amber ◐ and red ✕, labelled where a word says more.
    Shared between the landing (.lp-compare) and /compare (.docs-compare). */
@@ -3279,6 +3280,8 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .legal-document h2 { margin:0 0 14px; font-size:21px; letter-spacing:-.02em; }
 .legal-document section p,.legal-document li { color:var(--l-text); font-size:16px; line-height:1.7; }
 .legal-document li + li { margin-top:7px; }
+.legal-related { margin-top:12px; font-size:15px; }
+.legal-related a { color:var(--l-accent); font-weight:600; }
 .legal-contacts { display:flex; flex-wrap:wrap; gap:10px 20px; margin-top:48px; padding-top:20px; border-top:1px solid var(--l-line); font-size:14px; }
 .legal-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:38px; }
 .legal-grid a { min-height:150px; display:flex; flex-direction:column; padding:22px; border:1px solid var(--l-line); border-radius:var(--r); background:var(--l-surface); color:var(--l-ink); transition:border-color .15s ease; }
@@ -3359,6 +3362,9 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .docs-page th,.docs-page td { padding:9px 12px; border-bottom:1px solid var(--l-line); text-align:left; vertical-align:top; }
 .docs-page th { background:var(--l-surface-2); color:var(--l-ink-2); font-size:13px; font-weight:600; }
 .docs-page tr:last-child td { border-bottom:0; }
+.docs-page img { max-width:100%; vertical-align:top; height:auto; border:1px solid var(--l-line); border-radius:var(--r); }
+.docs-page .docs-shot { margin:16px 0 20px; }
+.docs-page .docs-shot img { width:100%; box-shadow:0 1px 2px rgb(0 0 0 / .04), 0 8px 24px -12px rgb(0 0 0 / .18); }
 .docs-page .docs-compare th, .docs-page .docs-compare td { padding:12px 12px; text-align:center; vertical-align:middle; }
 .docs-page .docs-compare thead th { background:var(--l-surface); color:var(--l-ink-2); font-size:var(--fs-14); }
 .docs-page .docs-compare thead th.us { color:var(--l-ink); font-size:var(--fs-15); font-weight:700; }

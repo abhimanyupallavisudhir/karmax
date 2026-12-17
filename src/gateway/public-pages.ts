@@ -63,7 +63,7 @@ const esc = (value: unknown) => String(value ?? '')
 
 /** Whether `pathname` may be a public page (or a spelling of one); every other path is the console.
  * The first segments are reserved for organizations in src/store/db.ts (RESERVED_ORGANIZATION_SLUGS). */
-export const publicPath = (pathname: string) => pathname === '/' || /^\/(?:(docs|pricing|legal|compare|about|changelog)(\/|$)|download\/?$)/.test(pathname);
+export const publicPath = (pathname: string) => pathname === '/' || /^\/(?:(docs|pricing|legal|compare|use-cases|about|changelog)(\/|$)|download\/?$)/.test(pathname);
 
 /** The policy a /legal/<slug> URL names, if it is one. */
 export function policySlugOf(pathname: string): string | undefined {
@@ -130,6 +130,8 @@ export interface Site {
   /** `groups` (and flat `rows`) are the landing's; `more` is what /compare adds. */
   compare: { title: string; asOf: string; products: Array<{ id: string; name: string; path?: string }>;
     groups: Array<[string, CompareRow[]]>; rows: CompareRow[]; more: CompareRow[] };
+  /** Pages a policy's page links to beyond its own versioned text: slug → [label, path][]. */
+  policyLinks: Record<string, Array<[string, string]>>;
   source: string;
   sameAs: string[];
   /** tavya.io's founder: `image` is a path on this site; `sameAs` are their own profiles. */
@@ -226,8 +228,8 @@ export function publicEntries(ctx: Pick<PublicPageContext, 'staticDir' | 'launch
   const inSection = (prefix: string) => pages.filter((entry) => entry.path === prefix || entry.path.startsWith(`${prefix}/`));
   // A policy's version starts with the day it took effect.
   const policyDay = (version: string) => version.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-  return [{ path: '/' }, ...inSection('/docs'), ...inSection('/compare'), { path: '/pricing' },
-    ...pages.filter((entry) => !/^\/(docs|compare)(\/|$)/.test(entry.path)),
+  return [{ path: '/' }, ...inSection('/docs'), ...inSection('/use-cases'), ...inSection('/compare'), { path: '/pricing' },
+    ...pages.filter((entry) => !/^\/(docs|use-cases|compare)(\/|$)/.test(entry.path)),
     { path: '/legal', lastmod: policyDay(ctx.launch.policyVersion) },
     ...ctx.launch.policies.map((policy) => ({ path: `/legal/${policy.slug}`, lastmod: policyDay(policy.version) }))];
 }
@@ -263,6 +265,7 @@ function landingBody(ctx: PublicPageContext): string {
 <p><a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a></p>
 <h2 id="built-with-tavya">${esc(builtTitle)}</h2>
 <ul>${built.map(([, title, line, href]) => `<li><b>${href ? `<a href="${esc(href)}">${esc(title)}</a>` : esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
+<p><a href="/use-cases">How they were made</a></p>
 ${comparison}
 <h2>${esc(capTitle)}</h2>
 ${capabilities.map(([name, label, title, line, points]) => `<h3>${esc(label)}: ${esc(title)}</h3>
@@ -270,11 +273,59 @@ ${capabilities.map(([name, label, title, line, points]) => `<h3>${esc(label)}: $
 <ul>${points.map((point) => `<li>${esc(point)}</li>`).join('')}${name === 'fan-out' ? landing.automations.map(([what, when]) => `<li>${esc(what)}, ${esc(when)}</li>`).join('') : ''}</ul>`).join('\n')}
 <h2>${esc(trustTitle)}</h2>
 <ul>${trust.map(([title, line]) => `<li><b>${esc(title)}</b>: ${esc(line)}</li>`).join('')}</ul>
-<p><a href="/legal/security">Security</a></p>
+<p><a href="/docs/security-architecture">Security architecture</a> · <a href="/legal/security">Security policy</a></p>
 ${answers.length ? `<h2>${esc(answersTitle)}</h2>\n${answers.map(([question, answer]) => `<h3>${esc(question)}</h3>\n${renderMarkdown(ctx.staticDir, answer)}`).join('\n')}` : ''}
 <h2>${esc(landing.close)}</h2>
 <p><a href="/signup">Start free</a> · <a href="/pricing">See pricing</a> · <a href="${esc(publicSite(ctx.staticDir).source)}">GitHub</a> · <a href="/login">Sign in</a></p>
 <p><i>-tavya</i> (Sanskrit): that which is to be done.</p>`;
+}
+
+/** The landing as Markdown (`/index.md`): what the page says, in its order, for agents and
+ * the sitemap's record of when it changed. Links are on `ctx.origin` ('' gives site-relative ones). */
+export function landingMarkdown(ctx: PublicPageContext): string {
+  const { landing, source } = publicSite(ctx.staticDir);
+  const { script } = siteScript(ctx.staticDir);
+  const o = ctx.origin;
+  const link = (href: string) => (href.startsWith('/') ? `${o}${href}` : href);
+  const [builtTitle, built] = landing.built;
+  const [capTitle, capabilities] = landing.capabilities;
+  const [trustTitle, trust] = landing.trust;
+  const [answersTitle] = landing.answers;
+  const trial = ctx.launch.trial && ctx.managedCompute.length ? ctx.launch.trial : undefined;
+  const meta = ['Open source (AGPL-3.0)', ...(trial ? [`${money(Math.round(trial.creditMicros / 10_000))} free trial for ${trial.days} days, no card needed`] : []), 'Self-host or managed cloud'];
+  const answers = landingAnswers(ctx);
+  return [`# ${ctx.siteName}: the best agent workspace for all your work`, '', landing.lede, '',
+    `[Start free](${o}/signup) · [Pricing](${o}/pricing) · [Docs](${o}/docs) · [Source](${source})`, '', meta.join(' · '), '',
+    `[Watch the launch film (1:33)](${o}/media/tavya-launch.mp4)`, '',
+    `## ${builtTitle}`, '', ...built.map(([, title, line, href]) => `- **${href ? `[${title}](${link(href)})` : title}**: ${line}`), '',
+    `[How they were made](${o}/use-cases)`, '',
+    `## ${publicSite(ctx.staticDir).compare.title}`, '', script.comparisonTable().replace(/\]\(\//g, `](${o}/`), '',
+    `## ${capTitle}`, '', ...capabilities.flatMap(([name, label, title, line, points]) => [`### ${label}: ${title}`, '', line, '',
+      ...points.map((point) => `- ${point}`), ...(name === 'fan-out' ? landing.automations.map(([what, when]) => `- ${what}, ${when}`) : []), '']),
+    `## ${trustTitle}`, '', ...trust.map(([title, line]) => `- **${title}**: ${line}`), '',
+    `[Security architecture](${o}/docs/security-architecture) · [Security policy](${o}/legal/security)`, '',
+    ...(answers.length ? [`## ${answersTitle}`, '', ...answers.flatMap(([question, answer]) => [`### ${question}`, '', answer.replace(/\]\(\//g, `](${o}/`), ''])] : []),
+    `## ${landing.close}`, '', `[Start free](${o}/signup) · [See pricing](${o}/pricing) · [GitHub](${source})`, ''].join('\n');
+}
+
+/** Pricing's words: its plans, and what credits pay for where the installation sells compute. */
+function pricingText(ctx: PublicPageContext): { plans: string[]; credits?: string } {
+  const site = ctx.siteName;
+  return { plans: ctx.launch.pricingCatalog.map((plan) => planLine(plan, ctx.launch, ctx.managedCompute.length > 0, site)),
+    ...(ctx.managedCompute.length ? { credits: `${site} credits pay for the cloud computers agents work on, at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price, and for the AI models agents use through ${site} and what they buy through it (images, video, speech, apps), at what ${site} pays for them plus payment fees. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.` } : {}) };
+}
+
+/** Pricing as Markdown (`/pricing.md`). */
+export function pricingMarkdown(ctx: PublicPageContext): string {
+  const { plans, credits } = pricingText(ctx);
+  return [`# Pricing`, '', `${ctx.siteName}'s plans. Every plan has unlimited projects; plans differ in people, agents at once, storage and compute.`, '',
+    ...plans.map((line) => `- ${line}`), '', ...(credits ? [credits, ''] : []), `[Start free](${ctx.origin}/signup) · [Billing policy](${ctx.origin}/legal/billing)`, ''].join('\n');
+}
+
+/** The pages the gateway composes rather than reads from a file (the landing, Pricing): their
+ * Markdown, served at `/index.md` and `/pricing.md`. */
+export function composedPages(ctx: PublicPageContext): Array<{ path: string; source: string; body: string }> {
+  return [{ path: '/', source: '/index.md', body: landingMarkdown(ctx) }, { path: '/pricing', source: '/pricing.md', body: pricingMarkdown(ctx) }];
 }
 
 /** The landing's questions with this installation's numbers. */
@@ -314,8 +365,7 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
     const plans = ctx.launch.pricingCatalog;
     const description = clip(`${site} pricing: ${plans.map((plan) => `${plan.name} ${plan.monthlyBasePriceCents ? `${money(plan.monthlyBasePriceCents)}/month` : `(${money(0)})`}`).join(', ')}. Every plan has unlimited projects; plans differ in people, agents at once, storage and compute.`);
     return { path: '/pricing', title: `Pricing · ${site}`, name: 'Pricing', description,
-      body: `<h1>Pricing</h1><ul>${plans.map((plan) => `<li>${esc(planLine(plan, ctx.launch, ctx.managedCompute.length > 0, ctx.siteName))}</li>`).join('')}</ul>${ctx.managedCompute.length
-        ? `<p>${site} credits pay for the cloud computers agents work on, at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price, and for the AI models agents use through ${site} and what they buy through it (images, video, speech, apps), at what ${site} pays for them plus payment fees. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.</p>` : ''}` };
+      body: (({ plans: lines, credits }) => `<h1>Pricing</h1><ul>${lines.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>${credits ? `<p>${esc(credits)}</p>` : ''}`)(pricingText(ctx)) };
   }
   if (pathname === '/legal') {
     return { path: '/legal', title: `Policies · ${site}`, name: 'Policies', description: `${site}'s terms, privacy, billing, security and acceptable-use policies, with their current versions.`,
@@ -330,14 +380,15 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
       ? `<p>Operator: ${esc(policy.operator.name)} (${esc(policy.operator.country)}). ${esc(policy.operator.legalNoticeAddress)}</p>` : '';
     const contactsHtml = contacts.length
       ? `<h2>Contacts</h2><ul>${contacts.map(([role, address]) => `<li>${esc(role)}: <a href="mailto:${esc(address)}">${esc(address)}</a></li>`).join('')}</ul>` : '';
+    const related = (publicSite(ctx.staticDir).policyLinks?.[policy.slug] ?? []).map(([label, href]) => `<a href="${esc(href)}">${esc(label)}</a>`);
     return { path: `/legal/${policy.slug}`, title: `${policy.title} · ${site}`, name: policy.title, description: clip(policy.summary),
-      body: `<h1>${esc(policy.title)}</h1><p>Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</p><p>${esc(policy.summary)}</p>${policy.sections.map((section) => `<h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}`).join('')}${operatorHtml}${contactsHtml}` };
+      body: `<h1>${esc(policy.title)}</h1>${related.length ? `<p>${related.join(' · ')}</p>` : ''}<p>Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</p><p>${esc(policy.summary)}</p>${policy.sections.map((section) => `<h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}`).join('')}${operatorHtml}${contactsHtml}` };
   }
-  // A page of Markdown: a docs page, a comparison, About, the changelog.
+  // A page of Markdown: a docs page, a use case, a comparison, About, the changelog.
   const doc = markdownPages(ctx.staticDir).find((candidate) => candidate.path === pathname);
   if (doc) return { path: doc.path, title: `${doc.title} · ${site}`, name: doc.title, description: clip(doc.lede),
     body: renderMarkdown(ctx.staticDir, fillPage(doc.source, { origin: ctx.origin, includedModel: ctx.includedModel, siteName: site })) };
-  if (/^\/(docs|compare)\/[^/]+$/.test(pathname)) return 'not-found';
+  if (/^\/(docs|compare|use-cases)\/[^/]+$/.test(pathname)) return 'not-found';
   return undefined;
 }
 

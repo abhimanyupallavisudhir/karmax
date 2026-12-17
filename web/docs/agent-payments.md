@@ -38,6 +38,8 @@ A payment larger than what is left of the card's limit waits too. A site outside
 
 **Settings → Passwords & payments** lists open **Spend requests** and, under **Payment activity**, each payment's amount, site, status and time. tavya also records each fill with its task and site. This is what agents reserved; your bank's statement says what was charged.
 
+![Settings → Passwords & payments: a saved card with what is left of its limit, a spend awaiting approval and the payment activity]({{origin}}/media/guides/agent-payments-light.webp)
+
 ## Logins for the site
 
 To pay, an agent often has to sign in. Add the login under **Passwords** in the same settings, then pick it with **Vault credentials** in the task form. Each login has two settings:
