@@ -71,6 +71,8 @@ public class TavyaCameraBackupPlugin: CAPPlugin, CAPBridgedPlugin {
         if options["wifiOnly"] != nil { settings.wifiOnly = call.getBool("wifiOnly") ?? true }
         if options["videos"] != nil { settings.videos = call.getBool("videos") ?? true }
         if options["since"] != nil { settings.since = Int64(call.getDouble("since") ?? 0) }
+        // Whose backup this is: the sign-in it was set up (or confirmed) under; a run under another one stops.
+        if options["owner"] != nil { settings.grant = CameraBackupService.currentGrant() }
         service.settings = settings
         if settings.enabled {
             service.runSoon(manual: before != settings.projectId)

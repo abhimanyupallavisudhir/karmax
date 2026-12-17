@@ -96,6 +96,9 @@ public class TavyaCameraBackupPlugin extends Plugin {
         out.put("wifiOnly", s.wifiOnly);
         out.put("videos", s.videos);
         out.put("since", s.since);
+        out.put("cameraOnly", s.cameraOnly);
+        // This phone's photos live in folders: the console offers "Camera only" (iOS has no folders).
+        out.put("folders", true);
         out.put("access", MediaStoreLibrary.access(context).id);
         out.put("running", CameraBackup.running());
         try { out.put("status", new JSObject(status.toJson())); } catch (JSONException e) { out.put("status", new JSObject()); }
@@ -128,6 +131,9 @@ public class TavyaCameraBackupPlugin extends Plugin {
         if (call.hasOption("wifiOnly")) s.wifiOnly = Boolean.TRUE.equals(call.getBoolean("wifiOnly"));
         if (call.hasOption("videos")) s.videos = Boolean.TRUE.equals(call.getBoolean("videos"));
         if (call.hasOption("since")) { Long since = call.getLong("since"); s.since = since == null ? 0 : since; }
+        if (call.hasOption("cameraOnly")) s.cameraOnly = !Boolean.FALSE.equals(call.getBoolean("cameraOnly"));
+        // Whose backup this is: the sign-in it was set up (or confirmed) under; a run under another one stops.
+        if (call.hasOption("owner")) s.grant = CameraBackup.currentGrant(context);
         CameraBackup.save(context, s);
         CameraBackupWorker.schedule(context);
         if (s.enabled) CameraBackupWorker.runSoon(context, before == null || !before.equals(s.projectId));

@@ -69,6 +69,12 @@ public final class CameraBackupWorker extends Worker {
         }
     }
 
+    @Override
+    public void onStopped() {
+        // Its constraints no longer hold (Wi-Fi gone, battery low) or the system needs the time back.
+        CameraBackup.cancel();
+    }
+
     static Constraints constraints(Settings settings) {
         return new Constraints.Builder()
             .setRequiredNetworkType(settings.wifiOnly ? NetworkType.UNMETERED : NetworkType.CONNECTED)

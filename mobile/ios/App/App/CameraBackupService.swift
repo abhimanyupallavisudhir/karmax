@@ -28,6 +28,11 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
     private var observing = false
     private var debounce: DispatchWorkItem?
     private(set) var running = false
+    private var current: BackupEngine?
+    private let currentLock = NSLock()
+
+    /// Stops the run in progress between files (its background time is up).
+    func cancelCurrent() { currentLock.lock(); current?.cancel(); currentLock.unlock() }
     let uploads = BackgroundUploads()
 
     override private init() {
@@ -134,10 +139,22 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
             guard let self else { return }
             // In the background on Low Power Mode, it waits (the system's BGProcessingTask or the next opening).
             if !manual && ProcessInfo.processInfo.isLowPowerModeEnabled && UIApplication.shared.applicationState != .active { return }
-            let background = UIApplication.shared.beginBackgroundTask(withName: "camera-backup")
+            // The app may go to the background mid-run: the extra time iOS gives (~30 s) ends it cleanly between files
+            // (the part in flight carries on in the background session), and a run started from the background
+            // takes no longer than that time to begin with.
+            let ended = Once()
+            var background = UIBackgroundTaskIdentifier.invalid
+            let end = { DispatchQueue.main.async { if ended.first() { UIApplication.shared.endBackgroundTask(background) } } }
+            background = UIApplication.shared.beginBackgroundTask(withName: "camera-backup") { [weak self] in
+                self?.cancelCurrent()
+                self?.scheduleBackground(soon: true)
+                end()
+            }
+            let foreground = UIApplication.shared.applicationState == .active
+            let deadline: Int64 = foreground ? .max : Int64(Date().timeIntervalSince1970 * 1000) + 20_000
             self.queue.async {
-                _ = self.runNow(deadline: .max, manual: manual)
-                DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(background) }
+                _ = self.runNow(deadline: deadline, manual: manual)
+                end()
             }
         }
         debounce = item
@@ -162,6 +179,7 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
     private func handle(_ task: BGProcessingTask) {
         let done = Once()
         task.expirationHandler = {
+            self.cancelCurrent()
             self.scheduleBackground(soon: true)
             if done.first() { task.setTaskCompleted(success: false) }
         }
@@ -190,8 +208,13 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
             let server = BackupServer(http: SplitHttp(parts: uploads.http(wifiOnly: settings.wifiOnly)), origin: TavyaServer.shared.origin,
                                       projectId: projectId, organizationId: settings.organizationId, tokens: DeviceTokens())
             let device = Phone(path: { self.path })
-            let engine = BackupEngine(settings: settings, store: store, library: PhotoKitLibrary(exports: dir.appendingPathComponent("exports")),
+            // One run at a time: an export left by a run the app was killed in is no one's now.
+            let exports = dir.appendingPathComponent("exports")
+            try? FileManager.default.removeItem(at: exports)
+            let engine = BackupEngine(settings: settings, store: store, library: PhotoKitLibrary(exports: exports),
                                       server: server, device: device) { [weak self] status in self?.publish(status) }
+            currentLock.lock(); current = engine; currentLock.unlock()
+            defer { currentLock.lock(); current = nil; currentLock.unlock() }
             let status = try engine.run(deadline: deadline, manual: manual)
             publish(status)
             return status
@@ -230,6 +253,14 @@ final class CameraBackupService: NSObject, PHPhotoLibraryChangeObserver {
             do { return try result.get() } catch TavyaServerError.signedOut { throw BackupSignedOut() }
         }
         func forget() { TavyaServer.shared.forget() }
+        func account() -> String? { CameraBackupService.currentGrant() }
+    }
+
+    /// The device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or nil when signed out.
+    static func currentGrant() -> String? {
+        guard let token = DeviceToken.read(), token.hasPrefix("tvr_"), let dot = token.firstIndex(of: ".") else { return nil }
+        let grant = token[token.index(token.startIndex, offsetBy: 4)..<dot]
+        return grant.isEmpty ? nil : String(grant)
     }
 
     /// Parts through the background session, everything else through an ordinary one.

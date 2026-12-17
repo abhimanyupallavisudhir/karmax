@@ -108,7 +108,9 @@ public class CameraBackupDeviceTest {
         tavya.shutdown();
     }
 
-    private byte[] photo(String name, long taken, int size) throws Exception {
+    private byte[] photo(String name, long taken, int size) throws Exception { return photo(name, taken, size, "DCIM/tavya-camera-backup-test"); }
+
+    private byte[] photo(String name, long taken, int size, String folder) throws Exception {
         byte[] bytes = new byte[size];
         new Random(name.hashCode()).nextBytes(bytes);
         bytes[0] = (byte) 0xFF; bytes[1] = (byte) 0xD8; // a JPEG's first bytes
@@ -116,7 +118,7 @@ public class CameraBackupDeviceTest {
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         values.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
         values.put(MediaStore.Images.ImageColumns.DATE_TAKEN, taken);
-        if (Build.VERSION.SDK_INT >= 29) values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/tavya-camera-backup-test");
+        if (Build.VERSION.SDK_INT >= 29) values.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
         Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
         made.add(uri);
         try (OutputStream out = resolver.openOutputStream(uri)) { out.write(bytes); }
@@ -144,8 +146,14 @@ public class CameraBackupDeviceTest {
         byte[] one = photo("CB_" + tag + "_1.jpg", taken, 300_000);
         byte[] two = photo("CB_" + tag + "_2.jpg", taken + 1000, 9 * 1024 * 1024 + 7); // two parts
 
+        // A screenshot-like image outside the camera's folder: left out unless asked for.
+        photo("CB_" + tag + "_screenshot.jpg", taken, 2_000, "Pictures/Screenshots");
         MediaStoreLibrary library = new MediaStoreLibrary(context);
         Library.Changes all = library.changes(null);
+        if (Build.VERSION.SDK_INT >= 29) {
+            assertEquals(null, find(all.assets, "CB_" + tag + "_screenshot.jpg"));
+            assertTrue(find(new MediaStoreLibrary(context, false).changes(null).assets, "CB_" + tag + "_screenshot.jpg") != null);
+        }
         Asset first = find(all.assets, "CB_" + tag + "_1.jpg");
         assertTrue(first != null);
         long taken1 = takenOf(made.get(0)), taken2 = takenOf(made.get(1));

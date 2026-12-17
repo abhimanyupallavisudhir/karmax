@@ -71,16 +71,29 @@ final class PhotoKitLibrary: BackupLibrary {
             guard asset.mediaType == .image || asset.mediaType == .video else { return }
             let resources = PHAssetResource.assetResources(for: asset)
             let created = Int64((asset.creationDate ?? asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000)
-            let modified = Int64((asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000)
-            let types = resources.map { String($0.type.rawValue) }.sorted().joined(separator: ",")
-            let sig = "\(modified)|\(types)"
             for role in [Role.photo, .video, .raw] {
-                guard let original = Self.original(role, of: asset, in: resources) else { continue }
+                guard let original = Self.original(role, of: asset, in: resources),
+                      let current = Self.current(role, of: asset, in: resources) else { continue }
                 out.append(BackupAsset(key: "\(asset.localIdentifier)#\(role.rawValue)", name: original.originalFilename, created: created,
-                                       size: -1, sig: sig, video: role == .video))
+                                       size: Self.size(of: current) ?? -1, sig: Self.sig(current, asset), video: role == .video))
             }
         }
         return out
+    }
+
+    /// What changes only when the bytes sent would: the current rendition's kind, name and size. A favourite,
+    /// an album or Photos' own analysis change the asset's modification date but not this, so they never pull an
+    /// iCloud original down just to find it unchanged; an edit makes a new rendition (fullSize*), so it does.
+    static func sig(_ resource: PHAssetResource, _ asset: PHAsset) -> String {
+        if let size = size(of: resource) { return "\(resource.type.rawValue)|\(resource.originalFilename)|\(size)" }
+        // No size known: the modification date, as before (a re-read finds unchanged bytes and sends nothing).
+        return "\(resource.type.rawValue)|\(resource.originalFilename)|m\(Int64((asset.modificationDate ?? Date()).timeIntervalSince1970 * 1000))"
+    }
+
+    /// The resource's size, as PhotoKit knows it without reading the file (key-value coding; nil if it stops answering).
+    static func size(of resource: PHAssetResource) -> Int64? {
+        guard resource.responds(to: NSSelectorFromString("fileSize")) else { return nil }
+        return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value
     }
 
     /// The resource whose name the file takes (the original's).
@@ -125,7 +138,11 @@ final class PhotoKitLibrary: BackupLibrary {
             failure = error
             done.signal()
         }
-        done.wait()
+        // An iCloud download that stalls is given up after 10 minutes: a read failure, tried again later.
+        if done.wait(timeout: .now() + 600) == .timedOut {
+            try? FileManager.default.removeItem(at: file)
+            throw CocoaError(.fileReadUnknown)
+        }
         if let failure {
             try? FileManager.default.removeItem(at: file)
             let ns = failure as NSError

@@ -40,10 +40,21 @@ final class MediaStoreLibrary implements Library {
 
     private final Context context;
     private final ContentResolver resolver;
+    /** Only the camera's folder (DCIM, as Google Photos backs up by default): not screenshots, downloads or messaging apps' media. */
+    private final boolean cameraOnly;
 
-    MediaStoreLibrary(Context context) {
+    MediaStoreLibrary(Context context) { this(context, true); }
+
+    MediaStoreLibrary(Context context, boolean cameraOnly) {
         this.context = context.getApplicationContext();
         this.resolver = this.context.getContentResolver();
+        this.cameraOnly = cameraOnly;
+    }
+
+    /** The camera's folder, as each Android version lets a query say it. */
+    @SuppressWarnings("deprecation")
+    private static String cameraFolder() {
+        return Build.VERSION.SDK_INT >= 29 ? MediaStore.MediaColumns.RELATIVE_PATH + " LIKE 'DCIM/%'" : MediaStore.MediaColumns.DATA + " LIKE '%/DCIM/%'";
     }
 
     static boolean granted(Context context, String permission) {
@@ -76,7 +87,7 @@ final class MediaStoreLibrary implements Library {
     int count() {
         int n = 0;
         for (String volume : volumes()) for (boolean video : new boolean[] { false, true }) {
-            try (Cursor c = resolver.query(collection(volume, video), new String[] { MediaStore.MediaColumns._ID }, null, null, null)) {
+            try (Cursor c = resolver.query(collection(volume, video), new String[] { MediaStore.MediaColumns._ID }, cameraOnly ? cameraFolder() : null, null, null)) {
                 if (c != null) n += c.getCount();
             } catch (RuntimeException ignored) { /* a volume that went away */ }
         }
@@ -134,6 +145,7 @@ final class MediaStoreLibrary implements Library {
         String selection = null;
         String[] args = null;
         if (Build.VERSION.SDK_INT >= 29) selection = MediaStore.MediaColumns.IS_PENDING + " = 0";
+        if (cameraOnly) selection = (selection == null ? "" : selection + " AND ") + cameraFolder();
         if (sinceGeneration >= 0) {
             selection = (selection == null ? "" : selection + " AND ") + MediaStore.MediaColumns.GENERATION_MODIFIED + " > ?";
             args = new String[] { String.valueOf(sinceGeneration) };

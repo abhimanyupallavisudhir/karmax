@@ -28376,7 +28376,7 @@ async function openOfflineExternally(file, filePath) {
 const CAMERA_LINES = {
   off: 'Off', done: 'Up to date', 'waiting:wifi': 'Waiting for Wi-Fi', 'waiting:offline': 'Waiting for a connection',
   'stopped:storage-full': 'Storage full', 'stopped:signed-out': 'Signed out', 'stopped:no-permission': 'No permission',
-  'stopped:no-photos': 'No access to photos', 'stopped:phone-full': 'Phone storage full',
+  'stopped:no-photos': 'No access to photos', 'stopped:phone-full': 'Phone storage full', 'stopped:other-account': 'Another account',
 };
 const CAMERA_TIPS = {
   'storage-full': 'Your organization’s storage is full. Backup goes on by itself once there is room.',
@@ -28385,6 +28385,7 @@ const CAMERA_TIPS = {
   'no-photos': 'Allow tavya to see your photos in your phone’s Settings.',
   'phone-full': 'This phone needs some free space to read a photo out. Backup goes on when there is room.',
   wifi: 'Turn off Wi-Fi only to use mobile data.',
+  'other-account': 'Someone else signed in on this phone since it was turned on. It goes on when its owner signs in again.',
 };
 function cameraBackup() { return nativePlugin('TavyaCameraBackup'); }
 // The status line and its tooltip, from the plugin's state.
@@ -28396,7 +28397,8 @@ function cameraBackupLine(state) {
   if (!text) text = status.state === 'stopped' ? 'Stopped' : 'Up to date';
   const tip = [CAMERA_TIPS[reason], status.state === 'stopped' && status.next ? `Looks again at ${offlineClock(status.next)}.` : '',
     status.detail && status.state === 'stopped' && reason !== 'signed-out' ? status.detail : '',
-    status.skipped ? `${status.skipped.toLocaleString()} couldn’t be backed up (tavya refused them three times).` : '',
+    status.skipped ? `${status.skipped.toLocaleString()} couldn’t be backed up: tavya refused them three times.` : '',
+    status.unread ? `${status.unread.toLocaleString()} couldn’t be read on this phone (an original in iCloud that didn’t download?): tried again later.` : '',
     state?.enabled && state.access === 'limited' ? 'Only the photos you chose.' : '',
     state?.enabled && status.at && status.state === 'done' ? `Checked ${offlineClock(status.at)}.` : ''].filter(Boolean).join(' ');
   const tone = status.state === 'stopped' ? 'stopped' : status.state === 'uploading' ? 'busy' : status.state === 'done' ? 'done' : '';
@@ -28419,6 +28421,8 @@ async function startCameraBackup(user) {
   const state = await cameraBackupState();
   const id = typeof user === 'object' ? user.id : user;
   if (state?.owner && id && state.owner !== id) S.cameraBackup = await plugin.reset().catch(() => state);
+  // Its owner signed in (again): the app's runs go on under this sign-in (they stop under anyone else's).
+  else if (state?.enabled && state.owner && state.owner === id) S.cameraBackup = await plugin.configure({ owner: id }).catch(() => state);
 }
 // Projects this person can add top-level files to (their Files top level is data they may write), 4 at a time, each bounded.
 async function cameraBackupProjects() {
@@ -28448,6 +28452,8 @@ function paintCameraBackupDialog(dialog) {
   dialog.querySelector('[data-camera="enabled"]').checked = !!state.enabled;
   dialog.querySelector('[data-camera="wifiOnly"]').checked = state.wifiOnly !== false;
   dialog.querySelector('[data-camera="videos"]').checked = state.videos !== false;
+  dialog.querySelector('[data-camera="cameraOnly"]').checked = state.cameraOnly !== false;
+  dialog.querySelector('[data-camera-folders]').hidden = !state.folders;
   dialog.querySelector('.camera-options').hidden = !state.enabled;
   const status = dialog.querySelector('.camera-status');
   status.className = `camera-status ${line.tone}`;
@@ -28475,11 +28481,13 @@ async function openCameraBackup() {
   dialog.innerHTML = `<div class="camera-head"><h2 id="camera-backup-title">Camera backup</h2>
       <label class="switch" title="New photos and videos go to a project you choose">
         <input type="checkbox" role="switch" data-camera="enabled" aria-label="Camera backup"></label></div>
+    <label class="camera-row"><span>Project ${policyTip('Into Camera/<year>/<month> at its top level. Remembered on this phone only.')}</span>
+      <select data-camera="project" aria-label="Project"><option value="">Loading…</option></select></label>
     <div class="camera-options" hidden>
-      <label class="camera-row"><span>Project ${policyTip('Into Camera/<year>/<month> at its top level. Remembered on this phone only.')}</span>
-        <select data-camera="project" aria-label="Project"><option value="">Loading…</option></select></label>
       <label class="camera-row switch"><span>Wi-Fi only</span><input type="checkbox" role="switch" data-camera="wifiOnly"></label>
       <label class="camera-row switch"><span>Videos</span><input type="checkbox" role="switch" data-camera="videos"></label>
+      <label class="camera-row switch" data-camera-folders hidden><span>Camera only ${policyTip('Photos and videos in the camera’s folder (DCIM). Off: every folder, screenshots, downloads and messaging apps too.')}</span>
+        <input type="checkbox" role="switch" data-camera="cameraOnly"></label>
     </div>
     <div class="camera-first" hidden></div>
     <p class="camera-status" role="status"><span class="camera-dot" aria-hidden="true"></span><span data-camera-line></span>
@@ -28496,12 +28504,16 @@ async function openCameraBackup() {
   if (!dialog.isConnected) return;
   paintCameraBackupDialog(dialog);
   const select = dialog.querySelector('[data-camera="project"]');
+  // The project already chosen on this phone, else the one Files shows (if it takes files), else an explicit choice:
+  // the first project in a list is never picked for the person.
   const projects = cameraBackupProjects().then((list) => {
-    const chosen = S.cameraBackup?.projectId;
+    const current = filesProjectId() || S.projectId;
+    const chosen = S.cameraBackup?.projectId || (list.some((p) => p.id === current) ? current : '');
     const options = list.map((p) => `<option value="${esc(p.id)}"${p.id === chosen ? ' selected' : ''}>${esc(p.name)}</option>`);
-    if (chosen && !list.some((p) => p.id === chosen)) options.unshift(`<option value="${esc(chosen)}" selected>${esc(S.cameraBackup.projectName || chosen)}</option>`);
+    if (chosen && !list.some((p) => p.id === chosen)) options.unshift(`<option value="${esc(chosen)}" selected>${esc(S.cameraBackup?.projectName || chosen)}</option>`);
+    if (options.length && !chosen) options.unshift('<option value="" selected disabled>Choose a project</option>');
     select.innerHTML = options.join('') || '<option value="">No project you can add files to</option>';
-    select.disabled = !options.length;
+    select.disabled = !list.length && !chosen;
     return list;
   }, () => { select.innerHTML = '<option value="">Couldn’t load projects</option>'; return []; });
   const configure = async (changes) => {
@@ -28512,7 +28524,7 @@ async function openCameraBackup() {
     const project = projectById(select.value);
     if (project && S.cameraBackup?.enabled) configure({ projectId: project.id, projectName: project.name, organizationId: project.organizationId });
   });
-  for (const name of ['wifiOnly', 'videos']) dialog.querySelector(`[data-camera="${name}"]`).addEventListener('change', (event) => configure({ [name]: event.target.checked }));
+  for (const name of ['wifiOnly', 'videos', 'cameraOnly']) dialog.querySelector(`[data-camera="${name}"]`).addEventListener('change', (event) => configure({ [name]: event.target.checked }));
   dialog.querySelector('[data-camera-action]').addEventListener('click', async (event) => {
     const method = event.currentTarget.dataset.method;
     if (method) S.cameraBackup = await plugin[method]().catch(() => S.cameraBackup) || S.cameraBackup;
@@ -28523,8 +28535,12 @@ async function openCameraBackup() {
     if (!toggle.checked) return configure({ enabled: false });
     toggle.checked = false;
     const list = await projects;
-    const project = projectById(select.value) || list.find((p) => p.id === S.projectId) || list[0];
-    if (!project) return toast('There is no project here you can add files to.', true);
+    const project = projectById(select.value);
+    if (!project) {
+      if (!list.length) return toast('There is no project here you can add files to.', true);
+      toast('Choose a project first.', true);
+      return select.focus();
+    }
     let state = await plugin.requestAccess().catch(() => null);
     if (!state || state.access === 'denied' || state.access === 'undetermined') {
       S.cameraBackup = state || S.cameraBackup;

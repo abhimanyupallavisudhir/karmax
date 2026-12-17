@@ -41,6 +41,7 @@ final class CameraBackup {
     private static final Object RUN = new Object();
     private static final List<Listener> listeners = new ArrayList<>();
     private static volatile boolean running;
+    private static volatile Engine current;
 
     private CameraBackup() {}
 
@@ -77,6 +78,17 @@ final class CameraBackup {
 
     static boolean running() { return running; }
 
+    /** Stops the run in progress between files (WorkManager stopped its job): what was sent is still written. */
+    static void cancel() { Engine engine = current; if (engine != null) engine.cancel(); }
+
+    /** The device token's grant (`tvr_<grant>.<secret>`; it stays the same as the secret rotates), or null when signed out. */
+    static String currentGrant(Context context) {
+        String token = DeviceToken.read(context);
+        if (token == null || !token.startsWith("tvr_")) return null;
+        int dot = token.indexOf('.');
+        return dot > 4 ? token.substring(4, dot) : null;
+    }
+
     /** Forgets this device's record, settings and status (another person signed in here). */
     static void reset(Context context) {
         synchronized (RUN) {
@@ -109,11 +121,14 @@ final class CameraBackup {
                         catch (TavyaServer.SignedOut e) { throw new SignedOut(e.getMessage()); }
                     }
                     @Override public void forget() { tavya.forget(); }
+                    @Override public String account() { return currentGrant(app); }
                 };
                 try (RecordStore store = new RecordStore(new File(dir(app), "records-" + safe(settings.projectId) + ".log"))) {
                     Server server = new Server(new UrlHttp(), tavya.origin(), settings.projectId, settings.organizationId, tokens);
-                    Engine engine = new Engine(settings, store, new MediaStoreLibrary(app), server, device(app), s -> publish(app, s));
-                    Status status = engine.run(deadline, manual);
+                    Engine engine = new Engine(settings, store, new MediaStoreLibrary(app, settings.cameraOnly), server, device(app), s -> publish(app, s));
+                    current = engine;
+                    Status status;
+                    try { status = engine.run(deadline, manual); } finally { current = null; }
                     publish(app, status);
                     return status;
                 }

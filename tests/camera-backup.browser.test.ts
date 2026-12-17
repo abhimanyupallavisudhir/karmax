@@ -35,7 +35,7 @@ function fakeCameraBackup() {
   const w = window as any;
   const saved = JSON.parse(localStorage.getItem('fake-camera') || 'null');
   const state = saved || { enabled: false, projectId: null, projectName: null, organizationId: null, owner: null, wifiOnly: true, videos: true,
-    since: 0, access: 'undetermined', running: false, status: { state: 'off', done: 0, total: 0, skipped: 0, reason: null, detail: null, at: 0, next: 0 } };
+    since: 0, cameraOnly: true, folders: true, access: 'undetermined', running: false, status: { state: 'off', done: 0, total: 0, skipped: 0, reason: null, detail: null, at: 0, next: 0 } };
   const listeners: Array<(state: any) => void> = [];
   const keep = () => localStorage.setItem('fake-camera', JSON.stringify(state));
   const copy = () => JSON.parse(JSON.stringify(state));
@@ -77,7 +77,9 @@ async function setup() {
   // A project whose top level is its one repository: nothing to back up into.
   const code = await f.store.createProject('Code Only');
   await f.store.attachProjectRepository({ projectId: code.id, repositoryId: docs.id });
-  return f;
+  // A second project that takes files at its top level (no repository at all).
+  const photos = await f.store.createProject('Family Photos');
+  return { ...f, code, photos };
 }
 
 it('a Camera backup row in Files turns backup on for a project the person can add files to, and shows what it is doing', async () => {
@@ -105,9 +107,10 @@ it('a Camera backup row in Files turns backup on for a project the person can ad
     await shoot(page, 'off');
   });
 
-  await step('only projects whose top level takes files are offered', async () => {
+  await step('only projects whose top level takes files are offered, the one Files shows chosen', async () => {
     const options = dialog.locator('[data-camera="project"] option');
-    await expect.poll(() => options.allInnerTexts()).toEqual(['Site Builder']);
+    await expect.poll(async () => (await options.allInnerTexts()).sort()).toEqual(['Family Photos', 'Site Builder']);
+    expect(await dialog.locator('[data-camera="project"] option:checked').innerText()).toBe('Site Builder');
   });
 
   await step('on: photo access, then "the photos already here, or only new?"; then it backs up', async () => {
@@ -134,13 +137,16 @@ it('a Camera backup row in Files turns backup on for a project the person can ad
     await expect.poll(() => dialog.locator('[data-camera-line]').innerText()).toBe('Up to date');
   });
 
-  await step('Wi-Fi only and Videos are switches, remembered by the app', async () => {
+  await step('Wi-Fi only, Videos and (on Android) Camera only are switches, remembered by the app', async () => {
     expect(await dialog.locator('[data-camera="wifiOnly"]').isChecked()).toBe(true);
+    expect(await dialog.locator('[data-camera="cameraOnly"]').isChecked()).toBe(true);
     await dialog.locator('[data-camera="wifiOnly"]').click();
     await dialog.locator('[data-camera="videos"]').click();
+    await dialog.locator('[data-camera="cameraOnly"]').click();
     const changes = (await calls()).filter(([name]: [string]) => name === 'configure').map(([, args]: [string, any]) => args);
     expect(changes).toContainEqual({ wifiOnly: false });
     expect(changes).toContainEqual({ videos: false });
+    expect(changes).toContainEqual({ cameraOnly: false });
   });
 
   await step('a full storage: the reason, the detail in its tooltip, and Try now', async () => {
@@ -162,6 +168,38 @@ it('a Camera backup row in Files turns backup on for a project the person can ad
     await page.locator('#files-view').click();
     await expect.poll(() => page.locator('.files-view-menu [data-camera-note]').innerText()).toBe('Signed out');
     await page.keyboard.press('Escape');
+  });
+
+  expect(errors).toEqual([]);
+}, 120_000);
+
+it('from a project whose top level takes no files, it asks which project instead of picking the first', async () => {
+  const f = await setup();
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  cleanups.push(() => context.close());
+  await context.addInitScript(fakeOfflineApp);
+  await context.addInitScript(fakeCameraBackup);
+  const calls = () => page.evaluate(() => window.__camera.calls);
+  const dialog = page.locator('#camera-backup');
+
+  await step('nothing is chosen for the person', async () => {
+    await page.goto(`${f.server.url}/personal/code-only/files`);
+    await page.locator('#files-view').waitFor();
+    await page.locator('#files-view').click();
+    await page.locator('.files-view-menu [role="option"]', { hasText: 'Camera backup' }).click();
+    await dialog.waitFor();
+    await expect.poll(() => dialog.locator('[data-camera="project"] option:checked').innerText()).toBe('Choose a project');
+    await dialog.locator('[data-camera="enabled"]').click();
+    await page.locator('.toast', { hasText: 'Choose a project first.' }).waitFor();
+    expect((await calls()).map(([name]: [string]) => name)).not.toContain('configure');
+    expect(await dialog.locator('[data-camera="enabled"]').isChecked()).toBe(false);
+  });
+
+  await step('the project chosen is the one backed up into', async () => {
+    await dialog.locator('[data-camera="project"]').selectOption({ label: 'Family Photos' });
+    await dialog.locator('[data-camera="enabled"]').click();
+    await dialog.locator('.camera-first [data-all]').click();
+    await expect.poll(async () => (await calls()).find(([name]: [string]) => name === 'configure')?.[1]).toMatchObject({ enabled: true, projectId: f.photos.id, projectName: 'Family Photos', since: 0 });
   });
 
   expect(errors).toEqual([]);
