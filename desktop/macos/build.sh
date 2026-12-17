@@ -36,8 +36,16 @@ if [ "${1:-}" = test ]; then
 fi
 
 echo "── the extension (SwiftPM), universal"
-swift build -c release --arch arm64 --arch x86_64 --product TavyaFinder
-bin="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/TavyaFinder"
+# One architecture at a time with SwiftPM's own build system, then lipo. `--arch arm64 --arch x86_64` goes through
+# Xcode's build system, which pre-links each module into one object; Xcode 16.4's linker asserts reading the
+# extension's Objective-C class from it (ld: ObjCClassReadOnlyDataRef). The tests link through this same path.
+mkdir -p build/bin
+for arch in arm64 x86_64; do
+  swift build -c release --triple "$arch-apple-macosx13.0" --product TavyaFinder
+  cp "$(swift build -c release --triple "$arch-apple-macosx13.0" --show-bin-path)/TavyaFinder" "build/bin/TavyaFinder-$arch"
+done
+bin=build/bin/TavyaFinder
+lipo -create build/bin/TavyaFinder-arm64 build/bin/TavyaFinder-x86_64 -output "$bin"
 appex=build/TavyaFinder.appex
 rm -rf "$appex"
 mkdir -p "$appex/Contents/MacOS"
