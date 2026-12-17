@@ -310,7 +310,6 @@ const S = {
   approvalItems: [], // organization vault metadata used to label/bind those requests
   liveOutput: {}, // speaker (participant, else role) → { text, seq, turnId, attempt, role, participant }: each agent's streamed text so far
   messageDrafts: {}, // half-typed messages (follow-ups by taskId/role, Ask by ask:<org>), read through messageDraft()
-  followupHeights: {}, // manual minimum height for each draft, preserved across background renders
   // In-flight parameter edits are deliberately manual-save. Keep their working
   // values outside the DOM so a live task refresh cannot silently erase them.
   paramEditDrafts: {}, // taskId -> { saved, values, dirtyNames }
@@ -9003,6 +9002,7 @@ function restoreFocus(root, st) {
   // Only carry over the in-progress value for free-text fields; a fresh empty
   // composer input would otherwise be reset by the re-render.
   if (st.tag !== 'SELECT') el.value = st.value;
+  if (st.tag === 'TEXTAREA') KarmaxMarkdown.fitTextBoxes(el);
   // preventScroll: re-focusing must not yank the page's scroll container to the
   // field — the surrounding restore logic owns scroll position.
   el.focus({ preventScroll: true });
@@ -15485,9 +15485,9 @@ function restoreConversationScroll(thread, state) {
 // wheel/touch scrolling and hydrated content (repainting "Loading…" on every
 // websocket push made those sections flicker). Everything else is fresh.
 function patchTaskPage(main, html) {
-  // Native resizing changes the inline height without an input event. Capture
-  // it synchronously, even if a refresh arrives before ResizeObserver runs.
-  main.querySelectorAll('.followup-input').forEach((ta) => ta.disposeSizing?.());
+  // A grip changes a box's height without an input event: noted now, even
+  // if this repaint comes before the text boxes' observer saw the drag.
+  KarmaxMarkdown.noteTextBoxes(main);
   const template = document.createElement('template');
   template.innerHTML = html;
   const pairs = [];
@@ -18453,7 +18453,7 @@ function conversationPane(v, t) {
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
     ? `<div class="ck-compose"><button type="button" class="ck-unpin" title="Close" aria-label="Close">${ICON.dismiss}</button><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
-        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
@@ -19646,7 +19646,10 @@ function withMessageForms(html, ctx, v = S.view) {
     if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
-    return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
+    // A live form is drawn without its draft (wireMessageForms puts it back), so
+    // typing never changes its message's markup: a repaint keeps the row, and the
+    // fields in it as they are (text, caret, a phone's word being composed, height).
+    return KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
   });
 }
 
@@ -19756,6 +19759,23 @@ function formContext(entry) {
     messageId: entry.message?.id || entry.messageId || '' };
 }
 
+/** Puts `values` (messageFormValues' draft) back into a form drawn without them. */
+function fillMessageForm(formEl, form, values) {
+  if (!values) return;
+  for (const field of form.fields) {
+    if (!(field.name in values)) continue;
+    const value = values[field.name];
+    const chosen = new Set((Array.isArray(value) ? value : [value]).map(String));
+    for (const el of formEl.elements) {
+      if (el.name !== field.name || el.tagName === 'BUTTON') continue;
+      if (field.type === 'toggle') el.checked = value === true;
+      else if (el.type === 'radio' || el.type === 'checkbox') el.checked = chosen.has(el.value);
+      else el.value = String(value);
+    }
+  }
+  KarmaxMarkdown.fitTextBoxes(formEl);
+}
+
 /** The values a person entered, by field name, as the form's fields say. */
 function messageFormValues(formEl, form, submitter) {
   const data = new FormData(formEl);
@@ -19823,6 +19843,8 @@ function wireMessageForms(root, v) {
     const key = formEl.dataset.form;
     const form = S.formSpecs?.get(key);
     if (!form) return;
+    // Drawn again (its message changed, or the page was left): its draft back in it.
+    fillMessageForm(formEl, form, S.formDrafts[key]);
     // A draft survives the conversation's live repaints (never a secret: that stays in the field alone).
     formEl.addEventListener('input', () => {
       const values = messageFormValues(formEl, form);
@@ -19859,6 +19881,7 @@ function wireMessageForms(root, v) {
         S.answeredForms.add(key);
         delete S.formDrafts[key];
         delete S.formErrors[key];
+        KarmaxMarkdown.forgetTextBoxes(`form:${key}`);
         if (result?.continuedIn) return followContinuation(v, result);
         toast(form.save ? 'Saved' : 'Sent');
         showSentReply(v, role, result);
@@ -21968,7 +21991,7 @@ function statusReplyHtml(v, item, where) {
   if (open?.taskId === v.taskId && open.itemId === item.id && open.where === where && statusReplyState(v) === 'enabled') {
     const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
     return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
-      <textarea class="status-reply-input" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <textarea class="status-reply-input" data-fit-key="status-reply:${esc(statusReplyDraftKey(v.taskId, item.id))}" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
       <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
       <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
     </div>`;
@@ -21989,12 +22012,6 @@ function repaintStatusReply() {
 function statusReplyField(where, itemId) {
   return statusReplyScope(where)?.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"] textarea`);
 }
-// Its height follows its text: one line empty, growing as the person types.
-function sizeStatusReply(field) {
-  if (!field) return;
-  field.style.height = 'auto';
-  field.style.height = `${field.scrollHeight + (field.offsetHeight - field.clientHeight)}px`;
-}
 function openStatusReply(v, item, where) {
   if (!v || !item || statusReplyState(v) !== 'enabled') return;
   if (S.statusReply?.taskId === v.taskId && S.statusReply.itemId === item.id && S.statusReply.where === where) {
@@ -22006,7 +22023,8 @@ function openStatusReply(v, item, where) {
   repaintStatusReply();
   const field = statusReplyField(where, item.id);
   if (!field) return;
-  sizeStatusReply(field);
+  // Its height follows its text (KarmaxMarkdown.watchTextBoxes): one line empty, growing as the person types.
+  KarmaxMarkdown.fitTextBoxes(field);
   field.focus();
   field.setSelectionRange(field.value.length, field.value.length);
 }
@@ -22028,6 +22046,7 @@ async function sendStatusReply(v, item, box) {
   try {
     const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
     clearMessageDraft(key);
+    KarmaxMarkdown.forgetTextBoxes(`status-reply:${key}`);
     S.statusReply = null;
     if (result?.continuedIn) return followContinuation(v, result);
     const queued = !!result?.message?.queued;
@@ -22065,7 +22084,7 @@ async function statusReplyClick(v, target, where) {
   else return false;
   return true;
 }
-// Typing in a box: its draft, its height; ⌘/Ctrl+Enter sends, Esc closes.
+// Typing in a box: its draft; ⌘/Ctrl+Enter sends, Esc closes.
 function wireStatusReplyField(scope) {
   if (!scope || scope.statusReplyWired) return;
   scope.statusReplyWired = true;
@@ -22073,7 +22092,6 @@ function wireStatusReplyField(scope) {
     const box = event.target.closest?.('.status-reply-box');
     if (!box || !S.view) return;
     setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
-    sizeStatusReply(event.target);
   });
   scope.addEventListener('keydown', (event) => {
     const box = event.target.closest?.('.status-reply-box');
@@ -23751,57 +23769,23 @@ async function runTaskAction(v, act, btn) {
   }
 }
 
-function wireFollowupSizing(ta, key) {
-  // A field kept across repaints (retainedComposer) is sized and wired once;
-  // each repaint only watches its width again (patchTaskPage disposed the watch).
-  // The box is as tall as its text, or as its grip made it (S.followupHeights,
-  // for this page session), with no limit and no scroll of its own: the thread
-  // around it scrolls, keeping the caret on screen.
-  if (!ta.sizing) {
-    let appliedHeight = ta.style.height;
-    const remember = () => {
-      if (ta.style.height !== appliedHeight) {
-        S.followupHeights[key] = parseFloat(ta.style.height) || 0;
-        appliedHeight = ta.style.height;
-      }
-    };
-    const grow = () => {
-      remember();
-      // Measure at the natural height (two rows; one on a phone) so deleting text
-      // shrinks the box; the thread keeps its place while the box is measured.
-      const thread = ta.closest('#ck-thread');
-      const scrollTop = thread?.scrollTop;
-      const inner = ta.scrollTop;
-      ta.style.height = 'auto';
-      const border = ta.offsetHeight - ta.clientHeight;
-      ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
-      appliedHeight = ta.style.height;
-      // Pinned, the box stops growing at 40% of the thread and scrolls inside (keepCaretInBox).
-      ta.scrollTop = composerPinned(thread) ? inner : 0;
-      if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
-    };
-    ta.sizing = { remember, grow };
-    grow();
-    ta.addEventListener('input', () => { grow(); if (document.activeElement === ta) revealCaret(ta); });
-    // Whatever focuses the box (f, Reply on the Status card, an Unsend, a share)
-    // brings it into view with its caret; a tap or click put the caret where it is seen.
-    ta.addEventListener('pointerdown', () => { ta.pointedAt = Date.now(); });
-    ta.addEventListener('focus', () => {
-      if (ta.quietFocus || Date.now() - (ta.pointedAt || 0) < 1000) return;
-      requestAnimationFrame(() => { if (document.activeElement === ta) revealCaret(ta); });
-    });
-  }
-  const { remember, grow } = ta.sizing;
-  // Wrapping changes on window resize and when entering/leaving full screen.
-  // Height-only changes are native manual resizes; don't immediately undo them.
-  let width = ta.clientWidth;
-  const observer = new ResizeObserver(() => {
-    if (!ta.isConnected) { ta.disposeSizing(); return; }
-    remember();
-    if (ta.clientWidth !== width) { width = ta.clientWidth; grow(); }
+function wireFollowupSizing(ta) {
+  // Its height is every text box's (KarmaxMarkdown.watchTextBoxes): as tall as
+  // its text, or as its grip made it, kept for its draft (data-fit-key). It has
+  // no limit and no scroll of its own: the thread around it scrolls, keeping the
+  // caret on screen. Pinned, it stops at 40% of the thread and scrolls inside
+  // (keepCaretInBox). A field kept across repaints (retainedComposer) is wired once.
+  if (ta.followupSized) return;
+  ta.followupSized = true;
+  KarmaxMarkdown.fitTextBoxes(ta);
+  ta.addEventListener('input', () => { if (document.activeElement === ta) revealCaret(ta); });
+  // Whatever focuses the box (f, Reply on the Status card, an Unsend, a share)
+  // brings it into view with its caret; a tap or click put the caret where it is seen.
+  ta.addEventListener('pointerdown', () => { ta.pointedAt = Date.now(); });
+  ta.addEventListener('focus', () => {
+    if (ta.quietFocus || Date.now() - (ta.pointedAt || 0) < 1000) return;
+    requestAnimationFrame(() => { if (document.activeElement === ta) revealCaret(ta); });
   });
-  observer.observe(ta);
-  ta.disposeSizing = () => { remember(); observer.disconnect(); };
 }
 
 // Scroll the conversation so the message box's caret is on screen, by as little
@@ -24163,7 +24147,7 @@ function syncRecipientChip(ta, v, key) {
     if (ta.style.textIndent === value) return;
     ta.style.textIndent = value;
     if (backdrop) backdrop.style.textIndent = value;
-    ta.sizing?.grow();
+    KarmaxMarkdown.fitTextBoxes(ta);
   };
   if (!chip) {
     if (el) { if (document.activeElement === el) ta.focus(); el.remove(); }
@@ -24485,7 +24469,7 @@ function wireFollowups(v) {
       wireNewAgentForms(box, v, key);
     }
     syncRecipientChip(ta, shared ? v : null, key);
-    wireFollowupSizing(ta, key);
+    wireFollowupSizing(ta);
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
       if (S.dictation?.key === `followup:${key}`) stopDictation();
@@ -24528,7 +24512,7 @@ function wireFollowups(v) {
         }
         if (result?.continuedIn) {
           clearMessageDraft(key);
-          delete S.followupHeights[key];
+          KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
           followContinuation(v, result);
           return;
         }
@@ -24543,7 +24527,7 @@ function wireFollowups(v) {
         // The box content is sourced from messageDraft() on every render, so this —
         // not touching the DOM — is what actually empties it.
         clearMessageDraft(key);
-        delete S.followupHeights[key];
+        KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
         // The captured `ta`/`chips` may be detached if a background WS refresh
         // swapped the page during the await above, in which case clearing `ta`
         // would leave the *live* box untouched. Clear the current DOM textarea by
@@ -34119,6 +34103,7 @@ function wireElicitationActions(root, taskId, onDone) {
         await api(`/api/tasks/${encodeURIComponent(taskId)}/elicitations/${encodeURIComponent(id)}${action === 'dismiss' ? '/dismiss' : ''}`,
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
+        KarmaxMarkdown.forgetTextBoxes(`form:elicit-${id}`);
         toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
@@ -43066,6 +43051,8 @@ function bootFailed(e) {
     <p title="${esc(String(e?.message ?? e))}">${esc(plainError(e))}</p><button class="btn primary" id="boot-retry" type="button">Try again</button></div>`;
   document.getElementById('boot-retry')?.addEventListener('click', () => boot().catch(bootFailed));
 }
+// Every text box on the page fits its text (KarmaxMarkdown.watchTextBoxes).
+KarmaxMarkdown.watchTextBoxes();
 boot().catch(bootFailed);
 
 // MCP choices belong to the agent, independent of the model login.

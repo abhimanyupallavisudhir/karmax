@@ -251,6 +251,8 @@ html[data-skin="classic"][data-theme="dark"] {
 }
 
 * { box-sizing: border-box; }
+/* A text box grows with its text to here, then scrolls inside (watchTextBoxes in markdown.js). */
+textarea { max-height: max(8em, 50vh); }
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -1539,7 +1541,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
-.status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; max-height: none; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow: hidden; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
+.status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
 .status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
 .status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
