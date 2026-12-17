@@ -86,6 +86,9 @@ run('task origin browser regression', async ({ context, page, watch, path, onLis
     // 8. A new tab opened from a list (Ctrl/⌘-click) knows where it came from; its address stays clean.
     await page.goto(`${ORIGIN}${HOME}`);
     await onList();
+    // Whatever the page still loads can move the rows under the pointer: a click that lands on another
+    // spot opens no tab (CI #4658, about 1 in 20 under load). Click once it is done.
+    await page.waitForLoadState('networkidle');
     const row = page.locator('#main [data-id="t5"] .row-link');
     const [tab] = await Promise.all([context.waitForEvent('page'), row.click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] })]);
     watch(tab);
