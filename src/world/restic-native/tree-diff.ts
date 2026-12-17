@@ -14,7 +14,10 @@ export interface TreeChange { path: string; op: 'add' | 'change' | 'delete'; bef
  * on-demand version: one snapshot per part); none for nothing. */
 export type DiffRoot = string | readonly string[] | undefined;
 
+/** Folders compared at once (each reads its trees unless loaded already). */
 const AT_ONCE = 8;
+/** Folders whose trees are loaded together (bounds what a level holds in `treeCache` at once). */
+const PREFETCH = 1024;
 
 /**
  * The paths that differ between two versions, reading only trees whose ids
@@ -23,23 +26,22 @@ const AT_ONCE = 8;
  * to the size of the resource. Files compare by content (their blob ids, as
  * content identity does): times, modes and owners are no change. Sorted by
  * path. For the file activity log (B2; wiki planned/files-drive D2).
+ *
+ * It walks a level of folders at a time: a repository that can load many
+ * trees at once (`trees`, NativeRepository's) gets each level's in a few
+ * store reads instead of one per folder, PREFETCH folders at a time.
  */
-export async function diffTrees(repository: { tree(id: string): Promise<TreeNode[]> }, from: DiffRoot, to: DiffRoot): Promise<TreeChange[]> {
+export async function diffTrees(repository: { tree(id: string): Promise<TreeNode[]>; trees?(ids: Iterable<string>): Promise<void> },
+  from: DiffRoot, to: DiffRoot): Promise<TreeChange[]> {
   const changes: TreeChange[] = [];
-  const rootNodes = async (root: DiffRoot): Promise<TreeNode[]> => {
-    if (root === undefined) return [];
-    const ids = typeof root === 'string' ? [root] : root;
-    return (await Promise.all(ids.map((id) => repository.tree(id)))).flat();
-  };
-  type Work = { path: string; from: () => Promise<TreeNode[]>; to: () => Promise<TreeNode[]> };
-  const queue: Work[] = [];
-  if (!sameRoot(from, to)) queue.push({ path: '', from: () => rootNodes(from), to: () => rootNodes(to) });
-  const nothing = async (): Promise<TreeNode[]> => [];
-  const subtree = (node: TreeNode | undefined) => node?.type === 'dir' && typeof node.subtree === 'string'
-    ? () => repository.tree(node.subtree as string) : nothing;
+  const idsOf = (root: DiffRoot): readonly string[] => root === undefined ? [] : typeof root === 'string' ? [root] : root;
+  const subtree = (node: TreeNode | undefined): readonly string[] => node?.type === 'dir' && typeof node.subtree === 'string' ? [node.subtree] : [];
+  /** One folder on both sides: its trees (several form a root: an on-demand version's parts). */
+  type Work = { path: string; from: readonly string[]; to: readonly string[] };
+  const nodes = async (ids: readonly string[]) => (await Promise.all(ids.map((id) => repository.tree(id)))).flat();
 
-  const compare = async (work: Work) => {
-    const [before, after] = await Promise.all([work.from(), work.to()]);
+  const compare = async (work: Work, next: Work[]) => {
+    const [before, after] = await Promise.all([nodes(work.from), nodes(work.to)]);
     const names = new Map<string, { before?: TreeNode; after?: TreeNode }>();
     for (const node of before) names.set(node.name, { before: node });
     for (const node of after) names.set(node.name, { ...names.get(node.name), after: node });
@@ -48,29 +50,38 @@ export async function diffTrees(repository: { tree(id: string): Promise<TreeNode
       const was = pair.before && factsOf(pair.before), now = pair.after && factsOf(pair.after);
       if (was && now && was.type === now.type) {
         if (was.type === 'dir') {
-          if (pair.before!.subtree !== pair.after!.subtree) queue.push({ path, from: subtree(pair.before), to: subtree(pair.after) });
+          if (pair.before!.subtree !== pair.after!.subtree) next.push({ path, from: subtree(pair.before), to: subtree(pair.after) });
         } else if (differs(was, now)) changes.push({ path, op: 'change', before: was, after: now });
         continue;
       }
       if (was && now && was.type !== 'dir' && now.type !== 'dir') { changes.push({ path, op: 'change', before: was, after: now }); continue; }
       if (was) {
         changes.push({ path, op: 'delete', before: was });
-        if (was.type === 'dir') queue.push({ path, from: subtree(pair.before), to: nothing });
+        if (was.type === 'dir') next.push({ path, from: subtree(pair.before), to: [] });
       }
       if (now) {
         changes.push({ path, op: 'add', after: now });
-        if (now.type === 'dir') queue.push({ path, from: nothing, to: subtree(pair.after) });
+        if (now.type === 'dir') next.push({ path, from: [], to: subtree(pair.after) });
       }
     }
   };
 
-  const running = new Set<Promise<void>>();
-  while (queue.length || running.size) {
-    while (queue.length && running.size < AT_ONCE) {
-      const task: Promise<void> = compare(queue.shift()!).finally(() => running.delete(task));
-      running.add(task);
+  let level: Work[] = sameRoot(from, to) ? [] : [{ path: '', from: idsOf(from), to: idsOf(to) }];
+  while (level.length) {
+    const next: Work[] = [];
+    for (let at = 0; at < level.length; at += PREFETCH) {
+      const slice = level.slice(at, at + PREFETCH);
+      await repository.trees?.(slice.flatMap((work) => [...work.from, ...work.to]));
+      const running = new Set<Promise<void>>();
+      for (const work of slice) {
+        if (running.size >= AT_ONCE) await Promise.race(running);
+        const task: Promise<void> = compare(work, next).finally(() => running.delete(task));
+        task.catch(() => {}); // thrown below (or by the race), never unhandled
+        running.add(task);
+      }
+      await Promise.all(running);
     }
-    await Promise.race(running);
+    level = next;
   }
   return changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.op === 'delete' ? -1 : 1));
 }

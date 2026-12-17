@@ -330,6 +330,31 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'video/big.mp4')))).toBe(sha(big));
   }, 120_000);
 
+  it('uploads packs over as many connections as restic does (s3.connections: 5), never more', async () => {
+    // One upload to R2 runs at ~13 MiB/s; two at once held a large write to ~22 MiB/s,
+    // slower than master's restic (the round trip, benchmarks/results/files-roundtrip-*).
+    const f = fixture();
+    write(f.source, 'seed.txt', 'seed\n');
+    const base = f.backup();
+    let uploading = 0, most = 0;
+    class SlowStore extends DirectoryBackend {
+      override async write(kind: Parameters<DirectoryBackend['write']>[0], name: string, data: Buffer): Promise<void> {
+        if (kind !== 'data') return super.write(kind, name, data);
+        most = Math.max(most, ++uploading);
+        try { await new Promise((resolve) => setTimeout(resolve, 1500)); await super.write(kind, name, data); }
+        finally { uploading--; }
+      }
+    }
+    const repository = await NativeRepository.open(new SlowStore(f.repo), PASSWORD);
+    const size = 120 * 1024 * 1024;
+    const big = seeded('many connections', size);
+    async function* stream() { for (let at = 0; at < size; at += 1 << 20) yield big.subarray(at, at + (1 << 20)); }
+    const written = await writeVersion(repository, { snapshot: base.id }, [[{ op: 'write', path: 'big.bin', source: stream }]], { quota: false });
+    expect(written.stats.packs).toBeGreaterThanOrEqual(7);
+    expect(most).toBe(5);
+    f.check();
+  }, 120_000);
+
   it('chunks, hashes, compresses and encrypts a large file off the main thread', async () => {
     const f = fixture();
     write(f.source, 'seed.txt', 'seed\n');

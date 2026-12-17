@@ -487,3 +487,12 @@ Git; rclone v1.69.1 copy, sync, check, lsjson, mount). Wiki `features/project-fi
 | 200 MiB video killed at 100 MiB, then resumed | resumed sending 100 MiB: **0 bytes again** | 100 MiB: **0 bytes again** |
 
 What bounds it: each photo is one tus creation and one part (each part waits ~0.2 s on restic's shared lock and ends with an anchor snapshot: wiki `features/project-files` § Resumable uploads), so small photos are bound by the server's per-part cost, not the link. tests/camera-backup.test.ts's harder kill (the process halted mid-stream by the JVM, the dead connection's last bytes landing after the restart asked for the offset) re-sent one 8 MiB part, the bound.
+
+## Files round trip on a hosted copy (scripts/files-roundtrip)
+
+`files-roundtrip-<date>.md`: a world's 20,000-file save, Files' native restic writer on top of it (a 2.5 GiB
+resumable upload, edits, deletes, Versions, Trash, writers beside a world save), prune, `restic check --read-data`
+(0.19.1) after each, and a new task restoring every byte; on a throwaway server with each commit's own stack, branch
+against master. Each run's logs are in `files-roundtrip-<date>/<mode>-<sha12>/`. Wiki `planned/files-drive` § Staging round trip.
+
+- [files-roundtrip-2026-12-17.md](files-roundtrip-2026-12-17.md) — every step passed at 985c2eb0d; three `restic check --read-data` exit 0; 22,969 files restored byte-identical (task #1555).

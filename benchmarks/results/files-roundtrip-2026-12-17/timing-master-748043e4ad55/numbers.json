@@ -1,0 +1,98 @@
+{
+  "mode": "master",
+  "url": "https://roundtrip.invalid",
+  "startedAt": "2026-12-17T17:36:07.164Z",
+  "timing": [
+    {
+      "round": 1,
+      "worldSaveMs": 28818,
+      "restoreMs": 6280,
+      "smallEditMs": 10151,
+      "midSendMs": 1135,
+      "midWriteMs": 15704,
+      "midTotalMs": 16839
+    },
+    {
+      "round": 2,
+      "worldSaveMs": 28655,
+      "restoreMs": 6790,
+      "smallEditMs": 12352,
+      "midSendMs": 1381,
+      "midWriteMs": 16775,
+      "midTotalMs": 18156
+    },
+    {
+      "round": 3,
+      "worldSaveMs": 29107,
+      "restoreMs": 6510,
+      "smallEditMs": 9806,
+      "midSendMs": 1033,
+      "midWriteMs": 15583,
+      "midTotalMs": 16616
+    }
+  ],
+  "timingSummary": {
+    "worldSaveMs": {
+      "values": [
+        28818,
+        28655,
+        29107
+      ],
+      "median": 28818,
+      "min": 28655,
+      "max": 29107
+    },
+    "restoreMs": {
+      "values": [
+        6280,
+        6790,
+        6510
+      ],
+      "median": 6510,
+      "min": 6280,
+      "max": 6790
+    },
+    "smallEditMs": {
+      "values": [
+        10151,
+        12352,
+        9806
+      ],
+      "median": 10151,
+      "min": 9806,
+      "max": 12352
+    },
+    "midSendMs": {
+      "values": [
+        1135,
+        1381,
+        1033
+      ],
+      "median": 1135,
+      "min": 1033,
+      "max": 1381
+    },
+    "midWriteMs": {
+      "values": [
+        15704,
+        16775,
+        15583
+      ],
+      "median": 15704,
+      "min": 15583,
+      "max": 16775
+    },
+    "midTotalMs": {
+      "values": [
+        16839,
+        18156,
+        16616
+      ],
+      "median": 16839,
+      "min": 16616,
+      "max": 18156
+    }
+  },
+  "endedAt": "2026-12-17T17:41:00.582Z",
+  "verdict": "all passed"
+}

@@ -6934,7 +6934,7 @@ export class Gateway {
           for (const resource of (await store.listResourceAttachments(task.projectId))) {
             if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
             try {
-              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              const summary = await this.holdingTaskWorld(task.id, () => this.deps.resources!.summarize(task.id, resource.id));
               if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);
@@ -6982,7 +6982,7 @@ export class Gateway {
       if (taskResourcePromote && method === 'POST') {
         if (!this.deps.resources) return this.json(res, 503, { error: 'project resources are unavailable' });
         try {
-          const promoted = await this.deps.resources.promote(taskResourcePromote[1]!, taskResourcePromote[2]!);
+          const promoted = await this.holdingTaskWorld(taskResourcePromote[1]!, () => this.deps.resources!.promote(taskResourcePromote[1]!, taskResourcePromote[2]!));
           return this.json(res, 200, { ...promoted, attachment: redactResource(promoted.attachment),
             revision: redactResourceRevision(promoted.revision) });
         }
@@ -6992,7 +6992,7 @@ export class Gateway {
       if (taskResourceDiscard && method === 'POST') {
         if (!this.deps.resources) return this.json(res, 503, { error: 'project resources are unavailable' });
         try {
-          await this.deps.resources.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!);
+          await this.holdingTaskWorld(taskResourceDiscard[1]!, () => this.deps.resources!.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!));
           return this.json(res, 200, { discarded: true });
         } catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
       }
@@ -15896,6 +15896,25 @@ export class Gateway {
       if (res.headersSent || res.destroyed) return void res.end();
       return answer(error.status, error.offset !== undefined ? { 'upload-offset': String(error.offset) } : {}, error.message);
     }
+  }
+
+  /** Resource work a request does in a task's world (Review's inspection, a
+   * promote, a discard): the world is held for all of it, as a turn holds it,
+   * so nothing parks it meanwhile (every park asks `hasActiveAccess`), and a
+   * parked one is woken through admission, as artifacts, terminals and
+   * previews open it. Before, nothing stopped a park from pausing the
+   * sandbox under a running save. */
+  private async holdingTaskWorld<T>(taskId: string, work: () => Promise<T>): Promise<T> {
+    const handle = (await this.deps.store.currentWorld(taskId)) as WorldHandle | undefined;
+    if (!handle) return work();
+    if (!this.deps.worldAccess || !this.deps.resources) {
+      const release = await this.deps.worlds.holdAccess(handle.id);
+      try { return await work(); } finally { release(); }
+    }
+    const access = await this.deps.worldAccess.open(taskId, handle);
+    try {
+      return await this.deps.resources.openingWith(async (opened) => opened.id === access.handle.id ? access.world : this.deps.worlds.open(opened), work);
+    } finally { await access.release(); }
   }
 
   /** Bytes staged for a batch of changes, by upload id: one person's, for an hour. */

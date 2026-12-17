@@ -25,8 +25,11 @@ import { repositoryKey, type NativeRepository } from './repository.js';
 
 /** restic's default pack size: a pack is closed before it would pass it. */
 export const PACK_BYTES = 16 * 1024 * 1024;
-/** Packs uploaded at once (each holds up to PACK_BYTES until stored). */
-const UPLOADS = 2;
+/** Packs uploaded at once (each holds up to PACK_BYTES until stored): restic's
+ * own default (`-o s3.connections=5`). One PUT to R2 runs at ~13 MiB/s, so two
+ * held a large write to ~22 MiB/s, slower than restic (the round trip,
+ * benchmarks/results/files-roundtrip-2026-12-17.md). */
+const UPLOADS = 5;
 /** Plaintext bytes of one file being sealed at once (each worker's share in its queue). */
 const SEALING = 64 * 1024 * 1024;
 const zstdCompress = promisify(zlib.zstdCompress);
