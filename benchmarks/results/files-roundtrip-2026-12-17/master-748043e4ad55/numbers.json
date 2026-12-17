@@ -157,7 +157,7 @@
     "after-prune": {
       "exit": 0,
       "ms": 10681,
-      "log": "restic-check-after-prune.log"
+      "log": "restic-check-after-prune.txt"
     }
   },
   "restore": {

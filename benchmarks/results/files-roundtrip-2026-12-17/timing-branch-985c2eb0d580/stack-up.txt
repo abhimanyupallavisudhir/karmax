@@ -1,0 +1,242 @@
+
+== Install 985c2eb0d58077345364642a19a38af304ff4019 as karmax-rt (roundtrip.invalid, instance roundtrip-branch)
+E2B stand-in on 172.17.0.1:13000, sandboxes of 6144 MiB
+• Building and starting PostgreSQL, Temporal, Karmax, and Caddy…
+ Image karmax-postgresql:16 Building 
+ Image karmax-rt-caddy Building 
+ Image karmax-rt-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 1.49kB done
+#1 DONE 0.0s
+
+#2 [caddy internal] load build definition from Caddy.Dockerfile
+#2 transferring dockerfile: 915B done
+#2 DONE 0.0s
+
+#3 [app internal] load build definition from Dockerfile
+#3 transferring dockerfile: 3.28kB done
+#3 DONE 0.0s
+
+#4 [postgresql internal] load build definition from Postgres.Dockerfile
+#4 transferring dockerfile: 2.82kB done
+#4 DONE 0.0s
+
+#5 [app internal] load metadata for docker.io/library/node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
+#5 DONE 0.0s
+
+#6 [app internal] load .dockerignore
+#6 transferring context: 565B done
+#6 DONE 0.0s
+
+#7 [app dependencies 1/9] FROM docker.io/library/node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
+#7 DONE 0.0s
+
+#8 [caddy internal] load metadata for docker.io/library/caddy:2.10-builder-alpine@sha256:4cff3ae272ea05842adb4546e35961e4947aeea65f80fa1eb62a35b960e84971
+#8 DONE 0.0s
+
+#9 [caddy internal] load metadata for docker.io/library/caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+#9 DONE 0.0s
+
+#10 [postgresql internal] load metadata for docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+#10 DONE 0.0s
+
+#11 [caddy internal] load .dockerignore
+#11 transferring context: 2B done
+#11 DONE 0.0s
+
+#12 [app internal] load build context
+#12 ...
+
+#13 [postgresql 1/5] FROM docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+#13 DONE 0.0s
+
+#14 [caddy builder 1/3] FROM docker.io/library/caddy:2.10-builder-alpine@sha256:4cff3ae272ea05842adb4546e35961e4947aeea65f80fa1eb62a35b960e84971
+#14 DONE 0.0s
+
+#15 [caddy stage-1 1/2] FROM docker.io/library/caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+#15 DONE 0.0s
+
+#16 [caddy internal] load build context
+#16 transferring context: 676B done
+#16 DONE 0.0s
+
+#17 [postgresql internal] load build context
+#17 transferring context: 14.58kB done
+#17 DONE 0.0s
+
+#18 [postgresql 3/5] RUN set -eu;     case "amd64" in       amd64) asset=wal-g-pg-22.04-amd64; sum=d6795c663894d836ba20840bffe8970aed81bbe25d3151bd4951f6f9c362def9 ;;       arm64) asset=wal-g-pg-22.04-aarch64; sum=072eb4a4a119f817e1fa888c64a776b01e3453b2e0d967a67d149adb18fde652 ;;       *) echo "no WAL-G build for amd64" >&2; exit 1 ;;     esac;     apt-get update;     apt-get install -y --no-install-recommends ca-certificates curl jq;     url="https://github.com/wal-g/wal-g/releases/download/v3.0.9/$asset"; delay=2;     for attempt in 1 2 3 4 5 6 7 8; do       target=$url; if [ "$attempt" -gt 1 ]; then target="$url?attempt=$attempt"; fi;       if curl -fsSL --connect-timeout 20 --max-time 300 -o /usr/local/bin/wal-g "$target"         && echo "$sum  /usr/local/bin/wal-g" | sha256sum -c --quiet -; then break; fi;       rm -f /usr/local/bin/wal-g;       if [ "$attempt" = 8 ]; then echo "wal-g: $url: gave up after 8 attempts" >&2; exit 1; fi;       echo "wal-g: $url: download failed (attempt $attempt/8)" >&2;       sleep "$delay"; delay=$(( delay * 2 > 60 ? 60 : delay * 2 ));     done;     chmod 755 /usr/local/bin/wal-g;     apt-get purge -y --auto-remove curl;     rm -rf /var/lib/apt/lists/*;     wal-g --version
+#18 CACHED
+
+#19 [postgresql 2/5] RUN [ "16" = 16 ] || { echo "Postgres.Dockerfile pins PostgreSQL 16, not 16" >&2; exit 1; }
+#19 CACHED
+
+#20 [postgresql 4/5] COPY --chmod=755 postgres/pg-backup.sh /usr/local/bin/karmax-pg-backup
+#20 CACHED
+
+#21 [postgresql 5/5] COPY --chmod=755 postgres/postgres-memory.sh /usr/local/bin/karmax-postgres
+#21 CACHED
+
+#22 [caddy builder 2/3] COPY build-caddy.sh /usr/local/bin/build-caddy.sh
+#22 CACHED
+
+#23 [caddy builder 3/3] RUN sh /usr/local/bin/build-caddy.sh
+#23 CACHED
+
+#24 [caddy stage-1 2/2] COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+#24 CACHED
+
+#25 [caddy] exporting to image
+#25 exporting layers done
+#25 writing image sha256:e84900bad88b5cb2500fb7ec13f2b015a6e1607a9b33f796c9033927433515f6 done
+#25 naming to docker.io/library/karmax-rt-caddy done
+#25 DONE 0.0s
+
+#26 [postgresql] exporting to image
+#26 exporting layers done
+#26 writing image sha256:928ecfcbcf38eb9fb896a2314eacf6f57a95751253de211c55afc63c448ada65 done
+#26 naming to docker.io/library/karmax-postgresql:16 done
+#26 DONE 0.0s
+
+#27 [caddy] resolving provenance for metadata file
+#27 DONE 0.0s
+
+#28 [postgresql] resolving provenance for metadata file
+#28 DONE 0.0s
+
+#12 [app internal] load build context
+#12 transferring context: 49.75MB 0.3s done
+#12 DONE 0.3s
+
+#29 [app dependencies 5/9] COPY src/world/restic-release.json ./src/world/
+#29 CACHED
+
+#30 [app stage-1  5/11] COPY --from=dependencies /app/world-tools ./world-tools
+#30 CACHED
+
+#31 [app stage-1  2/11] RUN apt-get update     && apt-get install -y --no-install-recommends age bash ca-certificates curl dumb-init gh git gnupg openssh-client python3 ripgrep util-linux     && rm -rf /var/lib/apt/lists/*     && useradd --uid 10001 --create-home --shell /bin/bash karmax     && mkdir -p /app /var/lib/karmax /run/derive     && chown -R karmax:karmax /var/lib/karmax /run/derive     && chmod 700 /run/derive
+#31 CACHED
+
+#32 [app dependencies 7/9] COPY scripts/build-world-tools.mjs ./scripts/
+#32 CACHED
+
+#33 [app dependencies 6/9] RUN apt-get update     && apt-get install -y --no-install-recommends build-essential bzip2 python3     && npm ci --omit=dev     && npm cache clean --force     && rm -rf /var/lib/apt/lists/*
+#33 CACHED
+
+#34 [app dependencies 3/9] COPY package.json package-lock.json ./
+#34 CACHED
+
+#35 [app stage-1  4/11] COPY --from=dependencies /app/node_modules ./node_modules
+#35 CACHED
+
+#36 [app dependencies 2/9] WORKDIR /app
+#36 CACHED
+
+#37 [app dependencies 8/9] COPY src/world/tools ./src/world/tools
+#37 CACHED
+
+#38 [app dependencies 9/9] RUN node scripts/build-world-tools.mjs /app/world-tools
+#38 CACHED
+
+#39 [app stage-1  3/11] WORKDIR /app
+#39 CACHED
+
+#40 [app dependencies 4/9] COPY scripts/fetch-restic.mjs ./scripts/
+#40 CACHED
+
+#41 [app stage-1  6/11] COPY package.json package-lock.json tsconfig.json ./
+#41 CACHED
+
+#42 [app stage-1  7/11] COPY src ./src
+#42 DONE 0.2s
+
+#43 [app stage-1  8/11] COPY web ./web
+#43 DONE 0.1s
+
+#44 [app stage-1  9/11] COPY vendor ./vendor
+#44 DONE 0.0s
+
+#45 [app stage-1 10/11] COPY browser-extension ./browser-extension
+#45 DONE 0.0s
+
+#46 [app stage-1 11/11] COPY environments/browser/smoke.mjs ./environments/browser/smoke.mjs
+#46 DONE 0.0s
+
+#47 [app] exporting to image
+#47 exporting layers 0.2s done
+#47 writing image sha256:1b046c757a1838b7682ecbb0c57d2ed868e487d7143e7979452f26be6563eb3e done
+#47 naming to docker.io/library/karmax-rt-app done
+#47 DONE 0.2s
+
+#48 [app] resolving provenance for metadata file
+#48 DONE 0.0s
+ Image karmax-postgresql:16 Built 
+ Image karmax-rt-app Built 
+ Image karmax-rt-caddy Built 
+ Volume karmax-rt_caddy_config Creating 
+ Network karmax-rt_default Creating 
+ Volume karmax-rt_temporal_postgres Creating 
+ Volume karmax-rt_karmax_database Creating 
+ Volume karmax-rt_karmax_data Creating 
+ Volume karmax-rt_derive Creating 
+ Volume karmax-rt_temporal_postgres Created 
+ Volume karmax-rt_caddy_config Created 
+ Volume karmax-rt_karmax_data Created 
+ Volume karmax-rt_karmax_database Created 
+ Volume karmax-rt_derive Created 
+ Network karmax-rt_default Created 
+ Container karmax-rt-postgresql-1 Creating 
+ Container karmax-rt-postgresql-1 Created 
+ Container karmax-rt-temporal-schema-1 Creating 
+ Container karmax-rt-pg-backup-1 Creating 
+ Container karmax-rt-pg-backup-1 Created 
+ Container karmax-rt-temporal-schema-1 Created 
+ Container karmax-rt-temporal-1 Creating 
+ Container karmax-rt-karmax-database-1 Creating 
+ Container karmax-rt-temporal-1 Created 
+ Container karmax-rt-temporal-namespace-1 Creating 
+ Container karmax-rt-karmax-database-1 Created 
+ Container karmax-rt-temporal-namespace-1 Created 
+ Container karmax-rt-app-1 Creating 
+ Container karmax-rt-app-1 Created 
+ Container karmax-rt-caddy-1 Creating 
+ Container karmax-rt-caddy-1 Created 
+ Container karmax-rt-postgresql-1 Starting 
+ Container karmax-rt-postgresql-1 Started 
+ Container karmax-rt-postgresql-1 Waiting 
+ Container karmax-rt-postgresql-1 Healthy 
+ Container karmax-rt-pg-backup-1 Starting 
+ Container karmax-rt-temporal-schema-1 Starting 
+ Container karmax-rt-pg-backup-1 Started 
+ Container karmax-rt-temporal-schema-1 Started 
+ Container karmax-rt-temporal-schema-1 Waiting 
+ Container karmax-rt-temporal-schema-1 Exited 
+ Container karmax-rt-karmax-database-1 Starting 
+ Container karmax-rt-temporal-1 Starting 
+ Container karmax-rt-karmax-database-1 Started 
+ Container karmax-rt-karmax-database-1 Waiting 
+ Container karmax-rt-temporal-1 Started 
+ Container karmax-rt-temporal-1 Waiting 
+ Container karmax-rt-karmax-database-1 Exited 
+ Container karmax-rt-temporal-1 Healthy 
+ Container karmax-rt-temporal-namespace-1 Starting 
+ Container karmax-rt-temporal-namespace-1 Started 
+ Container karmax-rt-temporal-namespace-1 Waiting 
+ Container karmax-rt-temporal-namespace-1 Exited 
+ Container karmax-rt-app-1 Starting 
+ Container karmax-rt-app-1 Started 
+ Container karmax-rt-caddy-1 Starting 
+ Container karmax-rt-caddy-1 Started 
+• Waiting for the Karmax control plane to become ready…
+• Waiting for the public edge (Caddy) to start…
+
+Karmax is ready: https://roundtrip.invalid
+
+DNS must point at this VPS:
+  A/AAAA  roundtrip.invalid
+  A/AAAA  *.preview.roundtrip.invalid
+
+Caddy obtains and renews HTTPS certificates automatically. Open Karmax, create
+the first administrator, then connect GitHub and E2B or Daytona in Organization
+settings. No provider secrets or GitHub keys belong in this file.
+{"ok":true,"database":"ready","temporal":"ready","revision":"985c2eb0d58077345364642a19a38af304ff4019","ts":1797530451477}
+stack: 985c2eb0d58077345364642a19a38af304ff4019 is up at https://roundtrip.invalid (app container f998e2f2abb8)

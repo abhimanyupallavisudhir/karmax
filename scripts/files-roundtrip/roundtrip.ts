@@ -311,11 +311,11 @@ async function resticCheck(name: string): Promise<string> {
   check(resticBinary, 'no --restic binary');
   const grant = await call('POST', `/api/projects/${s.projectId}/resources/${s.resourceId}/read-grant`, {});
   const env = grant.env as Record<string, string>;
-  const version = await runRestic({ ...env }, ['version'], `restic-version.log`);
+  const version = await runRestic({ ...env }, ['version'], `restic-version.txt`);
   numbers.resticVersion = version.tail.trim();
-  const checked = await runRestic({ ...env }, ['--no-lock', '--cacert', process.env.RT_CA ?? '/rt/ca/ca.crt', 'check', '--read-data'], `restic-check-${name}.log`);
+  const checked = await runRestic({ ...env }, ['--no-lock', '--cacert', process.env.RT_CA ?? '/rt/ca/ca.crt', 'check', '--read-data'], `restic-check-${name}.txt`);
   (numbers.resticChecks ??= {} as Record<string, unknown>);
-  (numbers.resticChecks as Record<string, unknown>)[name] = { exit: checked.code, ms: checked.ms, log: `restic-check-${name}.log` };
+  (numbers.resticChecks as Record<string, unknown>)[name] = { exit: checked.code, ms: checked.ms, log: `restic-check-${name}.txt` };
   check(checked.code === 0, `restic check --read-data exited ${checked.code}: ${checked.tail.slice(-600)}`);
   return `exit 0 in ${(checked.ms / 1000).toFixed(0)} s (${/no errors were found/.test(checked.tail) ? 'no errors were found' : checked.tail.trim().split('\n').pop()})`;
 }

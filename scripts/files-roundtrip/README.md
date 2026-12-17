@@ -20,7 +20,7 @@ would fail every master Deploy as "diverged" and hold Promote.
 | Worlds | The rehearsal's E2B stand-in (`scripts/rehearsal/fake-e2b.ts`): one container per sandbox running E2B's released envd, 6 GiB each, `--auto-resume` as E2B's own sandboxes (karmax makes them with `autoResume`), the instance's name in `/etc/hosts` and the CA trusted. Restic runs inside them as on E2B. |
 | Agents | The mock agent (`KARMAX_AGENT_PROVIDER=mock`): tasks are `@write`/`@run` directives; no model account. |
 | `run.sh <branch\|master> <sha>` | Installs the stack fresh, fetches restic 0.19.1 (digests from `src/world/restic-release.json`), samples the app container's memory every 0.5 s, runs `roundtrip.ts`, keeps the app's log. |
-| `roundtrip.ts` | The steps, all through the HTTP API as the first administrator. Each is passed, FAILED or NOT RUN (a step whose prerequisite failed is never counted as passed). Writes `steps.json`, `numbers.json`, `log.txt`, `restic-check-*.log`. |
+| `roundtrip.ts` | The steps, all through the HTTP API as the first administrator. Each is passed, FAILED or NOT RUN (a step whose prerequisite failed is never counted as passed). Writes `steps.json`, `numbers.json`, `log.txt`, `restic-check-*.txt`, `restic-version.txt`. |
 | `world-gen.py`, `world-b.py`, `world-verify.py` | What runs in the worlds (sent through the mock agent's `@write`, so no backslashes). |
 
 ## Running it
