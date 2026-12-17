@@ -373,8 +373,8 @@ async function main() {
     const meta = await call('POST', `/api/projects/${s.projectId}/resources`, { name: 'rtmeta', driver: 'volume@1', access: 'write',
       isolation: 'fork', publish: 'review', target: { kind: 'path', path: META } });
     s.metaId = meta.id;
-    const used = await usage();
-    numbers.quotaUsedAtStart = used;
+    // Master has no usage meter (GET …/storage-usage is new on this branch).
+    if (mode === 'branch') numbers.quotaUsedAtStart = await usage();
     return `organization ${s.orgId}, project ${s.projectId}, data ${s.resourceId}`;
   });
 
@@ -447,15 +447,18 @@ async function main() {
   const bigSeed = 'big-upload';
   if (mode === 'master') {
     // Master has no resumable uploads: the console sends one request, refused past 512 MB.
-    await step(`M3 upload of ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB into data (master: one request, its only way)`, async () => {
+    // The step passes when master refuses it, as its code says it must.
+    await step(`M3 master refuses a ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB upload into data (one request, its only way)`, async () => {
       const started = Date.now();
       try { await oneRequestUpload(bigSeed, UPLOAD_BIG_BYTES); }
       catch (error) {
-        numbers.bigUploadOnMaster = { refusedAfterMs: Date.now() - started, answer: error instanceof Error ? error.message : String(error) };
-        throw error;
+        const answer = error instanceof Error ? error.message : String(error);
+        numbers.bigUploadOnMaster = { refusedAfterMs: Date.now() - started, answer };
+        check(/\b413\b/.test(answer), `not a size refusal: ${answer.slice(0, 300)}`);
+        return `refused as expected in ${Date.now() - started} ms: ${answer.slice(0, 200)}`;
       }
       throw new StepFailed('master accepted it (unexpected)');
-    });
+    }, { needs: [setup] });
   }
   const big = mode === 'master' ? undefined : await step(`M3 resumable (tus) upload of ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB into data, then write it`, async () => {
     const before = s3 ? await repository() : undefined;
