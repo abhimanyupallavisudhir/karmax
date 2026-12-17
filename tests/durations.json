@@ -1085,5 +1085,6 @@
   "tests/file-activity-feed.test.ts": 8.0,
   "tests/files-sync-engine.test.ts": 25.0,
   "tests/files-explorer.browser.test.ts": 13.0,
+  "tests/files-explorer.test.ts": 30.0,
   "tests/files-finder.browser.test.ts": 12.0
 }

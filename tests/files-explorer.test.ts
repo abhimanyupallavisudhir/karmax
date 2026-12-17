@@ -1,0 +1,134 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+import { projectActivity } from '../src/store/file-activity.js';
+
+// tavya in File Explorer against a real gateway, on a real Windows (desktop.yml's windows job; wiki features/project-files
+// § Desktop sync (Windows)): `tavya-files.exe` (desktop/sync/windows, the Cloud Files layer over the desktop sync engine)
+// adds the project as a sync root, its provider answers Windows' callbacks, and the file system is used as Explorer and
+// apps use it — folders listed, files read (downloaded on open), pinned and unpinned (attrib +P / +U, what "Always keep on
+// this device" and "Free up space" set), edited, renamed, deleted, in conflict with a change made in Files, and tavya's
+// own changes reaching the placeholders. Removing it revokes its token and unregisters the sync root.
+// Elsewhere (Linux, macOS) it skips; TAVYA_FILES_EXE names the build (CI), and a named build that is missing fails.
+
+const exe = process.env.TAVYA_FILES_EXE ?? path.resolve('desktop/sync/target/release/tavya-files.exe');
+const runs = process.platform === 'win32' && fs.existsSync(exe);
+if (process.env.TAVYA_FILES_EXE && process.platform === 'win32' && !runs) throw new Error(`TAVYA_FILES_EXE names no build: ${exe}`);
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+async function until<T>(what: string, check: () => T | Promise<T>, ms = 60_000): Promise<T> {
+  const started = Date.now();
+  let last: unknown;
+  for (;;) {
+    try { const value = await check(); if (value) return value; } catch (error) { last = error; }
+    if (Date.now() - started > ms) throw new Error(`${what}: not within ${ms / 1000}s${last ? ` (${String(last)})` : ''}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
+  it('syncs a project through Cloud Files: list, open, pin, edit, rename, delete, conflict, tavya\'s changes, remove', async () => {
+    const f = await projectFilesFixture(cleanups);
+    const token = await f.tokenFor(capsOf('maintainer') as string[]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-files-home-'));
+    const folders = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-files-folders-'));
+    const env = { ...process.env, TAVYA_FILES_HOME: home, TAVYA_FILES_FOLDERS: folders };
+    const helper = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
+      const child = execFile(exe, args, { env, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+        try { resolve(JSON.parse(String(stdout).trim().split('\n').pop()!)); } catch { reject(new Error(`${error?.message}\n${stdout}\n${stderr}`)); }
+      });
+      child.stdin!.end(input);
+    });
+    let provider: ChildProcess | undefined;
+    cleanups.push(async () => {
+      await helper(['uninstall']).catch(() => {});
+      provider?.kill();
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(folders, { recursive: true, force: true });
+    });
+    const state = (at: string) => helper(['state', at]);
+    const server = async (where: string) => { const res = await f.get(where, token, true); return res.status === 200 ? Buffer.from(await res.arrayBuffer()).toString() : null; };
+    const change = async (changes: unknown[]) => (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/changes`, { method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ changes }) })).status;
+    const rows = async () => (await projectActivity(f.store.db, f.project.id, { place: f.data.id, limit: 500 })).rows as any[];
+
+    // Added as the app adds it: the token on stdin, a sync root and its folder; then the provider runs.
+    const added = await helper(['add', '--project', f.project.id, '--name', 'Site Builder', '--server', f.server.url, '--device', 'Test PC'], token);
+    expect(added.added).toBe(f.project.id);
+    const root = added.folder as string;
+    expect(path.dirname(root)).toBe(folders);
+    provider = spawn(exe, ['run'], { env, stdio: 'ignore' });
+    const status = await until('the provider runs', async () => { const s = await helper(['status']); return s.running && s; });
+    expect(status.roots).toEqual([expect.objectContaining({ projectId: f.project.id, name: 'Site Builder', folder: root })]);
+    const at = (p: string) => path.join(root, ...p.split('/'));
+
+    // Folders listed when opened (FETCH_PLACEHOLDERS): the data, and the repository only on the way to it.
+    expect(fs.readdirSync(root)).toEqual(['site']);
+    expect(fs.readdirSync(at('site'))).toEqual(['data']);
+    expect(fs.readdirSync(at('site/data/raw')).sort()).toEqual(['big.bin', 'pages']);
+    expect(await state(at('site/data/raw/big.bin'))).toMatchObject({ placeholder: true, inSync: true, offline: true });
+
+    // Opened: downloaded (FETCH_DATA, by range), the bytes Files has.
+    const big = f.corpus.find((c) => c.path === 'big.bin')!.data;
+    expect(fs.readFileSync(at('site/data/raw/big.bin')).equals(big)).toBe(true);
+    expect(await state(at('site/data/raw/big.bin'))).toMatchObject({ offline: false, inSync: true });
+
+    // Always keep on this device / Free up space: Windows' pin states, which the provider follows.
+    fs.readdirSync(at('site/data/raw/pages'));
+    await new Promise<void>((resolve, reject) => execFile('attrib', ['+P', at('site/data/raw/pages/a.txt')], (e) => (e ? reject(e) : resolve())));
+    await until('pinned and downloaded', async () => (await state(at('site/data/raw/pages/a.txt'))).offline === false);
+    await new Promise<void>((resolve, reject) => execFile('attrib', ['-P', '+U', at('site/data/raw/big.bin')], (e) => (e ? reject(e) : resolve())));
+    await until('freed', async () => (await state(at('site/data/raw/big.bin'))).offline === true);
+
+    // An edit: uploaded with expect = the version it started from, logged as a sync client's.
+    fs.writeFileSync(at('site/data/raw/pages/a.txt'), 'alpha, edited on Windows\n');
+    await until('the edit on tavya', async () => (await server('site/data/raw/pages/a.txt')) === 'alpha, edited on Windows\n');
+    await until('logged via sync', async () => (await rows()).some((r) => r.path === 'pages/a.txt' && r.via === 'sync'));
+
+    // A rename keeps the item: a move in Files' log, not a delete and a new file.
+    const id = (await state(at('site/data/raw/pages/b.csv'))).id;
+    fs.renameSync(at('site/data/raw/pages/b.csv'), at('site/data/raw/pages/renamed.csv'));
+    expect(await server('site/data/raw/pages/renamed.csv')).toBe('x,y\n1,2\n');
+    expect(await server('site/data/raw/pages/b.csv')).toBe(null);
+    expect((await state(at('site/data/raw/pages/renamed.csv'))).id).toBe(id);
+    expect((await rows()).some((r) => r.op === 'move' && r.path === 'pages/renamed.csv')).toBe(true);
+
+    // A new file and folder made here.
+    fs.mkdirSync(at('site/data/raw/notes'));
+    fs.writeFileSync(at('site/data/raw/notes/today.txt'), 'made on Windows');
+    await until('uploaded', async () => (await server('site/data/raw/notes/today.txt')) === 'made on Windows');
+
+    // A delete goes to tavya's Trash.
+    fs.unlinkSync(at('site/data/raw/pages/renamed.csv'));
+    await until('deleted on tavya', async () => (await f.get('site/data/raw/pages/renamed.csv', token, true)).status === 404);
+    const trash = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/trash`, { headers: { authorization: `Bearer ${token}` } })).json();
+    expect(JSON.stringify(trash)).toContain('renamed.csv');
+
+    // tavya's changes reach the placeholders (the app signals; the provider also reads the log every minute).
+    expect(await change([{ op: 'write', path: 'site/data/raw/pages/from-web.txt', text: 'from the web' }])).toBe(200);
+    await helper(['signal']);
+    await until('the new file here', () => fs.existsSync(at('site/data/raw/pages/from-web.txt')));
+    expect(fs.readFileSync(at('site/data/raw/pages/from-web.txt'), 'utf8')).toBe('from the web');
+
+    // A conflict keeps both: tavya's version at the file, this PC's edit beside it as name (conflict, <device>).ext.
+    expect(await change([{ op: 'write', path: 'site/data/raw/pages/a.txt', text: 'changed in Files\n' }])).toBe(200);
+    fs.writeFileSync(at('site/data/raw/pages/a.txt'), 'changed on this PC\n');
+    await until('the conflict copy on tavya', async () => (await server('site/data/raw/pages/a (conflict, Test PC).txt')) === 'changed on this PC\n');
+    await until('the copy here', () => fs.existsSync(at('site/data/raw/pages/a (conflict, Test PC).txt')));
+    await until('tavya\'s version here', () => fs.readFileSync(at('site/data/raw/pages/a.txt'), 'utf8') === 'changed in Files\n');
+
+    // Removed: the sync root and its folder gone, the token revoked at tavya (RFC 7009; this fixture's token is a
+    // test principal's, so only the request is checked here: the console's Files-only token is what the app revokes).
+    const removed = await helper(['remove', '--project', f.project.id]);
+    expect(removed).toMatchObject({ removed: f.project.id });
+    expect(typeof removed.revoked).toBe('boolean');
+    expect(fs.existsSync(root)).toBe(false);
+    expect((await helper(['status'])).roots).toEqual([]);
+    expect((await helper(['registered'])).some((r: any) => r.folder === root)).toBe(false);
+  }, 300_000);
+});

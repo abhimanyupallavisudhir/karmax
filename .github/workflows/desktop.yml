@@ -44,9 +44,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -393,11 +393,17 @@ jobs:
       - name: Sync engine and the Cloud Files layer (cargo test)
         working-directory: desktop/sync
         run: cargo test --locked -p tavya-sync -p tavya-cloud-files -- --nocapture
+      # Each check below runs even when one before it failed (each needs only what it builds), so one run says all.
       - name: Build tavya-files.exe
+        if: ${{ !cancelled() }}
         working-directory: desktop/sync
         run: cargo build --locked --release -p tavya-cloud-files
-      - run: npm ci --no-audit --no-fund
-      - run: npm test
+      - name: Install the app
+        if: ${{ !cancelled() }}
+        run: npm ci --no-audit --no-fund
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: npm test
       # The direct download (NSIS) is signed only for a release and only with a certificate (none yet: the CEO chose
       # the Store, which signs the MSIX itself; desktop/README.md § Windows signing names the secrets and their rotation).
       - name: Signing certificate (direct download)
@@ -418,6 +424,8 @@ jobs:
           echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
           echo "signed=false" >> "$GITHUB_OUTPUT"
       - name: Build the installer (NSIS) and the MSIX
+        id: build
+        if: ${{ !cancelled() }}
         env:
           STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
           STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
@@ -425,6 +433,7 @@ jobs:
         run: npm run dist:win
       # As a person installs it: silently, per user, no administrator; tavya-files.exe beside the app answers.
       - name: The installer installs, and File Explorer sync is there
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           setup=(dist/*-setup-x64.exe)
@@ -437,7 +446,7 @@ jobs:
       # same end-to-end run inside it (Invoke-CommandInDesktopPackage), so registration, downloads and pins are checked
       # from the MSIX too.
       - name: The MSIX installs, and syncs with package identity
-        if: ${{ vars.STORE_PUBLISHER == '' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && vars.STORE_PUBLISHER == '' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -467,7 +476,31 @@ jobs:
           if (-not $result.ok) { throw "the self-test in the MSIX failed: $($result.error)" }
           if (-not $result.report.packaged) { throw 'the self-test did not run with package identity' }
           Remove-AppxPackage -Package $package.PackageFullName
+      # The provider against a real tavya on this Windows: the gateway from this repository's own code (restic's Windows
+      # build for the server's own commands), tests/files-explorer.test.ts driving tavya-files.exe and the file system.
+      - name: Install the server (for the end-to-end test)
+        id: server
+        if: ${{ !cancelled() }}
+        working-directory: .
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          version="$(node -p "require('./src/world/restic-release.json').version")"
+          curl -sSfL -o "$RUNNER_TEMP/restic.zip" "https://github.com/restic/restic/releases/download/v$version/restic_${version}_windows_amd64.zip"
+          sha="$(sha256sum "$RUNNER_TEMP/restic.zip" | cut -d' ' -f1)"
+          expected="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
+          [ "$sha" = "$expected" ] || { echo "::error::restic for Windows does not match its pinned digest"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/restic" && unzip -q -o "$RUNNER_TEMP/restic.zip" -d "$RUNNER_TEMP/restic"
+          echo "KARMAX_RESTIC=$(cygpath -w "$(ls "$RUNNER_TEMP"/restic/restic*.exe)")" >> "$GITHUB_ENV"
+      - name: tavya in File Explorer against a real server (vitest)
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: .
+        shell: bash
+        env:
+          TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
+        run: npx vitest run tests/files-explorer.test.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: tavya-desktop-windows
           path: |
@@ -478,6 +511,7 @@ jobs:
           retention-days: 14
       # For a Store submission (the CEO approves each; never submitted from here).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: tavya-desktop-msix
           path: desktop/dist/*.appx
