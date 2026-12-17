@@ -660,10 +660,14 @@ impl Session {
         let Some(parent) = self.parent_id(path) else { return Settled::Later };
         let name = tavya_sync::paths::name(path).to_string();
         if !folder && in_use(full) { return Settled::Later; }
-        // A save that put a new file where the document was: the same item's new contents.
-        let displaced = if folder { None } else { self.saves.lock().unwrap_or_else(|p| p.into_inner()).replace(path) };
+        // A save that put a new file where the document was (deleted or parked a moment ago), or an app that overwrote
+        // it in place (CREATE_ALWAYS: Windows no longer counts the file as a placeholder): the same item's new contents.
+        let displaced = if folder { None } else {
+            self.saves.lock().unwrap_or_else(|p| p.into_inner()).replace(path).map(|d| (d.id, d.version))
+                .or_else(|| self.index.by_path(path).ok().flatten().filter(|p| !p.folder).map(|p| (p.id, p.version)))
+        };
         let result = match displaced {
-            Some(d) => self.engine.modify(d.id.clone(), (!d.version.is_empty()).then(|| d.version.clone()),
+            Some((id, version)) => self.engine.modify(id, (!version.is_empty()).then_some(version),
                 ItemChanges { contents: Some(full.to_string()), ..Default::default() }, None, None)
                 .map(|done| (done.item, done.conflict_copy))
                 .or_else(|error| match error {

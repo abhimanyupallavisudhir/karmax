@@ -149,6 +149,8 @@ impl MemoryRemote {
         self.with(|s| match s.nodes.get(path) { Some(Node::File { version, .. }) => Some(version.clone()), _ => None })
     }
     pub fn exists(&self, path: &str) -> bool { self.with(|s| s.nodes.contains_key(path)) }
+    /// Every path it holds (files and folders), for a test to see nothing extra was made.
+    pub fn paths(&self) -> Vec<String> { self.with(|s| s.nodes.keys().cloned().collect()) }
 
     fn count(&self, kind: &'static str) -> Result<(), RemoteError> {
         self.with(|s| { *s.calls.entry(kind).or_default() += 1; if s.unauthorized { Err(RemoteError::Unauthorized) } else { Ok(()) } })

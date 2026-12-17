@@ -278,6 +278,21 @@ fn scenario(run: &mut Run, fs: &Fs, folder: &Path, state_dir: &Path, remote: &Me
         wait("in sync with tavya's version", long, || state(&at("notes.txt")).get("version").and_then(|v| v.as_str()) == remote.version("notes.txt").as_deref())?;
         Ok(json!({ "commits": remote.calls("commit") - commits, "after": state(&at("notes.txt")) }))
     })?;
+    run.step("an app overwriting a pinned file (CREATE_ALWAYS) edits the same item", || {
+        // Pinned and downloaded, then written as Node's writeFile and many apps write: a new file in its place, which
+        // Windows no longer counts as a placeholder. It is the same item's new version, not a second file.
+        attrib(&["+P"], &at("notes.txt"))?;
+        wait("pinned and downloaded", long, || !offline(&at("notes.txt")))?;
+        let id = id_at(&at("notes.txt")).ok_or("no id")?;
+        let paths = remote.paths().len();
+        fs.write(&at("notes.txt"), "overwritten on Windows")?;
+        wait("uploaded", long, || remote.bytes("notes.txt").as_deref() == Some(&b"overwritten on Windows"[..]))?;
+        wait("a placeholder again, in sync", long, || state(&at("notes.txt")).get("inSync").and_then(|v| v.as_bool()) == Some(true))?;
+        if id_at(&at("notes.txt")).as_deref() != Some(id.as_str()) { return Err("the id changed".into()); }
+        if remote.paths().len() != paths { return Err(format!("a second file was made on tavya: {:?}", remote.paths())); }
+        attrib(&["-P"], &at("notes.txt"))?;
+        Ok(json!({ "id": id, "after": state(&at("notes.txt")) }))
+    })?;
     run.step("a rename keeps the item (NOTIFY_RENAME)", || {
         fs.list(&at("photos"))?;
         let before = id_at(&at("photos/trip.jpg")).ok_or("no id")?;
