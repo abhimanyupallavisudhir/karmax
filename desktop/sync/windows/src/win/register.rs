@@ -62,6 +62,23 @@ pub fn register(id: &str, folder: &str, display: &str, icon: &str, trash: Option
 
 pub fn unregister(id: &str) -> windows::core::Result<()> { StorageProviderSyncRootManager::Unregister(&HSTRING::from(id)) }
 
+/// What Windows knows of sync root `id`: by its id (StorageProviderSyncRootManager), in the list of current roots, and
+/// in Explorer's registration (`HKLM\…\Explorer\SyncRootManager\<id>`, which puts it in the navigation pane).
+pub fn known(id: &str) -> serde_json::Value {
+    let by_id = StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id))
+        .and_then(|info| info.Path()).and_then(|folder| folder.Path()).map(|p| p.to_string_lossy());
+    let listed = current().iter().any(|(i, _)| i == id);
+    let in_explorer = {
+        use windows::Win32::System::Registry::*;
+        let mut key = HKEY::default();
+        let path = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\{id}");
+        let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(path), None, KEY_READ, &mut key) };
+        if opened.is_ok() { unsafe { let _ = RegCloseKey(key); } }
+        opened.is_ok()
+    };
+    serde_json::json!({ "byId": by_id.as_ref().ok(), "byIdError": by_id.as_ref().err().map(|e| e.message()), "listed": listed, "explorer": in_explorer })
+}
+
 /// The sync roots Windows has for this user (id, folder).
 pub fn current() -> Vec<(String, String)> {
     let Ok(roots) = StorageProviderSyncRootManager::GetCurrentSyncRoots() else { return Vec::new() };

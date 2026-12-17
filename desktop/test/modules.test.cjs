@@ -12,7 +12,7 @@ const { resolveServer, serverFromEnvironment } = require('../src/config.cjs');
 const { linkTarget, argvTarget, consolePath } = require('../src/links.cjs');
 const { loopbackSignIn } = require('../src/loopback.cjs');
 const { Hotkey, validAccelerator, displayAccelerator, defaultAccelerator } = require('../src/hotkey.cjs');
-const { autostartEntry, autostartFile, linuxExecutable } = require('../src/autostart.cjs');
+const { autostartEntry, autostartFile, linuxExecutable, createLaunchAtLogin } = require('../src/autostart.cjs');
 const { appImageEntry } = require('../src/appimage.cjs');
 const { Updates, updateKind, debDownloadUrl, noRelease } = require('../src/updates.cjs');
 const { DeviceToken } = require('../src/device-token.cjs');
@@ -139,6 +139,18 @@ test('shortcuts: valid accelerators, readable labels, plain reasons when they ca
   assert.match(status.reason, /only while tavya is in front/);
 });
 
+test('launch at login on Windows is a login item that starts in the tray', () => {
+  const calls = [];
+  let open = false;
+  const app = { getLoginItemSettings: (o) => { calls.push(['get', o]); return { openAtLogin: open }; },
+    setLoginItemSettings: (o) => { calls.push(['set', o]); open = o.openAtLogin; } };
+  const login = createLaunchAtLogin(app, { platform: 'win32' });
+  assert.equal(login.get(), false);
+  assert.equal(login.set(true), true);
+  assert.deepEqual(calls.find((c) => c[0] === 'set')[1], { openAtLogin: true, args: ['--hidden'] });
+  assert.equal(login.set(false), false);
+});
+
 test('launch at login on Linux is an XDG autostart entry that starts in the tray', () => {
   const entry = autostartEntry({ exec: '/home/me/Apps/tavya 1.0.AppImage' });
   assert.match(entry, /^Exec="\/home\/me\/Apps\/tavya 1\.0\.AppImage" --hidden$/m);
@@ -178,6 +190,10 @@ test('updates: a Mac and an AppImage update themselves, a .deb links the new pac
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: { APPIMAGE: '/a' } }), 'self');
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: {}, packageType: 'deb' }), 'link');
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: {}, packageType: 'rpm' }), 'none');
+  // Windows: the installer (NSIS) updates itself from the same feed; the Store's copy is updated by the Store.
+  assert.equal(updateKind({ packaged: true, platform: 'win32', windowsStore: false }), 'self');
+  assert.equal(updateKind({ packaged: true, platform: 'win32', windowsStore: true }), 'none');
+  assert.equal(updateKind({ packaged: false, platform: 'win32' }), 'none');
   assert.equal(debDownloadUrl(ORIGIN, 'arm64'), 'https://tavya.io/download/desktop/tavya-linux-arm64.deb');
 
   const seen = [];

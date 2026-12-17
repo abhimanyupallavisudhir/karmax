@@ -6098,6 +6098,8 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 
 /* ── Keep on this device (wiki features/offline-files): marks, the device view, Recently opened, the offline shell ── */
 .offline-mark { display: inline-flex; flex: none; color: var(--merged); line-height: 0; }
+/* Finder / File Explorer: what stops a project syncing, beside Show in … (its words in the tooltip). */
+.sync-problem { margin-left: 4px; color: var(--attention); }
 .offline-mark[data-state="stale"] { color: var(--attention); }
 .offline-mark[data-state="gone"] { color: var(--ink-3); opacity: .7; }
 .offline-mark[data-state="updating"] svg { animation: offline-spin 1.1s linear infinite; color: var(--ink-3); }

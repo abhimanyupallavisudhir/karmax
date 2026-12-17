@@ -28186,13 +28186,18 @@ function noteOfflineFilesChange(notice) {
   noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
-// ── Files: tavya in Finder (wiki features/project-files § Desktop sync (macOS)) ──
-// The Mac app shows a project in Finder (Locations) through its File Provider extension: files
-// download when opened, and Finder's own Keep Downloaded keeps them here. Each project signs in with
-// its own Files-only token (366 days, renewed a month before it ends), minted here and handed to the
-// app's keychain; Remove from Finder and sign-out revoke it. The choice lives in the view picker.
-const FINDER_TIP = 'See this project’s files in Finder. They download when you open them.';
-function finderSync() { return nativePlugin('TavyaFinder'); }
+// ── Files: tavya in Finder / File Explorer (wiki features/project-files § Desktop sync (macOS), (Windows)) ──
+// The Mac app shows a project in Finder (Locations) through its File Provider extension, the Windows app in File
+// Explorer (its navigation pane) through Cloud Files: files download when opened, and the system's own Keep
+// Downloaded / Always keep on this device keeps them here. Each project signs in with its own Files-only token (366
+// days, renewed a month before it ends), minted here and handed to the app (the keychain / Credential Manager);
+// Remove and sign-out revoke it. Both apps' plugins (TavyaFinder, TavyaExplorer) answer the same calls; the choice
+// lives in the view picker.
+function finderSync() { return nativePlugin('TavyaFinder') || nativePlugin('TavyaExplorer'); }
+// Where it shows, and what this computer is called, in the choices' words.
+function syncPlace() { return nativePlugin('TavyaFinder') ? 'Finder' : 'File Explorer'; }
+function syncComputer() { return nativePlugin('TavyaFinder') ? 'Mac' : 'PC'; }
+function finderTip() { return `See this project’s files in ${syncPlace()}. They download when you open them.`; }
 async function finderStatus(fresh = false) {
   const plugin = finderSync();
   if (!plugin) return null;
@@ -28202,10 +28207,10 @@ async function finderStatus(fresh = false) {
   if (value?.available) void renewFinderTokens(value.domains);
   return value;
 }
-// A token made for one project's Files only, for this Mac's Finder.
+// A token made for one project's Files only, for this computer's Finder / File Explorer.
 async function finderToken(pid) {
   const project = projectById(pid);
-  return api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Finder · ${project?.name || pid}`, expiresInDays: 366, files: true, projectIds: [pid] }) });
+  return api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `${syncPlace()} · ${project?.name || pid}`, expiresInDays: 366, files: true, projectIds: [pid] }) });
 }
 async function addToFinder(pid) {
   const plugin = finderSync();
@@ -28214,7 +28219,7 @@ async function addToFinder(pid) {
     const minted = await finderToken(pid);
     await plugin.add({ projectId: pid, name: projectById(pid)?.name || pid, token: minted.token, expiresAt: minted.expiresAt });
     finderStatus.cached = null;
-    toast('In Finder', false, { label: 'Show', fn: () => showInFinder(pid) });
+    toast(`In ${syncPlace()}`, false, { label: 'Show', fn: () => showInFinder(pid) });
   } catch (error) { toast(error.message || String(error), true); }
 }
 async function showInFinder(pid) {
@@ -28224,9 +28229,9 @@ async function removeFromFinder(pid) {
   try {
     const done = await finderSync()?.remove({ projectId: pid });
     finderStatus.cached = null;
-    // Edits not yet in tavya were moved to a folder on this Mac, never deleted.
-    if (done?.kept) toast('Removed from Finder · edits kept on this Mac', false, { label: 'Show', fn: () => finderSync()?.reveal({ path: done.kept }).catch(() => {}) });
-    else toast('Removed from Finder');
+    // Edits not yet in tavya were moved to a folder on this computer, never deleted.
+    if (done?.kept) toast(`Removed from ${syncPlace()} · edits kept on this ${syncComputer()}`, false, { label: 'Show', fn: () => finderSync()?.reveal({ path: done.kept }).catch(() => {}) });
+    else toast(`Removed from ${syncPlace()}`);
   } catch (error) { toast(error.message || String(error), true); }
 }
 // A month before a project's token ends, a new one replaces it (the app revokes the old).
@@ -28241,21 +28246,24 @@ async function renewFinderTokens(domains) {
     }
   } finally { renewFinderTokens.running = false; }
 }
-// Files changed in a project shown in Finder: it reads tavya's log now (the app also asks every minute).
+// Files changed in a project shown there: it reads tavya's log now (the app also asks every minute).
 function noteFinderChange(notice) {
   if (notice.area !== 'files' || !finderSync() || !notice.projectId) return;
   const shown = finderStatus.cached?.value?.domains || [];
   if (shown.some((domain) => domain.projectId === notice.projectId)) void finderSync().signal({ projectId: notice.projectId }).catch(() => {});
 }
-// The view picker's entries for this project: Add to Finder, or Show in Finder and Remove from Finder.
+// The view picker's entries for this project: Add to …, or Show in … (with what stops it syncing, if anything:
+// a full storage, lost write access) and Remove from ….
 async function finderViewOptions(pid) {
   const status = await finderStatus();
   if (!status?.available) return [];
-  const added = status.domains.some((domain) => domain.projectId === pid);
-  return added
-    ? [{ group: 'This device', value: 'finder:show', search: 'finder mac show open sync', html: `<span title="${esc(FINDER_TIP)}">Show in Finder</span>` },
-      { group: 'This device', value: 'finder:remove', search: 'finder mac remove stop sync', html: `<span title="Takes it out of Finder. Edits not yet in tavya stay on this Mac.">Remove from Finder</span>` }]
-    : [{ group: 'This device', value: 'finder:add', search: 'finder mac add sync drive desktop', html: `<span title="${esc(FINDER_TIP)}">Add to Finder</span>` }];
+  const place = syncPlace(), keys = place === 'Finder' ? 'finder mac' : 'file explorer windows pc';
+  const domain = status.domains.find((entry) => entry.projectId === pid);
+  const problem = domain?.problem ? ` <span class="sync-problem" title="${esc(domain.problem)}" aria-label="${esc(domain.problem)}">⚠</span>` : '';
+  return domain
+    ? [{ group: 'This device', value: 'finder:show', search: `${keys} show open sync`, html: `<span title="${esc(domain.problem || finderTip())}">Show in ${place}</span>${problem}` },
+      { group: 'This device', value: 'finder:remove', search: `${keys} remove stop sync`, html: `<span title="Takes it out of ${place}. Edits not yet in tavya stay on this ${syncComputer()}.">Remove from ${place}</span>` }]
+    : [{ group: 'This device', value: 'finder:add', search: `${keys} add sync drive desktop`, html: `<span title="${esc(finderTip())}">Add to ${place}</span>` }];
 }
 
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -29380,7 +29388,7 @@ async function openFilesViewPicker(pid) {
   // The Offline view starts at what the device keeps; other views keep the place.
   const pick = (value) => {
     close();
-    // tavya in Finder: actions, not views.
+    // tavya in Finder / File Explorer: actions, not views.
     if (value === 'finder:add') return void addToFinder(pid);
     if (value === 'finder:show') return void showInFinder(pid);
     if (value === 'finder:remove') return void removeFromFinder(pid);

@@ -64,7 +64,7 @@ pub fn run(base: &Path) -> Result<Value, (String, Value)> {
     if let Some(s) = &session { s.disconnect(); }
     if !id.is_empty() {
         let unregistered = register::unregister(&id).map_err(|e| e.message());
-        let still = register::current().iter().any(|(i, _)| *i == id);
+        let still = register::known(&id).get("byId").is_some_and(|v| !v.is_null());
         run.steps.push(json!({ "step": "unregister", "ok": unregistered.is_ok() && !still, "error": unregistered.err() }));
     }
     let _ = std::fs::remove_dir_all(&folder);
@@ -91,9 +91,11 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
         *id = register::sync_root_id(&sid, tag);
         let icon = std::env::current_exe().map(|p| format!("{},0", p.display())).unwrap_or_default();
         register::register(id, &folder.to_string_lossy(), "tavya self-test", &icon, None).map_err(|e| format!("Register: {}", e.message()))?;
-        let listed = register::current().into_iter().any(|(i, _)| i == *id);
-        if !listed { return Err("registered, but GetCurrentSyncRoots doesn't list it".into()); }
-        Ok(json!({ "id": id.clone() }))
+        let known = register::known(id);
+        if known.get("byId").is_none_or(|v| v.is_null()) && known.get("explorer") != Some(&json!(true)) {
+            return Err(format!("registered, but Windows doesn't know it: {known}"));
+        }
+        Ok(json!({ "id": id.clone(), "known": known }))
     })?;
     let session = {
         let engine = SyncEngine::with_remote(Box::new(remote.clone()), &state_dir.to_string_lossy(), "Test PC").map_err(|e| e.to_string())?;
