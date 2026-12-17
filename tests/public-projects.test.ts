@@ -310,7 +310,7 @@ describe('project data in Files ("Data too")', () => {
     try {
       for (const [who, cookie] of [['signed out', ''], ['signed in, no member', bobCookie]] as const) {
         const site = await files('site', cookie);
-        expect(site.json.entries, who).toEqual(expect.arrayContaining([{ name: 'stats', kind: 'directory', mount: 'data' }]));
+        expect(site.json.entries, who).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'stats', kind: 'directory', mount: 'data' })]));
         const stats = await files('site/stats', cookie);
         expect(stats.status, who).toBe(200);
         expect(names(stats.json).sort()).toEqual(['README.md', 'keys', 'weekly']);

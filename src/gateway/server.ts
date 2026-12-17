@@ -1293,7 +1293,9 @@ export class Gateway {
     const organizationId = scope.organizationId ?? (scope.projectId ? await store.projectOrganizationAsync(scope.projectId) : undefined);
     if (!organizationId) return !scope.projectId;
     if (!(await store.getOrganization(organizationId))) return false;
-    if (userId && await store.organizationMembership(organizationId, userId)) return true;
+    // Who the caller is: a session's person, else the person a token of theirs names (a personal token without a session).
+    const person = userId ?? (record.kind === 'human' && record.principal.startsWith('user:') ? record.principal.slice(5) : undefined);
+    if (person && await store.organizationMembership(organizationId, person)) return true;
     if (record.taskId && record.taskId !== '*') {
       const taskProject = await store.taskProjectIdAsync(record.taskId);
       if (taskProject && await store.projectOrganizationAsync(taskProject) === organizationId) return true;

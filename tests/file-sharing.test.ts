@@ -245,7 +245,7 @@ describe('with people', () => {
     const refused = await f.share('site/src', ['user:olga']);
     expect(refused.status).toBe(403);
     expect(refused.body.error).toMatch(/outside/i);
-    expect((await f.files(f.olga, 'site/docs')).status).toBe(403);
+    expect((await f.files(f.olga, 'site/docs')).status).toBe(404); // Outside the organization: the answer a missing one gets (wiki features/public-projects § Zero leakage).
     expect((await f.share('site/src', ['user:bob'])).status).toBe(200);
     expect((await f.dialog('site/docs')).body.outside).toBe(false);
     await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { outside: true });
@@ -364,7 +364,7 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
 
   it('answers every link only while the organization allows public links', async () => {
     const f = await fixture();
-    expect((await f.link('site/docs', 'latest')).status).toBe(403);
+    expect((await f.link('site/docs', 'latest')).status).toBe(409); // feature_off, as every switched-off feature answers
     await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
     const made = await f.link('site/docs', 'latest');
     expect(made.status).toBe(200);
@@ -425,12 +425,12 @@ describe('what a share may not do (review 1)', () => {
     expect(f.sent.length).toBe(1);
     const mallory = await f.personToken('mallory');
     expect((await f.call('GET', '/api/files/shared-with-me', mallory)).body.shared).toEqual([]);
-    expect((await f.files(mallory, 'site/docs')).status).toBe(403);
+    expect((await f.files(mallory, 'site/docs')).status).toBe(404); // Outside the organization: the answer a missing one gets (wiki features/public-projects § Zero leakage).
     // The invite carries a secret, claimed only from a person's own sign-in (tests/file-sharing-sessions.test.ts): never with a bearer token.
     const secret = /\/invite\?share=([A-Za-z0-9_-]{43})/.exec(f.sent[0]!.text)?.[1];
     expect(secret).toBeTruthy();
     expect((await f.call('POST', '/api/files/shared-with-me/claim', mallory, { token: secret })).status).toBe(403);
-    expect((await f.files(mallory, 'site/docs')).status).toBe(403);
+    expect((await f.files(mallory, 'site/docs')).status).toBe(404);
     // Shared again with that address: still nobody's account, a new invite.
     expect((await f.share('site/src', ['ceo@corp.test'])).body.people[0].pending).toBe(true);
   }, 120_000);
@@ -553,14 +553,14 @@ describe('Trash (C1): a restore brings back what its delete ended', () => {
     await f.store.db.prepare("UPDATE file_grants SET expiresAt = ? WHERE grantee = 'user:dana'").run(Date.now() - 1_000);
     expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/docs' }])).status).toBe(200);
     expect([(await f.files(f.olga, 'site/docs')).status, (await f.shared(second)).status, (await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status])
-      .toEqual([403, 404, 403, 404]);
+      .toEqual([404, 404, 403, 404]); // Olga is outside the organization (404); Bob is a member (403)
     const d2 = (await trash()).find((item) => item.path === 'site/docs' && item.id !== d1!.id)!;
     // Restoring D2 opens what D2 ended — Olga's share and the second link — not Bob's or the first link (D1 ended them), nor Dana's expired one.
     const restored = await restore(d2.id);
     expect(restored.body.restored, JSON.stringify(restored.body)).toEqual([{ id: d2.id, path: 'site/docs' }]);
     expect((await f.files(f.olga, 'site/docs')).body.entries.map((entry: any) => entry.name)).toEqual(['new.md']);
     expect((await f.shared(second)).body.entries.map((entry: any) => entry.name)).toEqual(['new.md']);
-    expect([(await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status, (await f.files(f.dana, 'site/docs')).status]).toEqual([403, 404, 403]);
+    expect([(await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status, (await f.files(f.dana, 'site/docs')).status]).toEqual([403, 404, 404]); // Dana is outside the organization
     // Restoring it again changes nothing (one live share each).
     expect((await restore(d2.id)).body.restored).toEqual([{ id: d2.id, path: 'site/docs' }]);
     expect((await f.dialog('site/docs')).body.people.map((person: any) => person.grantee).sort()).toEqual(['user:dana', 'user:olga']);

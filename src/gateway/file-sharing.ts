@@ -77,7 +77,7 @@ export function publicFilesHtml(share: Pick<FileLink, 'id' | 'path' | 'kind' | '
       : `<a class="shared-home" href="/">Home</a><a class="btn sm" href="/login">Sign in</a><a class="btn sm primary" href="/signup">Join ${name}</a>`}</nav>
   </header>
   <main class="shared-main shared-files-main">${share ? `
-    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.kind)}" data-node="${escape(share.nodeKind)}" data-root="${escape(name0)}"
+    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.nodeKind)}" data-link="${escape(share.kind)}" data-root="${escape(name0)}"
       data-created="${new Date(share.createdAt).toISOString()}"></div>` : `
     <section class="shared-unavailable"><div class="shared-eyebrow">Shared files</div>
       <h1>Link unavailable</h1><p>This link may have expired, been revoked, or sharing turned off.</p>

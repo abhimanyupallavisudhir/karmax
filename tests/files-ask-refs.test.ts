@@ -243,12 +243,12 @@ describe('files handed to a task', () => {
     // Bound to her organization (as every turn's token of a task that is not global): nothing of Acme's project, share or not.
     const bound = await f.agentToken(task);
     expect(await f.roots(bound)).toEqual([]);
-    expect((await f.read(bound, 'Reports/q3.md')).status).toBe(403);
+    expect((await f.read(bound, 'Reports/q3.md')).status).toBe(404); // Outside the organization: the answer a missing one gets (wiki features/public-projects § Zero leakage).
     // Not even through the organization-wide token an agent of hers can hold.
     const wide = (await f.tokens.mint({ taskId: task.id, profileId: 'administrator', principal: `task:${task.id}`, organizationId: f.priya.own.organizationId!,
       ceiling: ['*'], grantorCaps: ['*'] })).token;
     expect(await f.roots(wide)).toEqual([]);
-    expect((await f.read(wide, 'Reports/q3.md')).status).toBe(403);
+    expect((await f.read(wide, 'Reports/q3.md')).status).toBe(404);
     // Her own session reads her share, as always.
     expect((await f.priya.call('GET', `/api/projects/${f.shared.id}/files/read?path=Reports/q3.md`)).body.content).toBe('Revenue grew 12% in Q3.\n');
   });

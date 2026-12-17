@@ -19,12 +19,12 @@
     try { return decodeURIComponent(part); } catch { return part; }
   }).join('/');
   // An upload-only link: a drop box. It shows the folder's name and what you send, never what is there.
-  if (root.dataset.kind === 'upload') return dropBox();
+  if (root.dataset.link === 'upload') return dropBox();
   let math = true;
   try { math = localStorage.getItem('karmax-mathjax') !== '0'; } catch {}
   const created = new Date(root.dataset.created);
-  const latest = root.dataset.kind === 'latest';
-  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">${root.dataset.node === 'directory' ? 'Shared files' : 'Shared file'}</div>
+  const latest = root.dataset.link === 'latest';
+  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">${root.dataset.kind === 'directory' ? 'Shared files' : 'Shared file'}</div>
       <div class="shared-toolbar">${latest ? '<p title="Always what is there now.">Latest</p>'
         : `<p title="A fixed snapshot: later changes aren’t included.">Snapshot · <time datetime="${esc(root.dataset.created)}">${esc(created.toISOString().slice(0, 10))}</time></p>`}</div></header>
     <div class="files-page shared-files-view">
