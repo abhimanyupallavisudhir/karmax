@@ -39,6 +39,8 @@ pub fn supported() -> bool { StorageProviderSyncRootManager::IsSupported().unwra
 /// Registers `folder` (made if missing) as the sync root `id`, shown in Explorer as `display` with `icon`
 /// (`C:\…\tavya-files.exe,0`).
 pub fn register(id: &str, folder: &str, display: &str, icon: &str, trash: Option<&str>) -> windows::core::Result<()> {
+    // StorageFolder refuses a path with forward slashes (UNABLE_TO_MASK_PATH): Windows' own separators only.
+    let folder = &folder.replace('/', "\\");
     std::fs::create_dir_all(folder).map_err(|e| windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), e.to_string()))?;
     let info = StorageProviderSyncRootInfo::new()?;
     info.SetId(&HSTRING::from(id))?;

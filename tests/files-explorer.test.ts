@@ -77,6 +77,12 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     expect(status.roots).toEqual([expect.objectContaining({ projectId: f.project.id, name: 'Site Builder', folder: root })]);
     const at = (p: string) => path.join(root, ...p.split('/'));
 
+    // The server's own answer for the data folder, timed (tells a slow server from a slow layer on this Windows).
+    {
+      const t = Date.now();
+      const res = await fetch(`${f.server.url}/api/projects/${f.project.id}/files?path=site/data/raw&versions=1&limit=2000`, { headers: { authorization: `Bearer ${token}` } });
+      stage(`the server lists site/data/raw: ${res.status} in ${Date.now() - t} ms: ${(await res.text()).slice(0, 300)}`);
+    }
     stage('list folders');
     // Folders listed when opened (FETCH_PLACEHOLDERS): the data, and the repository only on the way to it.
     expect(fs.readdirSync(root)).toEqual(['site']);
