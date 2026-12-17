@@ -109,6 +109,8 @@ export interface RunTurnDeps {
   /** Pull follow-up messages queued in the workflow at/after `fromIndex` so a
    *  streaming adapter can inject them into the live session mid-turn (SPEC §5.6). */
   pullFollowUps?: (fromIndex: number) => Promise<import('../domain/types.js').Message[]>;
+  /** This agent's key in a conversation of several agents (AgentContext.participant). */
+  participant?: string;
   /** Durable per-turn journal: `restored` is what an interrupted earlier attempt of
    *  this same turn recorded; `save` must persist before the tool call returns. */
   journal?: { restored?: TurnJournal; save(journal: TurnJournal): Promise<void> };
@@ -551,6 +553,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       secretEnvListeners.add(listener);
       return () => { secretEnvListeners.delete(listener); };
     } } : {}),
+    ...(deps.participant ? { participant: deps.participant } : {}),
     pullFollowUps: deps.pullFollowUps ? async (fromIndex) => {
       const messages = await deps.pullFollowUps!(fromIndex);
       for (const message of messages) (await trace?.markOnce('followup.offered', { requestId: `${trace.context.taskId}:${message.id}` }, `followup:${message.id}`));

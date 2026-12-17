@@ -5405,6 +5405,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           signal: computeHold ? AbortSignal.any([...(signal ? [signal] : []), computeStop.signal]) : signal,
           heartbeat,
           pullFollowUps,
+          ...(sharedConversation ? { participant: speaker } : {}),
           // `open_pr` with `branch` (SPEC §11.1): the workflow ships it while this
           // turn goes on, and answers once the sub-task owning it exists.
           ...(deps.client && (args.role === 'do' || args.role === 'agent') ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {

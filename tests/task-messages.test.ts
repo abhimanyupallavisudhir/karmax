@@ -56,6 +56,31 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     await expect.poll(() => inbox('a', task.id), { timeout: 10_000 }).toEqual([{ kind: 'review-requested', actionable: true }]);
   });
 
+  // so-arena#6: the message box's recipient chip and the text's own mention
+  // must not disagree. A person's words that start with an agent's mention are
+  // for the agents they mention — the console reads them by the same rules
+  // (web/recipients.js) — whatever else `to` says; otherwise `to` decides.
+  it("a person's message that starts with an agent's mention goes to the agents it mentions", async () => {
+    const p = await project('messages-leading-mention');
+    const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Do.\n@write a.txt :: x' });
+    const handle = h.client.workflow.getHandle(task.id);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
+    await h.api.postTaskMessage(human, task.id, { text: 'Look.', to: ['agent:agent-1'], agents: { 'agent-1': { provider: 'mock' } } });
+    // The server names the task's agents as its saved view lists them.
+    await expect.poll(async () => (await h.store.getTask(task.id))?.lastView?.participants?.some((x: any) => x.key === 'agent-1'), { timeout: 20_000 }).toBe(true);
+
+    const to = async (text: string, sent: string[]) => (await h.api.postTaskMessage(human, task.id, { text, to: sent })).message?.to;
+    expect(await to('@Agent 1 take over the rewrite', ['agent:do'])).toEqual(['agent:agent-1']);
+    expect(await to('@agent 0 and @Agent 1, compare notes', ['agent:agent-1'])).toEqual(['agent:do', 'agent:agent-1']);
+    expect(await to('@Agent 1 look, Bea too', ['agent:do', 'user:b'])).toEqual(['agent:agent-1', 'user:b']);
+    // Not at the start: whom `to` names (the chip), mentions in the text as sent.
+    expect(await to('Ask @Agent 1 about it', ['agent:do', 'agent:agent-1'])).toEqual(['agent:do', 'agent:agent-1']);
+    expect(await to('Plain words', ['agent:agent-1'])).toEqual(['agent:agent-1']);
+    // An agent this task does not have is no mention ("@Agent 7" is not the main agent).
+    expect(await to('@Agent 7 hello', ['agent:agent-1'])).toEqual(['agent:agent-1']);
+    await h.client.workflow.getHandle(task.id).signal('cancel').catch(() => undefined);
+  });
+
   it('mentions people without waking the agent, and answering a mention discharges it', async () => {
     const p = await project('messages-mention');
     const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Do.\n@write a.txt :: x' });

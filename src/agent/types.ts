@@ -120,6 +120,10 @@ export interface PlatformToolContext {
    *  Undefined when there is no live channel (a resumed retry, or a unit test with no
    *  workflow) — the adapter then just runs the snapshot it was given. */
   pullFollowUps?: (fromIndex: number) => Promise<Message[]>;
+  /** This agent's key in a conversation of several agents (`do`, `agent-1`…):
+   *  an adapter that must end its turn to hand over a follow-up does so only
+   *  for one that calls it (`callsAgent`). Absent: a conversation of one agent. */
+  participant?: string;
   /** Report the absolute `msgs` index delivered after injecting follow-ups, so the
    *  turn journal survives an interrupted attempt without re-sending them. */
   followUpsDelivered?(delivered: number): void;

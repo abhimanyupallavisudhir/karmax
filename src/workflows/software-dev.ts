@@ -37,8 +37,8 @@ import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-p
 import { confirmLayersOf } from '../domain/confirm.js';
 import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
 import {
-  MAIN_AGENT, addressedTo, agentSelector, calledAgents, enqueueAgents, isParticipantKey, messageAuthor,
-  participantLabel, participantRole, reviewerKey, selectorAgent,
+  MAIN_AGENT, QUIET_NOTICE, addressedTo, agentSelector, calledAgents, callsAgent, enqueueAgents, isParticipantKey, isQuietNotice,
+  messageAuthor, participantLabel, participantRole, reviewerKey, selectorAgent,
 } from '../domain/participants.js';
 import { resetAtFromHint } from '../agent/limits.js';
 import { describeFailure, innermostMessage } from '../domain/failure-text.js';
@@ -477,9 +477,6 @@ export const REVIEWER_UNDECIDED = "The agent reviewer didn't decide";
 /** How much of a child's last message its parent sees in the raise for a Do
  *  turn that ended without a PR; the rest is in the child's conversation. */
 const PARENT_RAISE_OUTPUT_CHARS = 2_000;
-/** A pull request landing (SPEC §11.1) is news for the agent's next turn, not a
- * reason to start one: such a notice wakes nothing. */
-const QUIET_NOTICE = 'prn-';
 /** Several branches: finishing lands the task's own repositories together,
  * through its own Review, not as a pull request each. */
 const FINISH_TOGETHER = 'several-branches-finish-together-v1';
@@ -675,7 +672,7 @@ export function silentTurn(turn: { output?: string; raise?: unknown; wait?: unkn
     && !turn.confirmDecision && !turn.resolution && !turn.subTasks?.length && !turn.subTaskResponses?.length
     && !turn.shipped?.length && !turn.waitForSubtasks;
 }
-const quietNotice = (m: Message): boolean => m.id.startsWith(QUIET_NOTICE);
+const quietNotice = (m: Message): boolean => isQuietNotice(m);
 /** "1 file", "3 files". */
 const filesText = (count: number): string => `${count} file${count === 1 ? '' : 's'}`;
 /** The main agent's uncommitted edits were committed for it so an agent's
@@ -1614,7 +1611,7 @@ async function softwareDevImpl(
    * message did; now a message only for other agents is context it reads on
    * its next turn, not a reason to run it. */
   const mainUnreadSince = (from: number): boolean => multiAgent
-    ? msgs.slice(Math.max(0, from)).some((m) => addressedTo(m, MAIN_AGENT) && !quietNotice(m))
+    ? msgs.slice(Math.max(0, from)).some((m) => callsAgent(m, MAIN_AGENT))
     : shipsBranches ? msgs.slice(Math.max(0, from)).some((m) => !quietNotice(m)) : msgs.length > from;
   const unreadFrom = (): number => Math.max(seen, heardThrough);
   const mainUnread = (): boolean => mainUnreadSince(unreadFrom());
@@ -4905,8 +4902,9 @@ async function softwareDevImpl(
     // names it, as for the main agent's, so Review and landing see it.
     if (multiPrEnabled && turn.worldHandle && patched(PARTICIPANT_WAITS)) world = turn.worldHandle as WorldHandleLike;
     // Someone called it again after its last delivery: it answers that next.
-    // (A quiet notice to a concurrent agent is for reading, not a call.)
-    if (msgs.slice(participantSessions[key]!.seen).some((m) => addressedTo(m, key) && !(concurrentAgents && quietNotice(m))))
+    // (A quiet notice to a concurrent agent is for reading, not a call: the
+    // same rule its turn was ended early by, if it was.)
+    if (msgs.slice(participantSessions[key]!.seen).some((m) => concurrentAgents ? callsAgent(m, key) : addressedTo(m, key)))
       queueAgents([key]);
     if (turn.subTasks?.length) await spawnSubTasks(turn.subTasks, key);
     await startQueuedSubTasks();

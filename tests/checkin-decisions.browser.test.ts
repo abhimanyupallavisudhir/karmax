@@ -66,6 +66,7 @@ it.each([true, false])('resolves approvals and resource decisions inside the rea
     const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: app });
     await page.evaluate(async () => {
       const w = globalThis as any;

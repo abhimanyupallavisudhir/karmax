@@ -40,6 +40,7 @@ async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAn
   const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
   await page.addScriptTag({ content: app });
   await page.evaluate(({ taskId, forMe }) => (globalThis as any).eval(`
     const task = { id: ${JSON.stringify(taskId)}, num: 904, title: 'Implement this', projectId: 'p',

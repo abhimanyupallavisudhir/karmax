@@ -18563,8 +18563,9 @@ function conversationAgents(v) {
 // (defaultRecipientFor), once the conversation has more than one agent.
 function composerRecipient(v, t) {
   if (!t.shared) return t.role === 'do' ? 'Message the agent' : `Message ${t.label || t.role}`;
-  const to = defaultRecipientFor(v).slice(6);
-  if (to !== 'do') return `Reply to ${participantLabelOf(to, v)}`;
+  const partner = conversationPartnerOf(v);
+  const to = partner.selector.slice(6);
+  if (to !== 'do') return `${partner.spoke ? 'Reply to' : 'Message'} ${participantLabelOf(to, v)}`;
   return conversationAgents(v).length > 1 ? `Message ${participantLabelOf('do', v)}` : 'Message the agent';
 }
 // The box's placeholder: whom it messages and, on a computer, how to call others
@@ -18572,7 +18573,8 @@ function composerRecipient(v, t) {
 function followupPlaceholder(v, t) {
   // With the recipient chip the chip names whom; the words only say how.
   const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
-  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
+  const replying = () => { const partner = conversationPartnerOf(v); return partner.spoke && chip.selector === partner.selector; };
+  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && replying() ? 'Reply' : 'Message';
   return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for Memory`;
 }
 // How to address someone else and cite the wiki: the box's tooltip (hover) and
@@ -24001,9 +24003,18 @@ function stoppableAgent(v) {
   return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
     || [...listed].reverse().find((p) => p.state === 'waiting');
 }
+// Every mention in a box's text as sent: picked from the @ menu (or the chip),
+// groups and teams typed by hand, and agents' names typed by hand.
+function boxMentions(v, said, key) {
+  const picked = locateMentions(said.text, said.mentions);
+  const typed = [...typedMentions(said.text), ...typedAgentMentions(v, said.text, key)];
+  const out = [...picked];
+  for (const t of typed) if (!out.some((m) => t.index < m.index + m.token.length && m.index < t.index + t.token.length)) out.push(t);
+  return out;
+}
 // The agent a box's text addresses: its first @-agent, else whom it replies to.
-function addressedAgent(v, text, mentions) {
-  const to = composeRecipients(text, locateMentions(text, mentions), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
+function addressedAgent(v, said, key) {
+  const to = composeRecipients(said.text, boxMentions(v, said, key), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
   return to ? to.slice(6) : 'do';
 }
 // What the composer's Stop stops: while several agents work at once, the one
@@ -24011,7 +24022,7 @@ function addressedAgent(v, text, mentions) {
 function composerStopTarget(v, text, key) {
   if (!concurrentAgents(v)) return stoppableAgent(v);
   const said = chippedText(v, key, text);
-  const p = v.participants.find((x) => x.key === addressedAgent(v, said.text, said.mentions));
+  const p = v.participants.find((x) => x.key === addressedAgent(v, said, key));
   return p && (p.state !== 'idle' || p.turn) ? p : undefined;
 }
 // The composer's Stop. While several agents work at once it follows whom the
@@ -24052,31 +24063,37 @@ function wireStopAgents(v) {
   }));
 }
 
-// Whom unaddressed text goes to: you are replying to the agent that last spoke
-// to you (a helper answering or asking you, or the main agent), until you have
-// spoken since; else the main agent. A group (@creator, @maintainers…) may
-// include you, so a helper asking one is asking you.
-function defaultRecipientFor(v) {
+// Whom unaddressed text goes to: the agent you are in conversation with — the
+// last you addressed, or one that spoke to you since (a helper answering or
+// asking you; a group such as @creator may include you) — else the main agent.
+// tavya's notices change nobody's conversation. One rule for the console and
+// the server (web/recipients.js).
+function conversationPartnerOf(v) {
   const me = S.user?.id && `user:${S.user.id}`;
-  for (const m of [...(v?.messages || [])].reverse()) {
-    if (m.role === 'user' && (!m.author || m.author === me)) break;
-    if (m.role !== 'agent') continue;
-    const author = m.author || 'do';
-    // The main agent's own words (no recipients) are for the task's people.
-    const toMe = m.to ? m.to.some((s) => s === me || s.startsWith('@')) : author === 'do';
-    if (toMe) return `agent:${author}`;
-  }
-  return 'agent:do';
+  // Your messages still waiting for their agent (wiki features/queued-messages) are the newest you said.
+  const waiting = (v?.pendingMessages || []).filter((p) => p.mine && p.message).map((p) => p.message);
+  return globalThis.TavyaRecipients.conversationPartner([...(v?.messages || []), ...waiting], me, (m) => messageOrigin(m) === 'platform');
 }
+function defaultRecipientFor(v) { return conversationPartnerOf(v).selector; }
 // Recipients of a composed message: text before the first mention also reaches
 // the default recipient (first); a message starting with a mention reaches only those.
 function composeRecipients(text, mentions, defaultRecipient = 'agent:do') {
-  const ordered = [...mentions].sort((a, b) => a.index - b.index);
-  const first = ordered.length ? ordered[0].index : text.length;
-  const out = [];
-  if (!ordered.length || text.slice(0, first).trim()) out.push(defaultRecipient);
-  for (const mention of ordered) if (!out.includes(mention.selector)) out.push(mention.selector);
-  return out;
+  return globalThis.TavyaRecipients.composeRecipients(text, mentions, defaultRecipient);
+}
+// The task's agents as their names are typed ("@Agent 1"), the server's way:
+// the main agent, the agents it lists and any added for this message.
+function mentionableAgents(v, key) {
+  const keys = [...new Set(['do', ...(v?.participants || []).map((p) => p.key), ...(key ? Object.keys(followupNewAgents(key)) : [])])];
+  return keys.map((agentKey) => ({ key: agentKey, label: participantLabelOf(agentKey, v) }));
+}
+// Agents' names typed by hand, where they stand: [{ token, selector, index }].
+function typedAgentMentions(v, text, key) {
+  return globalThis.TavyaRecipients.agentMentions(text, mentionableAgents(v, key));
+}
+// Text that starts with an agent's mention addresses those it mentions by itself:
+// the recipient chip then steps aside (the server reads it the same way).
+function leadsWithAgentMention(v, text, key) {
+  return !!globalThis.TavyaRecipients.textRecipients(text, mentionableAgents(v, key));
 }
 function nextAgentKeyFor(existing) {
   const used = new Set(existing);
@@ -24195,7 +24212,7 @@ function recipientChip(v, key) {
 }
 // A box's text as it is sent — after the chip's mention — and its mentions.
 function chippedText(v, key, text) {
-  const chip = recipientChip(v, key);
+  const chip = leadsWithAgentMention(v, text, key) ? null : recipientChip(v, key);
   if (!chip) return { text, mentions: followupMentions(key) };
   return { text: `${chip.token} ${text}`.trimEnd(), mentions: [{ token: chip.token, selector: chip.selector }, ...followupMentions(key)] };
 }
@@ -24211,7 +24228,7 @@ function syncRecipientChip(ta, v, key) {
   if (!shell) return;
   const backdrop = shell.querySelector(':scope > .wiki-ref-backdrop');
   let el = shell.querySelector(':scope > .recipient-chip');
-  const chip = v ? recipientChip(v, key) : null;
+  const chip = v && !leadsWithAgentMention(v, ta.value, key) ? recipientChip(v, key) : null;
   const indent = (value) => {
     if (ta.style.textIndent === value) return;
     ta.style.textIndent = value;
@@ -24521,7 +24538,12 @@ function wireFollowups(v) {
     const draft = messageDraft(key);
     const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => { setMessageDraft(key, ta.value); syncComposerStop(ta, key); });
+    if (!ta.followupWired) ta.addEventListener('input', () => {
+      setMessageDraft(key, ta.value);
+      syncComposerStop(ta, key);
+      // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
+      if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
+    });
     ta.followupWired = true;
     const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
@@ -24564,8 +24586,7 @@ function wireFollowups(v) {
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
-        const picked = shared ? locateMentions(said.text, said.mentions) : [];
-        const mentions = shared ? [...picked, ...typedMentions(said.text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
+        const mentions = shared ? boxMentions(v, said, key) : [];
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
         const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;

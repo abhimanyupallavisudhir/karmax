@@ -190,6 +190,7 @@ import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { forkSourceRan, turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
+import { textRecipients } from '../domain/recipients.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
 import { lifecycleReplacementKey } from './lifecycle-replacement.js';
@@ -12053,7 +12054,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
     if ([...text].length > 100_000) throw new ValidationError('a message must be at most 100000 characters');
     const shared = this.sharedConversation(task);
-    const to = input.to === undefined ? undefined
+    let to = input.to === undefined ? undefined
       : [...new Set(input.to.map((selector) => String(selector).trim()).filter(Boolean))];
     if (to && to.length > 32) throw new ValidationError('at most 32 recipients');
     const newAgents = Object.entries(input.agents ?? {});
@@ -12090,6 +12091,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       if (current) (await this.deps.store.updateTaskParams(taskId, { ...current.params, ...patch }));
       // An agent called in as a fork starts from the forked agent's Notes, on its own page.
       for (const [key, spec] of newAgents) if (spec.resumeFrom?.taskId) await this.copyAgentSourceNotes(token, current ?? task, spec.resumeFrom, key);
+    }
+    // A person's words that start with an agent's mention ("@Agent 1 …") are
+    // for the agents they mention, whatever else `to` says: the console's
+    // message box reads its text by the same rules (web/recipients.js), so a
+    // recipient chip can never send it elsewhere (so-arena#6). An agent's own
+    // `notify` names its recipients itself.
+    const ownAgentSpeaks = caller.kind === 'agent' && caller.taskId === taskId;
+    if (shared && !ownAgentSpeaks) {
+      const keys = [...listed];
+      const named = textRecipients(text, keys.map((key) => ({ key, label: participantLabel(key, keys) })));
+      if (named) to = [...named, ...(to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR))];
     }
     for (const selector of to ?? []) {
       const key = selectorAgent(selector);

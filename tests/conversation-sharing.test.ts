@@ -129,6 +129,7 @@ describe('public conversation sharing over HTTP', async () => {
       await page.goto(`${base}/sharing-test`);
       await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
       await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+      await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
       await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
       await page.evaluate(({ owner, project, task }) => {
         (globalThis as any).eval(`
