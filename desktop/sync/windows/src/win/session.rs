@@ -173,11 +173,14 @@ impl Session {
 
     /// A folder opened for the first time: every item tavya has in it, in pages, as placeholders.
     fn fetch_placeholders(&self, request: Request, full: String, identity: Option<Identity>) {
+        let started = Instant::now();
         let id = self.id_for(&full, identity.as_ref());
+        super::service::log(&format!("list {full} (id {id:?})"));
         let listed = id.ok_or_else(|| SyncError::NotFound { message: "Not a tavya folder".into() }).and_then(|id| self.list_all(&id));
         let items = match listed {
             Ok(items) => items,
             Err(error) => {
+                super::service::log(&format!("list {full}: {error:?}"));
                 let _ = cf::transfer_placeholders(&request, status_for(&error), &[], 0, true);
                 return;
             }
@@ -186,11 +189,18 @@ impl Session {
         let mut seen = HashSet::new();
         let shown: Vec<&Item> = items.iter().filter(|item| names::valid_local(&item.name) && seen.insert(names::fold(&item.name))).collect();
         let total = shown.len();
-        if total == 0 { let _ = cf::transfer_placeholders(&request, cf::ok(), &[], 0, true); return; }
+        super::service::log(&format!("list {full}: {total} items in {} ms", started.elapsed().as_millis()));
+        if total == 0 {
+            if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &[], 0, true) { super::service::log(&format!("list {full}: transfer: {}", e.message())); }
+            return;
+        }
         for (n, chunk) in shown.chunks(BATCH).enumerate() {
             let batch: Vec<NewPlaceholder> = chunk.iter().map(|item| placeholder(item)).collect();
             let last = (n + 1) * BATCH >= total;
-            if cf::transfer_placeholders(&request, cf::ok(), &batch, total, last).is_err() { return; }
+            if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &batch, total, last) {
+                super::service::log(&format!("list {full}: transfer: {}", e.message()));
+                return;
+            }
             let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
         }
     }

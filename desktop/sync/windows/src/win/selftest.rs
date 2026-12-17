@@ -237,6 +237,14 @@ fn scenario(run: &mut Run, fs: &Fs, folder: &Path, state_dir: &Path, remote: &Me
         if !offline(&at("notes.txt")) { return Err("a file was downloaded by listing it".into()); }
         Ok(json!({ "names": names, "notes": state(&at("notes.txt")) }))
     })?;
+    run.step("list data mounted below a repository's folders (site/data)", || {
+        let names = fs.list(&at("site"))?;
+        if names != ["data"] { return Err(format!("site listed {names:?}")); }
+        let names = fs.list(&at("site/data"))?;
+        if names != ["report.pdf"] { return Err(format!("site/data listed {names:?}")); }
+        if !fs.holds(&at("site/data/report.pdf"), b"%PDF-1.7") { return Err("report.pdf: wrong bytes".into()); }
+        Ok(json!({}))
+    })?;
     run.step("hydrate a file on open (FETCH_DATA)", || {
         if !fs.holds(&at("notes.txt"), b"notes") { return Err(format!("read {:?}", fs.read(&at("notes.txt"), None))); }
         Ok(json!({ "after": state(&at("notes.txt")) }))

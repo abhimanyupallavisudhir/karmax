@@ -39,6 +39,9 @@ pub fn to_local(path: &str) -> String { path.replace('/', "\\") }
 
 /// A path under the sync root as a Files path; None for one outside it (or the root itself: `Some("")`).
 pub fn to_files(root: &str, full: &str) -> Option<String> {
+    // Either separator, on either side: Windows takes both, and a path can carry a mix.
+    let (root, full) = (root.replace('/', "\\"), full.replace('/', "\\"));
+    let (root, full) = (root.as_str(), full.as_str());
     let root = root.trim_end_matches(['\\', '/']);
     let starts = full.len() >= root.len() && full[..root.len()].eq_ignore_ascii_case(root);
     if !starts { return None; }
@@ -89,6 +92,8 @@ mod tests {
         assert_eq!(to_files(root, "C:\\Users\\ana\\tavya\\Site builder\\x"), None);
         assert_eq!(to_files(root, "C:\\$Recycle.Bin\\S-1\\x"), None);
         assert_eq!(fold("Report.PDF"), "report.pdf");
+        // A root written with forward slashes still matches Windows' own paths.
+        assert_eq!(to_files("C:\\Users\\ana/tavya/Site", "C:\\Users\\ana\\tavya\\Site\\a\\b.txt").as_deref(), Some("a/b.txt"));
     }
 
     #[test]

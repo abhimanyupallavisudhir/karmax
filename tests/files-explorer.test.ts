@@ -85,9 +85,12 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     }
     stage('list folders');
     // Folders listed when opened (FETCH_PLACEHOLDERS): the data, and the repository only on the way to it.
-    expect(fs.readdirSync(root)).toEqual(['site']);
-    expect(fs.readdirSync(at('site'))).toEqual(['data']);
-    expect(fs.readdirSync(at('site/data/raw')).sort()).toEqual(['big.bin', 'pages']);
+    const providerLog = () => (fs.existsSync(path.join(home, 'provider.log')) ? fs.readFileSync(path.join(home, 'provider.log'), 'utf8') : '(no provider.log)');
+    try {
+      expect(fs.readdirSync(root)).toEqual(['site']);
+      expect(fs.readdirSync(at('site'))).toEqual(['data']);
+      expect(fs.readdirSync(at('site/data/raw')).sort()).toEqual(['big.bin', 'pages']);
+    } catch (error) { throw new Error(`${(error as Error).message}\nprovider.log:\n${providerLog()}`); }
     expect(await state(at('site/data/raw/big.bin'))).toMatchObject({ placeholder: true, inSync: true, offline: true });
 
     stage('open a file');
