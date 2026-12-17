@@ -33,7 +33,8 @@ global.fmtAgo = () => '3h ago';
 global.taskRecord = (id) => S.tasks.find((t) => t.id === id);
 global.taskUrl = (id, rec) => `/acme/${rec.projectId}/tasks/${rec.num ?? id}`;
 eval(`global.SYSTEM_CREATOR_LABEL = ${extractConst('SYSTEM_CREATOR_LABEL').replace(/^const SYSTEM_CREATOR_LABEL =/, '')}`);
-for (const fn of ['principalLabel', 'agentRoleLabel', 'numberedTaskTitle', 'taskCreatorHtml']) eval(`global.${fn} = ${extractFn(fn)}`);
+eval(`global.SPONSORING_INSTALLERS = ${extractConst('SPONSORING_INSTALLERS').replace(/^const SPONSORING_INSTALLERS =/, '')}`);
+for (const fn of ['principalLabel', 'agentRoleLabel', 'numberedTaskTitle', 'taskCreatorHtml', 'recordCreator', 'policyTip']) eval(`global.${fn} = ${extractFn(fn)}`);
 
 let pass = 0;
 let fail = 0;
@@ -77,6 +78,24 @@ ok(text(taskCreatorHtml(view({ createdBy: { kind: 'user', userId: 'u-ada' }, via
 ok(text(taskCreatorHtml(view({ via: { kind: 'cli', grantId: 'g', name: 'laptop' } }))) === 'Created by Someone via laptop 3h ago',
   'a person not recorded (outside the organization) is not passed off as tavya');
 ok(src.includes('${taskCreatorHtml(v)}'), 'Parameters shows it');
+
+// An automation tavya set up for a person, its sponsor (wiki features/events-and-automations
+// § Who an automation is for): one terse line; that it merges as them is only in its tip.
+const sponsored = taskCreatorHtml(view({ createdBy: { kind: 'user', userId: 'u-ada' }, via: { kind: 'system', principal: 'system:triggers' },
+  sponsoredBy: 'system:github-recovery' }));
+ok(text(sponsored) === 'For Ada Lovelace · by tavya (GitHub recovery)ⓘ', `whom tavya set it up for: ${text(sponsored)}`);
+ok(/class="info-dot" title="tavya set this up for Ada Lovelace\. Its fixes merge as them on GitHub, and it asks them only when it needs them\."/.test(sponsored),
+  `why, in its tip only: ${sponsored}`);
+ok(!/merge/i.test(text(sponsored)), 'the line itself says nothing of merging');
+ok(text(taskCreatorHtml(view({ createdBy: { kind: 'user', userId: 'me' }, sponsoredBy: 'system:github-recovery' }))).startsWith('For You · by tavya'),
+  'the reader is You');
+ok(taskCreatorHtml(view({ createdBy: { kind: 'user', userId: 'me' }, sponsoredBy: 'system:github-recovery' })).includes('it asks you only when it needs you'),
+  'and the tip speaks to them');
+// A series has no view yet: its list record says it (createdVia is the installer).
+S.tasks.push({ id: 'series', projectId: 'p1', createdBy: { kind: 'user', userId: 'u-ada' }, createdVia: { kind: 'system', principal: 'system:github-recovery' } });
+ok(recordCreator(taskRecord('series'))?.sponsoredBy === 'system:github-recovery', 'a series tavya installed is its sponsor\'s');
+S.tasks.push({ id: 'own', projectId: 'p1', createdBy: { kind: 'user', userId: 'u-ada' } });
+ok(!recordCreator(taskRecord('own'))?.sponsoredBy, 'one a person made is theirs, not sponsored');
 
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

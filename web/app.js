@@ -6595,7 +6595,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -10175,10 +10175,10 @@ function seriesRow(t, where = '') {
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
-      <div class="task-right">
+      <div class="task-right">${S.publicView ? '' : `
         ${archived ? '' : `<button class="btn sm" data-runagain="${t.id}">Run again</button>`}
         ${archiveButtonHtml(t.id, archived, t.params?.triggerState === 'armed')}
-        <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
+        <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>`}
       </div>
       ${rowAskHtml(t)}
     </div>${runsHtml}`;
@@ -10255,10 +10255,10 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
-      <div class="task-right">
+      <div class="task-right">${S.publicView ? '' : `
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
         ${archiveButtonHtml(t.id, false, true)}
-        <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
+        <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>`}
       </div>
       ${rowAskHtml(t)}
     </div>`;
@@ -10301,7 +10301,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   const ownAsk = !!why && !rowAsk(t)?.pullRequest;
   // Any task can be archived/un-archived — archiving only hides it from the list,
   // it never affects a running task's execution.
-  const archiveBtn = archiveButtonHtml(t.id, archived);
+  const archiveBtn = S.publicView ? '' : archiveButtonHtml(t.id, archived);
   // The lead is the most pressing of the row's statuses: an ask of a person
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
@@ -14183,6 +14183,41 @@ async function renderSeriesPage(rec) {
   });
 }
 
+// A task with no execution of its own (waiting for its trigger, or a series)
+// read publicly (wiki features/public-projects): its title, that it waits, its
+// schedule and its runs — what its public row carries, and nothing to change.
+async function renderPublicTriggerPage(rec) {
+  const series = isSeries(rec.params);
+  const runs = series ? await api(`/api/tasks/${encodeURIComponent(rec.id)}/runs`).catch(() => []) : [];
+  const main = $('#main');
+  if (!main || S.selected !== rec.id) return;
+  const schedule = triggerSummary(rec.params?.triggers);
+  main.innerHTML = `
+    <div class="task-page public-trigger-page">
+      <div class="tp-head">
+        <div class="row1">
+          <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back (Esc)" aria-label="Back">←</a>
+          ${rec.num != null ? `<span class="task-num">#${rec.num}</span>` : ''}
+          ${taskTitleHtml(rec.id, rec.title, false)}
+          ${series ? '<span class="chip">Repeatable</span>' : ''}
+        </div>
+        <div class="meta">
+          <span title="${esc(conceptText('armed'))}">${statusHtml('Waiting for trigger', 'waiting')}</span>
+          ${schedule ? `<span>${esc(schedule)}</span>` : ''}
+          ${series ? `<span>${runs.length} run${runs.length === 1 ? '' : 's'}</span>` : ''}
+        </div>
+      </div>
+      ${series ? `<div class="tp-body" id="tp-body" tabindex="-1"><div class="tp-content">
+        <div class="series-runs">
+          <h3 class="series-runs-h">Runs</h3>
+          ${runs.length ? runs.map(runPageRow).join('') : '<p class="task-sub" style="color:var(--ink-3);margin:2px 0">No runs yet.</p>'}
+        </div>
+      </div></div>` : ''}
+    </div>`;
+  $('#tp-back').addEventListener('click', plainClick(closeTask));
+  main.querySelectorAll('[data-runopen]').forEach((el) => wireTaskNav(el, () => el.dataset.runopen));
+}
+
 function runPageRow(r) {
   const v = r.lastView || {};
   return `<div class="run-row" data-runopen="${r.id}">${viewStatusHtml(v)}<span class="run-when">${new Date(r.createdAt).toLocaleString()}</span></div>`;
@@ -14878,6 +14913,10 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
   }
   markTaskAsksRead(taskId);
+  if (S.publicView && rec && !rec.lastView && taskUnstarted(rec.params)) {
+    await renderPublicTriggerPage(rec);
+    return;
+  }
   if (isSeries(rec?.params)) {
     await renderSeriesPage(rec);
     return;
@@ -15003,6 +15042,7 @@ async function refreshTask(reason = 'all') {
   // The series config page holds an editable form — don't live-refresh it (that
   // would clobber in-progress edits); it re-renders only on open / explicit save.
   if (isSeries(taskRecord(S.selected)?.params)) return;
+  if (S.publicView && taskUnstarted(taskRecord(S.selected)?.params)) return;
   const id = S.selected;
   const pending = refreshTask.pending ||= new Map();
   const existing = pending.get(id);
@@ -15294,8 +15334,10 @@ function captureConversationScroll(thread) {
 //
 // Reply here pins the box (pinComposer): the one message box, not a copy, made
 // sticky to the bottom of the thread, so you keep reading and scrolling while
-// you write. Scrolled down to where it belongs, it is there already: sticky
-// lets go of it in its own place, and the pin ends (wiki features/task-page).
+// you write. While it is pinned the same button is ✕ and closes it again, the
+// draft kept (toggleComposerPin). Scrolled down to where it belongs, it is there
+// already: sticky lets go of it in its own place, and the pin ends (wiki
+// features/task-page).
 function wireConversationEnd(thread, arrived) {
   if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
   if (!thread.endWired) {
@@ -15324,9 +15366,8 @@ function wireConversationEnd(thread, arrived) {
       if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
     }, { passive: true });
     thread.addEventListener('click', (event) => {
-      if (event.target.closest('.ck-reply')) pinComposer(thread);
+      if (event.target.closest('.ck-reply')) toggleComposerPin(thread);
       else if (event.target.closest('.ck-latest')) goToConversationEnd(thread);
-      else if (event.target.closest('.ck-unpin')) unpinComposer(thread);
     });
   }
   // A render may draw the end anew: watch the one on the page.
@@ -15371,9 +15412,14 @@ function paintConversationEnd(thread, arrived = false) {
   const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
   if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
   if (reply) {
-    const offered = away && !pinned && !!conversationComposer(thread);
+    // Pinned, Reply here is ✕ in its place: the same button closes the box again.
+    const offered = pinned || (away && !!conversationComposer(thread));
     if (reply.hidden !== !offered) reply.hidden = !offered;
-    const hint = commandHint('Reply here', 'task.followUp');
+    if (reply.classList.contains('closes') !== pinned) {
+      reply.classList.toggle('closes', pinned);
+      reply.innerHTML = pinned ? ICON.dismiss : ICON.compose;
+    }
+    const hint = commandHint(pinned ? 'Close message box' : 'Reply here', 'task.followUp');
     if (reply.title !== hint) { reply.title = hint; reply.setAttribute('aria-label', hint); }
   }
 }
@@ -15411,20 +15457,29 @@ function pinComposer(thread) {
   return true;
 }
 // `refocus`: the keyboard goes back to the page — the box is out of sight now.
+// Nothing in the box changes (draft, caret, attachments, recipient), nor the
+// thread's scroll position: only the sticky pin ends.
 function unpinComposer(thread, refocus = true) {
   if (!composerPinned(thread)) return;
-  thread.classList.remove('pinned');
+  thread.classList.remove('pinned', 'pin-beside');
   const end = thread.querySelector(':scope > .ck-end');
   // Back in its place, the end is away or not now, not when the observer next reports.
   if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
-  if (refocus && end?.contains(document.activeElement)) {
-    document.activeElement.blur();
+  paintConversationEnd(thread);
+  // Out of sight now: the box, or ✕ if its place happened to be in view (the button then goes).
+  const active = document.activeElement;
+  if (refocus && (end?.contains(active) || (active?.classList.contains('ck-reply') && active.hidden))) {
+    active.blur();
     thread.focus({ preventScroll: true });
   }
-  paintConversationEnd(thread);
 }
-// Esc, or ✕: an empty pinned box goes away. One being written stays until it
-// is sent or scrolled home.
+// Reply here, and ✕ while the box is pinned; f too (focusFollowup).
+function toggleComposerPin(thread) {
+  if (composerPinned(thread)) unpinComposer(thread);
+  else pinComposer(thread);
+}
+// Esc: an empty pinned box goes away. One being written stays (Esc only leaves
+// it) until ✕ or f closes it, it is sent, or scrolled home.
 function unpinEmptyComposer() {
   const thread = document.getElementById('ck-thread');
   if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
@@ -15453,6 +15508,14 @@ function measurePinnedComposer(thread) {
   const end = thread.querySelector(':scope > .ck-end');
   const compose = end?.querySelector(':scope > .ck-compose');
   if (!compose) return;
+  // Where the pane leaves room beside the reading column, the buttons stay where
+  // they are, beside the box — ✕ right where Reply here was; else they rise above it.
+  const dock = thread.querySelector(':scope > .ck-latest-dock');
+  const fab = dock?.querySelector(':scope > .ck-reply');
+  if (fab) {
+    const left = dock.getBoundingClientRect().right - (parseFloat(getComputedStyle(fab).right) || 0) - fab.offsetWidth;
+    thread.classList.toggle('pin-beside', left >= compose.getBoundingClientRect().right + 4);
+  }
   const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
   set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
   set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
@@ -18500,7 +18563,7 @@ function conversationPane(v, t) {
   const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
-    ? `<div class="ck-compose"><button type="button" class="ck-unpin" title="Close" aria-label="Close">${ICON.dismiss}</button><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
         field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
@@ -20530,14 +20593,27 @@ function recordCreator(rec) {
   if (!rec?.createdBy && !rec?.createdVia) return undefined;
   const by = rec.createdBy;
   const source = taskRecord(by?.kind === 'task-agent' ? by.taskId : by?.kind === 'avatar' ? by.avatarId : null);
-  return { ...(by ? { createdBy: by } : {}), ...(rec.createdVia ? { via: rec.createdVia } : {}),
+  // A series tavya installed for its sponsor says so itself (its runs' views carry `sponsoredBy`).
+  const sponsoredBy = by?.kind === 'user' && rec.createdVia?.kind === 'system' && SPONSORING_INSTALLERS.has(rec.createdVia.principal)
+    ? rec.createdVia.principal : undefined;
+  return { ...(by ? { createdBy: by } : {}), ...(rec.createdVia ? { via: rec.createdVia } : {}), ...(sponsoredBy ? { sponsoredBy } : {}),
     ...(source ? { task: { id: source.id, projectId: source.projectId, num: source.num, title: source.title } } : {}) };
 }
 const SYSTEM_CREATOR_LABEL = { 'system:triggers': 'Trigger', 'system:github-recovery': 'GitHub recovery' };
+// The installers that set an automation up for a person, its sponsor (src/domain/automation-sponsor.ts).
+const SPONSORING_INSTALLERS = new Set(['system:github-recovery']);
 function taskCreatorHtml(v) {
   const c = v?.creator;
   if (!c?.createdBy && !c?.via) return '';
   const by = c.createdBy;
+  // tavya set it up for its sponsor: "For Ana · by tavya (GitHub recovery)", the why in its tooltip.
+  if (c.sponsoredBy && by?.kind === 'user') {
+    const you = by.userId === S.user?.id;
+    const tip = you ? `${siteName()} set this up for you. Its fixes merge as you on GitHub, and it asks you only when it needs you.`
+      : `${siteName()} set this up for ${principalLabel(by)}. Its fixes merge as them on GitHub, and it asks them only when it needs them.`;
+    return `<div class="tp-creator" data-row="__creator"><span class="tp-creator-label">For</span>
+    <span class="tp-creator-who">${you ? 'You' : esc(principalLabel(by))}</span> <span class="tp-creator-via">· by ${esc(siteName())} (${esc(SYSTEM_CREATOR_LABEL[c.sponsoredBy] || c.sponsoredBy)})</span>${policyTip(tip)}</div>`;
+  }
   const linked = (label) => (c.task
     ? `<a data-spa href="${esc(taskUrl(c.task.id, c.task))}">${esc(label)}</a>` : esc(label));
   const source = c.task ? numberedTaskTitle(c.task) : '';
@@ -30754,8 +30830,10 @@ async function hydrateConversationSharing(scope, id) {
 
 // Public view-only projects (wiki features/public-projects): the organization
 // allows them in People & authorization, where each project is turned on too;
-// a project's own settings have the same switch. Every switch asks its PUT's
+// a project's own settings have the same switch. Under a public project's
+// switch, "Data too" also opens its data folders. Every switch asks its PUT's
 // own route (`canManage`) and is shown only when it works.
+const PUBLIC_DATA_TIP = 'Anyone can also open this project’s data folders (read-only).';
 
 async function hydratePublicAccess(scope, id) {
   const box = $(`#${scope}-public-access`);
@@ -30776,26 +30854,34 @@ async function hydratePublicAccess(scope, id) {
       box.innerHTML = `<div class="setting-row"><span class="setting-label">Public, read-only ${conceptTip('public-project', 'Turn on public projects in Organization settings → People & authorization.')}</span>
         <span class="setting-value">${toggle('id="project-public-toggle"', access.publicReadOnly, access.canManage === true, 'Public, read-only')}${access.publicReadOnly && !access.organizationAllows
           ? ` <a class="setting-note" data-spa href="${esc(globalRoute('organization', organization))}#settings-people" title="Its organization does not allow public projects yet">Off for the organization</a>` : ''}</span></div>`;
-      const input = box.querySelector('input');
+      if (access.publicReadOnly) box.insertAdjacentHTML('beforeend', `<div class="setting-row setting-sub"><span class="setting-label">Data too ${policyTip(PUBLIC_DATA_TIP)}</span>
+        <span class="setting-value">${toggle('id="project-public-data-toggle"', access.publicData, access.canManage === true, 'Data too')}</span></div>`);
+      const input = box.querySelector('#project-public-toggle');
       input.onchange = () => save(input, { publicReadOnly: input.checked }, input.checked ? 'Project is public' : 'Project is private');
+      const data = box.querySelector('#project-public-data-toggle');
+      if (data) data.onchange = () => save(data, { publicData: data.checked }, data.checked ? 'Data is public' : 'Data is private');
       return;
     }
     box.innerHTML = `<div class="setting-row"><span class="setting-label">Public projects ${conceptTip('public-project', 'Turn on each project below.')}</span>
       <span class="setting-value">${toggle('id="public-projects-toggle"', access.publicProjects, access.canManage === true, 'Public projects')}</span></div>
       ${access.publicProjects ? `${access.projects.map((project) => `<div class="setting-row setting-sub"><span class="setting-label">${esc(project.name)}</span>
-        <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>`).join('')}
+        <span class="setting-value">${toggle(`data-public-project="${esc(project.id)}"`, project.publicReadOnly, project.canManage === true, `${project.name} is public`)}</span></div>
+        ${project.publicReadOnly ? `<div class="setting-row setting-sub setting-sub-2"><span class="setting-label">Data too ${policyTip(PUBLIC_DATA_TIP)}</span>
+        <span class="setting-value">${toggle(`data-public-data="${esc(project.id)}"`, project.publicData, project.canManage === true, `${project.name}: data too`)}</span></div>` : ''}`).join('')}
       <div class="setting-row setting-sub"><span class="setting-label">Memory ${policyTip('Also shows this organization’s Memory on its public page.')}</span>
         <span class="setting-value">${toggle('id="public-wiki-toggle"', access.publicWiki, access.canManage === true, 'Public Memory')}</span></div>` : ''}`;
     const allow = box.querySelector('#public-projects-toggle');
     allow.onchange = () => save(allow, { publicProjects: allow.checked }, allow.checked ? 'Public projects allowed' : 'Public projects off');
     const wiki = box.querySelector('#public-wiki-toggle');
     if (wiki) wiki.onchange = () => save(wiki, { publicWiki: wiki.checked }, wiki.checked ? 'Memory is public' : 'Memory is private');
-    box.querySelectorAll('[data-public-project]').forEach((input) => {
+    box.querySelectorAll('[data-public-project], [data-public-data]').forEach((input) => {
+      const data = 'publicData' in input.dataset;
       input.onchange = async () => {
         input.disabled = true;
         try {
-          await api(`/api/projects/${encodeURIComponent(input.dataset.publicProject)}/public-access`, { method: 'PUT', body: JSON.stringify({ publicReadOnly: input.checked }) });
-          toast(input.checked ? 'Project is public' : 'Project is private');
+          await api(`/api/projects/${encodeURIComponent(input.dataset.publicProject || input.dataset.publicData)}/public-access`,
+            { method: 'PUT', body: JSON.stringify(data ? { publicData: input.checked } : { publicReadOnly: input.checked }) });
+          toast(data ? (input.checked ? 'Data is public' : 'Data is private') : input.checked ? 'Project is public' : 'Project is private');
         } catch (error) { input.checked = !input.checked; toast(error.message, true); }
         finally { hydratePublicAccess(scope, id); }
       };
@@ -41621,9 +41707,10 @@ function focusFollowup() {
   if (S.taskTab !== 'checkin') setTaskTab('checkin');
   const thread = document.getElementById('ck-thread');
   const input = conversationComposer(thread);
+  // Read back, it toggles as Reply here does: opens the box where you are, or
+  // closes the open one (its draft kept).
   if (input && (composerPinned(thread) || conversationEndAway(thread))) {
-    if (composerPinned(thread)) input.focus({ preventScroll: true });
-    else pinComposer(thread);
+    toggleComposerPin(thread);
     return;
   }
   document.querySelector('.followup-input:not([disabled])')?.focus();

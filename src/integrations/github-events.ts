@@ -2,6 +2,7 @@ import type { Store } from '../store/db.js';
 import type { KarmaxApi } from '../platform/api.js';
 import type { TokenAuthority } from '../platform/tokens.js';
 import { REPAIR_TEMPLATE_ID, STORE_TASKS } from '../domain/task-store.js';
+import { automationSponsor } from '../platform/automation-sponsor.js';
 import { normalizeTriggers } from '../domain/triggers.js';
 import { eventTypeMatches } from '../domain/project-events.js';
 import type { GithubProjectWebhookEvent, GithubWebhookResult } from './github-app.js';
@@ -67,8 +68,10 @@ export class GithubEvents {
     return recorded;
   }
 
-  /** Install the repair task into a project, once: never again after it is deleted. */
-  async ensureRecoveryTask(projectId: string, organizationId: string): Promise<void> {
+  /** Install the repair task into a project, once: never again after it is deleted.
+   *  It is for a person, its sponsor (`automationSponsor`): `causedBy`, who made
+   *  the project, else the project's owner, else the organization's. */
+  async ensureRecoveryTask(projectId: string, organizationId: string, options: { causedBy?: string } = {}): Promise<void> {
     const key = recoverySeriesKey(projectId);
     if (await this.deps.store.kvGet(key)) return;
     const own = (await this.deps.store.listArmedTasks()).find((task) => task.projectId === projectId
@@ -80,8 +83,11 @@ export class GithubEvents {
     try {
       // Exactly what installing it from the store makes (its Review route too).
       const repair = STORE_TASKS.find((entry) => entry.id === REPAIR_TEMPLATE_ID)!.task;
+      // Its pull requests merge as its sponsor and it asks them, as if they had
+      // installed it; its authority stays the one above, none of theirs.
+      const sponsor = await automationSponsor(this.deps.store, projectId, options.causedBy);
       const task = await this.deps.api.createTask(token, { projectId, title: repair.title, prompt: repair.prompt,
-        params: { ...repair.params, template: REPAIR_TEMPLATE_ID } });
+        params: { ...repair.params, template: REPAIR_TEMPLATE_ID } }, undefined, sponsor ? { createdBy: { kind: 'user', userId: sponsor } } : {});
       await this.deps.store.kvSet(key, task.id);
     } catch (error) {
       await this.deps.store.kvDelete(key);

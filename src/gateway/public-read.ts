@@ -14,8 +14,10 @@
  * - Every read asks the permission engine's `public-read` (in PublicView and
  *   KarmaxApi's public wiki readers); a private or missing resource is the same
  *   404 with the same body.
- * - Only the default branches' files and the canonical wikis: asking for a
- *   task's or a branch's version is a 404, so no world is ever opened.
+ * - Only the default branches' files, the current version of data a project
+ *   shows too ("Data too": `public-read` with `what: 'project-data'`), and the
+ *   canonical wikis: asking for a task's, a branch's or an older version is a
+ *   404, so no world is ever opened (data is read with restic on the host).
  * - Each client address has its own budget (PUBLIC_READS_PER_MINUTE).
  * - Nothing is kept or indexed: `cache-control: no-store`, `x-robots-tag: noindex`.
  */
@@ -23,7 +25,7 @@ import type http from 'node:http';
 import type { KarmaxApi } from '../platform/api.js';
 import type { PublicView } from '../platform/public-view.js';
 import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
-import { FileAccessError, FileNotFoundError, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, type FileNode, type FileSource, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
 import type { PromotedArtifact } from '../domain/types.js';
 
 export const PUBLIC_API_PREFIX = '/api/public/';
@@ -140,11 +142,14 @@ export class PublicReads {
     m = path.match(/^\/projects\/([^/]+)\/tasks\/by-num\/(\d{1,9})$/);
     if (m) return q.has('attempt') ? false : ok(await view.taskByNum(decodeURIComponent(m[1]!), Number(m[2])));
 
-    m = path.match(/^\/tasks\/([^/]+)(?:\/(transcript|address))?$/);
+    m = path.match(/^\/tasks\/([^/]+)\/(runs|address)$/);
+    if (m) return ok(m[2] === 'runs' ? await view.runs(decodeURIComponent(m[1]!)) : await view.address(decodeURIComponent(m[1]!)));
+    m = path.match(/^\/tasks\/([^/]+)(?:\/(transcript))?$/);
     if (m) {
       const taskView = await view.task(decodeURIComponent(m[1]!));
-      if (!taskView) return false;
-      if (m[2] === 'address') return ok({ id: taskView.taskId, ...(taskView.num != null ? { num: taskView.num } : {}) });
+      if (taskView === undefined) return false;
+      // Public, with no execution of its own (waiting for its trigger, a series): what members read too.
+      if (taskView === null) return m[2] ? false : (this.send(res, 200, null), true);
       if (!m[2]) {
         const size = conversationWindowSize(q.get('messages'));
         if (size === null) return this.send(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` }), true;
@@ -169,7 +174,12 @@ export class PublicReads {
     return false;
   }
 
-  /** A public project's Files: the branches tasks start from, without what `read_task_file` hides, and without data. */
+  /**
+   * A public project's Files: the branches tasks start from, without what
+   * `read_task_file` hides; its data mounts at their current version only when
+   * the project shows its data too (else a data path is refused by ProjectFiles,
+   * the same 404 as a missing one). Nodes are built field by field.
+   */
   private async files(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, raw: boolean): Promise<boolean> {
     const q = url.searchParams;
     if (OTHER_VERSIONS.some((name) => q.has(name)) || !(await this.deps.view.project(projectId))) return false;
@@ -177,19 +187,34 @@ export class PublicReads {
     const hidden = await this.deps.hiddenFiles(projectId);
     if (rel && hidden(rel)) return false;
     const files = this.deps.projectFiles();
-    const options = { data: false };
+    const data = await this.deps.view.readable({ projectId }, 'project-data');
+    const options = { data };
     if (raw) {
-      await files.open(projectId, rel, options, async (file) => {
-        if (file.node.source.kind === 'data') { file.stop(); await file.done.catch(() => undefined); throw new FileNotFoundError('not public'); }
-        await this.deps.sendFile(req, res, file, q.has('download'));
-      });
+      await files.open(projectId, rel, options, (file) => this.deps.sendFile(req, res, { ...file, node: publicNode(file.node, () => false) }, q.has('download')));
       return true;
     }
     const node = await files.stat(projectId, rel, options);
-    if (node.source.kind === 'data') return false;
-    const entries = node.entries?.filter((entry) => entry.mount !== 'data' && !hidden(rel ? `${rel}/${entry.name}` : entry.name));
-    const { hidden: _hidden, ...shown } = node;
-    this.send(res, 200, { ...shown, ...(entries ? { entries } : {}) });
+    if (node.source.kind === 'data' && !data) return false;
+    this.send(res, 200, publicNode(node, (entry) => (!data && entry.mount === 'data') || hidden(rel ? `${rel}/${entry.name}` : entry.name)));
     return true;
   }
+}
+
+/** A Files node as anyone reads it: what a reader of the default view needs, nothing of ids, versions behind it or tasks. */
+export function publicNode(node: FileNode, leaveOut: (entry: NonNullable<FileNode['entries']>[number]) => boolean): FileNode {
+  return {
+    path: node.path, kind: node.kind, source: publicSource(node.source),
+    ...(node.entries ? { entries: node.entries.filter((entry) => !leaveOut(entry)).map(({ name, kind, size, mount }) =>
+      ({ name, kind, ...(size !== undefined ? { size } : {}), ...(mount ? { mount } : {}) })) } : {}),
+    ...(node.size !== undefined ? { size: node.size } : {}),
+    ...(node.target !== undefined ? { target: node.target } : {}),
+    ...(node.version ? { version: node.version } : {}),
+  };
+}
+
+/** Where a node comes from, as anyone reads it: a repository's branch and commit, a data folder by its name (never its id or version), else the project. */
+function publicSource(source: FileSource): FileSource {
+  if (source.kind === 'repository') return { kind: 'repository', name: source.name, role: source.role, branch: source.branch, commit: source.commit };
+  if (source.kind === 'data') return { kind: 'data', name: source.name, access: 'read' } as FileSource;
+  return { kind: 'project' };
 }

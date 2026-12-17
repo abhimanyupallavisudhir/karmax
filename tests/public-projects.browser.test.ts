@@ -29,7 +29,9 @@ afterAll(async () => { for (const cleanup of cleanups.reverse()) await cleanup()
 const WRITE_CONTROLS = ['.msg-fork', '#todo-plus', '#todo-ov-add', '#task-notes', '.org-priority', '.org-add-tag', '#files-view', '#share-task-conversation', '#fork-task-agent', '#save-task-template', '#rail-new-task', '#rail-ask', '#mobile-ask', '#bell', '#rail-palette', '.composer', '#composer', '.msg-input', 'textarea',
   '[data-action="confirm"]', 'button:has-text("Confirm")', 'button:has-text("Cancel task")', 'button:has-text("New task")', '.todo-reply', '.todo-dismiss',
   '.review-run', 'button:has-text("Deploy")', 'a[href$="/settings"]', '#org-switcher', '.rail-ask', '.tabs a[data-tab="settings"]', '.tabs a[data-tab="queue"]',
-  'button:has-text("Fork")', '.bookmark-toggle', 'button:has-text("Share")'];
+  'button:has-text("Fork")', '.bookmark-toggle', 'button:has-text("Share")', '[data-archive]', '[data-unarchive]', '[data-runnow]', '[data-runagain]',
+  '[data-canceltrig]', '[data-delseries]', '[data-deldraft]', '[data-queue]', 'button:has-text("Run again")', 'button:has-text("Run now")', 'button:has-text("Save changes")',
+  '.title-input', '#tf-body', '#tf-notes', '.trig-section'];
 
 async function expectNoWriteControls(page: Page, where: string) {
   for (const selector of WRITE_CONTROLS) {
@@ -40,7 +42,8 @@ async function expectNoWriteControls(page: Page, where: string) {
 async function expectNoLeaks(page: Page, where: string) {
   const text = await page.locator('body').innerText();
   const html = await page.content();
-  for (const needle of ['Vault Room', MARK.privateTitle, MARK.draftTitle, MARK.adaEmail, MARK.bobEmail, MARK.envSecret, MARK.keyFile, MARK.notes, MARK.runCommand, MARK.needsYou])
+  for (const needle of ['Vault Room', MARK.privateTitle, MARK.draftTitle, MARK.adaEmail, MARK.bobEmail, MARK.envSecret, MARK.keyFile, MARK.notes, MARK.runCommand, MARK.needsYou,
+    MARK.dataSecret, MARK.seriesPrompt, MARK.eventType, MARK.approvalTitle, 'PRIVATE-MODEL-NAME'])
     expect(text.includes(needle) || html.includes(needle), `${where}: ${needle}`).toBe(false);
 }
 async function axe(page: Page, where: string) {
@@ -68,14 +71,34 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
       await expect.poll(async () => (await (await adminPage.request.get(`${f.url}/api/public/projects/${f.website.id}`)).status())).toBe(200);
       // The other project stays private.
       expect(await box.locator(`[data-public-project="${f.vaultRoom.id}"]`).isChecked()).toBe(false);
+      // "Data too" shows only under a public project, off.
+      const data = box.locator(`[data-public-data="${f.website.id}"]`);
+      await data.waitFor();
+      expect(await data.isChecked()).toBe(false);
+      expect(await box.locator(`[data-public-data="${f.vaultRoom.id}"]`).count()).toBe(0);
+      expect(await box.locator('.setting-sub-2 .info-dot').first().getAttribute('title')).toBe('Anyone can also open this project’s data folders (read-only).');
       if (shots) {
         await expect.poll(() => adminPage.locator('.toast').count(), { timeout: 15_000 }).toBe(0);
         await box.screenshot({ path: path.join(shots, 'public-projects-settings.png') });
       }
     });
-    await admin.step('Project settings show the same switch, on', async () => {
+    await admin.step('Project settings show the same switch, on, and "Data too" under it, which Ada turns on', async () => {
       await adminPage.goto(`${f.url}/acme/website/settings#project-people`);
       await expect.poll(() => adminPage.locator('#project-public-toggle').isChecked()).toBe(true);
+      const data = adminPage.locator('#project-public-data-toggle');
+      await data.waitFor();
+      expect(await data.isChecked()).toBe(false);
+      await data.check();
+      await expect.poll(async () => (await (await adminPage.request.get(`${f.url}/api/projects/${f.website.id}/public-access`)).json()).publicData).toBe(true);
+      if (shots) {
+        await expect.poll(() => adminPage.locator('.toast').count(), { timeout: 15_000 }).toBe(0);
+        await adminPage.locator('#project-public-access').screenshot({ path: path.join(shots, 'public-data-switch.png') });
+      }
+      // Turned off, the project's switch alone shows.
+      await adminPage.locator('#project-public-toggle').uncheck();
+      await expect.poll(() => adminPage.locator('#project-public-data-toggle').count()).toBe(0);
+      await adminPage.locator('#project-public-toggle').check();
+      await expect.poll(() => adminPage.locator('#project-public-data-toggle').isChecked()).toBe(true);
     });
 
     const anonymous = await openConsole(browser, { ip: '192.0.2.13', viewport: { width: 1280, height: 860 } });
@@ -122,6 +145,64 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
         await expectNoLeaks(page, 'files');
         if (shots) await page.screenshot({ path: path.join(shots, 'public-files.png') });
       });
+      await step('Files: a data folder, without its hidden files, and a data file opened', async () => {
+        await page.goto(`${f.url}/acme/website/files/site`);
+        await page.locator('.files-row', { hasText: 'stats' }).first().waitFor();
+        await page.goto(`${f.url}/acme/website/files/site/stats`);
+        await page.getByText('weekly').first().waitFor();
+        await page.getByText('README.md').first().waitFor();
+        const text = await page.locator('body').innerText();
+        expect(text).not.toContain('.env');
+        expect(text).not.toContain('server.pem');
+        await page.locator('.files-row', { hasText: 'weekly' }).first().locator('a').first().click();
+        await page.waitForURL(`${f.url}/acme/website/files/site/stats/weekly`);
+        await page.locator('.files-row', { hasText: 'visits.csv' }).first().locator('a').first().click();
+        await page.waitForURL(`${f.url}/acme/website/files/site/stats/weekly/visits.csv`);
+        await page.getByText('180').first().waitFor();
+        await expectNoWriteControls(page, 'data file');
+        await expectNoLeaks(page, 'data file');
+        if (shots) await page.screenshot({ path: path.join(shots, 'public-data-file.png') });
+      });
+      await step('a repeatable series: its row says its schedule, and its page shows only that and its runs', async () => {
+        await page.goto(`${f.url}/acme/website`);
+        const row = page.locator('.series-row', { hasText: 'Weekly dependency update' });
+        await row.waitFor();
+        expect(await row.innerText()).toContain('cron 0 9 * * 1');
+        expect(await row.innerText()).toContain('1 run');
+        const armed = page.locator('[data-armed]', { hasText: 'Publish the changelog' });
+        await armed.waitFor();
+        expect(await armed.innerText()).toContain('Waiting for trigger');
+        await expectNoWriteControls(page, 'list with a series');
+        await expectNoLeaks(page, 'list with a series');
+        // Its runs nest under it.
+        await row.locator('[data-expand]').click();
+        await page.locator('.run-row').first().waitFor();
+        if (shots) await page.screenshot({ path: path.join(shots, 'public-series-row.png') });
+        await row.click();
+        await page.waitForURL(`${f.url}/acme/website/tasks/${f.series.num}`);
+        const head = page.locator('.public-trigger-page');
+        await head.waitFor();
+        await expect.poll(async () => (await head.innerText())).toContain('Waiting for trigger');
+        expect(await head.innerText()).toContain('cron 0 9 * * 1');
+        await head.locator('.series-runs .run-row').first().waitFor();
+        expect(await head.locator('.series-runs .run-row').count()).toBe(1);
+        await expectNoWriteControls(page, 'series page');
+        await expectNoLeaks(page, 'series page');
+        await axe(page, 'series page');
+        if (shots) await page.screenshot({ path: path.join(shots, 'public-series-page.png') });
+        // Opened from its address too (in dark: a fresh load, so no colour is caught mid-transition).
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await page.goto(`${f.url}/acme/website/tasks/${f.series.num}`);
+        await page.locator('.public-trigger-page .series-runs .run-row').first().waitFor();
+        await axe(page, 'series page (dark)');
+        if (shots) await page.screenshot({ path: path.join(shots, 'public-series-page-dark.png') });
+        await page.emulateMedia({ colorScheme: 'light' });
+        // A run opens as the task it is.
+        await page.locator('.public-trigger-page .series-runs .run-row').first().click();
+        await page.waitForURL(`${f.url}/acme/website/tasks/${f.run.num}`);
+        await page.getByText('Updated 3 dependencies.').waitFor();
+        await expectNoWriteControls(page, 'run page');
+      });
       await step('the project wiki', async () => {
         await page.goto(`${f.url}/acme/website/wiki`);
         await page.getByText('Deploying the website').first().waitFor();
@@ -144,6 +225,9 @@ it('opens a public project read-only to anyone, and closes it at once', async ()
         await page.goto(`${f.url}/acme/website`);
         await page.getByText('Speed up the landing page').first().waitFor();
         await axe(page, 'project list (dark)');
+        await page.goto(`${f.url}/acme/website/files/site/stats`);
+        await page.getByText('weekly').first().waitFor();
+        await axe(page, 'data folder (dark)');
         await page.emulateMedia({ colorScheme: 'light' });
       });
       await step('it read only /api/public, and wrote nothing', async () => {

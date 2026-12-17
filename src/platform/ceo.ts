@@ -129,7 +129,7 @@ async function createCeoDraft(deps: CeoDeps, projectId: string, createdBy?: Prin
     // Its role is its prompt, shown and editable (wiki features/coordinator § Role prompt).
     return await api.createTask(token, { projectId, draft: true, allowAttenuation: true, title: ceoTitle(scope), prompt: coordinatorRolePrompt(scope),
       authorization: ceoAuthorization(scope, projectId), credentialGrants: CEO_CREDENTIAL_GRANTS,
-      params: { coordinator: { wakeHours: DEFAULT_COORDINATOR_WAKE_HOURS } }, ...(owner ? { createdBy: owner } : {}) });
+      params: { coordinator: { wakeHours: DEFAULT_COORDINATOR_WAKE_HOURS } } }, undefined, owner ? { createdBy: owner } : {});
   } finally {
     await tokens.revoke(token);
   }
