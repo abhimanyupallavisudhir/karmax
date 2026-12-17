@@ -561,5 +561,104 @@
       <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button></div></form>`;
   }
 
-  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm };
+  // ── Text boxes that fit their text ─────────────────────────────────────────
+  // Every multi-line box (a form's paragraph, the message box, a Status reply,
+  // settings) grows as it is written in and shrinks as text goes, up to
+  // --text-box-max (styles.css), then scrolls inside. That caps only the growth:
+  // its grip may make it as tall as the person likes, and that height is its
+  // least from then on, also for the box drawn again in its place (the same key:
+  // data-fit-key, else its live form's field, else its id) until
+  // forgetTextBoxes, for the page's life. One observer fits a box as it is drawn
+  // or shown and as its width changes; a height change that fitting did not make
+  // is its grip's. Opt out with data-fit="off".
+  const FIT_SKIP = '[data-fit="off"], [wrap="off"], .title-input';
+  const gripHeights = new Map();
+  const boxKey = (ta) => ta.dataset.fitKey
+    || (ta.name && ta.form?.matches('.live[data-form]') ? `form:${ta.form.dataset.form}/${ta.name}` : '')
+    || (ta.id ? `#${ta.id}` : '');
+  function noteGrip(ta) {
+    const height = ta.style.height;
+    if (!ta.fitWatched || !height || height === ta.fitHeight) return;
+    ta.fitHeight = height;
+    const key = boxKey(ta);
+    if (key) gripHeights.set(key, parseFloat(height) || 0); else ta.gripHeight = parseFloat(height) || 0;
+  }
+  // How tall the box grows by itself: --text-box-max, a registered length (so
+  // read in px), 'none' for no limit; else half the window, at least 8em.
+  function growthLimit(ta) {
+    const style = getComputedStyle(ta);
+    const max = style.getPropertyValue('--text-box-max').trim();
+    if (max === 'none') return Infinity;
+    if (/^[\d.]+px$/.test(max)) return parseFloat(max);
+    return Math.max(8 * (parseFloat(style.fontSize) || 16), (globalThis.innerHeight || 0) / 2);
+  }
+  function fitTextBox(ta) {
+    if (!ta?.fitWatched || !ta.isConnected) return;
+    const width = ta.offsetWidth;
+    ta.fitWidth = width;
+    if (!width) return; // hidden: fitted once it shows
+    noteGrip(ta);
+    const key = boxKey(ta);
+    const least = (key ? gripHeights.get(key) : ta.gripHeight) || 0;
+    // Measured at its natural height (its rows), so deleting text shrinks it;
+    // what scrolls around it, and its own text, stay where they were.
+    const scrolled = [];
+    for (let el = ta.parentElement; el; el = el.parentElement) if (el.scrollTop) scrolled.push([el, el.scrollTop]);
+    const inner = ta.scrollTop;
+    ta.style.height = 'auto';
+    const edges = ta.offsetHeight - ta.clientHeight;
+    ta.style.height = `${Math.max(least, Math.min(ta.scrollHeight + edges, growthLimit(ta)))}px`;
+    ta.fitHeight = ta.style.height;
+    if (ta.scrollTop !== inner) ta.scrollTop = inner;
+    for (const [el, top] of scrolled) if (el.scrollTop !== top) el.scrollTop = top;
+  }
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+    for (const { target: ta } of entries) {
+      if (!ta.isConnected) { observer.unobserve(ta); ta.fitWatched = false; }
+      else if (ta.offsetWidth !== ta.fitWidth) fitTextBox(ta);
+      else noteGrip(ta);
+    }
+  }) : null;
+  const eachBox = (node, fn) => {
+    if (node.nodeType !== 1) return;
+    if (node.tagName === 'TEXTAREA') fn(node);
+    else for (const ta of node.getElementsByTagName('textarea')) fn(ta);
+  };
+  const adopt = (ta) => {
+    if (ta.fitWatched || ta.matches(FIT_SKIP)) return;
+    ta.fitWatched = true;
+    observer.observe(ta);
+  };
+  /** Starts fitting every text box under `root` (the page), now and as boxes are drawn. */
+  function watchTextBoxes(root = globalThis.document?.body) {
+    if (!observer || typeof MutationObserver !== 'function' || !root || root.textBoxesWatched) return;
+    root.textBoxesWatched = true;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        // A box drawn over keeps the height its grip gave it, for the one drawn in its place.
+        record.removedNodes.forEach((node) => eachBox(node, noteGrip));
+        record.addedNodes.forEach((node) => eachBox(node, adopt));
+      }
+    }).observe(root, { childList: true, subtree: true });
+    eachBox(root, adopt);
+    // Typing; and coming to a box whose text code set without an input event.
+    const fit = (event) => { if (event.target.fitWatched) fitTextBox(event.target); };
+    root.addEventListener('input', fit, true);
+    root.addEventListener('focusin', fit, true);
+  }
+  /** Fits the boxes under `root` now (a box given a value without an input event). */
+  function fitTextBoxes(root) {
+    if (!root || !observer) return;
+    eachBox(root, (ta) => { adopt(ta); fitTextBox(ta); });
+  }
+  /** Records grip heights under `root` before it is drawn over (a drag the observer has not seen yet). */
+  function noteTextBoxes(root) {
+    if (root) eachBox(root, noteGrip);
+  }
+  /** Forgets the grip height kept as `key`, and those under `key/` (a form's fields): what they were for was sent. */
+  function forgetTextBoxes(key) {
+    for (const kept of gripHeights.keys()) if (kept === key || kept.startsWith(`${key}/`)) gripHeights.delete(kept);
+  }
+
+  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
 })();

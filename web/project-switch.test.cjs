@@ -80,6 +80,7 @@ global.S = {
   avatarAvailability: null,
 };
 
+global.adoptOriginParam = () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
 eval(extractFn('applyRoute'));
 eval(extractFn('applyHomeRoute'));
 eval(extractFn('applyListRoute'));

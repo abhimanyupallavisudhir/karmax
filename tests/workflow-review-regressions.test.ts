@@ -16,10 +16,15 @@ const wf = vi.hoisted(() => ({
   // Signals and updates that reach a run before it registers their handlers,
   // dispatched at registration as the SDK does.
   buffered: [] as [string, unknown[]][],
+  // The options of the proxy each activity was last called through.
+  activityOptions: new Map<string, any>(),
 }));
 vi.mock('@temporalio/workflow', async (importOriginal) => ({
   ...await importOriginal<typeof import('@temporalio/workflow')>(),
-  proxyActivities: () => new Proxy({}, { get: (_target, name: string) => wf.activities[name] ?? vi.fn(async () => undefined) }),
+  proxyActivities: (options: unknown) => new Proxy({}, { get: (_target, name: string) => {
+    const activity = wf.activities[name] ?? vi.fn(async () => undefined);
+    return (...args: unknown[]) => { wf.activityOptions.set(name, options); return activity(...args); };
+  } }),
   defineSignal: (name: string) => name,
   defineQuery: (name: string) => name,
   defineUpdate: (name: string) => name,
@@ -73,6 +78,7 @@ const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work'
 beforeEach(() => {
   wf.childSignal.mockClear(); wf.handlers.clear(); wf.wait = undefined; wf.patches = true; wf.startChild = undefined;
   wf.buffered = [];
+  wf.activityOptions = new Map();
   wf.woke = [];
   wf.absentPatches = new Set();
   wf.info = { runId: 'run', historyLength: 1, historySize: 0 };
@@ -971,6 +977,22 @@ describe('resource publication by sub-tasks', () => {
     expect(views.at(-1).error).toBeUndefined();
   });
 
+  // pramana#276 (2026-12-16): publishing a Confirm's data ran under 45 minutes;
+  // a large save was cut short there and began again, three times, then again
+  // at every Retry, for days. It now has as long as staging does.
+  it('publishes the data under staging\'s limits, with older histories as they were', async () => {
+    reviewAndConfirm();
+    wf.activities.settleResourceReview = vi.fn(async () => undefined);
+    expect((await softwareDevV1_27(child)).stage).toBe('done');
+    expect(wf.activityOptions.get('settleResourceReview')).toMatchObject({ startToCloseTimeout: '12 hours', heartbeatTimeout: '30 seconds',
+      retry: { maximumAttempts: 5 } });
+    wf.handlers.clear(); wf.activityOptions.clear();
+    wf.absentPatches = new Set(['resource-settle-as-staging-v1']);
+    reviewAndConfirm();
+    expect((await softwareDevV1_27(child)).stage).toBe('done');
+    expect(wf.activityOptions.get('settleResourceReview')).toMatchObject({ startToCloseTimeout: '45 minutes', heartbeatTimeout: '2 minutes' });
+  });
+
   // pramana#79 (2026-10-17): publishing woke the parked Hetzner world, the
   // project's IP limit was full, and the publication escalated at once to the
   // parent, showing Hetzner's raw JSON.
@@ -1006,6 +1028,77 @@ describe('resource publication by sub-tasks', () => {
       + 'with 5 servers using them. Nothing was lost; Retry publishes again.');
     // Three hours of waits, the last ones ten minutes apart.
     expect(wf.activities.settleResourceReview.mock.calls.length).toBeGreaterThan(15);
+  });
+
+  // pramana#276 (2026-12-16): each attempt ran 45 minutes before it timed out,
+  // and only the pauses between attempts counted toward the three hours: the
+  // task retried for days without asking anyone.
+  it('escalates three hours after the first failure, counting the attempts\' own time', async () => {
+    const attemptsUntilEscalated = async (absent: string[]) => {
+      wf.handlers.clear(); wf.absentPatches = new Set(absent);
+      reviewAndConfirm();
+      let now = Date.parse('2026-12-16T12:00:00Z');
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      wf.activities.settleResourceReview = vi.fn(async () => { now += 45 * 60_000; throw ipLimitFull(); });
+      let escalated: any;
+      wf.wait = () => {
+        const view = wf.handlers.get('view')!();
+        if (view.stage === 'escalated' && !escalated) { escalated = view; wf.handlers.get('cancel')!(); }
+      };
+      try { await softwareDevV1_27(child); } finally { clock.mockRestore(); }
+      expect(escalated.error).toMatch(/^Could not publish resources: Hetzner refused a new server/);
+      return wf.activities.settleResourceReview.mock.calls.length;
+    };
+    // Failures at 0:45, 1:30, 2:15, 3:00 and 3:45: three hours after the first.
+    expect(await attemptsUntilEscalated([])).toBe(5);
+    expect(await attemptsUntilEscalated(['resources-wait-for-world-wall-clock-v1'])).toBeGreaterThan(15);
+  });
+
+  // pramana#276 (2026-12-16): a person cancelled while the task published its
+  // data; the cancel was dropped (the API answered ok) and the task went on.
+  describe('a cancel while a landing step runs', () => {
+    /** Conditions are looked at while the workflow waits, as Temporal does: a publication yields once. */
+    const yieldingPublications = () => {
+      const publishing = wf.activities.publishView.getMockImplementation();
+      wf.activities.publishView.mockImplementation(async (...args: any[]) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return publishing?.(...args);
+      });
+    };
+
+    it('is kept, shown, and honoured when a failing step ends: no further attempt', async () => {
+      const views = reviewAndConfirm();
+      yieldingPublications();
+      let during: any;
+      wf.activities.settleResourceReview = vi.fn(async () => {
+        wf.handlers.get('cancel')!();
+        during = wf.handlers.get('view')!();
+        throw ipLimitFull();
+      });
+      const result = await softwareDevV1_27(child);
+      expect(during.state).toMatchObject({ lifecycleTransitionBlocked: true, cancelPending: true });
+      expect(wf.activities.settleResourceReview).toHaveBeenCalledTimes(1);
+      expect(result.stage).toBe('cancelled');
+      expect(views.at(-1).state).toMatchObject({ cancelled: true });
+      expect(views.at(-1).state.cancelPending).toBeUndefined();
+    });
+
+    it('lets a step that published the data finish the task: its cancel came too late', async () => {
+      const views = reviewAndConfirm();
+      yieldingPublications();
+      wf.activities.settleResourceReview = vi.fn(async () => { wf.handlers.get('cancel')!(); });
+      expect((await softwareDevV1_27(child)).stage).toBe('done');
+      expect(wf.activities.settleResourceReview).toHaveBeenCalledTimes(1);
+      expect(views.at(-1).state.cancelPending).toBeUndefined();
+    });
+
+    it('is dropped as before in histories recorded without it', async () => {
+      wf.absentPatches = new Set(['software-dev-cancel-after-landing-step-v1']);
+      reviewAndConfirm();
+      yieldingPublications();
+      wf.activities.settleResourceReview = vi.fn(async () => { wf.handlers.get('cancel')!(); });
+      expect((await softwareDevV1_27(child)).stage).toBe('done');
+    });
   });
 
   // pramana#3 (2026-10-09): 7,854 pages both sides had added differently; the

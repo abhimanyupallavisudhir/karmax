@@ -204,9 +204,9 @@ import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisio
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
-import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
+import { EmptyReportError, errorReporter, reportError, reportFromPerson, reportReceipt, ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
-import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
+import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
@@ -372,6 +372,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // A report's receipt: the handler shows it only to its sender (and its task's other agents) or the reports' project.
+  if (/^\/api\/error-reports\/[^/]+$/.test(p) && read) return 'none';
   // A console page's own health: its stylesheet (counted like a person's report), its cache.
   if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
@@ -3752,14 +3754,22 @@ export class Gateway {
         if (!save) return this.json(res, 400, { error: 'This form saves nothing.' });
         return this.asCaller(req, res, save.method, save.path, fillFormTemplate(save.body, formValues(verdict.form, b.values)));
       }
-      // Report an error seen in the console (wiki features/error-reports): a
-      // task's current error ({taskId}), or one in the caller's words
-      // ({message, where}). It is counted on the bug's event; `reported: false`
-      // when this installation sends reports nowhere.
+      // Report a bug of tavya's, or feedback (wiki features/error-reports): a
+      // task's current error ({taskId}), or the sender's words ({message}, or
+      // {title, description} as agents tend to write them), with an optional
+      // note; `kind: feedback` for a wish. It is counted on the bug's event,
+      // and the sender gets a receipt to look it up. 400 when there is nothing
+      // to report, 409 when this installation sends reports nowhere.
       if (p === '/api/error-reports' && method === 'POST') {
         const b = await this.body(req);
         const by = actorPrincipal(callerIdentity.actor);
         if (!this.errorReportAdmission.admit(by)) return this.json(res, 429, { error: 'too many reports; try again later' });
+        if (b.kind !== undefined && b.kind !== 'bug' && b.kind !== 'feedback')
+          return this.json(res, 400, { error: '`kind` is "bug" (the default) or "feedback".' });
+        const kind: ReportKind = b.kind === 'feedback' ? 'feedback' : 'bug';
+        const ignored = Object.keys(b).filter((key) => !REPORT_FIELDS.has(key));
+        const words = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+        const message = [words(b.title), words(b.message), words(b.description)].filter(Boolean).join('\n\n') || undefined;
         let task: { id: string; projectId: string; error?: string; stage?: string; failedAt?: number } | undefined;
         if (typeof b.taskId === 'string' && b.taskId) {
           // The caller must be able to read the task where it lives: its
@@ -3780,10 +3790,26 @@ export class Gateway {
             ...(changed.length ? { failedAt: Math.min(...changed) } : {}) };
         }
         const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
-        const reported = await reportFromPerson(store, { by, ...(task ? { task } : {}), ...(organizationId ? { organizationId } : {}),
-          ...(typeof b.message === 'string' ? { message: b.message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
-          ...(typeof b.note === 'string' ? { note: b.note } : {}) });
-        return this.json(res, 200, { reported });
+        let receipt: ReportReceipt;
+        try {
+          receipt = await reportFromPerson(store, { by, kind, ...(task ? { task } : {}), ...(organizationId ? { organizationId } : {}),
+            ...(message ? { message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
+            ...(typeof b.note === 'string' ? { note: b.note } : {}) });
+        } catch (error) {
+          if (error instanceof ReportsOffError) return this.json(res, 409, { error: error.message, code: error.code });
+          if (error instanceof EmptyReportError) return this.json(res, 400, { error: error.message });
+          throw error;
+        }
+        return this.json(res, 200, { reported: true, kind: receipt.kind, id: receipt.id, lookup: `/api/error-reports/${receipt.id}`,
+          ...(ignored.length ? { ignored } : {}) });
+      }
+      // A report's receipt: where it stands, for its sender.
+      const reportMatch = p.match(/^\/api\/error-reports\/([^/]+)$/);
+      if (reportMatch && method === 'GET') {
+        const receipt = await reportReceipt(store, reportMatch[1]!);
+        const caller = actorPrincipal(callerIdentity.actor);
+        if (!receipt || !(await this.mayReadReport(token, caller, receipt))) return this.json(res, 404, { error: `no report ${reportMatch[1]}` });
+        return this.json(res, 200, await reportStatus(store, receipt));
       }
       // A console page that ran without its own stylesheet, and what it did
       // about it (web/app.js `// ── One build`, task #1312): counted on one
@@ -8117,7 +8143,11 @@ export class Gateway {
           const sent = await api.signalFollowUp(token, signalMatch[1]!, { text: b.text, role: b.role, images: b.images, files: b.files }, receivedAt);
           return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
         }
+        // A landing step (publishing data, merging) is never stopped halfway: a cancel waits for it to end.
+        const landing = b.signal === 'cancel' && !!(await store.getTask(signalMatch[1]!))?.lastView?.state?.lifecycleTransitionBlocked;
         const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
+        if (landing) return this.json(res, 202, { ok: true, cancelPending: true,
+          note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
       }
       const stopAgentMatch = p.match(/^\/api\/tasks\/([^/]+)\/agents\/([^/]+)\/stop$/);
@@ -15865,6 +15895,21 @@ export class Gateway {
       return true;
     } };
   })();
+  /** Who may follow a report: its sender, the other agents of the task that
+   *  sent it and whoever can read that task, and those who can read the
+   *  project reports go to. */
+  private async mayReadReport(token: string, caller: string, receipt: ReportReceipt): Promise<boolean> {
+    if (caller === receipt.by) return true;
+    const sender = /^task-agent:([^:]+):/.exec(receipt.by)?.[1];
+    if (sender && caller.startsWith(`task-agent:${sender}:`)) return true;
+    const scopeOf = async (projectId: string) => ({ projectId, organizationId: (await this.deps.store.getProject(projectId))?.organizationId });
+    if (sender) {
+      const task = await this.deps.store.taskMetadata(sender);
+      if (task && (await this.authz.check(token, 'task:read', { taskId: task.id, ...await scopeOf(task.projectId) })).ok) return true;
+    }
+    return (await this.authz.check(token, 'project:read', await scopeOf(receipt.projectId))).ok;
+  }
+
   private fail(res: http.ServerResponse, e: unknown, req?: http.IncomingMessage) {
     // The client went away mid-request (a closed tab, a reload, lost signal):
     // nobody is left to answer and nothing in tavya failed, so it is no bug to
@@ -15888,6 +15933,9 @@ export class Gateway {
     }
   }
 }
+
+/** What `POST /api/error-reports` reads; anything else is named back as ignored. */
+const REPORT_FIELDS = new Set(['kind', 'message', 'title', 'description', 'where', 'note', 'taskId']);
 
 /** What `/api/vault/fill` may type into a page, per item type. */
 const BROWSER_FILL_FIELDS: Partial<Record<VaultItemType, string[]>> = {
