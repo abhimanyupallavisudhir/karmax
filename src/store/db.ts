@@ -168,7 +168,7 @@ import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from 
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
-import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
@@ -373,7 +373,7 @@ export const STORE_LOCK_ORDER = [
 // the write takes it only when it found no keyring row, so holds none of it.
 
 /** Advisory lock namespaces registering in-flight seqs per table (PostgreSQL); see migrate(). */
-const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340 } as const;
+const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340, file_activity_batches: 1802661440 } as const;
 
 /** What the retention sweep leaves of a revoked human delegation: nothing of
  * the person or what they allowed, only its task's id (`{"taskId":…}`; `{}` for
@@ -1770,6 +1770,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_subscription_billing_requests_org
         ON subscription_billing_requests(organizationId, createdAt);
     `));
+    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN). Before
+    // the seq defaults below: its batches' seq is one of them.
+    await migrateFileActivity(this.db);
     if (this.db.dialect === 'postgres') {
       await this.db.exec('CREATE INDEX IF NOT EXISTS idx_kv_key_c ON kv (k COLLATE "C")');
       // A seq (events, audit_log) is handed out at insert but becomes visible
@@ -1824,8 +1827,6 @@ export class Store {
     await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
-    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
-    await this.db.exec(FILE_ACTIVITY_TABLES);
     // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
@@ -9110,6 +9111,35 @@ export class Store {
    * `karmax_seq_watermark` reads them.) -1 while an allocation is
    * mid-registration: nothing new is visible yet. SQLite commits in seq order. */
   async eventWatermark(): Promise<number> { return this.seqWatermark('events'); }
+
+  /** The file activity log after `cursor`, in the order it was committed (wiki planned/files-drive P4-2: sync clients). */
+  async fileActivityFeed(projectId: string, cursor: FeedCursor, limit: number) {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) return { rows: [], next: cursor, more: false };
+    return activityFeed(this.db, projectId, cursor, limit, final);
+  }
+
+  /** Where a new reader of the file activity log starts: the newest committed batch (0: none yet). */
+  async fileActivityHead(): Promise<number> {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) throw new Error('The file activity log is busy: try again.');
+    return activityHead(this.db, final);
+  }
+
+  /** Whether the file activity log holds a change of `place` at or under `path` after `seq` (a sync client's folder delete). */
+  async fileActivityChangedUnder(projectId: string, place: string, path: string, seq: number): Promise<boolean> {
+    return changedUnder(this.db, projectId, place, path, seq);
+  }
+
+  /** Where a version's rows sit in the file activity log (their seq), if it logged any. */
+  async fileActivityVersionSeq(projectId: string, place: string, version: string): Promise<number | undefined> {
+    return versionSeq(this.db, projectId, place, version);
+  }
+
+  /** Which of a place's `versions` the file activity log holds. */
+  async fileActivityLogged(projectId: string, place: string, versions: readonly string[]): Promise<Set<string>> {
+    return loggedVersions(this.db, projectId, place, versions);
+  }
 
   /** The same watermark for a table whose rows are paged by `seq > cursor`. */
   private async seqWatermark(table: keyof typeof SEQ_KEYS): Promise<number> {

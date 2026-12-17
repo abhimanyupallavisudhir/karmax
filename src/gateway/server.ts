@@ -134,7 +134,7 @@ import { FilesSearch } from '../platform/files-search.js';
 import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
 import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
-import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -635,6 +635,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
   if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/read|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/sync$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -7584,7 +7585,7 @@ export class Gateway {
             const page = listingPageOf(url.searchParams);
             if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
@@ -7628,6 +7629,27 @@ export class Gateway {
         // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
         const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
         return this.json(res, 200, { automations, mayAutomate });
+      }
+      // The activity log read forward from a cursor, with the project's places: what sync clients apply (wiki planned/files-drive P4-2).
+      const filesSync = p.match(/^\/api\/projects\/([^/]+)\/files\/sync$/);
+      if (filesSync) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/projects/:id/files/sync?cursor=&limit=' });
+        const projectId = filesSync[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 5_000)) return this.json(res, 400, { error: 'limit must be a whole number from 1 to 5000' });
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await this.filesActivity().syncFeed(this.filesCaller(session, callerIdentity, req), projectId,
+            { ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}), ...(limit !== undefined ? { limit } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof SyncCursorError) return this.json(res, error.expired ? 410 : 400, { error: message, ...(error.expired ? { code: 'cursor_expired' } : {}) });
+          if (error instanceof FileNotFoundError) return this.json(res, 404, { error: 'Nothing here' });
+          // Anything else is the server's: logged here, never told (it may name what the caller can't see).
+          console.error(`files/sync ${projectId}:`, error);
+          return this.json(res, 502, { error: 'Couldn’t read the project’s changes: try again.' });
+        }
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
       const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);
@@ -15184,7 +15206,13 @@ export class Gateway {
         const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
         const versions: Record<string, string> = {};
         for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
-        return { versions };
+        // Where the version's rows sit in the log: a sync client knows which rows it reads are older than its change.
+        const seq = await store.fileActivityVersionSeq(attachment.projectId, id, revisionId);
+        return { versions, revision: revisionId, ...(seq !== undefined ? { seq } : {}) };
+      },
+      changedSince: async (id, inside, seq) => {
+        const attachment = await store.getResourceAttachment(id);
+        return !attachment || store.fileActivityChangedUnder(attachment.projectId, id, inside, seq);
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -15196,6 +15224,7 @@ export class Gateway {
         const revision = await resources.importDirectory(id, source, actor ? { actor, via } : undefined);
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId: revision.id, via: 'files' } });
+        return { revision: revision.id };
       },
       create: async (projectId, place, shape, source) => {
         const project = await store.getProject(projectId);
@@ -15645,7 +15674,7 @@ export class Gateway {
         const page = listingPageOf(url.searchParams);
         if ('error' in page) return this.json(res, 400, { error: page.error });
         res.setHeader('cache-control', 'private, no-cache');
-        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
@@ -15910,7 +15939,15 @@ export class Gateway {
     }
     if (op === 'mkdir' || op === 'delete') {
       const where = named(raw.path);
-      return where ? { op, path: where } : { error: `${op} needs a path`, status: 400 };
+      if (!where) return { error: `${op} needs a path`, status: 400 };
+      if (op === 'delete' && (raw.expect !== undefined || raw.seen !== undefined)) {
+        if (raw.expect !== undefined && (typeof raw.expect !== 'string' || !raw.expect)) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
+        // A sync client's folder delete: the cursor of the log it read to (GET …/files/sync); nothing inside logged since.
+        const seen = raw.seen === undefined ? undefined : typeof raw.seen === 'string' ? parseFeedCursor(raw.seen) : undefined;
+        if (raw.seen !== undefined && !seen) return { error: 'A delete’s seen is a cursor from …/files/sync.', status: 400 };
+        return { op, path: where, ...(raw.expect !== undefined ? { expect: raw.expect as string } : {}), ...(seen ? { seen: seen.id ? seen.seq - 1 : seen.seq } : {}) }; // mid-version: all of it counts as unseen
+      }
+      return { op, path: where };
     }
     if (op === 'copy' || op === 'move') {
       const from = named(raw.from), to = named(raw.to);

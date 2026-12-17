@@ -7935,7 +7935,7 @@ function connectWs() {
     // Out of sight, every message is applied as if seen; the reads they ask
     // for wait until someone looks (automatic), but the inbox's: a
     // notification matters most when they are elsewhere.
-    if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
+    if (ev.type === 'changed') { noteOfflineFilesChange(ev); noteFinderChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
       S.activity.unshift(ev);
@@ -30796,6 +30796,78 @@ function noteOfflineFilesChange(notice) {
   noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
+// ── Files: tavya in Finder (wiki features/project-files § Desktop sync (macOS)) ──
+// The Mac app shows a project in Finder (Locations) through its File Provider extension: files
+// download when opened, and Finder's own Keep Downloaded keeps them here. Each project signs in with
+// its own Files-only token (366 days, renewed a month before it ends), minted here and handed to the
+// app's keychain; Remove from Finder and sign-out revoke it. The choice lives in the view picker.
+const FINDER_TIP = 'See this project’s files in Finder. They download when you open them.';
+function finderSync() { return nativePlugin('TavyaFinder'); }
+async function finderStatus(fresh = false) {
+  const plugin = finderSync();
+  if (!plugin) return null;
+  if (!fresh && finderStatus.cached && Date.now() - finderStatus.cached.at < 30_000) return finderStatus.cached.value;
+  const value = await plugin.status().catch(() => null);
+  finderStatus.cached = { at: Date.now(), value };
+  if (value?.available) void renewFinderTokens(value.domains);
+  return value;
+}
+// A token made for one project's Files only, for this Mac's Finder.
+async function finderToken(pid) {
+  const project = projectById(pid);
+  return api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Finder · ${project?.name || pid}`, expiresInDays: 366, files: true, projectIds: [pid] }) });
+}
+async function addToFinder(pid) {
+  const plugin = finderSync();
+  if (!plugin) return;
+  try {
+    const minted = await finderToken(pid);
+    await plugin.add({ projectId: pid, name: projectById(pid)?.name || pid, token: minted.token, expiresAt: minted.expiresAt });
+    finderStatus.cached = null;
+    toast('In Finder', false, { label: 'Show', fn: () => showInFinder(pid) });
+  } catch (error) { toast(error.message || String(error), true); }
+}
+async function showInFinder(pid) {
+  try { await finderSync()?.show({ projectId: pid }); } catch (error) { toast(plainError(error.message || String(error)), true); }
+}
+async function removeFromFinder(pid) {
+  try {
+    const done = await finderSync()?.remove({ projectId: pid });
+    finderStatus.cached = null;
+    // Edits not yet in tavya were moved to a folder on this Mac, never deleted.
+    if (done?.kept) toast('Removed from Finder · edits kept on this Mac', false, { label: 'Show', fn: () => finderSync()?.reveal({ path: done.kept }).catch(() => {}) });
+    else toast('Removed from Finder');
+  } catch (error) { toast(error.message || String(error), true); }
+}
+// A month before a project's token ends, a new one replaces it (the app revokes the old).
+async function renewFinderTokens(domains) {
+  if (renewFinderTokens.running) return;
+  renewFinderTokens.running = true;
+  try {
+    for (const domain of domains || []) {
+      if (!domain.expiresAt || domain.expiresAt - Date.now() > 30 * 86_400_000 || !projectById(domain.projectId)) continue;
+      const minted = await finderToken(domain.projectId).catch(() => null);
+      if (minted) await finderSync()?.add({ projectId: domain.projectId, name: domain.name, token: minted.token, expiresAt: minted.expiresAt }).catch(() => {});
+    }
+  } finally { renewFinderTokens.running = false; }
+}
+// Files changed in a project shown in Finder: it reads tavya's log now (the app also asks every minute).
+function noteFinderChange(notice) {
+  if (notice.area !== 'files' || !finderSync() || !notice.projectId) return;
+  const shown = finderStatus.cached?.value?.domains || [];
+  if (shown.some((domain) => domain.projectId === notice.projectId)) void finderSync().signal({ projectId: notice.projectId }).catch(() => {});
+}
+// The view picker's entries for this project: Add to Finder, or Show in Finder and Remove from Finder.
+async function finderViewOptions(pid) {
+  const status = await finderStatus();
+  if (!status?.available) return [];
+  const added = status.domains.some((domain) => domain.projectId === pid);
+  return added
+    ? [{ group: 'This device', value: 'finder:show', search: 'finder mac show open sync', html: `<span title="${esc(FINDER_TIP)}">Show in Finder</span>` },
+      { group: 'This device', value: 'finder:remove', search: 'finder mac remove stop sync', html: `<span title="Takes it out of Finder. Edits not yet in tavya stay on this Mac.">Remove from Finder</span>` }]
+    : [{ group: 'This device', value: 'finder:add', search: 'finder mac add sync drive desktop', html: `<span title="${esc(FINDER_TIP)}">Add to Finder</span>` }];
+}
+
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OFFLINE_REASONS = { limit: 'over this device’s limit', offline: 'offline', failed: 'couldn’t download' };
 const KEEP_TIP = 'Always keep a copy here, kept up to date. Files you open are kept until space is needed.';
@@ -31918,6 +31990,10 @@ async function openFilesViewPicker(pid) {
   // The Offline view starts at what the device keeps; other views keep the place.
   const pick = (value) => {
     close();
+    // tavya in Finder: actions, not views.
+    if (value === 'finder:add') return void addToFinder(pid);
+    if (value === 'finder:show') return void showInFinder(pid);
+    if (value === 'finder:remove') return void removeFromFinder(pid);
     // Camera backup is a setting of this device, not a view: its dialog opens over the page.
     if (value === 'camera') return openCameraBackup();
     go(filesRoute(pid, value === 'offline' || value === 'trash' || filesShownView() === 'trash' ? '' : S.filesPath, value));
@@ -31971,6 +32047,8 @@ async function openFilesViewPicker(pid) {
     // What this device keeps (the apps).
     if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'kept keep on this device offline recently opened cache', html: 'Kept on this device',
       note: [`${offlineFiles().pins().length} kept`, offlineFiles().cached().length && `${offlineFiles().cached().length} recent`].filter(Boolean).join(' · ') });
+    options.push(...await finderViewOptions(pid));
+    if (!menu.isConnected) return;
     // Camera backup (the phone apps): its status line as the note.
     if (cameraBackup()) cameraBackupState().then(paintCameraBackup);
     if (cameraBackup()) options.push({ group: 'This device', value: 'camera', search: 'camera backup photos videos upload phone', html: `${ICON.camera} Camera backup`,

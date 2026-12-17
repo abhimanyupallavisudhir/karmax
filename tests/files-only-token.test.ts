@@ -77,4 +77,28 @@ describe('a Files-only personal token, end to end', () => {
     expect(await f.raw(token, f.shared.id, 'a.txt')).toBe('a\n');
     expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'b.txt', text: 'b\n', expect: null }])).status).toBe(403);
   });
+
+  it('the Finder token (the console\'s request for one project, web/app.js `// ── Files: tavya in Finder`) syncs that project\'s Files only', { timeout: 60_000 }, async () => {
+    const f = await peopleFilesFixture(cleanups);
+    const other = await f.store.createProject('Elsewhere', {}, f.organization.id, { creator: f.people.grace.id });
+    expect((await f.change('grace', other.id, [{ op: 'write', path: 'secret.txt', text: 'other\n', expect: null }])).status).toBe(200);
+    // Exactly what the console sends when a person adds a project to Finder.
+    const made = await f.call('grace', 'POST', '/api/user/tokens', { name: `Finder · ${f.shared.name}`, expiresInDays: 366, files: true, projectIds: [f.shared.id] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect(made.body.scope).toBe(`project:${f.shared.id} files`);
+    const token = { bearer: made.body.token as string };
+    // What the sync engine reads and writes: its project's Files and the log.
+    expect((await f.call(token, 'GET', `/api/projects/${f.shared.id}/files/sync`)).status).toBe(200);
+    expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'mac.txt', text: 'from the Mac\n', expect: null }])).status).toBe(200);
+    expect(await f.raw(token, f.shared.id, 'mac.txt')).toBe('from the Mac\n');
+    // Not another project's Files, though its person may read them.
+    expect((await f.list(token, other.id)).status).not.toBe(200);
+    expect((await f.call(token, 'GET', `/api/projects/${other.id}/files/sync`)).status).not.toBe(200);
+    // Nothing outside Files: no task, no settings, no secrets, no other token.
+    for (const [method, route, body] of [['POST', '/api/tasks', { title: 'From a stolen token', projectId: f.shared.id }], ['GET', '/api/tasks'],
+      ['GET', `/api/projects/${f.shared.id}`], ['PATCH', `/api/projects/${f.shared.id}`, { name: 'Renamed' }], ['GET', `/api/projects/${f.shared.id}/secrets`],
+      ['GET', `/api/projects/${f.shared.id}/resources`], ['GET', '/api/user/app-grants'], ['POST', '/api/user/tokens', { name: 'wider', expiresInDays: 30 }],
+      ['GET', `/api/organizations/${f.organization.id}/members`]] as Array<[string, string, unknown?]>)
+      expect([method, route, (await f.call(token, method, route, body)).status]).toEqual([method, route, 401]);
+  });
 });
