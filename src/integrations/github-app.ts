@@ -2431,7 +2431,7 @@ function repositoryCreationFailure(connection: GitConnection, name: string, erro
   if (/GitHub API 422/.test(text) && /already exists/i.test(text))
     return new GitHubRepositoryCreationError(`${login}/${name} already exists on GitHub. Choose another name, or add the existing repository.`, 409);
   if (/GitHub API 40[34]/.test(text) && connection.accountType === 'Organization')
-    return new GitHubRepositoryCreationError(`${BRAND}'s GitHub app can't create repositories in ${login} yet. An owner of ${login} needs to approve its permissions on GitHub (Organization settings → Resources → GitHub shows the update).`, 403);
+    return new GitHubRepositoryCreationError(`${BRAND}'s GitHub app can't create repositories in ${login} yet. An owner of ${login} needs to approve its permissions on GitHub (Organization settings → Infrastructure → GitHub shows the update).`, 403);
   if (/GitHub API 40[34]/.test(text))
     return new GitHubRepositoryCreationError(`GitHub didn't let ${BRAND} create ${login}/${name}. Reconnect GitHub on your profile and try again.`, 403);
   return error instanceof Error ? error : new Error(text);

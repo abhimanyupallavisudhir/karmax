@@ -57,7 +57,7 @@ Blind use keeps secrets out of tool results and transcripts. It does not stop an
 
 ## What is recorded
 
-Each use of a vault item, each reveal, each card fill and each break-glass read is written to tavya's audit log with its task, and kept for 365 days. You see your tasks' requests, spends and who decided them on the tasks themselves, and how often each item was used in **Passwords & payments**. The audit log itself is readable only by the installation's operator today.
+Each use of a vault item, each reveal, each card fill and each break-glass read is written to tavya's audit log with its task, and kept for 365 days. You see your tasks' requests, spends and who decided them on the tasks themselves, and how often each item was used in **Vault & payments**. The audit log itself is readable only by the installation's operator today.
 
 ## The trust boundary
 

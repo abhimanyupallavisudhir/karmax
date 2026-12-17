@@ -68,6 +68,10 @@ it('signs in with the device flow, refreshes, makes a scoped token, and signs ou
   // org/project resolves even though a project-limited token cannot list organizations.
   const listed = await tavya(['task', 'list', '--project', 'acme/site', '--json'], { token: created.token });
   expect(listed.code, listed.stderr).toBe(0);
+  // `--role` is the same flag in the console's word (CC-3); `--level` stays.
+  const byRole = JSON.parse((await tavya(['token', 'create', '--name', 'ci-role', '--role', 'viewer', '--project', f.site.id, '--expires', '7', '--json'])).stdout);
+  expect(JSON.parse((await tavya(['api', 'GET', '/api/projects'], { token: byRole.token })).stdout).map((project: { name: string }) => project.name)).toEqual(['Site']);
+  expect((await tavya(['token', 'revoke', byRole.id])).code).toBe(0);
   const grants = await tavya(['token', 'list', '--json']);
   expect(JSON.parse(grants.stdout).map((grant: { name: string }) => grant.name)).toEqual(expect.arrayContaining(['ci', 'test laptop']));
   expect((await tavya(['token', 'revoke', created.id])).code).toBe(0);

@@ -598,7 +598,7 @@ a { color: var(--accent); text-decoration: none; }
 .rail .rail-edit-input[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger-weak); }
 .rail .rail-edit-confirm { color: var(--accent); }
 .rail .rail-edit-error { flex-basis: 100%; padding: 2px 0 1px; color: var(--danger); font-size: var(--fs-10); line-height: 1.25; }
-.rail .proj .count {
+.rail .proj .count, .rail-row .count {
   flex: none; margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
   display: grid; place-items: center; background: var(--attention); color: var(--attention-ink);
   font-size: var(--fs-10); font-weight: 700; font-variant-numeric: tabular-nums;
@@ -2333,6 +2333,8 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .approval-request-actions .connection-account { max-width: 240px; padding: 4px 8px; font-size: var(--fs-13); border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); }
 .approval-request-help { margin-top: 7px; color: var(--ink-2); font-size: var(--fs-12); }
 .approval-request-warn { margin-top: 7px; color: var(--danger); font-size: var(--fs-12); }
+/* Who decides it (CC-2): one muted line at the card's foot; why is its ⓘ. */
+.request-decider { margin-top: 6px; color: var(--ink-3); font-size: var(--fs-12); }
 .approval-request-warn.caution { color: var(--ink-2); }
 .approval-empty { padding: 24px 14px; border: 1px dashed var(--line); border-radius: var(--r); color: var(--ink-3); text-align: center; }
 .approval-history { margin-top: 14px; }
@@ -2529,6 +2531,10 @@ body:has(#tf-page, .ck-compose) .hosted-onboarding { display: none; }
 .ins-flow-foot { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); font-size: var(--fs-12); color: var(--ink-2); }
 .ins-flow-foot span { display: inline-flex; align-items: center; gap: 6px; }
 .ins-flow-foot .warn { color: var(--danger); }
+.ins-raw-stages { margin-top: 10px; font-size: var(--fs-12); color: var(--ink-2); }
+.ins-raw-stages summary { cursor: pointer; color: var(--ink-3); width: max-content; }
+.ins-raw-stages table { margin-top: 6px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.ins-raw-stages th, .ins-raw-stages td { padding: 2px 14px 2px 0; text-align: left; font-weight: 400; }
 .ins-flow-foot .muted { color: var(--ink-3); }
 .ins-key { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .ins-key.w { background: var(--accent); }

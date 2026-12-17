@@ -235,7 +235,7 @@ describe('making a permanent co-ordinator', () => {
     const draft = await f.api.createTask(f.owner, { projectId: f.project.id, draft: true, params: { coordinator: { wakeHours: 24 } } });
     expect(draft.params.prompt).toBe(role);
     expect(draft.params[ROLE_PROMPT_PARAM]).toEqual(rolePromptMarkerFor(role));
-    expect(draft.title).toBe('Permanent co-ordinator');
+    expect(draft.title).toBe('CEO');
     // Started at once: its first message is the role.
     await f.api.createTask(f.owner, { projectId: f.project.id, params: { coordinator: true } });
     expect(f.started[0].prompt).toBe(role);

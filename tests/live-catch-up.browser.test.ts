@@ -97,7 +97,11 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
 
   // Every request the tab makes, and a wait until it has made none for a while.
   const calls: string[] = [];
-  A.page.on('request', (req) => { const url = new URL(req.url()); if (url.pathname.startsWith('/api/')) calls.push(`${req.method()} ${url.pathname}`); });
+  A.page.on('request', (req) => {
+    const url = new URL(req.url());
+    // The For me count (bell, tab title) is a count-only search: name it apart from a list's.
+    if (url.pathname.startsWith('/api/')) calls.push(`${req.method()} ${url.pathname}${url.searchParams.get('countBy') ? ' (count)' : ''}`);
+  });
   const quiet = async (page: Page, list: string[]) => {
     let seen = -1;
     while (seen !== list.length) { seen = list.length; await page.waitForTimeout(2_500); }
@@ -141,10 +145,10 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
     await expect.poll(async () => (await view()).waitingFor?.kind, within).toBe('human');
     return made;
   });
-  // A hidden tab reads only its inbox: nothing else until it is looked at.
+  // A hidden tab reads only its inbox and the For me count its title shows: nothing else until it is looked at.
   await quiet(A.page, calls);
   const hiddenCalls = calls.splice(0);
-  expect(hiddenCalls.filter((call) => !call.startsWith('GET /api/inbox'))).toEqual([]);
+  expect(hiddenCalls.filter((call) => !call.startsWith('GET /api/inbox') && call !== 'GET /api/search (count)')).toEqual([]);
 
   const [shown, freshShown] = await step('shown again, it shows what a fresh tab shows', async () => {
     await A.page.evaluate("window.pageHidden = false; document.dispatchEvent(new Event('visibilitychange'))");

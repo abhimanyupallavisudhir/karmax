@@ -221,7 +221,7 @@ export const LEGACY_CEO_PROJECT_NAME = 'Co-ordinator';
 /** Project names (as slugs) only the CEO project may have. */
 export const RESERVED_PROJECT_SLUGS: readonly string[] = ['ceo', 'co-ordinator', 'coordinator'];
 export const ceoTitle = (scope: CeoScope): string =>
-  scope === 'organization' ? 'CEO (Organization Co-ordinator)' : 'CEO (Project Co-ordinator)';
+  scope === 'organization' ? 'CEO' : 'Project CEO';
 /** The project's CEO task, in the key-value store. */
 export const CEO_KEY = (projectId: string): string => `ceo:project:${projectId}`;
 

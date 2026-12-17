@@ -166,7 +166,7 @@ describe('an agent creating a task', () => {
     const held = await f.api.createTask(await f.agent(), { projectId: f.project.id, workflow: 'just-do', prompt: 'deploy',
       authorization: f.maintainer, credentialGrants: [f.cap], holdForAuthorization: true });
     const list = async () => (await f.api.listAuthorizationRequests(await f.human('owner'), { organizationId: f.organization.id, taskId: held.id }))[0]!;
-    const words = `Let #${parent.num}'s agent start #${held.num} as Maintainer in Site with a vault credential?`;
+    const words = `Let #${parent.num}'s agent start #${held.num} as Maintainer in Site with a vault item?`;
     const request = await list();
     expect(request).toMatchObject({ askedBy: `task-agent:${f.parent.id}:do`,
       ask: { question: words, asker: { taskId: f.parent.id, label: `#${parent.num}` } } });

@@ -92,7 +92,7 @@ describe('autonomous project', () => {
     // The co-ordinator: the project's CEO, which it had none of (#1520), installed as the caller's
     // draft (they describe the goal, then run it): a permanent co-ordinator holding the same authority, and that budget.
     const coordinator = (await f.store.getTask(autonomy.coordinatorTaskId))!;
-    expect(coordinator.title).toBe('CEO (Project Co-ordinator)');
+    expect(coordinator.title).toBe('Project CEO');
     expect((await projectCeo(f.store, f.project.id))!.id).toBe(coordinator.id);
     expect(coordinator.params).toMatchObject({ draft: true, coordinator: { wakeHours: 24 }, multiPr: true,
       paymentPolicy: { budget: 5000, currency: 'usd' } });

@@ -202,7 +202,7 @@ describe('retiring a permanent co-ordinator', () => {
     expect((await f.call('ana', 'POST', `/api/tasks/${ceo.id}/stage`, { target: 'cancelled' })).status).toBe(200);
     const next = (await projectCeo(f.store, project.id))!;
     expect(next.id).not.toBe(ceo.id);
-    expect(next).toMatchObject({ title: 'CEO (Organization Co-ordinator)', params: { draft: true, coordinator: { wakeHours: 24 } },
+    expect(next).toMatchObject({ title: 'CEO', params: { draft: true, coordinator: { wakeHours: 24 } },
       createdBy: { kind: 'user', userId: 'ana' } });
     await f.store.saveView(ceo.id, { ...(ceo.lastView as TaskView), stage: 'cancelled', status: 'cancelled',
       waitingFor: undefined, actions: [], state: { cancelled: true, cancelledFrom: 'do' } });

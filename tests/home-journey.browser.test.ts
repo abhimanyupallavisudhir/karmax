@@ -67,7 +67,7 @@ it('lands on the organization home, For me across projects, Active one click awa
       { timeout: 60_000 }).toBe('timer'));
 
     // Every CEO leads For me, as if it always waited (wiki features/coordinator § CEOs); the rest are what came to wait.
-    const ceoRow = "(el) => el.querySelector('.task-title')?.textContent.trim().startsWith('CEO (')";
+    const ceoRow = "(el) => ['CEO', 'Project CEO'].includes(el.querySelector('.task-title')?.textContent.trim())";
     const rows = async () => await page.evaluate<string[]>(
       `[...document.querySelectorAll('#main .task-row:not(.store-row)')].filter((el) => !(${ceoRow})(el)).map((el) => el.dataset.id || el.dataset.draft).sort()`);
     const leadingCeos = async () => await page.evaluate<boolean[]>(
@@ -85,7 +85,7 @@ it('lands on the organization home, For me across projects, Active one click awa
     expect(ceos.slice(0, ceos.filter(Boolean).length).every(Boolean)).toBe(true);
     expect(await page.locator('#main .task-row[data-draft]').count()).toBe(1 + ceos.filter(Boolean).length);
     expect(await page.locator('.store-recs .store-row[data-store-task="project-wiki"]').count()).toBe(1);
-    expect(await page.locator(`[data-id="${review.id}"] .status.attention`).innerText()).toBe('Needs review');
+    expect(await page.locator(`[data-id="${review.id}"] .status.attention`).innerText()).toBe('Needs you: review');
     expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('website');
     // The search panel stands clear of the list: no tighter above the first row than rows are to each other.
     const gaps = await page.evaluate<{ panel: number; rows: number }>(`(() => {
