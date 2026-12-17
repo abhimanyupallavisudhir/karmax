@@ -11,7 +11,7 @@ import { FileNotFoundError, type ProjectFiles } from '../world/project-files.js'
  * a new link is Latest by default. The owner asked that their own existing
  * links share the current version too, so after `migrateFileShares` has moved
  * every key/value link into `file_links` as a snapshot (same id, same URL),
- * this turns each of the owner's (`convertsToLatest`: his own, and his tasks'
+ * this turns each of the owner's (`convertsToLatest`: their own, and their tasks'
  * agents') into a Latest link in place — when its path is still there as the
  * same kind of thing (a file, a folder). A path gone since (deleted, or moved:
  * the activity log that could follow it starts on release day) stays a
@@ -48,8 +48,8 @@ export interface LinkCreator {
  * Latest — one the owner made, or one an agent made in a task that acts for
  * the owner (its creator, followed back through the tasks and authorized
  * agents that created it to a person: `@creator`'s walk, `taskPerson`). So the
- * agents of tasks he created count, and so do those of tasks his agents created,
- * the CEO's own among them; a task in his organizations that acts for someone
+ * agents of tasks the owner created count, and so do those of tasks their agents created,
+ * the CEO's own among them; a task in the owner's organizations that acts for someone
  * else does not (the CEO, 2026-12-17).
  */
 export function convertsToLatest(creator: LinkCreator): boolean {
@@ -163,7 +163,7 @@ export async function convertOwnerLinksToLatest(deps: {
     await store.appendAudit({ principalId: 'system:migration', action: 'files.share.convert-latest', scopeKey: `project:${link.projectId}`,
       detail: { path: link.path, ...(creator.kind === 'agent' ? { via: 'agent', task: creatorTask(createdBy) } : {}) } });
   }
-  log(`file links: the owner's links to Latest — converted ${counts.converted} of his and ${counts.convertedViaAgents} of his tasks' agents; `
+  log(`file links: the owner's links to Latest — converted ${counts.converted} of their own and ${counts.convertedViaAgents} of their tasks' agents; `
     + `kept as snapshots: path gone ${counts.missing}, a Latest link there ${counts.latestThere}, task not found ${counts.unresolved}, unreadable ${counts.unreadable}; `
     + `other people's, left as snapshots ${counts.others}`);
   if (!counts.unreadable) await store.kvSet(LINKS_TO_LATEST_MARKER, JSON.stringify({ at: now(), ...counts }));
@@ -176,7 +176,7 @@ export { revertLinksToLatest as revertOwnerLinksToLatest } from '../store/file-s
 export interface LinksToLatestReport {
   /** The live snapshot links read: key/value records (a release before `file_links`) and rows of `file_links`. */
   read: { keyValue: number; table: number };
-  /** The owner's links: made by him (`user`) or by agents of tasks acting for him (`viaAgents`). */
+  /** The owner's links: made by the owner (`user`) or by agents of tasks acting for them (`viaAgents`). */
   owner: Record<'user' | 'viaAgents', { wouldConvert: number; missing: number; latestThere: number; unreadable: number; unchecked: number }>;
   /** Agents' links whose task cannot be resolved to a person: they stay snapshots. */
   unresolvedAgentLinks: { total: number; byOrganization: Record<string, number> };

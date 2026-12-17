@@ -3,7 +3,7 @@
  * Latest (src/platform/file-links-latest.ts; wiki features/project-files
  * § Sharing) would do on this installation now, by the same rule and the same
  * path check — in numbers and organization ids only: the owner's links that
- * would convert (his own, and his tasks' agents'), those kept as snapshots
+ * would convert (their own, and their tasks' agents'), those kept as snapshots
  * because their file or folder is gone, agents' links whose task cannot be
  * resolved, and everyone else's by organization and creator kind.
  *

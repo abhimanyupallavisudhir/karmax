@@ -12,7 +12,7 @@ import type { ProjectFiles } from '../src/world/project-files.js';
  * § Sharing, "The owner's links"; planned/files-drive D11): the key/value
  * snapshot links tavya.io holds today are moved into `file_links` by
  * `migrateFileShares`, then `convertOwnerLinksToLatest` turns the owner's —
- * his own, and those of agents whose task acts for him (`@creator`'s walk) —
+ * their own, and those of agents whose task acts for them (`@creator`'s walk) —
  * into Latest links in place, keeping each id (its URL), when the path is still
  * there as the same kind of thing. Everyone else's stay snapshots, and so does
  * an agent's whose task cannot be resolved, a link whose path is gone, and one
@@ -67,13 +67,13 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
       await f.store.kvSet(`file-share-index:${f.project.id}:${path}`, id);
       return { id, pins: pins as FileLinkPins };
     };
-    // Tasks: one the owner made; one his task's agent made (acting for him through it); his authorized agent (the CEO, a task he made) and a
+    // Tasks: one the owner made; one their task's agent made (acting for them through it); their authorized agent (the CEO, a task they made) and a
     // task it made; one Bob made, in the same project (acting for Bob). An agent link of a task that is gone resolves to nobody.
     for (const [id, role] of [[OWNER_ID, 'owner'], ['bob', 'member']] as const) await f.store.setOrganizationMembership(f.project.organizationId!, id, role);
     const task = async (title: string, createdBy: any) => (await f.store.createTask({ projectId: f.project.id, title, workflow: 'just-do', workflowVersion: '1',
       params: { prompt: title }, createdBy })).id;
-    const his = await task('his', { kind: 'user', userId: OWNER_ID });
-    const sub = await task('sub-task of his', { kind: 'task-agent', taskId: his, role: 'do' });
+    const own = await task('own', { kind: 'user', userId: OWNER_ID });
+    const sub = await task('sub-task of own', { kind: 'task-agent', taskId: own, role: 'do' });
     const ceo = await task('CEO', { kind: 'user', userId: OWNER_ID });
     const ceos = await task('made by the CEO', { kind: 'avatar', avatarId: ceo });
     const bobs = await task('bob\'s', { kind: 'user', userId: 'bob' });
@@ -86,7 +86,7 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
     return { ...f, url, files, call, change, shared, legacy, logs, convert, audits, rows, agents };
   }
 
-  it('turns the owner\'s links — his own and his tasks\' agents\' — into Latest in place, so each URL serves what is there now; runs once', async () => {
+  it('turns the owner\'s links — their own and their tasks\' agents\' — into Latest in place, so each URL serves what is there now; runs once', async () => {
     const f = await fixture();
     const guide = await f.legacy('site/docs/guide.md', LATEST_LINKS_OWNER);
     const docs = await f.legacy('site/docs', f.agents.sub);
@@ -122,7 +122,7 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
     expect([...f.logs].sort()).toEqual([
       'file links: the link to ' + f.project.id + ':site/logo.bin stays a snapshot: its task (task_gone) acts for nobody that can be found',
       'file links: the owner\'s link to ' + f.project.id + ':site/notes/gone.md stays a snapshot: no file is there now',
-      'file links: the owner\'s links to Latest — converted 1 of his and 3 of his tasks\' agents; kept as snapshots: path gone 1, a Latest link there 0, task not found 1, unreadable 0; other people\'s, left as snapshots 3',
+      'file links: the owner\'s links to Latest — converted 1 of their own and 3 of their tasks\' agents; kept as snapshots: path gone 1, a Latest link there 0, task not found 1, unreadable 0; other people\'s, left as snapshots 3',
     ].sort());
     for (const link of [guide, docs, pages, app]) expect(await fileLinkById(f.store.db, link.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
     expect((await fileLinkById(f.store.db, guide.id))!.pins).toBeUndefined();
