@@ -62,7 +62,7 @@ async function main() {
     const home = path.join(scratch, 'home'), folders = fs.mkdtempSync(path.join(os.homedir(), 'tavya-bench-'));
     const env = { ...process.env, TAVYA_FILES_HOME: home, TAVYA_FILES_FOLDERS: folders };
     const helper = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
-      const child = execFile(exe, args, { env, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const child = execFile(exe, args, { env, maxBuffer: 64 * 1024 * 1024, timeout: 300_000 }, (error, stdout, stderr) => {
         try { resolve(JSON.parse(String(stdout).trim().split('\n').pop()!)); } catch { reject(new Error(`${error?.message}\n${stdout}\n${stderr}`)); }
       });
       child.stdin!.end(input);

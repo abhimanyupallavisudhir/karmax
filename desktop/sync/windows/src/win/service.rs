@@ -65,9 +65,17 @@ fn running() -> bool {
     }
 }
 
-/// Starts the provider in the background if it isn't running.
+/// Starts the provider in the background if it isn't running. Our own standard handles are made non-inheritable
+/// first: Windows hands a child every inheritable handle, so the provider would otherwise hold the pipe whoever ran
+/// this command reads (the app, a test), which would then never see its output end.
 pub fn ensure_running() {
     if running() { return; }
+    unsafe {
+        use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if let Ok(handle) = GetStdHandle(which) { let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)); }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
