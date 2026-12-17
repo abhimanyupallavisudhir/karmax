@@ -251,6 +251,10 @@ html[data-skin="classic"][data-theme="dark"] {
 }
 
 * { box-sizing: border-box; }
+/* How tall a text box grows with its text before it scrolls inside; its grip
+   may make it taller (watchTextBoxes in markdown.js). */
+@property --text-box-max { syntax: '<length> | none'; inherits: true; initial-value: none; }
+textarea { --text-box-max: max(8em, 50vh); }
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -1542,7 +1546,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
-.status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; max-height: none; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow: hidden; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
+.status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
 .status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
 .status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
@@ -1854,7 +1858,7 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-pane:has(> .ck-thread) { background: var(--surface); } /* under the thread, a phone's Status bar */
 .ck-compose .followup-box { width: 100%; margin-top: 0; }
 .ck-compose .prompt-field > .wiki-ref-editor { display: flex; flex-direction: column; min-height: 38px; }
-.ck-compose .followup-input { font-size: 16px; line-height: 1.5; max-height: none; overflow: hidden; }
+.ck-compose .followup-input { font-size: 16px; line-height: 1.5; max-height: none; overflow: hidden; --text-box-max: none; }
 .ck-end > .tp-foot { border-top: 0; padding: 12px 0 0; background: none; }
 .ck-end > .tp-foot > .tp-foot-inner { max-width: none; padding: 0; }
 /* Read back up the thread, two buttons float at its bottom (wireConversationEnd):
