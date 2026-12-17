@@ -34,6 +34,8 @@
     try { await window.MathJax.typesetPromise([...thread.querySelectorAll('.md-math')]); }
     catch { /* Keep readable TeX if typesetting is unavailable. */ }
   };
+  // Its forms' paragraphs show their whole text, as the console's do.
+  KarmaxMarkdown.watchTextBoxes();
   toggle.hidden = false;
   toggle.addEventListener('click', () => {
     math = !math;

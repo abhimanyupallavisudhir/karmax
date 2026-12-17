@@ -102,7 +102,8 @@ describe('the top level over the API', () => {
     expect(made).toMatchObject([{ name: 'Files', target: { kind: 'path', path: '.' }, access: 'write', onDemand: true }]);
     // New file, new folder, upload, rename, delete: at the top level and in a folder.
     expect((await f.change(f.maintainer, [{ op: 'write', path: 'Photos/beach.txt', text: 'sand\n', expect: null }])).status).toBe(200);
-    expect((await f.change(f.maintainer, [{ op: 'write', path: 'todo.md', text: '- one\n', expect: null }])).body).toEqual({ commits: [], data: [{ name: 'Files' }] });
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'todo.md', text: '- one\n', expect: null }])).body)
+      .toEqual({ commits: [], data: [{ name: 'Files' }], versions: { 'todo.md': expect.any(String) } }); // the version written, for sync clients
     expect((await f.change(f.maintainer, [{ op: 'move', from: 'todo.md', to: 'done.md' }])).status).toBe(200);
     expect((await f.change(f.maintainer, [{ op: 'move', from: 'Photos/beach.txt', to: 'Photos/sea.txt' }])).status).toBe(200);
     expect((await f.change(f.maintainer, [{ op: 'delete', path: 'report.pdf' }])).status).toBe(200);

@@ -41,6 +41,10 @@ export interface CopyStamp { revisionId: string; digest: string }
 
 export function stampKey(taskId: string, leaseId: string): string { return `resource-stamp:${taskId}:${leaseId}`; }
 
+/** Where a lease's on-demand parts' stamps are kept, part by part, each with
+ * the snapshot it showed (resource-on-demand.ts PartStamps). */
+export function partStampKey(taskId: string, leaseId: string): string { return `resource-part-stamps:${taskId}:${leaseId}`; }
+
 /** One entry of a folder's listing: type, mode, owner, group, size,
  * modification and status-change times, link target, path. */
 const ENTRY = '%y %m %U %G %s %T@ %C@ %l %P\\0';

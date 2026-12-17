@@ -13,7 +13,7 @@
 // its files and the folders leading to them cannot be written, and a save
 // keeps the part as it was, so the files not fetched cannot be lost. Getting
 // the whole part makes it writable.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -97,6 +97,27 @@ function writeRecorded(resource, entries) {
   const file = path.join(resource.dir, 'fetched.json');
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify([...new Set(entries)].sort()));
+  fs.renameSync(temporary, file);
+}
+
+/** A folder's stamp: what resource-stamp.ts's stampCopy takes of it, so a
+ * save tells a part fetched and only read from its snapshot without a
+ * restic run (keep the two the same; tests/resource-on-demand.test.ts). */
+function stampOf(dir) {
+  const ran = spawnSync('bash', ['-c', `set -o pipefail; cd -- "$1" && find . -printf '%y %m %U %G %s %T@ %C@ %l %P\\0' | LC_ALL=C sort -z | sha256sum`,
+    'stamp', dir], { encoding: 'utf8' });
+  return ran.status === 0 ? /^([0-9a-f]{64})\b/.exec(ran.stdout.trim())?.[1] : undefined;
+}
+
+/** Record that part `name` is its snapshot as of now (none: forget it). */
+function setStamp(resource, name, snapshot) {
+  const file = path.join(resource.dir, 'stamps.json');
+  let stamps = {};
+  try { stamps = JSON.parse(fs.readFileSync(file, 'utf8')) ?? {}; } catch { /* none yet */ }
+  const digest = snapshot && stampOf(path.join(resource.path, name));
+  if (digest) stamps[name] = { snapshot, digest }; else delete stamps[name];
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(stamps));
   fs.renameSync(temporary, file);
 }
 
@@ -373,6 +394,8 @@ async function getWhole(resource, name) {
     }
   }
   setWhole(resource, name, true);
+  // A folder fetched whole is its snapshot (what was here of it in part may not be).
+  if (resource.access === 'write' && name !== ROOT_PART) setStamp(resource, name, some.length ? undefined : resource.parts[name].snapshot);
   console.log(`${label(resource, name)} is here`);
 }
 
@@ -481,6 +504,7 @@ async function drop(argumentsList) {
         : fs.existsSync(path.join(resource.path, name)) ? [name] : [];
       for (const entry of entries) removeOwn(resource, entry);
       setWhole(resource, name, false);
+      if (name !== ROOT_PART) setStamp(resource, name, undefined);
       console.log(`dropped ${label(resource, name)}${held.has(name) ? `: ${size(freed)} freed` : ' (what was here of it)'}; it is still in the project`);
     }
   }

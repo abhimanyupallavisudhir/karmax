@@ -194,6 +194,39 @@ function insidePart(others: OtherPlaces | undefined, name: string): string[] {
   return name === ROOT_PART ? [] : (others?.inside ?? []).filter((relative) => relative.startsWith(`${name}/`));
 }
 
+/** What a world's copy says of each part it fetched whole: its stamp
+ * (resource-stamp.ts) taken by `tavya-data` once the part was here, and the
+ * snapshot it was then. Written in the world, so only ever a reason to skip
+ * saving a part the world vouches it never touched: a wrong one can cost the
+ * world its own changes, never anyone else's data. */
+export interface PartStamp { snapshot: string; digest: string }
+
+export async function readPartStamps(world: World, attachmentId: string): Promise<Record<string, PartStamp>> {
+  return parsePartStamps(await readOptional(world, `${dataDir(attachmentId)}/stamps.json`));
+}
+
+export function parsePartStamps(text: string | undefined): Record<string, PartStamp> {
+  const stamps: Record<string, PartStamp> = {};
+  try {
+    const value = text ? JSON.parse(text) as Record<string, Partial<PartStamp>> : {};
+    for (const [name, stamp] of Object.entries(value && typeof value === 'object' ? value : {}))
+      if (validPartName(name) && typeof stamp?.snapshot === 'string' && typeof stamp.digest === 'string')
+        stamps[name] = { snapshot: stamp.snapshot, digest: stamp.digest };
+  } catch { /* none */ }
+  return stamps;
+}
+
+/** How a save tells a part nobody touched since it was a snapshot, without a
+ * restic run: its stamp now, against one kept when it was that snapshot. */
+export interface PartStamps {
+  /** The part's stamp now; undefined when it cannot be taken. */
+  take(name: string): Promise<string | undefined>;
+  /** Whether a part whose stamp is `digest` still is `snapshot`. */
+  shows(name: string, snapshot: string, digest: string): boolean;
+  /** Remember that a part whose stamp is `digest` is `snapshot`. */
+  keep(name: string, snapshot: string, digest: string): Promise<void>;
+}
+
 export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
   /** The parts still held only in part, with what is held of each. */
   partial: Map<string, string[]>;
@@ -209,7 +242,7 @@ export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
  * first, around them, so they are not taken for the whole part.
  */
 export async function saveParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
-  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces; partial?: Map<string, string[]> }): Promise<PartsSave> {
+  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces; partial?: Map<string, string[]>; stamps?: PartStamps }): Promise<PartsSave> {
   // Another place in its folder is never one of its parts: a part saved under such a name before keeps its snapshot.
   const held = new Set([...fetched].filter((name) => !options.others?.names.includes(name)));
   const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !options.others?.names.includes(name)));
@@ -252,12 +285,23 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     if (!present.has(name)) { delete parts[name]; held.delete(name); continue; }
     const entries = name === ROOT_PART ? disk.loose : [name];
     const prior = base[name];
+    // Untouched since it was its snapshot (fetched and only read, or saved
+    // unchanged by a save cut short): no restic run. Taken before the save,
+    // so a write during it is never hidden in it.
+    const digest = prior && options.stamps && name !== ROOT_PART ? await options.stamps.take(name) : undefined;
+    if (prior && digest && options.stamps!.shows(name, prior.snapshot, digest)) continue;
+    const { stamps: _stamps, ...running } = options;
     const exclude = insidePart(options.others, name);
     const capture = await restic.backup({ world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) }, repository,
-      { ...options, key: `${options.key}:${name}`, ...(prior ? { parent: prior.snapshot } : {}) });
+      { ...running, key: `${options.key}:${name}`, ...(prior ? { parent: prior.snapshot } : {}) });
     if (prior) {
       const changes = await restic.diff(repository, prior.snapshot, capture.snapshot);
-      if (changes.added + changes.modified + changes.deleted === 0) { await restic.discard(repository, [capture.snapshot]); continue; }
+      if (changes.added + changes.modified + changes.deleted === 0) {
+        await restic.discard(repository, [capture.snapshot]);
+        // Kept as it is found, so the next save (or this one's retry) skips it.
+        if (digest) await options.stamps!.keep(name, prior.snapshot, digest);
+        continue;
+      }
     }
     // A folder there only on the way to another place (`notes/` around data at `notes/raw`) is not a part of its own.
     if (!prior && !capture.files && exclude.length) { await restic.discard(repository, [capture.snapshot]); held.delete(name); continue; }

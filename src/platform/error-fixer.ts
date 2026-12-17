@@ -4,7 +4,7 @@ import { eventTypeMatches } from '../domain/project-events.js';
 import { AGENT_REVIEW, FIX_ERRORS_KEY_RULES, FIX_ERRORS_TEMPLATE_ID, FIX_ERRORS_TITLE, FIX_ERRORS_TRIGGER, STORE_TASKS } from '../domain/task-store.js';
 import { BRAND } from '../domain/brand.js';
 import type { KarmaxApi } from './api.js';
-import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, errorReporter } from './error-reports.js';
+import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, errorReporter, type ReportReceipt } from './error-reports.js';
 
 /**
  * The task that fixes what error reports report (wiki features/error-reports):
@@ -129,4 +129,38 @@ export async function upgradeErrorFixer(store: SettingsStore, rearm: (taskId: st
   if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_NAME);
   await rearm(fixer.id);
   return true;
+}
+
+/** Where a reported bug stands, as its sender may see it: their own words and
+ *  what became of the fix, never the bug's event (which another organization's
+ *  occurrence may have worded) nor its fixer's title or conversation. */
+export interface ReportStatus {
+  id: string;
+  kind: ReportReceipt['kind'];
+  /** received: not taken up (yet); fixing: its task works on it; fixed: that task finished;
+   *  live: its change is deployed; declined: judged not tavya's to fix (`reason`). */
+  state: 'received' | 'fixing' | 'fixed' | 'live' | 'declined';
+  at: string;
+  text: string;
+  where?: string;
+  taskId?: string;
+  reason?: string;
+  fix?: { taskId: string; num?: number; liveAt?: string };
+}
+
+export async function reportStatus(store: Pick<SettingsStore, 'kvGet'> & {
+  keyedRun(seriesId: string, key: string): Promise<{ taskId?: string; state: 'run' | 'skipped'; reason?: string; liveAt?: number } | undefined>;
+  getTask(id: string): Promise<{ id: string; num?: number; completedAt?: number; lastView?: { stage?: string; status?: string } } | undefined>;
+}, receipt: ReportReceipt): Promise<ReportStatus> {
+  const base = { id: receipt.id, kind: receipt.kind, at: new Date(receipt.at).toISOString(), text: receipt.text,
+    ...(receipt.where ? { where: receipt.where } : {}), ...(receipt.taskId ? { taskId: receipt.taskId } : {}) };
+  if (receipt.kind !== 'bug') return { ...base, state: 'received' };
+  const seriesId = await store.kvGet(errorFixerKey(receipt.projectId));
+  const run = seriesId ? await store.keyedRun(seriesId, receipt.fingerprint) : undefined;
+  if (!run) return { ...base, state: 'received' };
+  if (run.state === 'skipped' || !run.taskId) return { ...base, state: run.state === 'skipped' ? 'declined' : 'received', ...(run.reason ? { reason: run.reason } : {}) };
+  const task = await store.getTask(run.taskId);
+  const fix = { taskId: run.taskId, ...(task?.num ? { num: task.num } : {}), ...(run.liveAt ? { liveAt: new Date(run.liveAt).toISOString() } : {}) };
+  const finished = !!task?.completedAt || task?.lastView?.stage === 'done';
+  return { ...base, state: run.liveAt ? 'live' : finished ? 'fixed' : 'fixing', fix };
 }

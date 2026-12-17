@@ -31,11 +31,12 @@ runNewTabChecks(async ({ check, open, opensInNewTab, sameDocument, ORIGIN }) => 
     await page.locator('.task-row[data-id="t1"] a.row-link').click();
     await page.locator('.subtask-row').first().waitFor();
     await opensInNewTab(t, '#tp-back', '/org/workspace?q=');
-    await opensInNewTab(t, '.subtask-row[data-open="t4"]', '/org/workspace/tasks/4');
+    // The sub-task's tab goes back where this page does (?back=).
+    await opensInNewTab(t, '.subtask-row[data-open="t4"]', '/org/workspace/tasks/4?back=%2Forg%2Fworkspace%3Fq%3D');
     await page.locator('.subtask-row[data-open="t4"]').click();
     await page.locator('.tp-parent').waitFor();
-    await opensInNewTab(t, '.tp-parent', '/org/workspace/tasks/1', { button: 'middle' });
-    // ← returns to the list the task was opened from, in place.
+    await opensInNewTab(t, '.tp-parent', '/org/workspace/tasks/1?back=%2Forg%2Fworkspace%3Fq%3D', { button: 'middle' });
+    // ← returns to the list the chain began on, in place.
     await page.locator('#tp-back').click();
     await page.waitForURL(`${ORIGIN}/org/workspace?q=`);
     await page.locator('.task-row[data-id="t1"]').waitFor();
