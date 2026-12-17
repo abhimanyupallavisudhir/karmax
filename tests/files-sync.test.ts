@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { projectActivity } from '../src/store/file-activity.js';
+import { codePointOrder, pageListing, treePage, type FileNode } from '../src/world/project-files.js';
 
 // What a sync client (the desktop apps' sync engine, wiki planned/files-drive
 // § Phase 4 design, P4-2; WebDAV, P4-1) reads and writes through Files' own
@@ -47,15 +48,42 @@ async function fixture(store: string | undefined) {
   return { ...f, maintainer, api, list, change, version, rows };
 }
 
+describe('a page of a big folder', () => {
+  const names = ['b', 'a', 'C', 'é', '\uFF21', '\u{1F600}', 'a.txt', 'a b', 'z', 'Z0'];
+  it('orders names by code point (as Rust, Swift and restic do), not by UTF-16 unit', () => {
+    // U+FF21 < U+1F600 by code point; in UTF-16 the emoji's lead surrogate (D83D) sorts first.
+    expect(['\u{1F600}', '\uFF21'].sort(codePointOrder)).toEqual(['\uFF21', '\u{1F600}']);
+    expect(['b', 'a', 'C', 'é'].sort(codePointOrder)).toEqual(['C', 'a', 'b', 'é']);
+  });
+
+  it('reads only the page it gives, and gives what paging the whole folder gives', () => {
+    const sorted = [...names].sort(codePointOrder).map((name) => ({ name, kind: 'file' as const }));
+    for (const limit of [1, 2, 3, 9, 10, 50]) {
+      for (const after of [undefined, ...names, '', 'a0', '\uFFFF']) {
+        const window = treePage(sorted, { limit, after });
+        // At most one more than the page (so the caller knows more remain): never the folder.
+        expect(window.length).toBeLessThanOrEqual(limit + 1);
+        const folder = (entries: typeof sorted): FileNode => ({ path: 'x', kind: 'directory', source: { kind: 'project' }, entries });
+        const fromWindow = pageListing(folder(window), { limit, after });
+        const fromWhole = pageListing(folder(sorted), { limit, after });
+        expect(fromWindow.entries).toEqual(fromWhole.entries);
+        expect(fromWindow.next).toEqual(fromWhole.next);
+      }
+    }
+    expect(treePage(sorted, { after: 'Z0' }).map((entry) => entry.name)).toEqual(sorted.slice(sorted.findIndex((e) => e.name === 'Z0') + 1).map((e) => e.name));
+  });
+});
+
 describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
   it('lists a folder in pages by name, each file with its version, only when asked', async () => {
     const f = await fixture(store);
-    const names = ['b.txt', 'a.txt', 'C.txt', 'é.txt', 'd'];
+    const names = ['b.txt', 'a.txt', 'C.txt', 'é.txt', '\u{1F600}.txt', '\uFF21.txt', 'd'];
     expect((await f.change({ changes: [...names.filter((name) => name.endsWith('.txt')).map((name) => ({ op: 'write', path: `site/data/raw/many/${name}`, text: name })),
       { op: 'mkdir', path: 'site/data/raw/many/d' }] })).status).toBe(200);
     // Unchanged without the new parameters: every entry, folders first, no versions, no cursor.
     const whole = (await f.list('site/data/raw/many')).body;
-    expect(whole.entries.map((entry: any) => entry.name)).toEqual(['d', 'a.txt', 'b.txt', 'C.txt', 'é.txt']);
+    expect(whole.entries[0].name).toBe('d');
+    expect(whole.entries.map((entry: any) => entry.name).sort()).toEqual([...names].sort());
     expect(whole.entries.some((entry: any) => 'version' in entry)).toBe(false);
     expect(whole.next).toBeUndefined();
     // Pages: names in code-point order (stable whatever the locale), `next` = the last name while more remain.
@@ -64,11 +92,13 @@ describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
     expect(first.next).toBe('a.txt');
     const second = (await f.list('site/data/raw/many', `&limit=2&versions=1&after=${encodeURIComponent(first.next)}`)).body;
     expect(second.entries.map((entry: any) => entry.name)).toEqual(['b.txt', 'd']);
-    const last = (await f.list('site/data/raw/many', `&limit=2&versions=1&after=${encodeURIComponent(second.next)}`)).body;
-    expect(last.entries.map((entry: any) => entry.name)).toEqual(['é.txt']);
+    const third = (await f.list('site/data/raw/many', `&limit=2&versions=1&after=${encodeURIComponent(second.next)}`)).body;
+    expect(third.entries.map((entry: any) => entry.name)).toEqual(['é.txt', '\uFF21.txt']);
+    const last = (await f.list('site/data/raw/many', `&limit=2&versions=1&after=${encodeURIComponent(third.next)}`)).body;
+    expect(last.entries.map((entry: any) => entry.name)).toEqual(['\u{1F600}.txt']);
     expect(last.next).toBeUndefined();
     // Each file's version is the one Files gives that file (its content identity); folders have none.
-    for (const entry of [...first.entries, ...second.entries, ...last.entries]) {
+    for (const entry of [...first.entries, ...second.entries, ...third.entries, ...last.entries]) {
       if (entry.kind === 'directory') expect(entry.version).toBeUndefined();
       else expect(entry.version).toBe(await f.version(`site/data/raw/many/${entry.name}`));
     }
@@ -96,6 +126,10 @@ describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
     });
     expect(synced.body.versions['site/data/raw/pages/a.txt']).not.toBe(before);
     expect(new Set((await f.rows()).map((row) => row.via))).toEqual(new Set(['sync']));
+    // And the data version it made, by place: the version its log rows carry, so a sync client knows them for its own.
+    const made = (await f.store.getResourceAttachment(f.data.id))!.currentRevisionId;
+    expect(synced.body.revisions).toEqual({ [f.data.id]: made });
+    expect(new Set((await f.rows()).map((row) => row.version))).toEqual(new Set([made]));
     // Only `sync` is taken; anything else is Files' own.
     expect((await f.change({ via: 'offline', changes: [{ op: 'write', path: 'site/data/raw/pages/b.csv', text: 'z\n' }] })).status).toBe(200);
     expect((await f.rows()).find((row) => row.path === 'pages/b.csv')?.via).toBe('files');

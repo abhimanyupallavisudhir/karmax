@@ -113,6 +113,27 @@ describe.skipIf(!built)('the sync engine against a real server', () => {
     expect(synced).toEqual(expect.arrayContaining(['pages/new.txt', 'pages/video.mov', 'pages/a (conflict, Test Mac).txt', 'new-name.txt']));
   });
 
+  it('reads its own changes back from the log as its own: a rename keeps its item, a name used again stays', async () => {
+    const f = await fixture();
+    await f.sync(['ls', 'site/data/raw/pages']);
+    const anchor = await f.sync(['anchor']);
+    const made = await f.sync(['put', 'site/data/raw/pages/new.txt', f.file('new.txt', 'from the Mac\n')]);
+    const moved = await f.sync(['mv', 'site/data/raw/pages/new.txt', 'site/data/raw/pages/renamed.txt']);
+    await f.sync(['put', 'site/data/raw/pages/gone.txt', f.file('gone.txt', 'brief\n')]);
+    await f.sync(['rm', 'site/data/raw/pages/gone.txt']);
+    const again = await f.sync(['put', 'site/data/raw/pages/gone.txt', f.file('back.txt', 'back\n')]);
+    const before = await f.sync(['changes', anchor]);
+    // The log holds all five; read back, none acts again.
+    expect(await f.sync(['pull'])).toMatchObject({ applied: expect.any(Number), relisted: 0 });
+    const names = (await f.sync(['ls', 'site/data/raw/pages'])).map((item: any) => `${item.name} ${item.id}`);
+    expect(names).toEqual(expect.arrayContaining([`renamed.txt ${made.item.id}`, `gone.txt ${again.item.id}`]));
+    expect(names.some((name: string) => name.startsWith('new.txt '))).toBe(false);
+    expect(moved.id).toBe(made.item.id);
+    const after = await f.sync(['changes', anchor]);
+    expect(after.updated.map((item: any) => item.id).sort()).toEqual(before.updated.map((item: any) => item.id).sort());
+    expect(after.deleted).toEqual(before.deleted);
+  });
+
   it('refuses clearly without write access or a token, and never shows another project', async () => {
     const f = await fixture();
     const viewer = f.viewer;

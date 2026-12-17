@@ -6,7 +6,7 @@
 //!   TAVYA_TOKEN=… tavya-sync --server URL --project ID --state DIR [--device NAME] <command>
 //!
 //! Commands: ls <path> | pull | anchor | changes <anchor> | get <path> <dest> | range <path> <offset> <length> <dest>
-//!           | put <path> <source> | mkdir <path> | mv <from> <to> | rm <path> | bench-list <path> | bench-first <path> <bytes>
+//!           | put <path> <source> | mkdir <path> | mv <from> <to> | rm <path> | bench-list <path> | bench-first <path> <bytes> [offset]
 
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -36,14 +36,22 @@ fn error(e: &SyncError) -> Value {
 
 /// Every page of a folder; how many pages.
 fn all(engine: &SyncEngine, id: &str) -> Result<(Vec<Item>, u32), SyncError> {
+    all_timed(engine, id).map(|(items, pages, _)| (items, pages))
+}
+
+/// Every page of a folder, with the slowest page's time (ms): what Finder waits for at most between pages.
+fn all_timed(engine: &SyncEngine, id: &str) -> Result<(Vec<Item>, u32, f64), SyncError> {
     let mut items = Vec::new();
     let mut page = None;
     let mut pages = 0;
+    let mut slowest: f64 = 0.0;
     loop {
+        let started = Instant::now();
         let got = engine.enumerate(id.to_string(), page)?;
+        slowest = slowest.max(started.elapsed().as_secs_f64() * 1000.0);
         pages += 1;
         items.extend(got.items);
-        match got.next_page { Some(next) => page = Some(next), None => return Ok((items, pages)) }
+        match got.next_page { Some(next) => page = Some(next), None => return Ok((items, pages, slowest)) }
     }
 }
 
@@ -57,6 +65,13 @@ fn open(engine: &SyncEngine, path: &str) -> Result<Item, SyncError> {
     Ok(current)
 }
 
+/// The process's peak memory (Linux), for benchmarks.
+fn peak_rss_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| (kb / 1024.0 * 10.0).round() / 10.0)
+}
+
 fn split(path: &str) -> (&str, &str) { path.rsplit_once('/').unwrap_or(("", path)) }
 
 fn run(engine: &SyncEngine, command: &[String]) -> Result<Value, SyncError> {
@@ -64,7 +79,11 @@ fn run(engine: &SyncEngine, command: &[String]) -> Result<Value, SyncError> {
     match command.first().map(String::as_str).unwrap_or("") {
         "ls" => { let folder = open(engine, &arg(1))?; let (items, _) = all(engine, &folder.id)?; Ok(json!(items.iter().map(item).collect::<Vec<_>>())) }
         "stat" => Ok(item(&open(engine, &arg(1))?)),
-        "pull" => { let r = engine.pull()?; Ok(json!({ "changed": r.changed, "applied": r.applied, "relisted": r.relisted })) }
+        "pull" => {
+            let started = Instant::now();
+            let r = engine.pull()?;
+            Ok(json!({ "changed": r.changed, "applied": r.applied, "relisted": r.relisted, "ms": started.elapsed().as_secs_f64() * 1000.0 }))
+        }
         "anchor" => Ok(json!(engine.current_anchor()?)),
         "changes" => {
             let page = engine.changes_since(arg(1), 10_000)?;
@@ -103,21 +122,23 @@ fn run(engine: &SyncEngine, command: &[String]) -> Result<Value, SyncError> {
         "bench-list" => {
             let folder = open(engine, &arg(1))?;
             let started = Instant::now();
-            let (items, pages) = all(engine, &folder.id)?;
+            let (items, pages, slowest) = all_timed(engine, &folder.id)?;
             let cold = started.elapsed().as_secs_f64() * 1000.0;
             let started = Instant::now();
-            let _ = all(engine, &folder.id)?;
-            Ok(json!({ "items": items.len(), "pages": pages, "ms": cold, "againMs": started.elapsed().as_secs_f64() * 1000.0 }))
+            let (_, _, slowest_again) = all_timed(engine, &folder.id)?;
+            Ok(json!({ "items": items.len(), "pages": pages, "ms": cold, "slowestPageMs": slowest,
+                "againMs": started.elapsed().as_secs_f64() * 1000.0, "slowestPageAgainMs": slowest_again }))
         }
         "bench-first" => {
             let file = open(engine, &arg(1))?;
             let bytes: u64 = arg(2).parse().unwrap_or(65_536);
+            let offset: u64 = arg(3).parse().unwrap_or(0);
             let destination = std::env::temp_dir().join("tavya-sync-first-bytes");
             let started = Instant::now();
-            let got = engine.fetch_range(file.id.clone(), None, 0, bytes, destination.to_string_lossy().into(), None)?;
+            let got = engine.fetch_range(file.id.clone(), None, offset, bytes, destination.to_string_lossy().into(), None)?;
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = std::fs::remove_file(&destination);
-            Ok(json!({ "size": got.size, "bytes": bytes, "ms": ms }))
+            Ok(json!({ "size": got.size, "bytes": bytes, "offset": offset, "ms": ms }))
         }
         other => Err(SyncError::Failed { message: format!("unknown command {other:?}") }),
     }
@@ -139,7 +160,12 @@ fn main() {
     let config = EngineConfig { server, project_id: project, device_name: device, state_dir: state };
     let result = SyncEngine::open(config, Arc::new(EnvToken)).and_then(|engine| run(&engine, &args));
     match result {
-        Ok(value) => println!("{value}"),
+        Ok(mut value) => {
+            // What a benchmark reads (benchmarks/files-sync-engine.ts): the process's peak memory.
+            let measured = matches!(args.first().map(String::as_str), Some("pull" | "bench-list" | "bench-first"));
+            if let (true, Some(object), Some(peak)) = (measured, value.as_object_mut(), peak_rss_mb()) { object.insert("peakRssMb".into(), json!(peak)); }
+            println!("{value}")
+        }
         Err(e) => { println!("{}", error(&e)); std::process::exit(2); }
     }
 }

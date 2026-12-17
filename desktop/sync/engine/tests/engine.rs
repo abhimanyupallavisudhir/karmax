@@ -115,7 +115,7 @@ fn read_only_data_gives_items_without_write_capabilities() {
     assert!(!f.engine.item("root").unwrap().capabilities.add_children);
     let error = f.engine.create(&f.at("site/data/raw/pages").id, "new.txt", ItemKind::File, Some(&f.file("n", b"n")), None, None).unwrap_err();
     assert!(matches!(error, SyncError::ReadOnly { .. }), "{error:?}");
-    assert_eq!(f.remote.calls("write"), 0);
+    assert_eq!(f.remote.calls("commit"), 0);
 }
 
 #[test]
@@ -352,6 +352,39 @@ fn renames_and_moves_keep_the_id_and_a_taken_name_is_refused() {
 }
 
 #[test]
+fn its_own_changes_read_back_from_the_log_change_nothing() {
+    // The log names every write, ours too, in order. Read back after later changes of ours, a row of ours would act on
+    // what is no longer there: a file made then renamed would appear again at its first name, a rename would look like a
+    // new item (downloaded again), a delete would take a new file of the same name. The engine knows its own rows.
+    let f = fixture();
+    let pages = f.open("site/data/raw/pages");
+    let anchor = f.engine.current_anchor().unwrap();
+    let made = f.engine.create(&pages.id, "new.txt", ItemKind::File, Some(&f.file("n", b"from the Mac")), None, None).unwrap();
+    let renamed = f.engine.modify(&made.id, None, &ItemChanges { name: Some("renamed.txt".into()), ..Default::default() }, None, None).unwrap().item;
+    assert_eq!(renamed.id, made.id);
+    let gone = f.engine.create(&pages.id, "gone.txt", ItemKind::File, Some(&f.file("g", b"brief")), None, None).unwrap();
+    f.engine.delete(&gone.id, None, false).unwrap();
+    let again = f.engine.create(&pages.id, "gone.txt", ItemKind::File, Some(&f.file("g2", b"back")), None, None).unwrap();
+    let folder = f.engine.create(&pages.id, "Trip", ItemKind::Folder, None, None, None).unwrap();
+    let moved = f.engine.modify(&folder.id, None, &ItemChanges { name: Some("Trip 2026".into()), ..Default::default() }, None, None).unwrap().item;
+    let before = f.all_changes(&anchor);
+    f.engine.pull().unwrap();
+    let after = f.all_changes(&anchor);
+    // The same items, at the same places: nothing new, nothing gone that was not.
+    assert_eq!(f.names(&pages.id), vec!["Trip 2026", "a.txt", "gone.txt", "renamed.txt"]);
+    assert_eq!(f.at("site/data/raw/pages/renamed.txt").id, made.id);
+    assert_eq!(f.at("site/data/raw/pages/gone.txt").id, again.id);
+    assert_eq!(f.at("site/data/raw/pages/Trip 2026").id, moved.id);
+    let ids = |page: &ChangePage| { let mut ids: Vec<String> = page.updated.iter().map(|i| i.id.clone()).collect(); ids.sort(); ids };
+    assert_eq!(ids(&after), ids(&before), "pulling our own rows reports nothing new");
+    assert_eq!(after.deleted, before.deleted);
+    // Someone else's change in between still arrives.
+    f.remote.put("site/data/raw/pages/theirs.txt", b"t");
+    f.engine.pull().unwrap();
+    assert!(f.names(&pages.id).contains(&"theirs.txt".to_string()));
+}
+
+#[test]
 fn deletes_into_trash_unless_tavya_changed_it_since() {
     let f = fixture();
     let a = f.open("site/data/raw/pages/a.txt");
@@ -378,7 +411,7 @@ fn stop_reasons_are_clear_and_never_retried_in_a_loop() {
     f.remote.fail_next_write(RemoteError::Quota("Not enough storage: the organization’s storage quota is used up.".into()));
     let error = f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(f.file("q", b"big")), ..Default::default() }, None, None).unwrap_err();
     assert_eq!(error, SyncError::QuotaFull { message: "Not enough storage: the organization’s storage quota is used up.".into() });
-    assert_eq!(f.remote.calls("write"), 1, "one attempt: the OS decides when to try again");
+    assert_eq!((f.remote.calls("stage"), f.remote.calls("commit")), (1, 1), "one attempt: the OS decides when to try again");
     // Write access lost on tavya: a clear refusal, and the place is read again so the OS shows it read-only.
     f.remote.set_writable("raw", false);
     let error = f.engine.modify(&a.id, Some(&a.content_version), &ItemChanges { contents: Some(f.file("r", b"x")), ..Default::default() }, None, None).unwrap_err();

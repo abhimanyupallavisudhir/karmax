@@ -56,7 +56,29 @@ const SCHEMA: &str = "
     version TEXT, relisted TEXT
   );
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS own (place TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (place, version, path));
 ";
+
+/// A change this engine made: the data version it made and the paths it named. Its rows in the log are this engine's
+/// own, applied already.
+pub fn note_own(conn: &Connection, place: &str, version: &str, paths: &[&str], at: i64) -> rusqlite::Result<()> {
+    for path in paths { conn.execute("INSERT OR IGNORE INTO own (place, version, path, at) VALUES (?, ?, ?, ?)", rusqlite::params![place, version, path, at])?; }
+    Ok(())
+}
+
+/// Whether a log row is one of this engine's own changes: of a version it made, at a path its change named (or a
+/// folder made on the way to one). Another writer's rows in the same version (writes arriving together share one) are not.
+pub fn is_own(conn: &Connection, place: &str, version: &str, path: &str, from: Option<&str>) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached("SELECT path FROM own WHERE place = ? AND version = ?")?;
+    let named: Vec<String> = statement.query_map([place, version], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    Ok(named.iter().any(|own| own == path || from == Some(own.as_str()) || crate::paths::strictly_within(own, path)))
+}
+
+/// Forgets own changes older than `before` (their rows were read long since).
+pub fn forget_own(conn: &Connection, before: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM own WHERE at < ?", [before]).map(|_| ())
+}
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;

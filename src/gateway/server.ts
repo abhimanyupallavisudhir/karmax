@@ -7055,7 +7055,7 @@ export class Gateway {
             const page = listingPageOf(url.searchParams);
             if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
@@ -14149,7 +14149,7 @@ export class Gateway {
         const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
         const versions: Record<string, string> = {};
         for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
-        return { versions };
+        return { versions, revision: revisionId };
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -14161,6 +14161,7 @@ export class Gateway {
         const revision = await resources.importDirectory(id, source, actor ? { actor, via } : undefined);
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId: revision.id, via: 'files' } });
+        return { revision: revision.id };
       },
       create: async (projectId, place, shape, source) => {
         const project = await store.getProject(projectId);
@@ -14610,7 +14611,7 @@ export class Gateway {
         const page = listingPageOf(url.searchParams);
         if ('error' in page) return this.json(res, 400, { error: page.error });
         res.setHeader('cache-control', 'private, no-cache');
-        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'

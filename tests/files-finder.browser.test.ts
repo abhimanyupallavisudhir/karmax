@@ -66,7 +66,7 @@ it('adds a project to Finder with a token for its Files, then shows and removes 
     });
     await step('adding mints a token for this project and hands it to the app', async () => {
       await page.locator('.toast', { hasText: 'In Finder' }).waitFor();
-      const added = (await page.evaluate('window.__finder.calls')).filter(([op]: [string]) => op === 'add').map(([, o]: [string, any]) => o);
+      const added = (await page.evaluate('window.__finder.calls') as Array<[string, any]>).filter(([op]) => op === 'add').map(([, o]) => o);
       expect(added).toHaveLength(1);
       expect(added[0]).toMatchObject({ projectId: project.id, name: 'Holiday' });
       expect(added[0].token).toMatch(/^tvp_/);
@@ -83,7 +83,7 @@ it('adds a project to Finder with a token for its Files, then shows and removes 
       expect(await page.locator('.files-view-menu [role="option"]', { hasText: 'Add to Finder' }).count()).toBe(0);
       await shot(page, 'finder-added');
       await page.locator('.files-view-menu [role="option"]', { hasText: 'Show in Finder' }).click();
-      await expect.poll(async () => (await page.evaluate('window.__finder.calls')).some(([op]: [string]) => op === 'show')).toBe(true);
+      await expect.poll(async () => (await page.evaluate('window.__finder.calls') as Array<[string, any]>).some(([op]) => op === 'show')).toBe(true);
       await page.locator('#files-view').click();
       await page.locator('.files-view-menu [role="option"]', { hasText: 'Remove from Finder' }).click();
       await page.locator('.toast', { hasText: 'Removed from Finder' }).waitFor();

@@ -326,3 +326,22 @@ repository on local disk (8 vCPU / 8 GB E2B). Run with `KARMAX_IMPORT_BENCH_OUT=
 - **One 5 GiB file** ([files-imports-big-file-2026-12-14.json](files-imports-big-file-2026-12-14.json)): 59.5 s (86 MiB/s),
   10 Range requests of 512 MiB streamed into a resumable upload; **the process's memory peaked 306 MiB above its start**
   (96 MiB: 313 MiB, 700 MiB: 327 MiB — flat in the file's size). Read back whole, SHA-256 equal.
+
+## Desktop sync engine (files-sync-engine-*)
+
+`benchmarks/files-sync-engine.ts` (task #1460, F3 — wiki `features/project-files` § Desktop sync (macOS)): the Rust
+sync engine through its CLI (`desktop/sync`, what the File Provider extension calls) against a real gateway with real
+restic data on local disk (8 vCPU / 8 GB E2B). `npx tsx benchmarks/files-sync-engine.ts --files 100000 --rows 10000 --big-gib 5 --out …`.
+
+- **A folder of 100,000 files** ([files-sync-engine-2026-12-17.json](files-sync-engine-2026-12-17.json)): every page
+  (50 × 2,000) in **4.1 s** with a new engine, 2.8 s again (ids kept); the slowest page 160 ms. The server answers a page
+  in 20–28 ms once the folder's tree is cached (1.1 s for the first). The CLI holds all 100,000 items it prints (114 MB);
+  the extension hands each page to macOS and keeps none.
+- **Before the server read only the page** ([files-sync-engine-2026-12-14.json](files-sync-engine-2026-12-14.json)): 38 s,
+  pages of 130 ms rising to 2.5–19 s, because every page built, sorted and tagged the whole folder (fixed: the tree is
+  sorted once per version and a page is a binary search, `treePage` in src/world/project-files.ts).
+- **10,000 log rows** (one version adding 10,000 files to a folder Finder listed): applied in **0.77 s**, no folder
+  listed again, 9 MB peak; a pull with nothing new 5 ms.
+- **A 5 GiB file**: the first 1 MiB in **41 ms** (28 ms again), the last 1 MiB in 43 ms, 64 MiB from its middle in
+  0.81 s (79 MiB/s, so the whole file would take ≈ 65 s); the engine's memory 6 MB. Uploading it (resumable) took
+  129 s (40 MiB/s).

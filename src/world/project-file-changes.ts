@@ -97,6 +97,9 @@ export interface FileChangeResult {
   /** Each data file written, by its Files path: the version it has now (its content identity, as Files lists it). A sync
    * client keeps it as the version it holds, never mistaking its own write for someone else's (planned/files-drive P4-2). */
   versions?: Record<string, string>;
+  /** Each data place changed, by its id: the version made, which its rows in the activity log carry, so a sync client
+   * knows those rows for its own (planned/files-drive P4-2). */
+  revisions?: Record<string, string>;
 }
 
 /** Where a kept file goes, inside its repository's folder. */
@@ -109,11 +112,11 @@ export interface FileKeeping {
   /** Change a resource's files natively: one batch, applied whole (or refused
    * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
    * when this version cannot be changed so (then `restore` and `save` do it). */
-  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string> } | void>;
+  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string } | void>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
-  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<void>;
+  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<{ revision?: string } | void>;
   /** A new data resource at `place`: `source` is its folder, or its one file. */
   create(projectId: string, place: KeptPlace, shape: 'directory' | 'file', source: string): Promise<string>;
   /** A new data resource at `place`, with no version yet: a resumable upload's bytes go into it as they come. */
@@ -628,6 +631,7 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name: mount.name });
       for (const [inside, version] of Object.entries(written?.versions ?? {}))
         (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;
+      if (written?.revision) (result.revisions ??= {})[mount.id] = written.revision;
     }
     for (const [place, ops] of byRepository) {
       const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
@@ -646,7 +650,7 @@ export class ProjectFileChanges {
 
   /** One new version of a data resource: natively, its changes alone;
    * otherwise its current one restored, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string> } | void> {
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string } | void> {
     const keeping = this.deps.keeping!;
     const stored = ops.some((op) => op.op === 'write' && op.stored);
     if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
@@ -674,8 +678,8 @@ export class ProjectFileChanges {
       const revisionId = await keeping.version(mount.id);
       const file = path.join(root, mount.segments.at(-1)!);
       fs.copyFileSync(write.source, file);
-      await keeping.save(mount.id, file, revisionId);
-      return;
+      const saved = await keeping.save(mount.id, file, revisionId);
+      return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
     }
     const { revisionId } = await keeping.restore(mount.id, root, DATA_EDIT_MAX);
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
@@ -697,7 +701,8 @@ export class ProjectFileChanges {
       const message = `${mount.name}: ${answer.error || run.stderr.trim() || 'couldn’t change it'}`;
       throw answer.conflict ? new FileConflictError(message) : answer.missing ? new FileNotFoundError(message) : new FileAccessError(message);
     }
-    await keeping.save(mount.id, root, revisionId);
+    const saved = await keeping.save(mount.id, root, revisionId);
+    return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
   }
 
   /** One commit of `ops` on `place`'s branch, pushed; rebuilt once on a newer tip. */

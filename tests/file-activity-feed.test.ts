@@ -102,7 +102,7 @@ const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
   // Two writers on their own connections, as two gateway processes are.
   const slow = new pg.Client({ connectionString: url.toString() }), fast = new pg.Client({ connectionString: url.toString() });
   await Promise.all([slow.connect(), fast.connect()]);
-  onTestFinished(() => Promise.all([slow.end(), fast.end()]));
+  onTestFinished(async () => { await Promise.all([slow.end(), fast.end()]); });
   const write = async (client: pg.Client, version: string, file: string) => {
     const { rows } = await client.query(`INSERT INTO file_activity_batches ("projectId", place, version, at) VALUES ('p', 'd', $1, 1) RETURNING seq`, [version]);
     await client.query(`INSERT INTO file_activity (id, "projectId", place, path, "pathHash", op, kind, version, at, actor, via, seq)

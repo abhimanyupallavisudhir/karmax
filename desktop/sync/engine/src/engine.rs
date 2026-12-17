@@ -18,7 +18,7 @@
 use crate::db::{self, Facts, PlaceRow, Row, ROOT};
 use crate::model::*;
 use crate::paths;
-use crate::remote::{Change, EntryKind, Expect, Remote, RemoteEntry, RemoteError, Transfer};
+use crate::remote::{Change, Committed, EntryKind, Expect, Op, Remote, RemoteEntry, RemoteError, Staged, Transfer};
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -32,6 +32,9 @@ pub const PAGE: u32 = 2_000;
 pub const FEED_PAGE: u32 = 1_000;
 /// Tombstones kept for "what changed" before the oldest are forgotten.
 pub const TOMBSTONES_KEPT: i64 = 100_000;
+/// How long a change of ours is known as ours after a pull began: a pull reads the log to its end, but a row written
+/// beside a slower transaction shows only once that one ends (the server's watermark), so not forgotten at once.
+const OWN_KEPT_MS: i64 = 3_600_000;
 
 pub struct Engine {
     remote: Box<dyn Remote>,
@@ -261,6 +264,7 @@ impl Engine {
     pub fn pull(&self) -> Result<PullResult, SyncError> {
         self.start()?;
         let _pull = self.pulling.lock().unwrap_or_else(|p| p.into_inner());
+        let began = now_ms();
         let mut result = PullResult::default();
         let before = db::meta_i64(&self.db(), "rev")?;
         let mut relist: Vec<String> = Vec::new();
@@ -287,6 +291,8 @@ impl Engine {
             relist.extend(self.apply_places(&tx, &feed.places)?);
             let layout = self.layout(&tx)?;
             for change in &feed.changes {
+                // Our own change, applied when it was made: read back after later ones, it would act on what is gone.
+                if db::is_own(&tx, &change.place, &change.version, &change.path, change.from_path.as_deref())? { result.applied += 1; continue; }
                 let effect = self.apply_change(&tx, &layout, change)?;
                 result.applied += 1;
                 match effect {
@@ -325,6 +331,7 @@ impl Engine {
         }
         let conn = self.db();
         db::purge_tombstones(&conn, TOMBSTONES_KEPT)?;
+        db::forget_own(&conn, began - OWN_KEPT_MS)?;
         result.changed = db::meta_i64(&conn, "rev")? != before;
         Ok(result)
     }
@@ -526,20 +533,41 @@ impl Engine {
         result.map_err(SyncError::from)
     }
 
-    /// Writes a file; its version now (asked of the server when the write's answer did not say).
-    fn put(&self, path: &str, source: &str, expect: Expect, watch: &mut Watch) -> Result<String, RemoteError> {
-        match self.remote.write(path, Path::new(source), expect, watch)? {
-            Some(version) => Ok(version),
-            None => Ok(self.remote.stat(path)?.and_then(|e| e.version).unwrap_or_default()),
+    /// One change to tavya, noted as this engine's own in the same step: a pull never sees its rows before they are
+    /// known for ours (it waits for the commit, which is short: bytes are staged before).
+    fn commit(&self, op: Op) -> Result<Committed, RemoteError> {
+        let _pull = self.pulling.lock().unwrap_or_else(|p| p.into_inner());
+        let paths: Vec<String> = op.paths().into_iter().map(str::to_string).collect();
+        let committed = self.remote.commit(op)?;
+        let conn = self.db();
+        let named: Vec<&str> = paths.iter().map(String::as_str).collect();
+        for (place, version) in &committed.revisions {
+            if let Err(error) = db::note_own(&conn, place, version, &named, now_ms()) { eprintln!("tavya sync: noting our own change: {error}"); }
+        }
+        Ok(committed)
+    }
+
+    /// Writes a file; its version now (asked of the server when the write's answer did not say). The bytes are staged
+    /// once: a write refused for a conflict leaves a resumable upload in `staged` for the next try (a conflict copy).
+    fn put(&self, path: &str, source: &str, expect: Expect, watch: &mut Watch, staged: &mut Option<Staged>) -> Result<String, RemoteError> {
+        let upload = match staged.take() { Some(upload) => upload, None => self.remote.stage(path, Path::new(source), watch)? };
+        if watch.cancelled() { return Err(RemoteError::Cancelled); }
+        match self.commit(Op::Write { path: path.to_string(), staged: upload.clone(), expect }) {
+            Ok(Committed { version: Some(version), .. }) => Ok(version),
+            Ok(_) => Ok(self.remote.stat(path)?.and_then(|e| e.version).unwrap_or_default()),
+            Err(error) => {
+                if matches!(error, RemoteError::Conflict(_)) && upload.reusable { *staged = Some(upload); }
+                Err(error)
+            }
         }
     }
 
     /// Writes `source` as a conflict copy beside `path`; the copy's name and version.
-    fn put_conflict_copy(&self, path: &str, source: &str, watch: &mut Watch) -> Result<(String, String), SyncError> {
+    fn put_conflict_copy(&self, path: &str, source: &str, watch: &mut Watch, staged: &mut Option<Staged>) -> Result<(String, String), SyncError> {
         let folder = paths::parent(path);
         for n in 1..=50 {
             let copy = paths::join(folder, &paths::conflict_name(paths::name(path), &self.device, n));
-            match self.put(&copy, source, Expect::Absent, watch) {
+            match self.put(&copy, source, Expect::Absent, watch, staged) {
                 Ok(version) => return Ok((copy, version)),
                 Err(RemoteError::Conflict(_)) => continue,
                 Err(error) => return self.refresh_on(Err(error)),
@@ -565,7 +593,7 @@ impl Engine {
         let path = paths::join(&folder.path, name);
         let row = match kind {
             ItemKind::Folder => {
-                match self.remote.mkdir(&path) { Ok(()) | Err(RemoteError::Conflict(_)) => {}, Err(error) => return self.refresh_on(Err(error)) }
+                match self.commit(Op::Mkdir { path: path.clone() }) { Ok(_) | Err(RemoteError::Conflict(_)) => {}, Err(error) => return self.refresh_on(Err(error)) }
                 let conn = self.db();
                 let folder = db::by_id(&conn, folder.id)?.filter(|r| !r.deleted).ok_or_else(|| SyncError::NotFound { message: "The folder went".into() })?;
                 db::upsert(&conn, &folder, name, &folder_facts(), folder.list_gen)?.0
@@ -573,10 +601,11 @@ impl Engine {
             ItemKind::File => {
                 let source = contents.ok_or_else(|| SyncError::Failed { message: "A new file needs its contents.".into() })?;
                 let mut watch = Watch::new(progress, cancel);
-                match self.put(&path, source, Expect::Absent, &mut watch) {
+                let mut staged = None;
+                match self.put(&path, source, Expect::Absent, &mut watch, &mut staged) {
                     Ok(version) => self.record_file(&folder, &path, source, &version)?,
                     Err(RemoteError::Conflict(_)) => {
-                        let (copy, version) = self.put_conflict_copy(&path, source, &mut watch)?;
+                        let (copy, version) = self.put_conflict_copy(&path, source, &mut watch, &mut staged)?;
                         self.record_file(&folder, &copy, source, &version)?
                     }
                     Err(error) => return self.refresh_on(Err(error)),
@@ -605,8 +634,8 @@ impl Engine {
                 if !(capabilities.rename || capabilities.reparent) { return Err(SyncError::ReadOnly { message: format!("You can’t rename or move {}.", row.name) }); }
                 self.writable_folder(&self.db(), &parent)?;
                 if paths::within(&to, &row.path) { return Err(SyncError::Failed { message: "A folder can’t go inside itself.".into() }); }
-                match self.remote.rename(&row.path, &to) {
-                    Ok(()) => {}
+                match self.commit(Op::Move { from: row.path.clone(), to: to.clone() }) {
+                    Ok(_) => {}
                     Err(RemoteError::Conflict(message)) => return Err(SyncError::NameTaken { message }),
                     Err(error) => return self.refresh_on(Err(error)),
                 }
@@ -621,14 +650,15 @@ impl Engine {
             let base = base_version.filter(|v| !v.is_empty()).map(str::to_string).or_else(|| Some(row.version.clone()).filter(|v| !v.is_empty()));
             let expect = base.map_or(Expect::Absent, Expect::Version);
             let size = std::fs::metadata(source)?.len();
-            match self.put(&row.path, source, expect, &mut watch) {
+            let mut staged = None;
+            match self.put(&row.path, source, expect, &mut watch, &mut staged) {
                 Ok(version) => { db::update_facts(&self.db(), row.id, size, now_ms(), &version)?; }
                 Err(RemoteError::Conflict(_)) => match self.remote.stat(&row.path)? {
                     // Deleted on tavya meanwhile: the edit is written back where it was.
                     None => {
-                        let version = match self.put(&row.path, source, Expect::Absent, &mut watch) {
+                        let version = match self.put(&row.path, source, Expect::Absent, &mut watch, &mut staged) {
                             Ok(version) => version,
-                            Err(RemoteError::Conflict(_)) => { let (path, version) = self.put_conflict_copy(&row.path, source, &mut watch)?; conflict_copy = Some(path); version }
+                            Err(RemoteError::Conflict(_)) => { let (path, version) = self.put_conflict_copy(&row.path, source, &mut watch, &mut staged)?; conflict_copy = Some(path); version }
                             Err(error) => return self.refresh_on(Err(error)),
                         };
                         if conflict_copy.is_none() { db::update_facts(&self.db(), row.id, size, now_ms(), &version)?; }
@@ -640,7 +670,7 @@ impl Engine {
                     }
                     // Changed on tavya meanwhile: both are kept.
                     Some(server) => {
-                        let (copy, version) = self.put_conflict_copy(&row.path, source, &mut watch)?;
+                        let (copy, version) = self.put_conflict_copy(&row.path, source, &mut watch, &mut staged)?;
                         let parent = Self::live(&self.db(), &item_id(row.parent.unwrap_or(ROOT)))?;
                         let copy = self.record_file(&parent, &copy, source, &version)?;
                         conflict_copy = Some(copy.path);
@@ -673,8 +703,8 @@ impl Engine {
                 _ => {}
             }
         }
-        match self.remote.delete(&row.path) {
-            Ok(()) | Err(RemoteError::NotFound(_)) => {}
+        match self.commit(Op::Delete { path: row.path.clone() }) {
+            Ok(_) | Err(RemoteError::NotFound(_)) => {}
             Err(error) => return self.refresh_on(Err(error)),
         }
         let conn = self.db();

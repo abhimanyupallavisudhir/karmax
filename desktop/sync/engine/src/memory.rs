@@ -34,6 +34,9 @@ struct State {
     /// Calls made, by kind.
     calls: BTreeMap<&'static str, u64>,
     unauthorized: bool,
+    /// Uploads not yet written (stage → commit).
+    staged: BTreeMap<String, Arc<Vec<u8>>>,
+    uploads: u64,
 }
 
 /// A tavya project held in memory. Clones share it: a test keeps one, the engine another.
@@ -248,50 +251,62 @@ impl Remote for MemoryRemote {
         Ok(Downloaded { version: Some(version), size })
     }
 
-    fn write(&self, path: &str, source: &Path, expect: Expect, transfer: &mut dyn Transfer) -> Result<Option<String>, RemoteError> {
-        self.count("write")?;
+    fn stage(&self, _path: &str, source: &Path, transfer: &mut dyn Transfer) -> Result<Staged, RemoteError> {
+        self.count("stage")?;
         let mut bytes = Vec::new();
         std::fs::File::open(source).and_then(|mut f| f.read_to_end(&mut bytes)).map_err(|e| RemoteError::Refused(0, e.to_string()))?;
         if transfer.cancelled() { return Err(RemoteError::Cancelled); }
+        transfer.progress(bytes.len() as u64, bytes.len() as u64);
+        Ok(self.with(|s| {
+            s.uploads += 1;
+            let id = format!("u{}", s.uploads);
+            s.staged.insert(id.clone(), Arc::new(bytes));
+            Staged { id, reusable: true }
+        }))
+    }
+
+    fn commit(&self, op: Op) -> Result<Committed, RemoteError> {
+        self.count("commit")?;
         self.with(|s| {
-            if let Some(error) = s.fail_next_write.take().or_else(|| s.refuse_writes.clone()) { return Err(error); }
-            if !data_place(s, path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("Changing the project’s data needs project:settings:write.".into())); }
-            match (&expect, s.nodes.get(path)) {
-                (Expect::Absent, Some(_)) => return Err(RemoteError::Conflict(format!("{} already exists.", paths::name(path)))),
-                (Expect::Version(_), None) => return Err(RemoteError::Conflict(format!("{} was deleted since you opened it.", paths::name(path)))),
-                (Expect::Version(v), Some(Node::File { version, .. })) if v != version => return Err(RemoteError::Conflict(format!("{} changed since you opened it.", paths::name(path)))),
-                _ => {}
+            let logged = s.log.len();
+            let version = match op {
+                Op::Write { path, staged, expect } => {
+                    if let Some(error) = s.fail_next_write.take().or_else(|| s.refuse_writes.clone()) { return Err(error); }
+                    if !data_place(s, &path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("Changing the project’s data needs project:settings:write.".into())); }
+                    match (&expect, s.nodes.get(&path)) {
+                        (Expect::Absent, Some(_)) => return Err(RemoteError::Conflict(format!("{} already exists.", paths::name(&path)))),
+                        (Expect::Version(_), None) => return Err(RemoteError::Conflict(format!("{} was deleted since you opened it.", paths::name(&path)))),
+                        (Expect::Version(v), Some(Node::File { version, .. })) if v != version => return Err(RemoteError::Conflict(format!("{} changed since you opened it.", paths::name(&path)))),
+                        _ => {}
+                    }
+                    let bytes = s.staged.remove(&staged.id).ok_or_else(|| RemoteError::Refused(400, "No such upload".into()))?;
+                    Some(write_node(s, &path, &bytes, true))
+                }
+                Op::Mkdir { path } => {
+                    if !data_place(s, &path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
+                    if s.nodes.contains_key(&path) { return Err(RemoteError::Conflict("exists".into())); }
+                    make_folders(s, &path);
+                    None
+                }
+                Op::Delete { path } => {
+                    if !data_place(s, &path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
+                    if !s.nodes.contains_key(&path) { return Err(RemoteError::NotFound(format!("Nothing at {path}"))); }
+                    remove_node(s, &path);
+                    None
+                }
+                Op::Move { from, to } => {
+                    if !data_place(s, &from).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
+                    move_node(s, &from, &to)?;
+                    None
+                }
+            };
+            // Each version this change made, as its log rows carry it.
+            let mut revisions: Vec<(String, String)> = Vec::new();
+            for (_, change) in &s.log[logged..] {
+                let made = (change.place.clone(), change.version.clone());
+                if !revisions.contains(&made) { revisions.push(made); }
             }
-            transfer.progress(bytes.len() as u64, bytes.len() as u64);
-            Ok(Some(write_node(s, path, &bytes, true)))
-        })
-    }
-
-    fn mkdir(&self, path: &str) -> Result<(), RemoteError> {
-        self.count("mkdir")?;
-        self.with(|s| {
-            if !data_place(s, path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
-            if s.nodes.contains_key(path) { return Err(RemoteError::Conflict("exists".into())); }
-            make_folders(s, path);
-            Ok(())
-        })
-    }
-
-    fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        self.count("delete")?;
-        self.with(|s| {
-            if !data_place(s, path).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
-            if !s.nodes.contains_key(path) { return Err(RemoteError::NotFound(format!("Nothing at {path}"))); }
-            remove_node(s, path);
-            Ok(())
-        })
-    }
-
-    fn rename(&self, from: &str, to: &str) -> Result<(), RemoteError> {
-        self.count("rename")?;
-        self.with(|s| {
-            if !data_place(s, from).is_some_and(|p| p.writable) { return Err(RemoteError::Forbidden("read-only".into())); }
-            move_node(s, from, to)
+            Ok(Committed { version, revisions })
         })
     }
 }

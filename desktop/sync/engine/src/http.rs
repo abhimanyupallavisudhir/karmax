@@ -67,7 +67,8 @@ impl Http {
     }
 
     /// A file of any size staged for `files/changes`: the upload id to write.
-    fn stage(&self, path: &str, source: &Path, transfer: &mut dyn Transfer) -> Result<String, RemoteError> {
+    /// The upload's id, and whether it is resumable (kept until a write uses it).
+    fn upload(&self, path: &str, source: &Path, transfer: &mut dyn Transfer) -> Result<(String, bool), RemoteError> {
         let size = std::fs::metadata(source).map_err(local)?.len();
         if size < ONE_REQUEST_MAX {
             let mut bytes = Vec::with_capacity(size as usize);
@@ -77,7 +78,7 @@ impl Http {
                 .header("content-type", "application/octet-stream").send(&bytes[..]).map_err(transport)?;
             let body = json_of(response)?;
             transfer.progress(size, size);
-            return body["upload"].as_str().map(str::to_string).ok_or_else(|| RemoteError::Unavailable("The server did not name the upload.".into()));
+            return body["upload"].as_str().map(|id| (id.to_string(), false)).ok_or_else(|| RemoteError::Unavailable("The server did not name the upload.".into()));
         }
         // Resumable (tus 1.0, features/project-files § Resumable uploads): parts chunked into the data as they arrive.
         let metadata = format!("path {}", base64::engine::general_purpose::STANDARD.encode(path));
@@ -126,7 +127,7 @@ impl Http {
                 }
             }
         }
-        Ok(id)
+        Ok((id, true))
     }
 
     fn offset_of(&self, url: &str) -> Result<u64, RemoteError> {
@@ -184,17 +185,28 @@ impl Remote for Http {
         self.download_version(path, offset, length, expect, out, transfer)
     }
 
-    fn write(&self, path: &str, source: &Path, expect: Expect, transfer: &mut dyn Transfer) -> Result<Option<String>, RemoteError> {
-        let upload = self.stage(path, source, transfer)?;
+    fn stage(&self, path: &str, source: &Path, transfer: &mut dyn Transfer) -> Result<Staged, RemoteError> {
+        let (id, reusable) = self.upload(path, source, transfer)?;
         if transfer.cancelled() { return Err(RemoteError::Cancelled); }
-        let expect = match expect { Expect::Absent => Value::Null, Expect::Version(v) => Value::String(v) };
-        let body = self.changes(json!([{ "op": "write", "path": path, "upload": upload, "expect": expect }]))?;
-        Ok(body["versions"][path].as_str().map(str::to_string))
+        Ok(Staged { id, reusable })
     }
 
-    fn mkdir(&self, path: &str) -> Result<(), RemoteError> { self.changes(json!([{ "op": "mkdir", "path": path }])).map(|_| ()) }
-    fn delete(&self, path: &str) -> Result<(), RemoteError> { self.changes(json!([{ "op": "delete", "path": path }])).map(|_| ()) }
-    fn rename(&self, from: &str, to: &str) -> Result<(), RemoteError> { self.changes(json!([{ "op": "move", "from": from, "to": to }])).map(|_| ()) }
+    fn commit(&self, op: Op) -> Result<Committed, RemoteError> {
+        let change = match &op {
+            Op::Write { path, staged, expect } => {
+                let expect = match expect { Expect::Absent => Value::Null, Expect::Version(v) => Value::String(v.clone()) };
+                json!({ "op": "write", "path": path, "upload": staged.id, "expect": expect })
+            }
+            Op::Mkdir { path } => json!({ "op": "mkdir", "path": path }),
+            Op::Delete { path } => json!({ "op": "delete", "path": path }),
+            Op::Move { from, to } => json!({ "op": "move", "from": from, "to": to }),
+        };
+        let body = self.changes(json!([change]))?;
+        let version = match &op { Op::Write { path, .. } => body["versions"][path.as_str()].as_str().map(str::to_string), _ => None };
+        let revisions = body["revisions"].as_object().map(|places| places.iter()
+            .filter_map(|(place, revision)| revision.as_str().map(|r| (place.clone(), r.to_string()))).collect()).unwrap_or_default();
+        Ok(Committed { version, revisions })
+    }
 }
 
 impl Http {

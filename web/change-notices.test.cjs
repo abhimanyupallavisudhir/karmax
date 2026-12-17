@@ -88,7 +88,7 @@ test('the socket hands notices over, shown or not, names this tab, and resumes w
   let reloads = 0;
   const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { clientId: 'tab_abcdefgh', projectId: 'p', selected: 't9', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {} },
     location: { protocol: 'https:', host: 'example.test' }, WebSocket: function (url) { urls.push(url); this.close = () => {}; }, document, URLSearchParams,
-    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, reloadShown: () => reloads++,
+    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, noteFinderChange: () => {}, reloadShown: () => reloads++,
     patchTaskListFromEvent: () => { throw new Error('a notice is not an event'); } });
   vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('isCrossProjectList')}\n${fn('inboxEventChanges')}`, ctx);
   ctx.connectWs();

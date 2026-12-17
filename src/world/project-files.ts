@@ -78,7 +78,36 @@ export function listingPageOf(params: URLSearchParams): ListingPage | { error: s
   return page;
 }
 
-const codePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+/** Names in code-point order (UTF-8 byte order: what Rust, Swift and restic sort by), not JavaScript's UTF-16 order,
+ * which puts U+10000 and above before U+E000–U+FFFF. */
+export function codePointOrder(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && i < b.length) {
+    const x = a.codePointAt(i)!, y = b.codePointAt(i)!;
+    if (x !== y) return x - y;
+    i += x > 0xffff ? 2 : 1;
+  }
+  return (a.length - i) - (b.length - i);
+}
+
+/** What one page of a folder needs from its entries (already in code-point order): those after `after`, at most one
+ * more than `limit` (so the page knows more remain); a binary search, so a page of a 100k folder reads its page only. */
+export function treePage<E extends { name: string }>(sorted: readonly E[], page: Pick<ListingPage, 'after' | 'limit'>): E[] {
+  let low = 0;
+  if (page.after !== undefined) {
+    let high = sorted.length;
+    while (low < high) { const mid = (low + high) >>> 1; if (codePointOrder(sorted[mid]!.name, page.after) <= 0) low = mid + 1; else high = mid; }
+  }
+  return sorted.slice(low, page.limit === undefined ? undefined : low + page.limit + 1);
+}
+
+/** A tree's entries in code-point order, sorted once per tree (trees are cached and never change). */
+const sortedTrees = new WeakMap<readonly SnapshotEntry[], SnapshotEntry[]>();
+function inCodePointOrder(tree: readonly SnapshotEntry[]): SnapshotEntry[] {
+  let sorted = sortedTrees.get(tree);
+  if (!sorted) { sorted = [...tree].sort((a, b) => codePointOrder(a.name, b.name)); sortedTrees.set(tree, sorted); }
+  return sorted;
+}
 
 /** A directory's entries as `page` asks: unchanged without it; with `limit`, one page and `next` while more remain. */
 export function pageListing<T extends FileNode>(node: T, page: ListingPage): T & { next?: string } {
@@ -87,7 +116,7 @@ export function pageListing<T extends FileNode>(node: T, page: ListingPage): T &
   let next: string | undefined;
   if (page.limit !== undefined || page.after !== undefined) {
     const after = page.after;
-    entries = [...entries].sort((a, b) => codePoints(a.name, b.name)).filter((entry) => after === undefined || entry.name > after);
+    entries = [...entries].sort((a, b) => codePointOrder(a.name, b.name)).filter((entry) => after === undefined || codePointOrder(entry.name, after) > 0);
     if (page.limit !== undefined && entries.length > page.limit) { entries = entries.slice(0, page.limit); next = entries.at(-1)!.name; }
   }
   if (page.versions) entries = entries.map((entry) => {
@@ -143,6 +172,9 @@ export interface FileReadOptions {
   hideIgnored?: boolean;
   /** A task's world: its last save even while it runs (a live read failed: it parked meanwhile). */
   saved?: boolean;
+  /** Only this page of a data folder is needed (pageListing still pages the result): a big folder's other entries
+   * are never built. */
+  page?: ListingPage;
 }
 
 /** Where a view's changes go: a task's world, or each repository's branch
@@ -972,7 +1004,7 @@ export class ProjectFiles {
       const repositories = layout.checkouts.filter((candidate) => candidate.segments.length === segments.length + 1 && startsWith(candidate.segments, segments))
         .map((repository): FileEntry => ({ name: repository.segments.at(-1)!, kind: 'directory', mount: repository.role === 'project-wiki' ? 'wiki' : 'repository' }));
       return {
-        stat: async () => withView(await this.dataStat(mount, inside, display, layout.mounts, segments, repositories)),
+        stat: async () => withView(await this.dataStat(mount, inside, display, layout.mounts, segments, repositories, options.page)),
         open: (consume) => this.dataOpen(mount, inside, display, (file) => consume({ ...file, node: withView(file.node) })),
       };
     }
@@ -1214,7 +1246,7 @@ export class ProjectFiles {
     return (await this.listing(repository, snapshot, '')).find((entry) => entry.type === 'file');
   }
 
-  private async dataStat(mount: Mount, inside: string[], display: string, mounts: Mount[], segments: string[], repositories: FileEntry[] = []): Promise<FileNode> {
+  private async dataStat(mount: Mount, inside: string[], display: string, mounts: Mount[], segments: string[], repositories: FileEntry[] = [], page?: ListingPage): Promise<FileNode> {
     const version = await this.dataVersion(mount);
     const source: FileSource = version?.source ?? { kind: 'data', id: mount.id, name: mount.name, access: mount.access };
     const nested = merge(overlayEntries(mounts.filter((other) => other !== mount), segments, true), repositories);
@@ -1241,8 +1273,17 @@ export class ProjectFiles {
     }
     const snapshot = version.snapshotOf(inside)!;
     if (!snapshot) throw new FileNotFoundError(`Nothing at ${display}`);
-    const directory = async (dir: string): Promise<FileNode> => ({ path: display, kind: 'directory', source,
-      entries: sortEntries(merge((await this.listing(version.repository, snapshot, dir)).map(asEntry), nested)), version: tag(snapshot, dir) });
+    const directory = async (dir: string): Promise<FileNode> => {
+      const tree = await this.listing(version.repository, snapshot, dir);
+      if (page && (page.limit !== undefined || page.after !== undefined)) {
+        // One page (wiki planned/files-drive P4-2): the entries after `after` that can be on it, and what is mounted
+        // there; pageListing orders and cuts them as it would the whole folder.
+        const after = page.after;
+        const mounted = nested.filter((entry) => after === undefined || codePointOrder(entry.name, after) > 0);
+        return { path: display, kind: 'directory', source, entries: merge(treePage(inCodePointOrder(tree), page).map(asEntry), mounted), version: tag(snapshot, dir) };
+      }
+      return { path: display, kind: 'directory', source, entries: sortEntries(merge(tree.map(asEntry), nested)), version: tag(snapshot, dir) };
+    };
     if (!inside.length) return directory('');
     const parent = inside.slice(0, -1).join('/');
     const entry = (await this.listing(version.repository, snapshot, parent)).find((candidate) => candidate.name === inside.at(-1));

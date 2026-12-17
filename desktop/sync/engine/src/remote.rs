@@ -124,10 +124,38 @@ pub trait Remote: Send + Sync {
     /// Bytes `offset`.. (`length` of them, or to the end) into `out`; of version `expect` when given (else Conflict).
     fn download(&self, path: &str, offset: u64, length: Option<u64>, expect: Option<&str>, out: &mut dyn Write, transfer: &mut dyn Transfer)
         -> Result<Downloaded, RemoteError>;
-    /// A file's new content from `source`, logged as a sync client's (`via: sync`); its version now, when the server says.
-    fn write(&self, path: &str, source: &Path, expect: Expect, transfer: &mut dyn Transfer) -> Result<Option<String>, RemoteError>;
-    fn mkdir(&self, path: &str) -> Result<(), RemoteError>;
-    /// Into tavya's Trash.
-    fn delete(&self, path: &str) -> Result<(), RemoteError>;
-    fn rename(&self, from: &str, to: &str) -> Result<(), RemoteError>;
+    /// A file's new content from `source`, uploaded (resumably when big) but not yet written anywhere: `commit` writes it.
+    fn stage(&self, path: &str, source: &Path, transfer: &mut dyn Transfer) -> Result<Staged, RemoteError>;
+    /// One change, logged as a sync client's (`via: sync`). Short: the bytes were staged before.
+    fn commit(&self, op: Op) -> Result<Committed, RemoteError>;
 }
+
+/// Bytes staged on tavya for a write: an upload's handle, and whether a refused write leaves it for another try (a
+/// resumable upload does; a one-request upload is gone after any answer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Staged { pub id: String, pub reusable: bool }
+
+/// One change to tavya's Files.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Write { path: String, staged: Staged, expect: Expect },
+    Mkdir { path: String },
+    /// Into tavya's Trash.
+    Delete { path: String },
+    Move { from: String, to: String },
+}
+
+impl Op {
+    /// The paths the change names (whose log rows are the change's own).
+    pub fn paths(&self) -> Vec<&str> {
+        match self {
+            Op::Write { path, .. } | Op::Mkdir { path } | Op::Delete { path } => vec![path],
+            Op::Move { from, to } => vec![from, to],
+        }
+    }
+}
+
+/// What a change made: a written file's version (when the server says), and each data place's version it made (place
+/// id → version), which the log's rows of this change carry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Committed { pub version: Option<String>, pub revisions: Vec<(String, String)> }

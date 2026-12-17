@@ -12,11 +12,13 @@ here="$(pwd)"
 sync="$here/../sync"
 version="${TAVYA_VERSION:-$(node -p "require('../package.json').version")}"
 mkdir -p build
+# The extension runs from macOS 13: the engine and the C it builds (aws-lc, SQLite) too, else the linker warns and an
+# older Mac could meet instructions it lacks.
+export MACOSX_DEPLOYMENT_TARGET=13.0
 
 echo "── engine (Rust), arm64 + x86_64"
 rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-(cd "$sync" && MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p tavya-sync --target aarch64-apple-darwin --target x86_64-apple-darwin)
-(cd "$sync" && cargo rustc --release -p tavya-sync --lib --crate-type staticlib --target aarch64-apple-darwin -- --print native-static-libs 2>&1 | grep native-static-libs || true)
+(cd "$sync" && cargo build --release -p tavya-sync --target aarch64-apple-darwin --target x86_64-apple-darwin)
 rm -rf build/lib build/include build/bindings build/swift build/TavyaSyncFFI.xcframework
 mkdir -p build/lib build/include build/swift/TavyaSync
 lipo -create "$sync/target/aarch64-apple-darwin/release/libtavya_sync.a" "$sync/target/x86_64-apple-darwin/release/libtavya_sync.a" -output build/lib/libtavya_sync.a
