@@ -1,0 +1,75 @@
+(node:7) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+  tavya 1.0.0  — an AI-era todo list on a durable substrate
+
+  • Connecting to Temporal…
+  • Temporal production service at temporal:7233 (karmax)
+  • PostgreSQL application database
+2026-12-17T17:29:07.276Z ERROR [Better Auth]: Database schema mismatch
+
+  Missing tables
+    user, session, account, verification
+
+  help: Run `npx auth migrate` to add the missing tables and columns.
+  • Authorizer approves only: 0 Task default(s), 0 task route(s), 0 Authorizer(s) updated
+  • Task Authorizer: 0 Task default(s) name their Authorizer, 0 kept
+  • Approval budgets: 0 Authorizer(s) start at $10, 0 kept their budget
+  • GitHub capabilities: 0 stored grant(s) upgraded
+  • repository:create: 0 customized level(s), 0 stored grant(s)
+  • Authorizer words: 0 task title(s) and 0 decide call(s) renamed
+  • Memory budget: 2560 MiB; gateway heap 384 MiB, worker heaps 768 MiB each; workflow cache 156, 16 workflow-task slots
+[search] announced 44 changed public pages
+(node:126) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+  • Worker started
+  • Pricing: models, generation, dictation and app tools at cost + fees since 2026-12-17T17:29:11.510Z (from this boot) (OpenRouter ×1.1722, other ×1.1111); computers ×2
+
+  ✓ tavya is running:  https://roundtrip.invalid
+
+  (first run — create the initial administrator in the browser)
+  • Authorizer words: 0 autonomy wiki page(s) renamed
+
+  shutting down…
+  ! Activity worker failed: Error: worker process exited before completing its accepted work
+    at ChildProcess.<anonymous> (/app/src/temporal/worker-process.ts:162:23)
+    at Object.onceWrapper (node:events:634:26)
+    at ChildProcess.emit (node:events:519:28)
+    at maybeClose (node:internal/child_process:1101:16)
+    at ChildProcess._handle.onexit (node:internal/child_process:304:5)
+    at Process.callbackTrampoline (node:internal/async_hooks:130:17)
+  • Could not put the wiki of org_personal in Git: Command failed: git -C /var/lib/karmax/content/wiki/organization/org_personal ls-remote --heads origin refs/heads/main
+fatal: unable to access 'http://127.0.0.1:4505/git/repo_mxru37g51f4db8f052/organization-wiki-personal.git/': Failed to connect to 127.0.0.1 port 4505 after 0 ms: Couldn't connect to server
+
+[interval] job failed: Error [TransformError]: The service is no longer running
+    at /app/node_modules/esbuild/lib/main.js:999:38
+    at sendRequest (/app/node_modules/esbuild/lib/main.js:880:36)
+    at start (/app/node_modules/esbuild/lib/main.js:998:9)
+    at Object.transform2 [as transform] (/app/node_modules/esbuild/lib/main.js:1059:5)
+    at /app/node_modules/esbuild/lib/main.js:2333:77
+    at new Promise (<anonymous>)
+    at Object.transform (/app/node_modules/esbuild/lib/main.js:2333:36)
+    at transform (/app/node_modules/esbuild/lib/main.js:2168:62)
+    at file:///app/node_modules/tsx/dist/index-XurvG3JN.mjs:14:3037
+    at applyTransformers (file:///app/node_modules/tsx/dist/index-XurvG3JN.mjs:14:1266)
+(node:7) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+  tavya 1.0.0  — an AI-era todo list on a durable substrate
+
+  • Operator settings from /var/lib/karmax/karmax.env
+  • Connecting to Temporal…
+  • Temporal production service at temporal:7233 (karmax)
+  • PostgreSQL application database
+  • Automation sponsors: 0 series given one, 0 whose sponsor left given another, 1 with nobody to sponsor them
+  • Memory budget: 2560 MiB; gateway heap 384 MiB, worker heaps 768 MiB each; workflow cache 156, 16 workflow-task slots
+(node:76) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+  • Worker started
+  • Pricing: models, generation, dictation and app tools at cost + fees since 2026-12-17T17:29:11.510Z (OpenRouter ×1.1722, other ×1.1111); computers ×2
+
+  ✓ tavya is running:  https://roundtrip.invalid
+
+  (first run — create the initial administrator in the browser)
+  • Purged 4 expired token(s) and 0 aged webhook delivery id(s)
+  • trigger dispatcher armed 2 task(s)

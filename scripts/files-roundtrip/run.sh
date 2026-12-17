@@ -7,7 +7,9 @@
 # (src/world/restic-release.json, checked against its digests), samples the
 # app container's memory every 0.5 s, and runs roundtrip.ts against
 # https://roundtrip.invalid. Results go to $RT_ROOT/results/<name>-<sha12>/:
-# steps.json, numbers.json, log.txt, restic-check-*.log, rss.tsv, app.log.
+# steps.json, numbers.json, log.txt, restic-check-*.txt, restic-version.txt,
+# app-env.txt, stack-up.txt, rss.tsv, app-log.txt (all .txt/.json/.tsv: the
+# repository ignores *.log, so results stay committable).
 # Needs RT_S3_ENDPOINT, RT_S3_BUCKET and $RT_ROOT/secrets/s3_* (stack.sh).
 set -euo pipefail
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -31,7 +33,7 @@ if ! echo "$binary_sum  $RESTIC" | sha256sum -c --quiet 2>/dev/null; then
 fi
 "$RESTIC" version | tee "$OUT/restic-version.txt"
 
-RT_INSTANCE=roundtrip-$name "$HERE/stack.sh" up "$sha" 2>&1 | tee "$OUT/stack-up.log"
+RT_INSTANCE=roundtrip-$name "$HERE/stack.sh" up "$sha" 2>&1 | tee "$OUT/stack-up.txt"
 export COMPOSE_PROJECT_NAME=karmax-rt
 app=$(docker ps -q --filter label=com.docker.compose.project=karmax-rt --filter label=com.docker.compose.service=app | head -n1)
 docker exec "$app" sh -c 'echo "revision $(cat /app/.revision 2>/dev/null || true)"; env | grep -E "^KARMAX_(INSTANCE|OBJECT_STORE|S3_BUCKET|RESTIC_NATIVE)=" || true' | tee "$OUT/app-env.txt"
@@ -55,6 +57,6 @@ docker run --rm --network host --add-host roundtrip.invalid:127.0.0.1 \
   --restic /rt/restic --rss /out/rss.tsv --s3 "$RT_S3_ENDPOINT,$RT_S3_BUCKET,/rt/secrets/s3_access_key_id,/rt/secrets/s3_secret_access_key" "$@"
 status=$?
 set -e
-docker logs "$app" > "$OUT/app.log" 2>&1 || true
+docker logs "$app" > "$OUT/app-log.txt" 2>&1 || true
 echo "round trip $name at $sha: client exit $status; results in $OUT"
 exit "$status"

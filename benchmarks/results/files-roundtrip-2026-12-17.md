@@ -44,10 +44,30 @@ against master. Script and how to re-run it:
 | E1 a NEW task restores the data; sha256 of every file, the count, deleted files gone | passed: 22,969/22,969 match, 0 missing/extra/mismatched, 79 deleted files gone | passed (same) | passed: 20,006/20,006 |
 
 Master's log lists its 9 NOT RUN steps twice (15 lines; a client bug fixed in
-985c2eb0d). Logs: [branch-985c2eb0d580/](files-roundtrip-2026-12-17/branch-985c2eb0d580/log.txt),
-[branch-40d084439fd1/](files-roundtrip-2026-12-17/branch-40d084439fd1/log.txt),
-[master-748043e4ad55/](files-roundtrip-2026-12-17/master-748043e4ad55/log.txt); each directory
-also holds `steps.json`, `numbers.json`, the `restic-check-*.log`, `rss.tsv`, the app's log and the stack's install log.
+985c2eb0d). Every run's files are listed under [Logs](#logs) below.
+
+## Logs
+
+Every file each run wrote, as saved on the server. The `restic check` logs, the
+app logs and the install logs were first written as `*.log`, which the
+repository ignores, so they reached Git only after review, renamed to `.txt`
+(the `log` fields in `numbers.json` were renamed to match; nothing else
+changed). `run.sh` and `roundtrip.ts` now write these names. Timing runs make no
+`restic check`; master's run reaches only D1's.
+
+| | `branch-985c2eb0d580` | `branch-40d084439fd1` | `master-748043e4ad55` | `timing-branch-985c2eb0d580` | `timing-branch-40d084439fd1` | `timing-master-748043e4ad55` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Step log (passed / FAILED / NOT RUN) | [log.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/log.txt) | [log.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/log.txt) | [log.txt](files-roundtrip-2026-12-17/master-748043e4ad55/log.txt) | [log.txt](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/log.txt) | [log.txt](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/log.txt) | [log.txt](files-roundtrip-2026-12-17/timing-master-748043e4ad55/log.txt) |
+| Each step's result | [steps.json](files-roundtrip-2026-12-17/branch-985c2eb0d580/steps.json) | [steps.json](files-roundtrip-2026-12-17/branch-40d084439fd1/steps.json) | [steps.json](files-roundtrip-2026-12-17/master-748043e4ad55/steps.json) | [steps.json](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/steps.json) | [steps.json](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/steps.json) | [steps.json](files-roundtrip-2026-12-17/timing-master-748043e4ad55/steps.json) |
+| Numbers | [numbers.json](files-roundtrip-2026-12-17/branch-985c2eb0d580/numbers.json) | [numbers.json](files-roundtrip-2026-12-17/branch-40d084439fd1/numbers.json) | [numbers.json](files-roundtrip-2026-12-17/master-748043e4ad55/numbers.json) | [numbers.json](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/numbers.json) | [numbers.json](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/numbers.json) | [numbers.json](files-roundtrip-2026-12-17/timing-master-748043e4ad55/numbers.json) |
+| `restic check --read-data` after B3 | [restic-check-after-trash-restore.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/restic-check-after-trash-restore.txt) | [restic-check-after-trash-restore.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/restic-check-after-trash-restore.txt) | — | — | — | — |
+| `restic check --read-data` after B5 | [restic-check-after-delete-forever.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/restic-check-after-delete-forever.txt) | [restic-check-after-delete-forever.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/restic-check-after-delete-forever.txt) | — | — | — | — |
+| `restic check --read-data` after D1 | [restic-check-after-prune.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/restic-check-after-prune.txt) | [restic-check-after-prune.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/restic-check-after-prune.txt) | [restic-check-after-prune.txt](files-roundtrip-2026-12-17/master-748043e4ad55/restic-check-after-prune.txt) | — | — | — |
+| `restic version` | [restic-version.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/restic-version.txt) | [restic-version.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/restic-version.txt) | [restic-version.txt](files-roundtrip-2026-12-17/master-748043e4ad55/restic-version.txt) | [restic-version.txt](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/restic-version.txt) | [restic-version.txt](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/restic-version.txt) | [restic-version.txt](files-roundtrip-2026-12-17/timing-master-748043e4ad55/restic-version.txt) |
+| App revision and storage settings | [app-env.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/app-env.txt) | [app-env.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/app-env.txt) | [app-env.txt](files-roundtrip-2026-12-17/master-748043e4ad55/app-env.txt) | [app-env.txt](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/app-env.txt) | [app-env.txt](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/app-env.txt) | [app-env.txt](files-roundtrip-2026-12-17/timing-master-748043e4ad55/app-env.txt) |
+| App memory every 0.5 s | [rss.tsv](files-roundtrip-2026-12-17/branch-985c2eb0d580/rss.tsv) | [rss.tsv](files-roundtrip-2026-12-17/branch-40d084439fd1/rss.tsv) | [rss.tsv](files-roundtrip-2026-12-17/master-748043e4ad55/rss.tsv) | [rss.tsv](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/rss.tsv) | [rss.tsv](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/rss.tsv) | [rss.tsv](files-roundtrip-2026-12-17/timing-master-748043e4ad55/rss.tsv) |
+| App container log | [app-log.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/app-log.txt) | [app-log.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/app-log.txt) | [app-log.txt](files-roundtrip-2026-12-17/master-748043e4ad55/app-log.txt) | [app-log.txt](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/app-log.txt) | [app-log.txt](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/app-log.txt) | [app-log.txt](files-roundtrip-2026-12-17/timing-master-748043e4ad55/app-log.txt) |
+| Stack install log | [stack-up.txt](files-roundtrip-2026-12-17/branch-985c2eb0d580/stack-up.txt) | [stack-up.txt](files-roundtrip-2026-12-17/branch-40d084439fd1/stack-up.txt) | [stack-up.txt](files-roundtrip-2026-12-17/master-748043e4ad55/stack-up.txt) | [stack-up.txt](files-roundtrip-2026-12-17/timing-branch-985c2eb0d580/stack-up.txt) | [stack-up.txt](files-roundtrip-2026-12-17/timing-branch-40d084439fd1/stack-up.txt) | [stack-up.txt](files-roundtrip-2026-12-17/timing-master-748043e4ad55/stack-up.txt) |
 
 ## Timing — branch vs master, 3 rounds each, same server, medians
 

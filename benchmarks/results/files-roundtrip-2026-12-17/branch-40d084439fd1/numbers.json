@@ -180,17 +180,17 @@
     "after-trash-restore": {
       "exit": 0,
       "ms": 21634,
-      "log": "restic-check-after-trash-restore.log"
+      "log": "restic-check-after-trash-restore.txt"
     },
     "after-delete-forever": {
       "exit": 0,
       "ms": 17462,
-      "log": "restic-check-after-delete-forever.log"
+      "log": "restic-check-after-delete-forever.txt"
     },
     "after-prune": {
       "exit": 0,
       "ms": 20237,
-      "log": "restic-check-after-prune.log"
+      "log": "restic-check-after-prune.txt"
     }
   },
   "concurrency": {

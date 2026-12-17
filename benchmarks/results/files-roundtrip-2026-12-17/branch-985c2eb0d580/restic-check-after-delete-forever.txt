@@ -1,0 +1,15 @@
+using temporary cache in /out/restic-cache/restic-check-cache-3637718011
+load indexes
+check all packs
+check snapshots, trees and blobs
+[0:00] 100.00%  15 / 15 snapshots
+read all data
+[0:02] 12.42%  39 / 314 packs
+[0:04] 27.07%  85 / 314 packs
+[0:06] 36.94%  116 / 314 packs
+[0:08] 51.91%  163 / 314 packs
+[0:10] 65.92%  207 / 314 packs
+[0:12] 80.89%  254 / 314 packs
+[0:14] 92.36%  290 / 314 packs
+[0:15] 100.00%  314 / 314 packs
+no errors were found
