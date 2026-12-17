@@ -189,7 +189,8 @@ impl Session {
         let mut seen = HashSet::new();
         let shown: Vec<&Item> = items.iter().filter(|item| names::valid_local(&item.name) && seen.insert(names::fold(&item.name))).collect();
         let total = shown.len();
-        super::service::log(&format!("list {full}: {total} items in {} ms", started.elapsed().as_millis()));
+        super::service::log(&format!("list {full}: {total} items from the engine in {} ms", started.elapsed().as_millis()));
+        let placing = Instant::now();
         if total == 0 {
             if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &[], 0, true) { super::service::log(&format!("list {full}: transfer: {}", e.message())); }
             return;
@@ -203,6 +204,7 @@ impl Session {
             }
             let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
         }
+        super::service::log(&format!("list {full}: {total} placeholders made in {} ms", placing.elapsed().as_millis()));
     }
 
     fn list_all(&self, id: &str) -> Result<Vec<Item>, SyncError> {

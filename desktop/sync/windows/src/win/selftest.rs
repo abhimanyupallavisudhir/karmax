@@ -438,7 +438,10 @@ pub fn bench(base: &Path, fs_exe: &Path, files: u32, rows: u32, big_gib: u64) ->
     let result = outcome?;
     Ok(json!({ "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         "windows": windows_version(), "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
-        "setupMs": setup_ms, "providerPeakMiB": peak_mib(), "remote": "in-memory tavya (tavya_sync::memory)", "results": result }))
+        "setupMs": setup_ms, "providerPeakMiB": peak_mib(), "remote": "in-memory tavya (tavya_sync::memory)", "results": result,
+        // Where the first listing's time went (the provider's own log: engine vs placeholders made).
+        "providerLog": std::fs::read_to_string(service::home().join("provider.log")).unwrap_or_default().lines()
+            .filter(|l| l.contains(&tag) && (l.contains("items from the engine") || l.contains("placeholders made"))).map(str::to_string).collect::<Vec<_>>() }))
 }
 
 /// This process's peak working set (it is the provider here).

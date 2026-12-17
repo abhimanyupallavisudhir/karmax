@@ -1,6 +1,6 @@
 //! Which bytes a download fetches. Cloud Files asks for a required range (what the app is waiting for) and offers an
 //! optional one (what it may read next); the layer fetches the required range, aligned to 4 KiB as Cloud Files wants,
-//! plus up to 8 MiB of read-ahead inside the optional range, so a video or a PDF opens without downloading the whole
+//! plus read-ahead to 8 MiB past its start (the end of the file at most), so a video or a PDF opens without downloading the whole
 //! file and plays without a round trip per read. The engine reads it by range (`fetch_range`, `files/raw` with
 //! `Range` and `If-Match`) and the layer hands it over in 1 MiB transfers.
 
@@ -13,9 +13,12 @@ pub fn fetch_window(required_offset: u64, required_length: u64, optional_offset:
     if size == 0 { return (0, 0); }
     let start = (required_offset.min(size) / ALIGN) * ALIGN;
     let required_end = required_offset.saturating_add(required_length).min(size);
+    // Read-ahead past what the app asked for, also beyond the optional range: Cloud Files takes any range of the file
+    // (a provider may even hydrate in the background, outside a callback), and fewer, larger reads are what make a
+    // sequential read fast (the Windows runner measured 13 MiB/s when only the asked ranges were fetched).
     let optional_end = if optional_length > 0 { optional_offset.saturating_add(optional_length).min(size) } else { required_end };
-    let ahead = start.saturating_add(READ_AHEAD).min(optional_end.max(required_end));
-    let mut end = required_end.max(ahead);
+    let ahead = start.saturating_add(READ_AHEAD).min(size);
+    let mut end = required_end.max(ahead).max(optional_end.min(start.saturating_add(READ_AHEAD)));
     end = end.div_ceil(ALIGN).saturating_mul(ALIGN);
     if end > size { end = size; }
     (start, end.saturating_sub(start))
@@ -42,7 +45,7 @@ mod tests {
     #[test]
     fn small_files_come_whole() {
         assert_eq!(fetch_window(0, 4096, 0, 300_000, 300_000), (0, 300_000));
-        assert_eq!(fetch_window(1000, 50, 0, 0, 300_000), (0, 4096));
+        assert_eq!(fetch_window(1000, 50, 0, 0, 300_000), (0, 300_000), "a small file comes whole on its first read");
         assert_eq!(fetch_window(0, 10, 0, 0, 10), (0, 10));
         assert_eq!(fetch_window(0, 0, 0, 0, 0), (0, 0));
     }
@@ -55,8 +58,8 @@ mod tests {
         // Near the end: aligned, and to the end of the file at most.
         let (start, length) = fetch_window(gb5 - 1000, 1000, gb5 - 1000, 1000, gb5);
         assert_eq!((start % ALIGN, start + length), (0, gb5));
-        // Unaligned in the middle, no optional range: only the required range, aligned outwards.
-        assert_eq!(fetch_window(5000, 100, 0, 0, gb5), (4096, 4096));
+        // Unaligned in the middle, no optional range: from the aligned start, 8 MiB ahead.
+        assert_eq!(fetch_window(5000, 100, 0, 0, gb5), (4096, READ_AHEAD));
         // The required range is always covered, even past the read-ahead.
         assert_eq!(fetch_window(0, 20 << 20, 0, 0, gb5), (0, 20 << 20));
     }
