@@ -244,6 +244,19 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
+  it('says what camera backup reads and sends, only when it is turned on (2026-12-14.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Phone apps')!;
+    const phones = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(phones).toContain('Camera backup: only when you turn it on');
+    expect(phones).toContain('the originals of new photos and videos');
+    expect(phones).toContain('in the background');
+    expect(phones).toContain('Deleting a photo on the phone does not delete it from tavya');
+    expect(phones).not.toContain('do not read your contacts, location or photos');
+    expect(phones).toContain('read your photos only for Camera backup');
+    expect(POLICY_VERSION).toBe('2026-12-14.1');
+  });
+
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
     const privacy = policyDocument('privacy')!;
     const section = (heading: string) => {

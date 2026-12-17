@@ -3,7 +3,7 @@
 // why, per bundle. So each bundle that compiles such a call (the app; the Share Extension,
 // which compiles Shared/TavyaShared.swift) ships a PrivacyInfo.xcprivacy in its Resources, and
 // the reasons cover what its sources call. Also: no tracking, and no background modes the app
-// does not use (App Review 2.5.4).
+// does not use (App Review 2.5.4): camera backup's processing task is the one it uses.
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -32,7 +32,7 @@ function inResources(target: string): boolean {
   const phase = /(\w+) \/\* Resources \*\//.exec(block)![1]!;
   return new RegExp(`${phase} /\\* Resources \\*/ = \\{[\\s\\S]*?files = \\(([\\s\\S]*?PrivacyInfo\\.xcprivacy in Resources[\\s\\S]*?)\\);`).test(project);
 }
-const swiftFile = (name: string) => ['App', 'Shared', 'ShareExtension'].map((dir) => path.join(dir, name)).find((file) => fs.existsSync(path.join(IOS, file)))!;
+const swiftFile = (name: string) => ['App', 'Shared', 'ShareExtension', '../CameraBackupCore/Sources/CameraBackupCore'].map((dir) => path.join(dir, name)).find((file) => fs.existsSync(path.join(IOS, file)))!;
 const declared = (manifest: string, category: string) =>
   [...(new RegExp(`<string>${category}</string>\\s*<key>NSPrivacyAccessedAPITypeReasons</key>\\s*<array>([\\s\\S]*?)</array>`).exec(manifest)?.[1] ?? '')
     .matchAll(/<string>([^<]+)<\/string>/g)].map((match) => match[1]!);
@@ -54,9 +54,14 @@ describe('iOS privacy manifests', () => {
     });
   }
 
-  it('the app asks for no background mode, and says what the microphone, speech recognition and camera are for', () => {
+  it('the app asks only for camera backup\'s background processing, and says what the microphone, speech recognition, camera and photos are for', () => {
     const info = read('App/Info.plist');
-    expect(info).not.toContain('<key>UIBackgroundModes</key>');
+    // Camera backup (wiki features/project-files § Camera backup): one BGProcessingTask, its identifier permitted.
+    expect(/<key>UIBackgroundModes<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(info)?.[1]?.match(/<string>[^<]+<\/string>/g)).toEqual(['<string>processing</string>']);
+    expect(info).toMatch(/<key>BGTaskSchedulerPermittedIdentifiers<\/key>\s*<array>\s*<string>io\.tavya\.app\.camera-backup<\/string>\s*<\/array>/);
+    expect(read('App/CameraBackupService.swift')).toContain('static let taskIdentifier = "io.tavya.app.camera-backup"');
+    expect(info).toMatch(/<key>NSPhotoLibraryUsageDescription<\/key>\s*<string>tavya backs up your photos and videos to the project you choose/);
+    expect(info).toMatch(/<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert<\/key>\s*<true\/>/);
     expect(info).toMatch(/<key>NSMicrophoneUsageDescription<\/key>\s*<string>tavya listens only while you dictate/);
     expect(info).toMatch(/<key>NSSpeechRecognitionUsageDescription<\/key>\s*<string>Apple’s speech recognition/);
     // A web file input offers Take Photo or Video on iOS; without this string choosing it kills the app.

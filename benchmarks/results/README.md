@@ -404,3 +404,17 @@ folder, the 5 GiB file at full size), each WebDAV operation beside the same one 
 
 Interoperability: [webdav-interop-2026-12-14.json](webdav-interop-2026-12-14.json) (litmus 0.13 all groups in data and
 Git; rclone v1.69.1 copy, sync, check, lsjson, mount). Wiki `features/project-files` § WebDAV.
+
+## Camera backup in the phone apps (camera-backup-*)
+
+[camera-backup-2026-12-14.json](camera-backup-2026-12-14.json), from `tsx benchmarks/camera-backup.ts --photos 1000` (wiki `features/project-files` § Camera backup): the apps' own engines — Android's Java (`mobile/android/app/src/main/java/io/tavya/app/backup`) and iOS's Swift (`mobile/ios/CameraBackupCore`) — as command-line programs against a tavya in the same process (SQLite, a real restic repository, loopback: the "fast link"), on an 8-vCPU / 8 GB E2B sandbox. 1,000 photos of 2–3 MiB (2.4 GiB of random bytes, as HEIC/JPEG are: incompressible), three resumable uploads at a time, written in batches of 20.
+
+| | Android engine (Java) | iOS engine (Swift) |
+|---|---|---|
+| 1,000 photos | 93.9 s: **10.7 photos/s, 26.6 MiB/s** | 99.2 s: **10.1 photos/s, 25.4 MiB/s** |
+| Client memory, peak | 77 MiB Java heap in use (-Xmx256m) | 53 MiB resident |
+| Server resident memory | +163 MiB while it ran | +64 MiB |
+| The same 1,000 again, nothing changed | 158 ms, no request | 27 ms, no request |
+| 200 MiB video killed at 100 MiB, then resumed | resumed sending 100 MiB: **0 bytes again** | 100 MiB: **0 bytes again** |
+
+What bounds it: each photo is one tus creation and one part (each part waits ~0.2 s on restic's shared lock and ends with an anchor snapshot: wiki `features/project-files` § Resumable uploads), so small photos are bound by the server's per-part cost, not the link. tests/camera-backup.test.ts's harder kill (the process halted mid-stream by the JVM, the dead connection's last bytes landing after the restart asked for the offset) re-sent one 8 MiB part, the bound.

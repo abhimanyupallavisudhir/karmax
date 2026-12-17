@@ -1,6 +1,6 @@
 # Privacy answers: Google Play Data safety and App Store App Privacy
 
-Filled answers for both stores' forms, from what the apps do (checked against the code on 2026-11-28) and the Privacy Policy, version `2026-11-28.2` (https://tavya.io/legal/privacy § Phone apps, § Desktop app, § Dictation; `src/launch/legal.ts`). When an app starts collecting something new, change the policy, this page and the forms together. The desktop app is not in a store, so it has no form; the policy's Desktop app section covers it.
+Filled answers for both stores' forms, from what the apps do (checked against the code on 2026-11-28) and the Privacy Policy, version `2026-12-14.1` (Camera backup added; draft until a store release) (https://tavya.io/legal/privacy § Phone apps, § Desktop app, § Dictation; `src/launch/legal.ts`). When an app starts collecting something new, change the policy, this page and the forms together. The desktop app is not in a store, so it has no form; the policy's Desktop app section covers it.
 
 ## What the apps send, in short
 
@@ -10,6 +10,7 @@ Filled answers for both stores' forms, from what the apps do (checked against th
 | Tasks, messages, Ask questions, review decisions | tavya | What the person types or dictates. Siri's question (iOS) is the text Siri heard. |
 | Speech | **Not to tavya** from the phone apps | iOS: Apple's speech recognition; Android: the phone's speech service (Google's on most phones). Either may process audio on the device or on Apple's/Google's servers; only the text reaches the app, and only what the person sends reaches tavya. The phone apps never use tavya's server dictation (`speechRecognitionClass` prefers the native plugin, always present in the apps). The desktop app and Firefox do: phrases go through tavya to OpenRouter (AssemblyAI, else Mistral; zero retention requested) and tavya stores no audio. |
 | Files and photos | tavya, only when attached or shared to the app | Share to tavya copies them into the app's storage (iOS: the app group shared with the Share Extension) until the form opens, then uploads them as ordinary attachments; never-opened shares go after a day. The extension makes no network requests. A photo taken in "Attach files" is the same. |
+| Camera backup | tavya, only when the person turns it on | The originals of new photos and videos (and, if chosen, those already on the phone; on Android only the camera's folder, DCIM, unless the person turns Camera only off), with what the files hold (EXIF: when and where a photo was taken; Android reads originals with `ACCESS_MEDIA_LOCATION` so the location is not stripped), uploaded to the project they pick, into its `Camera` folder, in the background (WorkManager; iOS BGProcessingTask and a background URLSession), Wi-Fi only unless allowed. A record of what was uploaded (asset ids, SHA-256 of the bytes, paths) stays on the device, outside backups. Deleting on the phone deletes nothing in tavya. Another account signing in turns it off and deletes the record. |
 | Keep on this device | **From** tavya to the device | Copies of project files the person chose, and a cache of files they opened in Files (evicted least recently used first when space is needed, or cleared), downloaded into the app's storage, excluded from backups (iOS `isExcludedFromBackup`; Android no-backup storage, and the app allows no backup at all), wiped at sign-out or another account. tavya is not told what is kept or was opened: the device sends only "has this changed?" for its pins and cached files. |
 | Offline edits | **From** the device to tavya | Text the person edited in a kept file while offline, held in the app's storage (excluded from backups, as above) until it uploads to that file on tavya, the same as saving it in Files. It outlives sign-out (never uploaded as another account) until its owner uploads or discards it. |
 | Push token | tavya and Firebase Cloud Messaging (Google; APNs on iOS) | Only when "Push to this device" is on. Each notification's title, status line and console path go through Google (and Apple). Deleted when push is turned off, the app signs out or the device is removed. The Firebase SDK also keeps a Firebase installation id. |
@@ -17,7 +18,7 @@ Filled answers for both stores' forms, from what the apps do (checked against th
 | Error reports | tavya, only when the person taps **Report** on an error | The task id and the error text tavya showed. No crash reporter or analytics SDK is in the apps. |
 | Vault items (passwords, API keys, payment cards for agents) | tavya (encrypted vault) | Only if the person adds them in the console; the app is the console, so the forms must count them as optional. |
 
-Not collected by the apps: location, contacts, calendar, health, SMS or call log, browsing history, installed apps, advertising id, audio.
+Not collected by the apps: location (except as it is written inside photos Camera backup uploads), contacts, calendar, health, SMS or call log, browsing history, installed apps, advertising id, audio.
 
 ## Google Play: Data safety
 
@@ -42,8 +43,9 @@ Not collected by the apps: location, contacts, calendar, health, SMS or call log
 | Financial info → User payment info | Yes | No | Optional (a card a person adds for agents to pay with) | App functionality |
 | Financial info → Purchase history | No (subscriptions are bought on the website; the app only shows the plan) | | | |
 | Messages → Other in-app messages | Yes | No | Required | App functionality |
-| Photos and videos → Photos | Yes | No | Optional (attached or shared) | App functionality |
-| Photos and videos → Videos | Yes | No | Optional (attached or shared) | App functionality |
+| Photos and videos → Photos | Yes | No | Optional (attached, shared, or Camera backup when on) | App functionality |
+| Photos and videos → Videos | Yes | No | Optional (attached, shared, or Camera backup when on) | App functionality |
+| Location → Precise location | **Yes (draft; decide before release)** | No | Optional (only inside photos Camera backup uploads: their EXIF position) | App functionality |
 | Audio → Voice or sound recordings | **No** (the phone's speech service turns speech into text; tavya gets text only) | | | |
 | Files and docs | Yes | No | Optional (attached or shared) | App functionality |
 | App activity → Other user-generated content | Yes (tasks, review decisions, notes) | No | Required | App functionality |
@@ -51,7 +53,7 @@ Not collected by the apps: location, contacts, calendar, health, SMS or call log
 | App info and performance → Crash logs | No | | | |
 | App info and performance → Diagnostics | Yes | No | Optional (only on Report) | Analytics (fixing the reported bug) |
 | Device or other IDs | Yes (push token, Firebase installation id) | No | Optional (only with push on) | App functionality |
-| Location, Contacts, Calendar, Health and fitness, Web browsing, Installed apps, SMS/call log | No | | | |
+| Contacts, Calendar, Health and fitness, Web browsing, Installed apps, SMS/call log | No | | | |
 
 ## App Store: App Privacy
 
@@ -65,17 +67,18 @@ Not collected by the apps: location, contacts, calendar, health, SMS or call log
 | Contact Info → Email Address | Account email (also account and security email) |
 | Identifiers → User ID | Account id |
 | Identifiers → Device ID | Push token and Firebase installation id (only with push on) |
-| User Content → Photos or Videos | Attached or shared photos and videos |
+| User Content → Photos or Videos | Attached or shared photos and videos, and those Camera backup uploads when it is on |
+| Location → Precise Location | **Draft (decide before release):** only the position written inside photos Camera backup uploads; the app itself never asks for location |
 | User Content → Other User Content | Tasks, messages, Ask and Siri questions (text), files, review decisions |
 | Financial Info → Payment Info | A card a person adds for agents to pay with (optional) |
 | Diagnostics → Other Diagnostic Data | An error the person reports with **Report** |
 | Other Data | Passwords, API keys and other secrets a person saves in the vault for agents (optional) |
 
-**Data Not Linked to You:** none. **Not collected:** Health & Fitness, Location, Sensitive Info, Contacts, Browsing History, Search History, Purchases, Usage Data, **Audio Data** (Apple's speech recognition makes the text; tavya receives no audio), Gameplay Content, Customer Support, Crash Data, Performance Data.
+**Data Not Linked to You:** none. **Not collected:** Health & Fitness, Sensitive Info, Contacts, Browsing History, Search History, Purchases, Usage Data, **Audio Data** (Apple's speech recognition makes the text; tavya receives no audio), Gameplay Content, Customer Support, Crash Data, Performance Data.
 
 The same types are declared in `mobile/ios/App/App/PrivacyInfo.xcprivacy` (the Share Extension's declares none: it sends nothing).
 
-## Permission strings (reviewed 2026-11-28)
+## Permission strings (reviewed 2026-11-28; Camera backup's added 2026-12-14)
 
 | Platform | Key / permission | Text or use | Asked when |
 | --- | --- | --- | --- |
@@ -83,10 +86,13 @@ The same types are declared in `mobile/ios/App/App/PrivacyInfo.xcprivacy` (the S
 | iOS | `NSSpeechRecognitionUsageDescription` | "Apple’s speech recognition turns what you dictate into text in tavya." | First tap on a mic |
 | iOS | `NSCameraUsageDescription` | "tavya uses the camera only when you take a photo or video to attach to a task." | Choosing Take Photo or Video in Attach files |
 | iOS | Push | System prompt | Turning on Push to this device |
-| iOS | `UIBackgroundModes` | none (removed `remote-notification`: iPhone pushes are alerts; the app runs no code on them) | — |
-| iOS | Not needed | Photo library (the picker needs none), Siri (App Intents need no entitlement), location, contacts, tracking | — |
+| iOS | `NSPhotoLibraryUsageDescription` | "tavya backs up your photos and videos to the project you choose, when you turn on Camera backup." | Turning Camera backup on (`PHPhotoLibraryPreventAutomaticLimitedAccessAlert`: Limited access adds photos from Camera backup's own button) |
+| iOS | `UIBackgroundModes` | `processing` only, with `BGTaskSchedulerPermittedIdentifiers` `io.tavya.app.camera-backup` (Camera backup's uploads; iPhone pushes stay alerts the app runs no code on) | — |
+| iOS | Not needed | Siri (App Intents need no entitlement), location, contacts, tracking | — |
 | Android | `RECORD_AUDIO` | Dictation | First tap on a mic |
 | Android | `POST_NOTIFICATIONS` (13+) | Push | Turning on Push to this device |
+| Android | `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO` (13+), `READ_MEDIA_VISUAL_USER_SELECTED` (14+, partial access), `READ_EXTERNAL_STORAGE` (≤ 12), `ACCESS_MEDIA_LOCATION` | Camera backup: the photos and videos to upload, their originals with location | Turning Camera backup on |
+| Android | `ACCESS_NETWORK_STATE` | WorkManager's Wi-Fi-only (unmetered) constraint | — |
 | Android | `INTERNET` | — | — |
 | Android | Backup | `allowBackup="false"` and `dataExtractionRules` excluding everything: the WebView's signed-in session never reaches Google's backups or a new phone | — |
 | macOS | `NSMicrophoneUsageDescription` | "tavya listens only while you dictate, to type what you say into a task or message." | First dictation |

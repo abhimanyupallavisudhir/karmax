@@ -1,0 +1,64 @@
+{
+  "date": "2026-12-14T22:07:33.213Z",
+  "machine": {
+    "cpus": 8,
+    "model": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGiB": 8
+  },
+  "photos": 1000,
+  "link": "loopback (client and server on one machine)",
+  "engines": {
+    "java": {
+      "first": {
+        "ms": 93883,
+        "photos": 1000,
+        "bytes": 2619790934,
+        "photosPerSecond": 10.7,
+        "mibPerSecond": 26.6,
+        "clientPeakBytes": 80341768,
+        "clientMemory": "Java heap in use (-Xmx256m)",
+        "serverPeakRssBytes": 523116544,
+        "serverRssBeforeBytes": 352178176
+      },
+      "nothingChanged": {
+        "ms": 158,
+        "total": 0,
+        "sent": 0
+      },
+      "killResume": {
+        "videoBytes": 209715200,
+        "killedAt": 104857600,
+        "killedExit": 137,
+        "resumedSent": 104857600,
+        "resumedState": "done",
+        "resentBytes": 0
+      }
+    },
+    "swift": {
+      "first": {
+        "ms": 99228,
+        "photos": 1000,
+        "bytes": 2637863823,
+        "photosPerSecond": 10.1,
+        "mibPerSecond": 25.4,
+        "clientPeakBytes": 55062528,
+        "clientMemory": "resident set",
+        "serverPeakRssBytes": 650547200,
+        "serverRssBeforeBytes": 583368704
+      },
+      "nothingChanged": {
+        "ms": 27,
+        "total": 0,
+        "sent": 0
+      },
+      "killResume": {
+        "videoBytes": 209715200,
+        "killedAt": 104857600,
+        "killedExit": 137,
+        "resumedSent": 104857600,
+        "resumedState": "done",
+        "resentBytes": 0
+      }
+    }
+  }
+}
