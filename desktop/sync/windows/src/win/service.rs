@@ -137,6 +137,7 @@ fn open(root: &Root) -> Result<Running, String> {
     let runner = session.clone();
     std::thread::spawn(move || runner.run());
     std::fs::write(dir.join("connected"), b"").ok();
+    log(&format!("{}: connected {}", root.project_id, root.folder));
     Ok(Running { session, _watcher: watcher })
 }
 
@@ -145,10 +146,24 @@ fn close(running: Running) {
     let _ = std::fs::remove_file(state_dir(&home(), &running.session.root.project_id).join("connected"));
 }
 
+/// The provider's own log (`provider.log` in the layer's home): why a project could not be connected. Kept short.
+pub fn log(line: &str) {
+    let file = home().join("provider.log");
+    let _ = std::fs::create_dir_all(home());
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() > 1 << 20) { let _ = std::fs::remove_file(&file); }
+    use std::io::Write;
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let _ = writeln!(out, "{} {line}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    }
+}
+
 pub fn run() -> i32 {
     let _single = unsafe { CreateMutexW(None, true, &HSTRING::from(object("run"))) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return 0; }
-    let (Ok(signal), Ok(reload), Ok(quit)) = (event("signal"), event("reload"), event("quit")) else { return 1 };
+    let (Ok(signal), Ok(reload), Ok(quit)) = (event("signal"), event("reload"), event("quit")) else { log("events: not made"); return 1 };
+    log("provider started");
+    // A provider that died left its marks: only what this one connects is connected.
+    for root in Roots::load(&home()).roots { let _ = std::fs::remove_file(state_dir(&home(), &root.project_id).join("connected")); }
     let mut sessions: HashMap<String, Running> = HashMap::new();
     let load = |sessions: &mut HashMap<String, Running>| {
         let roots = Roots::load(&home());
@@ -157,7 +172,7 @@ pub fn run() -> i32 {
         for project in gone { if let Some(r) = sessions.remove(&project) { close(r); } }
         for root in roots.roots {
             if sessions.contains_key(&root.project_id) { continue; }
-            match open(&root) { Ok(r) => { sessions.insert(root.project_id.clone(), r); } Err(e) => eprintln!("tavya-files: {e}") }
+            match open(&root) { Ok(r) => { sessions.insert(root.project_id.clone(), r); } Err(e) => log(&format!("{}: {e}", root.project_id)) }
         }
     };
     load(&mut sessions);
@@ -264,7 +279,9 @@ pub fn status() -> Value {
         let sign_in = credentials::read(&root.project_id);
         let problem = std::fs::read(state_dir(&home(), &root.project_id).join("problem.json")).ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.get("message").cloned());
-        json!({ "projectId": root.project_id, "name": root.name, "folder": root.folder, "expiresAt": sign_in.and_then(|s| s.expires_at), "problem": problem })
+        let connected = state_dir(&home(), &root.project_id).join("connected").exists();
+        json!({ "projectId": root.project_id, "name": root.name, "folder": root.folder, "expiresAt": sign_in.and_then(|s| s.expires_at), "problem": problem,
+            "connected": connected })
     }).collect();
     match available() {
         Ok(()) => json!({ "available": true, "running": running(), "roots": listed }),

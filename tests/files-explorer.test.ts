@@ -71,7 +71,9 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     const root = added.folder as string;
     expect(path.dirname(root)).toBe(folders);
     provider = spawn(exe, ['run'], { env, stdio: 'ignore' });
-    const status = await until('the provider runs', async () => { const s = await helper(['status']); return s.running && s; });
+    // Connected: Windows reaches the provider for this sync root (its log says why not, if it can't).
+    const status = await until('the provider connects the sync root', async () => { const s = await helper(['status']); return s.roots?.[0]?.connected && s; })
+      .catch((error) => { throw new Error(`${error.message}\nprovider.log:\n${fs.existsSync(path.join(home, 'provider.log')) ? fs.readFileSync(path.join(home, 'provider.log'), 'utf8') : '(none)'}`); });
     expect(status.roots).toEqual([expect.objectContaining({ projectId: f.project.id, name: 'Site Builder', folder: root })]);
     const at = (p: string) => path.join(root, ...p.split('/'));
 

@@ -84,7 +84,8 @@ async function main() {
 
     const added = await helper(['add', '--project', f.project.id, '--name', 'Bench', '--server', f.server.url, '--device', 'Bench PC'], token);
     provider = spawn(exe, ['run'], { env, stdio: 'ignore' });
-    await until('the provider', async () => (await helper(['status'])).running === true, 30_000);
+    await until('the provider connects the sync root', async () => (await helper(['status'])).roots?.[0]?.connected === true, 60_000)
+      .catch((error) => { throw new Error(`${error.message}\n${fs.existsSync(path.join(home, 'provider.log')) ? fs.readFileSync(path.join(home, 'provider.log'), 'utf8') : ''}`); });
     const at = (p: string) => path.join(added.folder, ...p.split('/'));
     fs.readdirSync(added.folder); fs.readdirSync(at('site')); fs.readdirSync(at('site/data')); fs.readdirSync(at('site/data/raw'));
 
