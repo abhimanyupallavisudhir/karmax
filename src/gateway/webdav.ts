@@ -9,8 +9,9 @@ import {
   propfindRequest, propstat, response, submittedTokens, type IfList, type PropfindRequest,
 } from '../domain/dav.js';
 import type { SqlDatabase } from '../store/sql.js';
+import { LISTING_PAGE_MAX } from '../world/project-files.js';
 import {
-  LockConflict, carryProperties, childProperties, dropProperties, getLock, locksCovering, locksWithin, patchProperties, propertiesOf,
+  DAV_LIMITS, LockConflict, LockLimit, PropertyLimit, carryProperties, childLocks, childProperties, dropProperties, getLock, locksCovering, locksWithin, patchProperties, propertiesOf,
   refreshLock, removeLock, removeLocksWithin, takeLock, type DavLock, type DeadProperty,
 } from '../store/dav.js';
 
@@ -19,8 +20,9 @@ import {
  * § WebDAV; planned/files-drive P4-1): `/dav/<organization>/<project>/…`
  * shows exactly a project's Files — its top-level files, repositories at
  * their default branch, data and wiki, as Files lays them out — and
- * `/dav/<organization>/Shared with me/<name>/…` what is shared with the
- * caller, as the Files page does.
+ * `/dav/Shared with me/<name>/…` what is shared with the caller, from any
+ * organization (Files shows that list on every organization's page; a drive
+ * shows it once, beside the organizations).
  *
  * A protocol adapter and nothing more: every read and write is a request of
  * Files' own API (`/api/projects/:id/files…`) made as the caller, through the
@@ -47,11 +49,11 @@ export interface WebDavDeps {
   now?: () => number;
 }
 
-/** Failed sign-ins tolerated per address before it waits (`AUTH_FAILURES.windowMs`). */
+/** Failed sign-ins answered 401 per address in `windowMs`; after them a wrong password is answered 429 until the window ends (a right one always gets in). */
 export const AUTH_FAILURES = { max: 30, windowMs: 10 * 60_000 } as const;
 /** Below this a PUT goes in one request (staged); at or above it, and into data, in resumable parts (as the console sends them). */
 export const RESUMABLE_FROM = 16 * 1024 * 1024;
-/** A PROPFIND reads a big folder this many entries at a time and writes each page as it comes. */
+/** A PROPFIND reads a big folder's first page this size (then LISTING_PAGE_MAX at a time), writing each as it comes. */
 export const LISTING_PAGE = 5_000;
 /** How long a caller's lists (organizations, projects, shares) are reused. */
 const LIST_TTL_MS = 30_000;
@@ -68,15 +70,17 @@ class DavError extends Error {
 }
 
 interface Organization { id: string; slug: string; name: string; previousSlugs?: string[] }
-interface Project { id: string; name: string; organizationId?: string }
+interface Project { id: string; name: string; organizationId?: string; createdAt?: number; folder: string }
 interface Shared { id: string; projectId: string; organizationId: string; path: string; name: string; kind: 'file' | 'folder'; folder: string }
 
 /** Where a WebDAV path is. */
 type Place =
   | { kind: 'root' }
   | { kind: 'organization'; organization: Organization }
-  | { kind: 'shared-root'; organization: Organization }
-  | { kind: 'files'; organization: Organization; projectId: string; projectSlug: string; path: string; share?: Shared };
+  | { kind: 'shared-root' }
+  /** A path of a project's Files, reached as `base` (`<organization>/<project>`, or `Shared with me/<name>` through a share).
+   * `reader`: the caller reads the project itself (not only through a share). */
+  | { kind: 'files'; organizationId: string; base: string[]; projectId: string; path: string; share?: Shared; reader: boolean };
 
 /** One item as Files answers it. */
 interface Node { kind: 'directory' | 'file' | 'symlink' | 'submodule'; size?: number; version?: string; modified?: number;
@@ -87,8 +91,11 @@ interface Caller { token: string; principal: string; key: string }
 export class WebDav {
   private readonly failures = new Map<string, { count: number; until: number }>();
   private readonly lists = new Map<string, { at: number; value: Promise<unknown> }>();
-  /** A listing's first page (tests make it small). */
+  /** A listing's first page, then each page after it (tests make them small). */
   listingPage = LISTING_PAGE;
+  restPage = LISTING_PAGE_MAX;
+  /** Live locks one person may hold in one project (tests make it small). */
+  locksPerPrincipal: number = DAV_LIMITS.locksPerPrincipal;
   constructor(private readonly deps: WebDavDeps) {}
 
   private now(): number { return (this.deps.now ?? Date.now)(); }
@@ -150,21 +157,23 @@ export class WebDav {
       // The user name is ignored: the password (a token) says who it is.
       token = decoded.includes(':') ? decoded.slice(decoded.indexOf(':') + 1) : undefined;
     } else if (/^Bearer\s+\S+$/i.test(header)) token = header.replace(/^Bearer\s+/i, '');
-    const address = this.deps.clientAddress(req);
-    const now = this.now();
-    const failed = this.failures.get(address);
-    if (failed && failed.until > now && failed.count >= AUTH_FAILURES.max) {
-      drain(req);
-      this.answer(res, 429, 'Too many failed sign-ins from this network: try again later.', { 'retry-after': String(Math.ceil((failed.until - now) / 1000)) });
-      return undefined;
-    }
+    // The credential first: a right one always gets in. Tokens are 256-bit, so the limit is not what stops guessing; it slows
+    // a client retrying a wrong or revoked password, and never locks out everyone else behind the same address.
     const who = token ? await this.deps.authenticate(token, req) : undefined;
     if (!who || !token) {
       if (token) {
+        const address = this.deps.clientAddress(req);
+        const now = this.now();
+        const failed = this.failures.get(address);
         if (this.failures.size > 50_000) for (const [key, value] of this.failures) if (value.until <= now) this.failures.delete(key);
         const bucket = failed && failed.until > now ? failed : { count: 0, until: now + AUTH_FAILURES.windowMs };
         bucket.count++;
         this.failures.set(address, bucket);
+        if (bucket.count > AUTH_FAILURES.max) {
+          drain(req);
+          this.answer(res, 429, 'Too many failed sign-ins from this network: try again later.', { 'retry-after': String(Math.ceil((bucket.until - now) / 1000)) });
+          return undefined;
+        }
       }
       drain(req);
       this.answer(res, 401, 'Sign in with an app password (Files → ⋯ → Connect a drive…).', { 'www-authenticate': 'Basic realm="tavya", charset="UTF-8"' });
@@ -202,11 +211,22 @@ export class WebDav {
     });
   }
 
+  /** An organization's projects the caller reads, each with its folder name: the name made a path (projectFolder); two that
+   * make the same one are told apart by id, the older keeping the plain name. */
   private projects(caller: Caller, organizationId: string): Promise<Project[]> {
     return this.cached(caller, `projects:${organizationId}`, async () => {
-      const answer = await this.json<Project[]>(caller, `/api/projects?organization=${encodeURIComponent(organizationId)}`);
-      return answer.status === 200 && Array.isArray(answer.body)
+      const answer = await this.json<Array<Omit<Project, 'folder'>>>(caller, `/api/projects?organization=${encodeURIComponent(organizationId)}`);
+      const projects = answer.status === 200 && Array.isArray(answer.body)
         ? answer.body.filter((project) => (project.organizationId ?? 'org_personal') === organizationId) : [];
+      const taken = new Set<string>();
+      const named = new Map<string, string>();
+      for (const project of [...projects].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+        const plain = projectFolder(project.name);
+        const folder = taken.has(plain) ? `${plain}-${project.id}` : plain;
+        taken.add(folder);
+        named.set(project.id, folder);
+      }
+      return projects.map((project) => ({ ...project, folder: named.get(project.id)! }));
     });
   }
 
@@ -238,22 +258,30 @@ export class WebDav {
 
   private async place(caller: Caller, segments: readonly string[]): Promise<Place> {
     if (!segments.length) return { kind: 'root' };
-    const [orgSlug, second, ...rest] = segments;
+    const [first, second, ...rest] = segments;
+    if (first === SHARED_FOLDER) {
+      if (second === undefined) {
+        if (!(await this.shared(caller)).length) throw new DavError(404, 'Nothing here');
+        return { kind: 'shared-root' };
+      }
+      const share = (await this.shared(caller)).find((item) => item.folder === second);
+      if (!share || (share.kind === 'file' && rest.length)) throw new DavError(404, 'Nothing here');
+      return this.sharePlace(caller, share, rest);
+    }
     const organization = (await this.organizations(caller))
-      .find((org) => org.slug === orgSlug || org.id === orgSlug || (org.previousSlugs ?? []).includes(orgSlug!));
+      .find((org) => org.slug === first || org.id === first || (org.previousSlugs ?? []).includes(first!));
     if (!organization) throw new DavError(404, 'Nothing here');
     if (second === undefined) return { kind: 'organization', organization };
-    if (second === SHARED_FOLDER) {
-      if (!rest.length) return { kind: 'shared-root', organization };
-      const [name, ...inside] = rest;
-      const share = (await this.shared(caller)).find((item) => item.folder === name);
-      if (!share || (share.kind === 'file' && inside.length)) throw new DavError(404, 'Nothing here');
-      return { kind: 'files', organization, projectId: share.projectId, projectSlug: share.projectId, path: [share.path, ...inside].join('/'), share };
-    }
     const projects = await this.projects(caller, organization.id);
-    const project = projects.find((candidate) => projectFolder(candidate.name) === second) ?? projects.find((candidate) => candidate.id === second);
+    const project = projects.find((candidate) => candidate.folder === second) ?? projects.find((candidate) => candidate.id === second);
     if (!project) throw new DavError(404, 'Nothing here');
-    return { kind: 'files', organization, projectId: project.id, projectSlug: projectFolder(project.name), path: rest.join('/') };
+    return { kind: 'files', organizationId: organization.id, base: [organization.slug, project.folder], projectId: project.id, path: rest.join('/'), reader: true };
+  }
+
+  private async sharePlace(caller: Caller, share: Shared, inside: readonly string[]): Promise<Extract<Place, { kind: 'files' }>> {
+    const reader = (await this.projects(caller, share.organizationId)).some((project) => project.id === share.projectId);
+    return { kind: 'files', organizationId: share.organizationId, base: [SHARED_FOLDER, share.folder], projectId: share.projectId,
+      path: [share.path, ...inside].join('/'), share, reader };
   }
 
   /** A path the caller writes to: a project's Files (never the lists above them). */
@@ -271,8 +299,7 @@ export class WebDav {
 
   /** What Files says is at a path (a folder with at most `limit` entries after `after`), or undefined when nothing is. */
   private async stat(caller: Caller, place: Extract<Place, { kind: 'files' }>, options: { limit?: number; after?: string } = {}): Promise<Node | undefined> {
-    // No limit with `after`: everything after it, in one answer.
-    const query = new URLSearchParams({ path: place.path, versions: '1', ...(options.limit !== undefined || options.after === undefined ? { limit: String(options.limit ?? 1) } : {}) });
+    const query = new URLSearchParams({ path: place.path, versions: '1', limit: String(options.limit ?? 1) });
     if (options.after !== undefined) query.set('after', options.after);
     const answer = await this.json<Node & { error?: string }>(caller, `${this.filesRoute(place)}?${query}`);
     if (answer.status === 200) return answer.body;
@@ -349,25 +376,35 @@ export class WebDav {
       if (exclusive.length ? !exclusive.every(held) : !group.some(held)) blocking.push(group[0]!);
     }
     if (blocking.length) {
-      const hrefs = blocking.map((lock) => `<D:href>${escapeXml(this.lockHref(place, lock.path))}</D:href>`).join('');
+      const hrefs = blocking.map((lock) => `<D:href>${escapeXml(this.pathHref(place, lock.path))}</D:href>`).join('');
       throw new DavError(423, 'Locked', davError('lock-token-submitted', hrefs));
     }
   }
 
-  /** A lock's root as a WebDAV href, under the same folder the request came through. */
-  private lockHref(place: Extract<Place, { kind: 'files' }>, path: string): string {
+  /** A Files path as a WebDAV href under the folder the request came through. Through a share, a path above the share
+   * (a lock taken on a folder holding it) is the share itself: as far up as the caller can see. */
+  private pathHref(place: Extract<Place, { kind: 'files' }>, path: string): string {
     if (place.share) {
-      const inside = path === place.share.path ? [] : path.slice(place.share.path.length + 1).split('/');
-      return davHref([place.organization.slug, SHARED_FOLDER, place.share.folder, ...inside], false);
+      const root = place.share.path;
+      const inside = path === root || !(root === '' || path.startsWith(`${root}/`)) ? [] : path.slice(root ? root.length + 1 : 0).split('/');
+      return davHref([...place.base, ...inside], false);
     }
-    return davHref([place.organization.slug, place.projectSlug, ...(path ? path.split('/') : [])], false);
+    return davHref([...place.base, ...(path ? path.split('/') : [])], false);
   }
 
-  private lockDiscovery(locks: readonly DavLock[], hrefOf: (lock: DavLock) => string): string {
-    return locks.map((lock) => `<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:${lock.scope}/></D:lockscope>`
-      + `<D:depth>${lock.depth === 'infinity' ? 'infinity' : '0'}</D:depth>${lock.owner !== undefined ? `<D:owner>${lock.owner}</D:owner>` : ''}`
-      + `<D:timeout>Second-${Math.max(0, Math.round((lock.expiresAt - this.now()) / 1000))}</D:timeout>`
-      + `<D:locktoken><D:href>${escapeXml(lock.token)}</D:href></D:locktoken><D:lockroot><D:href>${escapeXml(hrefOf(lock))}</D:href></D:lockroot></D:activelock>`).join('');
+  /** How a lock reads at a place: its root there, and its owner only to whom reads the project (or holds the lock). */
+  private lockView(place: Extract<Place, { kind: 'files' }>, caller: Caller): LockView {
+    return (lock) => ({ root: this.pathHref(place, lock.path), owner: place.reader || lock.principal === caller.principal });
+  }
+
+  private lockDiscovery(locks: readonly DavLock[], view: LockView): string {
+    return locks.map((lock) => {
+      const seen = view(lock);
+      return `<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:${lock.scope}/></D:lockscope>`
+        + `<D:depth>${lock.depth === 'infinity' ? 'infinity' : '0'}</D:depth>${lock.owner !== undefined && seen.owner ? `<D:owner>${lock.owner}</D:owner>` : ''}`
+        + `<D:timeout>Second-${Math.max(0, Math.round((lock.expiresAt - this.now()) / 1000))}</D:timeout>`
+        + `<D:locktoken><D:href>${escapeXml(lock.token)}</D:href></D:locktoken><D:lockroot><D:href>${escapeXml(seen.root)}</D:href></D:lockroot></D:activelock>`;
+    }).join('');
   }
 
   // ── PROPFIND ───────────────────────────────────────────────────────────
@@ -382,27 +419,26 @@ export class WebDav {
     const body = await readSmall(req);
     const request = propfindRequest(body.length ? parseXml(body) : undefined);
     const place = await this.place(caller, segments);
-    const quota = wantsQuota(request) && place.kind !== 'root' ? await this.quota(caller, place.organization.id) : undefined;
+    const organizationId = place.kind === 'organization' ? place.organization.id : place.kind === 'files' ? place.organizationId : undefined;
+    const quota = wantsQuota(request) && organizationId ? await this.quota(caller, organizationId) : undefined;
     const writeHead = () => res.writeHead(207, { 'content-type': 'application/xml; charset=utf-8' });
     if (place.kind !== 'files') {
-      // The lists above Files: organizations, an organization's projects and Shared with me.
+      // The lists above Files: organizations and Shared with me, an organization's projects, what is shared.
       const self = this.entryXml(request, davHref(segments, true), { folder: true, name: segments.at(-1) ?? 'tavya' }, [], [], quota);
       const children: string[] = [];
       if (depth === '1') {
-        if (place.kind === 'root') for (const org of await this.organizations(caller))
-          children.push(this.entryXml(request, davHref([org.slug], true), { folder: true, name: org.slug }, [], [], undefined));
-        if (place.kind === 'organization') {
-          for (const project of await this.projects(caller, place.organization.id))
-            children.push(this.entryXml(request, davHref([place.organization.slug, projectFolder(project.name)], true), { folder: true, name: projectFolder(project.name) }, [], [], quota));
+        if (place.kind === 'root') {
+          for (const org of await this.organizations(caller))
+            children.push(this.entryXml(request, davHref([org.slug], true), { folder: true, name: org.slug }, [], [], undefined));
           if ((await this.shared(caller)).length)
-            children.push(this.entryXml(request, davHref([place.organization.slug, SHARED_FOLDER], true), { folder: true, name: SHARED_FOLDER }, [], [], quota));
+            children.push(this.entryXml(request, davHref([SHARED_FOLDER], true), { folder: true, name: SHARED_FOLDER }, [], [], undefined));
         }
+        if (place.kind === 'organization') for (const project of await this.projects(caller, place.organization.id))
+          children.push(this.entryXml(request, davHref([place.organization.slug, project.folder], true), { folder: true, name: project.folder }, [], [], quota));
         if (place.kind === 'shared-root') for (const share of await this.shared(caller)) {
-          const node = await this.stat(caller, { kind: 'files', organization: place.organization, projectId: share.projectId, projectSlug: share.projectId,
-            path: share.path, share }).catch(() => undefined);
+          const node = await this.stat(caller, await this.sharePlace(caller, share, [])).catch(() => undefined);
           if (!node) continue;
-          children.push(this.entryXml(request, davHref([place.organization.slug, SHARED_FOLDER, share.folder], node.kind === 'directory'),
-            this.itemOf(share.folder, node), [], [], quota));
+          children.push(this.entryXml(request, davHref([SHARED_FOLDER, share.folder], node.kind === 'directory'), this.itemOf(share.folder, node), [], [], undefined));
         }
       }
       writeHead();
@@ -414,31 +450,33 @@ export class WebDav {
     const folder = node.kind === 'directory';
     const now = this.now();
     const [ownProps, ownLocks] = await Promise.all([propertiesOf(this.deps.db, place.projectId, place.path), locksCovering(this.deps.db, place.projectId, place.path, now)]);
-    const hrefOf = (lock: DavLock) => this.lockHref(place, lock.path);
+    const view = this.lockView(place, caller);
     writeHead();
     res.write(MULTISTATUS_OPEN);
-    res.write(this.entryXml(request, davHref(segments, folder), this.itemOf(name, node), ownProps, ownLocks, quota, hrefOf));
+    res.write(this.entryXml(request, davHref(segments, folder), this.itemOf(name, node), ownProps, ownLocks, quota, view));
     if (folder && depth === '1') {
       const [props, locksBelow] = await Promise.all([childProperties(this.deps.db, place.projectId, place.path),
-        locksWithin(this.deps.db, place.projectId, place.path, now)]);
+        childLocks(this.deps.db, place.projectId, place.path, now)]);
       const inherited = ownLocks.filter((lock) => lock.depth === 'infinity');
       const lockedBelow = new Map<string, DavLock[]>();
       for (const lock of locksBelow) (lockedBelow.get(lock.path) ?? lockedBelow.set(lock.path, []).get(lock.path)!).push(lock);
-      // A big folder streams: its first page is read and written at once, then the rest in one more read of Files
-      // (each read lists the folder: pages of a 100k-file folder would list it 20 times), written as it is turned into XML.
-      const first = await this.stat(caller, place, { limit: this.listingPage });
-      const rest = first?.next !== undefined ? await this.stat(caller, place, { after: first.next }) : undefined;
-      const entries = [...first?.entries ?? [], ...rest?.entries ?? []];
-      for (let at = 0; at < entries.length; at += 1_000) {
-        let chunk = '';
-        for (const entry of entries.slice(at, at + 1_000)) {
-          const childPath = place.path ? `${place.path}/${entry.name}` : entry.name;
-          const locks = [...inherited, ...lockedBelow.get(childPath) ?? []];
-          chunk += this.entryXml(request, davHref([...segments, entry.name], entry.kind === 'directory'), this.itemOf(entry.name, entry as Node),
-            props.get(childPath) ?? [], locks, quota, hrefOf);
+      // A big folder streams: a small first page is read and written at once (the first byte), then the rest a page of
+      // Files' largest (LISTING_PAGE_MAX) at a time, each written as it is turned into XML, with backpressure.
+      let page = await this.stat(caller, place, { limit: this.listingPage });
+      while (page) {
+        const entries = page.entries ?? [];
+        for (let at = 0; at < entries.length; at += 1_000) {
+          let chunk = '';
+          for (const entry of entries.slice(at, at + 1_000)) {
+            const childPath = place.path ? `${place.path}/${entry.name}` : entry.name;
+            const locks = [...inherited, ...lockedBelow.get(childPath) ?? []];
+            chunk += this.entryXml(request, davHref([...segments, entry.name], entry.kind === 'directory'), this.itemOf(entry.name, entry as Node),
+              props.get(childPath) ?? [], locks, quota, view);
+          }
+          if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve));
+          if (res.destroyed) return;
         }
-        if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve));
-        if (res.destroyed) return;
+        page = page.next !== undefined ? await this.stat(caller, place, { limit: this.restPage, after: page.next }) : undefined;
       }
     }
     res.end(MULTISTATUS_CLOSE);
@@ -461,7 +499,7 @@ export class WebDav {
 
   /** One `<D:response>` of a PROPFIND. */
   private entryXml(request: PropfindRequest, href: string, item: Item, dead: readonly DeadProperty[], locks: readonly DavLock[],
-    quota: { used: number; available?: number } | undefined, hrefOf: (lock: DavLock) => string = () => href): string {
+    quota: { used: number; available?: number } | undefined, view: LockView = () => ({ root: href, owner: true })): string {
     const live = (name: string): string | undefined => {
       switch (name) {
         case 'resourcetype': return item.folder ? '<D:collection/>' : '';
@@ -472,7 +510,7 @@ export class WebDav {
         case 'getcontenttype': return item.folder ? undefined : contentType(item.name);
         case 'supportedlock': return '<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>'
           + '<D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>';
-        case 'lockdiscovery': return this.lockDiscovery(locks, hrefOf);
+        case 'lockdiscovery': return this.lockDiscovery(locks, view);
         case 'quota-used-bytes': return quota ? String(quota.used) : undefined;
         case 'quota-available-bytes': return quota?.available !== undefined ? String(quota.available) : undefined;
         default: return undefined;
@@ -520,15 +558,14 @@ export class WebDav {
       try { error = JSON.parse(text).error; } catch {}
       return this.refused(caller, place, answer.status, error);
     }
+    // Files' own headers, as its raw route serves the bytes: its type (an active document only under a CSP sandbox, so a writer's
+    // page never runs on this origin), disposition and nosniff. Never a type of WebDAV's own guessing.
     const out: Record<string, string> = {};
-    for (const name of ['etag', 'content-length', 'content-range', 'accept-ranges']) {
+    for (const name of ['etag', 'content-length', 'content-range', 'accept-ranges', 'content-type', 'content-disposition', 'content-security-policy', 'x-content-type-options']) {
       const value = answer.headers.get(name);
       if (value) out[name] = value;
     }
-    if (answer.status === 200 || answer.status === 206) {
-      out['content-type'] = contentType(segments.at(-1) ?? '');
-      if (node.modified !== undefined) out['last-modified'] = httpDate(node.modified);
-    }
+    if ((answer.status === 200 || answer.status === 206) && node.modified !== undefined) out['last-modified'] = httpDate(node.modified);
     res.writeHead(answer.status, out);
     if (head || !answer.body) { await answer.body?.cancel().catch(() => undefined); return void res.end(); }
     await pipeline(Readable.fromWeb(answer.body as import('node:stream/web').ReadableStream<Uint8Array>), res).catch(() => { if (!res.writableEnded) res.destroy(); });
@@ -736,8 +773,19 @@ export class WebDav {
       return void res.end(`${MULTISTATUS_OPEN}${response(href, status(refused, '403 Forbidden') + status(rest, '424 Failed Dependency'))}${MULTISTATUS_CLOSE}`);
     }
     // Kept as the client sent it (src/store/dav.ts); Files keeps its own modified times (what a version recorded), not these.
-    await patchProperties(this.deps.db, place.projectId, place.path, update.map((change) => change.op === 'set'
-      ? { op: 'set' as const, ns: change.ns, name: change.name, value: serializeElement(change.value) } : change), this.now());
+    const changes = update.map((change) => change.op === 'set'
+      ? { op: 'set' as const, ns: change.ns, name: change.name, value: serializeElement(change.value) } : change);
+    // Bounded (DAV_LIMITS): a property too big to keep, or more than a path may hold, is 507 (RFC 4918 §9.2.1); nothing else of it applies.
+    const tooBig = changes.filter((change) => change.op === 'set' && Buffer.byteLength(change.value) + Buffer.byteLength(change.ns) + Buffer.byteLength(change.name) > DAV_LIMITS.propertyBytes);
+    const insufficient = (refused: readonly unknown[]) => res.end(`${MULTISTATUS_OPEN}${response(href,
+      status(update.filter((_, i) => refused.includes(changes[i])), '507 Insufficient Storage') + status(update.filter((_, i) => !refused.includes(changes[i])), '424 Failed Dependency'))}${MULTISTATUS_CLOSE}`);
+    if (tooBig.length) return void insufficient(tooBig);
+    try {
+      await patchProperties(this.deps.db, place.projectId, place.path, changes, this.now());
+    } catch (error) {
+      if (error instanceof PropertyLimit) return void insufficient(changes.filter((change) => change.op === 'set'));
+      throw error;
+    }
     res.end(`${MULTISTATUS_OPEN}${response(href, status(update, '200 OK'))}${MULTISTATUS_CLOSE}`);
   }
 
@@ -751,7 +799,7 @@ export class WebDav {
     const lists = this.ifLists(req);
     const answer = (status: number, lock: DavLock, headers: Record<string, string> = {}) => {
       res.writeHead(status, { 'content-type': 'application/xml; charset=utf-8', ...headers });
-      res.end(`${XML_HEAD}<D:prop xmlns:D="DAV:"><D:lockdiscovery>${this.lockDiscovery([lock], () => davHref(segments, false))}</D:lockdiscovery></D:prop>`);
+      res.end(`${XML_HEAD}<D:prop xmlns:D="DAV:"><D:lockdiscovery>${this.lockDiscovery([lock], () => ({ root: davHref(segments, false), owner: true }))}</D:lockdiscovery></D:prop>`);
     };
     if (!body.length) {
       // A refresh: the If header names the lock.
@@ -784,10 +832,13 @@ export class WebDav {
     }
     let lock: DavLock;
     try {
+      // An owner over DAV_LIMITS.ownerBytes is not kept (the lock is): it would be repeated in every lockdiscovery the lock covers.
+      const owner = asked.owner !== undefined && Buffer.byteLength(asked.owner) <= DAV_LIMITS.ownerBytes ? asked.owner : undefined;
       lock = await takeLock(this.deps.db, { projectId: place.projectId, path: place.path, depth: depth === 'infinity' && (!node || node.kind === 'directory') ? 'infinity' : '0',
-        scope: asked.scope, ...(asked.owner !== undefined ? { owner: asked.owner } : {}), principal: caller.principal, timeoutSeconds: timeout }, now);
+        scope: asked.scope, ...(owner !== undefined ? { owner } : {}), principal: caller.principal, timeoutSeconds: timeout }, now, this.locksPerPrincipal);
     } catch (error) {
-      if (error instanceof LockConflict) throw new DavError(423, 'Locked', davError('no-conflicting-lock', `<D:href>${escapeXml(this.lockHref(place, error.path))}</D:href>`));
+      if (error instanceof LockConflict) throw new DavError(423, 'Locked', davError('no-conflicting-lock', `<D:href>${escapeXml(this.pathHref(place, error.path))}</D:href>`));
+      if (error instanceof LockLimit) throw new DavError(403, `You hold ${error.limit} locks in this project already: unlock some, or wait for them to time out.`);
       throw error;
     }
     answer(created ? 201 : 200, lock, { 'lock-token': `<${lock.token}>` });
@@ -809,6 +860,8 @@ export class WebDav {
 }
 
 interface Item { folder: boolean; name: string; size?: number; etag?: string; modified?: number }
+/** How a lock reads where it is shown: its root as an href there, and whether its owner is shown. */
+type LockView = (lock: DavLock) => { root: string; owner: boolean };
 
 const parentPath = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
 

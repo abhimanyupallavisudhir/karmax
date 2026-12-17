@@ -67,7 +67,7 @@ it('connects a drive: the address, an app password shown once, mounted, then rev
   // The organization's Files offers the organization's address.
   await page.goto(`${f.server.url}/${f.organization.slug}/files`);
   await page.locator('#files-drive').click();
-  expect(await page.locator('.files-drive-dialog input[aria-label="Address"]').inputValue()).toBe(`${f.server.url}/dav/${f.organization.slug}/`);
+  expect(await page.locator('.files-drive-dialog input[aria-label="Address"]').inputValue()).toBe(`${f.server.url}/dav/`);
   await page.keyboard.press('Escape');
 
   // Profile: recognisable as an App password, and revoked there.

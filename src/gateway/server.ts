@@ -725,6 +725,12 @@ const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/m
 
 /** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
 export const BODY_IDLE_MS = 2 * 60_000;
+/** Routes whose body may take as long as it keeps arriving: a WebDAV PUT of a large file over a home connection, Files' uploads (a resumable part). */
+const LONG_BODY_ROUTE = /^(?:\/dav(?:\/|$)|\/api\/projects\/[^/]+\/files\/uploads(?:\/|$))/;
+/** How long a request's whole body may take (Node's own default, 5 minutes), or undefined on {@link LONG_BODY_ROUTE}s. */
+export function bodyDeadlineMs(pathname: string): number | undefined {
+  return LONG_BODY_ROUTE.test(pathname) ? undefined : 5 * 60_000;
+}
 const requestHasBody = (req: http.IncomingMessage): boolean =>
   req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
 
@@ -2010,15 +2016,20 @@ export class Gateway {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
-      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed); one that keeps arriving may take as long as it needs.
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
+      // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
       if (requestHasBody(req)) {
         req.setTimeout(BODY_IDLE_MS, () => req.destroy());
-        req.once('end', () => req.setTimeout(0));
+        const deadline = bodyDeadlineMs((req.url ?? '/').split('?')[0]!);
+        const whole = deadline === undefined ? undefined : setTimeout(() => { if (!req.complete) req.destroy(); }, deadline);
+        whole?.unref();
+        req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
+        req.once('close', () => { if (whole) clearTimeout(whole); });
       }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
     });
-    // No cap on a whole request's time (Node's default ends any request at 5 minutes): a WebDAV PUT of a large file over a home
-    // connection, or a resumable part, takes as long as it takes. A stalled body still ends (above), and headers keep their 60 s.
+    // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
+    // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
     server.requestTimeout = 0;
     this.server = server;
 

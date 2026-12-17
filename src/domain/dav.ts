@@ -46,7 +46,8 @@ export function davSegments(pathname: string): string[] | undefined {
   for (const raw of rest.split('/')) {
     let part: string;
     try { part = decodeURIComponent(raw); } catch { return undefined; }
-    if (!part || part === '.' || part === '..' || part.includes('/') || part.includes('\0')) return undefined;
+    // A backslash is no part of a name: Files reads it as a folder separator, so `a\\b` would be `a/b` past its locks.
+    if (!part || part === '.' || part === '..' || part.includes('/') || part.includes('\\') || part.includes('\0')) return undefined;
     out.push(part);
   }
   return out;
@@ -274,6 +275,8 @@ const TYPES: Record<string, string> = {
   odt: 'application/vnd.oasis.opendocument.text', ods: 'application/vnd.oasis.opendocument.spreadsheet',
 };
 
+/** PROPFIND's `getcontenttype`: what a file is, by its extension (rclone's MimeType). Only a description: GET serves the
+ * bytes with Files' own type and safety headers (an active document sandboxed), never this. */
 export function contentType(name: string): string {
   const dot = name.lastIndexOf('.');
   return (dot > 0 ? TYPES[name.slice(dot + 1).toLowerCase()] : undefined) ?? 'application/octet-stream';

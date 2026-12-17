@@ -46,7 +46,7 @@ async function fixture(database?: string) {
 }
 
 describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
-  it('says what it is, asks for an app password, and limits failed sign-ins per address', async () => {
+  it('says what it is, asks for an app password, and limits failed sign-ins per address without locking out a right one', async () => {
     const f = await fixture(url);
     const options = await f.dav.request(undefined, 'OPTIONS', `${f.root}/`);
     expect(options.status).toBe(200);
@@ -65,6 +65,9 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     const limited = await f.dav.propfind('wrong-again', `${f.root}/`, '0');
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    // A right password from the same address still gets in (one client retrying a revoked one must not lock out its office).
+    expect((await f.dav.propfind(f.maintainer, `${f.root}/`, '0')).status).toBe(207);
+    expect((await f.dav.propfind('wrong-still', `${f.root}/`, '0')).status).toBe(429);
   }, 60_000);
 
   it('shows exactly Files\' tree: organizations, projects, the project\'s top level, folders and files with their live properties', async () => {
@@ -97,13 +100,15 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     expect(f.dav.hrefs(readme.text)).toEqual([`${f.root}/site/README.md`]);
     expect(readme.text).toContain(`<D:getetag>${(await f.get('site/README.md', f.maintainer, true)).headers.get('etag')!.replace(/"/g, '&quot;')}</D:getetag>`);
     expect(readme.text).toMatch(/<D:getlastmodified>/);
-    // A folder bigger than the first page: all of it, in order, once.
+    // A folder bigger than the first page: all of it, in order, once (the rest read a page at a time too).
     (f.gateway as any).webdav().listingPage = 1;
+    (f.gateway as any).webdav().restPage = 1;
     expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/data/raw/pages/`, '1')).text))
       .toEqual([`${f.root}/site/data/raw/pages/`, `${f.root}/site/data/raw/pages/a.txt`, `${f.root}/site/data/raw/pages/b.csv`]);
     expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/src/`, '1')).text).length)
       .toBe(1 + (await (await f.get('site/src', f.maintainer)).json()).entries.length);
     (f.gateway as any).webdav().listingPage = 5_000;
+    (f.gateway as any).webdav().restPage = 10_000;
     // Names with spaces and a hash survive.
     expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/src/`, '1')).text)).toContain(`${f.root}/site/src/weird name #1.txt`);
     // Depth infinity is refused, saying why.
@@ -150,6 +155,18 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
         (response) => { response.resume(); resolve(response.statusCode!); }).end();
     }))).toBe(400);
     expect((await f.get('site/data/raw/pages', f.maintainer)).status).toBe(200);
+    // What a writer put there is served as Files serves it: an active document sandboxed (never same-origin script), nothing sniffed.
+    for (const [name, body, type] of [['x.html', '<script>parent.document.cookie</script>', 'text/plain'], ['x.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>', 'image/svg+xml'],
+      ['x.bin', 'MZ\u0000\u0001', 'application/octet-stream']] as const) {
+      expect((await f.dav.request(f.maintainer, 'PUT', `${f.root}/site/data/raw/${name}`, { body })).status).toBe(201);
+      for (const method of ['GET', 'HEAD']) {
+        const served = await f.dav.request(f.maintainer, method, `${f.root}/site/data/raw/${name}`);
+        expect([name, method, served.status, served.headers.get('content-type')?.split(';')[0]]).toEqual([name, method, 200, type]);
+        expect(served.headers.get('content-security-policy')).toMatch(/^sandbox/);
+        expect(served.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(served.headers.get('content-disposition')).toMatch(type === 'application/octet-stream' ? /^attachment/ : /^inline/);
+      }
+    }
   }, 60_000);
 
   it('writes: PUT (one request, chunked, resumable), logged via sync; conditions answer 412, never overwriting a newer version', async () => {
@@ -328,6 +345,39 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     expect((await f.dav.request(f.maintainer, 'LOCK', `${f.root}/site/data/raw/pages/b.csv`, { body: shared })).status).toBe(200);
     expect((await f.dav.request(other, 'LOCK', `${f.root}/site/data/raw/pages/b.csv`, { body: shared })).status).toBe(200);
     expect((await f.dav.request(other, 'LOCK', `${f.root}/site/data/raw/pages/b.csv`, { body: lockBody })).status).toBe(423);
+  }, 60_000);
+
+  it('bounds what a client can make it keep: a lock\'s owner, live locks per person, dead properties per file', async () => {
+    const f = await fixture(url);
+    const lockBody = (owner: string) => `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>${owner}</D:owner></D:lockinfo>`;
+    // An owner over 1 KiB is not kept (the lock is): it would be repeated in every lockdiscovery below the lock.
+    const big = await f.dav.request(f.maintainer, 'LOCK', `${f.root}/site/data/raw/pages`, { body: lockBody(`<D:href>${'x'.repeat(2_000)}</D:href>`) });
+    expect(big.status).toBe(200);
+    expect(big.text).not.toContain('xxxxxxxxxx');
+    expect((await f.dav.propfind(f.maintainer, `${f.root}/site/data/raw/pages/`, '1')).text).not.toContain('xxxxxxxxxx');
+    const small = await f.dav.request(f.maintainer, 'LOCK', `${f.root}/site/data/raw/big.bin`, { body: lockBody('<D:href>me</D:href>') });
+    expect(small.text).toContain('<D:href>me</D:href>');
+    // Live locks per person in a project (tests make the cap small): over it, refused.
+    (f.gateway as any).webdav().locksPerPrincipal = 3;
+    const readme = await f.dav.request(f.maintainer, 'LOCK', `${f.root}/site/README.md`, { body: lockBody('a') });
+    expect(readme.status).toBe(200);
+    const readmeToken = readme.headers.get('lock-token')!;
+    const over = await f.dav.request(f.maintainer, 'LOCK', `${f.root}/site/data/raw/x.txt`, { body: lockBody('a') });
+    expect(over.status).toBe(403);
+    expect(over.text).toMatch(/locks/i);
+    (f.gateway as any).webdav().locksPerPrincipal = 1_000;
+    // Dead properties: a value over 4 KiB, or more than 64 on one file, is 507 (RFC 4918 §9.2.1), and nothing of that request applies (424).
+    const patch = (props: string) => f.dav.request(f.maintainer, 'PROPPATCH', `${f.root}/site/README.md`, { body:
+      `<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop>${props}</D:prop></D:set></D:propertyupdate>`, headers: { if: `(${readmeToken})` } });
+    const huge = await patch(`<q:big xmlns:q="urn:q">${'y'.repeat(5_000)}</q:big><q:ok xmlns:q="urn:q">1</q:ok>`);
+    expect(huge.status).toBe(207);
+    expect(huge.text).toContain('HTTP/1.1 507 Insufficient Storage');
+    expect(huge.text).toContain('HTTP/1.1 424 Failed Dependency');
+    const crowd = await patch(Array.from({ length: 65 }, (_, i) => `<q:p${i} xmlns:q="urn:q">${i}</q:p${i}>`).join(''));
+    expect(crowd.text).toContain('HTTP/1.1 507 Insufficient Storage');
+    const read = (await f.dav.propfind(f.maintainer, `${f.root}/site/README.md`, '0')).text;
+    expect(read).not.toContain('urn:q');
+    expect((await patch(Array.from({ length: 64 }, (_, i) => `<q:p${i} xmlns:q="urn:q">${i}</q:p${i}>`).join(''))).text).toContain('HTTP/1.1 200 OK');
   }, 60_000);
 
   it('answers 507 when the organization\'s storage is full, as Files does', async () => {

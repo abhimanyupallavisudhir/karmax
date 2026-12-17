@@ -55,9 +55,20 @@ it('mounts with an app password: the owner reads and writes the project\'s top l
   expect(quota.text).toMatch(/<D:quota-used-bytes>\d+<\/D:quota-used-bytes>/);
   // The app password is nothing outside Files.
   expect((await f.call({ bearer: grace }, 'GET', '/api/tasks')).status).toBe(401);
+  // Two projects whose names make the same folder name (names are unique by it now; older rows may not be): the older keeps
+  // it, the newer is told apart by its id; each is itself.
+  const twin = await f.store.createProject('Twin', {}, f.organization.id, { creator: f.people.grace.id });
+  await f.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Shared Drive!', twin.id);
+  const fresh = await f.appPassword(f.cookies.grace); // lists are reused for 30 s per token (stated)
+  const listed = f.dav.hrefs((await f.dav.propfind(fresh, `${f.acme}/`, '1')).text);
+  expect(listed).toContain(`${f.drive}/`);
+  expect(listed).toContain(`${f.drive}-${twin.id}/`);
+  expect((await f.dav.request(fresh, 'PUT', `${f.drive}-${twin.id}/twin.txt`, { body: 'twin\n' })).status).toBe(201);
+  expect(await f.raw('grace', twin.id, 'twin.txt')).toBe('twin\n');
+  expect((await f.dav.request(fresh, 'GET', `${f.drive}/twin.txt`)).status).toBe(404);
   // Revoked in Profile: the mount is signed out at once.
   const grants = (await f.call('grace', 'GET', '/api/user/app-grants')).body.grants;
-  expect((await f.call('grace', 'DELETE', `/api/user/app-grants/${grants[0].id}`)).status).toBe(200);
+  for (const grant of grants) expect((await f.call('grace', 'DELETE', `/api/user/app-grants/${grant.id}`)).status).toBe(200);
   expect((await f.dav.propfind(grace, `${f.drive}/`, '0')).status).toBe(401);
 });
 
@@ -79,9 +90,12 @@ it('opens what is shared with a person under Shared with me, and nothing above o
   const priya = await f.person('Priya', 'priya@example.test');
   expect((await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'Reports', people: ['priya@example.test'], access: 'write' })).status).toBe(200);
   const token = await f.appPassword(priya.cookie);
-  const home = `/dav/${priya.organization.slug}`;
-  // Her organization's folder has Shared with me; Acme is not hers to list (404), nor its project.
-  expect(f.dav.hrefs((await f.dav.propfind(token, `${home}/`, '1')).text)).toContain(`${home}/Shared with me/`);
+  const home = '/dav';
+  // Shared with me sits once at the top, beside her organizations (shares come from any organization, as in Files);
+  // no organization's folder repeats it. Acme is not hers to list (404), nor its project.
+  expect(f.dav.hrefs((await f.dav.propfind(token, '/dav/', '1')).text)).toEqual(['/dav/', `/dav/${priya.organization.slug}/`, '/dav/Shared with me/']);
+  expect(f.dav.hrefs((await f.dav.propfind(token, `/dav/${priya.organization.slug}/`, '1')).text)).not.toContain(`/dav/${priya.organization.slug}/Shared with me/`);
+  expect((await f.dav.propfind(token, `/dav/${priya.organization.slug}/Shared with me/`, '0')).status).toBe(404);
   expect((await f.dav.propfind(token, `${f.acme}/`, '0')).status).toBe(404);
   expect((await f.dav.propfind(token, `${f.drive}/Reports/`, '0')).status).toBe(404);
   const shared = await f.dav.propfind(token, `${home}/Shared with me/`, '1');
@@ -104,4 +118,16 @@ it('opens what is shared with a person under Shared with me, and nothing above o
   for (const route of [`${f.acme}/`, `${f.drive}/`, `${f.drive}/Reports/q3.md`])
     expect([route, (await f.dav.propfind(evil, route, '0')).status]).toEqual([route, 404]);
   expect((await f.dav.request(evil, 'PUT', `${f.drive}/x.txt`, { body: 'x' })).status).toBe(404);
+  expect(f.dav.hrefs((await f.dav.propfind(evil, '/dav/', '1')).text)).not.toContain('/dav/Shared with me/');
+  // A member's lock seen through the share: its root as far as she can see it (the share), its owner not hers to read.
+  const lockBody = '<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>grace-owner</D:href></D:owner></D:lockinfo>';
+  const graceToken = await f.appPassword(f.cookies.grace);
+  expect((await f.dav.request(graceToken, 'LOCK', `${f.drive}/`, { body: lockBody })).status).toBe(200);
+  const seen = await f.dav.propfind(token, `${home}/Shared with me/Reports/q3.md`, '0');
+  expect(seen.text).toContain('<D:lockroot><D:href>/dav/Shared%20with%20me/Reports</D:href></D:lockroot>');
+  expect(seen.text).not.toContain('grace-owner');
+  expect((await f.dav.propfind(graceToken, `${f.drive}/Reports/q3.md`, '0')).text).toContain('grace-owner');
+  // And it binds her WebDAV writes there like anyone's.
+  const priyaLock = await f.dav.request(token, 'LOCK', `${home}/Shared with me/Reports/q3.md`, { body: lockBody.replace('grace-owner', 'priya-owner') });
+  expect(priyaLock.status).toBe(423);
 });

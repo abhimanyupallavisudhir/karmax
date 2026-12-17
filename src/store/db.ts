@@ -155,7 +155,7 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
-import { DAV_TABLES, DAV_TABLE_NAMES } from './dav.js';
+import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
@@ -1652,7 +1652,7 @@ export class Store {
     // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
     await this.db.exec(LINK_UPLOAD_TABLES);
     // WebDAV's locks and dead properties (wiki features/project-files § WebDAV; down: DAV_DOWN).
-    await this.db.exec(DAV_TABLES);
+    await migrateDav(this.db);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.

@@ -29203,7 +29203,7 @@ function pickShareDate(row, apply) {
 function shareInitial(text) { return esc((String(text || '?').trim()[0] || '?').toUpperCase()); }
 
 // Connect a drive (wiki features/project-files § WebDAV): Files as a drive on this computer — Finder, Explorer,
-// rclone, a Linux file manager — over WebDAV at /dav/<organization>/<project>/, signed in with an app password
+// rclone, a Linux file manager — over WebDAV at /dav/ (a project: /dav/<organization>/<project>/), signed in with an app password
 // (a personal token that opens Files only, revoked in Profile → Apps and tokens).
 const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.5 13 8 5h8l2.5 8"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>';
 const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
@@ -29211,8 +29211,9 @@ const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the addr
 function connectDriveButtonHtml() {
   return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
 }
+// A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
 function driveAddress(org, project) {
-  return `${location.origin}/dav/${encodeURIComponent(orgSlug(org))}/${project ? `${encodeURIComponent(projectSlug(project))}/` : ''}`;
+  return project ? `${location.origin}/dav/${encodeURIComponent(orgSlug(org))}/${encodeURIComponent(projectSlug(project))}/` : `${location.origin}/dav/`;
 }
 function thisDeviceName() {
   const agent = navigator.userAgent || '';

@@ -62,7 +62,9 @@ export const LISTING_PAGE_MAX = 10_000;
 
 /** How a sync client reads a folder (wiki planned/files-drive § Phase 4 design, P4-2): `versions` adds each file's
  * version (its content identity: a data file's content id, a Git file's blob id); `limit` pages the entries by
- * name in code-point order (stable whatever the locale), `after` the last name of the page before. */
+ * name in UTF-16 code-unit order (JavaScript's `<`: stable whatever the locale; it differs from code-point order only
+ * for names past U+FFFF against names in U+E000–U+FFFF, and a client needs only that it is one order), `after` the
+ * last name of the page before. A read `after` a name is a page too: at most {@link LISTING_PAGE_MAX} entries. */
 export interface ListingPage { versions?: boolean; limit?: number; after?: string }
 
 /** `?versions=1&limit=&after=` as a ListingPage, or why not. */
@@ -74,11 +76,14 @@ export function listingPageOf(params: URLSearchParams): ListingPage | { error: s
     if (!Number.isInteger(limit) || limit < 1 || limit > LISTING_PAGE_MAX) return { error: `limit must be a whole number from 1 to ${LISTING_PAGE_MAX}` };
     page.limit = limit;
   }
-  if (params.has('after')) page.after = params.get('after')!;
+  if (params.has('after')) {
+    page.after = params.get('after')!;
+    page.limit ??= LISTING_PAGE_MAX;
+  }
   return page;
 }
 
-const codePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const codeUnits = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** A directory's entries as `page` asks: unchanged without it; with `limit`, one page and `next` while more remain. */
 export function pageListing<T extends FileNode>(node: T, page: ListingPage): T & { next?: string } {
@@ -87,7 +92,7 @@ export function pageListing<T extends FileNode>(node: T, page: ListingPage): T &
   let next: string | undefined;
   if (page.limit !== undefined || page.after !== undefined) {
     const after = page.after;
-    entries = [...entries].sort((a, b) => codePoints(a.name, b.name)).filter((entry) => after === undefined || entry.name > after);
+    entries = [...entries].sort((a, b) => codeUnits(a.name, b.name)).filter((entry) => after === undefined || entry.name > after);
     if (page.limit !== undefined && entries.length > page.limit) { entries = entries.slice(0, page.limit); next = entries.at(-1)!.name; }
   }
   if (page.versions) entries = entries.map((entry) => {
