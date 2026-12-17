@@ -60,7 +60,7 @@ describe('organization name visibility HTTP API', () => {
     expect((await store.getOrganization(project.organizationId!))?.nameVisibility).toBe('public');
     expect((await call('PATCH', ownUrl, { nameVisibility: 'invalid', name: 'Must not rename' })).status).toBe(400);
     expect((await store.getOrganization(project.organizationId!))?.name).not.toBe('Must not rename');
-    expect((await call('PATCH', foreignUrl, { nameVisibility: 'public' })).status).toBe(403);
+    expect((await call('PATCH', foreignUrl, { nameVisibility: 'public' })).status).toBe(404);
     principal.caps = ['organization:read'];
     expect((await call('PATCH', ownUrl, { nameVisibility: 'members' })).status).toBe(403);
     const directory = async () => {
@@ -72,7 +72,7 @@ describe('organization name visibility HTTP API', () => {
     expect((await directory()).map((o) => o.id)).not.toContain(foreign.id);
     (await store.setOrganizationNameVisibility(foreign.id, 'public'));
     expect(await directory()).toContainEqual({ id: foreign.id, name: foreign.name, accessible: false });
-    expect((await call('GET', foreignUrl)).status).toBe(403);
+    expect((await call('GET', foreignUrl)).status).toBe(404);
     expect((await call('PUT', '/api/user/default-organization', { organizationId: foreign.id })).status).toBe(400);
     expect((await (await call('GET', '/api/organizations')).json() as any[]).map((o) => o.id)).not.toContain(foreign.id);
     (await store.setOrganizationNameVisibility(foreign.id, 'members'));

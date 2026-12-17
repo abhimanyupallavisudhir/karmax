@@ -102,7 +102,7 @@ async function main() {
   let reloads = 0;
   Object.assign(c, {
     location: { protocol: 'https:', host: 'example.test' },
-    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {}, announceDesktopPush() {}, releaseHeldReads() {},
+    WebSocket: function () {}, setWsOnline() {}, checkConsoleRevision() {}, announceDesktopPush() {}, reportPresence() {}, releaseHeldReads() {},
     reloadShown: () => { reloads++; }, noteNoticeCursor() {},
     wsHadDropped: true, wsReplaying: false, wsCursor: { seq: 7, notices: 'g:2' },
   });

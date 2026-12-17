@@ -89,7 +89,7 @@ it('imports a folder of repositories: creates the missing GitHub repository, pus
 
   const imported = json(await tavya(mono, ['import', '--yes', '--json', '--name', 'Mono', '--data', 'web/cache']));
   expect(createRepository).toHaveBeenCalledTimes(1);
-  expect(createRepository.mock.calls[0]![2]).toMatchObject({ name: 'web', private: true, autoInit: false, defaultBranch: 'main' });
+  expect(createRepository.mock.calls[0]![2]).toMatchObject({ name: 'web', visibility: 'private', autoInit: false, defaultBranch: 'main' });
   expect(imported.repositories).toEqual({ api: 'pushed, linked', web: 'created, pushed, linked' });
   expect(imported.data.sort()).toEqual(['api/app.sqlite', 'datasets', 'web/cache']);
   expect(imported.secrets.sort()).toEqual(['api/.env:PORT', 'api/.env:SHARED', 'api/secrets/credentials.json',

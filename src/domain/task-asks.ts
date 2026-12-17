@@ -11,11 +11,16 @@ import type { Message, TaskView } from './types.js';
 import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
 import { DECISION_KINDS, type RequestKind } from './decision-kinds.js';
+import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
   | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'>
-  & { kind: TodoAskKind };
+  & { kind: TodoAskKind;
+    /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
+    asker?: string;
+    /** Asked of people by name (`asksPeople`): only a person answers it, and while it is open their Inbox lists it. */
+    people?: true };
 
 /** Questions a person put aside ("Not now"), by their item's id. */
 export type AskDismissals = Record<string, { by: string; at: number; byLabel?: string }>;
@@ -30,7 +35,7 @@ export function messageOrigin(m: Pick<Message, 'role' | 'author' | 'id' | 'text'
     ? 'platform' : 'person';
 }
 
-/** What a form asks, in a line (web/app.js formSubject). */
+/** What a form asks, in a line: the head of its answer (formAnswerHead) and its Needs-you title. */
 export function formSubject(form: MessageForm): string {
   const field = form.fields[0]!;
   const subject = form.title || form.fields.map((f) => f.label).filter(Boolean).join(' · ')
@@ -87,6 +92,26 @@ const textIdentity = (text: string) => `text:${text.replace(/\s+/g, ' ').trim()}
 export interface AskClosure { how: 'withdrawn' | 'replaced'; by: string; at: number; reason?: string }
 export type AskClosures = Record<string, AskClosure>;
 export const askClosuresKey = (taskId: string) => `todo-asks-closed:${taskId}`;
+
+/**
+ * From when a question stays open until it is answered (task #1361): asked
+ * at or after this, a question is open until a person — or the task it
+ * reports to — answers it, its asker withdraws or replaces it, or the task
+ * ends. Before it, the earlier rule stands, so that deploying this hides and
+ * reopens nothing: such a question also closed as *superseded* once anyone
+ * spoke after it and an agent answered — a sub-task's report or a Review
+ * request as much as the person, about anything at all — and its copies
+ * stayed Replaced by it while no list showed it (the CEO's "Files: two
+ * decisions", personal/ceo #2 on 2026-12-09: hidden a minute after it was
+ * asked, by #1343's Review request). A task's closures record may move it
+ * earlier (`openFrom`: the one-time repair, src/scripts/hidden-asks.ts).
+ */
+export const ASKS_STAY_OPEN_FROM = Date.parse('2026-12-10T00:00:00Z');
+/** A task's own `openFrom` (kv `todo-asks-closed:<task>`), if its record has one. */
+export function readAsksOpenFrom(value: unknown): number | undefined {
+  const at = value && typeof value === 'object' ? (value as { openFrom?: unknown }).openFrom : undefined;
+  return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
+}
 export function readAskClosures(value: unknown): AskClosures {
   const items = value && typeof value === 'object' ? (value as { items?: unknown }).items : undefined;
   if (!items || typeof items !== 'object') return {};
@@ -96,6 +121,80 @@ export function readAskClosures(value: unknown): AskClosures {
     closures[id] = { how: raw.how, by: String(raw.by ?? ''), at: raw.at, ...(raw.reason ? { reason: String(raw.reason) } : {}) };
   }
   return closures;
+}
+
+// ── Which question an answer answers ──────────────────────────────────────
+
+/**
+ * A form's answer names its question at its head (wiki features/message-forms
+ * § Answers), as a reply to a Status item names that item
+ * (`> Re: Status · <section> · <id> — <title>`):
+ *
+ *   > Re: Question · form:a1160:0 · asked 16 Dec 08:01 UTC — Hosting: what next?
+ *
+ *   Nothing for now
+ *
+ * The id is the question's Needs-you item (`form:<message>:<index>`, what
+ * withdraw_ask and `replaces` take). The console sends the head's first part
+ * (`> Re: Question · <id>`) when it knows which form was answered; the server
+ * writes the head whole (`withFormAnswerRef`), from the conversation, for every
+ * answer however it came — a form, a one-click row, a Status card, an e-mail or
+ * a typed reply that reads as the answer — so the asker never has to guess.
+ */
+const FORM_ANSWER_HEAD = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/;
+
+/** A message's head naming the form it answers: `{id, asked?, subject?, rest}` (rest: what follows the head), else null. */
+export function formAnswerRef(text: unknown): { id: string; asked?: string; subject?: string; rest: string } | null {
+  const match = FORM_ANSWER_HEAD.exec(String(text ?? ''));
+  if (!match) return null;
+  return { id: match[1]!, ...(match[2] ? { asked: match[2] } : {}), ...(match[3] ? { subject: match[3] } : {}),
+    rest: String(text).slice(match[0].length) };
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** When a question was asked, as its answer's head says it: `16 Dec 08:01 UTC` (with the year when not `now`'s). */
+export function formAskedAt(at: number, now: number): string {
+  const d = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const year = d.getUTCFullYear() !== new Date(now).getUTCFullYear() ? ` ${d.getUTCFullYear()}` : '';
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}${year} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+/** The head naming a form's question: its item id, when it was asked, what it asks. */
+export function formAnswerHead(ask: Pick<TodoAsk, 'id' | 'title' | 'createdAt'>, now: number): string {
+  // A wait's own form (one its conversation never said) has no time of asking: its createdAt is the wait's deadline.
+  const asked = !ask.id.startsWith('form:wait:') && ask.createdAt > 0 && ask.createdAt < Number.MAX_SAFE_INTEGER
+    ? ` · asked ${formAskedAt(ask.createdAt, now)}` : '';
+  return `> Re: Question · ${ask.id}${asked} — ${String(ask.title).replace(/\s+/g, ' ').trim()}`;
+}
+
+type AskOptions = Parameters<typeof conversationAsks>[1];
+type AskView = Pick<TaskView, 'messages' | 'waitingFor' | 'status'>;
+
+/**
+ * The form a person's new message answers, as the task's Needs-you list reads
+ * it once the message is said: the one its head names, else the one it closes
+ * (`conversationAsks`: the latest open form it reads as the answer to).
+ */
+export function formAnswered(view: AskView, message: Message, opts: AskOptions = {}): TodoAsk | undefined {
+  const after = conversationAsks({ ...view, messages: [...(view.messages ?? []), message] }, opts);
+  const named = formAnswerRef(message.text)?.id;
+  const ask = named ? after.find((candidate) => candidate.id === named && !!candidate.form) : undefined;
+  if (ask) return ask;
+  const before = new Set(conversationAsks(view, opts).filter((candidate) => candidate.done).map((candidate) => candidate.id));
+  return after.find((candidate) => !!candidate.form && candidate.done && candidate.doneAt === message.ts && !before.has(candidate.id));
+}
+
+/**
+ * A person's new message as its asker reads it: headed by the question it
+ * answers (`formAnswerHead`), when it answers a form; a head naming no form of
+ * this conversation is dropped. Every other message is as said.
+ */
+export function withFormAnswerRef(view: AskView, message: Message, opts: AskOptions = {}, now = message.ts): string {
+  const ref = formAnswerRef(message.text);
+  const body = ref ? ref.rest : message.text;
+  const ask = formAnswered(view, message, opts);
+  return ask ? `${formAnswerHead(ask, now)}\n\n${body}` : body;
 }
 
 /** The "You" items a message asks: one per form in it, else the message itself if it is a marked question. */
@@ -128,19 +227,35 @@ export function messageAskIds(message: Pick<Message, 'id' | 'text' | 'asks'>): s
  *   form already listed: open while the task waits on it.
  */
 export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' | 'status'>,
-  opts: { requestsOpen?: boolean; closed?: AskClosures } = {}): TodoAsk[] {
+  opts: {
+    requestsOpen?: boolean; closed?: AskClosures;
+    /** Asks from then on stay open until answered (default ASKS_STAY_OPEN_FROM); earlier ones follow the earlier rule. */
+    openFrom?: number;
+    /** The tasks whose messages answer this one's questions: the tasks it reports to (its parent, the task that created it). */
+    answeringTasks?: readonly string[];
+  } = {}): TodoAsk[] {
   const settled = SETTLED.has(view.status);
   const closed = opts.closed ?? {};
+  const openFrom = opts.openFrom ?? ASKS_STAY_OPEN_FROM;
+  const answering = new Set((opts.answeringTasks ?? []).map((id) => `task:${id}`));
+  // Who may answer a question asked under the current rule: a person, or a task this one reports to — never
+  // another task telling it something (a sub-task's report, a Review request, a task it created).
+  const answers = (m: Pick<Message, 'author'>) => !m.author?.startsWith('task:') || answering.has(m.author);
   const messages = (view.messages ?? []).filter((m) => typeof m?.text === 'string');
   const wait = view.status === 'waiting' && ['human', 'parent', 'responder'].includes(view.waitingFor?.kind ?? '')
     && typeof view.waitingFor?.detail === 'string' && view.waitingFor.detail.trim() ? view.waitingFor : undefined;
   // The wait's question, where the conversation does not already say it (asks from before #1060).
   const lastAgent = messages.findLast((m) => messageOrigin(m) === 'agent');
-  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks'>> = [...messages];
+  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to'>> = [...messages];
   const waitSaid = !!wait && !!lastAgent && sameText(lastAgent.text, wait.detail!);
-  if (wait && !waitSaid) entries.push({ id: 'wait', role: 'agent', text: wait.detail!, ts: Number.MAX_SAFE_INTEGER });
+  if (wait && !waitSaid) entries.push({ id: 'wait', role: 'agent', text: wait.detail!, ts: Number.MAX_SAFE_INTEGER,
+    ...(wait.participant && wait.participant !== MAIN_AGENT ? { author: wait.participant } : {}),
+    ...(wait.kind === 'human' && wait.audience?.length ? { to: wait.audience } : {}) });
 
-  type Open = { ask: TodoAsk; form?: MessageForm; identity: string; at: number };
+  // `people`: asked of people by name (escalate_to_human's audience): only a person answers it.
+  type Open = { ask: TodoAsk; form?: MessageForm; identity: string; at: number; asker: string; people: boolean };
+  // Asked before `openFrom`: the earlier rule (superseded; any message a person's).
+  const earlierRule = (o: Open) => o.ask.createdAt < openFrom;
   const asks: TodoAsk[] = [];
   let open: Open[] = [];
   // Superseded and unanswered: off the list, but still a form the conversation draws (web/app.js messageFormStates).
@@ -150,17 +265,20 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     if (closure.how === 'withdrawn') o.ask.withdrawn = { by: closure.by, at: closure.at, ...(closure.reason ? { reason: closure.reason } : {}) };
     else o.ask.replaced = { at: closure.at };
   };
-  const closeUntil = (ts: number) => {
+  const closeUntil = (ts: number, waitAsks = false) => {
     const still = (o: Open) => {
       const closure = closed[o.ask.id];
       if (!closure || closure.at > ts) return true;
+      // Replaced only once the question replacing it is asked (or its wait asks it): until then it stays open.
+      if (closure.how === 'replaced' && !earlierRule(o) && !waitAsks && !asks.some((later) => later !== o.ask && later.createdAt >= closure.at))
+        return true;
       close(o, closure);
       return false;
     };
     open = open.filter(still);
     moot = moot.filter((o) => still(o) || (asks.push(o.ask), false));
   };
-  const add = (ask: TodoAsk, identity: string, at: number, form?: MessageForm) => {
+  const add = (ask: TodoAsk, identity: string, at: number, people: boolean, form?: MessageForm) => {
     // Asked again: every earlier copy nobody answered gives its place to this one.
     for (const earlier of open.filter((o) => o.identity === identity)) {
       earlier.ask.replaced = { by: ask.id, at: ask.createdAt };
@@ -171,8 +289,14 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       moot.splice(moot.indexOf(earlier), 1);
       asks.push(earlier.ask);
     }
+    if (people) ask.people = true;
     asks.push(ask);
-    open.push({ ask, identity, at, ...(form ? { form } : {}) });
+    open.push({ ask, identity, at, asker: ask.asker ?? MAIN_AGENT, people, ...(form ? { form } : {}) });
+  };
+  const answer = (o: Open, entry: Pick<Message, 'ts' | 'author' | 'authorLabel'>, by?: { by: string; label?: string }) => {
+    Object.assign(o.ask, { done: true, doneAt: entry.ts, ...(by ? { doneBy: by.by } : entry.author ? { doneBy: entry.author } : {}),
+      ...(by?.label ? { doneByLabel: by.label } : entry.authorLabel ? { doneByLabel: entry.authorLabel } : {}) });
+    open.splice(open.indexOf(o), 1);
   };
   entries.forEach((entry, at) => {
     closeUntil(entry.ts);
@@ -180,22 +304,37 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     if (origin === 'person') {
       // An answer closes the latest form nobody answered that it reads as the answer to (as the console
       // reads it, superseded ones too: one answered is never replaced); any reply answers a question in prose.
-      const match = [...open, ...moot].filter(({ form }) => form && answersForm(form, entry.text)).sort((a, b) => a.at - b.at).at(-1);
+      // A question asked of people by name is theirs to answer: never a task's, not even the one it
+      // reports to (#1494: the CEO's note about a port closed #1456's critical SMS-code form).
+      const fromTask = !!entry.author?.startsWith('task:');
+      const speaks = (o: Open) => answers(entry) && !(fromTask && o.people);
+      // One its head names (formAnswerRef: the form the person filled in) is the one answered, however its words read.
+      const named = formAnswerRef(entry.text)?.id;
+      const match = (named ? [...open, ...moot].find((o) => o.ask.id === named && o.form && (speaks(o) || earlierRule(o))) : undefined)
+        ?? [...open, ...moot].filter((o) => o.form && (speaks(o) || earlierRule(o)) && answersForm(o.form, entry.text))
+          .sort((a, b) => a.at - b.at).at(-1);
       if (match && moot.includes(match)) { moot.splice(moot.indexOf(match), 1); return; }
-      const answered = match ? [match] : open.filter((o) => !o.form);
-      for (const o of answered) {
-        Object.assign(o.ask, { done: true, doneAt: entry.ts, ...(entry.author ? { doneBy: entry.author } : {}),
-          ...(entry.authorLabel ? { doneByLabel: entry.authorLabel } : {}) });
-        open.splice(open.indexOf(o), 1);
-      }
+      // The task it reports to answers in words, not by filling the form in: its
+      // message to the agent that asked answers that agent's latest open form (#1391) that it was asked.
+      const routeAnswer = !match && !!entry.author && answering.has(entry.author)
+        ? open.filter((o) => o.form && !o.people && addressedTo(entry, o.asker)).at(-1) : undefined;
+      const answered = match ? [match] : [...open.filter((o) => !o.form && (speaks(o) || earlierRule(o))), ...routeAnswer ? [routeAnswer] : []];
+      for (const o of answered) answer(o, entry);
       // A reply the agents then answered supersedes whatever was still open before it.
       return;
     }
     if (origin !== 'agent') return;
+    // The Responder answering an agent's question (its reply, or a message to
+    // it): every question that agent still has open is answered, its forms too —
+    // the Responder is that agent's route, and answers in words (#1391).
+    if (messageAuthor(entry) === 'responder')
+      for (const o of open.filter((candidate) => candidate.asker !== 'responder' && addressedTo(entry, candidate.asker)))
+        answer(o, entry, { by: 'agent:responder', label: entry.authorLabel ?? 'Responder' });
     // An agent spoke after a person: forms from before that person spoke are moot.
     const lastPerson = entries.slice(0, at).findLastIndex((m) => messageOrigin(m) === 'person');
     // The copies it had replaced stay Replaced: the conversation folds them, and only the latest copy stays answerable there.
-    for (const stale of open.filter((o) => o.at < lastPerson)) {
+    // Only under the earlier rule: a question asked since stays open until it is answered.
+    for (const stale of open.filter((o) => earlierRule(o) && o.at < lastPerson)) {
       asks.splice(asks.indexOf(stale.ask), 1);
       open.splice(open.indexOf(stale), 1);
       moot.push(stale);
@@ -204,43 +343,48 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     const current = !!wait && (entry.id === 'wait' || (waitSaid && entry.id === lastAgent!.id));
     const text = String(entry.text).replace(/\r\n?/g, '\n');
     const prose = text.replace(/```[^\n]*\n[\s\S]*?```/g, '').trim();
+    const people = asksPeople(entry);
     let forms = 0;
     formFences(text).forEach((fence, index) => {
       const parsed = parseForm(fence.source);
       if (!parsed.form) return;
       forms++;
-      const ask: TodoAsk = { id: `form:${entry.id}:${index}`, kind: 'question', title: formSubject(parsed.form) || 'Answer the form',
+      const ask: TodoAsk = { id: `form:${entry.id}:${index}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: formSubject(parsed.form) || 'Answer the form',
         form: fence.source, ...(entry.id !== 'wait' ? { messageId: entry.id } : {}), done: false, ...(current ? { wait: true } : {}),
         createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts };
       if (prose) ask.body = prose;
-      add(ask, formIdentity(parsed.form), at, parsed.form);
+      add(ask, formIdentity(parsed.form), at, people, parsed.form);
     });
     // A question in prose its asker marked (a needs_input pause, escalate_to_human): open after its wait, too.
     if (!forms && entry.asks && prose) {
-      add({ id: `question:${entry.id}`, kind: 'question', title: askTitle(text) || 'Answer the question', body: text.trim(),
-        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts }, textIdentity(text), at);
+      add({ id: `question:${entry.id}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: askTitle(text) || 'Answer the question', body: text.trim(),
+        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts }, textIdentity(text), at, people);
     }
   });
-  closeUntil(Number.POSITIVE_INFINITY);
+  closeUntil(Number.POSITIVE_INFINITY, !!wait && !settled);
   // An ended task asks nothing more: what was open is closed, what was answered stays.
   const kept = settled ? asks.filter((ask) => ask.done) : asks;
   if (wait && !settled) {
     const said = waitSaid ? lastAgent!.text : wait.detail!;
     const hasForm = formFences(said).length > 0;
     // A request the task waits on is listed as itself; its wait says the same thing again.
-    const covered = wait.reason === 'authorization' && opts.requestsOpen;
+    const covered = (wait.reason === 'authorization' || wait.reason === 'request') && opts.requestsOpen;
     const listed = waitSaid && kept.some((ask) => ask.id === `question:${lastAgent!.id}`);
     if (!hasForm && !covered && !listed) {
       kept.push({ id: waitSaid ? `question:${lastAgent!.id}` : 'question:wait', kind: wait.reason === 'error' ? 'attention' : 'question',
+        asker: (waitSaid ? messageAuthor(lastAgent!) : wait.participant) ?? MAIN_AGENT,
         title: askTitle(said) || 'Answer the question', body: said.trim(), ...(waitSaid ? { messageId: lastAgent!.id } : {}),
         done: false, wait: true, createdAt: waitSaid ? lastAgent!.ts : 0 });
     }
   }
-  // One replaced by its asker's next ask: the first question asked since.
+  // One replaced by its asker's next ask: the first question asked since (or the wait asking it now).
   for (const ask of kept) {
     if (!ask.replaced || ask.replaced.by) continue;
-    const next = kept.find((later) => later !== ask && later.createdAt >= ask.replaced!.at && !later.replaced && !later.withdrawn);
+    const next = kept.find((later) => later !== ask && !later.replaced && !later.withdrawn && (later.createdAt >= ask.replaced!.at || later.wait));
     if (next) ask.replaced.by = next.id;
+    // Replaced only by an ask that exists: a `replaces` whose new question never came (a pause that failed after
+    // closing it) closes nothing, and the question stays open (task #1361).
+    else if (ask.createdAt >= openFrom) delete ask.replaced;
   }
   // Replaced in turn: it points at the copy that is current now.
   for (const ask of kept) {
@@ -252,6 +396,11 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
   }
   // A closed ask is not the one waited on, whatever its wait says.
   return kept.map((ask) => (ask.replaced || ask.withdrawn) && ask.wait ? (({ wait: _wait, ...rest }) => rest)(ask) : ask);
+}
+
+/** An agent's message asked of people by name (escalate_to_human's audience, `@creator`, `user:…`), not of an agent or a task. */
+export function asksPeople(message: Pick<Message, 'to'>): boolean {
+  return (message.to ?? []).some((selector) => !/^(?:agent|task|avatar|task-agent):/.test(String(selector)));
 }
 
 /** Whether a derived ask is still open: not answered, put aside, replaced or withdrawn. */
@@ -279,7 +428,7 @@ export interface RequestRecord {
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
   actions?: TodoAction[];
-  /** The authorized agent called in to decide it (src/platform/avatar-decisions.ts). */
+  /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
 }
 

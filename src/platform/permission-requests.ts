@@ -6,6 +6,8 @@ import { CAPABILITIES, type Capability } from './capabilities.js';
 import type { DecisionMaker } from './decision-maker.js';
 import { ConflictError } from './errors.js';
 import type { Via } from './sub-task-asks.js';
+import { approvalHolds, type Approval, type ApprovalPlace } from './approvals.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 
 export interface PermissionRequest {
   id: string;
@@ -31,9 +33,14 @@ export interface PermissionRequest {
   taskRecipients?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer);
+   *  absent on a task without one and on requests from before it. */
+  authorizerRoute?: AuthorizerRoute;
   reason: string;
   requestedBy: string;
-  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
+  /** `revoked`: granted, then taken back (revokeGrant). */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn' | 'revoked';
+  revoked?: { by: string; at: number };
   dismissed?: { by: string; at: number };
   /** No decision is wanted any more: the requesting task's agent took it back
    * or the task settled while it was pending (PL-10). `by` is absent on
@@ -65,17 +72,31 @@ const permissionRequestPrefix = (organizationId: string, taskId?: string) =>
 const requestKey = (organizationId: string, request: Pick<PermissionRequest, 'taskId' | 'id'>) =>
   `${permissionRequestPrefix(organizationId, request.taskId)}${request.id}`;
 const extensionsKey = (taskId: string) => `permission:grant:${taskId}`;
+/** Who approved each of them, per role: `{ [role]: { [capability]: principal } }` (kept beside them, so older readers see the same grants). */
+const approversKey = (taskId: string) => `permission:grant-by:${taskId}`;
 const claimKey = (requestId: string) => `permission:deciding:${requestId}`;
 /** How long a decision may hold its claim. Long enough for a scope expansion's
  * workflow update; short enough that a replica that died mid-decision does
  * not strand the request. */
 const CLAIM_TTL_MS = 5 * 60_000;
+/** The key a grant stored as one list (the short-lived development representation) is read under: every role's. */
+const ANY_ROLE = '*';
 const concretePrefixes = ['merge-into:', 'use-credential:', 'use-card:'];
 
+/** One GitHub repository's read or push grant: `repository:read:<owner>/<name>`. */
+const REPOSITORY_GRANT = /^repository:(read|write):([a-z0-9](?:[a-z0-9-]{0,38}))\/([a-z0-9._-]{1,100})$/;
+
 export function exactCapability(raw: string): Capability {
-  const capability = String(raw).trim();
+  let capability = String(raw).trim();
   if (!capability || capability.includes('*'))
     throw new Error('permission requests must name exact capabilities (wildcards are not allowed)');
+  // GitHub's names are case-insensitive: one spelling, so a grant matches every way of writing it.
+  if (/^repository:(read|write):/i.test(capability)) {
+    capability = capability.toLowerCase();
+    if (!REPOSITORY_GRANT.test(capability) || /^\.\.?$/.test(capability.split('/')[1] ?? ''))
+      throw new Error(`${raw} names no GitHub repository: use repository:read:<owner>/<name> or repository:write:<owner>/<name>`);
+    return capability;
+  }
   if (!CAPABILITIES.includes(capability as any)
     && !concretePrefixes.some((prefix) => capability.startsWith(prefix) && capability.length > prefix.length))
     throw new Error(`unknown capability ${capability}`);
@@ -174,30 +195,67 @@ export class PermissionRequests {
     return (await this.requests()).find((candidate) => candidate.id === requestId);
   }
 
-  async extensionCaps(taskId: string, role?: string): Promise<Capability[]> {
+  /**
+   * What was approved for a task's agent (`role`; every role when omitted), as
+   * it holds now: each capability while whoever approved it could still grant
+   * it (approvals.ts). What a turn mints, what a task holds, what it may pay with.
+   */
+  async extensionCaps(taskId: string, role?: string, place: Omit<ApprovalPlace, 'taskId'> = {}): Promise<Capability[]> {
+    const kept: Capability[] = [];
+    for (const approval of await this.approvals(taskId, role))
+      if (await approvalHolds(this.store, approval, { organizationId: this.organizationId, ...place, taskId })) kept.push(approval.capability);
+    return [...new Set(kept)];
+  }
+
+  /** Every capability approved for a task's agent (`role`; every role when omitted), with who approved it. */
+  async approvals(taskId: string, role?: string): Promise<Approval[]> {
+    const stored = await this.storedGrants(taskId);
+    if (stored[ANY_ROLE]) return stored[ANY_ROLE].map((capability) => ({ capability, kind: 'permission' }));
+    const approvers = await this.storedApprovers(taskId);
+    // Approved before approvers were kept: the request that granted it says who.
+    let granted: PermissionRequest[] | undefined;
+    const out: Approval[] = [];
+    for (const name of role ? [role] : Object.keys(stored)) for (const capability of stored[name] ?? []) {
+      let by = approvers[name]?.[capability];
+      if (!by) {
+        granted ??= await this.requests({ taskId, status: 'granted' });
+        by = granted.filter((request) => request.role === name && request.capabilities.includes(capability)).at(-1)?.resolution?.by;
+      }
+      out.push({ capability, kind: 'permission', ...(by ? { by } : {}) });
+    }
+    return out;
+  }
+
+  private async storedGrants(taskId: string): Promise<Record<string, Capability[]>> {
     try {
       const raw = (await this.store.kvGet(extensionsKey(taskId)));
       const grants = raw ? JSON.parse(raw) : {};
-      // Compatibility with the short-lived development representation.
-      if (Array.isArray(grants)) return grants.map(String);
-      if (!grants || typeof grants !== 'object') return [];
-      if (role) return Array.isArray(grants[role]) ? grants[role].map(String) : [];
-      return [...new Set(Object.values(grants).flatMap((caps) => Array.isArray(caps) ? caps.map(String) : []))];
+      // Compatibility with the short-lived development representation: one list for every role.
+      if (Array.isArray(grants)) return { [ANY_ROLE]: grants.map(String) };
+      if (!grants || typeof grants !== 'object') return {};
+      return Object.fromEntries(Object.entries(grants).map(([name, caps]) => [name, Array.isArray(caps) ? caps.map(String) : []]));
     } catch {
-      return [];
+      return {};
     }
   }
 
-  /** Add capabilities to what one of a task's agents was approved for. */
-  private async extend(taskId: string, role: string, capabilities: Capability[]): Promise<void> {
-    let grants: Record<string, Capability[]> = {};
+  private async storedApprovers(taskId: string): Promise<Record<string, Record<string, string>>> {
     try {
-      const raw = (await this.store.kvGet(extensionsKey(taskId)));
-      const parsed = raw ? JSON.parse(raw) : {};
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) grants = parsed;
-    } catch {}
+      const parsed = JSON.parse((await this.store.kvGet(approversKey(taskId))) ?? '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** Add capabilities to what one of a task's agents was approved for, by `by`. */
+  private async extend(taskId: string, role: string, capabilities: Capability[], by: string): Promise<void> {
+    const { [ANY_ROLE]: _legacy, ...grants } = await this.storedGrants(taskId);
     grants[role] = [...new Set([...(grants[role] ?? []), ...capabilities])];
     (await this.store.kvSet(extensionsKey(taskId), JSON.stringify(grants)));
+    const approvers = await this.storedApprovers(taskId);
+    approvers[role] = { ...approvers[role], ...Object.fromEntries(capabilities.map((capability) => [capability, by])) };
+    (await this.store.kvSet(approversKey(taskId), JSON.stringify(approvers)));
   }
 
   /**
@@ -209,7 +267,7 @@ export class PermissionRequests {
     if (!input.capabilities.length) return;
     return this.store.transaction(async () => {
       (await this.lockTaskRequests(input.taskId));
-      (await this.extend(input.taskId, input.role, input.capabilities));
+      (await this.extend(input.taskId, input.role, input.capabilities, input.by));
       (await this.store.appendAudit({
         principalId: input.by,
         action: 'permission.granted',
@@ -231,6 +289,7 @@ export class PermissionRequests {
     avatarRecipients?: string[];
     taskRecipients?: string[];
     via?: Via;
+    authorizerRoute?: AuthorizerRoute;
     reason: string;
     requestedBy: string;
   }): Promise<PermissionRequest> {
@@ -246,7 +305,7 @@ export class PermissionRequests {
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     const taskRecipients = [...new Set((input.taskRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length && !taskRecipients.length))
-      throw new Error('choose at least one task, person, team, or authorized agent');
+      throw new Error('choose at least one task, person, team, or Authorizer');
     const reason = String(input.reason).trim();
     if (!reason) throw new Error('reason is required');
     if ([...reason].length > 4_000) throw new Error('reason must be at most 4000 characters');
@@ -273,6 +332,7 @@ export class PermissionRequests {
       ...(avatarRecipients.length ? { avatarRecipients } : {}),
       ...(taskRecipients.length ? { taskRecipients } : {}),
       ...(input.via ? { via: input.via } : {}),
+      ...(input.authorizerRoute ? { authorizerRoute: input.authorizerRoute } : {}),
       reason,
       requestedBy: input.requestedBy,
       status: 'pending',
@@ -296,7 +356,7 @@ export class PermissionRequests {
     if (!request) throw new Error(`no permission request ${requestId}`);
     if (request.status !== 'pending') throw new ConflictError(`request ${requestId} is already ${request.status}`);
     (await this.assertUnclaimed(requestId, input.claim));
-    if (input.action === 'approve' && !input.alreadyAuthorized) (await this.extend(request.taskId, request.role, request.capabilities));
+    if (input.action === 'approve' && !input.alreadyAuthorized) (await this.extend(request.taskId, request.role, request.capabilities, input.by));
     request.status = input.action === 'approve' ? 'granted' : 'denied';
     request.resolution = { action: input.action, by: input.by, at: Date.now() };
     (await this.save(request));
@@ -312,7 +372,55 @@ export class PermissionRequests {
     });
   }
 
-  /** Address a sub-task's request to the people (and authorized agents) its parent
+  /** Record that a request was approved at once under a person's "Approve all
+   *  I hold" (wiki features/task-authorizer): its card says so. */
+  async markAuto(id: string, auto: { userId: string; at: number }): Promise<PermissionRequest | undefined> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) return undefined;
+      request.authorizerRoute = { ...(request.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      (await this.save(request));
+      return request;
+    });
+  }
+
+  /** Take back what an approved request granted (the person whose automatic
+   *  approval it was, or anyone who may edit the task): its capabilities leave
+   *  the task's extensions unless another granted request of the task still
+   *  grants them. Project access it added is the caller's to narrow. */
+  async revokeGrant(id: string, by: string): Promise<PermissionRequest> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) throw new Error(`no permission request ${id}`);
+      if (request.status !== 'granted') throw new ConflictError(`request ${id} is ${request.status}, not granted`);
+      const othersGranted = (await this.requests({ taskId: request.taskId, status: 'granted' }))
+        .filter((other) => other.id !== id && other.role === request.role);
+      const others = othersGranted.flatMap((other) => other.capabilities);
+      const remove = request.capabilities.filter((capability) => !others.includes(capability));
+      const { [ANY_ROLE]: _legacy, ...grants } = await this.storedGrants(request.taskId);
+      grants[request.role] = (grants[request.role] ?? []).filter((capability) => !remove.includes(capability));
+      (await this.store.kvSet(extensionsKey(request.taskId), JSON.stringify(grants)));
+      // Who approved what stays: what this request alone granted leaves with it; what another still grants is now
+      // held by that one's approver (the latest), so it lasts while they could give it (approvals.ts).
+      const approvers = await this.storedApprovers(request.taskId);
+      const mine = { ...approvers[request.role] };
+      for (const capability of request.capabilities) {
+        const still = othersGranted.filter((other) => other.capabilities.includes(capability) && other.resolution?.by).at(-1);
+        if (still) mine[capability] = still.resolution!.by;
+        else delete mine[capability];
+      }
+      approvers[request.role] = mine;
+      (await this.store.kvSet(approversKey(request.taskId), JSON.stringify(approvers)));
+      request.status = 'revoked';
+      request.revoked = { by, at: Date.now() };
+      (await this.save(request));
+      (await this.store.appendAudit({ principalId: by, action: 'permission.revoked', scopeKey: `project:${request.projectId}`,
+        detail: { requestId: id, taskId: request.taskId, role: request.role, capabilities: remove, projectIds: request.projectIds } }));
+      return request;
+    });
+  }
+
+  /** Address a sub-task's request to the people (and Authorizers) its parent
    * named, with its note (sub-task-asks.ts). The parent stays a recipient: it
    * may still decline it, or grant it once it holds it itself. */
   async passOn(id: string, input: { audience: string[]; recipients: string[]; avatarRecipients: string[]; via: Via }): Promise<PermissionRequest> {
@@ -320,7 +428,7 @@ export class PermissionRequests {
       const request = (await this.lockedRequest(id));
       if (!request) throw new Error(`no permission request ${id}`);
       if (request.status !== 'pending') throw new ConflictError(`request ${id} is already ${request.status}`);
-      if (!input.recipients.length && !input.avatarRecipients.length) throw new Error('choose at least one person, team, or authorized agent');
+      if (!input.recipients.length && !input.avatarRecipients.length) throw new Error('choose at least one person, team, or Authorizer');
       request.audience = [...new Set([...request.audience, ...input.audience])];
       request.recipients = [...new Set(input.recipients)];
       request.avatarRecipients = [...new Set(input.avatarRecipients)];
@@ -333,7 +441,7 @@ export class PermissionRequests {
     });
   }
 
-  /** Ask more people: the summon an authorized agent's undecided call leaves it to
+  /** Ask more people: the summon an Authorizer's undecided call leaves it to
    * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
   async addRecipients(id: string, audience: string[], recipients: string[]): Promise<PermissionRequest | undefined> {
     return this.store.transaction(async () => {

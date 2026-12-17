@@ -15,8 +15,11 @@ function taskNumber(row: TaskNumberRow): TaskNumber {
 export interface TaskHeader extends TaskNumber { id: string; title: string; projectId: string; status?: string; stage?: string;
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
+import { scrubSecrets } from '../platform/error-reports.js';
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
+import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
+import { STORE_TASKS } from '../domain/task-store.js';
+import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
@@ -24,9 +27,12 @@ const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { ConflictError, ValidationError } from '../platform/errors.js';
 import { utf8Tail } from '../util/utf8-tail.js';
+import { sponsoredBy } from '../domain/automation-sponsor.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
+import { alerts, askFirstLine, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
+import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -38,7 +44,7 @@ import { isIP } from 'node:net';
 import { sameRepository } from '../world/repository-identity.js';
 import { hostedRepositoryUrl, landsByPushOnTavya, parseHostedUrl, type HostedRepositoryState } from '../domain/hosted-repository.js';
 import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-location.js';
-import { isPostgresTarget, openSqlDatabase, type SqlDatabase } from './sql.js';
+import { CHECKED_JSON_COLUMNS, isPostgresTarget, jsonText, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
@@ -87,6 +93,9 @@ import {
   DeliveryChannel,
   PushSubscriptionInput,
   PushSubscriptionRecord,
+  PushSend,
+  PushSendRecord,
+  PushSendKind,
   Urgency,
   OrganizationIdentityPolicy,
   WorldCheckpoint,
@@ -112,26 +121,34 @@ import {
   urgencyRank,
 } from '../domain/types.js';
 import { resourceDriver } from '../domain/resource-drivers.js';
+import { alertText, pushTag, tagTaskId, type AlertText } from '../domain/alert-text.js';
 import {
   COMPUTE_MARKUP_MAX_PERCENT,
+  COMPUTE_PACK,
   COMPUTE_PRICE_MULTIPLIER,
   computeChargeMicros,
+  computeMultiplierAt,
   type ComputePriceChange,
+  type CreditPricing,
+  creditMultiplierAt,
   EntitlementError,
   isHostedPlanId,
   organizationEntitlements,
+  prepaidExpiry,
+  MAX_GIFTED_COMPUTE_PACKS,
   type HostedPlanId,
   type OrganizationEntitlements,
   usageChargeMicros,
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
+import type { RestartCause, RestartFailure } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
-import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAskDismissals, readAsksOpenFrom, waitSignature, withDismissals } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
-  boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
+  boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
   type ProjectEventClaimState } from '../domain/project-events.js';
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
@@ -150,11 +167,12 @@ import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agen
 import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
 import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
-import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
+import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
-import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
+import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
@@ -284,12 +302,12 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
 const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested', 'relay.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested']);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
-  'spend.approval-resolved', 'relay.approval-resolved'];
+  'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
 const APPROVAL_DISMISSAL_TYPES = ['credential.approval-dismissed', 'permission.approval-dismissed',
-  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed'];
+  'authorization.approval-dismissed', 'connection.dismissed', 'repository-access.approval-dismissed', 'mcp.elicitation-dismissed', 'relay.approval-dismissed', 'environment.approval-dismissed'];
 const APPROVAL_DECISIONS = sqlList(APPROVAL_DECISION_TYPES);
 const APPROVAL_DISMISSALS = sqlList(APPROVAL_DISMISSAL_TYPES);
 const APPROVAL_SILENCERS = sqlList([...APPROVAL_DECISION_TYPES, ...APPROVAL_DISMISSAL_TYPES]);
@@ -341,6 +359,7 @@ export const STORE_LOCK_ORDER = [
   'world:<worldId>', 'execution:<id>',
   'vault:<orgId>', // an organization's vault item index, credential requests and connector outbox
   'vault-keyring:<scope>', // creating or shredding a vault scope's keyring (vault-database.ts)
+  'dav-locks:<projectId>', // one project's WebDAV locks (src/store/dav.ts)
   'kv:<key>', 'wiki:<orgId>:<path>', 'permission-requests:<orgId>:<taskId>', 'service-connections:<orgId>:<taskId>', // one value rewritten from its previous value
 ] as const;
 // Row locks follow every advisory key. A refresh write-back (refresh-lease.ts)
@@ -356,7 +375,7 @@ export const STORE_LOCK_ORDER = [
 // the write takes it only when it found no keyring row, so holds none of it.
 
 /** Advisory lock namespaces registering in-flight seqs per table (PostgreSQL); see migrate(). */
-const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340 } as const;
+const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340, file_activity_batches: 1802661440 } as const;
 
 /** What the retention sweep leaves of a revoked human delegation: nothing of
  * the person or what they allowed, only its task's id (`{"taskId":…}`; `{}` for
@@ -384,6 +403,21 @@ class OverByTotals extends Error {
 
 /** A person as the store knows them from sign-in: `emailVerified` once they proved they read that address. */
 export interface PersonName { id: string; name: string; email?: string; emailVerified?: boolean }
+
+/** A pool's row (wiki features/approval-budgets). `granted` is a person's: what they
+ * were given in all (left = granted − live draws); null on an agent's row, whose pool
+ * is its task budget. `original` is what was left right after the last top-up. */
+export interface ApprovalBudgetRow {
+  organizationId: string; principal: string; currency: string; granted: number | null;
+  original: number; toppedUpAt: number; toppedUpBy?: string;
+}
+export interface ApprovalLedgerEntry {
+  id: string; organizationId: string; principal: string;
+  /** top-up (+, from `counterpart` when an agent or budgeted person gave it), give (−, to `counterpart`),
+   *  set (a budget set from unlimited), unlimited (budget removed), budget (a task budget edit), migration. */
+  kind: 'top-up' | 'give' | 'set' | 'unlimited' | 'budget' | 'migration';
+  amount: number; currency: string; by?: string; counterpart?: string; note?: string; createdAt: number;
+}
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -477,6 +511,12 @@ export class Store {
    db!: SqlDatabase;
    hosted!: boolean;
   private userNames?: () => Array<PersonName> | Promise<Array<PersonName>>;
+  /** The channels this installation delivers (main.ts: the dispatcher's adapters).
+   * Unset (tests, scripts): every channel a person turned on is taken to deliver. */
+  deliveryChannels?: ReadonlySet<DeliveryChannel>;
+  /** Whether a desktop app's device is connected now (main.ts: its live /ws
+   * sockets). Unset: every desktop device is taken to be reachable. */
+  desktopOnline?: (deviceId: string) => boolean;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
@@ -509,6 +549,8 @@ export class Store {
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
     (await this.migrateSettingsOwnedConfig());
+    (await this.migrateRunTitles());
+    (await this.migrateMonthlyComputeGifts());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
       const rows = (await this.db.prepare(`SELECT c.id, c.label, c.scope, c.scopeId, p.organizationId
@@ -548,6 +590,34 @@ export class Store {
     }
   }
 
+  /** Once, when a title with `{{…}}` became the `title` of the event
+   *  triggers that fill it (taskNaming, task #1397): a series or armed task
+   *  saved with one moves it there and is named by its store item, else
+   *  automatically; a run made by hand from a store item's series, which had
+   *  no event to fill it, is named as the store item. */
+  private async migrateRunTitles(): Promise<void> {
+    return this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      if ((await this.kvGet('migration:run-titles'))) return;
+      const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks WHERE title LIKE '%{{%'`).all()) as Array<{ id: string; title: string; params: string }>;
+      for (const row of rows) {
+        let params: Record<string, unknown>;
+        try { params = JSON.parse(row.params); } catch { continue; }
+        if (!params || typeof params !== 'object' || !hasTemplate(row.title)) continue;
+        if (taskUnstarted(params)) {
+          const naming = taskNaming(row.title, params);
+          if (!naming.triggers) continue;
+          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(jsonText({ ...params, triggers: naming.triggers }), row.id, row.params));
+          (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ? AND title = ?').run(naming.title, naming.manual ? 1 : 0, row.id, row.title));
+          continue;
+        }
+        const storeName = STORE_TASKS.find((entry) => entry.id === params.template)?.name;
+        if (storeName) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ? AND title = ?').run(storeName, row.id, row.title));
+      }
+      (await this.kvSet('migration:run-titles', '1'));
+    });
+  }
+
   private async migrateConversations(): Promise<void> {
     return this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -563,7 +633,7 @@ export class Store {
         const { messages, transcripts, ...status } = JSON.parse(row.lastView);
         // Conditional on the value read: a live writer's newer view wins.
         (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=? WHERE id=? AND conversation IS NULL AND lastView=?')
-          .run(JSON.stringify(status), JSON.stringify({ messages: messages ?? [], transcripts }), row.id, row.lastView));
+          .run(jsonText(status), JSON.stringify({ messages: messages ?? [], transcripts }), row.id, row.lastView));
       }
     }
   
@@ -720,6 +790,44 @@ export class Store {
   /** The summaries of agents' steps and the triggers that keep them. Boot
    * counts nothing: a task from before them is only named pending, and is
    * counted when it is read or by `countPendingSteps`, whichever is first. */
+  /** Gifted compute packs became one-time (owner, 2026-12-11; wiki
+   * features/managed-compute § Gifted packs). Each monthly gift still in
+   * force keeps this month's credit until the month ends, and at that reset
+   * (the next UTC month's start) its amount is granted once as gifted $10
+   * packs, expiring 12 months later; the monthly renewal stops there. The
+   * amount is the gift's own unless MONTHLY_COMPUTE_GIFT_CONVERSIONS names
+   * another (0: none). One audit row per organization
+   * (`subscription.gift-compute-converted`) and one line with the counts.
+   * Converted gifts have `endsAt`, so a second boot finds nothing to do. */
+  async migrateMonthlyComputeGifts(now = Date.now(), conversions: Readonly<Record<string, number>> = MONTHLY_COMPUTE_GIFT_CONVERSIONS): Promise<{ organizations: number; packs: number } | undefined> {
+    const summary = await this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      const rows = (await this.db.prepare('SELECT organizationId, packs, grantedBy, grantedAt FROM compute_pack_gifts WHERE endsAt IS NULL ORDER BY organizationId')
+        .all()) as Array<{ organizationId: string; packs: number | string; grantedBy: string; grantedAt: number | string }>;
+      if (!rows.length) return undefined;
+      const date = new Date(now);
+      const reset = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+      let packs = 0;
+      for (const row of rows) {
+        const monthly = Number(row.packs);
+        const granted = Math.min(MAX_GIFTED_COMPUTE_PACKS, Math.max(0, Math.floor(conversions[row.organizationId] ?? monthly)));
+        const gift = granted > 0 ? await this.grantComputeGift({ organizationId: row.organizationId, packs: granted, grantedBy: row.grantedBy,
+          note: `Your monthly gift of ${monthly} $10 packs, once`, requestKey: 'monthly-gift-conversion', at: now, startsAt: reset }) : undefined;
+        (await this.db.prepare('UPDATE compute_pack_gifts SET endsAt=? WHERE organizationId=? AND endsAt IS NULL').run(reset, row.organizationId));
+        (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)').run(now, 'system:migration',
+          'subscription.gift-compute-converted', `organization:${row.organizationId}`, JSON.stringify({
+            monthlyPacks: monthly, monthlyGrantedBy: row.grantedBy, monthlyGrantedAt: Number(row.grantedAt), monthlyEndsAt: reset,
+            grantedPacks: granted, ...(gift ? { giftId: gift.id, startsAt: reset, expiresAt: gift.expiresAt } : {}) })));
+        this.notifyOrganizationEntitlementsChanged(row.organizationId);
+        packs += granted;
+      }
+      return { organizations: rows.length, packs, reset };
+    });
+    if (!summary) return undefined;
+    console.log(`[karmax] Gifted compute packs are one-time now: ${summary.organizations} monthly gift${summary.organizations === 1 ? '' : 's'} end on ${new Date(summary.reset).toISOString().slice(0, 10)}, replaced then by ${summary.packs} one-time $10 pack${summary.packs === 1 ? '' : 's'} (audit: subscription.gift-compute-converted).`);
+    return { organizations: summary.organizations, packs: summary.packs };
+  }
+
   private async migrateAgentSteps(): Promise<void> {
     await this.db.exec(AGENT_STEP_TABLES);
     // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
@@ -736,6 +844,52 @@ export class Store {
     if (await this.kvGet('migration:agent-steps')) return;
     await this.db.prepare('INSERT INTO agent_steps_pending (taskId) SELECT id FROM tasks WHERE 1 = 1 ON CONFLICT (taskId) DO NOTHING').run();
     await this.kvSet('migration:agent-steps', '1');
+  }
+
+  /**
+   * tasks.params and "lastView" are read as jsonb by every task list and scan
+   * on PostgreSQL. They are checked when written instead of tolerated when
+   * read: a value jsonb refuses (a NUL or lone surrogate escape) fails its own
+   * write, never every later scan. Writers write them through jsonText, which
+   * never produces one. A trigger on those columns, not a CHECK: a CHECK runs on
+   * every update of the row, so an update of `ord` re-parsed an 800 KB
+   * "lastView" (0.005 → 3.8 ms a row; 0.29 ms at 68 KB), while this runs only
+   * when the column is written (+4% on a 68 KB "lastView", +9% on 800 KB).
+   * Created when missing (creating one waits for the table's writers); the
+   * function is replaced in place. Old rows are checked once and written again
+   * as jsonText would.
+   */
+  private async migrateJsonChecks(): Promise<void> {
+    // Marked on SQLite too, which checks nothing: both backends seed the same
+    // rows, as the SQLite → PostgreSQL import's row counts require.
+    if (this.db.dialect !== 'postgres') {
+      if (!(await this.kvGet('migration:tasks-json-checked'))) await this.kvSet('migration:tasks-json-checked', '1');
+      return;
+    }
+    await this.db.exec(`CREATE OR REPLACE FUNCTION karmax_json_checked() RETURNS trigger LANGUAGE plpgsql AS '
+      BEGIN
+        IF TG_ARGV[0] = ''params'' THEN PERFORM NEW.params::jsonb; ELSE PERFORM NEW."lastView"::jsonb; END IF;
+        RETURN NEW;
+      END'`);
+    for (const column of CHECKED_JSON_COLUMNS.tasks!) {
+      const name = `tasks_${column.toLowerCase()}_json`;
+      if (!(await this.db.prepare("SELECT 1 FROM pg_trigger WHERE tgrelid = 'tasks'::regclass AND tgname = ?").get(name)))
+        await this.db.exec(`CREATE TRIGGER ${name} BEFORE INSERT OR UPDATE OF "${column}" ON tasks
+          FOR EACH ROW EXECUTE FUNCTION karmax_json_checked('${column}')`);
+    }
+    if (await this.kvGet('migration:tasks-json-checked')) return;
+    let rewritten = 0;
+    const rows = (await this.db.prepare(`SELECT id, params, lastView FROM tasks
+      WHERE strpos(params, '\\u') > 0 OR strpos(lastView, '\\u') > 0`).all()) as Array<{ id: string; params: string; lastView: string | null }>;
+    for (const row of rows) for (const column of ['params', 'lastView'] as const) {
+      const value = row[column];
+      const stored = value == null ? value : storableJsonText(value);
+      if (stored === value) continue;
+      await this.db.prepare(`UPDATE tasks SET ${column} = ? WHERE id = ? AND ${column} = ?`).run(stored, row.id, value);
+      rewritten++;
+    }
+    if (rewritten) console.warn(`[store] JSON of tasks: wrote ${rewritten} value${rewritten === 1 ? '' : 's'} jsonb refused (a NUL or lone surrogate escape) as jsonText writes them`);
+    await this.kvSet('migration:tasks-json-checked', '1');
   }
 
   /** Summaries kept before their keys were bounded hold a step (Claude's
@@ -911,6 +1065,8 @@ export class Store {
     return this.db.transaction(async () => {
     // Processes booting together must not race on catalog checks and DDL.
     (await this.db.lock('store-migration'));
+    // Before any statement that reads a JSON column (they call it on PostgreSQL).
+    if (this.db.dialect === 'postgres') await this.db.exec(POSTGRES_JSON_FUNCTION);
 
     (await this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
@@ -1143,7 +1299,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage_admissions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
-        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER
+        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
+        restartCause TEXT, restartFailure TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1246,6 +1403,28 @@ export class Store {
         kind TEXT NOT NULL DEFAULT 'web', platform TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(userId);
+      -- The last ring (push, email, Slack) each person got about each task, and
+      -- which ask it was about, so the same ask rings at most once in
+      -- RING_INTERVAL_MS (another ask after RING_FLOOR_MS) unless it got louder;
+      -- a held ring is sent when the hold ends (\`at\` may be ahead). Neither the
+      -- outbox nor the inbox keeps it: a repeat deletes the rows that went out
+      -- and a superseding ask replaces the inbox row. Pruned after a day.
+      CREATE TABLE IF NOT EXISTS alert_rings (
+        userId TEXT NOT NULL, taskId TEXT NOT NULL, at INTEGER NOT NULL, urgency INTEGER NOT NULL, ask TEXT,
+        PRIMARY KEY (userId, taskId)
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_rings_at ON alert_rings(at);
+      -- Each push to each device and what its push service answered (wiki
+      -- features/push-and-voice § Push log): kept 7 days, so "it never rang" can
+      -- be told apart from "the push service took it". Erased with the person.
+      CREATE TABLE IF NOT EXISTS push_sends (
+        id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
+        inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
+        service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT,
+        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
+      CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
       CREATE TABLE IF NOT EXISTS organization_identity_policy (
         organizationId TEXT PRIMARY KEY, oidcProviderId TEXT, verifiedDomains TEXT NOT NULL,
         enforceSso INTEGER NOT NULL, scimTokenId TEXT, scimTokenHash TEXT, updatedAt INTEGER NOT NULL
@@ -1317,6 +1496,22 @@ export class Store {
         merchant TEXT, why TEXT, status TEXT NOT NULL, reason TEXT, shortfall INTEGER,
         providerAuthorizationId TEXT, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         expiresAt INTEGER NOT NULL, resolvedBy TEXT, participant TEXT
+      );
+      -- Approval budgets (wiki features/approval-budgets): a person's pool to
+      -- approve spending beyond requesters' budgets (an agent's pool is its task
+      -- budget; its row holds only what the colour is measured against).
+      -- granted NULL: an agent's row, or a person's before any budget.
+      CREATE TABLE IF NOT EXISTS approval_budgets (
+        organizationId TEXT NOT NULL, principal TEXT NOT NULL, currency TEXT NOT NULL,
+        granted INTEGER, original INTEGER NOT NULL, toppedUpAt INTEGER NOT NULL, toppedUpBy TEXT,
+        PRIMARY KEY (organizationId, principal)
+      );
+      -- Its audit trail: every top-up, give, take-back and budget set (draws and
+      -- refunds are read from the spend requests themselves).
+      CREATE TABLE IF NOT EXISTS approval_budget_ledger (
+        id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL,
+        amount INTEGER NOT NULL, currency TEXT NOT NULL, byPrincipal TEXT, counterpart TEXT,
+        note TEXT, createdAt INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS payment_transactions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT,
@@ -1430,21 +1625,23 @@ export class Store {
       -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
-      -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
+      -- reader sees changed: one who marked it before sees it Updated), \`sourceAt\` (when the agent wrote
       -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
-      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself).
+      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself),
+      -- \`attachments\` (JSON: what the agent attached, files by their saved copy, § Attachments).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
-        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT, attachments TEXT,
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
-      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves. Short ids only in the key.
+      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves, \`follow\` 1 when they
+      -- replied to it since (its changes are news to them again). Short ids only in the key.
       CREATE TABLE IF NOT EXISTS task_status_seen (
-        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0,
+        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0, follow INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (taskId, userId, itemId)
       );
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
@@ -1576,6 +1773,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_subscription_billing_requests_org
         ON subscription_billing_requests(organizationId, createdAt);
     `));
+    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN). Before
+    // the seq defaults below: its batches' seq is one of them.
+    await migrateFileActivity(this.db);
     if (this.db.dialect === 'postgres') {
       await this.db.exec('CREATE INDEX IF NOT EXISTS idx_kv_key_c ON kv (k COLLATE "C")');
       // A seq (events, audit_log) is handed out at insert but becomes visible
@@ -1627,10 +1827,9 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
-    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
-    await this.db.exec(FILE_ACTIVITY_TABLES);
     // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
@@ -1649,6 +1848,8 @@ export class Store {
     await this.db.exec(FILE_EVENT_TABLES);
     // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
     await this.db.exec(LINK_UPLOAD_TABLES);
+    // WebDAV's locks and dead properties (wiki features/project-files § WebDAV; down: DAV_DOWN).
+    await migrateDav(this.db);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
@@ -1730,6 +1931,15 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
+    // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
+    const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
+    if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
+    // What each push was (#1546): its notification's tag and level, a ring or the close of one, and whether it was tapped or swiped away.
+    const sendCols = await this.db.prepare('PRAGMA table_info(push_sends)').all() as { name: string }[];
+    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER']] as const)
+      if (!sendCols.some(column => column.name === name)) await this.db.exec(`ALTER TABLE push_sends ADD COLUMN ${name} ${type}`);
+    // The person's time zone, as their browser says (#1546: quiet hours are theirs).
+    if (!preferenceCols.some(column => column.name === 'timeZone')) await this.db.exec('ALTER TABLE user_preferences ADD COLUMN timeZone TEXT');
     // To-do items got a title and a markdown body (wiki features/task-status):
     // an item from before keeps its text as its title, a long one is split.
     const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
@@ -1752,6 +1962,11 @@ export class Store {
     // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
     if (!todoCols.some(column => column.name === 'task')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN task TEXT');
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
+    // What the agent attached to an item (wiki features/task-status § Attachments).
+    if (!todoCols.some(column => column.name === 'attachments')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN attachments TEXT');
+    // A reader who replied to an item follows it (wiki features/task-status § Seen).
+    const seenCols = await this.db.prepare('PRAGMA table_info(task_status_seen)').all() as { name: string }[];
+    if (!seenCols.some(column => column.name === 'follow')) await this.db.exec('ALTER TABLE task_status_seen ADD COLUMN follow INTEGER NOT NULL DEFAULT 0');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -1842,6 +2057,12 @@ export class Store {
     // Which of the task's agents asked: an agent's own budget counts only its spend.
     const spendCols = (await this.db.prepare('PRAGMA table_info(payment_spend_requests)').all()) as { name: string }[];
     if (!spendCols.some((c) => c.name === 'participant')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN participant TEXT'));
+    // Whose approval budget an approval drew on, and how much of it the requester's own budget covered.
+    if (!spendCols.some((c) => c.name === 'approvalPool')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN approvalPool TEXT'));
+    if (!spendCols.some((c) => c.name === 'covered')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN covered INTEGER'));
+    if (!spendCols.some((c) => c.name === 'approvedAt')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN approvedAt INTEGER'));
+    (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_payment_requests_pool ON payment_spend_requests(approvalPool, organizationId) WHERE approvalPool IS NOT NULL'));
+    (await this.db.exec('CREATE INDEX IF NOT EXISTS idx_approval_budget_ledger ON approval_budget_ledger(organizationId, principal, createdAt)'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_provider_external ON cards(provider, externalId) WHERE externalId IS NOT NULL'));
     // One inbox row per (user, task, kind): a notification is a LIVE ask, not a
     // copy of the event log. Older builds keyed rows by EVENT, so a task sitting
@@ -1886,6 +2107,12 @@ export class Store {
     const usageAdmissionCols = (await this.db.prepare('PRAGMA table_info(usage_admissions)').all()) as { name: string }[];
     if (!usageAdmissionCols.some((c) => c.name === 'reservedCostMicros'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN reservedCostMicros INTEGER NOT NULL DEFAULT 0'));
+    // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
+    if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
+    // For a `failure` restart, what kind (src/domain/turn-admission.ts RestartFailure); older rows have none.
+    if (!usageAdmissionCols.some((c) => c.name === 'restartFailure'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartFailure TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -1912,6 +2139,10 @@ export class Store {
     if (!projectCols.some((c) => c.name === 'folder')) (await this.db.exec('ALTER TABLE projects ADD COLUMN folder TEXT'));
     // An organization's co-ordinator project (ensureOrganizationCoordinatorProject): one each.
     if (!projectCols.some((c) => c.name === 'coordinator')) (await this.db.exec('ALTER TABLE projects ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0'));
+    // Public read-only browsing (wiki features/public-projects): a project's own opt-in, effective only while its organization allows it.
+    if (!projectCols.some((c) => c.name === 'publicReadOnly')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicReadOnly INTEGER NOT NULL DEFAULT 0'));
+    // Its data folders too ("Data too"): effective only while the project is public.
+    if (!projectCols.some((c) => c.name === 'publicData')) (await this.db.exec('ALTER TABLE projects ADD COLUMN publicData INTEGER NOT NULL DEFAULT 0'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_coordinator ON projects(organizationId) WHERE coordinator = 1'));
     if (!cols.some((c) => c.name === 'credentialSelections')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN credentialSelections TEXT'));
     if (!cols.some((c) => c.name === 'conversation')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversation TEXT'));
@@ -1958,10 +2189,19 @@ export class Store {
       (await this.db.exec('ALTER TABLE organizations ADD COLUMN computePacks INTEGER NOT NULL DEFAULT 0'));
     if (!organizationCols.some((c) => c.name === 'seatLimit'))
       (await this.db.exec('ALTER TABLE organizations ADD COLUMN seatLimit INTEGER'));
+    // Public read-only browsing (wiki features/public-projects): whether its projects may be made public, and its wiki.
+    if (!organizationCols.some((c) => c.name === 'publicProjects'))
+      (await this.db.exec('ALTER TABLE organizations ADD COLUMN publicProjects INTEGER NOT NULL DEFAULT 0'));
+    if (!organizationCols.some((c) => c.name === 'publicWiki'))
+      (await this.db.exec('ALTER TABLE organizations ADD COLUMN publicWiki INTEGER NOT NULL DEFAULT 0'));
     const giftCols = (await this.db.prepare('PRAGMA table_info(subscription_gifts)').all()) as { name: string }[];
     if (!giftCols.some((c) => c.name === 'seats'))
       (await this.db.exec('ALTER TABLE subscription_gifts ADD COLUMN seats INTEGER'));
     (await this.migrateGiftSeats());
+    // Monthly compute gifts end at a month's start (migrateMonthlyComputeGifts).
+    const computeGiftCols = (await this.db.prepare('PRAGMA table_info(compute_pack_gifts)').all()) as { name: string }[];
+    if (!computeGiftCols.some((c) => c.name === 'endsAt'))
+      (await this.db.exec('ALTER TABLE compute_pack_gifts ADD COLUMN endsAt INTEGER'));
     const policyAcceptanceCols = (await this.db.prepare('PRAGMA table_info(policy_acceptances)').all()) as { name: string }[];
     if (!policyAcceptanceCols.some((c) => c.name === 'organizationId'))
       (await this.db.exec('ALTER TABLE policy_acceptances ADD COLUMN organizationId TEXT'));
@@ -1988,7 +2228,7 @@ export class Store {
     const topUpCols = (await this.db.prepare('PRAGMA table_info(compute_topups)').all()) as { name: string }[];
     for (const [name, type] of [['kind', 'TEXT'], ['packs', 'INTEGER'], ['expiresAt', 'INTEGER'], ['requestKey', 'TEXT'],
       ['requestedBy', 'TEXT'], ['method', 'TEXT'], ['checkoutUrl', 'TEXT'], ['taxCents', 'INTEGER'], ['totalCents', 'INTEGER'],
-      ['expiredMicros', 'INTEGER']] as const)
+      ['expiredMicros', 'INTEGER'], ['note', 'TEXT'], ['revokedAt', 'INTEGER'], ['revokedBy', 'TEXT']] as const)
       if (!topUpCols.some((c) => c.name === name)) (await this.db.exec(`ALTER TABLE compute_topups ADD COLUMN ${name} ${type}`));
     (await this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_topups_request
       ON compute_topups(organizationId, requestKey) WHERE requestKey IS NOT NULL`));
@@ -2524,16 +2764,36 @@ export class Store {
     return config;
   }
 
-  /** A task's effective execution config: its project's, with the task's own
-   * Computer (`params.computer`) layered on. Every world creation, restore and
+  /** A task's effective execution config: its project's, with the Computer it
+   * started on (its start record, domain/task-start.ts) and then its own
+   * Computer (`params.computer`) layered on — so a Task defaults change after
+   * it started never moves or resizes it. Every world creation, restore and
    * lifecycle decision for the task reads this. */
-  async effectiveTaskConfig(project: Project | string, taskId: string): Promise<ProjectConfig> {
+  async effectiveTaskConfig(project: Project | string, taskId: string, options: { asStarted?: boolean } = {}): Promise<ProjectConfig> {
     const config = (await this.effectiveProjectConfig(project));
     const params = (await this.getTask(taskId))?.params;
     let computer: ComputerSpec | undefined;
     // Validated when stored; a value that predates validation is ignored, never fatal.
     try { computer = normalizeComputer(params?.computer); } catch { computer = undefined; }
-    return applyComputer(config, computer);
+    // `asStarted: false`: what its Computer gives now, as for a task starting now.
+    let started: ComputerSpec | undefined;
+    try { started = options.asStarted === false ? undefined : normalizeComputer(startComputer(await this.taskStart(taskId))); }
+    catch { started = undefined; }
+    return applyComputer(applyComputer(config, started), computer);
+  }
+
+  /** The settings a task's first run started with (domain/task-start.ts). */
+  async taskStart(taskId: string): Promise<TaskStart | undefined> {
+    return parseTaskStart(await this.kvGet(startParamsKey(taskId)));
+  }
+
+  /** Record a task's start settings unless it already has them: written once,
+   * at its first start, and never replaced by a later run's. Returns the record
+   * the task keeps. */
+  async claimTaskStart(taskId: string, values: Record<string, unknown>, from: NonNullable<TaskStart['from']>): Promise<TaskStart> {
+    const record: TaskStart = { at: Date.now(), values, from };
+    if (await this.kvClaim(startParamsKey(taskId), JSON.stringify(record))) return record;
+    return (await this.taskStart(taskId)) ?? record;
   }
 
   async setProjectExecutionPolicy(id: string, override: Partial<Record<keyof OrganizationExecutionPolicy, unknown>>): Promise<Project> {
@@ -2631,7 +2891,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
-      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       await deleteProjectFileUploads(this.db, id);
       await deleteProjectLinkUploads(this.db, id);
       await deleteProjectFileImports(this.db, id);
@@ -2941,15 +3201,64 @@ export class Store {
     return this.packGift('storage_pack_gifts', organizationId);
   }
 
-  /** Compute packs the operator gifted, independent of billing. */
-  async computePackGift(organizationId: string): Promise<{ packs: number; grantedBy: string; grantedAt: number } | null> {
-    return this.packGift('compute_pack_gifts', organizationId);
+  /** A monthly compute gift from before gifts were one-time (wiki
+   * features/managed-compute § Gifted packs), while it still counts: until
+   * `endsAt`, the start of the month whose one-time grant replaced it. */
+  async computePackGift(organizationId: string, now = Date.now()): Promise<{ packs: number; grantedBy: string; grantedAt: number; endsAt?: number } | null> {
+    const row = (await this.db.prepare('SELECT packs, grantedBy, grantedAt, endsAt FROM compute_pack_gifts WHERE organizationId=? AND (endsAt IS NULL OR endsAt>?)')
+      .get(organizationId, now)) as { packs: number | string; grantedBy: string; grantedAt: number | string; endsAt: number | string | null } | undefined;
+    return row ? { packs: Number(row.packs), grantedBy: row.grantedBy, grantedAt: Number(row.grantedAt),
+      ...(row.endsAt != null ? { endsAt: Number(row.endsAt) } : {}) } : null;
   }
 
-  private async packGift(table: 'storage_pack_gifts' | 'compute_pack_gifts', organizationId: string) {
+  private async packGift(table: 'storage_pack_gifts', organizationId: string) {
     const row = (await this.db.prepare(`SELECT packs, grantedBy, grantedAt FROM ${table} WHERE organizationId=?`)
       .get(organizationId)) as { packs: number | string; grantedBy: string; grantedAt: number | string } | undefined;
     return row ? { packs: Number(row.packs), grantedBy: row.grantedBy, grantedAt: Number(row.grantedAt) } : null;
+  }
+
+  /** The operator gifts `packs` $10 packs once (wiki features/managed-compute
+   * § Gifted packs): prepaid credit like bought packs, with the same expiry
+   * and place in the spend order, recorded as gifted (who, when, note), with
+   * no charge. `startsAt` (default now) is when it counts from; a request key
+   * makes a retry return the same gift. */
+  async grantComputeGift(input: { organizationId: string; packs: number; grantedBy: string; note?: string; requestKey?: string;
+    at?: number; startsAt?: number }): Promise<ComputeTopUp> {
+    return this.db.transaction(async () => {
+      const { organizationId, packs } = input;
+      if (!Number.isSafeInteger(packs) || packs < 1 || packs > MAX_GIFTED_COMPUTE_PACKS)
+        throw new Error(`gifted $10 packs must be a whole number from 1 to ${MAX_GIFTED_COMPUTE_PACKS}`);
+      if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
+      if (input.requestKey) {
+        const prior = await this.computeTopUpByRequest(organizationId, input.requestKey);
+        if (prior) return prior;
+      }
+      const at = input.at ?? Date.now(), startsAt = input.startsAt ?? at;
+      const note = input.note?.trim().slice(0, 500) || null;
+      const id = newId('gift');
+      (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, requestedAt, settledAt,
+        kind, packs, expiresAt, requestKey, requestedBy, note) VALUES (?, ?, 'paid', ?, 0, ?, ?, 'gift', ?, ?, ?, ?, ?)`)
+        .run(id, organizationId, packs * COMPUTE_PACK.creditMicros, at, startsAt, packs, prepaidExpiry(startsAt),
+          input.requestKey ?? null, input.grantedBy, note));
+      this.notifyOrganizationEntitlementsChanged(organizationId);
+      return (await this.computeTopUps(organizationId)).find((row) => row.id === id)!;
+    });
+  }
+
+  /** The operator takes a gift back: from `at` on it covers nothing, so it
+   * loses only what it had left then; what it already paid for stays paid. */
+  async removeComputeGift(organizationId: string, id: string, removedBy: string, at = Date.now()): Promise<ComputeTopUp> {
+    return this.db.transaction(async () => {
+      const gift = (await this.computeTopUps(organizationId)).find((row) => row.id === id && row.kind === 'gift');
+      if (!gift) throw new Error('gift not found');
+      if (gift.revokedAt === undefined) {
+        (await this.db.lock(`usage:${organizationId}`));
+        (await this.db.prepare("UPDATE compute_topups SET revokedAt=?, revokedBy=? WHERE id=? AND kind='gift' AND revokedAt IS NULL")
+          .run(at, removedBy, id));
+        this.notifyOrganizationEntitlementsChanged(organizationId);
+      }
+      return (await this.computeTopUps(organizationId)).find((row) => row.id === id)!;
+    });
   }
 
   /** Start `userId`'s free trial in `organizationId`, unless that person has
@@ -2973,11 +3282,6 @@ export class Store {
    * SubscriptionBillingService.giftStoragePacks is the caller. */
   async setStoragePackGift(organizationId: string, packs: number, grantedBy: string): Promise<void> {
     await this.setPackGift('storage_pack_gifts', organizationId, packs, grantedBy);
-  }
-
-  /** Gift `packs` compute packs (0 removes the gift). */
-  async setComputePackGift(organizationId: string, packs: number, grantedBy: string): Promise<void> {
-    await this.setPackGift('compute_pack_gifts', organizationId, packs, grantedBy);
   }
 
   /** The operator's changes to an organization's compute price, oldest
@@ -3017,6 +3321,39 @@ export class Store {
     return (await this.computePrice(organizationId, at)).multiplier;
   }
 
+  /** When this installation began charging everything but its computers at
+   * cost (passThroughMultiplier): the first boot of that release, recorded
+   * once (startPassThroughPricing). Null before it: every charge at the
+   * organization's compute multiplier, as before. Never changes once set. */
+  async passThroughSince(): Promise<number | null> {
+    if (this.passThroughSinceCache != null) return this.passThroughSinceCache;
+    const value = Number(await this.kvGet(PASS_THROUGH_SINCE_KEY));
+    if (Number.isFinite(value) && value > 0) this.passThroughSinceCache = value;
+    return this.passThroughSinceCache;
+  }
+  private passThroughSinceCache: number | null = null;
+
+  /** Record the cut-over to at-cost pass-through at `at`, once: a later boot
+   * keeps the first. Audited when it is recorded. Returns when it took effect
+   * and whether this call recorded it. */
+  async startPassThroughPricing(at = Date.now(), detail: Record<string, unknown> = {}): Promise<{ since: number; recorded: boolean }> {
+    const recorded = await this.kvClaim(PASS_THROUGH_SINCE_KEY, String(Math.round(at)));
+    if (recorded) await this.appendAudit({ ts: at, principalId: 'system:boot', action: 'pricing.pass-through', detail: { since: Math.round(at), ...detail } });
+    this.passThroughSinceCache = null;
+    return { since: (await this.passThroughSince())!, recorded };
+  }
+
+  /** The prices of every organization (or one) charges are computed at. */
+  async creditPricingByOrganization(organizationId?: string): Promise<{ since: number | null; pricing: (organizationId: string) => CreditPricing }> {
+    const [changes, since] = await Promise.all([this.computePriceChangesByOrganization(organizationId), this.passThroughSince()]);
+    return { since, pricing: (id) => ({ changes: changes.get(id) ?? [], passThroughSince: since }) };
+  }
+
+  /** The organization's prices charges are computed at. */
+  async creditPricing(organizationId: string): Promise<CreditPricing> {
+    return (await this.creditPricingByOrganization(organizationId)).pricing(organizationId);
+  }
+
   /** Mark the organization's compute up by `markupPercent` from `at` on (null:
    * back to the default). Use before `at` keeps the price it had.
    * SubscriptionBillingService.setComputeMarkup is the caller. */
@@ -3038,7 +3375,7 @@ export class Store {
     });
   }
 
-  private async setPackGift(table: 'storage_pack_gifts' | 'compute_pack_gifts', organizationId: string, packs: number, grantedBy: string): Promise<void> {
+  private async setPackGift(table: 'storage_pack_gifts', organizationId: string, packs: number, grantedBy: string): Promise<void> {
     await this.db.transaction(async () => {
       if (!Number.isSafeInteger(packs) || packs < 0) throw new Error('gifted packs must be a non-negative integer');
       if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
@@ -3176,6 +3513,50 @@ export class Store {
     return (await this.getOrganization(id))!;
   
     });
+  }
+
+  /** Who may browse the organization without signing in (wiki features/public-projects):
+   * `publicProjects` lets its projects opt in one by one; `publicWiki` shows its wiki too. */
+  async setOrganizationPublicAccess(id: string, change: { publicProjects?: boolean; publicWiki?: boolean }): Promise<Organization> {
+    return this.db.transaction(async () => {
+      if (!(await this.getOrganization(id))) throw new Error('organization not found');
+      if (change.publicProjects !== undefined)
+        (await this.db.prepare('UPDATE organizations SET publicProjects=? WHERE id=?').run(change.publicProjects ? 1 : 0, id));
+      if (change.publicWiki !== undefined)
+        (await this.db.prepare('UPDATE organizations SET publicWiki=? WHERE id=?').run(change.publicWiki ? 1 : 0, id));
+      return (await this.getOrganization(id))!;
+    });
+  }
+
+  /** A project's own opt-in to public read-only browsing; it shows only while its organization allows public projects. */
+  async setProjectPublicReadOnly(id: string, publicReadOnly: boolean): Promise<Project> {
+    return this.db.transaction(async () => {
+      const project = await this.getProject(id);
+      if (!project) throw new Error('project not found');
+      // The co-ordinator project holds the organization's own work (Ask, metrics, people's attention).
+      if (publicReadOnly && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
+      (await this.db.prepare('UPDATE projects SET publicReadOnly=? WHERE id=?').run(publicReadOnly ? 1 : 0, id));
+      return (await this.getProject(id))!;
+    });
+  }
+
+  /** "Data too": a public project's data folders are public as well; nothing while the project itself is not public. */
+  async setProjectPublicData(id: string, publicData: boolean): Promise<Project> {
+    return this.db.transaction(async () => {
+      const project = await this.getProject(id);
+      if (!project) throw new Error('project not found');
+      if (publicData && project.coordinator) throw new Error(`The ${CEO_PROJECT_NAME} project cannot be made public.`);
+      (await this.db.prepare('UPDATE projects SET publicData=? WHERE id=?').run(publicData ? 1 : 0, id));
+      return (await this.getProject(id))!;
+    });
+  }
+
+  /** An organization by its slug, or a slug it had before a rename. */
+  async organizationBySlug(slug: string): Promise<Organization | undefined> {
+    const [row] = await this.readRows<Record<string, unknown>>('SELECT * FROM organizations WHERE slug = ?', [slug]);
+    if (row) return rowToOrganization(row);
+    const [alias] = await this.readRows<{ organizationId: string }>('SELECT organizationId FROM organization_aliases WHERE slug = ?', [slug]);
+    return alias ? this.getOrganization(String(alias.organizationId)) : undefined;
   }
 
   /** Discovery deliberately returns names only, never tenant settings. */
@@ -3362,6 +3743,10 @@ export class Store {
       subscription_gifts: (await selectRows(this.db, 'subscription_gifts', 'organizationId=?', [organizationId])),
       storage_pack_gifts: (await selectRows(this.db, 'storage_pack_gifts', 'organizationId=?', [organizationId])),
       compute_pack_gifts: (await selectRows(this.db, 'compute_pack_gifts', 'organizationId=?', [organizationId])),
+      // Prepaid credit: packs bought and gifted, and what each month drew from them.
+      compute_topups: (await selectRows(this.db, 'compute_topups', 'organizationId=?', [organizationId])),
+      compute_credit_months: (await selectRows(this.db, 'compute_credit_months', 'organizationId=?', [organizationId])),
+      compute_credit_draws: (await selectRows(this.db, 'compute_credit_draws', 'organizationId=?', [organizationId])),
       compute_price_changes: (await selectRows(this.db, 'compute_price_changes', 'organizationId=?', [organizationId])),
       subscription_billing_accounts: (await selectRows(this.db, 'subscription_billing_accounts', 'organizationId=?', [organizationId])),
       subscription_billing_checkouts: (await selectRows(this.db, 'subscription_billing_checkouts', 'organizationId=?', [organizationId])),
@@ -3633,7 +4018,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
-      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const projectId of projectIds) { await deleteProjectFileUploads(this.db, projectId); await deleteProjectLinkUploads(this.db, projectId); await deleteProjectFileImports(this.db, projectId); }
       await deleteProjectSearchRows(this.db, projectIds);
       // Its derived files' records; their objects are then unreferenced, and the reconciliation removes them.
@@ -4631,7 +5016,7 @@ export class Store {
       const named = (await this.listRepositories(organizationId))
         .find((candidate) => candidate.provider === 'tavya' && candidate.name.toLowerCase() === name.toLowerCase());
       if (named && ((await this.projectIdsForRepository(named.id)).length || (await this.repositoryIsWiki(named.id))))
-        throw new Error(`the repository ${name} is already in use; rename it to give this project's wiki its name`);
+        throw new Error(`the repository ${name} is already in use; rename it to give this project's Memory repository its name`);
       const id = newId('repo');
       const repository = named ?? await this.upsertRepository({ id, organizationId, provider: 'tavya', owner: organizationId, name,
         sshUrl: hostedRepositoryUrl(id, name), defaultBranch: 'main', private: true });
@@ -4929,7 +5314,7 @@ export class Store {
         t.workflow,
         t.executionWorkflow!,
         t.workflowVersion,
-        JSON.stringify(t.params),
+        jsonText(t.params),
         t.createdAt,
         t.order,
         t.parentTaskId ?? null,
@@ -4960,7 +5345,8 @@ export class Store {
     await this.db.prepare('UPDATE tasks SET credentialSelections = ? WHERE id = ?').run(JSON.stringify(selections), t.id);
     // A pull request of its task (SPEC §11.1) is part of it, not a numbered task.
     if (!input.intentId && !input.params.draft && !pullRequestOf(t)) t.num = (await this.allocateTaskNum(t.projectId, t.id));
-    if (t.createdBy?.kind === 'user') (await this.subscribeTask(t.id, t.createdBy));
+    // A task tavya made for its sponsor stays quiet for them: it reaches them only when it asks.
+    if (t.createdBy?.kind === 'user' && !(await this.taskSponsoredBy(t))) (await this.subscribeTask(t.id, t.createdBy));
     if (t.assignee) (await this.subscribeTask(t.id, t.assignee));
     if (!input.intentId) {
       (await this.db.prepare('INSERT INTO task_intents (id, principalAttemptId, confirmer, createdAt) VALUES (?, ?, ?, ?)')
@@ -5451,7 +5837,7 @@ export class Store {
   async listArmedTasks(): Promise<TaskRecord[]> {
     return ((await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
       executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId,
-      createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
+      createdBy, createdVia, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
       notes, lastView FROM tasks
       WHERE json_extract(params, '$.triggerState') = 'armed' ORDER BY createdAt`).all()) as any[])
       .map(rowToTask);
@@ -5563,7 +5949,7 @@ export class Store {
     (await this.kvSet(`pending-review:${taskId}`, JSON.stringify({ ...(previous ? JSON.parse(previous) : {}), ...supplied })));
     const view = (await this.taskMetadata(taskId))?.lastView;
     if (view) (await this.db.prepare('UPDATE tasks SET lastView = ? WHERE id = ?')
-      .run(JSON.stringify((await this.withPendingReviewInfo(taskId, view))), taskId));
+      .run(jsonText((await this.withPendingReviewInfo(taskId, view))), taskId));
   
     });
   }
@@ -5708,14 +6094,14 @@ export class Store {
       // one replaced it. Such a frame updates the status and keeps the newer
       // conversation, and never needs the snapshot it names (DB-2 dropped it).
       if (current?.conversationRef && conversationSupersedes(current.conversationRef, conversationReference)) {
-        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
       } else if (!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(key))) {
         throw new Error('Conversation publication snapshot is missing');
       } else if (current?.conversationRef === conversationReference) {
-        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+        (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
       } else {
         (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=(SELECT v FROM kv WHERE k=?), conversationRef=? WHERE id=?')
-          .run(JSON.stringify(status), key, conversationReference, taskId));
+          .run(jsonText(status), key, conversationReference, taskId));
         (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:view:${taskId}`));
         // Only a publisher that says what it still reads may drop snapshots:
         // one the previous release scheduled before a deploy says nothing, and
@@ -5725,10 +6111,10 @@ export class Store {
     } else if (messages === undefined && transcripts === undefined) {
       // A status-only view (reconcile and lifecycle repairs read `lastView`
       // without the conversation column) must never erase the stored transcript.
-      (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify(status), taskId));
+      (await this.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText(status), taskId));
     } else {
       (await this.db.prepare('UPDATE tasks SET lastView=?, conversation=?, conversationRef=NULL WHERE id=?')
-        .run(JSON.stringify(status), JSON.stringify({ messages, transcripts }), taskId));
+        .run(jsonText(status), JSON.stringify({ messages, transcripts }), taskId));
       (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:view:${taskId}`));
     }
     if (!prev?.lastView || listState(prev.lastView) !== listState(view))
@@ -5763,6 +6149,8 @@ export class Store {
     if (['done', 'cancelled', 'failed'].includes(view.status))
       (await this.db.prepare('INSERT OR IGNORE INTO kv(k,v) VALUES (?,?)').run(`retention:settled:${taskId}`, String(Date.now())));
     else (await this.db.prepare('DELETE FROM kv WHERE k=?').run(`retention:settled:${taskId}`));
+    // An answer to a question asked of people, given while the task works on, changes no lifecycle state.
+    (await this.dischargeAnsweredEscalations(taskId));
     const lifecycle = lifecycleEventPayload(view);
     if (options?.lifecycleEvent !== false
       && (!prev?.lastView || JSON.stringify(lifecycleEventPayload(prev.lastView)) !== JSON.stringify(lifecycle))) {
@@ -5793,7 +6181,7 @@ export class Store {
     const pinned = ((await this.db.prepare(`SELECT json_extract(params, '$._workflowRunId') runId FROM tasks WHERE id = ?`)
       .get(taskId)) as { runId?: unknown } | undefined)?.runId;
     (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ?')
-      .run(JSON.stringify(typeof pinned === 'string' ? { ...rest, _workflowRunId: pinned } : rest), taskId));
+      .run(jsonText(typeof pinned === 'string' ? { ...rest, _workflowRunId: pinned } : rest), taskId));
   
     });
   }
@@ -5842,10 +6230,10 @@ export class Store {
     if (entries.some(([key]) => key === '_authorization')) await this.trackTaskCredentialSelections(taskId, patch);
     if (this.db.dialect === 'postgres') {
       (await this.db.prepare('UPDATE tasks SET params = (params::jsonb || ?::jsonb)::text WHERE id = ?')
-        .run(JSON.stringify(Object.fromEntries(entries)), taskId));
+        .run(jsonText(Object.fromEntries(entries)), taskId));
     } else {
       (await this.db.prepare(`UPDATE tasks SET params = json_set(params, ${entries.map(() => '?, json(?)').join(', ')}) WHERE id = ?`)
-        .run(...entries.flatMap(([key, value]) => [`$.${JSON.stringify(key)}`, JSON.stringify(value)]), taskId));
+        .run(...entries.flatMap(([key, value]) => [`$.${JSON.stringify(key)}`, jsonText(value)]), taskId));
     }
   
     });
@@ -5945,6 +6333,22 @@ export class Store {
     else (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ?').run(title, manual ? 1 : 0, taskId));
   
     });
+  }
+
+  /** The installer that made `task` for its sponsor, its creator (src/domain/automation-sponsor.ts);
+   *  a run is its series'. Undefined for a task a person made. */
+  async taskSponsoredBy(task: Pick<TaskRecord, 'createdBy' | 'createdVia' | 'params'>): Promise<string | undefined> {
+    if (task.createdBy?.kind !== 'user') return undefined;
+    const runOf = typeof task.params?.runOf === 'string' ? task.params.runOf : undefined;
+    return sponsoredBy(task, runOf ? (await this.getTask(runOf)) : undefined);
+  }
+
+  /** Make `userId` the sponsor of an automation `createdVia` installed (wiki
+   *  features/events-and-automations § Who an automation is for). Not subscribed:
+   *  it reaches them only when it asks them something. */
+  async setTaskSponsor(taskId: string, userId: string, createdVia: TaskCreatedVia): Promise<void> {
+    (await this.db.prepare('UPDATE tasks SET createdBy = ?, createdVia = ? WHERE id = ?')
+      .run(JSON.stringify({ kind: 'user', userId }), JSON.stringify(createdVia), taskId));
   }
 
   /** Set the human notes on a task (cosmetic, UI-only; empty string clears them). */
@@ -6241,9 +6645,42 @@ export class Store {
   async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     for (const item of items) {
-      if (item.kind !== 'approval-requested' || item.subject) continue;
-      const ask = (await this.eventBySeq(item.taskId, item.eventSeq))?.payload?.ask;
-      if (typeof ask === 'string' && ask) out.set(item.id, ask);
+      if (item.subject || !['approval-requested', 'escalated', 'mentioned'].includes(item.kind)) continue;
+      const event = (await this.eventBySeq(item.taskId, item.eventSeq));
+      if (item.kind === 'approval-requested') {
+        // Plain, as every ask a device shows: a card's question is markdown ("Let agents use **google.com**…").
+        const ask = event?.payload?.ask;
+        const line = typeof ask === 'string' ? askFirstLine(scrubSecrets(ask)) : '';
+        if (line) out.set(item.id, line);
+        continue;
+      }
+      // A question or a message to them: its first line (what a push, a popup and the row say; #1494).
+      const said = event?.type === 'task.escalated' ? event.payload?.detail : event?.type === 'task.mentioned' ? event.payload?.text
+        : event?.type === 'view.updated' && event.payload?.waitingFor === 'human' ? event.payload?.waitingDetail : undefined;
+      const line = typeof said === 'string' ? askFirstLine(scrubSecrets(said)) : '';
+      if (line) out.set(item.id, line);
+    }
+    return out;
+  }
+
+  /**
+   * What a notification about each row says (src/domain/alert-text.ts, #1546):
+   * a title saying what to do and the task it is about, from templates, never
+   * an agent's own words. The push, the console's own popup and the replay use it.
+   */
+  async inboxAlerts(items: readonly InboxItem[], siteName?: string): Promise<Map<string, AlertText>> {
+    const out = new Map<string, AlertText>();
+    const headers = await this.taskHeaders(items.filter((item) => !item.subject).map((item) => item.taskId));
+    const organizations = new Map<string, string | undefined>();
+    for (const item of items) {
+      if (!organizations.has(item.organizationId)) organizations.set(item.organizationId, (await this.getOrganization(item.organizationId))?.name);
+      const event = item.subject ? undefined : (await this.eventBySeq(item.taskId, item.eventSeq));
+      const header = headers.get(item.taskId);
+      out.set(item.id, alertText({ kind: item.kind, subject: item.subject as Record<string, unknown> | undefined,
+        ...(header ? { task: { ...(header.num != null ? { num: header.num } : {}), title: header.title, ...(header.status ? { status: header.status } : {}) } } : {}),
+        ...(event ? { event: { type: event.type, payload: event.payload as Record<string, unknown> } } : {}),
+        ...(organizations.get(item.organizationId) ? { organizationName: organizations.get(item.organizationId) } : {}),
+        ...(siteName ? { siteName } : {}) }));
     }
     return out;
   }
@@ -6259,9 +6696,9 @@ export class Store {
    * count. Reads by the (userId, …) indexes.
    */
   async attentionAsks(userId: string, organizationId: string): Promise<Map<string, AttentionAsk>> {
-    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt FROM inbox WHERE userId=? AND organizationId=?
+    const rows = (await this.db.prepare(`SELECT taskId, kind, createdAt, urgency FROM inbox WHERE userId=? AND organizationId=?
       AND kind<>'update' AND (unread=1 OR (actionable=1 AND kind<>'mentioned')) AND subject IS NULL ORDER BY urgency DESC, createdAt DESC`)
-      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number }>;
+      .all(userId, organizationId)) as Array<{ taskId: string; kind: string; createdAt: number; urgency: number | string }>;
     // A pull request's ask is its task's (SPEC §11.1): it is the task that waits on them.
     const headers = await this.taskHeaders(rows.map((row) => String(row.taskId)));
     const out = new Map<string, AttentionAsk>();
@@ -6273,6 +6710,8 @@ export class Store {
       const ask = out.get(taskId) ?? out.set(taskId, { kinds: [], at: 0 }).get(taskId)!;
       ask.kinds.push(kind);
       ask.at = Math.max(ask.at, Number(row.createdAt));
+      const urgency = Number(row.urgency);
+      if (Number.isFinite(urgency)) ask.urgency = Math.max(ask.urgency ?? urgency, urgency);
       if (header?.pullRequest) (ask.pullRequests ??= []).push({ checkout: header.pullRequest.checkout, kind });
       else (own.get(taskId) ?? own.set(taskId, new Set()).get(taskId)!).add(kind);
     }
@@ -6521,7 +6960,7 @@ export class Store {
   async getDeliveryPreferences(userId: string, organizationId: string): Promise<DeliveryPreferences> {
     const r = (await this.db.prepare('SELECT json FROM delivery_preferences WHERE userId=? AND organizationId=?').get(userId, organizationId)) as any;
     const stored: DeliveryPreferences = r ? JSON.parse(r.json) : { userId, organizationId, browser: true, email: false, slack: false, routine: true };
-    return { ...stored, pushUrgencies: { ...PUSH_DEFAULT_URGENCIES, ...stored.pushUrgencies } };
+    return { ...stored, pushUrgencies: { ...PUSH_DEFAULT_URGENCIES, ...stored.pushUrgencies }, quietHours: stored.quietHours !== false };
   }
 
   /**
@@ -6530,16 +6969,117 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number; ask?: string } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
-    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email)) channels.push('email');
-    if (preferences.slack) channels.push('slack');
+    // Only what this installation delivers: an email channel it lacks would only fail, retried for ever.
+    if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email) && this.delivers('email')) channels.push('email');
+    if (preferences.slack && this.delivers('slack')) channels.push('slack');
     if ((preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency])
       && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
-    for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
-      (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
-      .run(newId('delivery'), inboxId, channel, at, at));
+    const taskId = String(((await this.db.prepare('SELECT taskId FROM inbox WHERE id=?').get(inboxId)) as { taskId?: string } | undefined)?.taskId ?? '');
+    // Whether anything could have interrupted them, before a repeat is held back.
+    const interrupts = channels.some((channel) => channel !== 'browser' && channel !== 'push' && this.delivers(channel))
+      || (channels.includes('push') && (await this.reachablePushDevices(userId)) > 0);
+    // When the rings go: the same ask once in RING_INTERVAL_MS, another after RING_FLOOR_MS, louder at once
+    // (ringTime); a held ring waits in the outbox and goes when its hold ends, unless its ask is closed first
+    // (its row, and so its deliveries, deleted). The inbox row itself updates at once (browser).
+    let ringAt = at + (options.delayMs ?? 0);
+    if (interrupts && taskId) {
+      const rank = urgencyRank(urgency);
+      const last = (await this.db.prepare('SELECT at, urgency, ask FROM alert_rings WHERE userId=? AND taskId=?').get(userId, taskId)) as
+        { at: number | string; urgency: number | string; ask?: string | null } | undefined;
+      ringAt = ringTime(last && { at: Number(last.at), urgency: Number(last.urgency), ...(last.ask ? { ask: String(last.ask) } : {}) },
+        rank, ringAt, options.ask);
+      // A ring of this row already waiting goes first: this one joins it (one ring, at the earlier time).
+      const waiting = (await this.db.prepare(`SELECT MIN(nextAt) nextAt FROM delivery_outbox WHERE inboxId=? AND state='pending'
+        AND channel<>'browser'`).get(inboxId)) as { nextAt?: number | string | null } | undefined;
+      if (waiting?.nextAt != null) ringAt = Math.min(ringAt, Number(waiting.nextAt));
+      (await this.db.prepare('DELETE FROM alert_rings WHERE at<?').run(ringAt - 86_400_000));
+      (await this.db.prepare(`INSERT INTO alert_rings (userId, taskId, at, urgency, ask) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (userId, taskId) DO UPDATE SET at=excluded.at, urgency=excluded.urgency, ask=excluded.ask`).run(userId, taskId, ringAt, rank, options.ask ?? null));
+    }
+    for (const channel of channels) {
+      const nextAt = channel === 'browser' ? at + (options.delayMs ?? 0) : ringAt;
+      // One pending delivery per row and channel: one held already waits, and goes at the earlier time.
+      const pending = (await this.db.prepare("SELECT id, nextAt FROM delivery_outbox WHERE inboxId=? AND channel=? AND state='pending'")
+        .get(inboxId, channel)) as { id: string; nextAt: number | string } | undefined;
+      if (pending) {
+        if (Number(pending.nextAt) > nextAt) (await this.db.prepare('UPDATE delivery_outbox SET nextAt=? WHERE id=?').run(nextAt, pending.id));
+        continue;
+      }
+      (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
+        (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
+        .run(newId('delivery'), inboxId, channel, nextAt, at));
+    }
+    // A level the person wants to be interrupted for, and nothing that can: kept
+    // (the first time) for the console's one-time tip (GET /api/inbox/unalerted).
+    // Not for a notice that emails by itself (it may well have reached them).
+    if (options.email !== false && (preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency]) && !interrupts) {
+      const missed: MissedAlert = { at, urgency, organizationId: preferences.organizationId, inboxId, taskId };
+      (await this.db.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)')
+        .run(missedAlertKey(preferences.organizationId, userId), JSON.stringify(missed)));
+    }
+  }
+
+  /** Deliver an inbox row again, at `urgency`: it asks anew or louder. What is
+   * still pending or being sent stays (one per channel); what went out goes again. */
+  private async redeliver(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency, at: number, ask?: string): Promise<void> {
+    (await this.db.prepare("DELETE FROM delivery_outbox WHERE inboxId=? AND state NOT IN ('pending', 'sending')").run(inboxId));
+    (await this.queueDeliveries(inboxId, userId, preferences, urgency, at, ask ? { ask } : {}));
+  }
+
+  /** A person's push devices that can ring now: a desktop app only while it runs. */
+  private async reachablePushDevices(userId: string): Promise<number> {
+    return ((await this.db.prepare('SELECT id, kind FROM push_subscriptions WHERE userId=?').all(userId)) as Array<{ id: string; kind: string }>)
+      .filter((device) => device.kind !== 'desktop' || !this.desktopOnline || this.desktopOnline(String(device.id))).length;
+  }
+
+  private delivers(channel: DeliveryChannel): boolean {
+    return !this.deliveryChannels || this.deliveryChannels.has(channel);
+  }
+
+  /** What can interrupt a person for an ask at `urgency` in an organization,
+   * now: the devices it would be pushed to, and email (wiki features/push-and-voice). */
+  async alertReach(userId: string, organizationId: string, urgency: Urgency, taskId?: string, now = Date.now()): Promise<AlertReach> {
+    const preferences = (await this.getDeliveryPreferences(userId, organizationId));
+    const wanted = preferences.pushUrgencies?.[urgency] ?? PUSH_DEFAULT_URGENCIES[urgency];
+    const devices = this.delivers('push') ? (await this.reachablePushDevices(userId)) : 0;
+    const name = (await this.userDisplayName(userId));
+    // A ring about this task held back (ringTime): when it goes.
+    const held = taskId ? (await this.db.prepare(`SELECT MIN(d.nextAt) nextAt FROM delivery_outbox d JOIN inbox i ON i.id=d.inboxId
+      WHERE i.userId=? AND i.taskId=? AND d.state='pending' AND d.channel<>'browser'`).get(userId, taskId)) as { nextAt?: number | string | null } | undefined : undefined;
+    const heldUntil = held?.nextAt != null && Number(held.nextAt) > now + 1_000 ? Number(held.nextAt) : undefined;
+    return { userId, ...(name ? { name } : {}), urgency, wanted, devices, pushDevices: wanted ? devices : 0,
+      email: this.delivers('email') && !!(preferences.emailUrgencies?.[urgency] ?? preferences.email), ...(heldUntil ? { heldUntil } : {}) };
+  }
+
+  /** The first urgent ask that could not interrupt this person, while it still
+   * could not (nothing reaches them at its level now) and they have not dismissed it. */
+  async missedAlert(userId: string, organizationId: string): Promise<MissedAlert | undefined> {
+    const missed = readMissedAlert((await this.kvGet(missedAlertKey(organizationId, userId))));
+    if (!missed || missed.seenAt) return undefined;
+    return alerts((await this.alertReach(userId, organizationId, missed.urgency))) ? undefined : missed;
+  }
+
+  /** The same, in whichever of the person's organizations has one (the oldest). */
+  async missedAlertAnywhere(userId: string): Promise<MissedAlert | undefined> {
+    const found: MissedAlert[] = [];
+    for (const entry of (await this.kvEntries(missedAlertPrefix(userId)))) {
+      const missed = readMissedAlert(entry.value);
+      if (missed && !missed.seenAt) {
+        const shown = (await this.missedAlert(userId, missed.organizationId));
+        if (shown) found.push(shown);
+      }
+    }
+    return found.sort((a, b) => a.at - b.at)[0];
+  }
+
+  /** The person has seen the tip: it is not shown again until a device of theirs gets push and loses it. */
+  async dismissMissedAlert(userId: string, organizationId: string, now = Date.now()): Promise<void> {
+    const key = missedAlertKey(organizationId, userId);
+    const missed = readMissedAlert((await this.kvGet(key)));
+    if (missed && !missed.seenAt) (await this.kvSet(key, JSON.stringify({ ...missed, seenAt: now })));
   }
 
   /** Subscribe a device to a person's pushes. An endpoint (a browser), an
@@ -6555,8 +7095,11 @@ export class Store {
     const platform = input.kind === 'fcm' ? input.platform : null;
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
-      if (input.kind === 'fcm' && input.replaces)
-        (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?').run(input.replaces, userId, address));
+      if (input.kind === 'fcm' && input.replaces) {
+        const replaced = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=? AND endpoint<>?')
+          .get(input.replaces, userId, address)) as PushSubscriptionRow | undefined;
+        if (replaced) (await this.removePushDevice(replaced, 'its token rotated', now));
+      }
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
       if (existing && String(existing.userId) === userId) {
@@ -6564,12 +7107,32 @@ export class Store {
           .run(p256dh, auth, label, kind, platform, existing.id));
         return (await this.pushSubscription(String(existing.id)))!;
       }
-      if (existing) (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(existing.id));
+      if (existing) (await this.removePushDevice((await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?')
+        .get(existing.id)) as PushSubscriptionRow, 'another person signed in on it', now));
       const id = newId('push');
+      // A device that can ring them: should every device go, the next ask nothing can ring is worth a tip again.
+      (await this.kvDeletePrefix(missedAlertPrefix(userId)));
       (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform));
+      (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind, ...(platform ? { platform } : {}), ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
+  }
+
+  /** Every device added or removed leaves an audit row, scoped to its person
+   * (`user:<id>`, erased with their account): who had which device, and why it went. */
+  private async auditPushDevice(userId: string, principalId: string, action: 'push-device.added' | 'push-device.removed',
+    detail: Record<string, unknown>, now: number): Promise<void> {
+    (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)')
+      .run(now, principalId, action, `user:${userId}`, JSON.stringify(detail)));
+  }
+
+  private async removePushDevice(row: PushSubscriptionRow, reason: string, now: number, principalId = 'system:push'): Promise<PushSubscriptionRecord> {
+    (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(row.id));
+    const device = rowToPushSubscription(row);
+    (await this.auditPushDevice(device.userId, principalId, 'push-device.removed',
+      { device: device.id, kind: device.kind, ...(device.label ? { label: device.label } : {}), reason }, now));
+    return device;
   }
 
   private async pushSubscription(id: string): Promise<PushSubscriptionRecord | undefined> {
@@ -6583,14 +7146,133 @@ export class Store {
       .map(rowToPushSubscription);
   }
 
-  /** Remove one of the person's own devices; false if they have none by that id. */
-  async deletePushSubscription(userId: string, id: string): Promise<boolean> {
-    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE id=? AND userId=?').run(id, userId)).changes) > 0;
+  /** How long the push log keeps a send (push_sends). */
+  static readonly PUSH_LOG_MS = 7 * 86_400_000;
+
+  /** Keep what each push service answered (the push log, wiki features/push-and-voice § Push log); older than 7 days goes. */
+  async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean;
+    tag?: string; urgency?: Urgency; kind?: PushSendKind }): Promise<void> {
+    if (!sends.length) return;
+    return this.db.transaction(async () => {
+      (await this.db.prepare('DELETE FROM push_sends WHERE at<?').run(about.at - Store.PUSH_LOG_MS));
+      for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail,
+        tag, urgency, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(send.id ?? newId('pushsend'), userId, send.deviceId, about.at,
+          about.inboxId ?? null, about.taskId ?? null, about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null,
+          about.tag ?? null, about.urgency ?? null, about.kind ?? (about.test ? 'test' : 'ring')));
+    });
   }
 
-  /** A push service said the subscription is gone (404/410): forget it. */
-  async expirePushSubscription(id: string): Promise<void> {
-    (await this.db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(id));
+  /**
+   * A notification was tapped or swiped away on a device (the service worker
+   * reports it with the send's id, #1546): what Chrome weighs a site by, kept
+   * so we see it too. Only the person's own sends; the first of each counts.
+   */
+  async recordPushInteraction(userId: string, sendId: string, event: 'opened' | 'dismissed', at = Date.now()): Promise<boolean> {
+    const column = event === 'opened' ? 'openedAt' : 'dismissedAt';
+    return Number((await this.db.prepare(`UPDATE push_sends SET ${column}=? WHERE id=? AND userId=? AND ${column} IS NULL`)
+      .run(at, sendId, userId)).changes) > 0;
+  }
+
+  /** Non-critical rings a person got since `since` (one per notification, however many devices took it): the daily cap. */
+  async pushRingsSince(userId: string, since: number): Promise<number> {
+    const row = (await this.db.prepare(`SELECT COUNT(*) n FROM (SELECT DISTINCT at, tag FROM push_sends WHERE userId=? AND at>=?
+      AND kind='ring' AND outcome='accepted' AND (urgency IS NULL OR urgency<>'critical')) rings`).get(userId, since)) as { n: number | string } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** The last notification a tag showed on a person's devices (a ring, not a close; a day at most), for whether a new one alerts again. */
+  async lastPushRing(userId: string, tag: string, since = Date.now() - 86_400_000): Promise<{ at: number; urgency: Urgency } | undefined> {
+    const row = (await this.db.prepare(`SELECT at, urgency, kind FROM push_sends WHERE userId=? AND tag=? AND at>=? AND outcome='accepted'
+      AND kind IN ('ring', 'clear') ORDER BY at DESC LIMIT 1`).get(userId, tag, since)) as { at: number | string; urgency?: string | null; kind: string } | undefined;
+    return row && row.kind === 'ring' ? { at: Number(row.at), urgency: normalizeUrgency(row.urgency) } : undefined;
+  }
+
+  /** What a person's devices should still show: the tag of each task or notice with an unread Inbox row. */
+  async openPushTags(userId: string): Promise<string[]> {
+    return ((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>)
+      .map((row) => pushTag(String(row.taskId)));
+  }
+
+  /**
+   * Notifications to close (#1546): each tag whose last send in the past day
+   * rang a person's devices, while nothing about it is unread any more —
+   * answered, withdrawn, read on another device, or the task ended. The devices
+   * the ring reached get a close; once it is recorded the tag is settled.
+   */
+  async pushClearsDue(now = Date.now()): Promise<Array<{ userId: string; tag: string; taskId: string; deviceIds: string[]; urgency: Urgency }>> {
+    const rows = (await this.db.prepare(`SELECT userId, tag, at, kind, deviceId, urgency FROM push_sends
+      WHERE at>=? AND tag IS NOT NULL AND kind IN ('ring', 'clear') AND outcome='accepted' ORDER BY at DESC`)
+      .all(now - 86_400_000)) as Array<{ userId: string; tag: string; at: number | string; kind: string; deviceId: string; urgency?: string | null }>;
+    const latest = new Map<string, { userId: string; tag: string; at: number; kind: string; deviceIds: string[]; urgency: Urgency }>();
+    for (const row of rows) {
+      const key = `${row.userId}\0${row.tag}`;
+      const seen = latest.get(key);
+      if (!seen) latest.set(key, { userId: String(row.userId), tag: String(row.tag), at: Number(row.at), kind: String(row.kind),
+        deviceIds: [String(row.deviceId)], urgency: normalizeUrgency(row.urgency) });
+      else if (seen.at === Number(row.at) && seen.kind === row.kind) seen.deviceIds.push(String(row.deviceId));
+    }
+    const due: Array<{ userId: string; tag: string; taskId: string; deviceIds: string[]; urgency: Urgency }> = [];
+    for (const send of latest.values()) {
+      const taskId = tagTaskId(send.tag);
+      if (send.kind !== 'ring' || !taskId) continue;
+      const open = (await this.db.prepare('SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND unread=1 LIMIT 1').get(send.userId, taskId));
+      if (!open) due.push({ userId: send.userId, tag: send.tag, taskId, deviceIds: [...new Set(send.deviceIds)], urgency: send.urgency });
+    }
+    return due;
+  }
+
+  /** The person's time zone, as their browser last said (quiet hours). */
+  async userTimeZone(userId: string): Promise<string | undefined> {
+    const row = (await this.db.prepare('SELECT timeZone FROM user_preferences WHERE userId=?').get(userId)) as { timeZone?: string | null } | undefined;
+    return row?.timeZone ? String(row.timeZone) : undefined;
+  }
+
+  async setUserTimeZone(userId: string, timeZone: string): Promise<void> {
+    (await this.db.prepare(`INSERT INTO user_preferences (userId, timeZone) VALUES (?, ?)
+      ON CONFLICT(userId) DO UPDATE SET timeZone=excluded.timeZone`).run(userId, timeZone));
+  }
+
+  /** A person's push log, newest first (7 days). */
+  async listPushSends(userId: string, opts: { limit?: number; deviceId?: string } = {}): Promise<PushSendRecord[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
+      Array<Record<'id' | 'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test'
+        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'dismissedAt', string | number | null>>;
+    return rows.map((row) => ({ id: String(row.id), deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
+      ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
+      ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
+      ...(Number(row.test) ? { test: true } : {}), ...(row.tag ? { tag: String(row.tag) } : {}),
+      ...(row.urgency ? { urgency: normalizeUrgency(row.urgency) } : {}), ...(row.kind ? { kind: String(row.kind) as PushSendKind } : {}),
+      ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
+  }
+
+  /** Each of a person's devices with its last send (the push log). */
+  async listPushDevices(userId: string): Promise<PushSubscriptionRecord[]> {
+    const devices = (await this.listPushSubscriptions(userId));
+    const sends = (await this.listPushSends(userId, { limit: 500 }));
+    return devices.map((device) => {
+      const last = sends.find((send) => send.deviceId === device.id);
+      return last ? { ...device, lastSend: last } : device;
+    });
+  }
+
+  /** Remove one of the person's own devices; false if they have none by that id. */
+  async deletePushSubscription(userId: string, id: string, now = Date.now()): Promise<boolean> {
+    return this.db.transaction(async () => {
+      const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=? AND userId=?').get(id, userId)) as PushSubscriptionRow | undefined;
+      if (!row) return false;
+      (await this.removePushDevice(row, 'turned off by them', now, `user:${userId}`));
+      return true;
+    });
+  }
+
+  /** A send failed for good (the push service says the device is gone, or its
+   * token is not one): forget the device, audited with `reason`. The removed device, if it was still there. */
+  async expirePushSubscription(id: string, reason: string, now = Date.now()): Promise<PushSubscriptionRecord | undefined> {
+    return this.db.transaction(async () => {
+      const row = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?').get(id)) as PushSubscriptionRow | undefined;
+      return row ? this.removePushDevice(row, reason, now) : undefined;
+    });
   }
 
   async markPushed(id: string, at = Date.now()): Promise<void> {
@@ -6632,11 +7314,11 @@ export class Store {
     return undefined;
   }
 
-  /** The person a task acts for, as whom it calls authorized agents (wiki features/avatars
-   * § Who calls an authorized agent): whose authority it uses — its delegation's person —
-   * or, when an authorized agent backs its authority instead, the person it was called for
+  /** The person a task acts for, as whom it calls Authorizers (wiki features/avatars
+   * § Who calls an Authorizer): whose authority it uses — its delegation's person —
+   * or, when an Authorizer backs its authority instead, the person it was called for
    * (`_authorization.calledFor`). A task with neither (one from before, a
-   * sub-task of an authorized agent's fork) acts for the person behind whoever made it: a
+   * sub-task of an Authorizer's fork) acts for the person behind whoever made it: a
    * person, or the task whose agent did. Undefined for a task tavya made for
    * nobody (GitHub recovery): it acts for no person. */
   async taskPersonUserId(taskId: string): Promise<string | undefined> {
@@ -6678,10 +7360,6 @@ export class Store {
   async projectAudience(projectId: string, requested: string[]): Promise<string[]> {
     return runAudienceAsync(humanAudience({ id: '', projectId, createdBy: undefined, lastView: undefined }, requested),
       async (sql, params) => (await this.db.prepare(sql).all(...params)));
-  }
-
-  async humanMayAct(taskId: string, userId: string): Promise<boolean> {
-    return (await this.humanAudience(taskId)).includes(userId);
   }
 
   /** The people a task's Review confirmation waits on (its reviewers). */
@@ -6747,6 +7425,99 @@ export class Store {
   }
 
   /**
+   * Does an outstanding approval stand in for a task's hold on a person? Only
+   * while it is listed for someone: a newer ask on the task replaces a person's
+   * approval row ("one actionable row per person and task"), and once that ask
+   * is answered the approval, still pending, would otherwise keep the hold off
+   * every list (#952 sat in Review in nobody's For me so).
+   */
+  private async approvalStandsForHold(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='approval-requested' AND subject IS NULL LIMIT 1").get(taskId))
+      && (await this.hasPendingApprovals(taskId));
+  }
+
+  /**
+   * Whether the task has a question open that its agent asked of people by
+   * name (escalate_to_human): the same derivation as its Status card
+   * (conversationAsks, with its closures, "Not now"s and the tasks it reports
+   * to), so the person's Inbox row and the card open and close together. A
+   * question stays open while the task works on, woken by another message or
+   * a restarted turn (#1494: #1456's critical asks left the owner's Inbox 9 s
+   * and 63 s after they were asked, while the card still listed them).
+   */
+  async personAsksOpen(taskId: string): Promise<boolean> {
+    // Everything the answer depends on except the conversation itself, which is named by its
+    // revision (conversationRef) or, stored inline, its length: a save that changes none of it
+    // (most saves while an ask is open) reuses the last answer instead of parsing the whole
+    // conversation again (≈29 ms for 5,000 messages / 3 MB, measured for #1494).
+    const head = (await this.db.prepare(`SELECT lastView, conversationRef, LENGTH(conversation) conversationLength, parentTaskId, createdBy
+      FROM tasks WHERE id=?`).get(taskId)) as { lastView?: string; conversationRef?: string | null; conversationLength?: number | string | null;
+        parentTaskId?: string | null; createdBy?: string | null } | undefined;
+    if (!head?.lastView) return false;
+    let status: Partial<TaskView> & { messages?: unknown[] };
+    try { status = JSON.parse(head.lastView); } catch { return false; }
+    if (!status.status || ['done', 'cancelled'].includes(status.status)) return false;
+    const closures = (await this.kvGet(askClosuresKey(taskId)));
+    const dismissals = (await this.kvGet(askDismissalsKey(taskId)));
+    const key = JSON.stringify([status.status, status.waitingFor ?? null, head.conversationRef ?? null, Number(head.conversationLength ?? 0),
+      status.messages?.length ?? null, closures ?? null, dismissals ?? null, head.parentTaskId ?? null, head.createdBy ?? null]);
+    const cached = this.personAsksMemo.get(taskId);
+    if (cached?.key === key) return cached.open;
+    const row = (await this.db.prepare('SELECT conversation FROM tasks WHERE id=?').get(taskId)) as { conversation?: string | null } | undefined;
+    let view: TaskView;
+    try { view = { ...(row?.conversation ? JSON.parse(row.conversation) : {}), ...status } as TaskView; } catch { return false; }
+    const parse = (raw: string | undefined) => { try { return raw ? JSON.parse(raw) as unknown : undefined; } catch { return undefined; } };
+    const record = parse(closures);
+    let creator: { kind?: string; taskId?: string } = {};
+    try { creator = head.createdBy ? JSON.parse(head.createdBy) : {}; } catch { /* none */ }
+    const answeringTasks = [head.parentTaskId ?? undefined, creator.kind === 'task-agent' ? creator.taskId : undefined]
+      .filter((id): id is string => !!id && id !== taskId);
+    const openFrom = readAsksOpenFrom(record);
+    const asks = withDismissals(conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
+      { closed: readAskClosures(record), answeringTasks, ...(openFrom !== undefined ? { openFrom } : {}) }),
+      readAskDismissals(parse(dismissals)).items);
+    const open = asks.some((ask) => ask.people && askOpen(ask));
+    // A few hundred tasks with a person's ask open at once at most; the oldest entry goes first.
+    this.personAsksMemo.delete(taskId);
+    this.personAsksMemo.set(taskId, { key, open });
+    if (this.personAsksMemo.size > 512) this.personAsksMemo.delete(this.personAsksMemo.keys().next().value!);
+    return open;
+  }
+  /** personAsksOpen's last answer per task, and the inputs it was derived from. */
+  private readonly personAsksMemo = new Map<string, { key: string; open: boolean }>();
+
+  /** Whether anyone has a task's escalation row (idx_inbox_task): the cheap check before deriving its asks. */
+  private async hasEscalationRow(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='escalated' AND subject IS NULL LIMIT 1").get(taskId));
+  }
+
+  /** A task held on a person by its state: Needs input from people, or escalated (not to its parent). */
+  private async heldOnPerson(taskId: string): Promise<boolean> {
+    const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.status') status FROM tasks WHERE id=?`).get(taskId)) as { stage?: string | null; waiting?: string | null; status?: string | null } | undefined;
+    if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return false;
+    return state.waiting === 'human' || (state.stage === 'escalated' && state.waiting !== 'parent');
+  }
+
+  /**
+   * Drop a task's escalation rows once nothing holds it on a person: not its
+   * state, and no question asked of people still open (answered, withdrawn,
+   * replaced or put aside). Called whenever its conversation or its asks
+   * change — an answer to a question asked while the task kept working
+   * changes no lifecycle state, so no `view.updated` comes with it.
+   */
+  private async dischargeAnsweredEscalations(taskId: string): Promise<void> {
+    if (!(await this.hasEscalationRow(taskId))) return;
+    if ((await this.heldOnPerson(taskId)) || (await this.personAsksOpen(taskId))) return;
+    // A login only a person can restore is an ask of its own (raiseHold).
+    const wait = (await this.db.prepare(`SELECT json_extract(lastView, '$.waitingFor.kind') waiting, json_extract(lastView, '$.waitingFor.detail') detail,
+      json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt FROM tasks WHERE id=?`).get(taskId)) as
+      { waiting?: string | null; detail?: string | null; resetAt?: number | null } | undefined;
+    if (wait && accountWaitNeedsPerson({ kind: wait.waiting, detail: wait.detail, earliestResetAt: wait.resetAt })) return;
+    (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [taskId]));
+  }
+
+  /**
    * An inbox row is a LIVE ask (or the task's latest outcome), never a copy of
    * the event log. Three invariants keep the panel readable, and every one of
    * them is a bug this replaced:
@@ -6779,6 +7550,11 @@ export class Store {
     // features/coordinator). It retries on its own, backing off.
     const coordinatorFailed = ev.type === 'view.updated' && !!coordinatorSetting(task.params)
       && (status === 'failed' || status === 'blocked' || escalated);
+    // A turn waiting for a model login only a person can add, sign in again or
+    // switch on (src/domain/account-wait.ts): an ask, unlike quota or a busy login.
+    const loginWait = ev.type === 'view.updated' && !finished && !escalated && ev.payload.waitingFor === 'account'
+      && accountWaitNeedsPerson({ detail: typeof ev.payload.waitingDetail === 'string' ? ev.payload.waitingDetail : undefined,
+        earliestResetAt: typeof ev.payload.waitingResetAt === 'number' ? ev.payload.waitingResetAt : undefined });
 
     // ── Discharge: drop what the task no longer needs from anybody ───────────
     if (APPROVAL_DECISION_TYPES.includes(ev.type) || APPROVAL_DISMISSAL_TYPES.includes(ev.type)) {
@@ -6798,8 +7574,13 @@ export class Store {
     else if (ev.type === 'view.updated') {
       // The task is live again, so its last outcome has stopped being news — and
       // any ask it had parked on is answered unless it is STILL on a human.
-      const stale = ev.payload.waitingFor === 'human' || escalated
-        ? ["'update'"] : ["'update'", "'review-requested'", "'escalated'"];
+      // A question it asked of people by name stays theirs while it is open, whatever woke the task
+      // (a message, a restarted turn): its row goes when the question is answered or closed.
+      // Its conversation is derived only when there is a row to keep (an indexed probe): nearly every
+      // view.updated is a task with none, and the derivation reads and parses its whole conversation.
+      const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
+        : loginWait || ((await this.hasEscalationRow(task.id)) && (await this.personAsksOpen(task.id)))
+          ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
@@ -6817,6 +7598,7 @@ export class Store {
     // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
     if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
+      else (await this.dischargeAnsweredEscalations(task.id));
       return;
     }
     if (ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && ev.payload.stage !== 'review') {
@@ -6830,6 +7612,7 @@ export class Store {
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
     let users: string[] = [];
+    let alertDelayMs = 0;
     if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
       kind = 'assigned'; actionable = true;
       if (task.assignee) users = (await this.expandPrincipal(task.assignee, task.projectId));
@@ -6863,6 +7646,11 @@ export class Store {
         if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
           users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
       }
+    } else if (ev.type === 'environment.approval-requested') {
+      // An environment change (wiki features/project-environment): the people its task's Authorizer
+      // names who may change the project's settings, else the project's maintainers.
+      kind = 'approval-requested'; actionable = true;
+      users = await this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
     } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
       // A payment on a person's card, or browsing through a person's computer,
       // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
@@ -6893,10 +7681,13 @@ export class Store {
       // already routed to exactly the people who can answer it. An ignored one
       // asks nobody, so it does not stand in for the hold: no workflow waits on
       // an ignored request (`requestHoldsTask`), so the hold is the task's own.
-      if ((await this.hasPendingApprovals(task.id))) return;
+      if ((await this.approvalStandsForHold(task.id))) return;
       kind = ev.payload.stage === 'review' ? 'review-requested' : 'escalated';
       actionable = true;
       users = (await this.escalationAudience(task));
+    } else if (loginWait) {
+      kind = 'escalated'; actionable = true; alertDelayMs = LOGIN_WAIT_ALERT_DELAY_MS;
+      users = (await this.humanAudience(task.id, [...LOGIN_WAIT_AUDIENCE]));
     } else if (finished) {
       kind = 'update';
       for (const subscriber of (await this.subscribersFor(task.id))) users.push(...(await this.expandPrincipal(subscriber, task.projectId)));
@@ -6917,29 +7708,62 @@ export class Store {
     // demoting an agent's "critical" back to the kind's default on the next tick.
     const requested = coordinatorFailed ? 'critical' as const
       : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
+    // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
+    // A request (a card, an app, a payment…) is its own ask: a second card on a task rings a minute after the first, not five.
+    const request = kind === 'approval-requested' && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
+    const ringAsk = ev.type === 'task.escalated' ? (typeof ev.payload.ask === 'string' && ev.payload.ask ? ev.payload.ask : askRingKey(ev.payload.detail))
+      : ev.type === 'task.mentioned' ? askRingKey(ev.payload.text)
+      : request ? `request:${request}`
+      : ev.type === 'view.updated' && ev.payload.waitingFor === 'human' ? askRingKey(ev.payload.waitingDetail) : undefined;
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
-      const existing = (await this.db.prepare('SELECT id FROM inbox WHERE userId=? AND taskId=? AND kind=?')
-        .get(userId, task.id, kind)) as any;
+      const existing = (await this.db.prepare('SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND kind=?')
+        .get(userId, task.id, kind)) as { id: string; urgency: number | string } | undefined;
+      const louder = (row: { urgency: number | string }) => !!requested && urgencyRank(requested) > Number(row.urgency);
       if (existing && kind === 'mentioned') {
         // Another message to them: unread again, still an ask if either was, and
         // new — it arrives now, so For me and the bell put it with today's.
         (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=CASE WHEN ?=1 THEN 1 ELSE actionable END, unread=1, readAt=NULL, createdAt=?${requested ? ', urgency=?' : ''} WHERE id=?`)
           .run(eventSeq, actionable ? 1 : 0, ev.ts, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // …and a new notification: an ask said again alerts again (#1456 asked twice).
+        if (actionable) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY.mentioned, ev.ts, ringAsk));
         continue;
       }
       if (existing) {
         // The same ask, restated. Point it at the newest event but leave its age
-        // and read state alone: a repeat is not a new notification.
-        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''} WHERE id=?`)
-          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), existing.id));
+        // and read state alone: a repeat is not a new notification. Louder, it is
+        // one: unread again, so a page that read it as it arrived (the task on
+        // screen, its lifecycle tick at the kind's default) announces it at its
+        // real level (#1494).
+        // An agent asking (escalate_to_human) is a new ask even where its task's row is
+        // still listed for an open earlier one: new, unread, and it rings (ringTime holds it
+        // if the person was just rung about this task).
+        // So is another request while its task's row still lists an earlier one (two cards open at once).
+        const asked = actionable && (ev.type === 'task.escalated' || !!request);
+        const raised = actionable && (asked || louder(existing));
+        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
+          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));
+        // Unless it got louder: an escalation's urgency comes on `task.escalated`,
+        // after the lifecycle tick that listed it at the kind's default (normal,
+        // which pushes nothing by default), so a critical escalate_to_human rang no device (#1456).
+        if (raised) (await this.redeliver(existing.id, userId, preferences, requested
+          ?? URGENCY_LEVELS[Number(existing.urgency)] ?? DEFAULT_URGENCY[kind], ev.ts, ringAsk));
         continue;
       }
       if (kind === 'mentioned') {
         // A mention never displaces a stronger ask on the same task: the person is
-        // already asked to look at it.
-        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, task.id))) continue;
+        // already asked to look at it. A louder mention raises that ask instead.
+        const stronger = (await this.db.prepare("SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'")
+          .get(userId, task.id)) as { id: string; urgency: number | string } | undefined;
+        if (stronger) {
+          if (actionable && louder(stronger)) {
+            (await this.db.prepare('UPDATE inbox SET urgency=?, unread=1, readAt=NULL WHERE id=?').run(urgencyRank(requested!), stronger.id));
+            (await this.redeliver(stronger.id, userId, preferences, requested!, ev.ts, ringAsk));
+          }
+          continue;
+        }
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
       } else if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned')", [userId, task.id]));
@@ -6949,7 +7773,8 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt));
+      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
+        { delayMs: alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}) }));
     }
   
     });
@@ -6970,10 +7795,22 @@ export class Store {
       WHERE json_extract(lastView, '$.status')='failed')`, []));
     dropped += (await this.deleteInbox(`kind='update' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.status'), 'setup') NOT IN ('done', 'failed', 'cancelled'))`, []));
-    dropped += (await this.deleteInbox(`kind IN ('review-requested', 'escalated') AND taskId IN (SELECT id FROM tasks
+    dropped += (await this.deleteInbox(`kind='review-requested' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'human'
         AND (COALESCE(json_extract(lastView, '$.stage'), '') <> 'escalated'
           OR COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') = 'parent'))`, []));
+    // An escalation stays while its task is held on a person: Needs input, an
+    // escalated stage, or a model login only a person can restore.
+    const unheld = (await this.db.prepare(`SELECT DISTINCT i.taskId, json_extract(t.lastView, '$.waitingFor.kind') waiting,
+        json_extract(t.lastView, '$.waitingFor.detail') detail, json_extract(t.lastView, '$.waitingFor.earliestResetAt') resetAt
+      FROM inbox i JOIN tasks t ON t.id=i.taskId WHERE i.kind='escalated' AND i.subject IS NULL
+        AND COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') <> 'human'
+        AND (COALESCE(json_extract(t.lastView, '$.stage'), '') <> 'escalated'
+          OR COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') = 'parent')`).all()) as
+      Array<{ taskId: string; waiting?: string | null; detail?: string | null; resetAt?: number | null }>;
+    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt })
+      && !(await this.personAsksOpen(String(row.taskId))))
+      dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
@@ -6992,7 +7829,7 @@ export class Store {
    * that may be weeks old. */
   private async backfillEscalations(): Promise<void> {
     const rows = (await this.db.prepare(`SELECT id FROM tasks WHERE (json_extract(lastView, '$.stage')='escalated'
-        OR json_extract(lastView, '$.waitingFor.kind')='human')
+        OR json_extract(lastView, '$.waitingFor.kind') IN ('human', 'account'))
       AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'failed', 'cancelled')
       AND COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'parent'
       AND id NOT IN (SELECT taskId FROM inbox WHERE actionable=1 AND kind<>'mentioned')`).all()) as Array<{ id: string }>;
@@ -7013,19 +7850,24 @@ export class Store {
   private async raiseHold(taskId: string, eventSeq: number, at?: number): Promise<void> {
     const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage,
       json_extract(lastView, '$.status') status, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.waitingFor.detail') detail, json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt,
       json_extract(lastView, '$.updatedAt') updatedAt FROM tasks WHERE id=?`).get(taskId)) as
-      { stage?: string | null; status?: string | null; waiting?: string | null; updatedAt?: number | string | null } | undefined;
+      { stage?: string | null; status?: string | null; waiting?: string | null; detail?: string | null;
+        resetAt?: number | string | null; updatedAt?: number | string | null } | undefined;
     if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return;
-    if (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated')) return;
-    if ((await this.hasPendingApprovals(taskId))) return;
+    const loginWait = state.stage !== 'escalated'
+      && accountWaitNeedsPerson({ kind: state.waiting, detail: state.detail, earliestResetAt: state.resetAt });
+    if (!loginWait && (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated'))) return;
+    if (!loginWait && (await this.approvalStandsForHold(taskId))) return;
     const task = (await this.getTaskShallow(taskId));
     const project = task && (await this.getProject(task.projectId));
     if (!task || !project?.organizationId) return;
     // A run stopped with its series asks nothing of its own (materializeInbox).
     if (stoppedWithItsSeries(task)) return;
-    const kind: InboxItem['kind'] = state.stage === 'review' ? 'review-requested' : 'escalated';
+    const kind: InboxItem['kind'] = !loginWait && state.stage === 'review' ? 'review-requested' : 'escalated';
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
-    for (const userId of new Set(await this.escalationAudience(task))) {
+    const audience = loginWait ? (await this.humanAudience(taskId, [...LOGIN_WAIT_AUDIENCE])) : (await this.escalationAudience(task));
+    for (const userId of new Set(audience)) {
       if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, taskId))) continue;
       (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned'", [userId, taskId]));
       (await this.db.prepare(`INSERT OR IGNORE INTO inbox
@@ -7035,7 +7877,7 @@ export class Store {
     }
   }
 
-  async claimDelivery(now = Date.now()): Promise<{ id: string; inbox: InboxItem; channel: DeliveryChannel; attempts: number } | undefined> {
+  async claimDelivery(now = Date.now()): Promise<{ id: string; inbox: InboxItem; channel: DeliveryChannel; attempts: number; queuedAt: number } | undefined> {
     return this.db.transaction(async () => {
 
     (await this.db.exec('BEGIN IMMEDIATE'));
@@ -7054,7 +7896,7 @@ export class Store {
         return undefined;
       }
       (await this.db.exec('COMMIT'));
-      return { id: row.id, channel: row.channel, attempts: Number(row.attempts), inbox: rowToInbox({
+      return { id: row.id, channel: row.channel, attempts: Number(row.attempts), queuedAt: Number(row.createdAt), inbox: rowToInbox({
         id: row.inboxId, organizationId: row.organizationId, userId: row.userId, eventSeq: row.eventSeq,
         taskId: row.taskId, kind: row.kind, urgency: row.urgency, unread: row.unread, actionable: row.actionable,
         subject: row.subject,
@@ -7075,6 +7917,13 @@ export class Store {
       .run(Date.now(), id));
   
     });
+  }
+
+  /** Not yet (a ring held for its grace minute, a person at a page, quiet hours): due again at `until`, no attempt counted. */
+  async deferDelivery(id: string, until: number): Promise<void> {
+    // Not an error: deliveryFailures lists the rows that have one.
+    (await this.db.prepare("UPDATE delivery_outbox SET state='pending', nextAt=?, claimedAt=NULL, lastError=NULL WHERE id=? AND state='sending'")
+      .run(until, id));
   }
 
   async failDelivery(id: string, message: string, attempts: number): Promise<void> {
@@ -7363,17 +8212,18 @@ export class Store {
   /** Write one row of a card whole (under its lock, in the caller's transaction). */
   private async writeTodoRow(taskId: string, next: TodoRow): Promise<void> {
     (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
-        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task, attachments)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
         done=excluded.done, doneBy=excluded.doneBy,
         doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
         deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
         section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
-        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task`)
+        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task, attachments=excluded.attachments`)
       .run(taskId, next.id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
         next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
-        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null));
+        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null,
+        next.attachments?.length ? JSON.stringify(next.attachments) : null));
   }
 
   /**
@@ -7445,24 +8295,40 @@ export class Store {
 
   /** One reader's seen marks on a task's Status card (wiki features/task-status § Seen). */
   async statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>> {
-    const rows = (await this.db.prepare('SELECT itemId, at, putAway FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number }>;
-    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}) }]));
+    const rows = (await this.db.prepare('SELECT itemId, at, putAway, follow FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number; follow: number }>;
+    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}), ...(Number(row.follow) ? { follow: true } : {}) }]));
   }
 
-  /** Mark items seen (or put away) by one reader, or — `at` undefined — unseen again. */
+  /**
+   * Mark items seen (or put away) by one reader, or — `at` undefined — unseen
+   * again. Marking ends following (a reply's); a plain seen mark never takes
+   * back a put away: only unseen again (no mark) does.
+   */
   async setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void> {
     await this.db.transaction(async () => {
       for (const itemId of itemIds) {
         if (!mark) { (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId=? AND userId=? AND itemId=?').run(taskId, userId, itemId)); continue; }
-        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway) VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, putAway=excluded.putAway`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
+        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, ?, 0)
+          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=0,
+            putAway=CASE WHEN task_status_seen.putAway = 1 THEN 1 ELSE excluded.putAway END`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
       }
     });
   }
 
   /**
+   * A reader replied to an item at `at`: they have read it as it is then, and
+   * follow it — its changes after that are news to them until they mark it
+   * again. A put away stays (until it changes, when following brings it back).
+   */
+  async followStatusItem(taskId: string, userId: string, itemId: string, at: number): Promise<void> {
+    (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway, follow) VALUES (?, ?, ?, ?, 0, 1)
+      ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, follow=1`).run(taskId, userId, itemId, at));
+  }
+
+  /**
    * How many items of each task's Status card are new to `userId` (Answers,
-   * Info and finished work they have not seen since it last changed), for
+   * Info and finished work they never marked, or follow and that changed
+   * since: the rule of seenState in src/domain/todos.ts), for
    * the tasks of these projects that have any. One read for a whole list.
    */
   async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
@@ -7472,8 +8338,7 @@ export class Store {
         LEFT JOIN task_status_seen s ON s.taskId = td.taskId AND s.userId = ? AND s.itemId = td.id
       WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL
         AND (td.section IN ('answers', 'info') OR (td.section = 'work' AND td.status IN ('done', 'dropped')))
-        AND (s.at IS NULL OR s.at < COALESCE(td.changedAt, td.updatedAt))
-        AND (td.seenAllAt IS NULL OR td.seenAllAt < COALESCE(td.changedAt, td.updatedAt))
+        AND ((s.at IS NULL AND td.seenAllAt IS NULL) OR (s.follow = 1 AND s.at < COALESCE(td.changedAt, td.updatedAt)))
       GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
     return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
   }
@@ -8018,6 +8883,16 @@ export class Store {
       .map((r) => ({ ...r, detail: JSON.parse(r.detail) }));
   }
 
+  /** How many audit rows `principalId` wrote as `action` at or after `since`,
+   * and the oldest one's time: a rate limit's window (repository-creation.ts).
+   * The time bound leads so the `idx_audit_ts` range scan bounds it. */
+  async auditCountSince(principalId: string, action: string, since: number): Promise<{ count: number; oldest?: number }> {
+    const row = (await this.db.prepare('SELECT COUNT(*) AS n, MIN(ts) AS oldest FROM audit_log WHERE ts >= ? AND action = ? AND principalId = ?')
+      .get(since, action, principalId)) as { n: number | string; oldest: number | string | null } | undefined;
+    const count = Number(row?.n ?? 0);
+    return count && row?.oldest != null ? { count, oldest: Number(row.oldest) } : { count };
+  }
+
   async auditRecentByActionPrefix(prefix: string, limit = 100): Promise<any[]> {
     return ((await this.db.prepare(
       'SELECT * FROM audit_log WHERE substr(action, 1, length(?)) = ? ORDER BY seq DESC LIMIT ?',
@@ -8064,15 +8939,19 @@ export class Store {
       const sharePrefix = `conversation-share-index:${taskId}:`;
       for (const share of (await this.kvEntries(sharePrefix))) (await exact.run(`conversation-share:${share.value}`));
       await this.kvDeletePrefix(sharePrefix);
+      // Its Review's public links (wiki features/share-review-info).
+      const reviewSharePrefix = `review-share-index:${taskId}:`;
+      for (const share of (await this.kvEntries(reviewSharePrefix))) (await exact.run(`review-share:${share.value}`));
+      await this.kvDeletePrefix(reviewSharePrefix);
       for (const key of [`task-agents:${taskId}`, `confirm-transcript:${taskId}`, `spent:${taskId}`, `credpolicy:task:${taskId}`,
         `permission:grant:${taskId}`, `pending-review:${taskId}`, `review-artifacts:${taskId}`, `resource-review:${taskId}`,
         `fork-checkpoint:${taskId}`, `retention:settled:${taskId}`, `retention:view:${taskId}`, `view-order:${taskId}`, `vault:session-holds:${taskId}`, `accepted-action:${taskId}`]) (await exact.run(key));
       // Turn ids are `<task>#n` (older runs) or `<task>:<run>#n`; both carry the
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
-        `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
+        `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-part-stamps:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An authorized agent called in to decide its requests (src/platform/avatar-decisions.ts).
+        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts).
         `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -8297,7 +9176,7 @@ export class Store {
       (await this.lockTask(ev.taskId));
       const info = (await this.db
         .prepare('INSERT INTO events (taskId, type, ts, payload, origin) VALUES (?, ?, ?, ?, ?)')
-        .run(ev.taskId, ev.type, ev.ts, JSON.stringify(ev.payload), PROCESS_EVENT_ORIGIN));
+        .run(ev.taskId, ev.type, ev.ts, jsonText(ev.payload), PROCESS_EVENT_ORIGIN));
       const seq = Number(info.lastInsertRowid);
       if (ev.type === 'view.updated' && ev.payload.status === 'done')
         (await this.db.prepare('UPDATE tasks SET completedAt=? WHERE id=? AND completedAt IS NULL').run(ev.ts, ev.taskId));
@@ -8345,6 +9224,35 @@ export class Store {
    * `karmax_seq_watermark` reads them.) -1 while an allocation is
    * mid-registration: nothing new is visible yet. SQLite commits in seq order. */
   async eventWatermark(): Promise<number> { return this.seqWatermark('events'); }
+
+  /** The file activity log after `cursor`, in the order it was committed (wiki planned/files-drive P4-2: sync clients). */
+  async fileActivityFeed(projectId: string, cursor: FeedCursor, limit: number) {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) return { rows: [], next: cursor, more: false };
+    return activityFeed(this.db, projectId, cursor, limit, final);
+  }
+
+  /** Where a new reader of the file activity log starts: the newest committed batch (0: none yet). */
+  async fileActivityHead(): Promise<number> {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) throw new Error('The file activity log is busy: try again.');
+    return activityHead(this.db, final);
+  }
+
+  /** Whether the file activity log holds a change of `place` at or under `path` after `seq` (a sync client's folder delete). */
+  async fileActivityChangedUnder(projectId: string, place: string, path: string, seq: number): Promise<boolean> {
+    return changedUnder(this.db, projectId, place, path, seq);
+  }
+
+  /** Where a version's rows sit in the file activity log (their seq), if it logged any. */
+  async fileActivityVersionSeq(projectId: string, place: string, version: string): Promise<number | undefined> {
+    return versionSeq(this.db, projectId, place, version);
+  }
+
+  /** Which of a place's `versions` the file activity log holds. */
+  async fileActivityLogged(projectId: string, place: string, versions: readonly string[]): Promise<Set<string>> {
+    return loggedVersions(this.db, projectId, place, versions);
+  }
 
   /** The same watermark for a table whose rows are paged by `seq > cursor`. */
   private async seqWatermark(table: keyof typeof SEQ_KEYS): Promise<number> {
@@ -8812,6 +9720,29 @@ export class Store {
       const row = rows.get(project.id) ?? {};
       const own = Object.fromEntries(SETTINGS_OWNED_PROJECT_CONFIG.filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
       return { ...project, config: { ...splitSettingsOwnedConfig(project.config as Record<string, unknown>).rest, ...own } as ProjectConfig };
+    });
+  }
+
+  /** Changes only the fields `patch` names: a value sets one, null removes it
+   * (the scope then inherits it); every other stored field stays as it was.
+   * Shared fields named for a workflow row change in the shared row, where they
+   * live (SHARED_SETTING_NAMES). One transaction under the row's lock, so two
+   * saves of different fields at once both land; the result is checked as a
+   * full save is (setSettings). */
+  async patchSettings(scopeKey: string, workflow: string, patch: Record<string, unknown>): Promise<void> {
+    return this.db.transaction(async () => {
+      const { own, shared } = splitSharedSettings(workflow, patch);
+      const parts = [[workflow, own], [COMMON_SETTINGS_WORKFLOW, shared]] as const;
+      for (const [row, changes] of parts) {
+        if (!Object.keys(changes).length) continue;
+        (await this.db.lock(`settings:${scopeKey}:${row}`));
+        const next = { ...(await this.getSettings(scopeKey, row)) };
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null || value === undefined) delete next[key];
+          else next[key] = value;
+        }
+        (await this.setSettings(scopeKey, row, next));
+      }
     });
   }
 
@@ -10720,7 +11651,11 @@ export class Store {
 
   async admitAgentUsage(input: { id: string; organizationId: string; projectId: string; taskId: string;
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
-    now?: number; retryOf?: string | string[] }): Promise<{ reused: boolean }> {
+    now?: number; retryOf?: string | string[];
+    /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
+    restartCause?: RestartCause;
+    /** With restartCause `failure`: what kind of failure ended the attempt before. */
+    restartFailure?: RestartFailure }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -10787,9 +11722,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause, restartFailure) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now));
+          input.fundingSource, 0, now, input.restartCause ?? null, input.restartCause === 'failure' ? input.restartFailure ?? null : null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
@@ -10843,7 +11778,7 @@ export class Store {
       WHERE fundingSource='managed' AND kind IN ('world.active','world.disk','agent.cost')${organizationId ? ' AND organizationId=?' : ''}
         AND startedAt<? AND ((endedAt>startedAt AND endedAt>?) OR (endedAt<=startedAt AND startedAt>=?))`)
       .all(...(organizationId ? [organizationId] : []), to, from, from)) as Array<Record<string, unknown>>;
-    const prices = await this.computePriceChangesByOrganization(organizationId);
+    const { pricing } = await this.creditPricingByOrganization(organizationId);
     const totals = new Map<string, { organizationId: string; provider: string; costMicros: number; chargedMicros: number; seconds: number }>();
     for (const row of rows) {
       const startedAt = Number(row.startedAt), endedAt = Number(row.endedAt), duration = endedAt - startedAt;
@@ -10851,9 +11786,10 @@ export class Store {
       const key = `${row.organizationId}\u0000${row.provider}`;
       const entry = totals.get(key) ?? { organizationId: String(row.organizationId), provider: String(row.provider), costMicros: 0, chargedMicros: 0, seconds: 0 };
       entry.costMicros += Number(row.costMicros) * share;
-      // What tavya charges for it: at the organization's price when it ran.
-      entry.chargedMicros += usageChargeMicros(prices.get(String(row.organizationId)) ?? [],
-        { costMicros: Number(row.costMicros), startedAt, endedAt }, from, to);
+      // What tavya charges for it: computers at the organization's price when
+      // they ran, everything else at cost from the cut-over.
+      entry.chargedMicros += usageChargeMicros(pricing(String(row.organizationId)),
+        { costMicros: Number(row.costMicros), startedAt, endedAt, kind: String(row.kind), provider: String(row.provider) }, from, to);
       if (row.kind === 'world.active') entry.seconds += Number(row.quantity) * share;
       totals.set(key, entry);
     }
@@ -10893,12 +11829,36 @@ export class Store {
    * released as actual usage arrives, and stops counting `COMPUTE_HOLD_SETTLE_MS`
    * after it ends whatever the provider reported. In provider cost micros. */
   async computeHeldCostMicros(organizationId: string, now = Date.now(), exceptId?: string): Promise<number> {
+    return Math.round((await this.heldHolds(organizationId, now, exceptId)).reduce((total, hold) => total + hold.costMicros, 0));
+  }
+
+  /** What the organization's holds reserve now at tavya's prices: a
+   * computer's at its compute multiplier, a lump sum (a generation, a
+   * dictated phrase, a paid tool call: holdSpend) at its provider's
+   * pass-through price, as each will be charged once booked. */
+  async computeHeldChargeMicros(organizationId: string, now = Date.now(), exceptId?: string, pricing?: CreditPricing): Promise<number> {
+    const holds = await this.heldHolds(organizationId, now, exceptId);
+    if (!holds.length) return 0;
+    const prices = pricing ?? await this.creditPricing(organizationId);
+    // Provider cost summed per price, then charged: a computer-only sum charges as it always did.
+    const byMultiplier = new Map<number, number>();
+    for (const hold of holds) {
+      const multiplier = creditMultiplierAt(prices, hold, now);
+      byMultiplier.set(multiplier, (byMultiplier.get(multiplier) ?? 0) + hold.costMicros);
+    }
+    return [...byMultiplier].reduce((total, [multiplier, cost]) => total + computeChargeMicros(Math.round(cost), multiplier), 0);
+  }
+
+  /** The holds still reserving, each with the provider cost it reserves and
+   * the kind of usage it stands in for. */
+  private async heldHolds(organizationId: string, now: number, exceptId?: string): Promise<Array<{ costMicros: number; kind: string; provider: string }>> {
     const holds = (await this.db.prepare(`SELECT * FROM compute_holds WHERE organizationId=?
       AND COALESCE(closedAt, endsAt)>?${exceptId ? ' AND id<>?' : ''}`)
       .all(organizationId, now - COMPUTE_HOLD_SETTLE_MS, ...(exceptId ? [exceptId] : []))) as Array<Record<string, unknown>>;
-    if (!holds.length) return 0;
+    if (!holds.length) return [];
     const booked = (await this.computeBookedUntil(organizationId, [...new Set(holds.map((hold) => String(hold.taskId ?? '')))]));
-    return Math.round(holds.reduce((total, hold) => total + heldCost(hold, booked.get(String(hold.taskId ?? '')), now), 0));
+    return holds.map((hold) => ({ costMicros: heldCost(hold, booked.get(String(hold.taskId ?? '')), now), provider: String(hold.provider),
+      kind: hold.amountMicros != null ? 'agent.cost' : 'world.active' }));
   }
 
   /** When the provider's booked managed usage of each task ends, per kind. */
@@ -10931,14 +11891,15 @@ export class Store {
       if (existing && existing.organizationId !== input.organizationId) throw new Error('compute hold belongs to another organization');
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const multiplier = computeMultiplierAt(pricing.changes, now);
       const startedAt = existing ? Number(existing.startedAt) : now;
       const row = { ...existing, ...input, startedAt, endsAt: now, closedAt: null };
       const booked = (await this.computeBookedUntil(input.organizationId, [input.taskId ?? ''])).get(input.taskId ?? '');
       // What this work has run since its last booked usage is owed whatever happens next.
       const owed = heldCost(row, booked, now);
-      const free = creditMicros - used - computeChargeMicros(held + owed, multiplier);
+      const free = creditMicros - used - held - computeChargeMicros(owed, multiplier);
       const perMs = computeChargeMicros(input.activeMicrosPerHour + input.diskMicrosPerHour, multiplier) / 3_600_000;
       const fits = perMs > 0 ? now + Math.max(0, free) / perMs : Infinity;
       const endsAt = Math.floor(Math.min(input.until, fits));
@@ -10966,9 +11927,10 @@ export class Store {
       (await this.db.lock(`usage:${input.organizationId}`));
       const month = monthWindow(now);
       const used = (await this.managedComputeCosts(month.from, month.to, input.organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
-      const held = (await this.computeHeldCostMicros(input.organizationId, now, input.id));
-      const multiplier = await this.computePriceMultiplier(input.organizationId, now);
-      if (creditMicros - used - computeChargeMicros(held + input.amountMicros, multiplier) < 0) return false;
+      const pricing = await this.creditPricing(input.organizationId);
+      const held = (await this.computeHeldChargeMicros(input.organizationId, now, input.id, pricing));
+      const charge = computeChargeMicros(input.amountMicros, creditMultiplierAt(pricing, { kind: 'agent.cost', provider: input.provider }, now));
+      if (creditMicros - used - held - charge < 0) return false;
       // A lump hold names no task for computeBookedUntil: a task's machine
       // usage must not release it; only closing it does.
       (await this.db.prepare(`INSERT INTO compute_holds (id, organizationId, taskId, worldId, provider, purpose,
@@ -11817,7 +12779,7 @@ export class Store {
     const nested = this.db.inTransaction();
     if (!nested) (await this.db.exec('BEGIN IMMEDIATE'));
     try {
-      if (this.db.dialect === 'postgres') (await this.db.exec('LOCK TABLE cards, payment_spend_requests IN SHARE ROW EXCLUSIVE MODE'));
+      if (this.db.dialect === 'postgres') (await this.db.exec('LOCK TABLE cards, payment_spend_requests, approval_budgets IN SHARE ROW EXCLUSIVE MODE'));
       const result = await fn();
       if (!nested) (await this.db.exec('COMMIT'));
       return result;
@@ -12086,9 +13048,9 @@ export class Store {
       json_extract(t.params, '$._authorization.principal') AS authorizer,
       json_extract(t.params, '$."agent:do".resumeFrom.taskId') AS forks FROM tasks t
       JOIN projects p ON p.id=t.projectId WHERE p.organizationId=?`).all(organizationId) as any[];
-    // A fork acting for an authorized agent spends from the authorized agent's budget: the authorized agent
+    // A fork acting for an Authorizer spends from the Authorizer's budget: the Authorizer
     // is its budget parent, so every fork of it shares one pool. Only a fork:
-    // a task whose authority the authorized agent approved (also `principal:
+    // a task whose authority the Authorizer approved (also `principal:
     // avatar:<id>`) is an ordinary task, with its own cards and budget.
     const parents = new Map<string, string | undefined>(rows.map(row => {
       const creator = row.createdBy ? JSON.parse(row.createdBy) : undefined;
@@ -12117,13 +13079,84 @@ export class Store {
 
     (await this.expirePaymentSpendRequests());
     const ids = family ? (await this.paymentBudgetFamily(taskId)).taskIds : [taskId];
+    const now = Date.now();
     const row = (await this.db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount FROM payment_spend_requests
       WHERE taskId IN (${ids.map(() => '?').join(',')}) AND (status IN ('authorizing','consumed','settled')
         OR (status='authorized' AND expiresAt>?))${currency ? ' AND LOWER(currency)=?' : ''}${participant ? " AND COALESCE(participant, 'do')=?" : ''}`)
-      .get(...ids, Date.now(), ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as any;
-    return Number(row?.amount ?? 0);
+      .get(...ids, now, ...(currency ? [currency] : []), ...(participant ? [participant] : []))) as { amount?: unknown } | undefined;
+    // What these tasks' agents approved for others beyond the others' budgets
+    // counts as their own spend (wiki features/approval-budgets): an agent's
+    // pool is its budget. An agent's own budget counts only its own payments.
+    const drawn = participant ? 0 : (await this.approvalDraws(ids.map((id) => `task:${id}`), { excludeTaskIds: ids, currency, now }));
+    return Number(row?.amount ?? 0) + drawn;
   
     });
+  }
+  /**
+   * What approvals drew on these approval pools and still hold: the part of
+   * each live request (reserved, authorized and unexpired, consumed, settled)
+   * beyond what its requester's own budget covered. A request cancelled,
+   * denied or expired drops out, and a lower charge shrinks it first, so a
+   * draw is refunded by the same predicate that releases spend.
+   */
+  async approvalDraws(pools: string[], opts: { organizationId?: string; excludeTaskIds?: string[]; currency?: string; now?: number } = {}): Promise<number> {
+    if (!pools.length) return 0;
+    const exclude = opts.excludeTaskIds ?? [];
+    const row = (await this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN amount > COALESCE(covered, 0) THEN amount - COALESCE(covered, 0) ELSE 0 END), 0) AS drawn
+      FROM payment_spend_requests WHERE approvalPool IN (${pools.map(() => '?').join(',')})
+        AND (status IN ('authorizing','consumed','settled') OR (status='authorized' AND expiresAt>?))
+        ${opts.organizationId ? ' AND organizationId=?' : ''}${opts.currency ? ' AND LOWER(currency)=?' : ''}
+        ${exclude.length ? ` AND taskId NOT IN (${exclude.map(() => '?').join(',')})` : ''}`)
+      .get(...pools, opts.now ?? Date.now(), ...(opts.organizationId ? [opts.organizationId] : []),
+        ...(opts.currency ? [opts.currency] : []), ...exclude)) as { drawn?: unknown } | undefined;
+    return Number(row?.drawn ?? 0);
+  }
+  /** Record whose approval budget an approval drew on (and what the requester's own budget covered). */
+  async setPaymentSpendRequestDraw(id: string, pool: string | null, covered: number | null): Promise<void> {
+    (await this.db.prepare('UPDATE payment_spend_requests SET approvalPool=?, covered=?, approvedAt=? WHERE id=?').run(pool, covered, pool ? Date.now() : null, id));
+  }
+  /** Requests that drew on a pool, newest first: the draws and refunds of its audit trail. */
+  async approvalDrawRequests(organizationId: string, pools: string[], limit = 100): Promise<Array<Record<string, unknown>>> {
+    if (!pools.length) return [];
+    return (await this.db.prepare(`SELECT id, taskId, amount, currency, covered, approvalPool, status, resolvedBy, createdAt, updatedAt, expiresAt, approvedAt
+      FROM payment_spend_requests WHERE organizationId=? AND approvalPool IN (${pools.map(() => '?').join(',')})
+      ORDER BY updatedAt DESC LIMIT ?`).all(organizationId, ...pools, limit)) as Array<Record<string, unknown>>;
+  }
+  async getApprovalBudget(organizationId: string, principal: string): Promise<ApprovalBudgetRow | undefined> {
+    const row = (await this.db.prepare('SELECT * FROM approval_budgets WHERE organizationId=? AND principal=?').get(organizationId, principal)) as Record<string, unknown> | undefined;
+    return row ? { organizationId: String(row.organizationId), principal: String(row.principal), currency: String(row.currency),
+      granted: row.granted === null || row.granted === undefined ? null : Number(row.granted), original: Number(row.original),
+      toppedUpAt: Number(row.toppedUpAt), ...(row.toppedUpBy ? { toppedUpBy: String(row.toppedUpBy) } : {}) } : undefined;
+  }
+  async listApprovalBudgets(organizationId: string): Promise<ApprovalBudgetRow[]> {
+    const rows = (await this.db.prepare('SELECT principal FROM approval_budgets WHERE organizationId=? ORDER BY principal').all(organizationId)) as Array<{ principal: string }>;
+    const out: ApprovalBudgetRow[] = [];
+    for (const row of rows) { const budget = await this.getApprovalBudget(organizationId, String(row.principal)); if (budget) out.push(budget); }
+    return out;
+  }
+  async putApprovalBudget(row: ApprovalBudgetRow): Promise<void> {
+    (await this.db.prepare(`INSERT INTO approval_budgets (organizationId, principal, currency, granted, original, toppedUpAt, toppedUpBy)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(organizationId, principal) DO UPDATE SET currency=excluded.currency,
+      granted=excluded.granted, original=excluded.original, toppedUpAt=excluded.toppedUpAt, toppedUpBy=excluded.toppedUpBy`)
+      .run(row.organizationId, row.principal, row.currency, row.granted, row.original, row.toppedUpAt, row.toppedUpBy ?? null));
+  }
+  async deleteApprovalBudget(organizationId: string, principal: string): Promise<void> {
+    (await this.db.prepare('DELETE FROM approval_budgets WHERE organizationId=? AND principal=?').run(organizationId, principal));
+  }
+  async appendApprovalLedger(entry: Omit<ApprovalLedgerEntry, 'id' | 'createdAt'> & { createdAt?: number }): Promise<ApprovalLedgerEntry> {
+    const full: ApprovalLedgerEntry = { ...entry, id: newId('apl'), createdAt: entry.createdAt ?? Date.now() };
+    (await this.db.prepare(`INSERT INTO approval_budget_ledger (id, organizationId, principal, kind, amount, currency, byPrincipal, counterpart, note, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(full.id, full.organizationId, full.principal, full.kind, full.amount, full.currency,
+      full.by ?? null, full.counterpart ?? null, full.note ?? null, full.createdAt));
+    return full;
+  }
+  async approvalLedger(organizationId: string, principal: string, limit = 100): Promise<ApprovalLedgerEntry[]> {
+    const rows = (await this.db.prepare(`SELECT * FROM approval_budget_ledger WHERE organizationId=? AND principal=?
+      ORDER BY createdAt DESC, id DESC LIMIT ?`).all(organizationId, principal, limit)) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), principal: String(row.principal),
+      kind: String(row.kind) as ApprovalLedgerEntry['kind'], amount: Number(row.amount), currency: String(row.currency),
+      ...(row.byPrincipal ? { by: String(row.byPrincipal) } : {}), ...(row.counterpart ? { counterpart: String(row.counterpart) } : {}),
+      ...(row.note ? { note: String(row.note) } : {}), createdAt: Number(row.createdAt) }));
   }
   async cardPaymentSpent(cardId: string, railOnly = false): Promise<number> {
     return this.db.transaction(async () => {
@@ -12805,8 +13838,10 @@ export class Store {
 
   /** A person's push devices are forgotten (web, phone, desktop): a device
    * signed out everywhere receives no more of their notifications. */
-  async deletePushSubscriptionsOf(userId: string): Promise<number> {
-    return Number((await this.db.prepare('DELETE FROM push_subscriptions WHERE userId=?').run(userId)).changes);
+  async deletePushSubscriptionsOf(userId: string, now = Date.now()): Promise<number> {
+    const rows = (await this.db.prepare('SELECT * FROM push_subscriptions WHERE userId=?').all(userId)) as PushSubscriptionRow[];
+    for (const row of rows) (await this.removePushDevice(row, 'signed out everywhere', now, `user:${userId}`));
+    return rows.length;
   }
 
   /** Every task whose params' JSON contains `text` (a task id, a key), for a
@@ -13543,7 +14578,7 @@ const RESERVED_ROUTE_SLUGS = new Set([
   // `for:me` is the signed-in person in every search (and /me is kept free)
   'me',
   // organization-level views — ORG_VIEWS (a project slug is the segment after the org)
-  'insights', 'dashboard', 'settings', 'inbox', 'wiki', 'files', 'profile',
+  'insights', 'dashboard', 'settings', 'inbox', 'memory', 'wiki', 'files', 'profile',
   // project-level tabs
   'tasks', 'queue', 'activity',
 ]);
@@ -13551,7 +14586,7 @@ const RESERVED_ROUTE_SLUGS = new Set([
 /** Top-level public pages (web/app.js boot: renderDocsPage, renderPricing,
  *  renderLegal*). Only an organization owns the first URL segment, so only an
  *  organization can be shadowed by them; a project at /<org>/docs is fine. */
-const RESERVED_ORGANIZATION_SLUGS = new Set(['docs', 'pricing', 'legal', 'compare', 'about', 'changelog', 'download']);
+const RESERVED_ORGANIZATION_SLUGS = new Set(['docs', 'pricing', 'legal', 'compare', 'use-cases', 'about', 'changelog', 'download']);
 
 /** Throw a user-facing error if `name` (or an explicit `slug`) resolves to a
  *  reserved routing word. Applied at the single creation choke points for
@@ -13599,6 +14634,15 @@ export function isManagedComputePool(pool: { id: string; organizationId: string;
   return pool.mode === 'managed' && pool.id === `${pool.organizationId}:tavya-${pool.provider}`;
 }
 
+/** How each monthly compute gift converts (migrateMonthlyComputeGifts):
+ * packs granted once at its next reset, where it differs from the monthly
+ * amount (0: none). Decided per organization by the owner, 2026-12-13 (task
+ * #1393; wiki features/managed-compute § Gifted packs): nisada-personal's
+ * 1000 a month becomes 30 once; org_personal keeps its own 30, once. */
+export const MONTHLY_COMPUTE_GIFT_CONVERSIONS: Readonly<Record<string, number>> = Object.freeze({
+  org_mttzkp0z5c0d94e74f: 30,
+});
+
 export interface ComputeTopUp {
   id: string; organizationId: string;
   /** charging: written, the provider not yet answered; uncertain: the answer
@@ -13607,8 +14651,9 @@ export interface ComputeTopUp {
   state: 'charging' | 'uncertain' | 'pending' | 'paid' | 'failed';
   creditMicros: number; amountCents: number; subscriptionId?: string; transactionId?: string; error?: string;
   requestedAt: number; settledAt?: number;
-  /** auto: bought by auto top-up; manual: credit packs an owner bought. */
-  kind: 'auto' | 'manual';
+  /** auto: bought by auto top-up; manual: credit packs an owner bought;
+   * gift: packs the operator gave (no charge; requestedBy gave them). */
+  kind: 'auto' | 'manual' | 'gift';
   packs: number;
   /** When its unused credit expires; none for credit bought before credit expired. */
   expiresAt?: number;
@@ -13622,6 +14667,11 @@ export interface ComputeTopUp {
   totalCents?: number;
   /** Credit it still held when it expired (recorded once that month closed). */
   expiredMicros?: number;
+  /** A gift's note from the operator. */
+  note?: string;
+  /** A gift taken back: from then on it covers nothing (who did it: revokedBy). */
+  revokedAt?: number;
+  revokedBy?: string;
 }
 
 function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
@@ -13631,10 +14681,11 @@ function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
     creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: optionalString(row.subscriptionId),
     transactionId: optionalString(row.transactionId), error: optionalString(row.error),
     requestedAt: Number(row.requestedAt), settledAt: optionalNumber(row.settledAt),
-    kind: row.kind === 'manual' ? 'manual' : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
+    kind: row.kind === 'manual' || row.kind === 'gift' ? row.kind : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
     expiresAt: optionalNumber(row.expiresAt), requestKey: optionalString(row.requestKey), requestedBy: optionalString(row.requestedBy),
     method: row.method === 'checkout' ? 'checkout' : 'saved', checkoutUrl: optionalString(row.checkoutUrl),
-    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros) };
+    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros),
+    note: optionalString(row.note), revokedAt: optionalNumber(row.revokedAt), revokedBy: optionalString(row.revokedBy) };
 }
 
 /** How long after its end a compute hold still counts when the provider has
@@ -13664,6 +14715,9 @@ function heldCost(hold: Record<string, unknown>, booked: { active: number; disk:
   const span = (bookedUntil = 0) => Math.max(0, end - Math.max(start, bookedUntil)) / 3_600_000;
   return Number(hold.activeMicrosPerHour) * span(booked?.active) + Number(hold.diskMicrosPerHour) * span(booked?.disk);
 }
+
+/** kv: when pass-through spend began to be charged at cost (Store.passThroughSince). */
+const PASS_THROUGH_SINCE_KEY = 'pricing:pass-through-since';
 
 function monthWindow(now: number): { from: number; to: number } {
   const date = new Date(now);
@@ -13741,7 +14795,8 @@ function requiredTargets(policy: ConfirmationPolicy): number {
 function rowToOrganization(r: any): Organization {
   return { id: r.id, name: r.name, slug: r.slug, kind: r.kind, nameVisibility: r.nameVisibility === 'public' ? 'public' : 'members',
     plan: isHostedPlanId(r.plan) ? r.plan : 'free', storagePacks: Number(r.storagePacks ?? 0) || 0,
-    computePacks: Number(r.computePacks ?? 0) || 0, ...(r.seatLimit == null ? {} : { seatLimit: Number(r.seatLimit) }), createdAt: r.createdAt };
+    computePacks: Number(r.computePacks ?? 0) || 0, ...(r.seatLimit == null ? {} : { seatLimit: Number(r.seatLimit) }),
+    ...(Number(r.publicProjects) ? { publicProjects: true as const } : {}), ...(Number(r.publicWiki) ? { publicWiki: true as const } : {}), createdAt: r.createdAt };
 }
 
 function rowToTeam(r: any): Team {
@@ -13791,7 +14846,12 @@ function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
 }
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
-type TodoDbRow = Record<keyof TodoRow, string | number | null>;
+type TodoDbRow = Record<Exclude<keyof TodoRow, 'attachments'>, string | number | null> & { attachments?: string | null };
+/** An item's attachments as stored (JSON), when it has any. */
+function todoAttachments(raw: unknown): { attachments?: TodoRow['attachments'] } {
+  if (typeof raw !== 'string' || !raw) return {};
+  try { const list = JSON.parse(raw); return Array.isArray(list) && list.length ? { attachments: list } : {}; } catch { return {}; }
+}
 function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow {
   const section = (['you', 'answers', 'info', 'work'] as const).find((name) => name === row.section) ?? (row.owner === 'you' ? 'you' : 'work');
   const status = (['todo', 'working', 'blocked', 'done', 'dropped'] as const).find((name) => name === row.status);
@@ -13799,7 +14859,7 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
     ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
-    ...(row.task ? { task: String(row.task) } : {}),
+    ...(row.task ? { task: String(row.task) } : {}), ...todoAttachments(row.attachments),
     changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
     ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
@@ -13892,7 +14952,8 @@ function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unk
 
 function rowToProject(r: any): Project {
   return { id: r.id, organizationId: r.organizationId ?? 'org_personal', name: r.name, createdAt: r.createdAt, config: JSON.parse(r.config), order: r.ord ?? 0,
-    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}) };
+    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}),
+    ...(Number(r.publicReadOnly) ? { publicReadOnly: true as const } : {}), ...(Number(r.publicData) ? { publicData: true as const } : {}) };
 }
 
 /** The organization's wiki repository, in the key-value store. */

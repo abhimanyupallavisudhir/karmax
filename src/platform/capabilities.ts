@@ -27,8 +27,9 @@ export const CAPABILITIES = [
   'project:resource:shared-write', 'project:files:share',
   'organization:read', 'organization:create', 'organization:edit', 'organization:delete', 'organization:wiki:write',
   'organization:member:read', 'organization:member:write',
-  'team:read', 'team:write', 'repository:read', 'repository:write',
+  'team:read', 'team:write', 'repository:read', 'repository:create', 'repository:write',
   'github:actions:read', 'github:actions:write',
+  'github:issues:write', 'github:pulls:write', 'github:releases:write', 'github:settings:write', 'github:admin',
   'inbox:read', 'inbox:write',
   'queue:read', 'queue:write', 'workflow:read', 'workflow:install', 'workflow:edit',
   'profile:read', 'profile:write', 'skill:write',
@@ -45,7 +46,7 @@ export type KnownCapability = (typeof CAPABILITIES)[number];
 
 /** The refusal the gateway and the API both give without `organization:wiki:write`. */
 export const ORGANIZATION_WIKI_WRITE_DENIED =
-  'Editing the organization wiki needs Project maintainer or higher, granted for the whole organization (organization:wiki:write).';
+  'Editing the organization\'s Memory needs Project maintainer or higher, granted for the whole organization (organization:wiki:write).';
 
 /** Ordinary developer operations shared by every role that works in a task
  * world. Workflow-internal decisions are added by concrete role declarations. */
@@ -59,7 +60,9 @@ export const DEVELOPER_WORKSPACE_CAPABILITIES: Capability[] = [
   'diagnostic:read', 'process:read',
   'queue:read', 'workflow:read', 'profile:read',
   'organization:read', 'organization:member:read', 'team:read', 'repository:read',
-  'github:actions:read',
+  // A private repository of its own, without asking (wiki features/github-tool § Creating a repository).
+  'repository:create',
+  'github:actions:read', 'github:issues:write', 'github:pulls:write', 'github:releases:write',
   'credential:read', 'connection:use', 'vault:store', 'skill:write', 'use-card:*', 'inbox:*',
 ];
 
@@ -79,7 +82,7 @@ export const OWN_TASK_CAPABILITIES = new Set<Capability>([
  * spellings keep grants that predate namespaced capabilities delegable. */
 export const CHILD_TASK_CEILING: Capability[] = [
   ...CAPABILITIES.filter((cap) => !cap.startsWith('merge-into:')),
-  'use-credential:*',
+  'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill',
 ];
 
@@ -94,13 +97,27 @@ export const CHILD_TASK_CEILING: Capability[] = [
  */
 export const IRREVERSIBLE_CAPABILITIES: Capability[] = [
   'task:delete', 'project:delete', 'organization:delete', 'organization:member:write', 'team:write',
-  'authorization:write', 'user:write', 'credential:reveal', 'payment:write', 'use-card:*',
+  'authorization:write', 'user:write', 'credential:reveal', 'payment:write', 'use-card:*', 'github:admin',
 ];
 
 /** Every grantable capability and family, legacy spellings included: what a
  * grant attenuated by a ceiling built from it can keep. */
-const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*',
+const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'];
+
+/**
+ * Everything but vault read (`*` without `credential:reveal`), as patterns:
+ * every family of a grantable capability (`credential:*` never covers
+ * `credential:reveal`, see capMatches) and each one that has none. What the
+ * installation's God holds in an organization it is not a member of (OB-1,
+ * wiki planned/operator-blind-secrets); unlike `withoutCapabilities`, it keeps
+ * whole families, so levels granted from it are not attenuated.
+ */
+export function withoutVaultRead(caps: Capability[]): Capability[] {
+  return [...new Set(caps.flatMap((cap) => cap === '*'
+    ? GRANTABLE.map((known) => known.includes(':') ? `${known.split(':')[0]}:*` : known)
+    : capMatches(cap, 'credential:reveal') ? [] : [cap]))];
+}
 
 /** `grant` without `held` (exact capabilities or families). Wildcards in the
  * grant expand to the concrete capabilities they cover, so `*` or `task:*`
@@ -163,15 +180,21 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['organization:create', 'Create organizations', 'Create a new tenant boundary.'],
       ['organization:edit', 'Edit organizations', 'Change organization settings.'],
       ['organization:delete', 'Delete organizations', 'Permanently delete an organization and everything in it. Takes effect only through an organization-wide grant.'],
-      ['organization:wiki:write', 'Edit organization wiki', 'Create, change, and delete organization wiki pages, which every task in the organization sees. Takes effect only through an organization-wide grant.'],
+      ['organization:wiki:write', 'Edit organization Memory', 'Create, change, and delete pages of the organization’s Memory, which every task in the organization sees. Takes effect only through an organization-wide grant.'],
       ['organization:member:read', 'View members', 'View organization membership, invitations, and teams.'],
       ['organization:member:write', 'Manage members', 'Invite, remove, and change organization members.'],
       ['team:read', 'View teams', 'View organization and project teams.'],
       ['team:write', 'Manage teams', 'Create teams and change their membership.'],
       ['repository:read', 'View repositories', 'View repositories imported into an organization.'],
-      ['repository:write', 'Manage repositories', 'Connect GitHub installations and attach repositories to projects.'],
+      ['repository:create', 'Create private repositories', 'Create a private GitHub repository in a connected account; a task may then push anything to it. Up to 5 a day per task. Nothing on other repositories; making one public needs github:admin.'],
+      ['repository:write', 'Manage repositories', 'Connect GitHub installations, attach repositories to projects, and create repositories (without a daily limit).'],
       ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to projects this grant covers.'],
       ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to projects this grant covers.'],
+      ['github:issues:write', 'Write GitHub issues', 'Open, comment on, label and close issues of GitHub repositories the task can read (the github tool).'],
+      ['github:pulls:write', 'Write GitHub pull requests', 'Open, update, comment on and review pull requests of GitHub repositories the task can read; merging follows the repository\'s branch rules.'],
+      ['github:releases:write', 'Publish GitHub releases', 'Create, edit and delete releases and upload their assets on GitHub repositories the task can read.'],
+      ['github:settings:write', 'Change GitHub repository settings', 'Change a GitHub repository\'s description, homepage, topics and features.'],
+      ['github:admin', 'Administer GitHub repositories', 'Make a repository public, rename, archive, transfer or delete it, and add or remove collaborators. Always asked for, even on a task\'s own repositories.'],
       ['inbox:read', 'View inbox', 'Read the signed-in user’s inbox.'],
       ['inbox:write', 'Manage inbox', 'Mark inbox items and set delivery preferences.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
@@ -214,7 +237,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['workflow:edit', 'Propose workflow changes', 'Manage version pins; on self-hosted servers, propose external workflow code changes.'],
       ['profile:read', 'View agent profiles', 'Read provider, model, account, and role-profile configuration.'],
       ['profile:write', 'Edit agent profiles', 'Change agent runtime profiles; task authorization controls permissions.'],
-      ['skill:write', 'Save skills', 'Persist reusable agent knowledge and resolution skills.'],
+      ['skill:write', 'Save skills and facts', 'Write the project’s Memory: reusable skills and facts agents learn.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
   },
   {
@@ -273,6 +296,8 @@ export function capabilityPhrase(raw: Capability): string {
   const label = CAPABILITY_LABELS.get(capability);
   if (label) return label[0]!.toLowerCase() + label.slice(1);
   if (capability.startsWith('merge-into:') && capability.length > 'merge-into:'.length) return `merge into ${capability.slice('merge-into:'.length)}`;
+  if (/^repository:read:[^:]+\/[^:]+$/.test(capability)) return `read the GitHub repository ${capability.slice('repository:read:'.length)}`;
+  if (/^repository:write:[^:]+\/[^:]+$/.test(capability)) return `push to the GitHub repository ${capability.slice('repository:write:'.length)}`;
   if (capability.startsWith('use-credential:item:')) return 'use a credential from the vault';
   if (capability.startsWith('use-credential:') && capability.length > 'use-credential:'.length) return `use the ${capability.slice('use-credential:'.length)} credential`;
   if (capability.startsWith('use-card:') && capability !== 'use-card:*') return 'use a payment card';
@@ -290,6 +315,9 @@ export function capMatches(pattern: Capability, cap: Capability): boolean {
   cap = normalizeCapability(cap);
   if (pattern === '*') return true;
   if (pattern === cap) return true;
+  // Managing repositories always included creating them: `repository:create`
+  // is its narrow part, so no grant of `repository:write` loses it.
+  if (pattern === 'repository:write' && cap === 'repository:create') return true;
   // Vault read access is newer than `credential:*`, which Administrators,
   // their tasks and customized profiles have long held. Only an explicit grant
   // (or `*`) confers it, so no stored authorization gains it silently.
@@ -359,10 +387,15 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   publish_task_branch: 'task:git:publish', import_task_branch: 'task:git:import', refresh_upstream: 'task:git:import',
   propose_project_resource: 'task:review:write', adopt_project_resource: 'task:review:execute',
   discard_project_resource: 'task:review:execute',
+  // Environment changes (wiki features/project-environment): an agent proposes; Review's Confirm or someone who may change the project's settings applies.
+  propose_environment_change: 'task:review:write', exclude_environment_change: 'task:review:execute',
+  decide_environment_change: 'project:settings:write',
   list_events: 'task:event:read', attention_report: 'organization:read', metrics_report: 'organization:read', add_follow_up_trigger: 'task:edit', remove_follow_up_trigger: 'task:edit', update_todo: 'task:conversation:message', update_status: 'task:conversation:message', diagnostics: 'diagnostic:read', list_processes: 'process:read', kill_process: 'process:kill',
   list_github_actions_workflows: 'github:actions:read',
   list_github_actions_runs: 'github:actions:read', inspect_github_actions_run: 'github:actions:read',
   manage_github_actions_run: 'github:actions:write', dispatch_github_actions_workflow: 'github:actions:write',
+  // Decided per repository and route by the tool itself (src/platform/github-rest.ts).
+  github: 'project:read',
   execute_review_action: 'task:review:execute', stop_review_action: 'task:review:execute',
   list_credentials: 'credential:read', manage_credentials: 'credential:write',
   get_credential: 'credential:read', fill_credential: 'credential:read',

@@ -1,6 +1,7 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
 import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, JUDGE_TITLE, judgeAvatarPrompt } from './judge.js';
+import { ceoTitle, coordinatorRolePrompt, DEFAULT_COORDINATOR_WAKE_HOURS } from './coordinator.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -43,14 +44,15 @@ export const AGENT_REVIEW = { layers: [{ kind: 'agent', maxRevisions: 3 }] } as 
 
 export const REPAIR_TEMPLATE_ID = 'repair-github-workflow';
 
+/** Each repair's title, from its event (an event trigger's `title`). */
+export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
+
 export const RECOVERY_TRIGGER: EventTrigger = {
-  kind: 'event', type: 'github.workflow.failed', recurring: true,
+  kind: 'event', type: 'github.workflow.failed', recurring: true, title: RECOVERY_TITLE,
   // A workflow that is still red while its repair is open is that repair's
   // business (#554/#555): it hears about it instead of a second repair starting.
   concurrency: { key: '{{repository}}/{{workflow}}', mode: 'tell' },
 };
-
-export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
 
 export const RECOVERY_PROMPT = [
   'A post-merge GitHub workflow on the default branch failed, or GitHub never created its run. The event below names the repository, workflow, exact revision (`headSha`) and run (`url`).',
@@ -62,15 +64,15 @@ export const RECOVERY_PROMPT = [
 export const PROJECT_WIKI_TEMPLATE_ID = 'project-wiki';
 
 const projectWikiPrompt = (hosted: boolean) => [
-  `## Maintain this project's wiki for agents`,
-  `If ${BRAND}'s project wiki has no pages yet, set it up:`,
-  `1) Migrate AGENTS.md, CLAUDE.md or any other similar agent context files to ${BRAND}'s project wiki.`,
-  '2) If no such files exist, or if they are out of date, compile wiki pages containing everything essential for a new developer/agent to get up and running: memories for facts worth knowing, skills for procedures worth repeating.',
+  `## Maintain this project's Memory for agents`,
+  `If the project's Memory in ${BRAND} has no pages yet, set it up:`,
+  `1) Migrate AGENTS.md, CLAUDE.md or any other similar agent context files to the project's Memory.`,
+  '2) If no such files exist, or if they are out of date, compile Memory pages containing everything essential for a new developer/agent to get up and running: facts worth knowing, skills for procedures worth repeating.',
   ...(hosted ? [] : ['3) For brownfield repos, scan for hardcoded resources (e.g. ports) that would collide between worktrees and fix them.']),
   '',
-  'Otherwise keep it current: read what changed in the repositories since the wiki was last updated (`git log` of each, against the wiki\'s), then fix or delete what is now wrong (paths, commands, names, issues since fixed), add what a newcomer would now need, and merge duplicates. If nothing changed that the wiki should know, change nothing.',
+  'Otherwise keep it current: read what changed in the repositories since Memory was last updated (`git log` of each, against Memory\'s), then fix or delete what is now wrong (paths, commands, names, issues since fixed), add what a newcomer would now need, and merge duplicates. If nothing changed that Memory should know, change nothing.',
   '',
-  'Put the "default" label on wiki pages that must appear in the context of every new agent, and only on those.',
+  'Put the "default" label on Memory pages that must appear in the context of every new agent, and only on those.',
   'Report what you changed.',
 ].join('\n');
 
@@ -83,7 +85,7 @@ const UPDATE_DEPENDENCIES_PROMPT = [
   '2) Find everything each repository depends on: package manifests and lockfiles (npm, pnpm, Yarn, pip, uv, Poetry, Cargo, Go modules, Bundler, Composer, Maven, Gradle, …), language and tool versions (`.nvmrc`, `.tool-versions`, `engines`), container base images and GitHub Actions.',
   '3) Security first: run each ecosystem\'s audit (`npm audit`, `pip-audit`, `cargo audit`, `govulncheck`, …) and take the fixed version of every advisory.',
   '4) Take every patch and minor release, refreshing the lockfiles. Take a major release only after reading its release notes and migration guide and adapting the code to it; one that needs more than a modest change stays out.',
-  '5) Leave alone what is pinned on purpose: a pin whose comment gives its reason, or anything the project wiki or another task of this project says is upgraded elsewhere.',
+  '5) Leave alone what is pinned on purpose: a pin whose comment gives its reason, or anything the project’s Memory or another task of this project says is upgraded elsewhere.',
   '6) Verify as CI would: a clean install, the build, typecheck, lint and the whole test suite. Revert an update you cannot make pass.',
   '7) If nothing is out of date, change nothing. Otherwise the pull request lists each update (from → to, majors marked), the advisories fixed, and what stayed out and why.',
 ].join('\n');
@@ -110,8 +112,11 @@ export const FIX_ERRORS_TEMPLATE_ID = 'fix-errors';
  * carry it on if the error comes back after its fix is out. At most three
  * work at once, the most-seen error first.
  */
+/** Each fixer's title, from its error (an event trigger's `title`). */
+export const FIX_ERRORS_TITLE = 'Fix: {{summary ?? "an error"}}';
+
 export const FIX_ERRORS_TRIGGER: EventTrigger = {
-  kind: 'event', type: 'app.error', recurring: true,
+  kind: 'event', type: 'app.error', recurring: true, title: FIX_ERRORS_TITLE,
   concurrency: { key: '{{$key}}', mode: 'continue', after: { type: 'app.deployed' } },
   settleMinutes: 5, maxRunning: 3, maxPerHour: 12,
   gate: { prompt: [
@@ -120,8 +125,6 @@ export const FIX_ERRORS_TRIGGER: EventTrigger = {
     'Merge one whose cause is plainly the same as that of a task already listed.',
   ].join('\n') },
 };
-
-export const FIX_ERRORS_TITLE = 'Fix: {{summary ?? "an error"}}';
 
 /** What every error fixer is told about being the one task for its error. */
 export const FIX_ERRORS_KEY_RULES = [
@@ -142,13 +145,27 @@ const FIX_ERRORS_PROMPT = [
   FIX_ERRORS_KEY_RULES,
 ].join('\n');
 
+/** The project's CEO (src/platform/ceo.ts `startCeo`): one per project,
+ * started the moment it is installed, recorded as the project's CEO. */
+export const CEO_TEMPLATE_ID = 'ceo';
+
 export const STORE_TASKS: readonly StoreTask[] = [
   {
+    // Its authority is fixed, as an autonomous project's: whoever installs it
+    // grants it, and someone who cannot has it sent for approval. In the CEO
+    // project it is the organization's CEO, which is always there.
+    id: CEO_TEMPLATE_ID,
+    name: 'CEO',
+    summary: 'A permanent agent that runs this project for you: it plans the work, starts and follows up tasks, and remembers what you tell it.',
+    task: { title: ceoTitle('project'), prompt: coordinatorRolePrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      params: { coordinator: { wakeHours: DEFAULT_COORDINATOR_WAKE_HOURS } } },
+  },
+  {
     id: PROJECT_WIKI_TEMPLATE_ID,
-    name: 'Maintain the project wiki',
-    summary: 'An agent writes what every later agent should know into the project’s wiki now, then keeps it up to date every week.',
+    name: 'Maintain the project’s Memory',
+    summary: 'An agent writes what every later agent should know into the project’s Memory now, then keeps it up to date every week.',
     runOnInstall: true,
-    task: { title: 'Maintain the project wiki', workflow: 'software-dev',
+    task: { title: 'Maintain the project’s Memory', workflow: 'software-dev',
       prompt: projectWikiPrompt(false), hostedPrompt: projectWikiPrompt(true),
       params: { repeatable: true, confirm: AUTO_CONFIRM, triggers: [{ kind: 'schedule', cron: '0 6 * * 1', recurring: true }] } },
   },
@@ -156,20 +173,21 @@ export const STORE_TASKS: readonly StoreTask[] = [
     id: REPAIR_TEMPLATE_ID,
     name: 'Repair failed deploys',
     summary: 'When a GitHub workflow fails on the default branch after a merge, an agent finds out why and fixes it.',
-    task: { title: RECOVERY_TITLE, prompt: RECOVERY_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [RECOVERY_TRIGGER] } },
+    task: { title: 'Repair failed deploys', prompt: RECOVERY_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [RECOVERY_TRIGGER] } },
   },
   {
     id: 'build-planned-issues',
     name: 'Build planned issues',
     summary: 'Label a GitHub issue “planned” and an agent builds it. Comments on the issue reach the agent while it works.',
     task: {
-      title: '#{{issue.number}} {{issue.title}}',
+      title: 'Build planned issues',
       prompt: [
         'Build what the GitHub issue below asks for, through the normal reviewed pull-request workflow.',
         'Read the whole issue and its comments first (`gh issue view <url> --comments`). If it is too unclear to build, ask on the issue and wait for the answer: comments on it reach you as messages.',
         'Reference the issue in the pull request (`Closes #<number>`).',
       ].join('\n'),
-      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' }, recurring: true }] },
+      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' }, recurring: true,
+        title: '#{{issue.number}} {{issue.title}}' }] },
     },
   },
   {
@@ -209,27 +227,27 @@ export const STORE_TASKS: readonly StoreTask[] = [
     name: 'Fix reported errors',
     needs: ['repository'],
     summary: 'Report your software’s errors as `app.error` events keyed by error: each error gets one task that fixes its cause, repeats are counted on it, and it carries on if the error comes back.',
-    task: { title: FIX_ERRORS_TITLE, prompt: FIX_ERRORS_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [FIX_ERRORS_TRIGGER] } },
+    task: { title: 'Fix reported errors', prompt: FIX_ERRORS_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [FIX_ERRORS_TRIGGER] } },
   },
   {
     id: 'chat-requests',
     name: 'Chat requests',
     summary: 'Each message to the project’s chat bot becomes a task. Replies in its thread reach the same task.',
     task: {
-      title: '{{text}}',
+      title: 'Chat requests',
       prompt: 'Do what this chat message asks. Your final message is posted back to the chat.',
-      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true }] },
+      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true, title: '{{text}}' }] },
     },
   },
   {
-    // The project's authorized agent (src/domain/judge.ts): saved, never run, it decides
+    // The project's Authorizer (src/domain/judge.ts): saved, never run, it decides
     // for the project. In the organization's CEO project it is the
     // organization's: Super-administrator, organization scope (the API picks
     // the level from the project; installing with `scope: 'organization'` puts
     // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
     name: JUDGE_TITLE,
-    summary: 'An authorized agent with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
+    summary: 'An Authorizer with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
     task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },
@@ -240,13 +258,13 @@ export function storeTaskRepeatable(template: Pick<StoreTask, 'task'>): boolean 
   return template.task.params.repeatable === true;
 }
 
-/** Whether choosing it saves an authorized agent (never run) rather than a task that runs. */
+/** Whether choosing it saves an Authorizer (never run) rather than a task that runs. */
 export function storeTaskIsAvatar(template: Pick<StoreTask, 'task'>): boolean {
   return !!template.task.params.avatar;
 }
 
 /** Whether a task is one the project took from store task `template`: a
- *  repeatable one's armed series, an ordinary one's runs, an authorized agent (saved
+ *  repeatable one's armed series, an ordinary one's runs, an Authorizer (saved
  *  without running, so a draft). Another draft is not taken yet, and a series'
  *  runs belong to their series. */
 export function takenFromStore(task: { params?: Record<string, unknown> }, template: Pick<StoreTask, 'id' | 'task'>): boolean {

@@ -7,7 +7,9 @@
  * gateway share it.
  */
 
-export const TASK_FILES_TASK = 'The task: its number in your project ("5" or "#5") or its id (another project\'s task by id).';
+/** How every tool names a task (src/platform/task-ref.ts reads it). */
+export const TASK_REF = 'The task: its id, its number in your project ("5" or "#5"), or another project\'s as "<project>#5" (its name as links spell it).';
+export const TASK_FILES_TASK = TASK_REF;
 export const TASK_FILES_ATTEMPT = 'Which of its attempts (1, 2, …); default its principal attempt.';
 export const TASK_FILES_PATH = 'A path relative to the task\'s world root, as its Files view shows it (e.g. "proofs/Main.lean", or "<repo>/src" in a world with several repositories).';
 
@@ -16,7 +18,10 @@ export const READ_TASK_FILE = 'Read a file of another task\'s world, from its la
 export const LIST_TASK_FILES = 'List a folder of another task\'s world (its root by default), from its latest state without waking it; says which state it read.';
 export const SEARCH_TASK_FILES = 'Search another task\'s files with a case-insensitive regular expression (path:line matches), from its latest state without waking it. Data folders are not searched.';
 
-export const IMPORT_TASK_BRANCH = 'Copy another task\'s branch into a local ref of your world (refs/tavya/tasks/<id>/<repo>) to inspect, build, test, cherry-pick or merge: from its running world, else its published or last-saved branch, without its agent; otherwise its agent is asked to publish and you are told when it has (then import again). The answer says which. A sub-task\'s project data comes into your world before you confirm it with platform_request(POST, "/api/tasks/<its id>/deliver-data").';
+/** A Status work item's task, and the task a blocked one waits on (update_status). */
+export const STATUS_ITEM_TASK = 'work: the task doing it (#12, another project\'s <project>#12, or its id); its end closes the item.';
+export const STATUS_WAITS_ON = 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task (#12, <project>#12) it waits on.';
+export const IMPORT_TASK_BRANCH = 'Copy another task\'s branch into a local ref of your world (refs/tavya/tasks/<id>/<repo>) to inspect, build, test, cherry-pick or merge; a repository your world has no checkout of (another project\'s) goes into a copy at .karmax-injection/imports/<repo>, which is never saved or proposed. It comes from its running world, else its published or last-saved branch, without its agent; otherwise its agent is asked to publish and you are told when it has (then import again). The answer says which. A sub-task\'s project data comes into your world before you confirm it with platform_request(POST, "/api/tasks/<its id>/deliver-data").';
 
 /** What one call returns at most. */
 export const TASK_FILE_LIMITS = {

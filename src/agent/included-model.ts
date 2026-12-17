@@ -2,9 +2,9 @@
  * tavya's included model (wiki features/included-model): an OpenCode model
  * tavya pays for, so a new organization can run tasks before it connects a
  * login or key of its own. What it uses is charged to the same credit as
- * tavya's computers (the plan's, packs, top-ups and the free trial), at
- * COMPUTE_PRICE_MULTIPLIER (or the organization's own markup) × what the
- * model's provider charged.
+ * tavya's computers (the plan's, packs, top-ups and the free trial), at cost:
+ * what OpenRouter charged × passThroughMultiplier('openrouter') (its purchase
+ * fee and Paddle's), or the organization's own compute multiplier when lower.
  *
  * It runs on OpenRouter. The operator saves an OpenRouter management key; each
  * organization gets its own OpenRouter key from it, whose spending limit
@@ -17,12 +17,13 @@
  */
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
-import { COMPUTE_PRICE_MULTIPLIER, computeChargeMicros } from '../domain/entitlements.js';
+import { computeChargeMicros, creditMultiplierAt } from '../domain/entitlements.js';
 import type { AgentProfile } from '../domain/types.js';
 import { EFFORTS, type Effort } from './effort.js';
 import type { Store } from '../store/db.js';
 import { ComputeCreditExhausted, computeCredit, modelRequestUnaffordable, outOfCompute } from '../world/managed-compute.js';
 import { type ModelPrice, openRouterApiBase, openRouterPrices, resetModelPrices } from './model-prices.js';
+import { openCodeKeyModel } from './models.js';
 
 export { openRouterApiBase };
 
@@ -72,6 +73,8 @@ export interface IncludedModelSettings {
 export interface IncludedModelView extends IncludedModelSettings {
   /** The OpenCode model the task form and Task defaults use. */
   agentModel: string;
+  /** Its name, as text that refers to it says it (includedModelName). */
+  name: string;
   keyConfigured: boolean;
   /** Organizations with a key of their own, and what they used this month at
    * the provider's price (`costMicros`) and at tavya's (`chargedMicros`). */
@@ -84,6 +87,26 @@ interface KeyRecord { hash: string; limitUsd?: number }
 
 /** `openrouter/<model>`: the model as an OpenCode agent names it. */
 export const includedAgentModel = (settings: Pick<IncludedModelSettings, 'model'>) => `openrouter/${settings.model}`;
+
+/** The included model as people read it, wherever text refers to it ("costs
+ * 25× DeepSeek V4.1 Flash"): the name the model picker gives it (the catalog's,
+ * models.dev, as #1423's labels), else its id without the vendor path. Never
+ * the words "the included model": where none is offered there is no name, and
+ * text that needs one is not shown (wiki features/included-model § Its name).
+ * Waits on the catalog at most `timeoutMs` (a page or a notice that names the
+ * model does not wait on models.dev; a later call finds it read). */
+export async function includedModelName(settings: Pick<IncludedModelSettings, 'model'>,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {}): Promise<string> {
+  const listed = await openCodeKeyModel(includedAgentModel(settings), { timeoutMs: 3_000, ...options }).catch(() => undefined);
+  return listed?.displayName || settings.model.slice(settings.model.lastIndexOf('/') + 1);
+}
+
+/** The included model's name where this installation offers one, else undefined. */
+export async function offeredIncludedModelName(store: Store, broker?: CredentialBroker,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {}): Promise<string | undefined> {
+  const settings = await includedModel(store, broker).catch(() => undefined);
+  return settings ? includedModelName(settings, options) : undefined;
+}
 
 async function readSettings(store: Store): Promise<IncludedModelSettings | undefined> {
   try {
@@ -193,7 +216,7 @@ export async function includedModelView(store: Store, broker: CredentialBroker, 
   if (!settings) return null;
   const rows = (await store.managedComputeCosts(month.from, month.to)).filter((row) => row.provider === 'openrouter');
   const costMicros = rows.reduce((total, row) => total + row.costMicros, 0);
-  return { ...settings, agentModel: includedAgentModel(settings), keyConfigured: await broker.hasHandle(MANAGEMENT_HANDLE),
+  return { ...settings, agentModel: includedAgentModel(settings), name: await includedModelName(settings), keyConfigured: await broker.hasHandle(MANAGEMENT_HANDLE),
     organizations: rows.length, costMicros, chargedMicros: rows.reduce((total, row) => total + row.chargedMicros, 0) };
 }
 
@@ -201,10 +224,15 @@ async function record(store: Store, organizationId: string): Promise<KeyRecord |
   try { return JSON.parse((await store.kvGet(keyRecord(organizationId))) ?? 'null') ?? undefined; } catch { return undefined; }
 }
 
+/** The multiplier OpenRouter spend on the organization's credit is charged at now. */
+export async function openRouterMultiplier(store: Store, organizationId: string, now = Date.now()): Promise<number> {
+  return creditMultiplierAt(await store.creditPricing(organizationId), { kind: 'agent.cost', provider: 'openrouter' }, now);
+}
+
 /** The most the organization's key may have spent, in USD at OpenRouter's
  * prices: what it spent so far plus what its credit has left (at tavya's
  * prices, `multiplier` × OpenRouter's). */
-function limitFor(usageUsd: number, availableMicros: number, multiplier = COMPUTE_PRICE_MULTIPLIER): number {
+export function limitFor(usageUsd: number, availableMicros: number, multiplier: number): number {
   return Math.floor((usageUsd + Math.max(0, availableMicros) / multiplier / 1e6) * 10_000) / 10_000;
 }
 
@@ -232,7 +260,7 @@ export async function includedModelKey(store: Store, broker: CredentialBroker, o
   if (short && credit.availableMicros != null && credit.availableMicros < short.neededMicros)
     throw await modelRequestUnaffordable(store, organizationId, short.neededMicros, now);
   if (short) await store.kvDelete(shortRecord(organizationId));
-  const multiplier = await store.computePriceMultiplier(organizationId, now);
+  const multiplier = await openRouterMultiplier(store, organizationId, now);
   const available = await keyRoom(store, organizationId, credit.availableMicros, multiplier, now) ?? Number.MAX_SAFE_INTEGER;
   let existing = await record(store, organizationId);
   if (existing && !(await broker.hasHandle(keyHandle(organizationId)))) existing = undefined;
@@ -269,8 +297,17 @@ async function bookUsage(store: Store, organizationId: string, usageUsd: number,
 }
 
 /** Read what the organization's key has spent and book what is new, to
- * `task` when a turn on it just ended; with no credit left, close the key's
- * limit at what it has spent. Returns the micros booked. */
+ * `task` when a turn on it just ended; then lower the key's limit to what the
+ * credit has left whenever that fell (closing it at what it has spent once
+ * none is left). Returns the micros booked.
+ *
+ * Why lower and not only close (task #1484, from #1488's production replay):
+ * OpenRouter holds a key to its limit (over 11 closed keys, past it by at most
+ * $0.0001), and no booking ever left the credit below zero — but a limit set
+ * at a turn's start stayed while the credit fell for other reasons (computers
+ * on the same credit; credit taken back, as org-J's seven monthly packs were
+ * after they were spent: all of its $24.73 past the credit). At cost there is
+ * no margin to absorb that, so each sweep brings the limit down with it. */
 export async function syncIncludedModelUsage(store: Store, broker: CredentialBroker, organizationId: string,
   task?: { taskId: string; projectId?: string }, now = Date.now()): Promise<number> {
   const existing = await record(store, organizationId);
@@ -278,10 +315,10 @@ export async function syncIncludedModelUsage(store: Store, broker: CredentialBro
   const current = (await openRouter(broker, 'GET', `/keys/${existing.hash}`))?.data ?? {};
   const usageUsd = Number(current.usage) || 0;
   const booked = await bookUsage(store, organizationId, usageUsd, now, task);
-  const available = await keyRoom(store, organizationId, (await computeCredit(store, organizationId, now)).availableMicros,
-    await store.computePriceMultiplier(organizationId, now), now);
-  if (available != null && available <= 0 && existing.limitUsd !== limitFor(usageUsd, 0)) {
-    const limitUsd = limitFor(usageUsd, 0);
+  const multiplier = await openRouterMultiplier(store, organizationId, now);
+  const available = await keyRoom(store, organizationId, (await computeCredit(store, organizationId, now)).availableMicros, multiplier, now);
+  const limitUsd = available == null ? undefined : limitFor(usageUsd, available, multiplier);
+  if (limitUsd !== undefined && (existing.limitUsd === undefined || limitUsd < existing.limitUsd)) {
     await openRouter(broker, 'PATCH', `/keys/${existing.hash}`, { limit: limitUsd });
     await store.kvSet(keyRecord(organizationId), JSON.stringify({ ...existing, limitUsd } satisfies KeyRecord));
   }

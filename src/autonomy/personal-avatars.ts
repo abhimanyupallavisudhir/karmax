@@ -1,6 +1,6 @@
 /**
- * The authorized agent a person chose to decide asks for their personal items, one per
- * organization (wiki features/personal-items § Who decides): an authorized agent lives
+ * The Authorizer a person chose to decide asks for their personal items, one per
+ * organization (wiki features/personal-items § Who decides): an Authorizer lives
  * in a project, and what its fork decides acts within that organization.
  * Only the id is stored here; whether it may still decide is judged live
  * (src/platform/personal-owner.ts).

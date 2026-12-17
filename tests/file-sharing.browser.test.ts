@@ -240,7 +240,7 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     expect(await f.store.kvGet(`file-sharing-outside:organization:${f.organization.id}`)).toBe('disabled');
     // Priya's share stops while it is off.
     expect((await f.call({ bearer: (await f.tokens.mintPrincipal(`user:${priya.id}`, [], undefined, undefined, undefined, undefined, { shares: FILE_SHARE_REACH })).token }, 'GET',
-      `/api/projects/${f.shared.id}/files?path=Reports`)).status).toBe(403);
+      `/api/projects/${f.shared.id}/files?path=Reports`)).status).toBe(404); // outside the organization: as if missing (features/public-projects § Zero leakage)
   });
   expect(grace.errors).toEqual([]);
 });

@@ -68,7 +68,7 @@ describe('MCP HTTP authorization boundary', () => {
     expect(JSON.stringify(c)).not.toContain('do-not-return');
     const list = await request('GET', route, (await token(['profile:read']))); expect(list.status).toBe(200);
     expect(await list.json()).toMatchObject([{ id: c.id, connected: true }]);
-    expect((await request('DELETE', `/api/mcp/${c.id}?projectId=${otherProject}`, (await token(['project:settings:write'])))).status).toBe(403);
+    expect((await request('DELETE', `/api/mcp/${c.id}?projectId=${otherProject}`, (await token(['project:settings:write'])))).status).toBe(404);
     expect((await request('GET', `/api/mcp?projectId=${project}&organizationId=${otherOrg}`, (await token(['profile:read'])))).status).not.toBe(200);
     expect((await request('GET', '/api/mcp', (await token(['profile:read'])))).status).not.toBe(200);
   });

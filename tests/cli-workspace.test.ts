@@ -58,6 +58,31 @@ it('clones a project as its world: repositories and wiki, data, secret files; st
   expect((await f.tavya(path.join(f.laptop, 'viewer-ws'), ['run', '--', 'true'], { token: f.viewer })).code).toBe(1);
 });
 
+it('clones and pulls an attached repository with no commits yet as an empty checkout on its branch', async () => {
+  const f = await fixture();
+  // A task just made it (legibench3 #27): GitHub's HEAD is main, unborn; the project reads it on master.
+  await gitOrThrow(f.dir, ['init', '-q', '--bare', '-b', 'main', path.join(f.remotes, 'acme', 'code.git')]);
+  const repository = await f.store.upsertRepository({ organizationId: f.project.organizationId!, provider: 'github',
+    providerId: '3', owner: 'acme', name: 'code', sshUrl: 'git@github.com:acme/code.git', defaultBranch: 'main', private: true });
+  await f.store.attachProjectRepository({ projectId: f.project.id, repositoryId: repository.id, baseBranch: 'master' });
+  const cloned = await f.tavya(f.laptop, ['clone', f.project.id, 'ws']);
+  expect(cloned.code, cloned.stderr).toBe(0);
+  const code = path.join(f.laptop, 'ws', 'code');
+  expect(fs.readdirSync(code)).toEqual(['.git']);
+  expect((await gitOrThrow(code, ['symbolic-ref', 'HEAD'])).trim()).toBe('refs/heads/master');
+  const pulled = await f.tavya(path.join(f.laptop, 'ws'), ['pull']);
+  expect(pulled.code, pulled.stderr).toBe(0);
+  expect(pulled.stderr).not.toMatch(/code: fetch failed/);
+  // Its first commit, pushed from the laptop, is the branch the project reads.
+  fs.writeFileSync(path.join(code, 'README.md'), '# code\n');
+  await gitOrThrow(code, ['add', '-A']);
+  await gitOrThrow(code, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'first']);
+  const pushed = await f.tavya(path.join(f.laptop, 'ws'), ['push', '--json']);
+  expect(pushed.code, pushed.stderr).toBe(0);
+  expect(JSON.parse(pushed.stdout).repositories.code).toBe('pushed');
+  expect((await gitOrThrow(path.join(f.remotes, 'acme', 'code.git'), ['show', 'master:README.md']))).toBe('# code');
+});
+
 it('pushes commits and data, pulls them into another workspace, and refuses a stale data push unless overwriting', async () => {
   const f = await fixture();
   expect((await f.tavya(f.laptop, ['clone', f.project.id, 'one'])).code).toBe(0);

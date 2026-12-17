@@ -21,10 +21,14 @@ const { DeviceToken } = require('./device-token.cjs');
 const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
 const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
+const { finderPlugin, loadNative: loadFinder } = require('./plugins/finder.cjs');
+const { explorerPlugin, helperAt, helperPath } = require('./plugins/explorer.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
+const { cascadedBounds } = require('./windows.cjs');
 
 const MAC = process.platform === 'darwin';
 const LINUX = process.platform === 'linux';
+const WINDOWS = process.platform === 'win32';
 const ASSETS = path.join(__dirname, 'assets');
 const PENDING_OPEN_MS = 2 * 60_000;
 const log = (...args) => console.log('[tavya]', ...args);
@@ -86,9 +90,12 @@ function start() {
   });
   if (process.defaultApp) {
     if (process.argv.length >= 2) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [path.resolve(process.argv[1])]);
-  } else if (MAC) {
+  } else if (MAC || (WINDOWS && !process.windowsStore)) {
+    // Windows: the installer's own copy (a Store copy declares it in its manifest). Links arrive as second instances.
     app.setAsDefaultProtocolClient(SCHEME);
   }
+  // Windows shows a notification only for an app with an identity (the installer's shortcut carries the same one).
+  if (WINDOWS) app.setAppUserModelId('io.tavya.app');
 
   app.on('before-quit', () => { quitting = true; signIn?.cancel(); });
   app.on('will-quit', () => globalShortcut.unregisterAll());
@@ -143,7 +150,12 @@ function start() {
       contents.on('will-navigate', guard);
       contents.on('will-redirect', guard);
       contents.setWindowOpenHandler(({ url }) => {
-        if (fromConsole(url) || url === 'about:blank' || url.startsWith(`blob:${ORIGIN}/`))
+        // A console page opened in a new tab (a tapped Shift before a shortcut, a
+        // Ctrl/⌘-click) is another tavya window on that page: the console's own
+        // window options and bridge, the opener's size, a step down and right.
+        if (fromConsole(url)) return { action: 'allow', overrideBrowserWindowOptions: {
+          ...consoleWindowOptions(), ...cascadedBounds(BrowserWindow.fromWebContents(contents)?.getNormalBounds()) } };
+        if (url === 'about:blank' || url.startsWith(`blob:${ORIGIN}/`))
           return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}) } };
         openExternal(url);
         return { action: 'deny' };
@@ -152,19 +164,24 @@ function start() {
     });
 
     // ── the window ──
+    // Every window showing the console: the main one and those it opens.
+    const consoleWindowOptions = () => ({
+      minWidth: 380, minHeight: 480, title: 'tavya', autoHideMenuBar: true,
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff',
+      ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
+        navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
+      },
+    });
     const createWindow = (initialPath) => {
       const bounds = settings.get('bounds', {});
       win = new BrowserWindow({
+        ...consoleWindowOptions(),
         width: bounds.width || 1280, height: bounds.height || 840,
         ...(Number.isFinite(bounds.x) && Number.isFinite(bounds.y) ? { x: bounds.x, y: bounds.y } : {}),
-        minWidth: 380, minHeight: 480, show: false, title: 'tavya', autoHideMenuBar: true,
-        backgroundColor: nativeTheme.shouldUseDarkColors ? '#14101a' : '#ffffff',
-        ...(LINUX ? { icon: path.join(ASSETS, 'icon.png') } : {}),
-        webPreferences: {
-          preload: path.join(__dirname, 'preload.cjs'),
-          contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
-          navigateOnDragDrop: false, spellcheck: true, safeDialogs: true,
-        },
+        show: false,
       });
       if (bounds.maximized) win.maximize();
       const startHidden = launchAtLogin.openedAtLogin() && !initialPath;
@@ -258,6 +275,11 @@ function start() {
     });
     updates.start();
 
+    // tavya in Finder (Mac, macOS 13+, builds that carry the extension): src/plugins/finder.cjs.
+    const finder = finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log });
+    // tavya in File Explorer (Windows 10 1809+, builds that carry tavya-files.exe): src/plugins/explorer.cjs.
+    const explorer = explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) });
+
     // ── the bridge's plugins (contract 1) ──
     bridge.register('TavyaSignIn', {
       methods: {
@@ -269,7 +291,17 @@ function start() {
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
         ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
-        clearDeviceToken: async () => { await deviceToken.clear(); },
+        // Signing out also takes every project out of Finder / File Explorer (unregistering its sync roots) and
+        // revokes their tokens.
+        clearDeviceToken: async () => {
+          await deviceToken.clear();
+          const kept = [
+            ...((await finder?.methods.removeAll().catch(() => null))?.kept ?? []),
+            ...((await explorer?.methods.removeAll().catch(() => null))?.kept ?? []),
+          ];
+          // Edits not yet in tavya were moved out, never deleted: say where.
+          if (kept.length) notify(`Edits kept on this ${MAC ? 'Mac' : 'PC'}`, 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
+        },
       },
     });
     bridge.register('TavyaRelay', {
@@ -299,6 +331,8 @@ function start() {
       onListen: (eventName, contents) => { if (eventName === 'open') flushPendingOpen(contents); },
     });
     bridge.register('TavyaOfflineFiles', offlineFilesPlugin({ app, origin: ORIGIN, session: consoleSession, net, shell }));
+    bridge.register('TavyaFinder', finder ? { methods: finder.methods } : null);
+    bridge.register('TavyaExplorer', explorer ? { methods: explorer.methods } : null);
 
     // ── menus ──
     function trayMenu() {
@@ -329,18 +363,26 @@ function start() {
     }
     function appMenu() {
       return Menu.buildFromTemplate([
-        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: () => win?.hide() },
+        ...(MAC ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'Control+W', click: (_item, used) => closeWindow(used) },
           { label: 'Quit', accelerator: 'Control+Q', click: () => { quitting = true; app.quit(); } }] }]),
         { role: 'editMenu' },
         { label: 'View', submenu: [
-          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: () => win?.webContents.navigationHistory.goBack() },
-          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: () => win?.webContents.navigationHistory.goForward() },
+          { label: 'Back', accelerator: MAC ? 'Command+[' : 'Alt+Left', click: (_item, used) => consoleOf(used)?.navigationHistory.goBack() },
+          { label: 'Forward', accelerator: MAC ? 'Command+]' : 'Alt+Right', click: (_item, used) => consoleOf(used)?.navigationHistory.goForward() },
           { type: 'separator' },
           { role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' },
           { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
         ] },
         { role: 'windowMenu' },
       ]);
+    }
+    // The menu acts on the window it was used from (Electron passes it; for a key, the
+    // focused one): the main window hides (it lives on in the tray), another closes.
+    const menuWindow = (used) => (used && !used.isDestroyed() ? used : BrowserWindow.getFocusedWindow() || win);
+    function consoleOf(used) { return menuWindow(used)?.webContents; }
+    function closeWindow(used) {
+      const target = menuWindow(used);
+      if (!target || target === win) win?.hide(); else target.close();
     }
     function refreshMenus() { tray?.setContextMenu(trayMenu()); }
 
@@ -416,7 +458,9 @@ function openExternal(url) {
   } catch { /* not a URL */ }
 }
 
-function notify(title, body) {
+function notify(title, body, onClick) {
   if (!Notification.isSupported()) return log(title, body);
-  new Notification({ title, body, silent: true }).show();
+  const notification = new Notification({ title, body, silent: true });
+  if (onClick) notification.on('click', onClick);
+  notification.show();
 }

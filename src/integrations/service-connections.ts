@@ -93,6 +93,10 @@ export interface ServiceConnection {
    *  person came back from the provider with an error (in plain words). The
    *  card stays, to try again; cleared once the connection is active. */
   attempt?: { endedAt: number; error?: string };
+  /** Composio cannot connect this card's app at all (it has no such app, or
+   *  no sign-in for it), in plain words. The card stays, saying so instead of
+   *  offering Connect; asking for the app again clears it. */
+  unavailable?: string;
   /** When it last became active through a sign-in: a task's earlier asks for
    *  the app it answers close (`settleCards`). */
   connectedAt?: number;
@@ -107,10 +111,10 @@ export interface ServiceConnection {
    * connected before it existed: `LEGACY_ACCOUNT_SHARING`. */
   sharing?: PersonalSharing;
   /** A task's card: the people's accounts it asks to use (Allow), each decided
-   * by its owner or the authorized agent they chose — never by organization authority. */
+   * by its owner or the Authorizer they chose — never by organization authority. */
   offers?: string[];
   /** A task's grant of a person's account: who allowed it (`user:<owner>`, or
-   * `avatar:<id>`, which it holds only while that authorized agent still decides for them). */
+   * `avatar:<id>`, which it holds only while that Authorizer still decides for them). */
   grantedBy?: string;
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
@@ -119,9 +123,9 @@ export interface ServiceConnection {
  * the installation's GitHub App; `githubAccountId` pins the account used. */
 export interface McpServer extends RemoteMcpTransport { auth: 'oauth' | 'none' | 'github'; githubAccountId?: string; registry?: { name: string; version: string } }
 type OpenMcp = typeof openRemoteMcp;
-/** Who makes an app call, and what tells their task's parent or authorized agent of a card it opens. */
+/** Who makes an app call, and what tells their task's parent or Authorizer of a card it opens. */
 export interface SignInContext { role?: string; signal?: AbortSignal; asked?: (card: ServiceConnection) => Promise<void>;
-  /** The project's authorized agent, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
+  /** The project's Authorizer, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
   elicitationAvatar?: (account: ServiceConnection) => AskInput['avatar'] }
 /** The installation's GitHub App, as a person's GitHub sign-in. */
 export interface GitHubSignIn {
@@ -138,6 +142,10 @@ export interface ServiceTool { slug: string; name: string; description?: string;
   outputParameters?: unknown }
 export interface ConnectionBackend {
   catalog(search: string): Promise<Array<{ slug: string; name: string }>>;
+  /** The app with exactly this slug, or undefined when the provider has none
+   * (a definite answer); throws when it cannot say. A backend without it is
+   * never asked, and every slug is taken as it comes. */
+  toolkit?(slug: string): Promise<{ slug: string; name: string } | undefined>;
   authorize(userId: string, toolkit: string): Promise<{ id: string; url: string }>;
   active(accountId: string, toolkit: string): Promise<boolean>;
   session(userId: string, toolkit: string, accountId: string): Promise<string>;
@@ -164,6 +172,18 @@ export class ComposioBackend implements ConnectionBackend {
   async catalog(search: string) {
     const page = await this.client.toolkits.list({ search, limit: 50 });
     return page.items.map(({ slug, name }) => ({ slug, name }));
+  }
+  // One GET (`/toolkits/{slug}`), answered 404 `Toolkit_ToolkitNotFound` for an
+  // app Composio lacks; it matches slugs case-insensitively, so the slug it
+  // returns must be the one asked for.
+  async toolkit(slug: string) {
+    try {
+      const found = await this.client.toolkits.retrieve(slug);
+      return found.slug === slug ? { slug: found.slug, name: found.name } : undefined;
+    } catch (error) {
+      if (error instanceof Composio.NotFoundError) return undefined;
+      throw error;
+    }
   }
   async authorize(userId: string, toolkit: string) {
     const session = await this.client.toolRouter.session.create({ user_id: userId, toolkits: { enable: [toolkit] }, multi_account: { enable: true }, workbench: { enable: false } });
@@ -220,6 +240,46 @@ export class ComposioBackend implements ConnectionBackend {
 export class ConnectionError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
+
+/** What else an agent can do when Composio cannot connect an app. */
+export const OTHER_ROUTES = 'Other ways in: request_connection({mcp}) with the app’s MCP Registry name or its official HTTPS MCP URL, '
+  + 'or the app’s own API with a token the person creates for it (request_credential).';
+/** Why Composio cannot sign anyone in to an app, in plain words: none of it is
+ * the provider's own text, which may carry secrets. */
+export const appMissing = (app: string) => `Composio has no app called ${app}.`;
+export const appNeedsSetup = (app: string) => `${app} can’t be connected through Composio without its own sign-in setup.`;
+/** Composio cannot connect this app, whoever tries or retries. */
+export class AppUnavailable extends ConnectionError {
+  constructor(public reason: 'missing' | 'needs-setup', app: string) {
+    super(reason === 'missing' ? appMissing(app) : appNeedsSetup(app), reason === 'missing' ? 404 : 409);
+  }
+}
+/**
+ * Which of Composio's refusals says that an app cannot be connected at all
+ * (read from its error object `{error: {slug, code, message}}`, verified
+ * against the live API 2026-12-16):
+ * - no such toolkit: `Toolkit_ToolkitNotFound` (404, toolkit lookups) or
+ *   `ToolRouterV2_InvalidToolkitSlugs` (400, code 4305, sessions);
+ * - no sign-in Composio can make for it: `ToolRouterV2_BadRequest` (code 4300)
+ *   "…require auth configs but none exist and cannot be auto-created…".
+ * Anything else (a key refused, rate limits, network, 5xx) is undefined: as before.
+ */
+export function composioRefusal(error: unknown): AppUnavailable['reason'] | undefined {
+  if (!(error instanceof Composio.APIError) || ![400, 404, 422].includes(error.status ?? 0)) return undefined;
+  const body = (error.error as { error?: { slug?: unknown; code?: unknown; message?: unknown } } | undefined)?.error ?? {};
+  const slug = typeof body.slug === 'string' ? body.slug : '';
+  const message = typeof body.message === 'string' ? body.message : '';
+  if (/^(Toolkit_ToolkitNotFound|ToolRouterV2_InvalidToolkitSlugs)$/.test(slug) || body.code === 4305
+    || /invalid toolkit slugs?|toolkit \S+ not found/i.test(message)) return 'missing';
+  if (/auth ?configs?\b.*\b(none exist|cannot be (auto-)?created|not found)|no (composio )?managed auth/i.test(message)
+    || /AuthConfig.*NotFound|NoAuthConfig|ManagedAuth/i.test(slug)) return 'needs-setup';
+  return undefined;
+}
+/** How long a lookup of an app's slug is believed: found, missing, or unknown (Composio did not answer). */
+export const TOOLKIT_FOUND_MS = 60 * 60_000;
+export const TOOLKIT_MISSING_MS = 10 * 60_000;
+export const TOOLKIT_UNKNOWN_MS = 60_000;
+type ToolkitLookup = { slug: string; name: string } | null | undefined;
 /** The app's server refused for permissions the account's sign-in lacks (`insufficient_scope`). */
 export class ScopeMissing extends ConnectionError {
   constructor(public account: ServiceConnection, public scopes: string[]) {
@@ -243,6 +303,8 @@ export class ServiceConnections {
   /** Where an MCP server's questions go (set by the gateway): without it, servers are not told tavya can ask. */
   elicitations?: McpElicitations;
   private locks = new Map<string, Promise<unknown>>();
+  /** Apps looked up at Composio, by slug, until they are no longer believed (TOOLKIT_*_MS). */
+  private toolkitLookups = new Map<string, { until: number; value: Promise<ToolkitLookup> }>();
   constructor(private store: Store, private broker: CredentialBroker,
     private factory: (key: string) => ConnectionBackend = key => new ComposioBackend(key),
     private openMcp: OpenMcp = openRemoteMcp, private github?: GitHubSignIn) {}
@@ -283,15 +345,80 @@ export class ServiceConnections {
       await this.remote(() => candidate.active(c.accountId!, c.toolkit));
     (await this.broker.registerHandle(KEY, key.trim(), INSTALLATION_SCOPE));
     this.client = candidate;
+    this.toolkitLookups.clear();
   }
   private async backend() {
     if (!await this.configured()) throw new ConnectionError('Connections need a Composio project API key configured by the installation administrator', 503);
     return this.client ??= this.factory(await this.broker.resolve(KEY, { caps: [`use-credential:${KEY}`] }));
   }
-  private async remote<T>(fn: () => Promise<T>): Promise<T> {
+  /** `app`: the toolkit the call is for; a refusal saying it cannot be connected names it (`AppUnavailable`). */
+  private async remote<T>(fn: () => Promise<T>, app?: string): Promise<T> {
     try { return await fn(); } catch (e) {
       if (e instanceof ConnectionError) throw e;
+      const refused = app ? composioRefusal(e) : undefined;
+      if (refused) throw new AppUnavailable(refused, app!);
       throw new ConnectionError('The connection provider could not complete this request. Retry or check the account in Connections.', 502);
+    }
+  }
+  /**
+   * The app with exactly this slug at Composio: found, `null` when Composio has
+   * none, `undefined` when nobody can say (no key, a backend that cannot look
+   * up, Composio unreachable). Believed for a while (TOOLKIT_*_MS), so asking
+   * again, and every sweep, costs no call.
+   */
+  private async lookupToolkit(slug: string): Promise<ToolkitLookup> {
+    let backend: ConnectionBackend | undefined;
+    try { backend = await this.configured() ? await this.backend() : undefined; } catch { backend = undefined; }
+    if (!backend?.toolkit) return undefined;
+    const hit = this.toolkitLookups.get(slug);
+    if (hit && hit.until > Date.now()) return hit.value;
+    const value: Promise<ToolkitLookup> = backend.toolkit(slug).then((found) => found ?? null, () => undefined);
+    const entry = { until: Infinity, value };
+    if (this.toolkitLookups.size >= 1000) this.toolkitLookups.delete(this.toolkitLookups.keys().next().value!);
+    this.toolkitLookups.set(slug, entry);
+    const found = await value;
+    entry.until = Date.now() + (found ? TOOLKIT_FOUND_MS : found === null ? TOOLKIT_MISSING_MS : TOOLKIT_UNKNOWN_MS);
+    return found;
+  }
+  /** Up to five catalog apps close to a slug Composio lacks ("blogger" finds those for "blog"). */
+  private async closeMatches(slug: string): Promise<Array<{ slug: string; name: string }>> {
+    const backend = await this.backend();
+    const words = slug.split('_').filter(Boolean);
+    const queries = new Set([words.join(' '), ...words.filter(w => w.length >= 4).map(w => w.slice(0, Math.max(4, w.length - 3)))]);
+    const matches = new Map<string, { slug: string; name: string }>();
+    for (const query of queries) {
+      if (matches.size >= 5) break;
+      let found: Array<{ slug: string; name: string }>;
+      try { found = await backend.catalog(query); } catch { break; }
+      for (const t of found) if (matches.size < 5 && t.slug !== slug && typeof t.slug === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(t.slug))
+        matches.set(t.slug, { slug: t.slug, name: String(t.name ?? t.slug).replace(/\s+/g, ' ').slice(0, 60) });
+    }
+    return [...matches.values()];
+  }
+  /** An agent asks for an app Composio has no such slug for: refused, with close
+   * matches and the other ways in, and no card. When Composio cannot say, nothing is refused. */
+  private async requireToolkit(slug: string) {
+    if (await this.lookupToolkit(slug) !== null) return;
+    const matches = await this.closeMatches(slug).catch(() => []);
+    throw new ConnectionError(`${appMissing(slug)} No request was made.`
+      + `${matches.length ? ` Close matches in Composio: ${matches.map(m => `${m.slug} (${m.name})`).join(', ')}.` : ''} ${OTHER_ROUTES}`, 404);
+  }
+  /** A task's card Composio cannot connect: it stays, saying why, and its agent is told once (reconcile). */
+  private async markUnavailable(c: ServiceConnection, message: string) {
+    Object.assign(c, { status: 'expired', attempt: { endedAt: Date.now(), error: message }, unavailable: message, notifiedAt: undefined });
+    return this.save(c);
+  }
+  /** Cards already open for apps Composio has no such slug for (asked before
+   * requests were checked): each says so instead of offering a Connect that cannot work. */
+  private async markMissingToolkits() {
+    const cards = (await this.all()).filter(c => !!c.taskId && c.status === 'requested' && !c.mcp && !c.instant && !c.reconnects
+      && !c.grantedConnectionId && !c.unavailable && /^[a-z][a-z0-9_]{0,79}$/.test(c.toolkit));
+    for (const slug of new Set(cards.map(c => c.toolkit))) {
+      if (await this.lookupToolkit(slug) !== null) continue;
+      for (const card of cards.filter(c => c.toolkit === slug)) await this.locked(card.id, async () => {
+        const c = await this.get(card.organizationId, card.id).catch(() => undefined);
+        if (c?.status === 'requested' && !c.unavailable) await this.markUnavailable(c, appMissing(slug));
+      });
     }
   }
   private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -328,7 +455,7 @@ export class ServiceConnections {
     c.updatedAt = Date.now();
     // Ignoring silences one open request; an account that later needs attention asks afresh.
     if (!OPEN.includes(c.status)) delete c.dismissed;
-    if (c.status === 'active') delete c.attempt;
+    if (c.status === 'active') { delete c.attempt; delete c.unavailable; }
     const stamp = (before?: ServiceConnection) => { if (c.status === 'active' && before?.status !== 'active') c.connectedAt = c.updatedAt; };
     const read = async () => { const raw = (await this.store.kvGet(PREFIX + c.id)); return raw ? JSON.parse(raw) as ServiceConnection : undefined; };
     if (!c.taskId) { stamp(await read()); (await this.store.kvSet(PREFIX + c.id, JSON.stringify(c))); return c; }
@@ -380,6 +507,8 @@ export class ServiceConnections {
     if (offers && c.status === 'requested' && !c.reconnects && !c.ownerId) Object.assign(c, this.offering(offers, c));
     // An Ignore silenced the ask it was given; a new ask is heard again (as a question's Not now is).
     delete c.dismissed;
+    // Asked again (and found at Composio this time): Connect is offered again.
+    if (c.unavailable) { delete c.unavailable; delete c.attempt; }
     if (c.status === 'expired') { c.status = 'requested'; c.notifiedAt = undefined; }
     return this.save(c);
   }
@@ -414,7 +543,7 @@ export class ServiceConnections {
    * its parents'), 1 its person's own, 2 the project's (or shared with it), 4
    * another member's that they show the organization. A person's account
    * reaches nobody once its owner left the organization. `usable`: the task
-   * may use it now; otherwise its owner (or their authorized agent) is asked.
+   * may use it now; otherwise its owner (or their Authorizer) is asked.
    */
   private async reach(c: ServiceConnection, at: { chain: string[]; projectId: string; person?: string }): Promise<Reach | undefined> {
     if (!this.isAccount(c) || c.instant) return undefined;
@@ -515,6 +644,9 @@ export class ServiceConnections {
   /** `named`: an account the agent asks for by its id (another member's visible one, say). */
   async request(org: string, toolkit: string, taskId: string, role: string, why: string, via?: Via, named?: string) {
     this.slug(toolkit);
+    // An app Composio has no such slug for can never be connected: the agent is
+    // refused, with what else to try, and nobody gets a card (personal-website #9).
+    if (!named) await this.requireToolkit(toolkit);
     // A paid tool Composio's wallet can pay for, when nobody in the
     // organization connected an account of their own: usable at once, each
     // call on the organization's credit. Asked before the transaction: it is a
@@ -771,7 +903,17 @@ export class ServiceConnections {
         c.accountId = undefined; c.sessionId = undefined; c.status = 'expired'; c.notifiedAt = undefined;
         (await this.broker.deleteHandle(PREFIX + c.id)); (await this.save(c));
       }
-      const auth = await this.remote(async () => (await this.backend()).authorize((await this.user(c!)), toolkit));
+      let auth: { id: string; url: string };
+      try { auth = await this.remote(async () => (await this.backend()).authorize((await this.user(c!)), toolkit), toolkit); }
+      catch (e) {
+        // No sign-in can ever work: a task's card says so from now on (and its
+        // agent is told), as stored: not who this sign-in would have made its owner.
+        if (e instanceof AppUnavailable && c.taskId && input.id) {
+          const card = await this.get(org, input.id).catch(() => undefined);
+          if (card && OPEN.includes(card.status)) await this.markUnavailable(card, e.message);
+        }
+        throw e;
+      }
       const url = new URL(auth.url);
       if (url.protocol !== 'https:' || url.hostname !== 'connect.composio.dev' || url.username || url.password)
         throw new ConnectionError('The provider returned an invalid connection URL', 502);
@@ -795,7 +937,7 @@ export class ServiceConnections {
   /**
    * A task's open request answered with a person's existing account: it
    * becomes the task's grant of that account. `by` decided it (the gateway
-   * checked they may: the owner, or the authorized agent they chose). Call it holding
+   * checked they may: the owner, or the Authorizer they chose). Call it holding
    * the request's lock.
    */
   private async grantTo(c: ServiceConnection, account: ServiceConnection, by: string): Promise<ServiceConnection> {
@@ -814,7 +956,7 @@ export class ServiceConnections {
   }
   /**
    * Allow a task's request with a person's account (wiki features/personal-items):
-   * `by` is its owner (`user:<id>`) or the authorized agent they chose (`avatar:<id>`),
+   * `by` is its owner (`user:<id>`) or the Authorizer they chose (`avatar:<id>`),
    * which the gateway checked. `always`: the asking task's person's tasks use
    * it without asking from now on (their own: `ownTasks: allow`).
    */
@@ -828,7 +970,7 @@ export class ServiceConnections {
     });
     return this.view(granted);
   }
-  /** The owner (or their authorized agent) says no to their account for a task's
+  /** The owner (or their Authorizer) says no to their account for a task's
    * request: it is no longer offered; a request left offering none is declined. */
   async declineOffer(org: string, cardId: string, accountId: string, by: string) {
     const left = await this.locked(cardId, async () => {
@@ -1027,9 +1169,9 @@ export class ServiceConnections {
       throw new ConnectionError(`This account has not been shared with this task or project${askable
         ? `: it is ${(await this.store.userDisplayName(c.ownerId!)) ?? 'a member'}’s. Ask for it with request_connection({connection: "${c.id}", why})` : ''}`, 403);
     }
-    // A grant an authorized agent gave holds while it still decides for the account's owner.
+    // A grant an Authorizer gave holds while it still decides for the account's owner.
     if (c.grantedBy?.startsWith('avatar:') && (await personalAvatar(this.store, c.ownerId!, org))?.id !== c.grantedBy.slice('avatar:'.length))
-      throw new ConnectionError(`The authorized agent that allowed this account no longer decides for its owner: ask for it again with request_connection`, 403);
+      throw new ConnectionError(`The Authorizer that allowed this account no longer decides for its owner: ask for it again with request_connection`, 403);
     const account = c.grantedConnectionId && c.status === 'active' ? (await this.get(org, c.grantedConnectionId)) : c;
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);
@@ -1335,6 +1477,7 @@ export class ServiceConnections {
   /** Durable polling/outbox: a restart retries unfinished auth and undelivered
    * task notifications. Provider callbacks and browser query strings are not proof. */
   async reconcile(resume: (c: ServiceConnection) => Promise<boolean>) {
+    await this.markMissingToolkits().catch(() => { /* the next sweep retries */ });
     await this.settleCards(resume).catch(() => { /* the next sweep retries */ });
     await this.reconcileEach(resume);
     await this.settleCards(resume).catch(() => { /* the next sweep retries */ });

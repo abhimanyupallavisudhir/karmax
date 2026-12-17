@@ -48,6 +48,50 @@ const retryable = (error: unknown) => ['40P01', '40001'].includes(String((error 
  * transaction again (in-process queue plus one advisory key across processes),
  * in case production finds an invariant the per-entity locks missed. */
 const GLOBAL_LOCK_KEY = 1262572115;
+
+/**
+ * What a NUL (U+0000) in a bound string is stored as: U+2400 (␀), visible where
+ * it was. PostgreSQL's text refuses NUL outright ("invalid byte sequence for
+ * encoding UTF8: 0x00" — a shell step's output that held one failed every
+ * history read of its task and of each fork of it), and SQLite cuts text at it.
+ * Every statement of both backends binds through `bound`, so no write stores
+ * one raw and none fails or loses the rest of the text over one. Text inside
+ * JSON is unaffected: JSON.stringify writes NUL as the escape `\u0000`.
+ */
+export const NUL_STANDIN = '\u2400';
+const withoutNul = (value: unknown): unknown => typeof value === 'string' ? (value.includes('\u0000') ? value.replaceAll('\u0000', NUL_STANDIN) : value)
+  : Array.isArray(value) ? value.map(withoutNul) : value;
+export function bound<T>(params: T[]): T[] {
+  return params.some((value) => typeof value === 'string' ? value.includes('\u0000') : Array.isArray(value)) ? params.map(withoutNul) as T[] : params;
+}
+/** JSON text for a column PostgreSQL reads as jsonb (tasks.params and
+ * "lastView", events.payload): a NUL as ␀, as in text columns, and half of a
+ * surrogate pair (text cut inside an emoji) as U+FFFD. JSON.stringify writes
+ * both as escapes jsonb refuses, so a patch of such a prompt failed on
+ * PostgreSQL ("unsupported Unicode escape sequence") while SQLite kept it:
+ * written this way, both store the same, and PostgreSQL's check of tasks'
+ * columns (Store.migrateJsonChecks) never refuses the store's own writes. */
+export function jsonText(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? storableString(item) : item);
+}
+/** Text columns PostgreSQL checks as jsonb whenever they are written (a trigger,
+ * Store.migrateJsonChecks), so that reads cast them plainly. */
+export const CHECKED_JSON_COLUMNS: Record<string, readonly string[]> = { tasks: ['params', 'lastView'] };
+/** An escape jsonb refuses (a NUL, or any surrogate half), not after an escaped backslash. */
+const REFUSED_ESCAPE = /(?<!\\)(?:\\\\)*\\u(?:0000|[dD][89a-fA-F])/;
+/** JSON text as jsonText writes it, for text written before (an old row, a
+ * legacy import): unchanged unless it holds an escape jsonb refuses, else
+ * parsed and written again (a NUL as ␀, a lone half as U+FFFD; a whole pair
+ * as its character). Text that is not JSON stays as it is. */
+export function storableJsonText(text: string): string {
+  if (!REFUSED_ESCAPE.test(text)) return text;
+  try { return jsonText(JSON.parse(text)); } catch { return text; }
+}
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function storableString(value: string): string {
+  const free = value.includes('\u0000') ? value.replaceAll('\u0000', NUL_STANDIN) : value;
+  return /[\uD800-\uDFFF]/.test(free) ? free.replace(LONE_SURROGATE, '\uFFFD') : free;
+}
 export const globalStoreLock = (): boolean => /^(?:1|true|on)$/i.test(process.env.KARMAX_STORE_GLOBAL_LOCK ?? '');
 class AsyncDatabase implements SqlDatabase {
   readonly dialect: 'sqlite' | 'postgres';
@@ -90,7 +134,8 @@ class AsyncDatabase implements SqlDatabase {
     if (this.postgres || scope) return operation();
     return this.enqueue(operation);
   }
-  async result(sql: string, params: unknown[]) {
+  async result(sql: string, raw: unknown[]) {
+    const params = bound(raw);
     return this.access(async () => {
       if (this.postgres) {
         const result = await this.postgres.result(sql, params);
@@ -103,13 +148,14 @@ class AsyncDatabase implements SqlDatabase {
   }
   prepare(sql: string): SqlStatement {
     return {
-      run: (...params) => this.access(async () => {
+      run: (...raw) => this.access(async () => {
+        const params = bound(raw);
         if (!this.postgres) return this.native!.prepare(sql).run(...params);
         const result = await this.postgres.result(sql, params);
         return { changes: result.rowCount ?? 0, lastInsertRowid: Number(result.rows[0]?.seq ?? 0) };
       }),
-      get: (...params) => this.access(async () => this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params)),
-      all: (...params) => this.access(async () => this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params)),
+      get: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params); }),
+      all: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params); }),
     };
   }
   async exec(sql: string): Promise<void> {

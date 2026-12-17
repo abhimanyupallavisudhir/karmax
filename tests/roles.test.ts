@@ -349,17 +349,17 @@ describe('prompt preamble (SPEC §5.4)', () => {
       expect(tool.description).toMatch(/snapshot.*call (it )?again/is);
   });
 
-  it('steers agents to MCP connections and the wiki in global instructions', () => {
+  it('steers agents to MCP connections and Memory in global instructions', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('(but prefer using MCPs to credentials, if available)');
     expect(GLOBAL_INSTRUCTIONS).toContain('(and ask for their credential or ask to connect via MCP)');
     expect(GLOBAL_INSTRUCTIONS).toContain('You are much more capable than you think you are.');
-    expect(GLOBAL_INSTRUCTIONS).toContain('Always use the wiki rather than any local memory files.');
+    expect(GLOBAL_INSTRUCTIONS).toContain('Always use Memory rather than any local memory files.');
   });
 
   it('tells agents to hand post-landing work to a task that depends on theirs', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('If something must still be done after your changes land');
     expect(GLOBAL_INSTRUCTIONS).toContain('create a task that depends on yours');
-    expect(GLOBAL_INSTRUCTIONS).toContain('params["agent:do"].resumeFrom {taskId: <your task id>, role: "do"}');
+    expect(GLOBAL_INSTRUCTIONS).toContain('params.agent_do.resumeFrom {taskId: <your task id>, role: "do"}');
     // The trigger shape the instructions spell out is one tasks actually arm on.
     expect(GLOBAL_INSTRUCTIONS).toContain('params.triggers [{kind: "dependency", tasks: [<your task id>]}]');
     expect(normalizeTriggers({ triggers: [{ kind: 'dependency', tasks: ['task_a'] }] })).toEqual([{ kind: 'dependency', tasks: ['task_a'] }]);

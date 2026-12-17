@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Rename a product word in the text people and agents read (task #1316:
-// "Avatār" → "authorized agent"). It changes prose only — the word as spelled
+// "Avatār" → "authorized agent"; task #1364: → "Authorizer"). It changes prose only — the word as spelled
 // in the product — never code identifiers, routes, API values or kv keys, which
 // keep their old spelling as compatibility aliases (wiki features/avatars).
 //
-//   node scripts/rename-term.mjs --from Avatār --from-plural Avatārs \
-//     --to 'authorized agent' --to-plural 'authorized agents' [--dry] <file|dir>…
+//   node scripts/rename-term.mjs --from 'authorized agent' --to Authorizer [--dry] <file|dir>…
 //
-// The new word is written in lower case mid-sentence and capitalized where a
+// The new word is written as given (a name like "Authorizer" stays capitalized);
+// a lower-case one is written so mid-sentence and capitalized where a
 // sentence or a label starts (after . ? ! or a line break, an opening quote or
 // tag, a bullet, ✦, ·, |, a heading's #). "a"/"an" before it follow its first
 // sound. Review the diff afterwards: the rules are heuristics, and a sentence

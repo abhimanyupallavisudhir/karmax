@@ -8,17 +8,17 @@ tavya is a to-do list for agents. You write tasks; agents do them on their own c
 
 ## 2. Connect your accounts
 
-Your first organization comes with **$5 of free compute for 14 days**. It pays for tavya's computers and for tavya's included model, so your first tasks need no agent login and no card.
+Your first organization comes with **$5 of free compute for 14 days**. It pays for tavya's computers and for the models your agents use through tavya, so your first tasks need no agent login and no card.
 
 In the organization's **Settings**:
 
 - **Projects**: optionally connect GitHub, so agents can work on your GitHub repositories and open pull requests. Without it, your code lives in repositories tavya hosts.
-- **Agents**: tasks start on tavya's included model (DeepSeek V4.1 Flash, served only by providers that keep no copy of your prompts). Any other model on OpenRouter also runs on your compute; the task form says when one costs more. Or sign in with a Claude or ChatGPT subscription, or add an API key: those are billed by their providers, not from your compute. Pick the model in **Task defaults** or on each task.
+- **Agents**: tasks start on {{includedModel}}, paid from your compute and served only by providers that keep no copy of your prompts. Any other model on OpenRouter also runs on your compute; the task form says when one costs more. Or sign in with a Claude or ChatGPT subscription, or add an API key: those are billed by their providers, not from your compute. Pick the model in **Task defaults** or on each task.
 - **Computers**: tasks run on tavya's computers, charged to your trial or plan, or on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account ([Cloud computers](/docs/computers)).
 
 ## 3. Create a project
 
-Press **+** next to **Projects** in the sidebar and name it. The project works on the repository of the same name, and tavya creates it if it doesn't exist yet: on GitHub when you connected it, else on tavya itself. Or pick **Choose other repositories** to add others, or none. A project is one task list with its own settings, data and wiki.
+Press **+** next to **Projects** in the sidebar and name it. The project works on the repository of the same name, and tavya creates it if it doesn't exist yet: on GitHub when you connected it, else on tavya itself. Or pick **Choose other repositories** to add others, or none. A project is one task list with its own settings, data and Memory.
 
 A repository tavya hosts is an ordinary Git repository: clone it with `git clone https://tavya.io/git/…` (the project's settings copy the address) and sign in with a personal token (**Profile → Apps and tokens**) as the password, or use [`tavya clone`](/docs/cli). **Move to GitHub** in the project's settings copies it, every branch, to a new GitHub repository that takes its place.
 
@@ -42,13 +42,20 @@ When an agent needs something (a decision, a password, a permission, a payment),
 
 When the agent finishes, the task moves to **Review**. Read the changes, open the live preview or any outputs, then **Confirm** to merge, or reply with what to change. Reviews can also be assigned to another person or to an agent.
 
+### Share what you review
+
+To show someone without a tavya account, press **Share** on an attachment or beside a running app's **Stop**, then **Create public link**. Public links must be turned on for the organization and project (the setting for shared conversations).
+
+- **An attachment** opens on a page of tavya.io as a fixed copy. Images, video, PDFs and text show there. An HTML or SVG file is only offered as a download (an SVG still shows as a picture), so no page can run at tavya's address.
+- **A running app** opens at its link as the app alone, with nothing of tavya around it, while it runs. Only a person can share one, never an agent. The link lasts 1 day by default (or 7 or 30), never starts or wakes the computer, and blocks known developer-tool paths. When the app isn't running, the link shows a plain "Not running right now" page. **Stop sharing** ends a link at once.
+
 ## 7. Bring your team
 
 Invite people from **Settings → People & authorization**. Everyone in a project can see its GitHub repositories automatically, with no invitation to accept. Teammates without a GitHub account can still run tasks and confirm them: tavya opens and merges their pull requests for them, as their role allows (**Developer** lands their own tasks, **Project maintainer** anyone's).
 
 ## Next
 
-- [How it works](/docs/how-it-works): tasks, computers, data, the wiki, and what agents may do.
+- [How it works](/docs/how-it-works): tasks, computers, data, Memory, and what agents may do.
 - [Cloud computers](/docs/computers): the providers compared, and how to connect your own account.
 - [tavya CLI](/docs/cli): work on a project or a task from your own machine.
 - Guides: [run many agents in parallel](/docs/parallel-agents), [schedule tasks and react to events](/docs/scheduled-tasks), [let one agent review another](/docs/agent-review), [give an agent a card with a budget](/docs/agent-payments), [files Git ignores](/docs/ignored-files).

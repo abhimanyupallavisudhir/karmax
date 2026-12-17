@@ -6,6 +6,7 @@ import { encryptPushPayload, generateVapidKeys, pushEndpointAllowed, vapidAuthor
 import { Store } from '../src/store/db.js';
 import type { InboxItem } from '../src/domain/types.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { browserKeys, decryptPush } from './helpers/web-push-reader.js';
 
 /**
  * Web Push (wiki features/push-and-voice): payloads encrypted per RFC 8291
@@ -28,34 +29,7 @@ const RFC = {
     pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN`,
 };
 
-/** The user agent's side of RFC 8291, to read what the server sent. */
-function decrypt(body: Buffer, uaPrivate: Buffer, uaPublic: Buffer, authSecret: Buffer): string {
-  const salt = body.subarray(0, 16);
-  const idlen = body[20]!;
-  const asPublic = body.subarray(21, 21 + idlen);
-  const ecdh = crypto.createECDH('prime256v1');
-  ecdh.setPrivateKey(uaPrivate);
-  const secret = ecdh.computeSecret(asPublic);
-  const ikm = Buffer.from(crypto.hkdfSync('sha256', secret, authSecret,
-    Buffer.concat([Buffer.from('WebPush: info\0'), uaPublic, asPublic]), 32));
-  const cek = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16));
-  const nonce = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12));
-  const record = body.subarray(21 + idlen);
-  const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce);
-  decipher.setAuthTag(record.subarray(record.length - 16));
-  const padded = Buffer.concat([decipher.update(record.subarray(0, record.length - 16)), decipher.final()]);
-  let end = padded.length - 1;
-  while (end >= 0 && padded[end] === 0) end--;
-  expect(padded[end]).toBe(2); // the last record's delimiter
-  return padded.subarray(0, end).toString('utf8');
-}
-
-function browserKeys() {
-  const ecdh = crypto.createECDH('prime256v1');
-  ecdh.generateKeys();
-  const auth = crypto.randomBytes(16);
-  return { ecdh, auth, keys: { p256dh: ecdh.getPublicKey().toString('base64url'), auth: auth.toString('base64url') } };
-}
+const decrypt = decryptPush;
 
 describe('Web Push message encryption (RFC 8291)', () => {
   it('reproduces the RFC 8291 §5 example byte for byte', () => {
@@ -117,11 +91,12 @@ describe('what a push notification says', () => {
   const inbox = { id: 'inbox_1', organizationId: 'org_a', userId: 'u', eventSeq: 1, taskId: 'task_1', urgency: 'high' as const,
     unread: true, actionable: true, createdAt: 1 };
 
-  it('names the task, the ask and opens the task page', () => {
+  it('says what is wanted, names the task, and opens the ask on its Status tab', () => {
     const message = pushMessage({ inbox: { ...inbox, kind: 'approval-requested' },
       task: { id: 'task_1', num: 42, title: 'Ship the login page', projectId: 'proj_a' } }, { organization, project, siteName: 'tavya' });
-    expect(message).toEqual({ title: 'Ship the login page', body: '#42 · approval requested', url: '/acme/web-app/tasks/42',
-      tag: 'inbox_1', urgency: 'high' });
+    // One tag per task (#1546): its next notification replaces this one.
+    expect(message).toEqual({ title: 'Approve a request for #42', body: 'Ship the login page', url: '/acme/web-app/tasks/42/status',
+      tag: 'tavya:task_1', urgency: 'high' });
   });
 
   it('opens the attempt that asks, by the task\'s number', async () => {
@@ -136,25 +111,26 @@ describe('what a push notification says', () => {
       expect(header).toMatchObject({ id: second.id, num: first.num, attempt: 2 });
       expect((await store.taskHeaders([first.id])).get(first.id)).not.toHaveProperty('attempt');
       expect(pushMessage({ inbox: { ...inbox, kind: 'approval-requested' }, task: header }, { organization, project, siteName: 'tavya' }).url)
-        .toBe(`/acme/web-app/tasks/${first.num}?attempt=2`);
+        .toBe(`/acme/web-app/tasks/${first.num}/status?attempt=2`);
     } finally { await store.close(); }
   });
 
-  it('reports a finished task by its status and a notice by its page', () => {
+  it('reports a finished task by its status and a notice by what to do', () => {
     expect(pushMessage({ inbox: { ...inbox, kind: 'update', actionable: false },
       task: { id: 'task_1', num: 7, title: 'Fix', projectId: 'proj_a', status: 'done' } }, { organization, project, siteName: 'tavya' }))
-      .toMatchObject({ body: '#7 · done', url: '/acme/web-app/tasks/7' });
+      .toMatchObject({ title: '#7 is done', body: 'Fix', url: '/acme/web-app/tasks/7' });
     expect(pushMessage({ inbox: { ...inbox, taskId: 'storage:org_a', kind: 'escalated',
       // Storage notices are stored without a declared type (Store.syncStorageInbox).
       subject: { kind: 'storage', stage: 'deleted', retainedBytes: 1, quotaBytes: 1, deleteAt: 1 } as unknown as InboxItem['subject'] } }, { organization, siteName: 'tavya' }))
-      .toMatchObject({ title: 'Storage', body: 'Stored data deleted to fit the limit', url: '/acme/settings#settings-storage' });
+      .toMatchObject({ title: 'Stored data was removed', url: '/acme/settings#settings-storage', tag: 'tavya:storage:org_a' });
   });
 
   it('keeps a long title short enough for a phone and the 4 KB push limit', () => {
     const message = pushMessage({ inbox: { ...inbox, kind: 'escalated' },
       task: { id: 'task_1', num: 1, title: 'x'.repeat(5000), projectId: 'proj_a' } }, { organization, project, siteName: 'tavya' });
-    expect(message.title.length).toBeLessThanOrEqual(120);
-    expect(message.title.endsWith('…')).toBe(true);
+    expect(message.title).toBe('Reply to #1');
+    expect(message.body.length).toBeLessThanOrEqual(120);
+    expect(message.body.endsWith('…')).toBe(true);
   });
 });
 
@@ -171,16 +147,20 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       sent.push({ url, headers: init.headers as Record<string, string>, body: Buffer.from(init.body as Uint8Array) });
       return new Response(null, { status: answers.get(url) ?? 201 });
     }) as unknown as typeof fetch;
+    // The clock rings come due by: a high ask waits out its grace (ring-policy.ts) before it rings.
+    let ahead = 0;
+    const now = () => Date.now() + ahead;
+    const later = (ms: number) => { ahead += ms; };
     const push = new PushDeliveryAdapter({ store, keys: async () => vapid, fetcher, publicUrl: 'https://tavya.example',
-      siteName: async () => 'tavya' });
-    const dispatcher = new DeliveryDispatcher(store, { browser: new BrowserDeliveryAdapter(), push });
+      siteName: async () => 'tavya', now });
+    const dispatcher = new DeliveryDispatcher(store, { browser: new BrowserDeliveryAdapter(), push }, undefined, 1_000, undefined, 5_000, now);
     const ask = async (urgency: string, title = urgency) => {
       const task = await store.createTask({ projectId: project.id, title, workflow: 'just-do', workflowVersion: '1',
         params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } });
       await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now(), payload: { urgency } });
       return task;
     };
-    return { store, org, project, vapid, sent, answers, dispatcher, ask };
+    return { store, org, project, vapid, sent, answers, dispatcher, ask, push, later, now };
   }
 
   it('pushes the levels a person chose to each of their devices, and drops a device the service says is gone', async () => {
@@ -203,9 +183,9 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
         urgency: 'high', ttl: String(24 * 3600) });
       expect(request.headers.authorization).toMatch(new RegExp(`^vapid t=[^,]+, k=${f.vapid.publicKey}$`));
       const message = JSON.parse(decrypt(request.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
-      expect(message).toMatchObject({ title: 'Loud one', urgency: 'critical' });
-      // Same-origin: the service worker opens it in the console that subscribed.
-      expect(message.url).toMatch(/^\/push\/app\/tasks\/\d+$/);
+      expect(message).toMatchObject({ title: expect.stringMatching(/^Approve .+ for #\d+$/), body: 'Loud one', urgency: 'critical' });
+      // Same-origin: the service worker opens the ask in the console that subscribed.
+      expect(message.url).toMatch(/^\/push\/app\/tasks\/\d+\/status$/);
       // 410 Gone: the browser unsubscribed; the next ask goes to the phone only.
       expect((await f.store.listPushSubscriptions('owner')).map((entry) => entry.label)).toEqual(['Phone']);
       expect(await f.store.listPushSubscriptions('other')).toHaveLength(1);
@@ -225,6 +205,9 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       await f.ask('normal');
       await f.ask('high');
       await f.dispatcher.drain();
+      expect(f.sent).toEqual([]); // a high ask waits two minutes: answered at once, nothing rings
+      f.later(3 * 60_000);
+      await f.dispatcher.drain();
       expect(f.sent).toHaveLength(1);
     } finally { await f.store.close(); }
   });
@@ -243,6 +226,53 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       await f.ask('critical', 'second');
       await f.dispatcher.drain();
       expect(await f.store.listPushSubscriptions('owner')).toEqual([]);
+    } finally { await f.store.close(); }
+  });
+
+  // #1494: an ask FCM accepted for two devices showed on neither, and nothing said what the push service answered.
+  it('logs what each push service answered, per device, and shows each device its last one', async () => {
+    const f = await fixture();
+    try {
+      const phone = browserKeys(), laptop = browserKeys();
+      const phoneUrl = 'https://fcm.googleapis.com/fcm/send/phone', laptopUrl = 'https://web.push.apple.com/laptop';
+      const p = await f.store.savePushSubscription('owner', { endpoint: phoneUrl, keys: phone.keys, label: 'Chrome on Android' });
+      const l = await f.store.savePushSubscription('owner', { endpoint: laptopUrl, keys: laptop.keys, label: 'Safari on Mac' });
+      f.answers.set(laptopUrl, 403); // Apple's BadJwtToken: our VAPID, the device kept
+      const task = await f.ask('critical', 'Send the SMS code');
+      await f.dispatcher.drain();
+      const log = await f.store.listPushSends('owner');
+      expect(log).toEqual(expect.arrayContaining([
+        expect.objectContaining({ deviceId: p.id, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201, taskId: task.id }),
+        expect.objectContaining({ deviceId: l.id, service: 'web.push.apple.com', outcome: 'refused', status: 403, taskId: task.id }),
+      ]));
+      expect(log.every((send) => send.inboxId && !send.test)).toBe(true);
+      const devices = await f.store.listPushDevices('owner');
+      expect(devices.find((device) => device.id === l.id)?.lastSend).toMatchObject({ outcome: 'refused', status: 403 });
+      expect(await f.store.listPushSends('owner', { deviceId: p.id })).toHaveLength(1);
+      expect(await f.store.listPushSends('other')).toEqual([]);
+    } finally { await f.store.close(); }
+  });
+
+  it('sends a test alert at a level to each device at once, and logs it as a test', async () => {
+    const f = await fixture();
+    try {
+      const push = new PushDeliveryAdapter({ store: f.store, keys: async () => f.vapid, publicUrl: 'https://tavya.example', siteName: async () => 'tavya',
+        fetcher: (async (url: string, init: RequestInit) => { f.sent.push({ url, headers: init.headers as Record<string, string>, body: Buffer.from(init.body as Uint8Array) });
+          return new Response(null, { status: 201 }); }) as unknown as typeof fetch });
+      expect(await push.test('owner')).toEqual([]);
+      const phone = browserKeys();
+      const device = await f.store.savePushSubscription('owner', { endpoint: 'https://fcm.googleapis.com/fcm/send/p', keys: phone.keys, label: 'Phone' });
+      const sent = await push.test('owner');
+      expect(sent).toEqual([expect.objectContaining({ deviceId: device.id, label: 'Phone', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })]);
+      expect(f.sent[0]!.headers).toMatchObject({ urgency: 'high' });
+      const message = JSON.parse(decrypt(f.sent[0]!.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
+      expect(message).toMatchObject({ title: 'Test critical notification', body: 'tavya: alerts reach this device.', urgency: 'critical',
+        url: '/profile#notifications', tag: 'test-critical' });
+      // A level's own test: pushed at that level.
+      await push.test('owner', 'normal');
+      expect(f.sent[1]!.headers).toMatchObject({ urgency: 'normal' });
+      expect((await f.store.listPushSends('owner')).map((send) => [send.deviceId, send.test, send.outcome]))
+        .toEqual([[device.id, true, 'accepted'], [device.id, true, 'accepted']]);
     } finally { await f.store.close(); }
   });
 

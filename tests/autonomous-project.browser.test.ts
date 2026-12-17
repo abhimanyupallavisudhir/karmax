@@ -77,9 +77,9 @@ describe('Fully autonomous', () => {
     expect(await band.getAttribute('role')).toBe('note');
     const text = await band.innerText();
     expect(text).toMatch(/This is the co-ordinator: it manages the entire project, and never stops\./);
-    expect(text).toMatch(/Feel free to save this as a draft and go fiddle with settings, edit the information in the wiki, connect accounts etc\. Running this task will start the autonomous project\./);
+    expect(text).toMatch(/Feel free to save this as a draft and go fiddle with settings, edit the information in Memory, connect accounts etc\. Running this task will start the autonomous project\./);
     expect(await band.getByRole('link', { name: 'settings' }).getAttribute('href')).toBe('/org/workspace/settings');
-    expect(await band.getByRole('link', { name: 'wiki' }).getAttribute('href')).toBe('/org/workspace/wiki');
+    expect(await band.getByRole('link', { name: 'Memory' }).getAttribute('href')).toBe('/org/workspace/memory');
     expect(await band.getByRole('link', { name: 'connect accounts' }).getAttribute('href')).toBe('/org/settings#settings-connections');
     expect(await ui.page.locator('#tf-draft').isVisible()).toBe(true);
     expect(await violations(ui, '#tf-autonomy')).toEqual([]);
@@ -118,7 +118,7 @@ describe('Fully autonomous', () => {
     expect(text).toMatch(/manages the entire organization, every project in it, and never stops/);
     expect(text).toMatch(/Running this task will start the autonomous organization\./);
     expect(await band.getByRole('link', { name: 'settings' }).getAttribute('href')).toBe('/org/settings');
-    expect(await band.getByRole('link', { name: 'wiki' }).getAttribute('href')).toBe('/org/wiki');
+    expect(await band.getByRole('link', { name: 'Memory' }).getAttribute('href')).toBe('/org/memory');
     if (process.env.SHOTS) { await ui.page.waitForTimeout(600); await ui.page.screenshot({ path: `${process.env.SHOTS}/autonomous-organization-coordinator.png` }); }
     expect(ui.errors).toEqual([]);
     await ui.close();

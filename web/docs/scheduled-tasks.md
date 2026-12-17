@@ -45,7 +45,7 @@ curl -X POST {{origin}}/api/hooks/<id> \
 
 **Settings → Events** also lists recent events and what each did.
 
-A task's title and prompt can quote the event: `{{issue.title}}` is replaced by that field, and `{{area ?? "none"}}` says what to write when the event has none. `{{$key}}` is the event's key and `{{$count}}` how often it has come.
+Each run's title and the prompt can quote the event: `{{issue.title}}` is replaced by that field, and `{{area ?? "none"}}` says what to write when the event has none. `{{$key}}` is the event's key and `{{$count}}` how often it has come. Write the run title in the field under **On event**, such as `#{{issue.number}} {{issue.title}}`; the task keeps its own title.
 
 ## Fix errors as they happen
 
@@ -72,12 +72,14 @@ Under an event, **One task for good** gives any trigger this behaviour, and **�
 
 The task list's **Task store** view holds repeatable tasks you can **Install**:
 
-- **Maintain the project wiki**, every week.
+- **Maintain the project’s Memory**, every week.
 - **Update dependencies weekly**, as a tested pull request.
 - **Repair failed deploys**, when a GitHub workflow fails after a merge.
 - **Build planned issues**, when a GitHub issue is labelled "planned".
 - **Fix reported errors**, one task per error your software reports.
 - **Triage issues daily** and **Tag tasks daily**.
+
+![The Task store view: repeatable tasks to install, each saying what it still needs]({{origin}}/media/guides/scheduled-tasks-light.webp)
 
 A started task takes triggers too: **Follow-up triggers** on its **Parameters** tab tell its agent when other tasks finish, at a time, or when something happens.
 

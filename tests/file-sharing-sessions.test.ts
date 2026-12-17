@@ -62,8 +62,9 @@ it('reaches a share through a token only as far as the token\'s own limits: proj
   // Limited to her own project, or to her own organization: the share is outside it — not read, not written, not listed.
   for (const ceiling of [{ projectIds: [priya.project.id] }, { organizationId: priya.organization.id }] as AppGrantCeiling[]) {
     const narrow = await f.personalToken(priya.user.id, ceiling);
-    expect([ceiling, (await f.files(narrow, 'Reports')).status]).toEqual([ceiling, 403]);
-    expect([ceiling, (await f.write(narrow, 'Reports/c.md')).status]).toEqual([ceiling, 403]);
+    // Outside the organization: the answer a missing one gets (wiki features/public-projects § Zero leakage).
+    expect([ceiling, (await f.files(narrow, 'Reports')).status]).toEqual([ceiling, 404]);
+    expect([ceiling, (await f.write(narrow, 'Reports/c.md')).status]).toEqual([ceiling, 404]);
     const listed = await f.request(narrow, 'GET', '/api/files/shared-with-me');
     expect([ceiling, listed.body.shared ?? []]).toEqual([ceiling, []]);
   }
@@ -106,7 +107,7 @@ it('gives what was shared with an address to whoever opens its invite\'s link si
   const mallory = await f.person('Mallory', 'boss@corp.test', false);
   const hers = await mallory.cookie();
   expect((await f.request(hers, 'GET', '/api/files/shared-with-me')).body.shared).toEqual([]);
-  expect((await f.files(hers, 'Reports')).status).toBe(403);
+  expect((await f.files(hers, 'Reports')).status).toBe(404); // Outside the organization: the answer a missing one gets (wiki features/public-projects § Zero leakage).
   expect((await f.share(['boss@corp.test'], 'read')).body.people[0].grantee).toBe('email:boss@corp.test');
   expect((await f.request(hers, 'POST', '/api/files/shared-with-me/claim', { token: 'x'.repeat(43) })).status).toBe(404);
   // The boss reads the mail and opens the link signed in with another address of theirs: it is theirs.
@@ -119,7 +120,7 @@ it('gives what was shared with an address to whoever opens its invite\'s link si
   expect((await f.request(theirs, 'GET', '/api/files/shared-with-me')).body.shared.map((row: any) => row.name)).toEqual(['Reports']);
   // Once.
   expect((await f.request(hers, 'POST', '/api/files/shared-with-me/claim', { token: secret })).status).toBe(404);
-  expect((await f.files(hers, 'Reports')).status).toBe(403);
+  expect((await f.files(hers, 'Reports')).status).toBe(404);
   // A token with limits (or an agent's) claims none: only the person themself (their sign-in, or a token of theirs without limits).
   expect((await f.request(await f.personalToken(boss.user.id, { level: 'viewer' }), 'POST', '/api/files/shared-with-me/claim', { token: secret })).status).toBe(403);
   // Someone who verified the address gets what was shared with it when they sign in.

@@ -108,9 +108,16 @@ describe('an agent reads and edits another task of its project', () => {
         const after = (await store.getTask(task.id))!;
         expect(after.params.prompt).toBe(prompt);
         expect(after.params.draft).toBeFalsy();
-        expect(after.params.triggers).toEqual(task.params.triggers);
         expect(after.params.repeatable).toBe(task.params.repeatable);
-        expect(after.title).toBe('Fix: {{summary}}'); // a title of its own stays
+        if (task === waiting) {
+          expect(after.params.triggers).toEqual(task.params.triggers);
+          expect(after.title).toBe('Fix: {{summary}}'); // a title of its own stays: no event fills it
+        } else {
+          // A series saved with its runs' title as its own: the title moves to its
+          // event trigger, and the series is named by its prompt (task #1397).
+          expect(after.params.triggers).toEqual((task.params.triggers as any[]).map((trigger) => ({ ...trigger, title: 'Fix: {{summary}}' })));
+          expect(after.title).not.toContain('{{');
+        }
         expect(disarmed.filter((id) => id === task.id).length).toBeLessThanOrEqual(armed.filter((id) => id === task.id).length);
       }
       const after = (await store.getTask(waiting.id))!;
@@ -164,5 +171,29 @@ describe('an agent reads and edits another task of its project', () => {
 
       expect(await refused(editor.request('GET', '/api/tasks/task_nonexistent/params'))).toMatch(/No task task_nonexistent/);
     } finally { editor.restore(); viewer.restore(); }
+  });
+
+  // A long prompt edit once failed with a JSON error. That one was the agent's
+  // own tool call, refused by its harness before it reached tavya; tavya itself
+  // took any prompt a JSON body can carry, but PostgreSQL refused a NUL or half
+  // a surrogate pair in it (tests/store-nul.test.ts runs both backends).
+  it('takes a prompt over 64 KB of quotes, backslashes, control characters and surrogates through platform_request, and names the body limit', async () => {
+    const editor = await agent('maintainer');
+    try {
+      const draft = await store.createTask({ projectId, title: 'Long', workflow: 'software-dev', workflowVersion: '1.28.0',
+        params: { prompt: 'short', draft: true } as any });
+      const piece = 'He said "fix C:\\path\\to\\it" \\u0000 \u0000 \u0001\u001b\t\r\n 😀 lone \ud800 \udc00 }]{ ';
+      const prompt = piece.repeat(Math.ceil(70_000 / piece.length));
+      expect(Buffer.byteLength(JSON.stringify({ params: { prompt } }))).toBeGreaterThan(64 * 1024);
+      json(await editor.request('PATCH', `/api/tasks/${draft.id}/params`, { params: { prompt } }));
+      // Stored with a NUL as ␀ and a lone half of a pair as U+FFFD; the text "\u0000" stays.
+      expect((await store.getTask(draft.id))!.params.prompt).toBe(prompt.replaceAll('\u0000', '␀').replace(/\ud800|\udc00/g, '\ufffd'));
+      // An answer holds 60,000 characters: longer, it says so and names its fields' sizes.
+      expect(json(await editor.request('GET', `/api/tasks/${draft.id}/params`))).toMatchObject({ truncated: true });
+      // Past the body limit the refusal says the limit, not "invalid JSON".
+      const huge = 'x'.repeat(2 * 1024 * 1024 + 1);
+      expect(await refused(editor.request('PATCH', `/api/tasks/${draft.id}/params`, { params: { prompt: huge } })))
+        .toMatch(/^the request body is larger than 2 MiB, the most a JSON request may carry/);
+    } finally { editor.restore(); }
   });
 });

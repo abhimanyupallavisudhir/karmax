@@ -248,8 +248,9 @@ describe.each(storeBackends)('the permission engine ($name)', ({ name, open }) =
     expect(shadowCounts()[site]).toEqual({ agreed: 0, disagreed: 2, intended: 1 });
   });
 
-  // D7 (wiki features/permission-engine): the six disagreements staging saw at connection.view in December 2026.
-  it('D7: an agent reading its own task\'s connection request is an intended disagreement at connection.view, counted apart', async () => {
+  // D7 (wiki features/permission-engine): what staging's connection.view comparator kept disagreeing on, 2026-12-04 → 12-11,
+  // until it was retired. The engine's answer is the one shown; nothing compares it any more.
+  it('D7: an agent reading its own task\'s connection request may not decide it, and no comparator runs there now', async () => {
     const f = await fixture();
     // As on staging: the asking task acts at a level that holds task:edit, which the old view let decide it.
     const task = await f.api.createTask(await f.tokenFor('ada'), { projectId: f.project.id, workflow: 'just-do', title: 'Read mail',
@@ -262,17 +263,11 @@ describe.each(storeBackends)('the permission engine ($name)', ({ name, open }) =
       projectId: f.project.id, organizationId: 'org_personal', ceiling: ['*'], grantorCaps: stored.capabilities,
       delegationId: stored.delegationId })).token;
     expect((await f.engine.check(agent, 'task:edit', { projectId: f.project.id, organizationId: 'org_personal' })).ok).toBe(true);
-    const before = shadowCounts()['connection.view'] ?? { agreed: 0, disagreed: 0, intended: 0 };
+    const before = shadowCounts()['connection.view'];
     const { items } = await f.api.listTodos(agent, task.id);
     expect(items.find((item) => item.requestId === id)).toMatchObject({ kind: 'connection', mayDecide: false });
     expect(takeDisagreements()).toEqual([]);
-    expect(shadowCounts()['connection.view']).toEqual({ ...before, intended: before.intended + 1 });
-
-    // Any other disagreement at the same site is not D7: still audited, kept, and a failure of the suite.
-    await f.engine.shadow('connection.view', { kind: 'task-agent' }, refused([step('capability', false, 'project:owner is not held')]), async () => true);
-    expect(takeDisagreements().map((outcome) => [outcome.site, outcome.detail.rules])).toEqual([['connection.view', ['capability']]]);
-    await f.engine.shadow('connection.view', { kind: 'person' }, allowed(step('connection.person', true, 'a person')), async () => false);
-    expect(takeDisagreements().map((outcome) => outcome.site)).toEqual(['connection.view']);
+    expect(shadowCounts()['connection.view']).toEqual(before);
   });
 
   it('writes nothing when shadow mode is off (production)', async () => {
@@ -306,11 +301,13 @@ describe('shadow counts survive a restart (#1244)', () => {
   it('GET /api/authorization/engine returns the stored counts by day and in total, keeping counts since boot', async () => {
     const h = await stubGateway();
     try {
+      // An old bug a comparator here would fix on purpose, registered as beside one (wiki features/permission-engine § Migration).
+      intendedDisagreement('test.read.counted', 'T1: a fixed old bug', (outcome) => Array.isArray(outcome.detail.rules) && outcome.detail.rules.includes('connection.person'));
       // Stored before intended disagreements were counted apart: they read as none.
-      await h.store.kvSet('authz-shadow:2026-12-01:spend.view', JSON.stringify({ agreed: 4, disagreed: 0 }));
-      await h.store.kvSet('authz-shadow:2026-12-02:spend.view', JSON.stringify({ agreed: 2, disagreed: 1 }));
-      await recordShadow({ site: 'connection.view', engine: false, legacy: true, detail: { rules: ['connection.person'] }, at: Date.UTC(2026, 11, 2, 9) }, undefined, h.store);
-      await recordShadow({ site: 'connection.view', engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 11, 2, 8) }, undefined, h.store);
+      await h.store.kvSet('authz-shadow:2026-12-01:test.read.stored', JSON.stringify({ agreed: 4, disagreed: 0 }));
+      await h.store.kvSet('authz-shadow:2026-12-02:test.read.stored', JSON.stringify({ agreed: 2, disagreed: 1 }));
+      await recordShadow({ site: 'test.read.counted', engine: false, legacy: true, detail: { rules: ['connection.person'] }, at: Date.UTC(2026, 11, 2, 9) }, undefined, h.store);
+      await recordShadow({ site: 'test.read.counted', engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 11, 2, 8) }, undefined, h.store);
       const { token } = await h.tokens.mintPrincipal('user:ops', ['diagnostic:read']);
       const read = async (query = '') => {
         const res = await fetch(`${h.base}/api/authorization/engine${query}`, { headers: { authorization: `Bearer ${token}` } });
@@ -321,17 +318,17 @@ describe('shadow counts survive a restart (#1244)', () => {
       expect(all.body.shadow).toBeTypeOf('object');
       // Counted in memory a moment ago, but read as stored: the read flushes this process's counts first.
       expect(all.body.shadowByDay).toEqual({
-        '2026-12-01': { 'spend.view': { agreed: 4, disagreed: 0, intended: 0 } },
-        '2026-12-02': { 'spend.view': { agreed: 2, disagreed: 1, intended: 0 }, 'connection.view': { agreed: 1, disagreed: 0, intended: 1 } },
+        '2026-12-01': { 'test.read.stored': { agreed: 4, disagreed: 0, intended: 0 } },
+        '2026-12-02': { 'test.read.stored': { agreed: 2, disagreed: 1, intended: 0 }, 'test.read.counted': { agreed: 1, disagreed: 0, intended: 1 } },
       });
-      expect(all.body.shadowTotal['spend.view']).toEqual({ agreed: 6, disagreed: 1, intended: 0, days: 2 });
-      expect(all.body.shadowTotal['connection.view']).toEqual({ agreed: 1, disagreed: 0, intended: 1, days: 1 });
-      expect(all.body.shadow['connection.view']).toMatchObject({ intended: expect.any(Number) });
+      expect(all.body.shadowTotal['test.read.stored']).toEqual({ agreed: 6, disagreed: 1, intended: 0, days: 2 });
+      expect(all.body.shadowTotal['test.read.counted']).toEqual({ agreed: 1, disagreed: 0, intended: 1, days: 1 });
+      expect(all.body.shadow['test.read.counted']).toMatchObject({ intended: expect.any(Number) });
       // What each site's intended disagreements are, as registered beside its comparator.
-      expect(all.body.intendedDisagreements['connection.view']).toEqual([expect.stringMatching(/^D7\b/)]);
+      expect(all.body.intendedDisagreements['test.read.counted']).toEqual(['T1: a fixed old bug']);
       const since = await read('?since=2026-12-02');
       expect(Object.keys(since.body.shadowByDay)).toEqual(['2026-12-02']);
-      expect(since.body.shadowTotal['spend.view']).toEqual({ agreed: 2, disagreed: 1, intended: 0, days: 1 });
+      expect(since.body.shadowTotal['test.read.stored']).toEqual({ agreed: 2, disagreed: 1, intended: 0, days: 1 });
       expect((await read('?since=yesterday')).status).toBe(400);
     } finally { await h.close(); }
   });

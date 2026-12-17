@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { rememberSubscriptionCatalog } from './catalog.js';
 import type { Store } from '../store/db.js';
-import { COMPUTE_MARKUP_MAX_PERCENT, COMPUTE_PACK, HOSTED_PLANS, STORAGE_PACK, hostedMonthlyPriceCents, hostedStorageQuotaBytes, isHostedPlanId,
+import { COMPUTE_MARKUP_MAX_PERCENT, COMPUTE_PACK, HOSTED_PLANS, MAX_GIFTED_COMPUTE_PACKS, STORAGE_PACK, hostedMonthlyPriceCents, hostedStorageQuotaBytes, isHostedPlanId,
   type HostedPlanId } from '../domain/entitlements.js';
 import { managedStorageLocationId } from '../store/storage-locations.js';
 import type { SubscriptionRuntimeConfig } from '../launch/settings.js';
@@ -406,7 +406,8 @@ export class SubscriptionBillingService {
     // Credit packs are one-time charges on the compute pack product.
     const computePack = { ...COMPUTE_PACK, available: Boolean(catalog?.computePackProductId) };
     const retired = await retiredComputePacks(this.store, organizationId);
-    const computePackGift = await this.store.computePackGift(organizationId);
+    // A monthly gift from before gifts were one-time, until its last month ends.
+    const monthlyComputeGift = await this.store.computePackGift(organizationId);
     // What the subscription bills each month: its plan and seats, and its packs.
     const billedMonthlyPriceCents = account?.subscriptionId && ['active', 'trialing', 'past_due'].includes(status)
       ? billedMonthlyCents(account) : null;
@@ -414,7 +415,7 @@ export class SubscriptionBillingService {
     return { managed: true, providerConfigured: (await provider.configured()), plan, billedPlan, status, seats, gift, pendingRequest, pendingCheckout,
       billedMonthlyPriceCents,
       storagePacks: account?.storagePacks ?? 0, storagePack, storagePackGift, giftedStoragePacks: storagePackGift?.packs ?? 0,
-      computePacks: account?.computePacks ?? 0, computePack, computePackGift, giftedComputePacks: computePackGift?.packs ?? 0,
+      computePacks: account?.computePacks ?? 0, computePack, monthlyComputeGift, giftedComputePacks: monthlyComputeGift?.packs ?? 0,
       // Monthly compute packs a subscription still carries (no longer sold),
       // and when their credit stops: at the renewal that removes them.
       monthlyComputePacks: Math.max(account?.computePacks ?? 0, retired && retired.until > Date.now() ? retired.packs : 0),
@@ -479,17 +480,39 @@ export class SubscriptionBillingService {
     });
   }
 
-  /** Complimentary compute packs, like gifted storage packs: counted on any
-   * plan (the operator's way to offer a trial), kept until removed (0 removes). */
-  async giftComputePacks(organizationId: string, packs: unknown, grantedBy: string, key: string) {
+  /** Complimentary $10 packs, given once (owner, 2026-12-11): prepaid credit
+   * like bought packs (12-month expiry, the same place in the spend order),
+   * recorded as gifted, with no charge and no tax. Each call is a new gift;
+   * the same Idempotency-Key returns the first. */
+  async giftComputePacks(organizationId: string, packs: unknown, grantedBy: string, key: string, note?: unknown) {
     if (!this.hosted) throw new Error('compute pack gifts are only available on hosted installations');
     this.requireKey(key);
-    if (typeof packs !== 'number' || !Number.isSafeInteger(packs) || packs < 0 || packs > 1000)
-      throw new Error('gifted compute packs must be a whole number from 0 to 1000');
+    if (packs === 0) throw new Error('gifted $10 packs are one-time: to take a gift back, remove it (POST …/subscription/gift-compute-remove {id})');
+    if (typeof packs !== 'number' || !Number.isSafeInteger(packs) || packs < 1 || packs > MAX_GIFTED_COMPUTE_PACKS)
+      throw new Error(`gifted $10 packs must be a whole number from 1 to ${MAX_GIFTED_COMPUTE_PACKS}`);
+    if (note !== undefined && note !== null && (typeof note !== 'string' || note.length > 500))
+      throw new Error('a gift note must be text of at most 500 characters');
     return this.store.transaction(async () => {
       if (!(await this.store.getOrganization(organizationId))) throw new Error('organization not found');
-      return this.idempotent(organizationId, `gift-compute:${packs}`, key, async () => {
-        await this.store.setComputePackGift(organizationId, packs, grantedBy);
+      return this.idempotent(organizationId, `gift-compute:${packs}:${note ?? ''}`, key, async () => {
+        const gift = await this.store.grantComputeGift({ organizationId, packs, grantedBy, ...(typeof note === 'string' ? { note } : {}),
+          requestKey: `gift:${key}` });
+        return { ...(await this.current(organizationId)), granted: { id: gift.id, packs: gift.packs, creditMicros: gift.creditMicros,
+          settledAt: gift.settledAt, expiresAt: gift.expiresAt } };
+      });
+    });
+  }
+
+  /** Takes a gift of $10 packs back: only what it has left; what it already
+   * paid for stays paid. Removing it again changes nothing. */
+  async removeComputeGift(organizationId: string, id: unknown, removedBy: string, key: string) {
+    if (!this.hosted) throw new Error('compute pack gifts are only available on hosted installations');
+    this.requireKey(key);
+    if (typeof id !== 'string' || !id) throw new Error('name the gift to remove: {id}');
+    return this.store.transaction(async () => {
+      if (!(await this.store.getOrganization(organizationId))) throw new Error('organization not found');
+      return this.idempotent(organizationId, `gift-compute-remove:${id}`, key, async () => {
+        await this.store.removeComputeGift(organizationId, id, removedBy);
         return this.current(organizationId);
       });
     });

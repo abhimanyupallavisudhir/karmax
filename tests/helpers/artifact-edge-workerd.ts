@@ -1,12 +1,5 @@
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
-import { createRequire } from 'node:module';
 import { bundleArtifactEdge } from '../../src/ops/artifact-edge-deploy.js';
-import { COMPATIBILITY_DATE } from '../../src/ops/repository-edge-deploy.js';
-import { findFreePortFrom } from '../../src/util/ports.js';
+import { serveWorkerd } from './workerd.js';
 
 /**
  * The artifact edge Worker (src/edge/artifact-worker.ts), bundled as it is
@@ -26,13 +19,9 @@ export interface ArtifactEdgeServer {
   close(): void;
 }
 
-export async function startArtifactEdge(options: { objects: Record<string, Buffer>; key: string; origin: string; wholeChunkDelayMs?: number }): Promise<ArtifactEdgeServer> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-edge-workerd-'));
-  const port = await findFreePortFrom(18_700);
+export async function startArtifactEdge(options: { objects: Record<string, Buffer>; key: string; origin: string; wholeChunkDelayMs?: number; build?: string }): Promise<ArtifactEdgeServer> {
   const names = Object.keys(options.objects);
-  names.forEach((_, i) => fs.writeFileSync(path.join(dir, `object-${i}.bin`), options.objects[names[i]!]!));
-  fs.writeFileSync(path.join(dir, 'artifact.js'), await bundleArtifactEdge());
-  fs.writeFileSync(path.join(dir, 'harness.js'), `
+  const harness = `
 import worker from './artifact.js';
 ${names.map((_, i) => `import object${i} from './object-${i}.bin';`).join('\n')}
 const OBJECTS = { ${names.map((name, i) => `${JSON.stringify(name)}: new Uint8Array(object${i})`).join(', ')} };
@@ -52,37 +41,14 @@ const BUCKET = {
     } }) };
   },
 };
-export default { fetch: (request, env) => worker.fetch(request, { BUCKET, URL_KEY: env.URL_KEY, ORIGIN: env.ORIGIN }) };
-`);
-  fs.writeFileSync(path.join(dir, 'config.capnp'), `using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  services = [ (name = "main", worker = .edge) ],
-  sockets = [ (name = "http", address = "127.0.0.1:${port}", http = (), service = "main") ],
-);
-const edge :Workerd.Worker = (
-  modules = [
-    (name = "harness.js", esModule = embed "harness.js"),
-    (name = "artifact.js", esModule = embed "artifact.js"),
-${names.map((_, i) => `    (name = "object-${i}.bin", data = embed "object-${i}.bin"),`).join('\n')}
-  ],
-  compatibilityDate = "${COMPATIBILITY_DATE}",
-  bindings = [ (name = "URL_KEY", text = ${JSON.stringify(options.key)}), (name = "ORIGIN", text = ${JSON.stringify(options.origin)}) ],
-);
-`);
-  const binary = path.join(path.dirname(createRequire(import.meta.url).resolve('workerd/package.json')), 'bin', 'workerd');
-  const child = spawn(binary, ['serve', path.join(dir, 'config.capnp')], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let log = '';
-  child.stdout.on('data', (chunk) => { log += chunk; });
-  child.stderr.on('data', (chunk) => { log += chunk; });
-  const close = () => { child.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); };
-  const url = `http://127.0.0.1:${port}`;
-  for (let attempt = 0; ; attempt++) {
-    const ready = await new Promise<boolean>((resolve) => http.get(`${url}/`, (response) => { response.resume(); resolve(response.statusCode === 200); })
-      .on('error', () => resolve(false)));
-    if (ready) return { url, close };
-    if (attempt > 150 || child.exitCode !== null) { close(); throw new Error(`workerd did not start:\n${log}`); }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+export default { fetch: (request, env) => worker.fetch(request, { BUCKET, URL_KEY: env.URL_KEY, ORIGIN: env.ORIGIN, BUILD: env.BUILD }) };
+`;
+  const server = await serveWorkerd({
+    modules: [{ name: 'harness.js', esModule: harness }, { name: 'artifact.js', esModule: await bundleArtifactEdge() },
+      ...names.map((name, i) => ({ name: `object-${i}.bin`, data: options.objects[name]! }))],
+    bindings: { URL_KEY: options.key, ORIGIN: options.origin, ...(options.build ? { BUILD: options.build } : {}) },
+  });
+  return { url: server.url, close: server.close };
 }
 
 /** A valid PDF of `pages` pages, each a line of text over an incompressible

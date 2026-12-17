@@ -10,7 +10,9 @@ import type { ReviewAction, ReviewInfo } from '../domain/types.js';
 
 /** Review captions are orientation, not a second place for the agent's final answer. */
 export const MAX_REVIEW_TEXT_LENGTH = 280;
-const MAX_ACTIONS = 20;
+/** At most this many actions per Review, and per Status item's attachments: one limit for both. */
+export const MAX_REVIEW_ACTIONS = 20;
+const MAX_ACTIONS = MAX_REVIEW_ACTIONS;
 const MAX_LINKS = 20;
 const MAX_LABEL = 120;
 const MAX_URL = 2048;
@@ -67,6 +69,22 @@ function action(value: unknown, index: number): ReviewAction {
   };
 }
 
+/**
+ * A list of `run` / `open` actions as an agent supplies them, checked and
+ * normalized: what `create_review_info` takes as its `actions`, and what a
+ * Status item takes as its `attachments` (wiki features/task-status §
+ * Attachments) — one shape, one set of limits.
+ */
+export function validateReviewActions(value: unknown, field = 'actions'): ReviewAction[] {
+  if (!Array.isArray(value)) return reject(`${field} must be a list`);
+  if (value.length > MAX_ACTIONS) reject(`${field} holds at most ${MAX_ACTIONS} actions; attach only the most useful ones`);
+  return value.map((entry, index) => {
+    try { return action(entry, index); } catch (error) {
+      throw error instanceof ReviewInfoRejected && field !== 'actions' ? new ReviewInfoRejected(error.message.replace(/^actions\[/, `${field}[`)) : error;
+    }
+  });
+}
+
 /** One `create_review_info` call: review info, and the earlier actions it takes down. */
 export type ReviewInfoCall = ReviewInfo & { remove?: string[] };
 
@@ -80,6 +98,7 @@ export function validateReviewInfoCall(info: ReviewInfoCall): ReviewInfoCall {
   if (summary !== undefined) out.summary = summary;
   if (info.actions !== undefined) {
     if (!Array.isArray(info.actions)) reject('actions must be a list');
+    // (A call may carry more than the total; the merged Review is bounded by assertReviewInfoTotal.)
     out.actions = info.actions.map(action);
   }
   if (info.remove !== undefined) {

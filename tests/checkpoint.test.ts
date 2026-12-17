@@ -1160,3 +1160,89 @@ it('records and tells what a restored machine could not give', async () => {
   (await store.close());
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+describe('concurrent agents\' branches (wiki planned/concurrent-agents)', () => {
+  it('carries an agent branch\'s unlanded work, and the snapshot it started from, through a fresh-clone restore and a fork', async () => {
+    const { prepareAgentWorktrees, settleAgentWorktrees, landAgentWorktrees, releaseAgentWorktrees } = await import('../src/world/agent-checkout.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-agent-branches-checkpoint-'));
+    const source = path.join(dir, 'source'); fs.mkdirSync(source);
+    await gitOrThrow(source, ['init', '-q', '-b', 'main']); await ensureIdentity(source);
+    fs.writeFileSync(path.join(source, 'a.txt'), 'base\n');
+    await gitOrThrow(source, ['add', '-A']); await gitOrThrow(source, ['commit', '-qm', 'base']);
+    const remote = path.join(dir, 'remote.git');
+    await gitOrThrow(dir, ['clone', '-q', '--bare', source, remote]);
+    const ssh = 'git@example:remote.git';
+    const store = await Store.create(':memory:');
+    const project = await store.createProject('Agent branches', { repos: [ssh], defaultBase: 'main' });
+    const task = await store.createTask({ projectId: project.id, title: 'Task', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'fixture' } });
+    const worktrees = new WorktreeProvider(path.join(dir, 'unused'));
+    const worlds = new WorldRegistry();
+    const open = async (handle: any) => {
+      const world = await worktrees.open(handle);
+      world.destroy = async () => fs.rmSync(handle.root, { recursive: true, force: true });
+      return world;
+    };
+    const target = {
+      async run(command: string) {
+        try {
+          const { stdout, stderr } = await promisify(execFile)('bash', ['-c', command], { env: { ...process.env,
+            GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file://${dir}/.insteadOf`, GIT_CONFIG_VALUE_0: 'git@example:' } });
+          return { stdout, stderr, code: 0 };
+        } catch (error: any) { return { stdout: error.stdout ?? '', stderr: error.stderr ?? '', code: 1 }; }
+      },
+      async writeFile(file: string, bytes: string | Buffer) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); },
+    };
+    worlds.register({ kind: 'checkpoint-cloud', parkable: true, async create(spec) {
+      const root = path.join(dir, `${spec.taskId}-${spec.generation ?? 1}`);
+      const provisioned = await provisionGitRepos(target, spec, { root, home: dir, sshUrlError: 'ssh only', copyGlobsWarning: '' });
+      return open({ id: spec.taskId, kind: 'checkpoint-cloud', root, base: spec.base,
+        branch: provisioned.repos[0]!.branch, repos: provisioned.repos });
+    }, open });
+    const checkpoints = new WorldCheckpointService(store, worlds, new LocalObjectStore(path.join(dir, 'objects')),
+      new CredentialBroker(new Vault(path.join(dir, 'vault'))));
+    const opened: Array<import('../src/world/types.js').World> = [];
+    try {
+      const world = await worlds.create('checkpoint-cloud', { taskId: task.id, repos: [ssh], base: 'main' });
+      opened.push(world);
+      world.handle.meta = { projectId: project.id };
+      world.handle = await store.registerWorld(world.handle, project.id) as typeof world.handle;
+      await world.writeFile('a.txt', 'the person\'s uncommitted edit\n');
+      const prepared = await prepareAgentWorktrees(world, 'agent-1', 'working-tree');
+      const agentBranch = prepared.repos[0]!.branch;
+      fs.writeFileSync(path.join(prepared.repos[0]!.root, 'agent.txt'), 'unlanded agent work\n');
+      expect((await settleAgentWorktrees(world, 'agent-1', 'Agent 1: work')).state).toBe('clean');
+      const tip = (await git(world.handle.root, ['rev-parse', agentBranch])).stdout.trim();
+      const start = (await git(world.handle.root, ['rev-parse', `refs/tavya/agent-start/${agentBranch}`])).stdout.trim();
+      const checkpoint = await checkpoints.checkpoint(world.handle);
+      expect(checkpoint.repos[0]!.agentBranches).toEqual([{ agent: 'agent-1', branch: agentBranch, headSha: tip, startSha: start }]);
+      // Nothing was pushed: the fresh clone can only get it from the checkpoint.
+      expect((await git(remote, ['show-ref', '--verify', `refs/heads/${agentBranch}`])).code).not.toBe(0);
+      await releaseAgentWorktrees(world, 'agent-1');
+      await world.destroy();
+
+      const handle = await checkpoints.restore(checkpoint.id, 'checkpoint-cloud');
+      const restored = await worlds.open(handle);
+      opened.push(restored);
+      expect((await git(handle.root, ['rev-parse', agentBranch])).stdout.trim()).toBe(tip);
+      expect((await git(handle.root, ['rev-parse', `refs/tavya/agent-start/${agentBranch}`])).stdout.trim()).toBe(start);
+      expect(fs.existsSync(path.join(handle.root, '.karmax-injection/agent-branches/_.bundle'))).toBe(false);
+      // Its worktree is re-made from the branch, and the work lands (the checkout still is the snapshot it started from).
+      const again = await prepareAgentWorktrees(restored, 'agent-1', 'working-tree');
+      expect(fs.readFileSync(path.join(again.repos[0]!.root, 'agent.txt'), 'utf8')).toBe('unlanded agent work\n');
+      expect(await landAgentWorktrees(restored, 'agent-1', 'Agent 1')).toEqual({ state: 'landed', files: ['agent.txt'] });
+      expect(fs.readFileSync(path.join(handle.root, 'a.txt'), 'utf8')).toBe('the person\'s uncommitted edit\n');
+      expect((await git(handle.root, ['rev-parse', 'HEAD^'])).stdout.trim()).toBe(start);
+      await releaseAgentWorktrees(restored, 'agent-1');
+
+      const fork = await worlds.create('checkpoint-cloud', { taskId: 'task_fork', repos: [ssh], base: 'main' });
+      opened.push(fork);
+      await checkpoints.applyFork(checkpoint.id, fork, project.id);
+      const forkBranch = `${fork.handle.branch}-agent-1`;
+      expect((await git(fork.handle.root, ['rev-parse', forkBranch])).stdout.trim()).toBe(tip);
+      expect((await git(fork.handle.root, ['rev-parse', '--verify', '--quiet', agentBranch])).code).not.toBe(0);
+    } finally {
+      await store.close(); fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

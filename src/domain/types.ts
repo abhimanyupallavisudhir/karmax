@@ -42,11 +42,13 @@ export type TaskCreatedVia =
   | { kind: 'system'; principal: string };
 
 /** A task's creator as a reader sees it (TaskView.creator). `task` is the task
- *  whose agent — or the authorized agent — created it, named only to a reader who may
+ *  whose agent — or the Authorizer — created it, named only to a reader who may
  *  read that task. */
 export interface TaskCreator {
   createdBy?: PrincipalRef;
   via?: TaskCreatedVia;
+  /** The installer that made it for `createdBy`, its sponsor (src/domain/automation-sponsor.ts). */
+  sponsoredBy?: string;
   task?: { id: string; projectId: string; num?: number; title: string };
 }
 
@@ -79,6 +81,10 @@ export interface Organization {
   /** People a Team covers when nothing bills a new seat (a gifted Team, with
    * any seats bought beside it); absent when anyone may join. */
   seatLimit?: number;
+  /** Its projects may each be opened to anyone, read-only (wiki features/public-projects). */
+  publicProjects?: true;
+  /** While `publicProjects`: its wiki is public too. */
+  publicWiki?: true;
   createdAt: number;
 }
 
@@ -127,7 +133,7 @@ export interface Avatar {
   /** The roles its forks may play; empty: any. */
   roles: string[];
   /** The project's judge (wiki features/avatars § The judge): forked only to
-   * decide the requests routed to it, while it approves. Absent on any other authorized agent. */
+   * decide the requests routed to it, while it approves. Absent on any other Authorizer. */
   duties?: { approves: boolean };
   authorization: AuthorizationSelection & {
     profileId: string;
@@ -338,6 +344,8 @@ export interface DeliveryPreferences {
   /** Which levels are pushed to the person's devices (Web Push). Read back
    * complete: a level never set takes {@link PUSH_DEFAULT_URGENCIES}. */
   pushUrgencies?: Partial<Record<Urgency, boolean>>;
+  /** Quiet hours (22:00–08:00 in the person's time zone): only critical rings then. Read back complete: on unless turned off. */
+  quietHours?: boolean;
   slack: boolean;
   routine: boolean;
 }
@@ -357,6 +365,47 @@ interface PushDeviceBase {
   createdAt: number;
   /** The last time a push service accepted a message for it. */
   lastPushedAt?: number;
+  /** The last push sent to it and what its push service answered (the push log, 7 days). */
+  lastSend?: PushSendRecord;
+}
+
+/**
+ * One push to one device and its push service's answer (wiki
+ * features/push-and-voice § Push log): `accepted` (2xx: the service took it;
+ * whether the device showed it is the device's), `gone` (404/410, the device
+ * was removed), `refused` (400/403/413: our request, the device kept),
+ * `retry` (429/5xx/network), `skipped` (a desktop app not running).
+ */
+export interface PushSend {
+  /** Its push log row's id; the device's notification carries it, so a tap or a swipe is recorded against it. */
+  id?: string;
+  deviceId: string;
+  kind: PushSubscriptionRecord['kind'];
+  label?: string;
+  /** The push service: its host for a browser (fcm.googleapis.com, web.push.apple.com, …), Firebase for a phone app, desktop app. */
+  service: string;
+  outcome: 'accepted' | 'gone' | 'refused' | 'retry' | 'skipped';
+  /** The push service's HTTP status, for a browser. */
+  status?: number;
+  detail?: string;
+}
+
+/** What a push did: showed (or replaced) a notification, closed one whose ask was answered, or a test alert. */
+export type PushSendKind = 'ring' | 'clear' | 'test';
+
+/** A push log row: a send, when, and what it was about (an inbox row, or a test alert). */
+export interface PushSendRecord extends Omit<PushSend, 'kind' | 'label'> {
+  at: number;
+  inboxId?: string;
+  taskId?: string;
+  test?: boolean;
+  /** The notification's tag (one per task or notice) and level. */
+  tag?: string;
+  urgency?: Urgency;
+  kind?: PushSendKind;
+  /** When the person tapped it, or swiped it away, on that device. */
+  openedAt?: number;
+  dismissedAt?: number;
 }
 
 /** A browser receiving Web Push (RFC 8030): its subscription. `keys` (p256dh,
@@ -449,6 +498,11 @@ export interface WorldCheckpoint {
     target?: string;
     targetPinned?: boolean;
     role?: 'project-wiki';
+    /** Concurrent agents' branches (`<branch>-agent-N`) with their unlanded
+     * work: carried in the delta as a Git bundle when `bundled`
+     * (src/world/agent-checkout.ts), and re-made on restore and fork. */
+    agentBranches?: Array<{ agent: string; branch: string; headSha: string; startSha?: string }>;
+    agentBundle?: string;
   }>;
   /** `format: 2` is a sealed manifest of chunks in `storageLocationId`
    * (src/world/checkpoint-chunks.ts); without it, one legacy KMX1 document. */
@@ -718,6 +772,13 @@ export interface Project {
    * one per organization, where its organization-wide work (Ask) lives; it
    * cannot be deleted, renamed or moved to another organization. */
   coordinator?: true;
+  /** Anyone may browse it, read-only, while its organization allows public
+   * projects (wiki features/public-projects); never the co-ordinator project. */
+  publicReadOnly?: true;
+  /** "Data too": its data folders are public as well (read-only, their current
+   * version), while the project itself is public. Members need
+   * `project:settings:read` for data, so it is an opt-in of its own. */
+  publicData?: true;
 }
 
 export interface ProjectConfig {
@@ -1092,6 +1153,9 @@ export interface ShipBranchRequest {
    *  published when the pull request is approved, before its code lands.
    *  `false`: it publishes none. Omitted: it keeps what it carries. */
   data?: boolean;
+  /** Its description, for whoever can read the repository (open_pr's
+   *  `description`). Omitted: it keeps the one it has. */
+  description?: string;
   /** The task's agent that shipped it (participant key; absent: the main
    *  agent). What its pull request later needs is said to that agent. */
   participant?: string;
@@ -1299,6 +1363,8 @@ export interface TaskList {
 export interface AttentionAsk {
   kinds: string[];
   at: number;
+  /** The loudest of them (`urgencyRank`: 0 low … 3 critical); absent ⇒ normal. */
+  urgency?: number;
   /** Asks only the task's pull requests make (SPEC §11.1): the task itself is not waiting on them. */
   pullRequests?: Array<{ checkout: string; kind: string }>;
 }
@@ -1700,7 +1766,8 @@ export interface Message {
 export interface AgentActivity {
   /** Provider item/tool id. Repeated updates with the same id replace in-place. */
   id: string;
-  kind: 'message' | 'reasoning' | 'command' | 'file' | 'tool' | 'search' | 'subagent' | 'status' | 'turn' | 'error';
+  /** `setup`: a whole setup run of tavya's (src/world/setup-log.ts), whose phases are its other steps. */
+  kind: 'message' | 'reasoning' | 'command' | 'file' | 'tool' | 'search' | 'subagent' | 'status' | 'turn' | 'error' | 'setup';
   /** `stopped`: a turn someone stopped (or whose task was cancelled). */
   phase: 'started' | 'updated' | 'completed' | 'failed' | 'stopped';
   /** Compact human-facing label, e.g. "Read package.json" or "npm test". */
@@ -1709,6 +1776,10 @@ export interface AgentActivity {
   detail?: string;
   /** A sub-agent the harness runs did it, not the task's agent: never part of its answer. */
   bySubagent?: true;
+  /** One line: `detail` is shown as its tooltip, not as Details (session-notice.ts). */
+  compact?: true;
+  /** A step the console offers beside it: turning on Long-running (session-notice.ts). */
+  suggest?: 'long-running';
 }
 
 /**
@@ -1743,7 +1814,7 @@ export interface ReviewAction {
   operation?: 'approve' | 'deny' | 'always';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
-  /** Set when served: the authorized agent called in to decide its spend request (src/platform/avatar-decisions.ts). */
+  /** Set when served: the Authorizer called in to decide its spend request (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
@@ -1783,6 +1854,10 @@ export interface ReviewInfo {
    * See the `signal_completion` note in src/agent/runtime.ts.
    */
   completion?: 'finished' | 'signalled' | 'stalled' | 'raised';
+  /** What the agent wrote for its pull request's description (open_pr's
+   *  `description`), for whoever can read the repository. The newest stands
+   *  until another replaces it (wiki features/pr-descriptions). */
+  pullRequestDescription?: string;
 }
 
 export type ActionKind = 'signal' | 'update' | 'query';
@@ -1798,7 +1873,7 @@ export interface ActionArg {
 
 // ─── Parameter schema (SPEC §10.4) — drives task forms + settings + defaults ──
 
-export type FieldType = 'text' | 'string' | 'number' | 'boolean' | 'select' | 'list' | 'repoPath' | 'branch' | 'repoBranches' | 'agent' | 'confirmer' | 'responder' | 'computer';
+export type FieldType = 'text' | 'string' | 'number' | 'boolean' | 'select' | 'list' | 'repoPath' | 'branch' | 'repoBranches' | 'agent' | 'confirmer' | 'responder' | 'computer' | 'authorizer';
 /** Per-repository base/target branches, keyed by the repository source as the
  * project lists it. A repository without an entry (or a blank name) uses the
  * task's common base/target. */
@@ -1879,6 +1954,84 @@ export interface TaskParticipant {
    * answer, its sub-tasks), beside the task's. Absent for an agent the task
    * itself waits on in its turn (that is the task's `waitingFor`). */
   waitingFor?: TaskView['waitingFor'];
+  /** Concurrent agents (wiki planned/concurrent-agents, `concurrent-agents`
+   * flag): this agent's own live turn, when it has one beside others. The
+   * main agent's is also `TaskView.agentTurn`. `waiting-memory`: admitted
+   * only once the world has room (§ Decided 3). */
+  turn?: { turnId: string; state: 'running' | 'waiting-slot' | 'waiting-memory'; provider?: Provider };
+  /** Its last turn failed and it has not run since (software-dev ≥ line stop
+   * holds, so-arena#6): the console shows it Stopped, with why. */
+  stopped?: { error: string; at: number };
+  /** Its work not yet in the task's checkout: `ready` lands when the main
+   * line is not working (`after`: whose turn it waits for), `conflict` was
+   * handed back to it. */
+  landing?: { state: 'ready' | 'conflict'; files: number; after?: string };
+}
+
+/**
+ * A called-in agent's own checkout (wiki planned/concurrent-agents § Files):
+ * a Git worktree per repository of the world on its own branch
+ * (`<task branch>-<agent key>`), ignored entries as copy-on-write overlays
+ * over hard-link snapshots of the checkout's, data folders shared. The turn
+ * runs with `workdir` as its directory and these paths as its World; every
+ * other use of the world (checkpoint, changed files, Review) keeps the real
+ * handle.
+ */
+export interface AgentCheckout {
+  /** Participant key, e.g. `agent-1`. */
+  agent: string;
+  /** Its worktree of each repository of the world, by the checkout's name. */
+  repos: Array<{ name: string; root: string; branch: string; checkoutRoot: string }>;
+  /** Its default directory (the worktree of the world's workdir). */
+  workdir: string;
+  /** Its own `PORT`. */
+  port?: number;
+  /** What the agent is told about its files (overlay, copy, shared data). */
+  notices?: string[];
+}
+
+/** How a called-in agent's turn left its checkout (`settleAgentCheckout`). */
+export interface AgentSettle {
+  /** nothing: no work to land; clean: merges into the checkout without
+   * conflict; conflict: a merge of the checkout's branch is left in progress
+   * in its worktree, conflict markers in `conflicts`. */
+  state: 'nothing' | 'clean' | 'conflict';
+  /** Files its unlanded work changes, relative to its repository, `<repo>/<path>` when several. */
+  files: string[];
+  conflicts?: string[];
+}
+
+/** A landing of a called-in agent's branch into the checkout (`landAgentCheckout`). */
+export interface AgentLanded {
+  /** landed: merged (fast-forward or merge commit); conflict: the checkout
+   * moved since it settled and now conflicts (nothing changed in the
+   * checkout); nothing: nothing to land. */
+  state: 'landed' | 'conflict' | 'nothing';
+  files: string[];
+  conflicts?: string[];
+  /** The checkout's uncommitted edits were committed first (§ Files step 4). */
+  keptEdits?: boolean;
+  /** Those commits, per repository (its name in the world): the main agent is
+   * told where its edits went (`git diff` no longer shows them). */
+  kept?: Array<{ repo: string; sha: string }>;
+}
+
+/** The share guard saw an agent open for writing a file another agent wrote
+ * (wiki planned/concurrent-agents § Data; src/world/share-guard.ts). */
+export interface ShareGuardOverwrite {
+  kind: 'overwrite';
+  at: number;
+  /** Absolute path of the file in the world. */
+  path: string;
+  /** The agent whose version was overwritten (participant key), and when it opened it for writing. */
+  writer: string;
+  writerAt?: number;
+  /** The agent that opened it for writing now. */
+  opener: string;
+  /** Its earlier version was copied to `shelf` (absolute); false: not in time, or the copy failed (`reason`). */
+  kept: boolean;
+  shelf?: string;
+  reason?: string;
 }
 
 /** A wait of an agent other than the main one (software-dev ≥1.27,
@@ -1889,8 +2042,10 @@ export interface ParticipantWait {
   /** When it ends at the latest (epoch ms); absent for an ask without one. */
   until?: number;
   /** Its question, when it asked: whom, and the ask items it opened. */
-  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
-    | { kind: 'parent' | 'responder'; detail: string; items?: string[] };
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[]; route?: 'responder' }
+    | { kind: 'parent' | 'responder'; detail: string; items?: string[];
+      /** A top-level task's question put to the agent that created it: that task (#1391). */
+      reviewerTask?: string };
   /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
   subTasks?: string[];
 }
@@ -2191,6 +2346,10 @@ export interface TaskView {
      * is resumed at the latest; `retry`: when a stage that failed on
      * infrastructure runs again (epoch ms). */
     until?: number;
+    /** An `account` wait the quota scheduler holds: `until` is when a login out of
+     * quota now resets, sooner than quota elsewhere is released ("Waiting for a
+     * Claude login · ~02:10", not "Held for higher-priority work"). */
+    untilReset?: boolean;
     /** A wait for a machine (`retry`, summary "Waiting for a machine"): the
      * tasks admitted before it in its queue (src/world/machine-wait.ts). */
     ahead?: number;
@@ -2199,20 +2358,27 @@ export interface TaskView {
     since?: number;
     /** `human`: how loudly the ask was raised; omitted means the inbox kind's default. */
     urgency?: Urgency;
+    /** `human`: what a ringing notification says (the agent's `headline`, scrubbed when shown). */
+    headline?: string;
     /** `human`: why people are asked. `input` (default) is an agent's question;
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
      * `merge` an authority the task lacks; `ci` a CI failure landing could
-     * not settle by itself (Retry CI is Confirm, or send it to the agent).
+     * not settle by itself (Retry CI is Confirm, or send it to the agent);
+     * `request` a request listed under Needs you by itself (turning on a
+     * person's browsing relay), which its wait does not list again.
      * `account`: why no model login is given yet (the account coordinator's
      * answer, read when the view is served): `planning`, `held` (for
      * higher-priority work), `quota` (none has quota left until a reset),
      * `slot` (every one with quota runs all it may), `login` (none usable). */
-    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | AccountWaitReason;
+    reason?: 'input' | 'error' | 'authorization' | 'merge' | 'ci' | 'request' | AccountWaitReason;
     /** `github`: the task repairing the failure this wait is about. */
     repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
-     * only it may answer, with respond_to_sub_task. */
+     * only it may answer, with respond_to_sub_task. `parent` on a top-level
+     * task: the task whose agent created it and was asked (a landing hold, or a
+     * question: software-dev-ask-creator-agent-v1); it answers with message_agent
+     * or respond_to_sub_task, or escalates to people. */
     reviewerTask?: string;
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
@@ -2220,7 +2386,12 @@ export interface TaskView {
     /** Whose wait this is, when it is not the main agent's: an agent called in
      * (`agent-1`), a Reviewer or the Responder pausing on its own
      * (software-dev-participant-waits-v1). */
-    participant?: string };
+    participant?: string;
+    /** `human`: the question came by the task's Responder route (a pause
+     * asking no one in particular, or a turn ending in a question), so an
+     * agent Responder could have answered it — not an escalation to named
+     * people (wiki features/automation-tips). */
+    route?: 'responder' };
   /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
    * it may still decide with respond_to_sub_task — asked itself, or while a fork
    * of it reviews (the first decision wins). */
@@ -2330,7 +2501,9 @@ export interface TaskInput {
    *  the parent's checkout `checkout` through `world`, a view of the PARENT's
    *  world narrowed to that snapshot's worktree; it has no world or agent of its
    *  own. Changes it needs go to the parent's agent, which opens it again. */
-  shippedFrom?: { taskId: string; checkout: string; world?: WorldHandleRef; data?: PullRequestData[] };
+  shippedFrom?: { taskId: string; checkout: string; world?: WorldHandleRef; data?: PullRequestData[];
+    /** The pull request's description, as its agent wrote it (open_pr's `description`). */
+    description?: string };
   command?: string;
   /** software-dev ≥1.29: when `command` (the task's own code) fails, `fail` ends the task;
    *  `agent` hands it to the Do agent with the output. */
@@ -2346,6 +2519,9 @@ export interface TaskInput {
   confirm?: ConfirmConfig;
   /** Single human or agent route for ordinary Waiting-for-input pauses. */
   responder?: ResponderConfig;
+  /** Who decides the task's requests for more (wiki features/task-authorizer): selectors,
+   *  read by the platform only (src/platform/task-authorizer.ts), never by the workflow. */
+  authorizer?: string[];
   /** A snapshot of project config, captured at creation. */
   project: ProjectConfig;
   /** Capability grant from the spawning principal. */
@@ -2361,6 +2537,10 @@ export interface TaskInput {
    * means enabled for historical executions created before the flag existed.
    */
   resolveAgentEnabled?: boolean;
+  /** Agents called into the task run their turns at the same time, each in
+   * its own checkout (`concurrent-agents` flag, read when the run starts;
+   * wiki planned/concurrent-agents). */
+  concurrentAgents?: boolean;
   /**
    * Per-field in-flight editability windows (SPEC §4.5/§5.5), copied from the
    * workflow manifest at assembly time. Lets the deterministic workflow validate
@@ -2499,6 +2679,15 @@ export interface TaskContinuation {
     waits?: Record<string, ParticipantWait>;
     /** The agent whose question this sub-task's parent answers next. */
     parentAsker?: string;
+    /** Concurrent agents (software-dev-concurrent-agents-v1): work of each
+     * agent not yet in the task's checkout, messages between each pair of
+     * agents since a person spoke, and agents that take turns as before
+     * because their own checkout could not be made. */
+    landings?: Record<string, { state: 'ready' | 'conflict'; files: number; conflicts?: string[]; rounds: number; branch?: string }>;
+    pairs?: Record<string, number>;
+    serialAgents?: string[];
+    /** Called-in agents whose last turn failed (software-dev-line-stop-holds-v1). */
+    stopped?: Record<string, { error: string; at: number; holdsReview?: boolean }>;
   };
 }
 
@@ -2546,12 +2735,17 @@ export interface ParentResponse {
  *  are the child's own task-form values (PL-11), validated when the tool ran. */
 /** A sub-task's own task-form values (create_sub_task's `params`): its agents
  * and its Computer. Everything else it shares with its parent. */
-export type SubTaskParams = { [field: `agent:${string}`]: AgentSpec } & { computer?: import('./computer.js').ComputerSpec };
+export type SubTaskParams = { [field: `agent:${string}`]: AgentSpec } & { computer?: import('./computer.js').ComputerSpec;
+  /** What it gets of the project's data (src/domain/task-data.ts), keyed by resource id. */
+  data?: import('./task-data.js').TaskData };
 
 export interface SubTaskRequest {
   title: string;
   prompt: string;
   params?: SubTaskParams;
+  /** What it gets of each data resource, in words (`describeTaskData`), for the
+   *  creating agent's tool result; not stored. */
+  dataChoices?: string[];
   /** Save it now without starting it: a draft sub-task, started later by
    *  `queue_task` (POST /api/tasks/:id/queue), when its parent prepares it. */
   draft?: boolean;
@@ -2585,7 +2779,7 @@ export interface AgentWait {
    * a sub-task's parent, a configured Responder, or its creator),
    * and `minutes`, when given, becomes the deadline after which the agent
    * carries on without it. `message` defaults to the turn's final response. */
-  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency };
+  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string };
 }
 
 /** A child-agent's explicit request up to its parent (the `raise_to_parent` tool). */

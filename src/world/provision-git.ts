@@ -1,4 +1,5 @@
 import { parseHostedUrl } from '../domain/hosted-repository.js';
+import { setupPhase } from './setup-log.js';
 import { concurrentMap } from '../util/concurrent-map.js';
 import { missingBaseAdjustment, missingTargetAdjustment } from './branch-fallback.js';
 import { remoteName, worldCheckoutNames } from '../domain/world-location.js';
@@ -121,6 +122,7 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
   const scratchName = spec.scratch ? allNames[0]! : undefined;
   const names = (spec.scratch ? allNames.slice(1) : allNames)
     .map((name, index) => spec.checkouts?.[index]?.name ?? name);
+  await setupPhase('checkout', sources.length === 1 ? 'Checking out the repository' : 'Checking out repositories', names.join(', '));
   if (multi) await runOrThrow(target, `mkdir -p ${quote(root)}`);
   const workdir = spec.scratch ? path.posix.join(root, scratchName!) : undefined;
   if (workdir) {
@@ -143,9 +145,11 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
     const token = spec.gitCredentials?.httpsTokens?.[source];
     const keyIndex = key ? uniqueKeys.indexOf(key) : -1;
     const tokenIndex = token ? uniqueTokens.indexOf(token) : -1;
-    const auth = keyIndex >= 0
+    // Never the world's own Git configuration: it sends the agent's GitHub
+    // URLs through tavya's gateway (github-gateway-config.ts), not this clone's.
+    const auth = `GIT_CONFIG_GLOBAL=/dev/null ${keyIndex >= 0
       ? `GIT_SSH_COMMAND=${quote(`ssh -i ${credentialFile(options.home, keyIndex)} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new`)} `
-      : tokenIndex >= 0 ? githubHttpsAuthPrefix(options.home, tokenIndex, spec.gitCredentials?.hostedGitBase) : '';
+      : tokenIndex >= 0 ? githubHttpsAuthPrefix(options.home, tokenIndex, spec.gitCredentials?.hostedGitBase) : ''}`;
     // A ready image already has this checkout: fetch what changed since it was built.
     const imageSha = spec.readyImage ? await reuseImageCheckout(target, spec.readyImage, source, repoRoot, auth)
       : (await cloneWithRetry(target, `${auth}git clone -q --origin origin ${quote(source)} ${quote(repoRoot)}`, repoRoot), undefined);

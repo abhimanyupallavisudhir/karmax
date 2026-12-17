@@ -100,3 +100,13 @@ it('admits up to its concurrency at once and the rest in order as they finish', 
   await queue.close();
   expect(queue.pending).toBe(0);
 });
+
+// tavya-error 2b61171469404794: a burst is not an overload. Transactions
+// queued far beyond 256 at once, each quick, are all served within the wait.
+it('serves a burst of quick transactions far beyond 256 instead of refusing it', async () => {
+  const queue = new DatabaseQueue({ concurrency: 2 });
+  const done = await Promise.all(Array.from({ length: 1_000 }, (_, i) => queue.enqueue(async () => i)));
+  expect(done).toHaveLength(1_000);
+  expect(queue.pending).toBe(0);
+  await queue.close();
+});

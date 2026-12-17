@@ -19,7 +19,7 @@ import { findFreePortFrom } from '../src/util/ports.js';
 
 /**
  * Project-owned vault items and app connections through the gateway: a Project
- * maintainer — a person, or an autonomous project's authorized agent — manages, views and
+ * maintainer — a person, or an autonomous project's Authorizer — manages, views and
  * decides requests for the project's own, and nothing else; organization
  * authority keeps working over everything.
  */
@@ -209,7 +209,7 @@ describe('app connections a project owns', () => {
     expect((await call(maintainer, 'POST', `/api/connections/${id}/refresh${q}`, {})).body).toMatchObject({ status: 'active' });
     const listed = await call(maintainer, 'GET', `/api/connections${q}`);
     expect(listed.body.find((c: any) => c.id === id)).toMatchObject({ canManage: true });
-    // An agent holding Project maintainer (an autonomous project's authorized agent) manages it too.
+    // An agent holding Project maintainer (an autonomous project's Authorizer) manages it too.
     const work = await task(shop.id);
     const avatar = await agent(work.id, shop.id, 'maintainer');
     expect((await call(avatar, 'POST', `/api/connections/${id}/disconnect`, {})).body).toMatchObject({ status: 'disconnected' });

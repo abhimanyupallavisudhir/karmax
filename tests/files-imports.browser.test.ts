@@ -117,6 +117,7 @@ it('imports a Drive folder from the Upload menu: picks the account and folder, s
 it('a paused import says why in its tray and offers Reconnect; after a reload it is still there', async () => {
   const s = await setup();
   const { page, step } = s;
+  // A paused import looks at its sign-in again every 0.5 s here, showing as running meanwhile: each check below waits out such a look.
   await s.open('site/data/raw');
   await step('the provider refuses the sign-in partway: Import paused, Reconnect', async () => {
     s.google.expireAfter = 6;
@@ -135,7 +136,7 @@ it('a paused import says why in its tray and offers Reconnect; after a reload it
   await step('a reload brings the tray back from the server', async () => {
     await page.reload();
     await page.locator('#files-body .files-row').first().waitFor();
-    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent()).toBe('Import paused');
+    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent(), { timeout: 30_000 }).toBe('Import paused');
   });
   await step('a refused look is an answer: the tray goes, and it is not asked again until the page is opened anew', async () => {
     let asked = 0;
@@ -149,7 +150,7 @@ it('a paused import says why in its tray and offers Reconnect; after a reload it
     await page.unroute(refuse);
     await page.reload();
     await page.locator('#files-body .files-row').first().waitFor();
-    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent()).toBe('Import paused');
+    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent(), { timeout: 30_000 }).toBe('Import paused');
   });
   await step('signed in again, it goes on by itself to the end, though the page’s first looks get no answer', async () => {
     // The tray asks again, less and less often, rather than stop looking (it never stays as it was for good).

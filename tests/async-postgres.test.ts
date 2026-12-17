@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import net from 'node:net';
 import { Pool } from 'pg';
-import { AsyncPostgres, DatabaseUnavailableError, keepLostConnectionsCaught } from '../src/store/async-sql.js';
+import { AsyncPostgres, DatabaseUnavailableError, keepLostConnectionsCaught, PatientPool } from '../src/store/async-sql.js';
 
 const url = process.env.KARMAX_TEST_POSTGRES_URL;
 describe.skipIf(!url)('native asynchronous PostgreSQL', () => {
@@ -109,6 +110,39 @@ describe.skipIf(!url)('native asynchronous PostgreSQL', () => {
     expect(db.maxConnections).toBe(8);
   });
 
+  // tavya-error 2b61171469404794 (2026-12-13 11:05:50 UTC): something in the
+  // gateway put more than 256 statements in flight at once, which 8
+  // connections serve in milliseconds; every statement meeting that instant
+  // was refused at once, the lifecycle sweep's four steps among them. No
+  // statement had waited even the pool's 5 s, so the database was never
+  // short: only the count was. A burst waits its turn; only a wait that
+  // outlasts its bound, or a backlog no wait could serve, is refused.
+  it('serves a burst of statements far beyond the pool, instead of refusing all but the first 256', async () => {
+    db = new AsyncPostgres(url!, { max: 2 });
+    const burst = await Promise.all(Array.from({ length: 1_000 }, (_, i) => db.query<{ n: number }>('SELECT ?::int AS n', [i])));
+    expect(burst.map(rows => rows[0]!.n)).toEqual(Array.from({ length: 1_000 }, (_, i) => i));
+    expect(db.stats.pending).toBe(0);
+  });
+
+  it('refuses a statement that waited out its admission bound for a connection', async () => {
+    db = new AsyncPostgres(url!, { max: 1, admissionWaitMs: 200 });
+    const slow = db.query('SELECT pg_sleep(0.6)');
+    await expect(db.query('SELECT 1')).rejects.toMatchObject({ name: 'DatabaseQueueTimeoutError', status: 503 });
+    await slow;
+    expect(await db.query('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+  });
+
+  // When the ceiling is reached the error says what filled it, so the
+  // caller that flooded the process is found from the report alone.
+  it('names the statements that fill the ceiling when it refuses one', async () => {
+    db = new AsyncPostgres(url!, { max: 1, maxPending: 3 });
+    const flood = [db.query('SELECT pg_sleep(0.1) AS flood'), db.query('SELECT pg_sleep(0.1) AS flood'), db.query('SELECT 2 AS other')];
+    const refused = await db.query('SELECT 1').then(() => undefined, (error: unknown) => error as Error);
+    expect(refused).toMatchObject({ name: 'DatabaseCapacityError', status: 503 });
+    expect(refused!.message).toMatch(/^database request capacity exceeded: 3 requests pending, most 2× "SELECT pg_sleep\(0\.1\) AS flood"/);
+    await Promise.all(flood);
+  });
+
   it('bounds admission and releases capacity after failures', async () => {
     db = new AsyncPostgres(url!, { max: 1, maxPending: 1 });
     const slow = db.query('SELECT pg_sleep(0.1)');
@@ -125,13 +159,56 @@ describe('a database out of reach', () => {
   let db: AsyncPostgres;
   afterEach(async () => { await db?.close(); });
 
-  it('is DatabaseUnavailableError, keeping what the driver said', async () => {
-    db = new AsyncPostgres('postgres://nobody:nothing@127.0.0.1:1/none', { max: 1 });
+  it('is DatabaseUnavailableError, keeping what the driver said, once its wait is over', async () => {
+    db = new AsyncPostgres('postgres://nobody:nothing@127.0.0.1:1/none', { max: 1, reachWaitMs: 400 });
+    const started = Date.now();
     const refused = await db.query('SELECT 1').catch((error: unknown) => error);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
     expect(refused).toBeInstanceOf(DatabaseUnavailableError);
     expect(refused).toMatchObject({ name: 'DatabaseUnavailableError', status: 503, code: 'ECONNREFUSED' });
     expect((refused as Error).message).toMatch(/^database unavailable: .*ECONNREFUSED/);
     await expect(db.transaction(async () => db.query('SELECT 1'))).rejects.toBeInstanceOf(DatabaseUnavailableError);
+  });
+
+  // PostgreSQL restarting under the app (tavya-error 7d24bf3cfe971d6f): the
+  // statements that met it waited instead of failing. Its port is a proxy here,
+  // closed (connection refused, as while the server is down) until it opens.
+  it.skipIf(!url)('waits out a server that comes back, for statements and transactions alike', async () => {
+    const target = new URL(url!);
+    const proxy = net.createServer(client => {
+      const server = net.connect(Number(target.port || 5432), target.hostname);
+      client.pipe(server).pipe(client);
+      client.on('error', () => server.destroy()); server.on('error', () => client.destroy());
+    });
+    const port = await new Promise<number>(resolve => {
+      const probe = net.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address() as net.AddressInfo; probe.close(() => resolve(port));
+      });
+    });
+    const through = new URL(url!); through.hostname = '127.0.0.1'; through.port = String(port);
+    db = new AsyncPostgres(through.href, { max: 2, reachWaitMs: 10_000 });
+    const identity = new PatientPool({ connectionString: through.href, max: 1, reachWaitMs: 10_000 });
+    try {
+      const started = Date.now();
+      const read = db.query('SELECT 1 AS one');
+      const written = db.transaction(async () => db.query('SELECT 2 AS two'));
+      const checkedOut = identity.connect();
+      const viaCallback = new Promise<unknown>((resolve, reject) =>
+        identity.query('SELECT 3 AS three', (error, result) => error ? reject(error) : resolve(result.rows)));
+      await new Promise(resolve => setTimeout(resolve, 700));
+      await new Promise<void>(resolve => proxy.listen(port, '127.0.0.1', resolve));
+      expect(await read).toEqual([{ one: 1 }]);
+      expect(await written).toEqual([{ two: 2 }]);
+      const client = await checkedOut;
+      expect((await client.query('SELECT 4 AS four')).rows).toEqual([{ four: 4 }]);
+      client.release();
+      expect(await viaCallback).toEqual([{ three: 3 }]);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(700);
+    } finally {
+      await identity.end();
+      await db.close();
+      await new Promise(resolve => proxy.close(resolve));
+    }
   });
 
   it.skipIf(!url)('never ends the process when it goes away under a connection someone holds', async () => {

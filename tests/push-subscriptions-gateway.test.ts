@@ -61,6 +61,8 @@ describe('push subscriptions through the gateway', () => {
       client: {} as any, api: {} as any, taskQueue: 'test', staticDir: home,
       agentInfo: { provider: 'mock', reason: 'push test' }, worlds: new WorldRegistry(),
       pushKeys: async () => vapid, nativePush, deliveryChannels: ['browser', 'push'],
+      pushTest: async (userId: string) => (await store.listPushSubscriptions(userId)).map((device) =>
+        ({ deviceId: device.id, kind: device.kind, label: device.label, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })),
     } as any);
     const running = await gateway.listen(await findFreePortFrom(48_700));
     base = running.url;
@@ -114,6 +116,58 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('bob', 'GET', '/api/user/push-subscriptions')).body).toHaveLength(1);
   });
 
+  // #1494: what each push service answered, and a test alert people send themselves.
+  it('shows each person their own push log and sends their own test alert', async () => {
+    for (const [method, route] of [['GET', '/api/user/push-sends'], ['POST', '/api/user/push-test']])
+      expect(routeCapability(method!, route!), `${method} ${route}`).toBe('none');
+    expect(PLATFORM_API_CATALOG.identityRequirements.humanSubject).toContain('POST /api/user/push-test');
+    expect(await call('alice', 'POST', '/api/user/push-test')).toEqual({ status: 409, body: { error: expect.stringMatching(/No device of yours has push on/) } });
+    const device = (await call('alice', 'POST', '/api/user/push-subscriptions',
+      { endpoint: 'https://fcm.googleapis.com/fcm/send/alice-laptop', keys, label: 'Chrome on Linux' })).body;
+    await store.recordPushSends('alice', [{ deviceId: device.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+      { at: Date.now(), inboxId: 'inbox_1', taskId: 'task_1' });
+    expect((await call('alice', 'POST', '/api/user/push-test', { urgency: 'urgent' })).status).toBe(400);
+    const tested = await call('alice', 'POST', '/api/user/push-test', { urgency: 'high' });
+    expect(tested).toEqual({ status: 200, body: { sent: [expect.objectContaining({ deviceId: device.id, label: 'Chrome on Linux', outcome: 'accepted' })] } });
+    const log = await call('alice', 'GET', `/api/user/push-sends?device=${device.id}`);
+    expect(log.body).toEqual([expect.objectContaining({ deviceId: device.id, service: 'fcm.googleapis.com', outcome: 'accepted', status: 201, taskId: 'task_1' })]);
+    expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body.find((entry: any) => entry.id === device.id).lastSend)
+      .toMatchObject({ outcome: 'accepted', status: 201 });
+    expect((await call('bob', 'GET', '/api/user/push-sends')).body).toEqual([]);
+    expect((await call('robot', 'GET', '/api/user/push-sends')).status).toBe(403);
+    expect((await call('robot', 'POST', '/api/user/push-test')).status).toBe(403);
+    expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${device.id}`)).status).toBe(200);
+  });
+
+  // #1546: what a device should still show, and the taps and swipes its service worker reports.
+  it('tells a person\'s devices which notifications still stand, and keeps their taps and dismissals', async () => {
+    for (const [method, route] of [['GET', '/api/push/open-tags'], ['POST', '/api/push/events']])
+      expect(routeCapability(method!, route!), `${method} ${route}`).toBe('none');
+    const org = (await store.listOrganizations('alice'))[0]!;
+    const project = await store.createProject('Tags', {}, org.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Tagged', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'alice' } });
+    await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now(), payload: { urgency: 'high' } });
+    expect((await call('alice', 'GET', '/api/push/open-tags')).body).toEqual({ tags: [`tavya:${task.id}`] });
+    expect((await call('bob', 'GET', '/api/push/open-tags')).body.tags).not.toContain(`tavya:${task.id}`);
+    expect((await call('robot', 'GET', '/api/push/open-tags')).status).toBe(403);
+    // The console's popup says the same as the push, under the same tag.
+    const listed = (await call('alice', 'GET', `/api/inbox?organizationId=${org.id}`)).body;
+    const row = (listed.items ?? listed).find((item: any) => item.taskId === task.id);
+    expect(row.alert).toMatchObject({ title: expect.stringMatching(/^Approve .+ for #\d+$/), body: 'Tagged', tag: `tavya:${task.id}` });
+
+    const device = (await call('alice', 'POST', '/api/user/push-subscriptions',
+      { endpoint: 'https://fcm.googleapis.com/fcm/send/alice-tags', keys, label: 'Chrome on Android' })).body;
+    await store.recordPushSends('alice', [{ id: 'pushsend_tap', deviceId: device.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+      { at: Date.now(), taskId: task.id, tag: `tavya:${task.id}`, urgency: 'high', kind: 'ring' });
+    expect((await call('alice', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'clicked' })).status).toBe(400);
+    expect((await call('bob', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'opened' })).body).toEqual({ recorded: false });
+    expect((await call('alice', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'opened' })).body).toEqual({ recorded: true });
+    const log = (await call('alice', 'GET', `/api/user/push-sends?device=${device.id}`)).body;
+    expect(log[0]).toMatchObject({ id: 'pushsend_tap', kind: 'ring', tag: `tavya:${task.id}`, openedAt: expect.any(Number) });
+    expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${device.id}`)).status).toBe(200);
+  });
+
   it('needs a person, and a real push service endpoint with well-formed keys', async () => {
     expect((await call('robot', 'GET', '/api/user/push-subscriptions')).status).toBe(403);
     expect((await call('robot', 'POST', '/api/user/push-subscriptions',
@@ -133,6 +187,43 @@ describe('push subscriptions through the gateway', () => {
     expect(saved.status).toBe(200);
     expect(saved.body.pushUrgencies).toEqual({ low: false, normal: true, high: true, critical: true });
     expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { pushUrgencies: { urgent: true } })).status).toBe(400);
+    // Quiet hours: on unless turned off (#1546).
+    expect(saved.body.quietHours).toBe(true);
+    const quiet = await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: false });
+    expect(quiet.body).toMatchObject({ quietHours: false, pushUrgencies: { normal: true } });
+    expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: 'yes' })).status).toBe(400);
+    expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: true })).body.quietHours).toBe(true);
+  });
+
+  // #1456: a critical ask that could ring nothing is told to the person once,
+  // until they dismiss it or a device of theirs gets push.
+  it('tells a person once that an urgent ask could not alert them', async () => {
+    const org = (await store.listOrganizations('alice'))[0]!;
+    const route = `/api/inbox/unalerted?organizationId=${org.id}`;
+    // Carol has no device (Bob has one from above).
+    await store.setOrganizationMembership(org.id, 'carol', 'member');
+    tokenFor.carol = await personToken('carol', org.id);
+    expect(routeCapability('GET', '/api/inbox/unalerted')).toBe('inbox:read');
+    expect(routeCapability('DELETE', '/api/inbox/unalerted')).toBe('inbox:write');
+    expect(await call('carol', 'GET', route)).toEqual({ status: 200, body: { missed: null } });
+    expect((await call('bob', 'GET', route)).body).toEqual({ missed: null });
+    const project = await store.createProject('Alerts', {}, org.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Verify the phone', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'carol' } });
+    await store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Open the link now', urgency: 'critical' } });
+    const shown = await call('carol', 'GET', route);
+    expect(shown.body.missed).toMatchObject({ urgency: 'critical', taskId: task.id, organizationId: org.id,
+      task: { id: task.id, title: 'Verify the phone' } });
+    // Without an organization: whichever of theirs has one.
+    expect((await call('carol', 'GET', '/api/inbox/unalerted')).body.missed).toMatchObject({ taskId: task.id, organizationId: org.id });
+    expect((await call('carol', 'DELETE', '/api/inbox/unalerted')).status).toBe(400);
+    // Only theirs, and only a person's.
+    expect((await call('alice', 'GET', route)).body).toEqual({ missed: null });
+    expect((await call('robot', 'GET', route)).status).toBe(403);
+    expect(await call('carol', 'DELETE', route)).toEqual({ status: 200, body: { missed: null } });
+    expect((await call('carol', 'GET', route)).body).toEqual({ missed: null });
+    expect(PLATFORM_API_CATALOG.identityRequirements.humanSubject).toContain('GET|DELETE /api/inbox/unalerted');
   });
 
   it('registers a phone app only once the installation has a Firebase key, and never reads its token back', async () => {

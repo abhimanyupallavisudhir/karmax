@@ -15,7 +15,8 @@ import { Store } from '../src/store/db.js';
 import { Overlays } from '../src/store/overlays.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { WorldRegistry } from '../src/world/registry.js';
-import { configureErrorReports, ERROR_EVENT_TYPE, errorReporter } from '../src/platform/error-reports.js';
+import { configureErrorReports, ERROR_EVENT_TYPE, errorReporter, FEEDBACK_EVENT_TYPE } from '../src/platform/error-reports.js';
+import { eventTypeMatches } from '../src/domain/project-events.js';
 import { ERROR_FIXER_TRIGGER } from '../src/platform/error-fixer.js';
 
 /**
@@ -110,12 +111,12 @@ describe('error reports through the gateway', () => {
     expect(routeCapability('POST', '/api/error-reports')).toBe('none');
     // Off: there is nowhere to report to, and the console is told so.
     const off = await call(tokenFor.tenantOwner!, 'POST', '/api/error-reports', { message: 'HTTP 502', where: '/tenant/app/tasks/:n' });
-    expect(await off.json()).toEqual({ reported: false });
+    expect(off.status).toBe(409);
     expect(await (await fetch(`${base}/api/meta`)).json()).toMatchObject({ errorReports: false });
     expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: ops.id })).status).toBe(200);
     expect(await (await fetch(`${base}/api/meta`)).json()).toMatchObject({ errorReports: true });
     for (let i = 0; i < 3; i++)
-      expect(await (await call(tokenFor.tenantOwner!, 'POST', '/api/error-reports', { message: 'HTTP 502', where: '/tenant/app/tasks/:n', note: 'while sending a message' })).json()).toEqual({ reported: true });
+      expect(await (await call(tokenFor.tenantOwner!, 'POST', '/api/error-reports', { message: 'HTTP 502', where: '/tenant/app/tasks/:n', note: 'while sending a message' })).json()).toMatchObject({ reported: true });
     const reported = (await store.listProjectEvents(ops.id)).filter((event) => event.type === ERROR_EVENT_TYPE && event.payload.kind === 'reported');
     expect(reported).toMatchObject([{ count: 3, source: 'tavya', payload: { name: 'Reported', message: 'HTTP 502', where: '/tenant/app/tasks/:n',
       detail: { reportedBy: 'user:owner', inTheirWords: true, note: 'while sending a message' } } }]);
@@ -136,7 +137,7 @@ describe('error reports through the gateway', () => {
     const error = 'Activity task failed → GitHub API 422: {"message":"Validation Failed"}';
     await store.saveView(task.id, { taskId: task.id, title: 'old', workflow: 'software-dev', stage: 'done', status: 'done', error,
       messages: [], actions: [], state: {}, updatedAt: failedAt } as any);
-    expect(await (await call(tokenFor.operator!, 'POST', '/api/error-reports', { taskId: task.id })).json()).toEqual({ reported: true });
+    expect(await (await call(tokenFor.operator!, 'POST', '/api/error-reports', { taskId: task.id })).json()).toMatchObject({ reported: true });
     const [reported] = (await store.listProjectEvents(ops.id)).filter((event) => event.type === ERROR_EVENT_TYPE && event.payload.taskId === task.id);
     expect(reported).toMatchObject({ occurredAt: failedAt, payload: { kind: 'reported', occurredAt: new Date(failedAt).toISOString() } });
     expect(reported!.payload.revision).toBeUndefined();
@@ -153,7 +154,7 @@ describe('error reports through the gateway', () => {
     await store.saveView(task.id, { taskId: task.id, title: 'old', workflow: 'software-dev', stage: 'do', status: 'blocked', error: 'Activity task failed → boom',
       messages: [], actions: [], state: {}, updatedAt: failedAt + 3 * 86_400_000 } as any);
     await store.db.prepare('UPDATE tasks SET statusChangedAt=? WHERE id=?').run(failedAt, task.id);
-    expect(await (await call(tokenFor.operator!, 'POST', '/api/error-reports', { taskId: task.id })).json()).toEqual({ reported: true });
+    expect(await (await call(tokenFor.operator!, 'POST', '/api/error-reports', { taskId: task.id })).json()).toMatchObject({ reported: true });
     const [reported] = (await store.listProjectEvents(ops.id)).filter((event) => event.type === ERROR_EVENT_TYPE && event.payload.taskId === task.id);
     expect(reported).toMatchObject({ occurredAt: failedAt });
     expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: null })).status).toBe(200);
@@ -258,7 +259,7 @@ describe('reporting a task\'s error from a browser session', () => {
 
   it('reads the task in its own organization, not the one the session acts in by default', async () => {
     const answer = await browser('/api/error-reports', { taskId: task.id });
-    expect(await answer.json()).toEqual({ reported: true });
+    expect(await answer.json()).toMatchObject({ reported: true });
     const [reported] = (await store.listProjectEvents(ops.id)).filter((event) => event.type === ERROR_EVENT_TYPE && event.payload.taskId === task.id);
     expect(reported).toMatchObject({ payload: { kind: 'reported', message: 'Activity task failed → restic stopped without finishing',
       detail: { reportedBy: 'user:owner' } } });
@@ -268,6 +269,153 @@ describe('reporting a task\'s error from a browser session', () => {
     const answer = await browser('/api/error-reports', { taskId: task.id }, 'krmax_session=outsider-browser');
     expect(answer.status).toBe(404);
     expect(await answer.json()).toEqual({ error: `no task ${task.id}` });
+  });
+});
+
+// #1545 (2026-12-17): an agent of another organization reported a landing stuck
+// saving its data as {title, description, severity, taskId} and was answered
+// {reported: false}, which the catalog said meant "reports go nowhere". The
+// route read only `message`; the task named was stuck, not failed, so it had
+// no error to report either, and the text was empty. A report now does what
+// its sender meant, says plainly why it cannot, and gives a receipt to follow.
+describe('reporting a bug or feedback, with a receipt', () => {
+  let home: string;
+  let store: Store;
+  let base: string;
+  let close: () => Promise<void>;
+  let ops: { id: string };
+  let fixerTaskId: string;
+  let stuck: { id: string };
+  let failed: { id: string };
+  const tokens = new TokenAuthority();
+  const tokenFor: Record<string, string> = {};
+  const call = (token: string, method: string, route: string, body?: unknown) =>
+    fetch(`${base}${route}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  const reportsOn = async (on: boolean) =>
+    expect((await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: on ? ops.id : null })).status).toBe(200);
+
+  beforeAll(async () => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-error-receipts-'));
+    fs.copyFileSync(new URL('../web/index.html', import.meta.url), path.join(home, 'index.html'));
+    store = await Store.create(':memory:');
+    configureErrorReports(store, { role: 'gateway' });
+    ops = await store.createProject('tavya');
+    const api = new Proxy({
+      engine: undefined,
+      getTaskView: async (_token: string, taskId: string) => (await store.getTask(taskId))?.lastView,
+      createTask: async (_token: string, input: any) => store.createTask({ projectId: input.projectId, title: input.title,
+        workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: input.prompt, ...input.params } }),
+    }, { get: (target, key) => key in target ? (target as any)[key] : async () => { throw new Error(`unexpected api.${String(key)}`); } });
+    const gateway = await Gateway.create({
+      store, bus: new KarmaxBus(), tokens, contributions: new ContributionRegistry(), overlays: new Overlays(),
+      client: {} as any, api, taskQueue: 'test', staticDir: home,
+      agentInfo: { provider: 'mock', reason: 'error receipts test' }, worlds: new WorldRegistry(),
+    } as any);
+    const running = await gateway.listen(await findFreePortFrom(48_800));
+    base = running.url;
+    close = running.close;
+    const tenant = await store.createOrganization({ name: 'Tenant', ownerUserId: 'owner' });
+    const data = await store.createProject('data', {}, tenant.id);
+    stuck = await store.createTask({ projectId: data.id, title: 'land the data', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' } });
+    await store.saveView(stuck.id, { taskId: stuck.id, title: 'land the data', workflow: 'software-dev', stage: 'review', status: 'active',
+      messages: [], actions: [], state: { applyingResources: true }, updatedAt: Date.now() } as any);
+    failed = await store.createTask({ projectId: data.id, title: 'broke', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' } });
+    await store.saveView(failed.id, { taskId: failed.id, title: 'broke', workflow: 'software-dev', stage: 'do', status: 'blocked',
+      error: 'Activity task failed → restic stopped without finishing', messages: [], actions: [], state: {}, updatedAt: Date.now() } as any);
+    tokenFor.operator = (await tokens.mintPrincipal('user:op', ['*'])).token;
+    // The tenant's CEO agent, another agent of the same task, and someone else in the tenant.
+    tokenFor.agent = (await tokens.mintPrincipal(`task-agent:task_ceo:do`, ORGANIZATION_GRANT_CEILING, undefined, undefined, tenant.id)).token;
+    tokenFor.sameTask = (await tokens.mintPrincipal(`task-agent:task_ceo:responder`, ORGANIZATION_GRANT_CEILING, undefined, undefined, tenant.id)).token;
+    tokenFor.outsider = (await tokens.mintPrincipal('user:outsider', ORGANIZATION_GRANT_CEILING, undefined, undefined,
+      (await store.createOrganization({ name: 'Other', ownerUserId: 'outsider' })).id)).token;
+    const saved = await call(tokenFor.operator!, 'PUT', '/api/settings/error-reports', { projectId: ops.id });
+    fixerTaskId = (await saved.json() as { settings: { fixerTaskId: string } }).settings.fixerTaskId;
+  }, 30_000);
+
+  afterAll(async () => {
+    await close?.();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('files what the agent meant: title and description are its message, the stuck task is linked, unknown fields are named', async () => {
+    const answer = await call(tokenFor.agent!, 'POST', '/api/error-reports', { title: 'Landing restarts its data save from zero',
+      description: 'Every retry starts again at the first folder.', severity: 'high', taskId: stuck.id });
+    expect(answer.status).toBe(200);
+    const receipt = await answer.json() as Record<string, unknown>;
+    expect(receipt).toEqual({ reported: true, kind: 'bug', id: expect.stringMatching(/^rep_[0-9a-f]{16}$/),
+      lookup: `/api/error-reports/${receipt.id}`, ignored: ['severity'] });
+    const [event] = (await store.listProjectEvents(ops.id)).filter((e) => e.type === ERROR_EVENT_TYPE && e.payload.taskId === stuck.id);
+    expect(event).toMatchObject({ source: 'tavya', payload: { kind: 'reported', name: 'Reported',
+      message: 'Landing restarts its data save from zero\n\nEvery retry starts again at the first folder.',
+      detail: { reportedBy: 'task-agent:task_ceo:do', inTheirWords: true } } });
+  });
+
+  it('refuses a report with nothing in it, saying what to send', async () => {
+    const empty = await call(tokenFor.agent!, 'POST', '/api/error-reports', { taskId: stuck.id, severity: 'high' });
+    expect(empty.status).toBe(400);
+    expect((await empty.json() as { error: string }).error).toMatch(/shows no error.*`message`/);
+    expect((await call(tokenFor.agent!, 'POST', '/api/error-reports', {})).status).toBe(400);
+    expect((await call(tokenFor.agent!, 'POST', '/api/error-reports', { message: 'x', kind: 'praise' })).status).toBe(400);
+  });
+
+  it('keeps a task\'s own error as the report, and the sender\'s words as its note', async () => {
+    const answer = await call(tokenFor.agent!, 'POST', '/api/error-reports', { taskId: failed.id, message: 'It stopped overnight.' });
+    expect(answer.status).toBe(200);
+    const [event] = (await store.listProjectEvents(ops.id)).filter((e) => e.type === ERROR_EVENT_TYPE && e.payload.taskId === failed.id);
+    expect(event).toMatchObject({ payload: { message: 'Activity task failed → restic stopped without finishing',
+      detail: { reportedBy: 'task-agent:task_ceo:do', note: 'It stopped overnight.' } } });
+  });
+
+  it('sends feedback to the same project as an event the fixer does not hear', async () => {
+    const answer = await call(tokenFor.agent!, 'POST', '/api/error-reports', { kind: 'feedback', title: 'Fetch files when first opened',
+      description: 'Data in parts makes every script fetch its folder first.' });
+    const receipt = await answer.json() as { id: string; kind: string };
+    expect(receipt).toMatchObject({ reported: true, kind: 'feedback', id: expect.stringMatching(/^rep_/) });
+    const [event] = (await store.listProjectEvents(ops.id)).filter((e) => e.type === FEEDBACK_EVENT_TYPE);
+    expect(event).toMatchObject({ source: 'tavya', payload: { kind: 'feedback', name: 'Feedback',
+      message: 'Fetch files when first opened\n\nData in parts makes every script fetch its folder first.', detail: { reportedBy: 'task-agent:task_ceo:do' } } });
+    expect(eventTypeMatches(ERROR_FIXER_TRIGGER.type!, FEEDBACK_EVENT_TYPE)).toBe(false);
+    expect(await (await call(tokenFor.agent!, 'GET', `/api/error-reports/${receipt.id}`)).json()).toMatchObject({ kind: 'feedback', state: 'received' });
+  });
+
+  it('lets its sender (and its task\'s other agents) follow a report to its fix, showing only their own words', async () => {
+    expect(routeCapability('GET', '/api/error-reports/rep_0123456789abcdef')).toBe('none');
+    const { id } = await (await call(tokenFor.agent!, 'POST', '/api/error-reports', { taskId: failed.id })).json() as { id: string };
+    const look = async (who = 'agent') => call(tokenFor[who]!, 'GET', `/api/error-reports/${id}`);
+    expect(await (await look()).json()).toEqual({ id, kind: 'bug', state: 'received', at: expect.any(String),
+      text: 'Activity task failed → restic stopped without finishing', where: 'stage do', taskId: failed.id });
+    expect((await look('sameTask')).status).toBe(200);
+    expect((await look('outsider')).status).toBe(404);
+    expect((await call(tokenFor.agent!, 'GET', '/api/error-reports/rep_ffffffffffffffff')).status).toBe(404);
+
+    // The fixer took it up, then its change went live.
+    const [event] = (await store.listProjectEvents(ops.id)).filter((e) => e.type === ERROR_EVENT_TYPE && e.payload.taskId === failed.id);
+    const fixer = await store.createTask({ projectId: ops.id, title: 'Fix: restic stopped (another organization\'s words)', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'p' } });
+    const run = { seriesId: fixerTaskId, key: event!.key, projectId: ops.id, organizationId: 'org_personal', seen: 1 };
+    await store.saveKeyedRun({ ...run, taskId: fixer.id, state: 'run' });
+    const fixing = await (await look()).json() as Record<string, any>;
+    expect(fixing).toMatchObject({ state: 'fixing', fix: { taskId: fixer.id } });
+    expect(JSON.stringify(fixing)).not.toContain('another organization');
+    await store.updateKeyedRun(fixerTaskId, event!.key, { liveAt: Date.parse('2026-12-18T10:00:00Z') });
+    expect(await (await look()).json()).toMatchObject({ state: 'live', fix: { taskId: fixer.id, liveAt: '2026-12-18T10:00:00.000Z' } });
+    await store.saveKeyedRun({ ...run, state: 'skipped', reason: 'the customer\'s own credential expired' });
+    expect(await (await look()).json()).toMatchObject({ state: 'declined', reason: 'the customer\'s own credential expired' });
+  });
+
+  it('says reports are off with 409 instead of an answer that reads as accepted', async () => {
+    await reportsOn(false);
+    const off = await call(tokenFor.agent!, 'POST', '/api/error-reports', { message: 'HTTP 502' });
+    expect(off.status).toBe(409);
+    expect(await off.json()).toMatchObject({ code: 'feature_off', error: expect.stringMatching(/sends error reports nowhere/) });
+    await reportsOn(true);
+  });
+
+  it('is described for agents: both kinds, the aliases and the receipt', () => {
+    const entry = (Object.values(PLATFORM_API_CATALOG).flat() as unknown[]).find((line): line is string => typeof line === 'string' && line.startsWith('POST /api/error-reports'))!;
+    for (const word of ['feedback', 'title', 'description', 'receipt', 'lookup']) expect(entry).toContain(word);
+    expect((Object.values(PLATFORM_API_CATALOG).flat() as unknown[]).some((line) => typeof line === 'string' && line.startsWith('GET /api/error-reports/:id '))).toBe(true);
   });
 });
 
@@ -283,5 +431,22 @@ describe('clientWentAway', () => {
     // A bug that happens to run after the client left is still a bug.
     expect(clientWentAway(new TypeError("Cannot read properties of undefined (reading 'id')"), gone)).toBe(false);
     expect(clientWentAway(reset, undefined)).toBe(false);
+  });
+});
+
+// #1545: the agent that could not report had only describe_platform's catalog
+// line to go on, and guessed the body. Every agent is told how, in one line.
+describe('what agents are told about reporting to tavya', () => {
+  it('names the route, both kinds and the receipt, with and without a computer', async () => {
+    const { assemblePrompt } = await import('../src/agent/prompt.js');
+    const task = { taskId: 'task_7', projectId: 'proj_1', title: 'T', prompt: 'P', project: {} } as any;
+    for (const kind of ['memory', 'none']) {
+      const prompt = assemblePrompt({ profile: { id: 'p', provider: 'mock' } as any, role: 'do', task,
+        world: { kind, root: '/w', branch: 'b', base: 'main' } as any });
+      expect(prompt).toContain('To report a bug in tavya itself, or feedback');
+      expect(prompt).toContain('platform_request(POST, "/api/error-reports"');
+      expect(prompt).toMatch(/"kind": "bug" \| "feedback"/);
+      expect(prompt).toContain('receipt: GET its `lookup`');
+    }
   });
 });

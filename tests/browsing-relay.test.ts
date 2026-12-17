@@ -7,7 +7,7 @@ import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { destinationAddresses, isPublicAddress, Mux, parseLanAllow, Throttle, encodeFrame, decodeFrame, FRAME, normalizeCaps, WINDOW } from '../src/relay/tunnel.mjs';
 import { siteOf } from '../src/relay/world-proxy.mjs';
-import { chooseRelay } from '../src/domain/browsing-relay.js';
+import { chooseRelay, pickComputer, relayBackText, sameNetwork, relayDropText, relayStatusText, relaySwitchText, type RelayComputer } from '../src/domain/browsing-relay.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
 
 describe('which addresses a relay reaches', () => {
@@ -229,5 +229,78 @@ describe('the turn’s relay session (src/agent/relay-session.ts)', () => {
       expect(relayPromptNote('off')).toBe('');
       expect(relayPromptNote('blocked')).toMatch(/use_person_computer[\s\S]*Command-line tools \(curl, git, package installs\) always use this computer's own connection/);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('which of a person’s computers carries a task (standby relays, #1481)', () => {
+  const laptop: RelayComputer = { id: 'laptop', service: false, ip: '198.51.100.7', since: 300, label: 'ThinkPad' };
+  const server: RelayComputer = { id: 'server', service: true, ip: '198.51.100.7', since: 100, label: 'home-server' };
+  const phoneHotspot: RelayComputer = { id: 'away', service: false, ip: '192.0.2.44', since: 500, label: 'ThinkPad' };
+
+  it('a new session: the installed relay over an interactive one on the same public IP; otherwise the most recently online', () => {
+    expect(pickComputer([laptop, server])?.id).toBe('server');
+    expect(pickComputer([server, phoneHotspot])?.id).toBe('away');
+    expect(pickComputer([laptop])?.id).toBe('laptop');
+    expect(pickComputer([])).toBeUndefined();
+  });
+
+  it('sticky: the bound computer while online, even when a preferred one came online later', () => {
+    expect(pickComputer([laptop, server, phoneHotspot], { relay: 'laptop', ip: laptop.ip })?.id).toBe('laptop');
+  });
+
+  it('its computer gone: one on the same public IP first (sites see no change), else the usual choice', () => {
+    const desktop: RelayComputer = { id: 'desktop', service: false, ip: '192.0.2.44', since: 50 };
+    expect(pickComputer([server, desktop, phoneHotspot], { relay: 'gone', ip: '192.0.2.44' })?.id).toBe('away');
+    expect(pickComputer([server], { relay: 'gone', ip: '192.0.2.44' })?.id).toBe('server');
+  });
+
+  it('a session bound to its person’s computer never moves to another member’s, even one that serves them always', () => {
+    const own = { owner: 'ada', sharing: DEFAULT_SHARING, online: false, member: true };
+    const bobs = { owner: 'bob', sharing: { ...DEFAULT_SHARING, people: { ada: 'use' as const } }, online: true, member: true };
+    expect(chooseRelay({ person: 'ada', candidates: [own, bobs] })).toEqual({ owner: 'bob', via: 'always-for', others: [] });
+    expect(chooseRelay({ person: 'ada', candidates: [own, bobs], boundOwner: 'ada' })).toEqual({ owner: 'ada', via: 'own', others: ['bob'] });
+    // An approval the agent asked for is its own choice, not a failover.
+    expect(chooseRelay({ person: 'ada', candidates: [own, bobs], boundOwner: 'ada', grantedOwner: 'bob' })).toMatchObject({ owner: 'bob', via: 'granted' });
+  });
+
+  it('one network: IPv4 exactly, a mapped IPv4 as its plain form, IPv6 by its /64 (privacy addresses differ per machine and rotate)', () => {
+    expect(sameNetwork('198.51.100.7', '198.51.100.7')).toBe(true);
+    expect(sameNetwork('198.51.100.7', '198.51.100.8')).toBe(false);
+    expect(sameNetwork('::ffff:198.51.100.7', '198.51.100.7')).toBe(true);
+    expect(sameNetwork('::FFFF:198.51.100.7', '0:0:0:0:0:ffff:c633:6407')).toBe(true);
+    expect(sameNetwork('::ffff:198.51.100.7', '198.51.100.8')).toBe(false);
+    // Two machines on one home network: one /64, different interface ids.
+    expect(sameNetwork('2001:db8:1:2:a1b2:c3ff:fe4d:5e6f', '2001:db8:1:2::5')).toBe(true);
+    expect(sameNetwork('2001:0db8:0001:0002::1', '[2001:db8:1:2:ffff::9%eth0]')).toBe(true);
+    // Another /64 is another place, even under the same /48.
+    expect(sameNetwork('2001:db8:1:2::5', '2001:db8:1:3::5')).toBe(false);
+    expect(sameNetwork('2001:db8:1:2::5', '198.51.100.7')).toBe(false);
+    // An address tavya could not read compares as it is.
+    expect(sameNetwork('', '')).toBe(true);
+    expect(sameNetwork('unknown', '198.51.100.7')).toBe(false);
+  });
+
+  it('the choice compares networks: the installed relay beside the laptop on IPv6, a same-/64 standby first', () => {
+    const laptop6: RelayComputer = { id: 'laptop', service: false, ip: '2001:db8:1:2:a1b2:c3ff:fe4d:5e6f', since: 300 };
+    const server6: RelayComputer = { id: 'server', service: true, ip: '2001:db8:1:2::5', since: 100 };
+    const cafe6: RelayComputer = { id: 'cafe', service: false, ip: '2001:db8:9:9::1', since: 50 };
+    expect(pickComputer([laptop6, server6])?.id).toBe('server');
+    expect(pickComputer([cafe6, server6], { relay: 'gone', ip: '2001:db8:1:2:dead::1' })?.id).toBe('server');
+    expect(pickComputer([cafe6, laptop6], { relay: 'gone', ip: '::ffff:198.51.100.7' })?.id).toBe('laptop');
+  });
+
+  it('what agents are told', () => {
+    expect(relayDropText({ ownerName: 'Abhimanyu', label: 'manyu-ThinkPad-T480', cause: 'unreachable', at: Date.UTC(2026, 11, 15, 2, 10) }))
+      .toBe('Abhimanyu’s computer (“manyu-ThinkPad-T480”) went offline at 02:10 UTC: it stopped answering, so their computer may be asleep (a closed laptop lid) or off the network. '
+        + 'Browsing goes through this task’s own connection meanwhile. If you need theirs, ask with the browser tool use_person_computer {site, ask: "person"}: '
+        + 'they get a "Turn on browsing through your computer" step that ticks itself and resumes this task when it is back.');
+    expect(relayDropText({ cause: 'stopped', at: 0 })).toMatch(/^The person’s computer went offline at 00:00 UTC: they turned it off\./);
+    expect(relaySwitchText({ ownerName: 'Ada', from: 'ThinkPad', to: 'home-server', ipChanged: false }))
+      .toBe('Ada’s computer (“ThinkPad”) went offline; browsing now goes through “home-server”, on the same network.');
+    expect(relayBackText({ ownerName: 'Ada', label: 'home-server', ipChanged: true, waited: true }))
+      .toBe('Ada’s computer (“home-server”) is online again: browsing through it works now. Its public IP address changed, so sites may treat the session as moved: re-check sign-ins before acting. Continue the work that needed it.');
+    // Offline: how to ask, never "ask them in a message".
+    expect(relayStatusText({ state: 'offline', ownTask: true })).toBe('The person’s relay is offline. If you need it, ask with use_person_computer {site, ask: "person"}: '
+      + 'they get a step to turn it on that ticks itself and resumes this task when it is online, so end your turn after asking; never ask for it in a message.');
   });
 });

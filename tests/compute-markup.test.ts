@@ -44,15 +44,16 @@ async function fixture(hosted = true) {
 describe('pricing a slice of usage', () => {
   it('charges each part of a row at the price in effect then, and the default before any change', () => {
     const changes = [{ from: 100, markupPercent: 50 }, { from: 200, markupPercent: null }, { from: 300, markupPercent: 0 }];
+    const pricing = { changes, passThroughSince: null };
     expect(computeMultiplierAt([], 0)).toBe(COMPUTE_PRICE_MULTIPLIER);
     expect([99, 100, 199, 200, 300].map((at) => computeMultiplierAt(changes, at))).toEqual([2, 1.5, 1.5, 2, 1]);
     // 0..400 costs 400: 100 at 2×, 100 at 1.5×, 100 at 2×, 100 at 1×.
-    expect(usageChargeMicros(changes, { costMicros: 400, startedAt: 0, endedAt: 400 })).toBe(200 + 150 + 200 + 100);
+    expect(usageChargeMicros(pricing, { costMicros: 400, startedAt: 0, endedAt: 400 })).toBe(200 + 150 + 200 + 100);
     // Only the part inside [150, 350).
-    expect(usageChargeMicros(changes, { costMicros: 400, startedAt: 0, endedAt: 400 }, 150, 350)).toBe(75 + 200 + 50);
+    expect(usageChargeMicros(pricing, { costMicros: 400, startedAt: 0, endedAt: 400 }, 150, 350)).toBe(75 + 200 + 50);
     // An instant (a model's spend) at its moment, and only inside the window.
-    expect(usageChargeMicros(changes, { costMicros: 10, startedAt: 150, endedAt: 150 })).toBe(15);
-    expect(usageChargeMicros(changes, { costMicros: 10, startedAt: 150, endedAt: 150 }, 160)).toBe(0);
+    expect(usageChargeMicros(pricing, { costMicros: 10, startedAt: 150, endedAt: 150 })).toBe(15);
+    expect(usageChargeMicros(pricing, { costMicros: 10, startedAt: 150, endedAt: 150 }, 160)).toBe(0);
   });
 });
 

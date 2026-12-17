@@ -18,6 +18,7 @@ const source = (relative: string) => fs.readFileSync(fileURLToPath(new URL(relat
 const FILES: Record<string, string> = {
   'session-handover.mjs': './session-handover.mjs',
   'cdp-fill.mjs': './cdp-fill.mjs',
+  'relay-route.mjs': './relay-route.mjs',
   'session.mjs': '../../browser-extension/lib/session.js',
   'seal.mjs': '../../browser-extension/lib/seal.js',
 };

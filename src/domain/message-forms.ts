@@ -98,14 +98,16 @@ export function parseForm(source: string): { form: MessageForm; error?: undefine
  *
  * A new write-only secret setting needs its own row here, marked a secret store,
  * before an agent's form may save to it: the catch-all `PUT /api/settings/*` is not one.
- * The first row that matches decides.
+ * The first row that matches decides. Not the project's environment recipe:
+ * an agent proposes that with propose_environment_change, whose commands it
+ * must have run (wiki features/project-environment).
  */
 export interface FormSaveTarget { route: string; label: string; secret?: true }
 export const FORM_SAVE_TARGETS: readonly FormSaveTarget[] = [
   { route: 'POST /api/projects/:project/secrets', label: '[{body.name} · ]{project} secrets', secret: true },
-  { route: 'PUT /api/projects/:project/environment', label: '{project} environment' },
   { route: 'PATCH /api/projects/:project', label: '{project} settings' },
   { route: 'PUT /api/settings/project/:project/:workflow', label: '{project} task defaults' },
+  { route: 'PATCH /api/settings/project/:project/:workflow', label: '{project} task defaults' },
   { route: 'PUT /api/settings/managed-compute/:provider', label: 'Managed compute · {provider}', secret: true },
   { route: 'PUT /api/settings/native-push', label: 'Phone apps · Firebase key', secret: true },
   { route: 'PUT /api/settings/included-model', label: 'Managed compute · Included model', secret: true },

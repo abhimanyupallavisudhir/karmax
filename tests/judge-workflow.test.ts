@@ -5,15 +5,15 @@ import { recordJudge } from '../src/platform/judge.js';
 import { newId } from '../src/util/id.js';
 
 /**
- * The project's authorized agent from the Task store only approves requests (owner,
+ * The project's Authorizer from the Task store only approves requests (owner,
  * 2026-12-02; wiki features/avatars § The judge) — real Temporal, activities
  * and gateway, the mock agent. A task under way whose Responder and Reviewer
  * forked it (made while it still answered and reviewed) runs them as the
  * role's plain default agent from its next turn: the developer's reach, none
- * of the authorized agent's, and nobody waits for a person. Its requests leg is in
+ * of the Authorizer's, and nobody waits for a person. Its requests leg is in
  * tests/judge.test.ts: the decision is an API call.
  */
-describe('the project’s authorized agent approves only: Responder and Reviewer forks of it run as plain agents (real Temporal + gateway, mock agent)', () => {
+describe('the project’s Authorizer approves only: Responder and Reviewer forks of it run as plain agents (real Temporal + gateway, mock agent)', () => {
   let h: Harness;
   let gateway: Awaited<ReturnType<Harness['startGateway']>>;
   beforeAll(async () => {
@@ -42,8 +42,8 @@ describe('the project’s authorized agent approves only: Responder and Reviewer
 
   /**
    * A project with a developer, and a task of theirs under way whose Responder
-   * and Reviewer fork an authorized agent with a Project maintainer's reach — as the
-   * store's authorized agent's routes did — resting; then that authorized agent is the project's
+   * and Reviewer fork an Authorizer with a Project maintainer's reach — as the
+   * store's Authorizer's routes did — resting; then that Authorizer is the project's
    * judge, approving requests only, as it is now.
    */
   async function underWay(prompt: string, routes: { responder?: string; confirm?: string }) {
@@ -66,7 +66,7 @@ describe('the project’s authorized agent approves only: Responder and Reviewer
   }
   const skipped = async (taskId: string) => (await h.store.eventsOfType(taskId, 'session.fork-skipped')).map((event) => event.payload);
 
-  it('the Responder answers as the plain default agent: the developer’s reach, none of the authorized agent’s', async () => {
+  it('the Responder answers as the plain default agent: the developer’s reach, none of the Authorizer’s', async () => {
     const { task } = await underWay('Ask now.\n@pause 30 :: input -- May I write a.txt?', { responder: '@tool my_authorization {}' });
     await expect.poll(async () => said(await view(task.id), 'responder'), { timeout: 60_000 }).toMatch(/my_authorization: /);
     const answered = held(said(await view(task.id), 'responder'));

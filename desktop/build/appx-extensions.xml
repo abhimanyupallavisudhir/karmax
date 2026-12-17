@@ -1,0 +1,4 @@
+        <!-- tavya in File Explorer: the Cloud Files provider starts at sign-in (files there open only while it runs). -->
+        <desktop:Extension Category="windows.startupTask" Executable="app\resources\tavya-files.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="tavyaFiles" Enabled="true" DisplayName="tavya Files" />
+        </desktop:Extension>

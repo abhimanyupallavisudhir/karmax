@@ -44,6 +44,10 @@ vm.runInContext(
     extractFunction('accountWaitReason'),
     extractFunction('waitingText'),
     extractFunction('waitDeadline'),
+    extractConst('WORK_STATUS'),
+    extractConst('RUN_NOW_TIP'),
+    extractFunction('workStatusKey'),
+    extractFunction('workStatusText'),
     extractFunction('presenceDetail'),
     extractConst('ACCOUNT_PROVIDER_LABELS'),
     extractFunction('storageFull'),
@@ -64,10 +68,16 @@ vm.runInContext(
     extractFunction('namedPlaces'),
     extractFunction('waitTitle'),
     extractFunction('conversationWaitNotice'),
+    extractFunction('recheckHtml'),
+    extractFunction('offersAccountRecheck'),
+    extractConst('accountWaitKey'),
+    extractConst('accountRechecks'),
     extractFunction('humanWaitDetail'),
     extractFunction('conversationTextKey'),
     extractFunction('conversationInputRequest'),
     extractConst('PARKED_WAITS'),
+    extractFunction('stoppedHold'),
+    extractFunction('taskStatus'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),
@@ -78,6 +88,8 @@ vm.runInContext(
     extractFunction('runSubRow'),
     extractFunction('runPageRow'),
     extractFunction('conversationPresence'),
+    // Its computer being set up: the phase under way (web/app.js liveSetup).
+    ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFunction),
   ].join('\n'),
   context,
 );
@@ -85,6 +97,9 @@ vm.runInContext(
 const stageLabel = context.stageLabel as (view: Record<string, any>) => string;
 const waitDeadline = context.waitDeadline as (until: number) => string;
 const waitingText = context.waitingText as (wait: Record<string, any>) => string;
+const workStatusText = context.workStatusText as (status: string, until?: number, untilReset?: boolean) => string;
+const workStatusKey = context.workStatusKey as (status: string, untilReset?: boolean) => string;
+const WORK_STATUS = vm.runInContext('WORK_STATUS', context) as Record<string, [string, string]>;
 const conversationWaitNotice = context.conversationWaitNotice as (view: Record<string, any>) => string;
 const humanWaitDetail = context.humanWaitDetail as (view: Record<string, any>) => string;
 const conversationInputRequest = context.conversationInputRequest as (
@@ -285,6 +300,10 @@ describe('waiting labels in task summaries', () => {
     expect(label({ reason: 'quota' })).toBe('Waiting for Claude quota');
     expect(waitingText({ kind: 'account', provider: 'codex', reason: 'quota' })).toBe('Waiting for Codex quota');
     expect(label({ reason: 'held', until: reset })).toBe(`Held for higher-priority work until ${waitDeadline(reset)}`);
+    // #1378: held where a login has quota, but a login out of quota resets sooner: it waits for that login.
+    expect(label({ reason: 'held', until: reset, untilReset: true })).toBe(`Waiting for a Claude login · ~${waitDeadline(reset)}`);
+    expect(label({ detail: 'Held until a login resets', until: reset })).toBe(`Waiting for a Claude login · ~${waitDeadline(reset)}`);
+    expect(waitingText({ kind: 'account', provider: 'openrouter', reason: 'held', untilReset: true })).toBe('Waiting for an OpenRouter login');
     expect(label({ reason: 'slot' })).toBe('Waiting for a free Claude login');
     expect(label({ reason: 'planning' })).toBe('Queued for Claude');
     expect(label({ reason: 'login', detail: 'No claude credential — add one, or stop this agent' })).toBe('Needs a Claude account');
@@ -301,6 +320,22 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({ kind: 'account' })).toBe('Waiting for a model login');
     for (const reason of ['quota', 'held', 'slot', 'planning', 'login', undefined])
       expect(label({ reason })).not.toMatch(/credential/i);
+  });
+
+  // The Queues page's Agent work row for such a turn, and its tooltip (#1378).
+  it('says a held row waits for a login to reset when that is what it waits for', () => {
+    const reset = Date.now() + 3_600_000;
+    expect(workStatusText('held', reset, true)).toBe(`Login resets ~${waitDeadline(reset)}`);
+    expect(workStatusText('held', reset)).toBe(`Held until ${waitDeadline(reset)}`);
+    expect(WORK_STATUS[workStatusKey('held', true)]?.[1]).toMatch(/login it may use resets/);
+    expect(workStatusKey('quota', true)).toBe('quota');
+  });
+
+  it('offers Run now on a turn waiting for a login to reset, as on any held turn', () => {
+    const html = conversationWaitNotice({ taskId: 't1', status: 'waiting',
+      waitingFor: { kind: 'account', provider: 'claude', reason: 'held', untilReset: true, until: Date.now() + 3_600_000 } });
+    expect(html).toContain('Waiting for a Claude login · ~');
+    expect(html).toContain('data-run-now="t1"');
   });
 
   it('keeps an actionable admission failure in the conversation', () => {
@@ -473,5 +508,18 @@ describe('waiting labels in task summaries', () => {
     expect(stageLabel(context.S.tasks[0].lastView)).toMatch(/^Waiting for render until /);
     expect(pause({ waitingFor: 'human', waitingDetail: 'Which region?', waitingUntil: until.getTime() })).toBe(true);
     expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs input until ${waitDeadline(until.getTime())}`);
+  });
+});
+
+describe('settings places a message names', () => {
+  const namedPlaces = context.namedPlaces as (text: string) => Array<{ label: string; href: string }>;
+  it('links Early access in Advanced, also where a message still says People', () => {
+    const early = [{ label: 'Early access', href: '/org/settings#settings-early-access' }];
+    expect(namedPlaces('Turn it on in Settings → Advanced → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Settings → People → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Organization settings → Early access.')).toEqual(early);
+    // The operator's Installation → Early access is not the organization's switch.
+    expect(namedPlaces('Moved in Installation → Early access.')).toEqual([]);
+    expect(namedPlaces('Invite them in Settings → People.')).toEqual([{ label: 'Members', href: '/org/settings#settings-people' }]);
   });
 });

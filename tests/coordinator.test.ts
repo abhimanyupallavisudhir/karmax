@@ -90,7 +90,7 @@ describe('the co-ordinator brief', () => {
     expect(role).toContain('So don\'t make changes yourself.');
     expect(role).toContain('merged, deployed or this task restarted');
     expect(role).toContain('put every such change in a task you create, and steer it from here');
-    expect(role).toContain('project wiki');
+    expect(role).toContain('project\'s Memory');
     // Fixed text only: nothing the platform must keep current.
     expect(role).not.toMatch(/\d+ hours?|tavya/);
     expect(coordinatorRolePrompt('organization')).toContain('this organization\'s CEO');

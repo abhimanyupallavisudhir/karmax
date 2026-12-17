@@ -9,6 +9,9 @@
  */
 import '../../web/task-title.js'; // sets globalThis.TavyaTaskTitle, as in the console
 import { rolePromptMarkerFor } from './coordinator.js';
+import { hasTemplate } from './project-events.js';
+import { STORE_TASKS } from './task-store.js';
+import { normalizeTriggers, type TaskTrigger } from './triggers.js';
 
 /** A task whose agent a task forks, as its automatic title names it. */
 export interface ForkSource { num?: number | null; title?: string | null }
@@ -41,6 +44,31 @@ export function givenTaskTitle(title: unknown): string | undefined {
   if (typeof title !== 'string') return undefined;
   const line = title.replace(/\s+/g, ' ').trim();
   return line ? line.slice(0, MAX_GIVEN_TITLE).trimEnd() : undefined;
+}
+
+/** How a task is named, and the triggers a title with `{{…}}` moved to. */
+export interface TaskNaming { title: string; manual: boolean; triggers?: TaskTrigger[] }
+
+/**
+ * What a title someone gave means (task #1397). With `{{…}}` placeholders, on
+ * a task an event trigger starts, it is how that trigger titles each run it
+ * starts (`EventTrigger.title`, filled from the event: "Fix: {{summary}}"),
+ * never a name for the task itself, which a list would show as written: the
+ * task keeps a name someone gave it, else is called by its Task store item
+ * ("Fix reported errors"), else automatically. Anywhere else braces are words.
+ * It titles the event triggers that have no run title of their own, or with
+ * `retitleRuns` (a rename says so) every one.
+ */
+export function taskNaming(given: string | undefined, params: TitleSource & Record<string, unknown>,
+  current?: { title: string; titleManual?: boolean }, forkOf?: ForkSource | null, retitleRuns = false): TaskNaming {
+  if (!given) return { title: derivedTaskTitle(params, forkOf), manual: false };
+  const triggers = normalizeTriggers(params);
+  if (!hasTemplate(given) || !triggers.some((trigger) => trigger.kind === 'event')) return { title: given, manual: true };
+  const titled = triggers.map((trigger) => trigger.kind === 'event' && (retitleRuns || !trigger.title) ? { ...trigger, title: given } : trigger);
+  if (current && current.titleManual !== false && current.title && !hasTemplate(current.title))
+    return { title: current.title, manual: true, triggers: titled };
+  const storeName = STORE_TASKS.find((entry) => entry.id === params.template)?.name;
+  return storeName ? { title: storeName, manual: true, triggers: titled } : { title: derivedTaskTitle(params, forkOf), manual: false, triggers: titled };
 }
 
 /** The rule before 2026-11: the raw first line of the prompt (else command),

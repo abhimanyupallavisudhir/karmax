@@ -67,7 +67,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // The organization's places are rows with their names.
     const nav = await page.locator('.rail-org-nav a').evaluateAll((els) => els.map((el) => ({
       text: el.innerText.trim(), svg: !!el.querySelector('svg'), height: el.getBoundingClientRect().height })));
-    assert.deepEqual(nav.map((row) => row.text), ['Home', 'Insights', 'Files', 'Wiki', 'Settings']);
+    assert.deepEqual(nav.map((row) => row.text), ['Home', 'Insights', 'Files', 'Memory', 'Settings']);
     for (const row of nav) {
       assert.ok(row.svg, `${row.text} keeps its icon`);
       assert.ok(row.height >= 32, `${row.text} is a comfortable row (${row.height}px)`);

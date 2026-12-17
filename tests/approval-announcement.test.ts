@@ -43,7 +43,7 @@ describe('credential approval requests are announced however they are raised', (
       const tokens = new TokenAuthority(store);
       const gateway = await Gateway.create({ store, broker, bus, tokens,
         contributions: new ContributionRegistry(), overlays: new Overlays(), client: {} as any,
-        api: { viaParent: async () => undefined, tellParentOf: async () => undefined } as any,
+        api: { viaParent: async () => undefined, tellParentOf: async () => undefined, credentialAuthorizerRoute: async () => undefined } as any,
         taskQueue: 'test', staticDir: home, agentInfo: { provider: 'mock', reason: 'announcement test' }, worlds: new WorldRegistry(),
       } as any);
       const running = await gateway.listen(await findFreePortFrom(48_700));
@@ -63,10 +63,10 @@ describe('credential approval requests are announced however they are raised', (
       for (const result of [reveal, fill, request, restore]) expect(result).toMatchObject({ status: 'needs_approval', requestId: expect.any(String) });
 
       expect(await announced()).toEqual([
-        { requestId: reveal.requestId, status: 'approval-needed', mode: 'reveal', kind: 'access', itemId: revealed.id, why: 'deploy' },
-        { requestId: fill.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: filled.id },
-        { requestId: request.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: asked.id, why: 'need it', urgency: 'critical' },
-        { requestId: restore.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: session.id },
+        { requestId: reveal.requestId, status: 'approval-needed', mode: 'reveal', kind: 'access', itemId: revealed.id, itemType: 'api-key', why: 'deploy' },
+        { requestId: fill.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: filled.id, itemType: 'login' },
+        { requestId: request.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: asked.id, itemType: 'api-key', why: 'need it', urgency: 'critical' },
+        { requestId: restore.requestId, status: 'approval-needed', mode: 'use', kind: 'access', itemId: session.id, itemType: 'session' },
       ]);
       // Live: the bus carried each one to the browser's socket.
       expect(heard.filter((event) => event.type === 'credential.approval-requested').map((event) => event.payload.requestId))

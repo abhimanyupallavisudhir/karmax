@@ -109,7 +109,8 @@ describe.each(storeBackends)('step summaries ($name)', ({ open, name }) => {
     const f = await fixture();
     const id = await f.task();
     const huge = crypto.randomBytes(bytes).toString('base64');
-    const other = `${huge.slice(0, -1)}x`, turnId = `turn-${huge}`;
+    // Another id one character off: never `huge` itself (it ends in x one time in 64).
+    const other = `${huge.slice(0, -1)}${huge.endsWith('x') ? 'y' : 'x'}`, turnId = `turn-${huge}`;
     const events = [[huge, 'started', 't'], [other, 'started', 't'], [huge, 'completed', 't'], ['short', 'completed', 't'], [huge, 'completed', turnId]] as const;
     for (const [i, [step, phase, turn]] of events.entries())
       await f.store.appendEvent({ taskId: id, type: 'agent.activity', ts: T + i,

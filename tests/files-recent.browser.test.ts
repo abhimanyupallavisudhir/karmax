@@ -33,7 +33,7 @@ it('shows Recent on the Files root, bookmarks files and folders from the menu, t
   await step('Recent starts empty, says so, and is a section of the root (no tab)', async () => {
     await page.goto(root);
     await recent.locator('.files-recent-empty', { hasText: 'Nothing yet' }).waitFor();
-    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Wiki', 'Settings']);
+    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Memory', 'Settings']);
     // Above Artifacts.
     expect(await page.evaluate(() => {
       const a = document.querySelector('#files-recent'), b = document.querySelector('#files-artifacts');

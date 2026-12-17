@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { inspectVault } from '../autonomy/vault.js';
 import { DatabaseVault } from '../autonomy/vault-database.js';
 import { databaseKek, vaultMoved } from '../autonomy/vault-backend.js';
@@ -22,8 +22,8 @@ import { isPostgresTarget, openSqlDatabase } from '../store/sql.js';
 // if it exists already: this runs before the release has started, and on the
 // first deployment of PostgreSQL support it does not.
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* not there yet */ }
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* not there yet */ }
 const dir = process.argv[2] ?? paths().vault;
 const databaseUrl = process.env.KARMAX_DATABASE_URL && isPostgresTarget(process.env.KARMAX_DATABASE_URL) ? process.env.KARMAX_DATABASE_URL : undefined;
 let report: ReturnType<typeof inspectVault>;

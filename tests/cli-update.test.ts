@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { cliVersionOf, olderVersion } from '../src/domain/cli-version.js';
-import { updateCheck, updateCheckWanted, updateCommand } from '../src/cli/update.js';
+import { longRunning, updateCheck, updateCheckWanted, updateCommand } from '../src/cli/update.js';
 
 let cache: string;
 const previous = process.env.TAVYA_CACHE_DIR;
@@ -25,6 +25,7 @@ const registry = (version: unknown, status = 200) => {
   return { calls, fetch };
 };
 const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
 
 it('compares x.y.z versions and reads the CLI from a User-Agent', () => {
   expect(olderVersion('1.0.1', '1.4.2')).toBe(true);
@@ -59,37 +60,52 @@ it('looks for updates only from a released copy, on a terminal, for people', () 
   expect(updateCheckWanted(['clone', 'acme/site'], true, 'binary', { TAVYA_NO_UPDATE_CHECK: '1' })).toBe(false);
 });
 
-it('says when npm has a newer version, asking at most once a day', async () => {
+it('says when npm has a newer version, asking at most once an hour', async () => {
   const npm = registry('1.4.2');
   const now = Date.UTC(2026, 9, 17);
   expect(await updateCheck('1.0.1', { now, fetch: npm.fetch }).notice())
     .toMatch(/^tavya 1\.4\.2 is available \(this is 1\.0\.1\)\. Update: /);
   expect(npm.calls).toEqual(['https://registry.npmjs.org/@tavya/cli/latest']);
-  // Remembered: later commands that day ask nobody, and a current copy says nothing.
-  expect(await updateCheck('1.0.1', { now: now + DAY - 1, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is available/);
+  // Remembered: later commands within the hour ask nobody, and a current copy says nothing.
+  expect(await updateCheck('1.0.1', { now: now + HOUR - 1, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is available/);
   expect(await updateCheck('1.4.2', { now: now + 60_000, fetch: npm.fetch }).notice()).toBeUndefined();
   expect(npm.calls).toHaveLength(1);
-  // A day later it asks again.
+  // An hour later it asks again: tavya publishes several releases a day (1.4.11 named 1.4.13, cached a day, while 1.4.18 was out).
   const newer = registry('1.5.0');
-  expect(await updateCheck('1.4.2', { now: now + DAY, fetch: newer.fetch }).notice()).toMatch(/^tavya 1\.5\.0 is available/);
+  expect(await updateCheck('1.4.2', { now: now + HOUR, fetch: newer.fetch }).notice()).toMatch(/^tavya 1\.5\.0 is available/);
   expect(newer.calls).toHaveLength(1);
 });
 
-it('stays silent when npm is unreachable or answers nonsense, and does not ask again that day', async () => {
+it('stays silent when npm is unreachable or answers nonsense, and waits a while before asking again', async () => {
   const now = Date.UTC(2026, 9, 17);
   const offline = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch;
   expect(await updateCheck('1.0.1', { now, fetch: offline }).notice()).toBeUndefined();
   const npm = registry('1.4.2');
   expect(await updateCheck('1.0.1', { now: now + 1000, fetch: npm.fetch }).notice()).toBeUndefined();
   expect(npm.calls).toHaveLength(0);
+  // Ten minutes on, it asks again (a failure is never remembered as an answer).
+  expect(await updateCheck('1.0.1', { now: now + 10 * 60_000, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is available/);
+  expect(npm.calls).toHaveLength(1);
 
   fs.rmSync(path.join(cache, 'update-check.json'));
   expect(await updateCheck('1.0.1', { now, fetch: registry('1.4.2', 503).fetch }).notice()).toBeUndefined();
   fs.rmSync(path.join(cache, 'update-check.json'));
   expect(await updateCheck('1.0.1', { now, fetch: registry({ evil: true }).fetch }).notice()).toBeUndefined();
-  // A failed check keeps what an earlier one found.
-  fs.writeFileSync(path.join(cache, 'update-check.json'), JSON.stringify({ checkedAt: now - 2 * DAY, latest: '1.4.2' }));
-  expect(await updateCheck('1.0.1', { now, fetch: offline }).notice()).toMatch(/1\.4\.2 is available/);
+  // A failed check keeps what an earlier one found for the notice, but not as a fresh answer: the next try asks npm.
+  fs.writeFileSync(path.join(cache, 'update-check.json'), JSON.stringify({ checkedAt: now - 2 * DAY, latest: '1.4.13' }));
+  expect(await updateCheck('1.4.11', { now, fetch: offline }).notice()).toMatch(/1\.4\.13 is available/);
+  const latest = registry('1.4.18');
+  expect(await updateCheck('1.4.11', { now: now + 10 * 60_000, fetch: latest.fetch }).notice()).toMatch(/^tavya 1\.4\.18 is available/);
+  expect(latest.calls).toHaveLength(1);
+});
+
+it('prints a running relay’s notice when it starts, not at an exit that never comes', () => {
+  expect(longRunning(['relay'])).toBe(true);
+  expect(longRunning(['relay', '--name', 'den', '--allow-lan', 'nas.local'])).toBe(true);
+  expect(longRunning(['relay', 'status'])).toBe(false);
+  expect(longRunning(['relay', 'log'])).toBe(false);
+  expect(longRunning(['relay', '--install'])).toBe(false);
+  expect(longRunning(['status'])).toBe(false);
 });
 
 it('tells the user how to update when a server refuses this CLI as too old', async () => {

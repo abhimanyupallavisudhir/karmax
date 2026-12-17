@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { GitBrokerCredential } from './git-broker.js';
 import type { World, WorldHandle } from './types.js';
-import { forgetMirroredTip, mirroredClone } from './git-mirror.js';
+import { EMPTY_TREE, forgetMirroredTip, mirroredClone, UnbornBranch } from './git-mirror.js';
 import { git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
@@ -54,7 +54,10 @@ export type FileChange =
     /** A resumable upload's bytes, stored already in its data (then `source` is unused). */
     stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  /** Into Trash. `expect`: the version the file must still be (a sync client's delete of what it last saw); else 409.
+   * `seen` (data only): the activity log's seq a sync client has read to; a folder is deleted only if nothing at or
+   * under it was logged since (else 409), checked under the data's lock (planned/files-drive P4-2). */
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   /** From this view, or `fromView` (a paste from another view or the default). */
   | { op: 'copy' | 'move'; from: string; to: string; fromView?: FileView };
 
@@ -78,9 +81,12 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
-  /** How the change came (the file activity log's `via`): an offline edit, or Files (default). */
-  via?: 'files' | 'offline';
+  /** How the change came (the file activity log's `via`): an offline edit, a sync client (the desktop apps, WebDAV), or Files (default). */
+  via?: FileChangeVia;
 }
+
+/** How a change came, as the file activity log records it. */
+export type FileChangeVia = 'files' | 'offline' | 'sync';
 
 export interface FileChangeAuthor { name: string; email: string }
 
@@ -91,6 +97,15 @@ export interface FileChangeResult {
   data?: Array<{ name: string; created?: true }>;
   /** Secrets stored (their names). */
   secrets?: string[];
+  /** Each data file written, by its Files path: the version it has now (its content identity, as Files lists it). A sync
+   * client keeps it as the version it holds, never mistaking its own write for someone else's (planned/files-drive P4-2). */
+  versions?: Record<string, string>;
+  /** Each data place changed, by its id: the version made, which its rows in the activity log carry, so a sync client
+   * knows those rows for its own (planned/files-drive P4-2). */
+  revisions?: Record<string, string>;
+  /** Each data place changed, by its id: where its version's rows sit in the activity log (their `seq`), so a sync client
+   * knows which rows it reads are older than its own change and which newer (planned/files-drive P4-2). */
+  seqs?: Record<string, number>;
 }
 
 /** Where a kept file goes, inside its repository's folder. */
@@ -103,11 +118,14 @@ export interface FileKeeping {
   /** Change a resource's files natively: one batch, applied whole (or refused
    * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
    * when this version cannot be changed so (then `restore` and `save` do it). */
-  change?(attachmentId: string, ops: DataOp[], via: 'files' | 'offline'): Promise<void>;
+  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void>;
+  /** Whether the activity log holds a change at or under `path` (inside the resource) after `seq`: a folder delete's
+   * `seen`, checked when the data is changed by restoring and saving it (the native writer checks under its lock). */
+  changedSince?(attachmentId: string, path: string, seq: number): Promise<boolean>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
-  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<void>;
+  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<{ revision?: string } | void>;
   /** A new data resource at `place`: `source` is its folder, or its one file. */
   create(projectId: string, place: KeptPlace, shape: 'directory' | 'file', source: string): Promise<string>;
   /** A new data resource at `place`, with no version yet: a resumable upload's bytes go into it as they come. */
@@ -146,7 +164,8 @@ interface GitPlace { name: string; segments: string[]; role: 'development' | 'pr
  * `expect`: the content identity a write replaces (an editor's save), or null for a new file. */
 export type DataOp =
   | { op: 'write'; path: string; source: string; expect?: string | null; stored?: { content: string[]; size: number } }
-  | { op: 'delete' | 'mkdir'; path: string }
+  | { op: 'mkdir'; path: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 /** One index operation inside a checkout. */
@@ -485,6 +504,7 @@ export class ProjectFileChanges {
         uploads.push({ rel: tmp, source: change.source });
         ops.push({ op: 'write', path: guard(change.path), tmp, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       } else if (change.op === 'copy' || change.op === 'move') ops.push({ op: change.op, from: guard(change.from), to: guard(change.to) });
+      else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) throw new FileAccessError('A delete in a task’s files can’t name a version: delete it without one.');
       else ops.push({ op: change.op, path: guard((change as { path: string }).path) });
     }
     const access = await this.deps.openWorld(places.taskId, places.handle);
@@ -587,9 +607,17 @@ export class ProjectFileChanges {
           // An editor's save checks the version it opened, as in Git.
           if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
           addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
+        } else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) {
+          // A sync client deletes only the version it saw, or a folder only as it saw it (`seen`: nothing logged inside
+          // since); both checked under the data's lock.
+          if (change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
+          addData(at.mount, { op: 'delete', path: at.inside, ...(change.expect !== undefined ? { expect: change.expect } : {}),
+            ...(change.seen !== undefined ? { seen: change.seen } : {}) });
         } else addData(at.mount, { op: change.op, path: at.inside } as DataOp);
         continue;
       }
+      if (change.op === 'delete' && change.seen !== undefined) throw new FileAccessError('Only a folder of data can be deleted as last seen in the log.');
+      if (change.op === 'delete' && change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
       if (change.op === 'write') add(at.place, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       else add(at.place, { op: change.op as 'mkdir' | 'delete', path: at.inside });
     }
@@ -618,14 +646,24 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name, created: true });
     }
     for (const [mount, ops] of byData) {
-      await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
+      const written = await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
       (result.data ??= []).push({ name: mount.name });
+      for (const [inside, version] of Object.entries(written?.versions ?? {}))
+        (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;
+      if (written?.revision) (result.revisions ??= {})[mount.id] = written.revision;
+      if (written?.seq !== undefined) (result.seqs ??= {})[mount.id] = written.seq;
     }
     for (const [place, ops] of byRepository) {
       const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
       if (commit) result.commits.push({ repository: place.name, branch: place.branch, commit });
     }
     return result;
+  }
+
+  /** A delete that names the version it saw: still that version, else 409 (gone: 404). Data checks it again under its lock. */
+  private async checkDeleted(projectId: string, view: FileView, where: string, expect: string, options: ApplyOptions): Promise<void> {
+    const current = await this.deps.files.stat(projectId, where, { data: options.data, view });
+    if (current.kind !== 'file' || current.version !== expect) throw new FileConflictError(`${where.split('/').pop()} changed since you opened it.`);
   }
 
   private async checkDataVersion(projectId: string, view: FileView, where: string, expect: string | null, options: ApplyOptions): Promise<void> {
@@ -638,7 +676,7 @@ export class ProjectFileChanges {
 
   /** One new version of a data resource: natively, its changes alone;
    * otherwise its current one restored, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: 'files' | 'offline'): Promise<void> {
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void> {
     const keeping = this.deps.keeping!;
     const stored = ops.some((op) => op.op === 'write' && op.stored);
     if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
@@ -666,10 +704,14 @@ export class ProjectFileChanges {
       const revisionId = await keeping.version(mount.id);
       const file = path.join(root, mount.segments.at(-1)!);
       fs.copyFileSync(write.source, file);
-      await keeping.save(mount.id, file, revisionId);
-      return;
+      const saved = await keeping.save(mount.id, file, revisionId);
+      return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
     }
     const { revisionId } = await keeping.restore(mount.id, root, DATA_EDIT_MAX);
+    // A folder deleted as a sync client last saw it: nothing logged inside since. Saved only on the version restored, so
+    // nothing logged after this check slips in.
+    for (const op of ops) if (op.op === 'delete' && op.seen !== undefined && (!keeping.changedSince || await keeping.changedSince(mount.id, op.path, op.seen)))
+      throw new FileConflictError(`${mount.name}: ${op.path.split('/').pop()} changed since you saw it.`);
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
     const steps: Array<Record<string, unknown>> = [];
     for (const [at, op] of ops.entries()) {
@@ -689,7 +731,8 @@ export class ProjectFileChanges {
       const message = `${mount.name}: ${answer.error || run.stderr.trim() || 'couldn’t change it'}`;
       throw answer.conflict ? new FileConflictError(message) : answer.missing ? new FileNotFoundError(message) : new FileAccessError(message);
     }
-    await keeping.save(mount.id, root, revisionId);
+    const saved = await keeping.save(mount.id, root, revisionId);
+    return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
   }
 
   /** One commit of `ops` on `place`'s branch, pushed; rebuilt once on a newer tip. */
@@ -699,12 +742,20 @@ export class ProjectFileChanges {
       const dir = `${scratch}-${attempt}`;
       fs.mkdirSync(dir, { recursive: true });
       const { env } = materializeGitCredential(dir, credential);
-      let cloned;
+      let cloned: { clone: string; release: () => Promise<void> };
       try {
         cloned = await mirroredClone(place.sshUrl, path.join(dir, 'clone'), env, { branch: place.branch, scratch: dir, scope: credential.mirrorScope });
       } catch (error) {
-        if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
-        throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
+        if (error instanceof UnbornBranch) {
+          // An empty repository: this change is its first commit.
+          const clone = path.join(dir, 'clone');
+          for (const [cwd, args] of [[dir, ['init', '-q', clone]], [clone, ['remote', 'add', 'origin', place.sshUrl]]] as const) {
+            const made = await git(cwd, [...args]);
+            if (made.code !== 0) throw new Error(`Couldn’t read ${place.name}: ${firstLine(made.stderr || made.stdout)}`);
+          }
+          cloned = { clone, release: async () => {} };
+        } else if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
+        else throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
       }
       try {
         const clone = cloned.clone;
@@ -714,8 +765,8 @@ export class ProjectFileChanges {
           if (result.code !== 0) throw new Error(firstLine(result.stderr || result.stdout || `git ${args[0]} failed`));
           return result.stdout;
         };
-        const tip = (await run(['rev-parse', 'HEAD'])).trim();
-        await run(['read-tree', tip]);
+        const tip = (await git(clone, ['rev-parse', '--verify', '--quiet', 'HEAD'])).stdout.trim();
+        if (tip) await run(['read-tree', tip]);
         // The branch's tree, read once and changed in memory: a batch of
         // thousands of files costs a few git processes, not several per file.
         const tree = new IndexModel(parseIndex(await run(['ls-files', '-s', '-z'])));
@@ -790,14 +841,14 @@ export class ProjectFileChanges {
           sources.forEach((write, at) => tree.set({ mode: write.mode, object: objects[at]!, path: write.path }));
         }
         // The index becomes the tree in memory: removals first, then what changed.
-        const zero = '0'.repeat(tip.length);
+        const zero = '0'.repeat(tip.length || EMPTY_TREE.length);
         const lines = [...tree.removed().map((rel) => `0 ${zero}\t${rel}\0`), ...tree.changed().map((entry) => `${entry.mode} ${entry.object}\t${entry.path}\0`)];
         if (lines.length) await run(['update-index', '--add', '-z', '--index-info'], lines.join(''));
         const written = (await run(['write-tree'])).trim();
-        if (written === (await run(['rev-parse', `${tip}^{tree}`])).trim()) return undefined;
+        if (written === (tip ? (await run(['rev-parse', `${tip}^{tree}`])).trim() : EMPTY_TREE)) return undefined;
         const identity = { ...indexEnv, GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email,
           GIT_COMMITTER_NAME: author.name, GIT_COMMITTER_EMAIL: author.email };
-        const made = await git(clone, ['commit-tree', written, '-p', tip, '-m', commitMessage(ops)], { env: identity });
+        const made = await git(clone, ['commit-tree', written, ...(tip ? ['-p', tip] : []), '-m', commitMessage(ops)], { env: identity });
         if (made.code !== 0) throw new Error(firstLine(made.stderr || made.stdout));
         const commit = made.stdout.trim();
         const pushed = await git(clone, ['push', '--porcelain', 'origin', `${commit}:refs/heads/${place.branch}`], { env, timeoutMs: 10 * 60_000 });
@@ -821,7 +872,7 @@ export class ProjectFileChanges {
 type LocalChange =
   | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string; stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 interface IndexEntry { mode: string; object: string; path: string }

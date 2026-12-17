@@ -1,0 +1,128 @@
+{
+  "date": "2026-12-17",
+  "machine": "x64, 8 vCPU, Node v22.16.0",
+  "propfind100k": {
+    "folder": "raw_data/flat",
+    "entries": 100000,
+    "note": "run 0 cold (a new server: index and trees not loaded), then warm; WebDAV writes each page of 5,000 entries as it reads it",
+    "webdav": [
+      {
+        "firstByteMs": 5309.3,
+        "totalMs": 6926.5,
+        "bytes": 78100608,
+        "serverRssPeakMB": 971.1,
+        "serverRssBaseMB": 362,
+        "firstChunkResponses": 6
+      },
+      {
+        "firstByteMs": 101.8,
+        "totalMs": 1612,
+        "bytes": 78100608,
+        "serverRssPeakMB": 950.4,
+        "serverRssBaseMB": 920.9,
+        "firstChunkResponses": 6
+      },
+      {
+        "firstByteMs": 123.2,
+        "totalMs": 1868.2,
+        "bytes": 78100608,
+        "serverRssPeakMB": 1026.8,
+        "serverRssBaseMB": 950.2,
+        "firstChunkResponses": 6
+      },
+      {
+        "firstByteMs": 118.1,
+        "totalMs": 1833.4,
+        "bytes": 78100608,
+        "serverRssPeakMB": 1241,
+        "serverRssBaseMB": 1057.4,
+        "firstChunkResponses": 6
+      }
+    ],
+    "files": [
+      {
+        "firstByteMs": 256.7,
+        "totalMs": 266,
+        "bytes": 7600300,
+        "serverRssPeakMB": 927.9,
+        "serverRssBaseMB": 911.5
+      },
+      {
+        "firstByteMs": 288.8,
+        "totalMs": 294.9,
+        "bytes": 7600300,
+        "serverRssPeakMB": 951.3,
+        "serverRssBaseMB": 941
+      },
+      {
+        "firstByteMs": 312.7,
+        "totalMs": 318.9,
+        "bytes": 7600300,
+        "serverRssPeakMB": 1051.9,
+        "serverRssBaseMB": 1025.5
+      },
+      {
+        "firstByteMs": 294,
+        "totalMs": 300.3,
+        "bytes": 7600300,
+        "serverRssPeakMB": 1266.1,
+        "serverRssBaseMB": 1239.6
+      }
+    ]
+  },
+  "range5g": {
+    "file": "raw_data/media/video-5g.bin",
+    "bytes": 5368709120,
+    "rangeBytes": 1048576,
+    "webdavMs": [
+      430.3,
+      147.5,
+      140.8,
+      121.8,
+      108.2
+    ],
+    "filesMs": [
+      106,
+      137.6,
+      116.3,
+      101.2,
+      97.7
+    ],
+    "note": "the first pair after a new server loads the index; then warm"
+  },
+  "put2g": {
+    "bytes": 2147483648,
+    "webdav": {
+      "totalS": 27.97,
+      "throughputMiBs": 73.2,
+      "serverRssBaseMB": 1017.5,
+      "serverRssPeakMB": 1269.4,
+      "serverRssGrowthMB": 251.9,
+      "tempPeakBytes": 0
+    },
+    "filesResumable": {
+      "totalS": 26.08,
+      "throughputMiBs": 78.5,
+      "serverRssBaseMB": 1269.4,
+      "serverRssPeakMB": 1288.9,
+      "serverRssGrowthMB": 19.5,
+      "tempPeakBytes": 0
+    }
+  },
+  "put10k": {
+    "webdavMs": {
+      "median": 242.8,
+      "p90": 246.3,
+      "min": 227.8,
+      "max": 256.6
+    },
+    "filesMs": {
+      "median": 216.7,
+      "p90": 227,
+      "min": 214.5,
+      "max": 229.2
+    },
+    "runs": 20,
+    "note": "warm (2 runs dropped); WebDAV PUT = its stats (the file, its folder) + Files' upload + change; Files = POST uploads + POST changes"
+  }
+}

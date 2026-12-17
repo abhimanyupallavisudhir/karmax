@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
-import type { InboxItem, NativePushDevice } from '../domain/types.js';
+import type { InboxItem, NativePushDevice, PushSend, PushSendKind, PushSubscriptionRecord } from '../domain/types.js';
 import type { NativePush } from './native-push.js';
 import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
-import { inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
+import { DeliveryHeld, inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
+import { alertText, pushTag } from '../domain/alert-text.js';
+import { RING_DAY_MS, ringDecision } from '../domain/ring-policy.js';
+import { newId } from '../util/id.js';
 import { generateVapidKeys, sendPush, vapidKeyPair, type PushUrgency, type VapidKeyPair } from './web-push.js';
 
 /** The installation's VAPID private key (wiki features/push-and-voice). */
@@ -27,55 +30,44 @@ export function vaultVapidKeys(broker: CredentialBroker): () => Promise<VapidKey
   })().catch((error) => { loading = undefined; throw error; });
 }
 
-/** What a device shows: short, and opening where the console's inbox row would. */
-export interface PushMessage { title: string; body: string; url: string; tag: string; urgency: InboxItem['urgency'] }
+/**
+ * What a device shows (wiki features/push-and-voice § What it says, #1546):
+ * the title says what to do, the body which task; one notification per task or
+ * notice (`tag`), a new ask replacing the last; `renotify` alerts again when it
+ * replaces one (critical, or louder than what it replaces), else it updates
+ * silently. `id` is the push log row of this device's copy: a tap or a swipe
+ * is recorded against it. A close (`close: tag`) takes a notification away
+ * whose ask is answered.
+ */
+export interface PushMessage { title: string; body: string; url: string; tag: string; urgency: InboxItem['urgency']; renotify?: boolean; id?: string }
+export interface PushClose { close: string; id?: string }
 
-const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
-const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-
-/** The inbox row's own words (web/app.js inboxRowLabel), for a device. */
-function label(item: InboxItem, status?: string, ask?: string): string {
-  if (ask) return ask;
-  const subject = item.subject as Record<string, any> | undefined;
-  if (subject?.kind === 'service-limit') return subject.level === 'failed' ? `Can’t read ${subject.serviceName} usage`
-    : `${subject.serviceName} at ${Math.floor((subject.used / subject.limit) * 100)}% of its limit${subject.level === 95 ? ' — upgrade now' : ''}`;
-  if (subject?.kind === 'compute') {
-    const n = Number(subject.computers || 0), computers = `${n} parked computer${n === 1 ? '' : 's'}`;
-    if (subject.stage === 'hibernated') return `Out of credits — ${computers} hibernated`;
-    if (subject.hibernateAt) return `Out of credits — ${computers} hibernate ${day(subject.hibernateAt)}`;
-    return subject.trial ? 'Free trial over — choose a plan' : 'Out of credits — add more';
-  }
-  if (subject?.kind === 'storage') return subject.stage === 'deleted' ? 'Stored data deleted to fit the limit'
-    : `Over the storage limit — free space by ${day(subject.deleteAt)}`;
-  if (subject?.kind === 'credential') {
-    if (subject.reason === 'signed-out') return 'Signed out — sign in again';
-    const days = Math.max(0, Math.ceil((subject.expiresAt - Date.now()) / 86_400_000));
-    return `Sign-in expires ${days ? `in ${days} day${days === 1 ? '' : 's'}` : 'today'} — renew it`;
-  }
-  return item.kind === 'update' ? (status || 'update') : item.kind.replaceAll('-', ' ');
-}
-
-function title(item: InboxItem, task: DeliveryEnvelope['task'], siteName: string): string {
-  const subject = item.subject as Record<string, any> | undefined;
-  if (subject?.kind === 'credential') return `${subject.provider}:${subject.account}`;
-  if (subject?.kind === 'storage') return 'Storage';
-  if (subject?.kind === 'compute') return 'Compute';
-  if (subject?.kind === 'service-limit') return String(subject.serviceName);
-  return task?.title || siteName;
+/** Where a ring opens: the task's Status tab, on the ask (`?item=` a request id) when it is one. */
+export function pushUrl(envelope: DeliveryEnvelope, base: string): string {
+  // An ask opens on the task's Status tab, at its item; news (a finished task) opens the task.
+  if (!envelope.task || !envelope.inbox.actionable || base === '/inbox' || (envelope.inbox.subject as { kind?: string } | undefined)?.kind) return base;
+  const requestId = envelope.alert?.item;
+  const [path, query = ''] = base.split('?', 2);
+  const params = new URLSearchParams(query);
+  if (requestId) params.set('item', requestId);
+  return `${path}/status${params.size ? `?${params}` : ''}`;
 }
 
 export function pushMessage(envelope: DeliveryEnvelope, context: {
-  organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string;
+  organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string; renotify?: boolean;
 }): PushMessage {
   const { inbox, task } = envelope;
-  const number = task?.num != null ? `#${task.num} · ` : '';
+  const text = envelope.alert ?? alertText({ kind: inbox.kind, subject: inbox.subject as Record<string, unknown> | undefined,
+    ...(task ? { task: { ...(task.num != null ? { num: task.num } : {}), title: task.title, ...(task.status ? { status: task.status } : {}) } } : {}),
+    ...(context.organization ? { organizationName: context.organization.name } : {}), siteName: context.siteName });
   return {
-    title: clip(title(inbox, task, context.siteName), 120),
-    body: clip(`${number}${label(inbox, task?.status, envelope.ask)}`, 240),
-    url: inboxItemPath(inbox, task, context.organization, context.project),
-    // The console's own popup for this ask has the same tag, so one replaces the other.
-    tag: inbox.id,
+    title: text.title,
+    body: text.body,
+    url: pushUrl(envelope, inboxItemPath(inbox, task, context.organization, context.project)),
+    // One per task: the console's own popup for it has the same tag, so one replaces the other.
+    tag: pushTag(inbox.taskId),
     urgency: inbox.urgency,
+    ...(context.renotify ? { renotify: true } : {}),
   };
 }
 
@@ -106,6 +98,9 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     desktop?: DesktopPushSockets;
     fetcher?: typeof fetch;
     log?: (line: string) => void;
+    /** Until when a person counts as at a tavya page (PresenceBoard.activeUntil): their devices wait. */
+    presence?: (userId: string) => number | undefined;
+    now?: () => number;
   }) {}
 
   /** RFC 8292 §2.1: a contact for the push service's operator. */
@@ -117,54 +112,144 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     } catch { return 'mailto:webpush@localhost'; }
   }
 
+  /** A device whose sends fail for good: removed, with its reason in the log and the audit log. */
+  private async expire(device: { id: string; kind: string; label?: string }, reason: string): Promise<void> {
+    const removed = await this.options.store.expirePushSubscription(device.id, reason);
+    if (removed) this.options.log?.(`removed ${device.kind} device ${device.id}${device.label ? ` (${device.label})` : ''}: ${reason}`);
+  }
+
   async deliver(envelope: DeliveryEnvelope): Promise<void> {
+    const { store } = this.options;
+    const { inbox } = envelope;
+    const devices = await this.devices(inbox.userId);
+    if (!devices.length) return;
+    // Rings now, later or never (src/domain/ring-policy.ts).
+    const now = this.options.now?.() ?? Date.now();
+    const tag = pushTag(inbox.taskId);
+    const preferences = await store.getDeliveryPreferences(inbox.userId, inbox.organizationId);
+    const timeZone = await store.userTimeZone(inbox.userId);
+    const last = await store.lastPushRing(inbox.userId, tag, now - RING_DAY_MS);
+    const activeUntil = this.options.presence?.(inbox.userId);
+    const decision = ringDecision({ urgency: inbox.urgency, queuedAt: envelope.queuedAt ?? now, now, unread: inbox.unread,
+      ...(activeUntil ? { activeUntil } : {}), quiet: { on: preferences.quietHours !== false, ...(timeZone ? { timeZone } : {}) },
+      ringsToday: inbox.urgency === 'critical' ? 0 : await store.pushRingsSince(inbox.userId, now - RING_DAY_MS),
+      ...(last ? { last: { urgency: last.urgency } } : {}) });
+    if ('hold' in decision) throw new DeliveryHeld(decision.hold, decision.why);
+    if ('drop' in decision) {
+      this.options.log?.(`not rung for ${inbox.id}: ${decision.drop === 'read' ? 'already read' : 'over the day\'s rings'}`);
+      return;
+    }
+    const organization = await store.getOrganization(inbox.organizationId);
+    const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
+    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify: decision.renotify && !!last });
+    const sends = await this.send(inbox.userId, devices, message, { inboxId: inbox.id, taskId: inbox.taskId, tag, urgency: inbox.urgency, kind: 'ring' });
+    const retryable = sends.filter((send) => send.outcome === 'retry').map((send) => `${send.deviceId}: ${send.detail ?? send.status}`);
+    if (!sends.some((send) => send.outcome === 'accepted') && retryable.length) throw new Error(`push delivery failed: ${retryable.join('; ')}`);
+  }
+
+  /**
+   * Close the notifications of asks nobody needs any more (#1546): answered,
+   * withdrawn, read on another device, or their task ended
+   * (Store.pushClearsDue). Each device the ring reached gets `{close: tag}`,
+   * under the ring's own Topic, so a push service still holding the ring for an
+   * offline device drops it. Browsers and running desktop apps only: the phone
+   * apps' notifications are cleared when the app next opens.
+   */
+  async sweepClears(): Promise<number> {
+    const { store } = this.options;
+    let closed = 0;
+    for (const due of await store.pushClearsDue(this.options.now?.() ?? Date.now())) {
+      const devices = (await this.devices(due.userId)).filter((device) => device.kind !== 'fcm' && due.deviceIds.includes(device.id));
+      const sends = devices.length ? await this.send(due.userId, devices, { close: due.tag }, { taskId: due.taskId, tag: due.tag, urgency: due.urgency, kind: 'clear' }) : [];
+      // Nothing to send it to (a device removed, a desktop closed): settled all the same, so it is not looked at again.
+      if (!sends.some((send) => send.outcome === 'accepted'))
+        await store.recordPushSends(due.userId, [{ deviceId: due.deviceIds[0]!, kind: 'web', service: 'none', outcome: 'accepted', detail: 'no device to close it on' }],
+          { at: this.options.now?.() ?? Date.now(), taskId: due.taskId, tag: due.tag, urgency: due.urgency, kind: 'clear' });
+      closed++;
+    }
+    return closed;
+  }
+
+  /**
+   * A test alert (Profile → Notifications, a level's Test; `POST /api/user/push-test`):
+   * one at `urgency` to each of the person's devices now, outside any inbox row,
+   * and what each push service answered, so people check their own setup. Its
+   * tag is the console's own test popup's, so on the device testing it is one.
+   */
+  async test(userId: string, urgency: InboxItem['urgency'] = 'critical'): Promise<PushSend[]> {
+    const devices = await this.devices(userId);
+    if (!devices.length) return [];
+    const message: PushMessage = { title: `Test ${urgency} notification`, body: `${await this.options.siteName()}: alerts reach this device.`,
+      url: '/profile#notifications', tag: `test-${urgency}`, urgency, renotify: true };
+    return this.send(userId, devices, message, { test: true, tag: message.tag, urgency, kind: 'test' });
+  }
+
+  /** The person's devices a push can reach now: browsers, a running desktop app, phones once Firebase is set up. */
+  private async devices(userId: string): Promise<PushSubscriptionRecord[]> {
     const { store, native, desktop } = this.options;
-    const all = await store.listPushSubscriptions(envelope.inbox.userId);
+    const all = await store.listPushSubscriptions(userId);
     const phones = all.filter((device): device is NativePushDevice => device.kind === 'fcm');
     // A desktop app is reachable only while it runs (a connection announced it); otherwise it is skipped, never retried.
     const desktops = desktop ? all.filter((device) => device.kind === 'desktop' && desktop.connected(device.id) > 0) : [];
-    const devices = [...all.filter((device) => device.kind === 'web'), ...desktops,
+    return [...all.filter((device) => device.kind === 'web'), ...desktops,
       ...(phones.length && native && await native.available() ? phones : [])];
-    if (!devices.length) return;
-    const organization = await store.getOrganization(envelope.inbox.organizationId);
-    const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
-    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName() });
-    const payload = JSON.stringify(message);
+  }
+
+  /** One message to each device; each answer is kept in the push log (`push_sends`, 7 days). */
+  private async send(userId: string, devices: PushSubscriptionRecord[], push: PushMessage | PushClose,
+    about: { inboxId?: string; taskId?: string; test?: boolean; tag?: string; urgency?: InboxItem['urgency']; kind?: PushSendKind }): Promise<PushSend[]> {
+    const { store, native, desktop } = this.options;
     const vapid = devices.some((device) => device.kind === 'web') ? await this.options.keys() : undefined;
-    // A Topic lets a push service replace a message it still holds for an offline device.
-    const topic = crypto.createHash('sha256').update(envelope.inbox.id).digest('base64url').slice(0, 32);
-    let delivered = 0;
-    const retryable: string[] = [];
-    await Promise.all(devices.map(async (device) => {
+    // A Topic lets a push service replace a message it still holds for an offline device (a close replaces its ring).
+    const topic = crypto.createHash('sha256').update('close' in push ? push.close : push.tag).digest('base64url').slice(0, 32);
+    const sends = await Promise.all(devices.map(async (device): Promise<PushSend> => {
+      // Each device's copy carries its own push log id: its tap or swipe is recorded against it.
+      const id = newId('pushsend');
+      const message = { ...push, id };
+      const payload = JSON.stringify(message);
+      const sent = (service: string, outcome: PushSend['outcome'], status?: number, detail?: string): PushSend =>
+        ({ id, deviceId: device.id, kind: device.kind, ...(device.label ? { label: device.label } : {}), service, outcome,
+          ...(status !== undefined ? { status } : {}), ...(detail ? { detail: detail.slice(0, 300) } : {}) });
       try {
         if (device.kind === 'desktop') {
-          if (desktop!.send(envelope.inbox.userId, device.id, message)) { delivered++; await store.markPushed(device.id); }
-          return;
+          if (!desktop!.send(userId, device.id, message)) return sent('desktop app', 'skipped', undefined, 'the app is not running');
+          await store.markPushed(device.id);
+          return sent('desktop app', 'accepted');
         }
         if (device.kind === 'fcm') {
+          if ('close' in message) return sent('Firebase', 'skipped', undefined, 'phone apps clear their own notifications');
           const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS);
           if (outcome === 'sent') {
-            delivered++;
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.
             if (device.platform === 'android') await native!.refresh(device.token).catch(() => undefined);
+            return sent('Firebase', 'accepted');
           }
-          else if (outcome === 'gone') await store.expirePushSubscription(device.id);
-          else if (outcome === 'retry') retryable.push(`${device.id}: ${detail}`);
-          return;
+          if (outcome === 'gone') { await this.expire(device, `FCM ${detail}`); return sent('Firebase', 'gone', undefined, detail); }
+          return sent('Firebase', outcome, undefined, detail);
         }
-        if (device.kind !== 'web') return;
-        const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: PUSH_URGENCY[envelope.inbox.urgency],
+        const service = pushServiceHost(device.endpoint);
+        const status = await sendPush(device, payload, { vapid: vapid!, subject: this.subject(), urgency: 'close' in message ? 'normal' : PUSH_URGENCY[message.urgency],
           ttlSeconds: PUSH_TTL_SECONDS, topic, fetcher: this.options.fetcher });
-        if (status >= 200 && status < 300) { delivered++; await store.markPushed(device.id); return; }
-        if (status === 404 || status === 410) { await store.expirePushSubscription(device.id); return; }
-        if (status === 429 || status >= 500) { retryable.push(`${device.id}: ${status}`); return; }
-        // 400/403/413: this request will not succeed by repeating it (a key mismatch after a lost VAPID key, a malformed subscription).
-        this.options.log?.(`push to ${device.id} refused with ${status}`);
+        if (status >= 200 && status < 300) { await store.markPushed(device.id); return sent(service, 'accepted', status); }
+        if (status === 404 || status === 410) { await this.expire(device, `push service ${status}`); return sent(service, 'gone', status); }
+        if (status === 429 || status >= 500) return sent(service, 'retry', status);
+        // 400/403/413: this request will not succeed by repeating it, but the device may be fine: a 403 is our
+        // VAPID JWT or key (Apple's BadJwtToken), a 413 our payload. Kept, so the operator's fix reaches it.
+        this.options.log?.(`push to ${device.id} refused with ${status}; kept`);
+        return sent(service, 'refused', status);
       } catch (error) {
-        retryable.push(`${device.id}: ${error instanceof Error ? error.message : String(error)}`);
+        const service = device.kind === 'web' ? pushServiceHost(device.endpoint) : device.kind === 'fcm' ? 'Firebase' : 'desktop app';
+        return sent(service, 'retry', undefined, error instanceof Error ? error.message : String(error));
       }
     }));
-    if (!delivered && retryable.length) throw new Error(`push delivery failed: ${retryable.join('; ')}`);
+    await store.recordPushSends(userId, sends, { ...about, at: this.options.now?.() ?? Date.now() }).catch((error) =>
+      this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
+    return sends;
   }
+}
+
+/** A push service's host, as people know it (fcm.googleapis.com, web.push.apple.com, updates.push.services.mozilla.com). */
+export function pushServiceHost(endpoint: string): string {
+  try { return new URL(endpoint).hostname; } catch { return 'unknown'; }
 }

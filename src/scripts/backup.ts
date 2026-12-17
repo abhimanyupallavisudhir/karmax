@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { createBackup, signChecksums } from '../ops/backup.js';
-import { hydrateSecretFiles } from '../config/deployment.js';
+import { loadSecretFiles } from '../config/deployment.js';
 
 // The manifest records the vault key's id (SS-2), read as the app reads it.
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
 
 // Flags before the positional destination, so `npm run backup -- --allow-running`
 // works and `npm run backup -- /path/to/dir` still does. The live-install guard

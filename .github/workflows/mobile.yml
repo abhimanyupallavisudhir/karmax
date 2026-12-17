@@ -63,6 +63,8 @@ jobs:
       pull-requests: read
     outputs:
       ios: ${{ steps.filter.outputs.ios }}
+      android: ${{ steps.filter.outputs.android }}
+      engine: ${{ steps.filter.outputs.engine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,9 +75,21 @@ jobs:
           filters: |
             ios:
               - 'mobile/ios/**'
+              - 'mobile/shared/**'
               - 'mobile/package.json'
               - 'mobile/package-lock.json'
               - 'mobile/capacitor.config.ts'
+              - '.github/workflows/mobile.yml'
+            android:
+              - 'mobile/android/**'
+              - 'mobile/shared/**'
+              - 'mobile/package.json'
+              - 'mobile/package-lock.json'
+              - 'mobile/capacitor.config.ts'
+              - '.github/workflows/mobile.yml'
+            engine:
+              - 'mobile/ios/CameraBackupCore/**'
+              - 'mobile/shared/**'
               - '.github/workflows/mobile.yml'
 
   android:
@@ -127,6 +141,69 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  android-emulator:
+    # The app on a real Android: MediaStore, permissions and Android's own HttpURLConnection
+    # (CameraBackupDeviceTest, app/src/androidTest). KVM is on for Linux runners. Only when Android's
+    # code changed, never on a release run (the emulator is the costliest job here).
+    name: android (instrumented tests, emulator)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.changes.outputs.android == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Let the emulator use KVM
+        working-directory: .
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+          cache-dependency-path: |
+            mobile/android/**/*.gradle*
+            mobile/android/gradle/wrapper/gradle-wrapper.properties
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npx cap sync android
+      - name: Instrumented tests on Android 14
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          working-directory: mobile/android
+          script: ./gradlew :app:connectedDebugAndroidTest --no-daemon --stacktrace
+
+  camera-backup-engine:
+    # The iOS app's camera backup engine (mobile/ios/CameraBackupCore) is plain Foundation:
+    # its tests run on Linux in seconds (the simulator run below covers CryptoKit and iOS).
+    name: camera backup engine (swift test, Linux)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.changes.outputs.engine == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - run: swift test --package-path mobile/ios/CameraBackupCore
+
   ios:
     name: ios (simulator build)
     needs: changes
@@ -153,10 +230,23 @@ jobs:
       - name: Build for the simulator
         working-directory: mobile/ios/App
         run: |
+          # The full log is megabytes of compiler invocations: on failure, show its errors.
           xcodebuild -project App.xcodeproj -scheme App \
             -sdk iphonesimulator -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            build CODE_SIGNING_ALLOWED=NO TAVYA_HOST="$(node -p 'new URL(process.env.TAVYA_URL).hostname')"
+            build CODE_SIGNING_ALLOWED=NO TAVYA_HOST="$(node -p 'new URL(process.env.TAVYA_URL).hostname')" \
+            > "$RUNNER_TEMP/ios-build.log" 2>&1 \
+            || { grep -E ': (error|fatal error):' -A4 "$RUNNER_TEMP/ios-build.log" | head -200; tail -40 "$RUNNER_TEMP/ios-build.log"; exit 1; }
+      - name: Camera backup engine's tests on an iOS simulator
+        working-directory: mobile/ios/CameraBackupCore
+        run: |
+          device=$(xcrun simctl list devices available -j | node -e '
+            const all = Object.entries(JSON.parse(require("fs").readFileSync(0, "utf8")).devices)
+              .filter(([runtime]) => runtime.includes("iOS")).flatMap(([, list]) => list);
+            const phone = all.find((d) => d.name.startsWith("iPhone")) || all[0];
+            process.stdout.write(phone.udid);')
+          echo "Simulator $device"
+          xcodebuild test -scheme CameraBackupCore -destination "id=$device" CODE_SIGNING_ALLOWED=NO
 
   android-release:
     name: android release (Play internal testing)

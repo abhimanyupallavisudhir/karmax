@@ -178,19 +178,55 @@ jobs:
           echo "deployment is still running after $attempt polls; inspect its durable log and status" >&2
           exit 1
 
+      # The Cloudflare edge Workers (wiki features/edge-worker-deploy), right
+      # after the app they serve: each one the installation runs is bundled
+      # from the image just deployed and uploaded only when its build differs
+      # from the live Worker's. Production only (staging runs none). The token
+      # is a production-environment secret that works only from the host's
+      # address; it reaches the host on stdin, as the GitHub token above does,
+      # and is never written there. A deployed commit from before this step
+      # has no deploy-edge command and is skipped with a notice.
+      - name: Deploy the edge Workers
+        id: edge
+        if: ${{ env.DEPLOY_ENVIRONMENT == 'production' }}
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}
+          TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo '::error title=Edge Workers::the production environment has no CLOUDFLARE_WORKERS_DEPLOY_TOKEN secret' >&2; exit 1; }
+          started=$(date +%s) status=0
+          printf '%s\n' "$CLOUDFLARE_API_TOKEN" | ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=30 "$TARGET" '
+            set -eu
+            read -r CLOUDFLARE_API_TOKEN
+            export CLOUDFLARE_API_TOKEN
+            cd /opt/karmax
+            if ! grep -q "^  deploy-edge)" ./deploy/karmax; then
+              echo "::notice title=Edge Workers::the deployed commit predates automatic edge deploys"; exit 0
+            fi
+            ./deploy/karmax deploy-edge
+          ' 2>&1 | tee "$RUNNER_TEMP/edge.log" || status=$?
+          seconds=$(( $(date +%s) - started ))
+          { echo "### Edge Workers (${seconds} s)"; echo '```'; cat "$RUNNER_TEMP/edge.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || { echo "::error title=Edge Workers::an edge Worker is not on this release (see the log above); the app itself is deployed" >&2; exit "$status"; }
+
       # The smoke suite of the deployed commit, run inside this job so no other
-      # deploy to the environment can start before it finishes.
+      # deploy to the environment can start before it finishes. It runs even
+      # when an edge Worker failed: the app is up either way.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
         with:
           ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
           sparse-checkout: scripts
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
         with:
           node-version: '22.16.0'
 
       - name: Smoke-check the deployed instance
         id: smoke
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
         env:
           URL: ${{ env.DEPLOY_ENVIRONMENT == 'staging' && vars.STAGING_URL || vars.PRODUCTION_URL || 'https://tavya.io' }}
           SMOKE_TOKEN: ${{ env.DEPLOY_ENVIRONMENT == 'staging' && secrets.STAGING_SMOKE_TOKEN || secrets.PRODUCTION_SMOKE_TOKEN }}
@@ -209,10 +245,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOYED: ${{ steps.deploy.outcome }}
           SMOKED: ${{ steps.smoke.outcome }}
+          EDGE: ${{ steps.edge.outcome }}
           IMAGE: ${{ steps.image.outputs.image }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ "$DEPLOYED" = success ] && [ "$SMOKED" = success ]; then state=success description=$IMAGE
+          # The edge Workers are part of the release: a commit whose Worker
+          # failed is not a success, though its app runs (the next deploy
+          # uploads the Worker again, since its build still differs).
+          if [ "$DEPLOYED" = success ] && [ "$SMOKED" = success ] && [ "$EDGE" != failure ]; then state=success description=$IMAGE
+          elif [ "$DEPLOYED" = success ] && [ "$SMOKED" = success ]; then state=failure description='Deployed and smoke-checked; an edge Worker failed'
           elif [ "$DEPLOYED" = success ]; then state=failure description='Deployed; the smoke check failed'
           else state=failure description='The deploy failed'; fi
           gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$DEPLOY_SHA" \

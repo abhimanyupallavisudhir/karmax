@@ -36,7 +36,8 @@ let items = [
         Object.assign(item, { policy: body.policy });
         return route.fulfill({ json: { item } });
       }
-      if (pathname === '/api/vault/items') return route.fulfill({ json: items });
+      // As GET /api/vault/items says of each (the console reads them fail-closed).
+      if (pathname === '/api/vault/items') return route.fulfill({ json: items.map((item) => ({ canManage: true, canReveal: true, ...item })) });
       const del = pathname.match(/^\/api\/vault\/items\/([^/]+)$/);
       if (del && request.method() === 'DELETE') {
         deletes.push(del[1]);

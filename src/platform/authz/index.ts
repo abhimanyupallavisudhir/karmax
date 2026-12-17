@@ -12,7 +12,9 @@ import { registerRules } from './rules/index.js';
 export { AuthorizationEngine, refusalText, describePrincipal, shadowEnabled, type Scope, type CapabilityCheck } from './engine.js';
 export type { Decision, Reason } from './decision.js';
 export { explainText } from './decision.js';
-export type { Principal, PrincipalKind } from './principal.js';
+export type { Principal, PrincipalKind, PublicPrincipal, AnyPrincipal } from './principal.js';
+export { PUBLIC_PRINCIPAL, isPublicPrincipal } from './principal.js';
+export { PUBLIC_READ, type PublicReadAction } from './rules/public.js';
 
 const engines = new WeakMap<TokenAuthority, WeakMap<object, AuthorizationEngine>>();
 const NO_STORE = {};

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { storeBackends } from './helpers/store-backends.js';
+import { LOGIN_WAIT_ALERT_DELAY_MS } from '../src/domain/account-wait.js';
+import { AuthorizationService, organizationScope } from '../src/platform/authorization.js';
 
 /**
  * `for:<person>` reads the inbox's live asks: what a task needs from that person
@@ -172,5 +174,146 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
     const people = await store.organizationPeople(organization.id);
     expect(people.map((person) => person.id).sort()).toEqual(['ana', 'guest', 'owner']);
     expect(people.find((person) => person.id === 'ana')).toEqual({ id: 'ana', name: 'Ana Lima', email: 'ana@example.com' });
+  });
+
+  /** so-arena#2 (2026-12-09): a task whose every Claude login needed signing in
+   * again waited "Needs a Claude account" for its creator, the organization's
+   * owner, yet sat in nobody's For me: a model-login wait asked no one. A
+   * login only a person can add or restore is an ask of the person the task
+   * acts for and of whoever may add logins; quota, a busy login and the
+   * scheduler's hold end by themselves and ask nobody. */
+  describe('a turn waiting for a model login', () => {
+    const setup = async () => {
+      const store = await open();
+      const organization = await store.createOrganization({ name: 'solab', ownerUserId: 'owner' });
+      const authorization = await AuthorizationService.create(store);
+      await authorization.bootstrapOrganizationOwner('system:test', 'owner', organization.id);
+      for (const userId of ['admin', 'member', 'bystander']) await store.setOrganizationMembership(organization.id, userId, 'member');
+      await authorization.grant('system:test', { principalId: 'user:admin', scopeKey: organizationScope(organization.id), profileId: 'administrator' });
+      const project = await store.createProject('so-arena', {}, organization.id);
+      const make = (title: string, createdBy: any = { kind: 'user', userId: 'member' }) => store.createTask({ projectId: project.id, title,
+        workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: title }, createdBy });
+      const view = async (taskId: string, patch: Record<string, unknown>, ts = Date.now(), lifecycleEvent = true) => {
+        const next = { taskId, title: taskId, workflow: 'software-dev', stage: 'do', status: 'active', messages: [], actions: [],
+          state: {}, updatedAt: ts, ...patch } as any;
+        await store.saveView(taskId, next, undefined, undefined, undefined, { lifecycleEvent: false });
+        if (lifecycleEvent) await store.appendEvent({ taskId, type: 'view.updated', ts, payload: { stage: next.stage, status: next.status,
+          waitingFor: next.waitingFor?.kind ?? null, waitingDetail: next.waitingFor?.detail ?? null,
+          waitingProvider: next.waitingFor?.provider ?? null, waitingResetAt: next.waitingFor?.earliestResetAt ?? null } });
+      };
+      const asked = async (userId: string) => Object.fromEntries([...(await store.attentionAsks(userId, organization.id))]
+        .map(([id, ask]) => [id, ask.kinds]));
+      const deliveries = async (taskId: string) => (await (store as any).db.prepare(`SELECT d.nextAt, d.createdAt, i.userId FROM delivery_outbox d
+        JOIN inbox i ON i.id=d.inboxId WHERE i.taskId=?`).all(taskId)) as Array<{ nextAt: number | string; createdAt: number | string; userId: string }>;
+      return { store, organization, make, view, asked, deliveries };
+    };
+    const signInAgain = { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' };
+
+    it('asks the person it acts for and the administrators, until a login is back', async () => {
+      const { make, view, asked } = await setup();
+      const task = await make('Investigate the four attempts');
+      await view(task.id, { status: 'waiting', waitingFor: signInAgain });
+      expect(await asked('member')).toEqual({ [task.id]: ['escalated'] });
+      expect(await asked('owner')).toEqual({ [task.id]: ['escalated'] });
+      expect(await asked('admin')).toEqual({ [task.id]: ['escalated'] });
+      // A member who neither started it nor may add logins is not asked.
+      expect(await asked('bystander')).toEqual({});
+      // Restated (the coordinator re-lists it), still one ask each.
+      await view(task.id, { status: 'waiting', waitingFor: signInAgain });
+      expect(await asked('owner')).toEqual({ [task.id]: ['escalated'] });
+      // Someone signed in again: the turn runs and asks nobody.
+      await view(task.id, { status: 'waiting', waitingFor: { kind: 'agentSlot', provider: 'claude', detail: 'Starting agent' } });
+      expect(await asked('owner')).toEqual({});
+      expect(await asked('member')).toEqual({});
+    });
+
+    it('every kind of missing login asks; quota, a busy login and the scheduler do not', async () => {
+      const { make, view, asked } = await setup();
+      const waits = {
+        none: { kind: 'account', provider: 'opencode', detail: 'No opencode credential — add one, or stop this agent' },
+        off: { kind: 'account', provider: 'codex', detail: 'Your codex account is switched off for this task — turn it on, or stop this agent' },
+        policy: { kind: 'account', provider: 'claude', detail: "Couldn't read this task's credential policy — Retry reads it again" },
+        quota: { kind: 'account', provider: 'claude', earliestResetAt: Date.now() + 3_600_000, detail: 'Provider usage limit reached; the task resumes automatically when quota resets' },
+        busy: { kind: 'account', provider: 'claude', detail: 'Every allowed login is running all it may' },
+        held: { kind: 'account', provider: 'claude', detail: 'Held for higher-priority work' },
+        queued: { kind: 'account', provider: 'claude' },
+      };
+      const ids: Record<string, string> = {};
+      for (const [name, waitingFor] of Object.entries(waits)) {
+        const task = await make(name, { kind: 'user', userId: 'owner' });
+        ids[name] = task.id;
+        await view(task.id, { status: 'waiting', waitingFor });
+      }
+      expect(Object.keys(await asked('owner')).sort()).toEqual([ids.none, ids.off, ids.policy].sort());
+    });
+
+    it('lists it at once but alerts only once it has lasted, so a passing wait notifies nobody', async () => {
+      const { make, view, asked, deliveries } = await setup();
+      const flash = await make('Flash');
+      await view(flash.id, { status: 'waiting', waitingFor: { kind: 'account', provider: 'opencode', detail: 'No opencode credential — add one, or stop this agent' } }, 1_000_000);
+      const queued = await deliveries(flash.id);
+      expect(queued.length).toBeGreaterThan(0);
+      for (const delivery of queued) expect(Number(delivery.nextAt) - Number(delivery.createdAt)).toBe(LOGIN_WAIT_ALERT_DELAY_MS);
+      await view(flash.id, { status: 'active', waitingFor: undefined }, 1_000_500);
+      expect(await deliveries(flash.id)).toEqual([]);
+      expect(await asked('member')).toEqual({});
+    });
+
+    it('a sub-task acting for a person asks that person', async () => {
+      const { make, view, asked } = await setup();
+      const parent = await make('Parent', { kind: 'user', userId: 'member' });
+      const child = await make('Child', { kind: 'task-agent', taskId: parent.id, role: 'do' });
+      await view(child.id, { status: 'waiting', waitingFor: signInAgain });
+      expect(await asked('member')).toEqual({ [child.id]: ['escalated'] });
+    });
+
+    it('a wait a build listed for nobody is listed at boot, and kept there', async () => {
+      const { store, make, view, asked, deliveries } = await setup();
+      const task = await make('Parked before this fix');
+      // so-arena#2's state in production: the wait, with no ask behind it.
+      await view(task.id, { status: 'waiting', waitingFor: signInAgain }, Date.now(), false);
+      expect(await asked('owner')).toEqual({});
+      await store.pruneStaleInbox();
+      expect(await asked('owner')).toEqual({ [task.id]: ['escalated'] });
+      expect(await asked('member')).toEqual({ [task.id]: ['escalated'] });
+      // Quietly: a wait that may be weeks old alerts nobody.
+      expect(await deliveries(task.id)).toEqual([]);
+      await store.pruneStaleInbox();
+      expect(await asked('owner')).toEqual({ [task.id]: ['escalated'] });
+      // A quota wait never is.
+      const quota = await make('Quota');
+      await view(quota.id, { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', earliestResetAt: Date.now() + 60_000 } }, Date.now(), false);
+      await store.pruneStaleInbox();
+      expect(await asked('owner')).not.toHaveProperty(quota.id);
+    });
+  });
+
+  /** #952 (2026-12-09): in Review for weeks in nobody's For me. Its two
+   * credential requests were still pending, so its Review hold deferred to
+   * them — "the approval IS the ask" — but their rows were gone (a newer ask on
+   * the task had replaced them). An approval stands for the hold only while it
+   * is listed for someone. */
+  it('a pending approval no longer listed does not keep a Review off every list', async () => {
+    const store = await open();
+    const organization = await store.createOrganization({ name: 'Team', ownerUserId: 'owner' });
+    const project = await store.createProject('App', {}, organization.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Fix', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'p' }, createdBy: { kind: 'user', userId: 'owner' } });
+    await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: 1_000,
+      payload: { requestId: 'vreq_1', status: 'approval-needed', mode: 'use', kind: 'access', itemId: 'vi_1' } });
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
+    // Its agent escalates to the owners (escalate_to_human), which supersedes the
+    // approval's row; the answer sets it working again.
+    await store.appendEvent({ taskId: task.id, type: 'task.escalated', ts: 2_000, payload: { audience: ['@owners'], detail: 'Please approve it' } });
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['escalated']);
+    await store.saveView(task.id, { taskId: task.id, title: 'p', workflow: 'software-dev', stage: 'do', status: 'active',
+      messages: [], actions: [], state: {}, updatedAt: 2_500 } as any, undefined, undefined, undefined, { lifecycleEvent: false });
+    await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: 2_500, payload: { stage: 'do', status: 'active', waitingFor: null } });
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)).toBeUndefined();
+    // Then the task reaches Review.
+    await store.saveView(task.id, { taskId: task.id, title: 'p', workflow: 'software-dev', stage: 'review', status: 'waiting',
+      waitingFor: { kind: 'human', audience: ['@creator'] }, messages: [], actions: [], state: {}, updatedAt: 3_000 } as any, undefined, undefined, undefined, { lifecycleEvent: false });
+    await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: 3_000, payload: { stage: 'review', status: 'waiting', waitingFor: 'human' } });
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['review-requested']);
   });
 });

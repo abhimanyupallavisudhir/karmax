@@ -53,7 +53,8 @@ const root = __dirname;
         S.tasks = [record]; S.projects = [{ id: 'p1', slug: 'project', name: 'Project', organizationId: 'o1', config: {} }];
         S.projectId = 'p1'; S.organizationId = 'o1'; S.organizations = [{ id: 'o1', slug: 'test' }]; S.tags = [];
         S.meta = { workflows: [], hosted: true }; S.schema = [{ name: 'software-dev', params: [] }];
-        S.selected = null; S.view = null; S.taskTab = null; S.returnRoute = '/test/project';
+        S.selected = null; S.view = null; S.taskTab = null;
+        history.replaceState({ kx: 1, from: { path: '/test/project' } }, ''); // opened from the project's list
         await openTask('t1');
       }, record);
       await page.waitForSelector('.followup-input');

@@ -18,7 +18,7 @@ import { translate } from '../src/store/postgres-sql.mjs';
  * A person's own payment cards (wiki features/personal-items § Cards): kept
  * with the person under their own data key, reaching tasks of every
  * organization they belong to as their sharing says; anyone else's task asks
- * the owner (or the authorized agent they chose) for every payment, within the card's
+ * the owner (or the Authorizer they chose) for every payment, within the card's
  * cap, which is the owner's budget for it; nobody else approves. Runs on
  * SQLite and, with KARMAX_TEST_POSTGRES_URL, on PostgreSQL.
  */
@@ -153,7 +153,7 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     expect((await f.store.getPaymentSpendRequest(asked.requestId!)).status).toBe('pending_approval');
   });
 
-  it('anyone else’s task asks the owner for every payment; only the owner (or their chosen authorized agent) approves', async () => {
+  it('anyone else’s task asks the owner for every payment; only the owner (or their chosen Authorizer) approves', async () => {
     const f = await fixture();
     const card = await f.add('abhi', 'Visa');
     const janes = await f.task('jane', 1_000_000);
@@ -162,7 +162,7 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     // Within her generous budget, still: reconciling never approves it.
     expect(await f.budget.reconcileTask(f.ctx(janes.id))).toEqual([]);
     // Organization authority, the organization's judge, Jane herself, an agent, and tavya: refused, nothing changes.
-    const judge = await f.store.createTask({ projectId: f.project.id, title: 'Org authorized agent', workflow: 'just-do', workflowVersion: '1',
+    const judge = await f.store.createTask({ projectId: f.project.id, title: 'Org Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'judge', avatar: { callableBy: ['@everyone'], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'owner' } });
     for (const by of ['user:owner', 'user:admin', 'user:jane', `avatar:${judge.id}`, `task-agent:${janes.id}:do`, 'system:task-budget', 'system:settle'])
       await expect(f.budget.approve(asked.requestId!, by)).rejects.toThrow(/Only Abhimanyu/);
@@ -171,8 +171,8 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     expect(await f.budget.approve(asked.requestId!, 'user:abhi')).toMatchObject({ status: 'granted', cardId: card.id });
     expect(await f.budget.request(f.ctx(janes.id), { amount: 50, why: 'more', cardName: 'Visa' })).toMatchObject({ status: 'needs_approval' });
 
-    // The authorized agent he chose decides when the card says so; while it says "me", it does not.
-    const avatar = await f.store.createTask({ projectId: f.project.id, title: 'Abhi’s authorized agent', workflow: 'just-do', workflowVersion: '1',
+    // The Authorizer he chose decides when the card says so; while it says "me", it does not.
+    const avatar = await f.store.createTask({ projectId: f.project.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     await f.store.kvSet(personalAvatarKey('abhi', f.org), avatar.id);
     const third = await f.budget.request(f.ctx(janes.id), { amount: 70, why: 'third', cardName: 'Visa' });

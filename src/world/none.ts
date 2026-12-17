@@ -6,6 +6,7 @@ import { taskBranch } from '../domain/brand.js';
 import { PLATFORM_DIR } from '../domain/changed-files.js';
 import { readRegularFilePrefix, regularFileSize } from './file-prefix.js';
 import { World, WorldHandle, WorldProvider, WorldSpec, ExecResult, WorldProcess, WorldPty, worldRelativePath } from './types.js';
+import { writeLocalFileStream } from './stream-to-world.js';
 
 /** What a task without a computer is told when something asks it to run one. */
 export const NO_COMPUTER_MESSAGE = 'this task has no computer: it can only use tavya itself. '
@@ -112,6 +113,9 @@ class NoneWorld implements World {
     const abs = this.filePath(relPath);
     await fs.promises.mkdir(path.dirname(abs), { recursive: true, mode: 0o700 });
     await fs.promises.writeFile(abs, content, { mode: 0o600 });
+  }
+  writeFileStream(relPath: string, chunks: AsyncIterable<Uint8Array>, options?: { expectedBytes?: number }): Promise<number> {
+    return writeLocalFileStream(this.filePath(relPath), chunks, options, { directory: 0o700, file: 0o600 });
   }
   async listFiles(): Promise<string[]> {
     const out: string[] = [];

@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
-import { DEFAULT_SITE_NAME } from '../domain/brand.js';
+import { DEFAULT_SITE_NAME, wordmarkHtml } from '../domain/brand.js';
 import type { Message } from '../domain/types.js';
+import { FeatureOffError, NotFoundError } from '../platform/errors.js';
+
+/** A conversation share refused because its organization or project switched sharing off. */
+export const SHARING_OFF = 'Public conversation sharing is off in organization or project settings';
 
 export async function sharingPolicy(store: Store, projectId: string) {
   const project = (await store.getProject(projectId));
@@ -35,7 +39,8 @@ export async function createShare(store: Store, taskId: string, role: string, me
   // One public share per conversation: the index is rewritten under its lock.
   (await store.lock(`kv:${indexKey(taskId, role)}`));
   const task = (await store.getTask(taskId));
-  if (!task || !(await sharingPolicy(store, task.projectId)).effective) throw new Error('Public conversation sharing is disabled');
+  if (!task) throw new NotFoundError(`no task ${taskId}`);
+  if (!(await sharingPolicy(store, task.projectId)).effective) throw new FeatureOffError(SHARING_OFF);
   const existing = (await currentShare(store, taskId, role));
   if (existing) return existing;
   const share: ConversationShare = { id: crypto.randomBytes(32).toString('base64url'), taskId,
@@ -70,7 +75,7 @@ export function publicConversationHtml(share?: ConversationShare, options: { sit
   <script defer src="/markdown.js"></script><script defer src="/shared-conversation.js"></script>
 </head><body class="shared-page">
   <header class="topbar shared-topbar">
-    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${name}</span></a>
+    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${wordmarkHtml(options.siteName ?? DEFAULT_SITE_NAME)}</span></a>
     <span class="spacer"></span>
     <nav aria-label="Main navigation">${options.signedIn
       ? '<a class="btn sm" href="/">Open workspace</a>'

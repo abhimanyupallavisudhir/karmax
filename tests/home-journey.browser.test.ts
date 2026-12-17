@@ -157,6 +157,8 @@ it('lands on the organization home, For me across projects, Active one click awa
     });
     expect(await rows()).toEqual(expect.arrayContaining([review.id, draft.id, elsewhere.id]));
     expect(await rows()).not.toContain(paused.id);
+    // No CEO, and no CEO draft the platform made: what asks you, then your own drafts (#1495, #1520).
+    expect((await leadingCeos()).filter(Boolean)).toEqual([]);
     expect(await page.locator(`[data-id="${review.id}"] .task-project`).innerText()).toBe('personal/website');
     expect(await page.locator(`[data-draft="${elsewhere.id}"] .task-project`).innerText()).toBe(`${side.slug}/landing`);
     expect(await page.locator('#topbar-search').count()).toBe(0);

@@ -18,18 +18,21 @@
  *   npx tsx src/scripts/file-links-latest-report.ts              (KARMAX_DATABASE_URL, else $KARMAX_HOME's SQLite)
  *   npx tsx src/scripts/file-links-latest-report.ts --no-paths   counts by creator only (no path is read)
  *
- * On a host that runs a release without this script, bundle it here and run
- * the bundle beside the app's node_modules:
- *   npx esbuild src/scripts/file-links-latest-report.ts --bundle --platform=node --format=esm --packages=external --outfile=file-links-latest-report.mjs
- *   sudo -n docker cp file-links-latest-report.mjs karmax-app-1:/app/file-links-latest-report.mjs
- *   sudo -n docker exec -w /app karmax-app-1 node file-links-latest-report.mjs; sudo -n docker exec karmax-app-1 rm /app/file-links-latest-report.mjs
+ * On a host whose release lacks this script (tavya.io before this release):
+ * copy this checkout's tracked tree into the app container (a temporary folder
+ * beside the image's node_modules, its KARMAX_HOME a throwaway one linking only
+ * the real `vault/` and `karmax.env`, so Git mirrors are fetched there and not
+ * into production's home) and run it with the image's tsx, as `docker exec`; then
+ * remove the folder. Bundling it does not work: modules read files beside them.
+ * It needs the same secret files the app does (`loadSecretFiles`, which unseals
+ * KMS-sealed ones).
  *
  * Prints JSON (LinksToLatestReport).
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
-import { deploymentConfig, hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { deploymentConfig, hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { isPostgresTarget, openSqlDatabase } from '../store/sql.js';
 import { Store } from '../store/db.js';
 import { RETIRED_VAULT, Vault } from '../autonomy/vault.js';
@@ -45,9 +48,9 @@ import { GitHubAppService } from '../integrations/github-app.js';
 import { filesPathCheck, reportLinksToLatest } from '../platform/file-links-latest.js';
 
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
-  ['KARMAX_VAULT_KEY', 'KARMAX_S3_ACCESS_KEY_ID', 'KARMAX_S3_SECRET_ACCESS_KEY', 'KARMAX_S3_SESSION_TOKEN']);
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
+// As the app reads them: NAME_FILE secrets, unsealed where KMS sealed them (tavya.io's are).
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
+  ['KARMAX_VAULT_KEY', 'KARMAX_S3_ACCESS_KEY_ID', 'KARMAX_S3_SECRET_ACCESS_KEY', 'KARMAX_S3_SESSION_TOKEN', 'KARMAX_DATABASE_URL']);
 const p = paths();
 let target = process.env.KARMAX_DATABASE_URL ?? path.join(p.state, 'karmax.db');
 if (isPostgresTarget(target)) {

@@ -4,17 +4,18 @@
  * and a sub-task acting for it, for as long as the task lives and the person
  * who allowed it may still approve it. What is asked again on purpose says why.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { memoryTransaction } from './helpers/memory-transaction.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { connectVaultApprovers, VaultItems, type VaultItemStore } from '../src/autonomy/vault-items.js';
+import { VaultItems, type VaultItemStore } from '../src/autonomy/vault-items.js';
+import { connectApprovalBound } from '../src/platform/approvals.js';
+import { approverHoldsNow } from '../src/platform/task-authority.js';
 import { DELEGATED_PROFILE } from '../src/platform/delegation.js';
 import { AuthorizationService, organizationScope, projectScope } from '../src/platform/authorization.js';
-import { credentialApproverCheck } from '../src/platform/owner-authority.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 type Task = { id: string; parentTaskId?: string; params?: Record<string, unknown> };
@@ -41,7 +42,7 @@ function world(tasks: Task[] = []) {
 
 const token = { type: 'api-key' as const, label: 'Cloudflare token', domains: ['cloudflare.com'], secrets: { secret: 'cf-secret' } };
 
-afterEach(() => connectVaultApprovers(undefined));
+
 
 describe('a credential allowed for the whole task (indike-org #36)', () => {
   it('reveals it again later without a second request', async () => {
@@ -102,13 +103,13 @@ describe('a credential allowed for the whole task (indike-org #36)', () => {
   });
 
   it('holds only while the person who allowed it may still approve it, and then says why it asks', async () => {
-    const { vault } = world();
+    const { vault, store } = world();
     const item = await vault().save(token);
     const asked = await vault().request({ taskId: 't36', caps: [], itemId: item.id, mode: 'reveal' });
     await vault().resolve(asked.requestId!, { action: 'task', by: 'user:alice' });
     expect((await vault().access([], 't36', item, 'reveal', { consume: true })).status).toBe('granted');
     let aliceMayApprove = true;
-    connectVaultApprovers(async (userId) => userId !== 'alice' || aliceMayApprove);
+    connectApprovalBound(store, async ({ by }) => by !== 'user:alice' || aliceMayApprove);
     expect((await vault().access([], 't36', item, 'reveal')).status).toBe('granted');
     aliceMayApprove = false;
     expect((await vault().access([], 't36', item, 'reveal')).status).toBe('needs_approval');
@@ -181,9 +182,15 @@ describe.each(storeBackends)('who may still approve a credential, as production 
     await authorization.grant('system:test', { principalId: 'user:superadmin', scopeKey: organizationScope(organization.id), profileId: 'superadmin' });
     await authorization.grant('system:test', { principalId: 'user:admin', scopeKey: organizationScope(organization.id), profileId: 'administrator' });
     await authorization.grant('system:test', { principalId: 'user:maintainer', scopeKey: projectScope(project.id), profileId: 'maintainer' });
-    const mayApprove = credentialApproverCheck(authorization);
-    const organizationItem = { organizationId: organization.id, projectId: project.id };
-    const projectItem = { ...organizationItem, ownerProjectId: project.id };
+    const task = await store.createTask({ projectId: project.id, title: 'Uses a credential', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'fixture' } as never });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-vault-approver-'));
+    const items = new VaultItems(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), path.join(dir, 'state'), organization.id);
+    const organizationItem = await items.save(token);
+    const projectItem = await items.save({ ...token, label: 'Project token', ownerProjectId: project.id });
+    // What resolving the item's request takes, held now, where the task acts (approvals.ts).
+    const mayApprove = (userId: string, item: { id: string }) => approverHoldsNow(store, authorization,
+      { capability: `use-credential:item:${item.id}`, by: `user:${userId}`, kind: 'credential' }, { taskId: task.id, organizationId: organization.id });
 
     expect(await mayApprove('owner', organizationItem)).toBe(true);
     expect(await mayApprove('superadmin', organizationItem)).toBe(true);

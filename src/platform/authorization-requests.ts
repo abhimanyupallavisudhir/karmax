@@ -4,6 +4,7 @@ import { newId } from '../util/id.js';
 import type { Capability } from './capabilities.js';
 import { ConflictError } from './errors.js';
 import type { PermissionAsk } from '../domain/permission-ask.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 
 export type AuthorizationRequestTarget =
   { kind: 'task'; taskId: string; /** One of the task's agents other than the
@@ -28,6 +29,8 @@ export interface AuthorizationRequest {
    * (KarmaxApi.assertMayDecideAuthorization, task #1093). */
   recipients: string[];
   avatarRecipients?: string[];
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
+  authorizerRoute?: AuthorizerRoute;
   reason: string;
   /** The authority it was asked with: for a task's agent, whoever it acts for. */
   requestedBy: string;
@@ -80,7 +83,7 @@ export class AuthorizationRequests {
     const recipients = [...new Set(input.recipients.map(String).filter(Boolean))];
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length))
-      throw new Error('choose at least one eligible person, team, or authorized agent');
+      throw new Error('choose at least one eligible person, team, or Authorizer');
     const all = (await this.requests());
     const keyOf = (target: AuthorizationRequestTarget) => `task:${target.taskId}${target.participant ? `#${target.participant}` : ''}`;
     const existing = all.find((request) => request.status === 'pending' && keyOf(request.target) === keyOf(input.target));
@@ -101,6 +104,18 @@ export class AuthorizationRequests {
     }));
     return request;
 
+    });
+  }
+
+  /** Record that a request was approved at once under a person's "Approve all I hold". */
+  async markAuto(id: string, auto: NonNullable<AuthorizerRoute['auto']>): Promise<void> {
+    return this.store.transaction(async () => {
+      await this.locked();
+      const all = await this.requests();
+      const request = all.find((candidate) => candidate.id === id);
+      if (!request) return;
+      request.authorizerRoute = { ...(request.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      await this.save(all);
     });
   }
 
@@ -162,7 +177,7 @@ export class AuthorizationRequests {
     });
   }
 
-  /** Ask more people: the summon an authorized agent's undecided call leaves it to
+  /** Ask more people: the summon an Authorizer's undecided call leaves it to
    * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
   async addRecipients(id: string, audience: string[], recipients: string[]): Promise<AuthorizationRequest | undefined> {
     return this.store.transaction(async () => {

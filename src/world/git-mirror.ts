@@ -59,7 +59,9 @@ export interface MirroredClone {
 
 /** Make `clone` a scratch checkout of `branch` (origin's default branch when
  * omitted) with `refs/remotes/origin/<b>` for every other branch in `also`
- * that origin has. `branch` must exist on origin, as with `git clone --branch`. */
+ * that origin has. `branch` must exist on origin, as with `git clone --branch`;
+ * one with no commits yet throws `UnbornBranch`. Without `branch`, an empty
+ * origin gives an empty clone (the broker's first publication). */
 export async function mirroredClone(source: string, clone: string, env: Record<string, string>,
   options: { branch?: string; also?: string[]; scratch: string; scope?: string }): Promise<MirroredClone> {
   const synced = await syncMirror(source, env, options);
@@ -99,7 +101,8 @@ export async function mirroredClone(source: string, clone: string, env: Record<s
  * than one per click; the credential was proved by that same advertisement.
  * `commit` reads that commit of the branch instead of its tip (a shared
  * snapshot): it must be in the mirror, which only ever holds origin's objects,
- * else `readMirrored` throws `MirroredCommitMissing`. */
+ * else `readMirrored` throws `MirroredCommitMissing`. A branch with no commits
+ * yet throws `UnbornBranch`. */
 export async function readMirrored<T>(source: string, env: Record<string, string>,
   options: { branch?: string; scratch: string; scope?: string; maxAgeMs?: number; commit?: string },
   read: (repository: string, commit: string, branch: string) => Promise<T>): Promise<T> {
@@ -125,6 +128,7 @@ export async function readMirrored<T>(source: string, env: Record<string, string
   let releaseUse: (() => void) | undefined;
   let commit: string;
   try {
+    if (synced.empty) throw new UnbornBranch(synced.branch);
     if (!synced.branch || !synced.wanted.includes(synced.branch)) throw new Error('origin has no default branch');
     if (synced.persistent) releaseUse = await acquireFileLock(lockFile(synced.mirror, 'use'), { shared: true, waitMs: LOCK_WAIT_MS });
     const tip = await git(synced.mirror, ['rev-parse', '--verify', `refs/heads/${synced.branch}^{commit}`]);
@@ -149,6 +153,17 @@ export async function readMirrored<T>(source: string, env: Record<string, string
 export class MirroredCommitMissing extends Error {
   constructor() { super('That version is no longer in the repository.'); }
 }
+
+/** Origin has no commit on the branch asked for (origin's default when none
+ * was): the repository is empty, or its HEAD names that branch unborn. Not a
+ * missing branch: a reader shows an empty folder (EMPTY_TREE), a writer makes
+ * the first commit. */
+export class UnbornBranch extends Error {
+  constructor(readonly branch: string | undefined) { super(`${branch ?? 'The default branch'} has no commits yet`); }
+}
+
+/** Git's empty tree (SHA-1), which every repository can read: what an unborn branch holds. */
+export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 /** Tips `readMirrored` last saw origin advertise, by mirror and branch. */
 const recentTips = new Map<string, { commit: string; branch: string; at: number }>();
@@ -186,16 +201,20 @@ function persistentMirror(source: string, scope: string | undefined): string {
  * (`releaseUpdate`), which the caller releases once it borrows the mirror. */
 async function syncMirror(source: string, env: Record<string, string>,
   options: { branch?: string; also?: string[]; scratch: string; scope?: string }): Promise<{
-    mirror: string; persistent: boolean; branch?: string; wanted: string[]; releaseUpdate?: () => void }> {
+    mirror: string; persistent: boolean; branch?: string; wanted: string[]; empty: boolean; releaseUpdate?: () => void }> {
   const named = [options.branch, ...(options.also ?? [])].filter((name): name is string => name !== undefined);
   for (const name of named) if (!validGitBranch(name)) throw new Error(`Git broker rejected invalid branch "${name}"`);
   const listed = await git(options.scratch, ['ls-remote', '--symref', source, 'HEAD', ...named.map((name) => `refs/heads/${name}`)],
     { env, timeoutMs: 2 * 60_000 });
   if (listed.code !== 0) throw new Error(listed.stderr || listed.stdout || 'git ls-remote failed');
   const advertised = parseAdvertisement(listed.stdout);
-  if (options.branch && !advertised.tips[options.branch])
-    throw new Error(`Remote branch ${options.branch} not found in upstream origin`);
   const branch = options.branch ?? advertised.head;
+  const empty = !Object.keys(advertised.tips).length;
+  if (options.branch && !advertised.tips[options.branch]) {
+    // No branches at all (a new repository), or HEAD names this one unborn.
+    if (empty || advertised.head === options.branch) throw new UnbornBranch(options.branch);
+    throw new Error(`Remote branch ${options.branch} not found in upstream origin`);
+  }
   const wanted = [...new Set([branch, ...(options.also ?? [])])]
     .filter((name): name is string => Boolean(name && advertised.tips[name]));
 
@@ -221,7 +240,7 @@ async function syncMirror(source: string, env: Record<string, string>,
     releaseUpdate?.();
     throw error;
   }
-  return { mirror, persistent, branch, wanted, releaseUpdate };
+  return { mirror, persistent, branch, wanted, empty, releaseUpdate };
 }
 
 /** Stop borrowing a mirror: touch it (its mtime orders eviction), drop the

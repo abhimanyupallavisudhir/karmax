@@ -19,7 +19,6 @@ import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { INSTALLATION_SCOPE } from '../src/autonomy/vault-keys.js';
 import { totpCode } from '../src/autonomy/vault-items.js';
 import { EXPLANATIONS_ENABLED } from '../src/config/features.js';
-import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 
 const webDir = fileURLToPath(new URL('../web', import.meta.url));
 
@@ -191,7 +190,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
         expect(read.mock.calls.some(([file]) => String(file).includes(sessionId))).toBe(false);
       } finally { read.mockRestore(); }
       const sessions: any = await (await fetch(`${base}/api/tasks/${task.id}/sessions`, { headers: auth() })).json();
-      expect(sessions.do).toMatchObject({ id: sessionId, provider: 'codex', downloadable: true, requiredCodexVersion: '0.174.0' });
+      expect(sessions.do).toMatchObject({ id: sessionId, provider: 'codex', downloadable: true, requiredCodexVersion: '0.177.3' });
       const response = await fetch(`${base}${sessions.do.downloadUrl}`, { headers: auth() });
       expect(response.status).toBe(200);
       expect(response.headers.get('content-type')).toContain('application/x-ndjson');
@@ -699,7 +698,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     expect(await interactiveOnly.json()).toMatchObject({ error: 'a signed-in user account is required' });
 
     const audit = (await h.store.auditSince(0, 2000)).find((event) =>
-      event.action === 'http.post.repository:write' && event.detail.path.endsWith('/repositories/create')
+      event.action === 'http.post.repository:create' && event.detail.path.endsWith('/repositories/create')
       && event.principalId === 'task-agent:task-delegated:do');
     expect(audit).toMatchObject({
       detail: { actor: { kind: 'task-agent', taskId: 'task-delegated' },
@@ -896,7 +895,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
     const audits = (await h.store.auditSince(0, 5000)).filter((event) =>
       event.principalId === 'task-agent:task-create-repository:do');
     expect(audits).toEqual(expect.arrayContaining([
-      expect.objectContaining({ action: 'http.post.repository:write', scopeKey: `organization:${organization.id}`,
+      expect.objectContaining({ action: 'http.post.repository:create', scopeKey: `organization:${organization.id}`,
         detail: expect.objectContaining({ path: `/api/organizations/${organization.id}/repositories/create`,
           actor: expect.objectContaining({ kind: 'task-agent', taskId: 'task-create-repository' }),
           humanSubject: { kind: 'user', userId: 'delegator', presence: 'delegated' } }) }),
@@ -1869,19 +1868,19 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       const name = path.includes('/organizations/') ? 'Fresh via organization route' : 'Fresh via legacy route';
       const project: any = await post(path, { name });
       const all: any = await fetch(`${base}/api/projects/${project.id}/tasks`, { headers: auth() }).then((r) => r.json());
-      // Every project also has its CEO, a draft whose prompt is its role (wiki features/coordinator § Role prompt).
-      expect(all.filter((task: any) => task.params?.coordinator).map((task: any) => ({ title: task.title, draft: task.params.draft, prompt: task.params.prompt })))
-        .toEqual([{ title: 'CEO (Project Co-ordinator)', draft: true, prompt: coordinatorRolePrompt('project') }]);
+      // No CEO draft: a project's CEO comes from the task store when someone installs it (wiki features/coordinator).
+      expect(all.filter((task: any) => task.params?.coordinator)).toEqual([]);
       const tasks = all.filter((task: any) => !task.params?.coordinator);
       expect(tasks.map((task: any) => ({ title: task.title, template: task.params?.template, armed: task.params?.triggerState,
         confirm: task.params?.confirm })), `new project via ${path}`)
-        .toEqual([{ title: 'Repair GitHub workflow {{workflow}}', template: 'repair-github-workflow', armed: 'armed',
+        .toEqual([{ title: 'Repair failed deploys', template: 'repair-github-workflow', armed: 'armed',
           // As the store installs it: an agent reviews its fix, nobody waits on it.
           confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } }]);
       const store: any = await fetch(`${base}/api/projects/${project.id}/task-store`, { headers: auth() }).then((r) => r.json());
       const entry = (id: string) => store.tasks.find((task: any) => task.id === id);
       expect(entry('repair-github-workflow').installed).toEqual([tasks[0].id]);
       expect(entry('project-wiki')).toMatchObject({ repeatable: true, installed: [] });
+      expect(entry('ceo')).toMatchObject({ repeatable: false, installed: [] });
       // Deleting it is respected: it is never installed again.
       expect((await fetch(`${base}/api/tasks/${tasks[0].id}`, { method: 'DELETE', headers: auth() })).status).toBe(200);
       await gateway.installDefaultTasks(project);
@@ -2588,7 +2587,8 @@ esac
     const foreign = (await h.tokens.mint({ taskId: 'task_mail', profileId: 'do', principal: 'user:test',
       organizationId: 'org_other', ceiling: ['credential:read'], grantorCaps: ['credential:read'] }));
     const denied = await fetch(`${base}/api/organizations/${orgId}/agent-mail`, { headers: { authorization: `Bearer ${foreign.token}` } });
-    expect(denied.status).toBe(403);
+    // Outside the organization: not even told it exists (wiki features/public-projects).
+    expect(denied.status).toBe(404);
   });
 
   it('mailbox provider: connect a domain in Settings (no env var) and addresses adopt it', async () => {

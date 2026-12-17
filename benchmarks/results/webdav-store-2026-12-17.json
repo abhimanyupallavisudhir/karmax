@@ -1,0 +1,21 @@
+{
+  "date": "2026-12-17",
+  "runs": [
+    {
+      "backend": "SQLite",
+      "rows": 100000,
+      "moveFolderMs": 39.1,
+      "childLocksMs": 0.6,
+      "oldWholeProjectReadMs": 159.3,
+      "plan": "SEARCH dav_properties USING INDEX idx_dav_properties_tree (projectId=? AND pathKey>? AND pathKey<?)"
+    },
+    {
+      "backend": "PostgreSQL 16",
+      "rows": 100000,
+      "moveFolderMs": 68,
+      "childLocksMs": 8.7,
+      "oldWholeProjectReadMs": 105.1,
+      "plan": "Index Scan using idx_dav_properties_tree on dav_properties  (cost=0.42..8.44 rows=1 width=13)\n  Index Cond: ((\"projectId\" = 'p'::text) AND (\"pathKey\" >= 'd0007/'::text) AND (\"pathKey\" < 'd00070'::text))"
+    }
+  ]
+}

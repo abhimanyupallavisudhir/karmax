@@ -90,8 +90,8 @@
   const collator = typeof Intl !== 'undefined' ? new Intl.Collator('en', { numeric: true, sensitivity: 'base' }) : null;
   const isFolder = (entry) => entry.kind === 'directory' || entry.kind === 'submodule';
   const fileType = (name) => (/\.([a-z0-9]{1,8})$/i.exec(name)?.[1] || '').toUpperCase();
-  // What a person sees an entry called: the project wiki is "Wiki", never its storage folder's name (CEO 2026-12-11).
-  const label = (entry) => (entry.mount === 'wiki' ? 'Wiki' : entry.name);
+  // What a person sees an entry called: the project's Memory (its wiki) is "Memory", never its storage folder's name (CEO 2026-12-11; renamed from "Wiki" with Memory).
+  const label = (entry) => (entry.mount === 'wiki' ? 'Memory' : entry.name);
   // A HEIC photo is one when the server makes JPEGs of it (its listing says how far it got).
   const isPhoto = (entry) => entry.kind === 'file' && (IMAGE.test(entry.name) || VIDEO.test(entry.name) || (HEIC.test(entry.name) && !!entry.derived && !entry.derived.failed));
 
@@ -341,7 +341,7 @@
       if (!this.index) { this.index = new Map(); this.shown.forEach((entry, i) => this.index.set(entry.name, i)); }
       return this.index.get(name) ?? -1;
     }
-    /** What each entry shown is called where a person reads it ("Wiki"). */
+    /** What each entry shown is called where a person reads it ("Memory"). */
     names() { return (this.labels ||= this.shown.map(label)); }
     /** The drawn row of entry `i`, or null. */
     row(i) { return this.root?.querySelector(`li.files-row[data-i="${i}"]`) || null; }
@@ -719,14 +719,15 @@
   /** Draw a file into `body`. `ctx`: raw(path, download?), href(path), link,
    * fetch(url) → Response, shows() → still wanted, markdown(el, text, after),
    * markdownTools (extra head HTML for Markdown) and wireTools(body), copy(text),
-   * errorText(message), textTools (head HTML for a text file) and onText(body, text, node). */
+   * errorText(message), textTools (head HTML for a text file) and onText(body, text, node),
+   * opensRaw(name) → false where the raw file is only a download (a public link's HTML or SVG). */
   async function renderFile(body, node, ctx) {
     shownPdfs.get(body)?.destroy();
     shownPdfs.delete(body);
     const name = parts(node.path).pop() || 'file';
     const raw = ctx.raw(node.path), download = ctx.raw(node.path, true);
     const head = (meta = '', tools = '') => `<div class="files-file-head"><span class="files-file-name">${esc(name)}</span><span class="files-file-meta">${meta}</span><span class="files-spacer"></span>${tools}
-      <a class="btn sm icon" href="${esc(raw)}" target="_blank" rel="noopener" title="Open raw file in a new tab" aria-label="Open raw">${ICONS.open}</a>
+      ${ctx.opensRaw?.(name) === false ? '' : `<a class="btn sm icon" href="${esc(raw)}" target="_blank" rel="noopener" title="Open raw file in a new tab" aria-label="Open raw">${ICONS.open}</a>`}
       <a class="btn sm icon" href="${esc(download)}" download="${esc(name)}" title="Download" aria-label="Download">${ICONS.download}</a></div>`;
     const size = formatBytes(node.size ?? 0);
     const status = (html, kind = 'muted') => `<div class="files-status ${kind}">${html}</div>`;
@@ -792,6 +793,16 @@
       body.querySelector(tag).addEventListener('error', (event) => {
         event.target.parentElement.outerHTML = status(`This browser can’t play this file. <a href="${esc(download)}" download="${esc(name)}">Download</a>`);
       }, { once: true });
+      if (tag === 'video') {
+        // A poster sizes the player as the poster (300 × 150 when it is not made yet): the video's own size, once known, sizes it.
+        const player = body.querySelector('video');
+        player.addEventListener('loadedmetadata', () => {
+          if (player.videoWidth && player.videoHeight) { player.width = player.videoWidth; player.height = player.videoHeight; }
+        }, { once: true });
+        const probe = new Image();
+        probe.onerror = () => player.removeAttribute('poster');
+        probe.src = player.poster;
+      }
       return;
     }
     const pdf = /\.pdf$/i.test(name);
@@ -841,6 +852,8 @@
     const copy = `<button class="btn sm icon files-copy" type="button" title="Copy contents" aria-label="Copy contents">${ICONS.copy}</button>`;
     body.innerHTML = `<div class="files-file">${head(meta, `${modes}${kind === 'markdown' ? ctx.markdownTools || '' : ''}${copy}${ctx.textTools || ''}`)}<div class="files-content" id="files-content"></div></div>`;
     const content = body.querySelector('#files-content');
+    // What Copy needs of this file (web/selection-share.js): its text, path and language.
+    content.tavyaSource = { text, path: node.path, lang: guess || '' };
     let codeHtml = null;
     const code = () => {
       if (codeHtml === null) {
@@ -924,7 +937,7 @@
   /** The chip saying where a place's content comes from. */
   function sourceHtml(source) {
     if (!source || source.kind === 'project' || source.kind === 'world') return '';
-    if (source.kind === 'repository') return `<span class="files-chip" title="${esc(source.role === 'project-wiki' ? 'Project wiki' : 'Branch')} ${esc(source.branch)} · commit ${esc(source.commit)}">${ICONS.repository}<span>${esc(source.branch)}</span><code>${esc(String(source.commit).slice(0, 7))}</code></span>`;
+    if (source.kind === 'repository') return `<span class="files-chip" title="${esc(source.role === 'project-wiki' ? 'Project Memory' : 'Branch')} ${esc(source.branch)} · commit ${esc(source.commit)}">${ICONS.repository}<span>${esc(source.branch)}</span><code>${esc(String(source.commit).slice(0, 7))}</code></span>`;
     return `<span class="files-chip data" title="Data resource ${esc(source.name)}">${ICONS.data}<span>${esc(source.name)}</span></span>`;
   }
 
@@ -935,6 +948,6 @@
     return status === 403 || status === 404 ? 'This no longer exists, or you can’t see it.' : 'This didn’t load. Refresh the page and try again.';
   }
 
-  globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
+  globalThis.KarmaxFileView = { loadPdfView, loadHighlighter, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
     isPhoto, label, render, sourceHtml, wireListing, listingOf, layoutOf, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();

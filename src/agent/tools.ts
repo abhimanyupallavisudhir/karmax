@@ -6,13 +6,15 @@ import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
-import { World } from '../world/types.js';
+import { World, worldWorkingDirectory } from '../world/types.js';
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
+import { writeWorldStream } from '../world/stream-to-world.js';
+import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
-import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
+import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
@@ -23,9 +25,11 @@ import {
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type SubTaskAction, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
+import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
-import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
+import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
+import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { READ_PROJECT_FILES, READ_PROJECT_FILES_PARAMETERS, readProjectFilesRoute } from '../domain/project-file-ref.js';
@@ -33,7 +37,7 @@ import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, 
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
-import { isAuthorizedAgentSelector } from '../domain/authorized-agent.js';
+import { isAuthorizerSelector } from '../domain/authorizer.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -51,8 +55,9 @@ export interface ToolSchema {
 }
 
 const MAX_OUTPUT = 12_000;
-/** generate: input images read from the world, at most this large. */
-const MEDIA_REFERENCE_MAX_BYTES = 20_000_000;
+/** A pull request's description as an agent may write it: GitHub holds 65,536
+ *  characters, and tavya's footer and markers need some of them. */
+export const MAX_PR_DESCRIPTION = 60_000;
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -92,7 +97,7 @@ const NEW_AGENTS_PARAMETER = {
   type: 'array',
   maxItems: 8,
   description: 'Agents to call in: {provider, model?, effort?, prompt? (its instructions), resumeFrom? ({taskId, role?}: ' +
-    'fork that task agent, role default do; forking an authorized agent you may call gives the agent its authorization)}.',
+    'fork that task agent, role default do; forking an Authorizer you may call gives the agent its authorization)}.',
   items: {
     type: 'object',
     properties: {
@@ -116,6 +121,12 @@ const URGENCY_PARAMETER = {
   description: 'How loudly to ask: low | normal | high | critical. It orders the human\'s inbox and decides '
     + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
     + 'goes wrong if it waits.',
+} as const;
+
+/** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
+const HEADLINE_PARAMETER = {
+  type: 'string',
+  description: 'Notification title, ≤60 chars, no numbers or links.',
 } as const;
 
 /**
@@ -190,14 +201,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_sub_task',
     description:
       'Delegate to a child task. It branches off your current work and merges back into YOUR branch (not main), and YOU are its confirmer: when it reaches Review or gets stuck it will raise to you (surfaced as a message) and you answer with respond_to_sub_task. It starts when your current turn ends, and first saves this task\'s writable project data for it to start from: stop anything writing into it (a server, a job, an open SQLite database) before you call it, or the save fails and no sub-task is created. You manage your children to completion before you finish. '
-      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent:do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent:do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
+      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields, the computer and its data (`params.data`, below) can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
       + 'With `draft: true` it is saved now and not started, and its task id returned: start it later with queue_task (people can also start it from your Sub-tasks). It then branches off your work as it is at that moment. Plan many sub-tasks as drafts and start them in batches when they should not all run at once (e.g. a cloud provider\'s machine limits).',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         prompt: { type: 'string' },
-        params: { type: 'object', description: 'Task-form agent fields (e.g. "agent:do") and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
+        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do), "computer" and "data" for the child, as in create_task; omit to run your agent on a computer like yours. ' + TASK_DATA_TOOL_TEXT },
         draft: { type: 'boolean', description: 'Save it without starting it; start it later with queue_task.' },
       },
       required: ['title', 'prompt'],
@@ -206,7 +217,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'queue_task',
     description: QUEUE_TASK_DESCRIPTION,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'respond_to_sub_task',
@@ -259,7 +270,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'pause',
     description:
       'End your turn to wait — for durable jobs, a real-world event (CI, a deploy, a set time), or an answer — and be resumed when every listed job has finished, when a message arrives, or after `minutes`, whichever comes first. Without jobs it is a timed pause; list every job that is still running, or the paused world could freeze it. You are resumed with each job\'s exit code and last output. ' +
-      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, open_pr or an ask, it goes on to its deadline. After calling it, end your turn.',
+      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). After calling it, end your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -272,9 +283,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
       },
     },
@@ -308,7 +320,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'save_skill',
-    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a wiki page instead (platform_request PUT /api/{organizations|projects}/:id/wiki/page).',
+    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a Memory page instead (platform_request PUT /api/{organizations|projects}/:id/memory/page).',
     parameters: {
       type: 'object',
       properties: { name: { type: 'string' }, content: { type: 'string' } },
@@ -316,15 +328,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'read_wiki',
-    description:
-      'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
+    name: 'read_memory',
+    description: READ_MEMORY_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['organization', 'project'] },
         id: { type: 'string', description: 'The organization or project id.' },
-        path: { type: 'string', description: 'Wiki-relative folder path of a section or skill; omit for the full TOC.' },
+        path: { type: 'string', description: MEMORY_PATH_DESCRIPTION },
         task: { type: 'string', description: WIKI_TASK_DESCRIPTION },
         attempt: { type: 'number', description: WIKI_ATTEMPT_DESCRIPTION },
       },
@@ -332,8 +343,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'search_wiki',
-    description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Pass task to search another task\'s version of the project wiki.',
+    name: 'search_memory',
+    description: SEARCH_MEMORY_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -420,11 +431,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         task: { type: 'string', description: HISTORY_TASK },
         around: { type: 'string', description: 'A ref (from search_history) to read around.' },
-        before: { type: 'number', description: 'Entries before it (default 5).' },
-        after: { type: 'number', description: 'Entries after it (default 5).' },
+        before: { type: 'number', description: 'Entries before it (default 5, at most 14).' },
+        after: { type: 'number', description: 'Entries after it (default 5, at most 14).' },
         from: { type: 'string', description: 'From this time (ISO, or epoch ms).' },
         to: { type: 'string', description: 'Up to this time (ISO, or epoch ms).' },
-        last: { type: 'number', description: 'The newest N entries (the default: 20).' },
+        last: { type: 'number', description: 'The newest N entries (default 20, at most 30).' },
         ref: { type: 'string', description: 'One entry whole, read on from offset.' },
         offset: { type: 'number', description: 'With ref: the character to read on from.' },
         kind: { type: 'string', enum: ['message', 'step'], description: HISTORY_KIND },
@@ -449,20 +460,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_payment_card',
     description:
-      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Card number and CVC never enter your context. Use the returned request_id; merchant in request_spend must be the checkout domain.',
+      'After request_spend returns granted, securely fill that reserved card into checkout inputs in your own browser (the one your browser tools drive). Use the returned request_id within 30 minutes of the grant (or of its approval, however late that came); merchant in request_spend must be the checkout domain.'
+      + ' The number and CVC are typed into the page, never given to you, then masked (masked: true): screenshots show dots and snapshots leave those fields out. Never read the filled fields\' values (e.g. with evaluate_script), and when masked is false take no screenshot of the form: either would put the card in your context.'
+      + ' A separate year field gets two digits when it takes two (maxlength 2, YY). @tab stays on the box a checkout moves focus to by itself once a field is complete.'
+      + ' Only text inputs are filled: choose dropdowns (country, a month/year select) and type a state/region, which the card does not carry, with your browser tools.',
     parameters: {
       type: 'object',
       properties: {
         request_id: { type: 'string' },
         number_selector: { type: 'string', description: 'CSS selector, or @focused after you focus an iframe field with the browser tool.' },
-        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing.' },
+        cvc_selector: { type: 'string', description: 'CSS selector; @tab advances once from the prior field before typing (not when the checkout already moved focus on).' },
         expiry_selector: { type: 'string', description: 'Combined MM/YY field. Use this or both month/year selectors. @tab advances once from the prior field.' },
         exp_month_selector: { type: 'string' },
         exp_year_selector: { type: 'string' },
         line1_selector: { type: 'string', description: 'Optional billing street field; filled only when the card carries a billing address.' },
         city_selector: { type: 'string', description: 'Optional billing city field.' },
         postal_code_selector: { type: 'string', description: 'Optional billing postal/ZIP field.' },
-        country_selector: { type: 'string', description: 'Optional billing country field.' },
+        country_selector: { type: 'string', description: 'Optional billing country text field (a country dropdown is not filled).' },
       },
       required: ['request_id', 'number_selector', 'cvc_selector'],
     },
@@ -472,7 +486,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their authorized agent) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
+    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists; a slug Composio does not have is refused with its close matches and no card is made. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
     parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, connection: { type: 'string', description: 'An account id from list_connections (a person’s, usable: false) to ask for that very account.' }, why: { type: 'string' } }, required: ['why'] },
   },
   {
@@ -494,7 +508,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their authorized agent) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Authorizer) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
     parameters: {
       type: 'object',
       properties: {
@@ -607,6 +621,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         publish: { type: 'string', enum: ['discard', 'review'], description: 'Future changes to writable snapshot resources; defaults to review.' },
       },
       required: ['name'],
+    },
+  },
+  {
+    name: 'propose_environment_change',
+    description:
+      "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+    parameters: {
+      type: 'object',
+      properties: {
+        setup: { type: 'array', items: { type: 'string' }, description: 'The whole new Setup list.' },
+        install: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } },
+          description: 'Per repository name, its whole new Install list ([] removes it).' },
+        boot: { type: 'array', items: { type: 'string' }, description: 'The whole new Boot list.' },
+        why: { type: 'string', description: 'One or two sentences for the reviewer: what needs it.' },
+        now: { type: 'boolean', description: 'Ask for approval now instead of with your Review.' },
+      },
+      required: [],
     },
   },
   {
@@ -742,7 +773,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
-      + '`wiki_context` inlines wiki pages as `[[proj:…]]`/`[[org:…]]` references; omit to inherit the default-labelled pages, pass [] for none. '
+      + '`memory_context` inlines Memory pages as `[[proj:…]]`/`[[org:…]]` references; omit to inherit the default-labelled pages, pass [] for none. '
       + CREATE_TASK_GRANTS,
     parameters: {
       type: 'object',
@@ -751,11 +782,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         title: { type: 'string', description: 'Optional. A title given is kept: nothing renames it. Omitted, the task is named by its prompt\'s first line (a fork with no prompt: "Fork of #3: <its title>"). Rename any task later with PATCH /api/tasks/:id/title.' },
         prompt: { type: 'string' },
         workflow: { type: 'string' },
-        wiki_context: { type: 'array', items: { type: 'string' } },
+        memory_context: { type: 'array', items: { type: 'string' } },
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
-        params: { type: 'object', description: 'Full task-form field values for the workflow. Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
+        params: { type: 'object', description: 'Full task-form field values for the workflow. Agent fields are "agent_do", "agent_responder", "agent_confirm", … (the form\'s agent:do, agent:responder, …; either spelling, the colon-free one for models that cannot write a colon in a key). Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist. ' + TASK_DATA_TOOL_TEXT },
         authorization: {
           type: 'object',
           properties: {
@@ -795,7 +826,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Usually your own task.' },
+        task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
         trigger: { type: 'object', description: 'Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.' },
       },
       required: ['task_id', 'trigger'],
@@ -804,15 +835,15 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'remove_follow_up_trigger',
     description: 'Remove one follow-up trigger, by the id add_follow_up_trigger returned.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Usually your own task.' },
+        task_id: { type: 'string', description: `Usually your own task. ${TASK_REF}` },
         now: { type: 'string', description: 'The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.' },
         items: { type: 'array', items: { type: 'object', properties: {
           id: { type: 'string', description: 'Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).' },
@@ -821,10 +852,22 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           body: { type: 'string', description: 'Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.' },
           status: { type: 'string', enum: ['todo', 'working', 'blocked', 'done', 'dropped'], description: 'work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).' },
           note: { type: 'string', description: 'Blocked: on what; Dropped: why. One line.' },
-          waits_on: { type: 'string', description: 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task ("#12") it waits on.' },
-          task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
+          waits_on: { type: 'string', description: STATUS_WAITS_ON },
+          task: { type: 'string', description: STATUS_ITEM_TASK },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
+          attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['open', 'run'] },
+              label: { type: 'string', description: 'Short name people see.' },
+              target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
+              command: { type: 'string', description: 'run: the shell command executed in your world.' },
+              server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
+              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
+            },
+            required: ['kind', 'label'],
+          } },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
       },
@@ -832,32 +875,36 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'read_notes',
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
-    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+    name: 'read_working_memory',
+    description: READ_WORKING_MEMORY_DESCRIPTION,
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' },
+      agent: { type: 'string', description: WORKING_MEMORY_AGENT_DESCRIPTION },
+    } },
   },
   {
-    name: 'update_notes',
-    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep in them what a fresh session would otherwise lose (at most 64000 characters): instructions, preferences and promises from people (who, when), facts to act on, the plan, open threads and why they wait.',
+    name: 'update_working_memory',
+    description: UPDATE_WORKING_MEMORY_DESCRIPTION,
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'Omit for your own task.' },
+      agent: { type: 'string', description: WORKING_MEMORY_AGENT_DESCRIPTION },
       edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
-      content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
+      content: { type: 'string', description: WORKING_MEMORY_CONTENT_DESCRIPTION },
       base_revision: { type: 'string' },
     } },
   },
   {
     name: 'long_running',
-    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the Status card, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the Status card, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes when switching on, written from everything you know now (instructions, preferences and promises from people, facts to act on, the plan, open threads and why they wait), unless you already keep them.',
+    description: LONG_RUNNING_DESCRIPTION,
     parameters: { type: 'object', properties: {
       enabled: { type: 'boolean' },
-      notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
+      working_memory: { type: 'string', description: LONG_RUNNING_WORKING_MEMORY_DESCRIPTION },
     }, required: ['enabled'] },
   },
   {
     name: 'get_task',
     description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths, e.g. [\"stage\", \"status\", \"waitingFor\", \"subTasks\"]; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, fields: FIELDS_PARAMETER }, required: ['task_id'] },
   },
   {
     name: 'list_tasks',
@@ -873,7 +920,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'Fields: status, stage, priority, tag (a/b path matches descendants), workflow, created, updated, num, '
       + 'is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), '
       + 'trigger, schedule, nextRun, dependsOn:#N / blocks:#N, and any workflow param via `param.<key>`. '
-      + '`for:me` / `for:<name|email>` = tasks waiting on that person plus their drafts; `project:<id|slug|name>`. '
+      + '`for:me` / `for:<name|email>` = tasks waiting on that person, most urgent first, then their own drafts (`is:my-draft` lists only those); `project:<id|slug|name>`. '
       + 'Add `sort:priority-desc` and `group:tag`. An empty query returns everything. '
       + 'Pass organization_id instead of project_id to search every project of the organization you can read.',
     parameters: { type: 'object', properties: { project_id: { type: 'string' }, organization_id: { type: 'string' }, query: { type: 'string' } } },
@@ -890,7 +937,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       + 'A name in `add` that does not exist is created (a slash path builds the hierarchy); a `remove` name that is not present is ignored.',
     parameters: {
       type: 'object',
-      properties: { task_id: { type: 'string' }, add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } },
+      properties: { task_id: { type: 'string', description: TASK_REF }, add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } },
       required: ['task_id'],
     },
   },
@@ -899,7 +946,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: 'Set a task\'s priority. Higher priority gets model quota first, and quota is kept back for it; a task\'s sub-tasks share its priority. Unset counts as medium. Never sent to any agent.',
     parameters: {
       type: 'object',
-      properties: { task_id: { type: 'string' }, priority: { type: 'string', enum: [...PRIORITY_NAMES] } },
+      properties: { task_id: { type: 'string', description: TASK_REF }, priority: { type: 'string', enum: [...PRIORITY_NAMES] } },
       required: ['task_id', 'priority'],
     },
   },
@@ -909,7 +956,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF },
         signal: { type: 'string', enum: ['confirm', 'cancel', 'retry', 'followUp', 'repairCi'] },
         otherAttempts: { type: 'string', enum: ['keep', 'cancel'] },
         saveOtherAttemptsDefault: { type: 'boolean', description: 'Save the choice for this project; requires project:settings:write.' },
@@ -922,12 +969,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'stop_agent',
     description: 'Stop one agent of a task, like Ctrl+C: its turn ends now — working, or waiting for a credential, capacity or people — or, if queued, it does not run. The task goes on. `agent` is its key: do, responder, confirm, confirm-<n> or agent-<n> (list_agents).',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, agent: { type: 'string' } }, required: ['task_id', 'agent'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, agent: { type: 'string' } }, required: ['task_id', 'agent'] },
   },
   {
     name: 'reorder_queue',
-    description: 'Prioritize a task in a merge queue domain.',
-    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string' } }, required: ['domain', 'task_id'] },
+    description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).',
+    parameters: { type: 'object', properties: { domain: { type: 'string' }, task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'propose_workflow_edit',
@@ -1032,22 +1079,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_agents',
     description: 'Discover the agent roles/sessions attached to a task.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF } }, required: ['task_id'] },
   },
   {
     name: 'get_conversation',
     description: 'Read one attached agent conversation (do, merge, resolve, or confirm).',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, role: { type: 'string' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' } }, required: ['task_id'] },
   },
   {
     name: 'fork_agent',
-    description: 'Branch an attached agent into an independent new task/session, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
+    description: 'Branch an attached agent into an independent new task/session. It runs on the source agent\'s provider, model and effort unless you name others. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. attempt=true makes it a new attempt of task_id instead of a new task: the title, settings and grants of that attempt (so no title, authorization_profile or reauthorize), its agent and files from the fork point. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
+        task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
         message: { type: 'string', description: 'Its first message; required unless at names someone else\'s message or draft is true.' },
         at: { type: 'string', description: 'Id of the message to fork at.' }, draft: { type: 'boolean' },
+        attempt: { type: 'boolean', description: 'A new attempt of task_id rather than a new task.' },
         base: { type: 'string', description: 'Starting branch; defaults to the source task branch, or its merge target after landing. Changing it excludes unpublished source state.' }, target: { type: 'string' }, authorization_profile: { type: 'string' }, reauthorize: { type: 'boolean' },
         provider: { type: 'string', enum: ['claude', 'codex', 'opencode', 'kimi', 'grok', 'mock'] },
         model: { type: 'string' }, effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
@@ -1057,8 +1105,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'message_agent',
-    description: 'Message another task\'s agent — any task of your project (find_task resolves a #number). It reads it as from your task ("Task #N"): at once if working, else it wakes.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
+    description: 'Message another task\'s agent — any task you may read: name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
   },
   {
     name: 'request_agent_action',
@@ -1066,7 +1114,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' },
         action: { type: 'string', enum: ['publish_branch'] }, message: { type: 'string' },
       },
       required: ['task_id', 'action'],
@@ -1084,10 +1132,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate_to_human',
     description:
-      'Ask named people, teams, or authorized agents for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+      'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
       'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
       'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-      'Audience selectors: authorized-agent:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+      'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
       'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_ONCE,
     parameters: {
       type: 'object',
@@ -1098,7 +1146,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           maxItems: 32,
           // Required, but checked by the platform, whose refusal lists who can be asked.
-          description: 'Required. Who to ask: person/team/authorized agent selectors; any of them may answer.',
+          description: 'Required. Who to ask: person/team/Authorizer selectors; any of them may answer.',
         },
         message: {
           type: 'string',
@@ -1107,6 +1155,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'The concrete question or decision the human needs to answer.',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
       },
       required: ['message'],
     },
@@ -1118,8 +1167,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Notify a person only when you need them to do something; never for updates on your work. ' +
       'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
       'People (user:<id>, @team:<slug>, @creator, ' +
-      '@owners, @project, @maintainers, @admins, @all) and authorized agents (authorized-agent:<task id>) are notified now; agents of this task ' +
-      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order. ' +
+      '@owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now; agents of this task ' +
+      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). ' +
       'The message is said in the task conversation. `agents` calls new agents in, after `to`; each becomes the next ' +
       'agent:agent-<n> (the returned message\'s `to` names them).',
     parameters: {
@@ -1128,6 +1177,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         to: { type: 'array', items: { type: 'string' }, maxItems: 32 },
         message: { type: 'string', minLength: 1, maxLength: 4_000 },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         agents: NEW_AGENTS_PARAMETER,
       },
       required: ['message'],
@@ -1139,31 +1189,32 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
       'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
       'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, authorized agents).',
+      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
         to: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32 },
         note: { type: 'string', minLength: 1, maxLength: 4_000 },
-        task_id: { type: 'string' },
+        task_id: { type: 'string', description: TASK_REF },
       },
       required: ['to', 'note'],
     },
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorized_agent_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'A /api/... path, with its query string, as platform_request would call it.' },
         capability: { type: 'string', description: 'Explain this capability, e.g. task:edit or use-credential:item:<id>.' },
-        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With authorized_agent_id: whether this task may call it.' },
+        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With authorizer_id: whether this task may call it.' },
         project_id: { type: 'string' },
-        authorized_agent_id: { type: 'string', description: 'Explain whether you (or task_id) may call this authorized agent in.' },
-        avatar_id: { type: 'string', description: 'The old name of authorized_agent_id.' },
-        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id> or authorization:<id>.' },
+        authorizer_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Authorizer in.' },
+        authorized_agent_id: { type: 'string', description: 'An old name of authorizer_id.' },
+        avatar_id: { type: 'string', description: 'An old name of authorizer_id.' },
+        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id> (an app\'s question) or confirmation:<task id> (a task waiting on a person).' },
         verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
     },
@@ -1172,7 +1223,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'request_permission',
     description:
       `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval requests and is routed ` +
-      'to the selected tasks, people, teams, or authorized agents. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
+      'to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
       'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
       + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
     parameters: {
@@ -1193,7 +1244,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'Task/person/team/authorized agent selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
+          description: 'Task/person/team/Authorizer selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
         },
         reason: {
           type: 'string',
@@ -1249,7 +1300,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_events',
     description: `Read durable ${BRAND} events for a task after an optional sequence number.`,
-    parameters: { type: 'object', properties: { task_id: { type: 'string' }, since: { type: 'number' } }, required: ['task_id'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, since: { type: 'number' } }, required: ['task_id'] },
   },
   {
     name: 'attention_report',
@@ -1323,6 +1374,19 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     }, required: ['workflow', 'ref'] },
   },
   {
+    name: 'github',
+    description: GITHUB_TOOL,
+    parameters: { type: 'object', properties: {
+      method: { type: 'string', enum: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] },
+      path: { type: 'string', description: GITHUB_TOOL_PATH },
+      body: { type: 'object', description: 'The JSON body, as GitHub documents it.' },
+      upload: { type: 'object', description: GITHUB_TOOL_UPLOAD, properties: {
+        path: { type: 'string', description: 'The file in your world.' },
+        content_type: { type: 'string', description: 'Default application/octet-stream.' },
+      }, required: ['path'] },
+    }, required: ['method', 'path'] },
+  },
+  {
     name: 'describe_platform',
     description: 'Describe the complete administrative API exposed by platform_request.',
     parameters: { type: 'object', properties: {} },
@@ -1345,10 +1409,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'open_pr',
     description:
       'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. An agent called into the task says in its reply that its part is ready instead. '
-      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
+      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing. '
+      + 'Write `description` for whoever can read the repository: on a public one that is anyone, so it is expected there and must hold nothing private '
+      + '(no secrets, people\'s data, or what private resources say); your reply stays in this conversation, and a public pull request without a description says only how many files changed. '
+      + 'In a private repository your final reply is its description when you give none.',
     parameters: {
       type: 'object',
       properties: {
+        description: { type: 'string', description: 'The pull request\'s description (Markdown): what changed and why, trade-offs, how it was tested. '
+          + 'Anyone who can read the repository reads it: on a public repository, anyone. Default: your final reply in a private repository; '
+          + `only the count of changed files in a public one. At most ${MAX_PR_DESCRIPTION} characters. With \`branch\`: that branch's pull request.` },
         branch: { type: 'string', description: 'Several-branch tasks: a branch (checkout) name — a repository\'s checkout counts — to open or update its own pull request now while you keep working. Omit when you are finished: what was not opened this way is reviewed and lands together.' },
         title: { type: 'string', description: 'With `branch`: a title for that pull request (default: the branch name and this task\'s title).' },
         data: { type: 'boolean', description: 'With `branch`: true makes the pull request also publish this task\'s data (its changes to writable project data) as it is now, when approved and before its code lands; use it when that code needs the data. false removes it. Omit to keep what the pull request has; data not published this way publishes when you finish.' },
@@ -1403,7 +1473,26 @@ export const SDK_NATIVE_TOOLS = new Set(['bash', 'read_file', 'write_file']);
  *  adapter exposes. Both the Messages-API path (all of TOOL_SCHEMAS) and the Agent-SDK
  *  path (this list, minted natively for Read/Write/Bash) derive from it, so the two can
  *  never drift — the drift that hid `respond_to_sub_task` from Claude-Code agents. */
-export const PLATFORM_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((t) => !SDK_NATIVE_TOOLS.has(t.name));
+export const PLATFORM_TOOL_SCHEMAS: ToolSchema[] = [...TOOL_SCHEMAS.filter((t) => !SDK_NATIVE_TOOLS.has(t.name)), ...formerToolSchemas(TOOL_SCHEMAS)];
+
+/**
+ * The former names of Memory's tools (read_wiki, search_wiki, read_notes,
+ * update_notes), each with its tool's parameters and a one-line description,
+ * for the surfaces where a model can call only what is listed — the MCP servers
+ * and dynamic tools: listed last, so they never crowd the tools they name, and
+ * never named in a prompt. The function-call rails (TOOL_SCHEMAS) list none:
+ * their handlers answer to the former names unlisted.
+ */
+export function formerToolSchemas(listed: readonly ToolSchema[]): ToolSchema[] {
+  const byName = new Map(listed.map((tool) => [tool.name, tool]));
+  return (Object.keys(MEMORY_TOOL_ALIASES) as FormerMemoryTool[]).flatMap((former) => {
+    const current = byName.get(MEMORY_TOOL_ALIASES[former]);
+    return current ? [{ name: former, description: formerNameDescription(former), parameters: current.parameters }] : [];
+  });
+}
+
+/** Is `name` one of the former names (listed only so old sessions keep working)? */
+export const isFormerToolName = (name: string): boolean => Object.hasOwn(MEMORY_TOOL_ALIASES, name);
 
 /** Turn-local controls that must mutate the current activity result. Durable
  * platform operations are served by the gateway-backed stdio `karmax` MCP. */
@@ -1439,13 +1528,24 @@ export const WORLD_TOOL_NAMES = new Set([
   ...SDK_NATIVE_TOOLS,
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
-  'verify_resource_revision', 'propose_project_resource',
+  'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
   // They drive the browser in the world.
   'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
-export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((tool) => !WORLD_TOOL_NAMES.has(tool.name));
+export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = (() => {
+  const own = TOOL_SCHEMAS.filter((tool) => !WORLD_TOOL_NAMES.has(tool.name));
+  return [...own, ...formerToolSchemas(own)];
+})();
+
+/** A file of the world to upload, relative to the agent's directory: as given, or an absolute path inside the world. */
+export function uploadPath(world: World, file: string): string {
+  if (!file.startsWith('/')) return file;
+  const base = worldWorkingDirectory(world.handle).replace(/\/+$/, '');
+  if (base && file.startsWith(`${base}/`)) return file.slice(base.length + 1);
+  throw new Error(`upload.path ${file} is outside your world (${base || 'its folder'}): give a path inside it, relative or absolute`);
+}
 
 /** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
  * runs, reads or writes in a world can be called, whatever the model names. */
@@ -1461,17 +1561,19 @@ export function platformToolHandlers(
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
 ): Record<string, (args: any) => Promise<string>> {
+  /** Whose working memory a read_working_memory/update_working_memory call names (absent: the caller's own). */
+  const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
     return ctx.platformRequest(method, requestPath, body);
   };
   /** `pause`'s needs-input fields: who to ask, what, and how loudly. Routes are
    * checked against the ones escalate_to_human offers, so a typo cannot park the
-   * task on an ask nobody receives. Authorized agents answer through escalate_to_human. */
+   * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
-    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined;
+    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience and urgency apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency and headline apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1485,8 +1587,8 @@ export function platformToolHandlers(
         .map((selector: unknown) => String(selector).trim()).filter(Boolean))] as string[];
       if (!audience.length) throw new Error('audience must name at least one person or team');
       if (audience.length > 32) throw new Error('at most 32 audience selectors may be used');
-      const avatars = audience.filter(isAuthorizedAgentSelector);
-      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an authorized agent with escalate_to_human`);
+      const avatars = audience.filter(isAuthorizerSelector);
+      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an Authorizer with escalate_to_human`);
       if (ctx.platformRequest) {
         const targets = await platformRequest('GET', '/api/agent/escalation-targets') as {
           users?: Array<{ selector: string }>; teams?: Array<{ selector: string }>; special?: Array<{ selector: string }>;
@@ -1497,7 +1599,8 @@ export function platformToolHandlers(
       }
     }
     const urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
-    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}) };
+    const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
+    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
   const handlers: Record<string, (args: any) => Promise<string>> = {
     async bash(args) {
@@ -1548,11 +1651,13 @@ export function platformToolHandlers(
     },
     async create_sub_task(args) {
       const draft = args?.draft === true;
-      const id = await ctx.createSubTask({ title: String(args?.title ?? 'sub-task'), prompt: String(args?.prompt ?? ''),
+      const created = await ctx.createSubTask({ title: String(args?.title ?? 'sub-task'), prompt: String(args?.prompt ?? ''),
         ...(args?.params !== undefined ? { params: args.params } : {}), ...(draft ? { draft } : {}) });
-      return draft
+      const id = created?.id;
+      const data = created?.dataChoices?.length ? `\nData it gets:\n${created.dataChoices.map((line) => `- ${line}`).join('\n')}` : '';
+      return (draft
         ? `draft sub-task ${id} saved, not started: start it with queue_task("${id}") (you are its confirmer)`
-        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)';
+        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)') + data;
     },
     async queue_task(args) {
       const id = String(args?.task_id ?? '');
@@ -1733,12 +1838,12 @@ export function platformToolHandlers(
       return saved?.scope === 'organization' ? 'skill saved for your whole organization'
         : saved?.scope === 'project' ? 'skill saved to your task\'s project' : 'skill saved';
     },
-    async read_wiki(args) {
+    async read_memory(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki?path=${encodeURIComponent(String(args?.path ?? ''))}${wikiVersionQuery(args)}`));
     },
-    async search_wiki(args) {
+    async search_memory(args) {
       const scope = args?.scope === 'organization' ? 'organizations' : 'projects';
       const id = encodeURIComponent(String(args?.id ?? ''));
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
@@ -1878,6 +1983,13 @@ export function platformToolHandlers(
       await ctx.createReviewInfo({ summary: `Project resource proposed: ${String(args.name ?? '')}. Included on confirmation unless excluded.`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
       return JSON.stringify(result);
     },
+    async propose_environment_change(args) {
+      const result = await platformRequest('POST', '/api/agent/environment-changes', {
+        ...(args?.setup !== undefined ? { setup: args.setup } : {}), ...(args?.install !== undefined ? { install: args.install } : {}),
+        ...(args?.boot !== undefined ? { boot: args.boot } : {}), ...(args?.why ? { why: String(args.why) } : {}),
+        ...(args?.now === true ? { now: true } : {}) });
+      return JSON.stringify(result);
+    },
     async generate(args) {
       const org = encodeURIComponent(String(args?.organization_id ?? ''));
       const target = String(args?.path ?? '').trim();
@@ -1885,19 +1997,25 @@ export function platformToolHandlers(
       const otherProvider = !!args?.provider && args.provider !== 'openrouter';
       if (!target && (kind !== 'text' || otherProvider)) throw new Error('path is required: where to save it in this world');
       type Result = { status: string; jobId?: string; model?: string; quoteUsd?: number; costUsd?: number; funding?: string; error?: string; output?: unknown;
-        text?: string; files?: Array<{ mediaType: string; base64: string }> };
-      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}?content=1`;
+        text?: string; outputs?: number; files?: Array<{ mediaType: string; base64: string }> };
+      // A job's files are never asked for as JSON: they stream from …/content into the world (#1396).
+      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}`;
       let result: Result;
       if (args?.job_id) {
         result = await platformRequest('GET', job(String(args.job_id))) as Result;
       } else {
+        let encoded = 0;
         const references = await Promise.all(((Array.isArray(args?.references) ? args.references : []) as Array<{ path?: string; url?: string; role?: string }>).map(async (ref) => {
           const role = ref?.role ? { role: String(ref.role) } : {};
           if (!ref?.path) return { url: String(ref?.url ?? ''), ...role };
           const bytes = await world.readFileBuffer(String(ref.path));
-          if (bytes.length > MEDIA_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${MEDIA_REFERENCE_MAX_BYTES / 1e6} MB`);
-          return { url: `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`, ...role };
+          if (bytes.length > GENERATION_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${GENERATION_REFERENCE_MAX_BYTES / 1e6} MB`);
+          const url = `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`;
+          encoded += url.length;
+          return { url, ...role };
         }));
+        if (encoded > GENERATION_REQUEST_MAX_BYTES - 1024 * 1024)
+          throw new Error(`the reference images come to more than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024 - 1} MiB as base64: send fewer or smaller ones (a JPEG, or scaled down), or https URLs to them`);
         result = await platformRequest('POST', `/api/organizations/${org}/generations`, {
           kind: args?.kind, provider: args?.provider, input: args?.input, prompt: args?.prompt, model: args?.model, maxCostUsd: args?.max_cost_usd, system: args?.system,
           maxTokens: args?.max_tokens, effort: args?.effort, aspectRatio: args?.aspect_ratio, resolution: args?.resolution,
@@ -1919,14 +2037,27 @@ export function platformToolHandlers(
         if (target) { await world.writeFile(target, result.text); ctx.emit(`generated ${target}`); }
         return JSON.stringify({ ...summary, ...(target ? { saved: [target] } : {}), text: result.text });
       }
-      if (result.status === 'completed' && result.files?.length) {
+      const jobOutputs = result.files ? 0 : result.jobId ? Math.max(0, Math.floor(Number(result.outputs ?? 1)) || 0) : 0;
+      if (result.status === 'completed' && (result.files?.length || jobOutputs)) {
         const saved: string[] = [];
-        for (const [index, file] of result.files.entries()) {
-          const where = mediaPath(target, file.mediaType, index, result.files.length);
-          const bytes = Buffer.from(file.base64, 'base64');
-          if (world.writeFileBuffer) await world.writeFileBuffer(where, bytes);
-          else throw new Error('this world cannot store binary files');
-          saved.push(where);
+        if (result.files?.length) {
+          // Images and speech come back in the answer itself.
+          for (const [index, file] of result.files.entries()) {
+            const where = mediaPath(target, file.mediaType, index, result.files.length);
+            if (world.writeFileBuffer) await world.writeFileBuffer(where, Buffer.from(file.base64, 'base64'));
+            else throw new Error('this world cannot store binary files');
+            saved.push(where);
+          }
+        } else {
+          // A job's files (a video, another provider's output) stream from the gateway straight into the world.
+          if (!ctx.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+          for (let index = 0; index < jobOutputs; index++) {
+            const file = await ctx.platformDownload(`${job(result.jobId!)}/content?index=${index}`);
+            const where = mediaPath(target, file.mediaType, index, jobOutputs);
+            await writeWorldStream(world, where, file.body, { expectedBytes: file.bytes })
+              .catch((error: unknown) => { throw new Error(`${where} was not saved (${error instanceof Error ? error.message : String(error)}): call generate again with job_id ${result.jobId} and path to collect it`); });
+            saved.push(where);
+          }
         }
         ctx.emit(`generated ${saved.join(', ')}`);
         // Another provider's output says what each file is (clip ids, titles, durations…).
@@ -2006,7 +2137,7 @@ export function platformToolHandlers(
       const tags = Array.isArray(args?.tags) && args.tags.length ? args.tags : undefined;
       const created: any = await platformRequest('POST', `/api/projects/${projectId}/tasks`, {
         title: args?.title, prompt: args?.prompt, workflow: args?.workflow,
-        wikiContext: args?.wiki_context, draft: args?.draft, params: args?.params,
+        wikiContext: memoryContextOf(args), draft: args?.draft, params: args?.params,
         authorization: args?.authorization, credentialGrants: args?.credential_grants, credentialPolicies: args?.credential_policies, holdForAuthorization: true,
         authorizationAudience: args?.authorization_audience, authorizationReason: args?.authorization_reason,
         ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}),
@@ -2032,14 +2163,16 @@ export function platformToolHandlers(
     async update_todo(args) {
       return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items, args?.now));
     },
-    async read_notes(args) {
+    async read_working_memory(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
-      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`) as { path: string; content: string;
+        revision: string; exists: boolean; longRunning: boolean; pages?: Array<{ agent: string; label: string; path: string }> };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)',
+        ...((notes.pages?.length ?? 0) > 1 ? { pages: notes.pages!.map((page) => ({ agent: page.agent, label: page.label, path: page.path })) } : {}) });
     },
-    async update_notes(args) {
+    async update_working_memory(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
         ...(typeof args?.content === 'string' ? { content: args.content } : {}),
         ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
@@ -2050,15 +2183,16 @@ export function platformToolHandlers(
       if (!task) throw new Error('long_running switches your own task; this agent has none');
       const on = args?.enabled === true;
       let saved: unknown;
-      if (typeof args?.notes === 'string' && args.notes.trim()) {
+      const workingMemory = workingMemoryArg(args);
+      if (typeof workingMemory === 'string' && workingMemory.trim()) {
         const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
-        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
+        saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: workingMemory, baseRevision: current.revision });
       }
       // Switched on, the answer says how the mode works: this session's
       // instructions never did (wiki features/long-running).
       const switched = await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: on } }) as { note?: string } | undefined;
-      return JSON.stringify({ longRunning: on, ...(saved ? { notes: saved } : {}),
-        note: switched?.note ?? (on ? 'Keep your Notes current.' : 'Back to one ongoing session.') });
+      return JSON.stringify({ longRunning: on, ...(saved ? { workingMemory: saved } : {}),
+        note: switched?.note ?? (on ? 'Keep your working memory current.' : 'Back to one ongoing session.') });
     },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));
@@ -2207,7 +2341,7 @@ export function platformToolHandlers(
     async fork_agent(args) {
       const taskId = encodeURIComponent(String(args?.task_id ?? ''));
       return JSON.stringify(await platformRequest('POST', `/api/tasks/${taskId}/fork-agent`, {
-        role: args?.role ?? 'do', title: args?.title, message: args?.message, at: args?.at, draft: args?.draft === true, base: args?.base, target: args?.target,
+        role: args?.role ?? 'do', title: args?.title, message: args?.message, at: args?.at, draft: args?.draft === true, ...(args?.attempt === true ? { attempt: true } : {}), base: args?.base, target: args?.target,
         authorizationProfile: args?.authorization_profile, reauthorize: args?.reauthorize === true,
         provider: args?.provider, model: args?.model, effort: args?.effort,
       }));
@@ -2234,6 +2368,7 @@ export function platformToolHandlers(
         audience: Array.isArray(args?.audience) ? args.audience.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
       }));
     },
@@ -2252,6 +2387,7 @@ export function platformToolHandlers(
         to: Array.isArray(args?.to) ? args.to.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(Array.isArray(args?.agents) && args.agents.length ? { agents: args.agents } : {}),
       }));
     },
@@ -2330,6 +2466,27 @@ export function platformToolHandlers(
         workflow: args?.workflow, ref: String(args?.ref ?? ''), inputs: args?.inputs,
       }));
     },
+    async github(args) {
+      const method = String(args?.method ?? 'GET').toUpperCase();
+      const requestPath = String(args?.path ?? '');
+      if (args?.upload) {
+        // POST /repos/:owner/:name/releases/:id/assets?name=…, streamed from the world.
+        const asset = /^\/repos\/([^/]+)\/([^/]+)\/releases\/(\d+)\/assets(?:\?(.*))?$/.exec(requestPath);
+        if (method !== 'POST' || !asset) throw new Error('upload goes with POST /repos/:owner/:name/releases/:release_id/assets?name=<file name>');
+        const file = uploadPath(world, String(args.upload.path ?? ''));
+        if (!world.readFileStream || !world.fileSize) throw new Error('this world cannot stream a file; upload with curl -T from a shell');
+        const size = await world.fileSize(file);
+        const query = new URLSearchParams(asset[4] ?? '');
+        const name = query.get('name') || file.split('/').pop()!;
+        const label = query.get('label');
+        if (!ctx.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+        return JSON.stringify(await ctx.platformUpload(`/api/agent/github/release-asset?${new URLSearchParams({ repository: `${asset[1]}/${asset[2]}`,
+          release: asset[3]!, name, ...(label ? { label } : {}) })}`, world.readFileStream(file), size,
+          args.upload.content_type ? String(args.upload.content_type) : undefined));
+      }
+      return JSON.stringify(await platformRequest('POST', '/api/agent/github/request', { method, path: requestPath,
+        ...(args?.body !== undefined ? { body: normalizeRequestBody(args.body) } : {}) }));
+    },
     async describe_platform() {
       return JSON.stringify(PLATFORM_API_CATALOG);
     },
@@ -2350,16 +2507,21 @@ export function platformToolHandlers(
       return 'completion recorded';
     },
     async open_pr(args) {
+      const description = typeof args?.description === 'string' && args.description.trim() ? args.description.trim() : undefined;
+      // Said here, so its author decides what to leave out: never cut silently.
+      if (description && description.length > MAX_PR_DESCRIPTION)
+        throw new Error(`description is ${description.length} characters; a pull request's holds at most ${MAX_PR_DESCRIPTION} with ${BRAND}'s footer: shorten it and call open_pr again`);
       if (args?.branch !== undefined && String(args.branch).trim()) {
         if (!ctx.shipBranch) throw new Error('opening one branch\'s pull request is not available in this turn; finish with open_pr instead');
         const name = String(args.branch).trim();
-        const shipped = await ctx.shipBranch({ name, ...(args?.title ? { title: String(args.title) } : {}), ...(typeof args?.data === 'boolean' ? { data: args.data } : {}) });
+        const shipped = await ctx.shipBranch({ name, ...(args?.title ? { title: String(args.title) } : {}), ...(typeof args?.data === 'boolean' ? { data: args.data } : {}),
+          ...(description ? { description } : {}) });
         return shipped.updated
           ? `The pull request for "${name}" now has your latest commit of it and goes through Review again. Keep working.`
           : `The pull request for "${name}" is open (branch ${shipped.branch}): it is reviewed and lands on its own, as committed now. It is part of this task, not a sub-task. `
             + `Keep working. If it needs a change you will be told: make it in "${name}", commit, and call open_pr with branch "${name}" again. Call open_pr without a branch when you are finished.`;
       }
-      await ctx.openPr();
+      await ctx.openPr(description);
       // Never a refusal: the proposal is requested; open agent items are named
       // so the agent finishes, drops or explains them (wiki features/task-status).
       const open = ctx.taskId && ctx.platformRequest
@@ -2386,6 +2548,8 @@ export function platformToolHandlers(
       return `confirm decision recorded: ${action}. ${REPLY_ONCE}`;
     },
   };
+  // Their names from before (sessions and saved prompts that learnt them then): callable, never listed.
+  for (const [former, current] of Object.entries(MEMORY_TOOL_ALIASES)) handlers[former] = handlers[current]!;
   const capturedTrace = currentTiming();
   return Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name,
     async (args: any) => {

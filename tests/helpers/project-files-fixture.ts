@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { findFreePortFrom } from '../../src/util/ports.js';
 import { Gateway } from '../../src/gateway/server.js';
 import { KarmaxApi } from '../../src/platform/api.js';
@@ -68,7 +69,8 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
   const remotes = path.join(dir, 'remotes');
   const gitconfig = path.join(dir, 'gitconfig');
-  fs.writeFileSync(gitconfig, `[url "file://${remotes}/"]\n\tinsteadOf = git@github.com:\n`);
+  // A file URL (file:///C:/… on Windows, where a bare path's backslashes are lost in Git's config).
+  fs.writeFileSync(gitconfig, `[url "${pathToFileURL(remotes).href}/"]\n\tinsteadOf = git@github.com:\n`);
   const previous = process.env.GIT_CONFIG_GLOBAL;
   process.env.GIT_CONFIG_GLOBAL = gitconfig;
   cleanups.push(() => { if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous; });

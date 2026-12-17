@@ -11,8 +11,8 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { approxSite, siteAccess } from '../browser-extension/lib/policy.js';
 import { classifyAction } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
-import { extensionIdFromKey, bundledExtensionId, browserRedirectUris } from '../src/auth/browser-extension-ids.js';
-import { extensionFiles, zip } from '../src/gateway/extension-download.js';
+import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
+import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
@@ -38,14 +38,22 @@ describe('sites', () => {
     expect(at({ sites: {}, otherSites: 'allow' }, 'http://127.0.0.1:4505/api')).toMatchObject({ access: 'blocked', category: 'tavya' });
     expect(at({ sites: {}, otherSites: 'allow' }, 'http://127.0.0.1:8080/')).toMatchObject({ access: 'allowed', site: '127.0.0.1:8080' });
   });
-  it('keeps email, banking, payments, password managers, government and sign-in sites blocked until the person allows each', () => {
+  it('asks about email, banking, payments, password managers, government and sign-in sites until the person allows each', () => {
     const everything = { sites: { 'google.com': { access: 'allowed' } }, otherSites: 'allow' as const };
-    for (const [url, category] of [['https://mail.google.com/mail', 'email'], ['https://www.chase.com/', 'banking'], ['https://netbanking.hdfcbank.com/', 'banking'],
-      ['https://www.paypal.com/myaccount', 'payments'], ['https://my.1password.com/', 'passwords'], ['https://www.irs.gov/', 'government'],
-      ['https://www.gov.uk/', 'government'], ['https://accounts.google.com/', 'accounts'], ['https://www.mybank.example/', 'banking']] as const)
-      expect(at(everything, url), url).toMatchObject({ access: 'blocked', category });
+    for (const [url, category, site] of [['https://mail.google.com/mail', 'email', 'mail.google.com'], ['https://www.chase.com/', 'banking', 'chase.com'],
+      ['https://netbanking.hdfcbank.com/', 'banking', 'hdfcbank.com'], ['https://www.paypal.com/myaccount', 'payments', 'paypal.com'],
+      ['https://my.1password.com/', 'passwords', '1password.com'], ['https://www.irs.gov/', 'government', 'irs.gov'], ['https://www.gov.uk/', 'government', 'www.gov.uk'],
+      ['https://accounts.google.com/o/oauth2/v2/auth', 'accounts', 'accounts.google.com'], ['https://www.mybank.example/', 'banking', 'mybank.example']] as const)
+      // Never allowed by a wider rule (google.com) or by "Other sites: allow"; never refused either: the person is asked about that very site.
+      expect(at(everything, url), url).toMatchObject({ access: 'ask', category, site });
     // Allowed by the person themself, for that very site.
     expect(at({ ...everything, sites: { ...everything.sites, 'mail.google.com': { access: 'allowed' } } }, 'https://mail.google.com/mail').access).toBe('allowed');
+    expect(at({ ...everything, sites: { ...everything.sites, 'accounts.google.com': { access: 'allowed' } } }, 'https://accounts.google.com/x'))
+      .toMatchObject({ access: 'allowed', rule: 'accounts.google.com', category: 'accounts' });
+    // Blocked only by the person: their block of the wider site covers it.
+    expect(at({ sites: { 'google.com': { access: 'blocked' } }, otherSites: 'ask' }, 'https://accounts.google.com/'))
+      .toMatchObject({ access: 'blocked', rule: 'google.com', category: 'accounts' });
+    expect(at({ sites: { 'accounts.google.com': { access: 'blocked' } }, otherSites: 'ask' }, 'https://accounts.google.com/').access).toBe('blocked');
     // google.com itself is ordinary.
     expect(at(everything, 'https://www.google.com/search').access).toBe('allowed');
   });
@@ -118,10 +126,11 @@ describe('what asks first', () => {
 });
 
 describe('the extension', () => {
-  it('has one ID wherever it is loaded from, and only that ID can sign in', () => {
+  it('signs in only as itself: the copy from tavya.io/download (its ID from its key) and the stores’ listed copies', () => {
     expect(bundledExtensionId()).toBe(extensionIdFromKey((manifest as { key: string }).key));
     expect(bundledExtensionId()).toMatch(/^[a-p]{32}$/);
-    expect(browserRedirectUris()).toEqual([`https://${bundledExtensionId()}.chromiumapp.org/signed-in`]);
+    expect(STORE_EXTENSION_IDS.chrome).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
+    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome].map((id) => `https://${id}.chromiumapp.org/signed-in`));
   });
   it('asks for no permission to read the person’s tabs, history, bookmarks, passwords or pages', () => {
     const permissions = (manifest as { permissions: string[] }).permissions;
@@ -139,11 +148,32 @@ describe('the extension', () => {
     expect(archive.readUInt32LE(archive.length - 22)).toBe(0x06054b50);
     expect(zip(extensionFiles()).equals(archive)).toBe(true);
   });
+  it('packages for the stores: at the zip’s root, and without the key (a store gives its listing an ID of its own)', () => {
+    const files = storeFiles();
+    expect(files.map((file) => file.name)).toEqual(extensionFiles().map((file) => file.name.replace(/^tavya-extension\//, '')));
+    const packaged = JSON.parse(files.find((file) => file.name === 'manifest.json')!.data.toString('utf8'));
+    expect(packaged).not.toHaveProperty('key');
+    const source = JSON.parse(fs.readFileSync(path.resolve('browser-extension/manifest.json'), 'utf8'));
+    expect({ ...packaged, key: source.key }).toEqual(source);
+  });
   it('its store listing fits the stores’ limits', () => {
     const listing = fs.readFileSync(path.resolve('browser-extension/store/listing.md'), 'utf8');
-    for (const [, field, limit] of listing.matchAll(/^### (.+) \((\d+)\)$/gm)) {
-      const block = listing.slice(listing.indexOf(`### ${field} (${limit})`)).match(/```\n([\s\S]*?)\n```/)![1]!;
+    const fields = [...listing.matchAll(/^(#{3,4}) (.+) \((\d+)\)$/gm)];
+    expect(fields.length, "name, summary, description, single purpose and ten permission justifications").toBeGreaterThanOrEqual(14);
+    for (const [heading, , field, limit] of fields) {
+      const block = listing.slice(listing.indexOf(heading)).match(/```\n([\s\S]*?)\n```/)![1]!;
       expect([...block].length, field).toBeLessThanOrEqual(Number(limit));
+    }
+    // The store shows the manifest's description as the listing's summary and refuses an upload over 132.
+    const summary = listing.slice(listing.indexOf('### Summary')).match(/```\n([\s\S]*?)\n```/)![1]!;
+    expect(manifest.description).toBe(summary);
+  });
+  it('/download and the docs send people to the Chrome Web Store listing first, the unpacked folder second', () => {
+    const store = `https://chromewebstore.google.com/detail/tavya/${STORE_EXTENSION_IDS.chrome}`;
+    for (const page of ['web/download.md', 'web/docs/browser-extension.md']) {
+      const text = fs.readFileSync(path.resolve(page), 'utf8');
+      expect(text, page).toContain(`](${store})`);
+      expect(text.indexOf(store), page).toBeLessThan(text.indexOf('/download/browser-extension.zip'));
     }
   });
   it('knows every action the tool offers', () => {
@@ -298,9 +328,31 @@ describe('sites and actions', () => {
     expect(f.sent.map((s) => s.approved)).toEqual([undefined, { kind: 'purchase', label: 'Place order', site: 'example.com' }]);
     // Once: the next one asks again (and, unanswered, tells the agent to wait).
     expect(await f.run(own.id, 'click', { uid: '7' })).toMatchObject({ status: 'waiting' });
-    expect((await f.service.log('ada')).map((e) => e.outcome)).toEqual(expect.arrayContaining(['approved', 'asked']));
+    expect((await f.service.log('ada')).map((e) => [e.action, e.target, e.outcome])).toEqual([['click', 'Place order', 'asked'], ['click', 'Place order', 'approved']]);
   });
-  it('on a site where the person chose so, their authorized agent decides actions — never sites or sharing', async () => {
+  it('the log has one row per action: an ask’s row becomes its answer’s, named as its card named it', async () => {
+    const f = await fixture();
+    const own = await f.task('ada');
+    f.respondWith((command) => command.name === 'new_page' ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/', site: 'example.com' } }
+      : command.name === 'take_snapshot' ? { ok: true, data: { page_id: 1, site: 'example.com', snapshot: '' } }
+      : command.args.uid === '15' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Add to basket' } }
+      : command.approved ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Place order' } }
+      : { ok: false, error: 'asks', code: 'needs_approval', kind: 'purchase', label: 'Place order', site: 'example.com' });
+    // The site's card: the agent is told to wait, then repeats new_page once it is answered.
+    expect(await f.run(own.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'waiting' });
+    await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'accept');
+    expect(await f.run(own.id, 'new_page', { url: 'https://shop.example.com/' })).toMatchObject({ status: 'done' });
+    await f.run(own.id, 'take_snapshot', {});
+    await f.run(own.id, 'click', { uid: '15' });
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'waiting' });
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'waiting' });
+    const rows = async () => (await f.service.log('ada')).reverse().map((e) => [e.action, e.target ?? '', e.outcome].join(' '));
+    expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order asked']);
+    await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'accept');
+    expect(await f.run(own.id, 'click', { uid: '17' })).toMatchObject({ status: 'done' });
+    expect(await rows()).toEqual(['new_page  done', 'take_snapshot  done', 'click  done', 'click Place order approved']);
+  });
+  it('on a site where the person chose so, their Authorizer decides actions — never sites or sharing', async () => {
     const f = await fixture();
     const own = await f.task('ada');
     await f.service.setSite('ada', 'example.com', { access: 'allowed', approvals: 'avatar' }, 'user:ada');
@@ -331,5 +383,144 @@ describe('sites and actions', () => {
   });
   it('relies on the server’s and the extension’s site rules being the same function', () => {
     expect(access({ sites: { 'example.com': { access: 'allowed' } }, otherSites: 'ask' }, 'https://a.example.com/', [])).toMatchObject({ access: 'allowed', rule: 'example.com' });
+  });
+});
+
+/**
+ * personal-website #9 (16 Dec 2026): the person allowed google.com and approved
+ * “Authorize APIs”; Google went on to accounts.google.com, and the agent's next
+ * call was refused as “blocked” by the extension, with no card. A sensitive site
+ * (sign-in, email, banking…) is asked about, site by site, wherever the agent
+ * meets it: refused only once the person blocked it.
+ *
+ * The stand-in extension below decides exactly as the real one does: the shared
+ * browser-extension/lib/policy.js, on the policy tavya last sent it.
+ */
+describe('sensitive sites ask the person (personal-website #9)', () => {
+  const PLAYGROUND = 'https://developers.google.com/oauthplayground/';
+  const SIGN_IN = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x';
+  async function google(options: { legacy?: boolean } = {}) {
+    const f = await fixture();
+    const own = await f.task('ada');
+    await f.service.setSite('ada', 'google.com', { access: 'allowed' }, 'user:ada');
+    // One tab: where it is, and a navigation tavya stopped on its way (as the extension's Fetch pause does).
+    const tab: { url: string; stopped?: { url: string; method: string } } = { url: PLAYGROUND };
+    let policy: any = f.service.policyFor(await f.service.settings('ada'));
+    const verdict = (url: string) => {
+      policy = f.broadcasts.at(-1)?.message.policy ?? policy;
+      return siteAccess(sites, policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite });
+    };
+    // An extension published before sensitive sites were asked about: it calls them blocked.
+    const refusal = (url: string, acted: boolean, method?: string) => {
+      const v = verdict(url);
+      const code = v.access === 'ask' && !(options.legacy && v.category) ? 'needs_site' : 'blocked';
+      return { ok: false as const, error: `${v.site} isn't allowed yet.`, code, site: v.site, url, ...(v.category ? { category: v.category } : {}),
+        ...(options.legacy ? {} : { acted, ...(method ? { method } : {}) }) };
+    };
+    /** What the agent's click on the page does: `goes` is where the page then goes, and whether before its command returned. */
+    let goes: { url: string; method: string; late: boolean } | undefined;
+    f.respondWith(((command: { name: string; args: Record<string, unknown> }) => {
+      if (command.name === 'navigate_page') {
+        const resuming = command.args.type === 'reload' && tab.stopped?.method === 'GET';
+        const target = resuming ? tab.stopped!.url : command.args.type === 'reload' ? tab.url : String(command.args.url);
+        if (verdict(target).access !== 'allowed') return refusal(target, false, resuming ? tab.stopped!.method : undefined);
+        tab.stopped = undefined; tab.url = target;
+        return { ok: true, data: { page_id: 1, url: target, site: verdict(target).site } };
+      }
+      // Any other action first checks the page it would act on, a stopped navigation's target included.
+      const here = tab.stopped?.url ?? tab.url;
+      if (verdict(here).access !== 'allowed') return refusal(here, false, tab.stopped?.method);
+      if (tab.stopped) { tab.url = tab.stopped.url; tab.stopped = undefined; }
+      if (command.name === 'click' && goes) {
+        const { url, method, late } = goes;
+        goes = undefined;
+        if (verdict(url).access !== 'allowed') {
+          tab.stopped = { url, method };
+          if (!late) { tab.stopped = undefined; return refusal(url, true, method); }
+        } else tab.url = url;
+        return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, clicked: 'Authorize APIs' } };
+      }
+      return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, snapshot: 'uid=1 button "Continue"' } };
+    }) as any);
+    const signInCard = async () => {
+      const shown = await f.card(own.id);
+      expect(shown.request.message).toBe('Let agents use **accounts.google.com** in your browser? It is a sign-in and account security site: agents could act as you there.');
+      return shown;
+    };
+    return { ...f, own, tab, go: (to: typeof goes) => { goes = to; }, signInCard };
+  }
+
+  it('a click lands on accounts.google.com after it returned: the next action raises its card; allowed, it acts there', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: true });
+    expect(await f.run(f.own.id, 'click', { uid: '4' })).toMatchObject({ status: 'done' });
+    const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN, site: 'accounts.google.com' });
+    expect((await f.service.settings('ada')).sites['accounts.google.com']).toMatchObject({ access: 'allowed', by: 'user:ada' });
+    // From now on it is allowed without asking: the snapshot reads the sign-in page.
+    expect(await f.run(f.own.id, 'take_snapshot')).toMatchObject({ status: 'done', url: SIGN_IN });
+    expect((await f.elicitations.records(f.own.id)).length).toBe(1);
+  });
+  it('…and declined, it is refused with what to do, never “never”', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: true });
+    await f.run(f.own.id, 'click', { uid: '4' });
+    const snapshot = f.run(f.own.id, 'take_snapshot');
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'decline');
+    const refused = await snapshot as any;
+    expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
+    expect(refused.reason).toMatch(/^Ada said no to accounts\.google\.com\. .*make the same call and they get the card again/);
+    expect(f.sent.map((s) => s.name)).toEqual(['click', 'take_snapshot']);
+  });
+  it('a click whose own page load stops there: allowed, the page goes on (once, the click is not repeated)', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: false });
+    const clicking = f.run(f.own.id, 'click', { uid: '4' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await clicking).toMatchObject({ status: 'done', url: SIGN_IN, note: expect.stringMatching(/^Done; the page then went to google\.com, which Ada allowed/) });
+    expect(f.sent.map((s) => [s.name, s.args.url ?? s.args.uid])).toEqual([['click', '4'], ['navigate_page', SIGN_IN]]);
+  });
+  it('a form sent there (POST) is not sent again: the agent repeats it once allowed', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'POST', late: false });
+    const clicking = f.run(f.own.id, 'click', { uid: '4' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await clicking).toMatchObject({ status: 'refused', code: 'site_allowed' });
+    expect(f.sent.map((s) => s.name)).toEqual(['click']);
+  });
+  it('navigating to a sensitive site asks before anything is sent, and reloading one asks too', async () => {
+    const f = await google();
+    const opening = f.run(f.own.id, 'navigate_page', { url: SIGN_IN });
+    await f.signInCard();
+    expect(f.sent).toEqual([]);
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await opening).toMatchObject({ status: 'done', url: SIGN_IN });
+    // The person takes it back ("ask" again): a reload there asks again.
+    await f.service.setSite('ada', 'accounts.google.com', { access: 'ask' }, 'user:ada');
+    const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN });
+  });
+  it('an extension that still calls sensitive sites blocked: tavya asks all the same', async () => {
+    const f = await google({ legacy: true });
+    f.tab.url = SIGN_IN;
+    const reading = f.run(f.own.id, 'take_snapshot');
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    // It cannot say whether the snapshot was taken, so the agent is told to repeat it; then it reads the page.
+    expect(await reading).toMatchObject({ status: 'refused', code: 'site_allowed', reason: 'accounts.google.com is allowed now. Repeat your last call if it did not happen.' });
+    expect(await f.run(f.own.id, 'take_snapshot')).toMatchObject({ status: 'done', url: SIGN_IN });
+  });
+  it('refused only where the person blocked it, saying who can allow it again', async () => {
+    const f = await google();
+    await f.service.setSite('ada', 'google.com', { access: 'blocked' }, 'user:ada');
+    const refused = await f.run(f.own.id, 'navigate_page', { url: SIGN_IN }) as any;
+    expect(refused).toMatchObject({ status: 'refused', code: 'blocked' });
+    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); '
+      + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.');
+    expect(await f.elicitations.records(f.own.id)).toEqual([]);
+    // The same words when the extension is the one that refuses (the page went there).
+    f.tab.url = SIGN_IN;
+    expect(((await f.run(f.own.id, 'take_snapshot')) as any).reason).toBe(refused.reason);
   });
 });

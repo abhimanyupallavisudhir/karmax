@@ -3,9 +3,10 @@
 // gives the thread the whole height; a small ↓ brings the reader back and says
 // when something new arrived meanwhile. The box grows with what is typed and
 // with its grip, without limit and without a scrollbar of its own: the thread
-// scrolls instead, keeping the caret on screen. Anything that focuses the box
-// brings it into view. Phones (iOS Safari, Android Chrome sizes) keep the box
-// and its caret above the on-screen keyboard.
+// scrolls instead, keeping the caret on screen. Read back up the thread, f opens
+// the box where the reader is (Reply here: conversation-end-button.browser.test.cjs).
+// Phones (iOS Safari, Android Chrome sizes) keep the box and its caret above
+// the on-screen keyboard.
 // Run: node web/inline-composer.browser.test.cjs   (SCREENSHOT_DIR=<dir> also saves screenshots)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -95,8 +96,10 @@ const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'o
     return { ok: top >= view.top - 1 && top + line <= visibleBottom + 1, top, bottom: top + line, view: [view.top, visibleBottom] };
   });
 
-  try {
-    // ── Desktop ─────────────────────────────────────────────────────────────
+  // Desktop and each phone are their own browser context, run side by side:
+  // the file stays inside the suite's 20 s per file (tests/helpers/run-web-regression.ts).
+  // ── Desktop ─────────────────────────────────────────────────────────────
+  const desktop = async () => {
     {
       const { context, page, errors, arrive } = await open({ viewport: { width: 1280, height: 800 } });
       let g = await geometry(page);
@@ -137,15 +140,19 @@ const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'o
       g = await geometry(page);
       assert.ok(g.gap < 2, `a reader at the end stays at the end (${g.gap})`);
 
-      // A focus from anywhere brings the box into view: the f shortcut, from far up.
+      // f from far up opens the box where the reader is (Reply here, task #1489): the thread stays put.
       await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = 0; el.focus(); });
       await page.waitForTimeout(100);
       await page.keyboard.press('f');
       await page.waitForTimeout(250);
       g = await geometry(page);
       assert.ok(g.focused, 'f focuses the message box');
-      assert.ok(g.boxTop >= g.top - 1 && g.boxTop < g.bottom, `and scrolls it into view (${JSON.stringify(g)})`);
+      assert.equal(g.scrollTop, 0, 'where the reader is');
+      assert.ok(g.boxTop >= g.top - 1 && g.boxBottom <= g.bottom + 1, `on screen (${JSON.stringify(g)})`);
       assert.ok((await caretVisible(page)).ok, 'with its caret on screen');
+      // Down at the end, it is the box in its place again.
+      await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await page.waitForFunction(() => !document.getElementById('ck-thread').classList.contains('pinned'));
 
       // Typing 200 lines: the box grows, never scrolls inside, and the caret stays on screen.
       const input = page.locator('.followup-input');
@@ -216,8 +223,10 @@ const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'o
       await context.close();
     }
 
-    // ── Phones: Android Chrome resizes the page above the keyboard ───────────
-    for (const [name, device] of [['android', devices['Pixel 7']], ['iphone', devices['iPhone 13']]]) {
+  };
+  // ── Phones: Android Chrome resizes the page above the keyboard ───────────
+  const phone = async ([name, device]) => {
+    {
       const { userAgent, viewport, deviceScaleFactor, isMobile, hasTouch } = device;
       const keyboard = name === 'iphone';
       const { context, page, errors } = await open({ userAgent, viewport, deviceScaleFactor, isMobile, hasTouch }, { keyboard });
@@ -255,6 +264,10 @@ const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'o
       assert.deepEqual(errors, []);
       await context.close();
     }
+  };
+
+  try {
+    await Promise.all([desktop(), ...[['android', devices['Pixel 7']], ['iphone', devices['iPhone 13']]].map(phone)]);
     console.log('inline composer browser regression passed');
   } finally {
     await browser.close();

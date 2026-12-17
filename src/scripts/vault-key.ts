@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { Vault, movedToDatabase } from '../autonomy/vault.js';
 import { DatabaseVault } from '../autonomy/vault-database.js';
 import { databaseKek } from '../autonomy/vault-backend.js';
 import type { SecretVault } from '../autonomy/vault-crypto.js';
 import { LocalKek, isVaultScope, type KekSource } from '../autonomy/vault-keys.js';
+import { kmsCredentials, parseSealed, unsealSecret } from '../config/sealed-secrets.js';
 import { openSqlDatabase, type SqlDatabase } from '../store/sql.js';
 
 // Vault key operations (SS-1, wiki features/vault-encryption). The key is the
@@ -22,8 +23,8 @@ import { openSqlDatabase, type SqlDatabase } from '../store/sql.js';
 // the old key opens everything until prune. Once the vault has moved into the
 // application database (data epoch 5), the same commands work on it there.
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* not needed for a file vault */ }
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* not needed for a file vault */ }
 const args = process.argv.slice(2);
 let dir = paths().vault;
 const at = args.indexOf('--vault');
@@ -48,7 +49,10 @@ try {
     console.log(`canaries: ${status.canaries.join(', ') || 'none'}`);
   } else if (command === 'add') {
     if (!argument) throw new Error(usage);
-    const next = LocalKek.fromText(fs.readFileSync(argument, 'utf8').trimEnd());
+    // The next key may already be sealed by KMS (deploy/karmax rotate-vault-key on a sealed vault key).
+    const text = fs.readFileSync(argument, 'utf8').trimEnd();
+    const sealed = parseSealed(text);
+    const next = LocalKek.fromText(sealed ? await unsealSecret('KARMAX_VAULT_KEY', sealed, { credentials: kmsCredentials() }) : text);
     const live = databaseKek(dir, { readOnly: true });
     const vault = await open({ kek: { current: next, others: [live.current, ...live.others].filter((kek) => kek.id !== next.id) } });
     const { wrapped } = await vault.wrapUnderCurrentKek();

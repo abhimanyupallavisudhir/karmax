@@ -8,7 +8,7 @@ export const send = (tabId, method, params = {}) => chrome.debugger.sendCommand(
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), console: [], notes: [], loading: false, waiters: [] });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
   return entry;
 }
 

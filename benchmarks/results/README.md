@@ -26,6 +26,29 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
   `sut-setup.log`, `world-prepare.log`, `world-setup.log`, `driver.log`, `containers-at-end.txt`,
   `sandboxes-at-end.txt` and `kernel-oom.txt`.
 
+## Share guard (tests/share-guard.test.ts)
+
+[share-guard-2026-12-10.json](share-guard-2026-12-10.json): what an open in a guarded data folder costs
+(wiki `planned/concurrent-agents` § Decided 4, part C) — 37.3 µs against 1.1 µs unguarded on an E2B
+sandbox, of which ~33 µs is the kernel's permission round trip itself.
+
+## Dictation latency (tests/server-dictation.browser.test.ts § latency)
+
+`dictation-latency-<date>.json`: from the end of a spoken phrase to its words in the field, on an emulated Pixel 7
+throttled as Lighthouse's mobile profile (CPU 4×, 150 ms RTT, 1.6/0.75 Mb/s), the provider stubbed to answer in
+250 ms; split into the pause and encoding, the request and drawing, at a 700 ms and a 500 ms phrase-ending pause
+(`KARMAX_DICTATION_LATENCY=1`). Wiki `features/push-and-voice` § Which recognizer.
+
+- [dictation-latency-2026-12-10.json](dictation-latency-2026-12-10.json) — median 1.13 s at 700 ms, 0.97 s at 500 ms (task #1384).
+
+## Push close budget (tests/push-close-budget-live.browser.test.ts)
+
+`push-close-budget-<date>.json`: whether closing a notification from a silent push (no notification shown) makes
+real Google Chrome show its own "This site has been updated in the background" notification, over Google's push
+service (`KARMAX_RUN_LIVE=1`). Wiki `features/push-and-voice` § What rings, and how.
+
+- [push-close-budget-2026-12-17.json](push-close-budget-2026-12-17.json) — Chrome 159: 30 closes in a row of the only notification and 5 with another showing forced none (task #1546).
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install
@@ -54,6 +77,17 @@ renewal and the cost. Wiki `features/long-running` § What agents are told: live
 - [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
 - [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
 
+## Long-running mode for agents called in (tests/called-in-long-running-live.test.ts)
+
+`called-in-long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through
+OpenRouter, as Agent 1 called in with @. A rule given only in conversation, 87.5k characters of pasted background, a
+mid-session switch, then a size renewal; the fresh session's answer and its cost against a replay of the whole
+conversation (what a lost called-in session, or a Codex one on another login, got before). Wiki `features/long-running`
+§ Agents called in (task #1392).
+
+- [called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json](called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json) — passed; fresh $0.049 vs replay $0.104.
+- [called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json](called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json) — passed; fresh $0.049 vs replay $0.093.
+
 ## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
 
 `long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
@@ -62,6 +96,17 @@ briefed afresh every turn, with every request's usage (cache writes by TTL) and 
 `features/long-running` § Claude on an API key.
 
 - [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
+
+## A Responder forked from another task's agent (tests/forked-responder-live.test.ts)
+
+`forked-responder-live-<date>[-baseline].json`: a co-ordinator ("CEO") that keeps a decision in its Notes and on its
+Status card creates a task whose Responder is a fork of it; the task's main agent asks, and each run records what
+the Responder said, the tools it called (and their refusals), human waits and asks, and whether the main agent got
+the decision. Task #1422 (#1391: a forked Responder took its tool refusals as proof it was someone else, retracted
+its answer and asked a person). Wiki `features/collaboration-model` § Questions to the agent above.
+
+- [forked-responder-live-2026-12-13.json](forked-responder-live-2026-12-13.json) — `claude-opus-5-5`, with the turn-start notice: 3/3 answered "Both" by reply, none asked a person or retracted, none touched the CEO's Notes or card.
+- [forked-responder-live-2026-12-13-baseline.json](forked-responder-live-2026-12-13-baseline.json) — the same on the code before #1422: 3/3 answered, but each edited the CEO's Notes and was refused by its Status card.
 
 ## Generated reports
 
@@ -354,3 +399,91 @@ repository on local disk (8 vCPU / 8 GB E2B). Run with `KARMAX_IMPORT_BENCH_OUT=
 - **One 5 GiB file** ([files-imports-big-file-2026-12-14.json](files-imports-big-file-2026-12-14.json)): 59.5 s (86 MiB/s),
   10 Range requests of 512 MiB streamed into a resumable upload; **the process's memory peaked 306 MiB above its start**
   (96 MiB: 313 MiB, 700 MiB: 327 MiB — flat in the file's size). Read back whole, SHA-256 equal.
+
+## Desktop sync engine (files-sync-engine-*)
+
+`benchmarks/files-sync-engine.ts` (task #1460, F3 — wiki `features/project-files` § Desktop sync (macOS)): the Rust
+sync engine through its CLI (`desktop/sync`, what the File Provider extension calls) against a real gateway with real
+restic data on local disk (8 vCPU / 8 GB E2B). `npx tsx benchmarks/files-sync-engine.ts --files 100000 --rows 10000 --big-gib 5 --out …`.
+
+- **A folder of 100,000 files** ([files-sync-engine-2026-12-17.json](files-sync-engine-2026-12-17.json)): every page
+  (50 × 2,000) in **4.1 s** with a new engine, 2.8 s again (ids kept); the slowest page 160 ms. The server answers a page
+  in 20–28 ms once the folder's tree is cached (1.1 s for the first). The CLI holds all 100,000 items it prints (114 MB);
+  the extension hands each page to macOS and keeps none.
+- **Before the server read only the page** ([files-sync-engine-2026-12-14.json](files-sync-engine-2026-12-14.json)): 38 s,
+  pages of 130 ms rising to 2.5–19 s, because every page built, sorted and tagged the whole folder (fixed: the tree is
+  sorted once per version and a page is a binary search, `treePage` in src/world/project-files.ts).
+- **10,000 log rows** (one version adding 10,000 files to a folder Finder listed): applied in **0.77 s**, no folder
+  listed again, 9 MB peak; a pull with nothing new 5 ms.
+- **A 5 GiB file**: the first 1 MiB in **41 ms** (28 ms again), the last 1 MiB in 43 ms, 64 MiB from its middle in
+  0.81 s (79 MiB/s, so the whole file would take ≈ 65 s); the engine's memory 6 MB. Uploading it (resumable) took
+  129 s (40 MiB/s).
+
+## tavya in File Explorer (files-explorer-windows-*)
+
+`tavya-files.exe bench` (task #1550, F4 — wiki `features/project-files` § Desktop sync (Windows)): the Cloud Files layer
+over the sync engine on GitHub Actions' Windows runner (4 vCPU, Windows 10.0.26100), against the engine's **in-memory**
+tavya, so it measures what Windows and the layer add (the server's share is the section above). Files are used from
+another process, as Explorer and apps use them. desktop.yml runs it on request (`benchmark`, or `[bench]` in a pull
+request's title), once as is and once with Defender's real-time scanning off.
+[files-explorer-windows-2026-12-17.json](files-explorer-windows-2026-12-17.json):
+
+| | real-time scan on | off |
+|---|---|---|
+| **A folder of 100,000 files**, first open | **89 s** (engine 8.4 s, Windows making placeholders 80 s, the layer's index 0.7 s) | 82 s |
+| the same folder again | 86 ms | 81 ms |
+| **10,000 log rows** (new files in a folder open here), signal → placeholders | **5.9 s** | 4.8 s |
+| **A 5 GiB file**: first 1 MiB / last 1 MiB | **50 ms** / 77 ms | 106 ms / 3 ms |
+| 64 MiB from its middle | 1.76 s (36 MiB/s) | 1.42 s (45 MiB/s) |
+| on disk afterwards / provider's peak memory | 73 MiB / 172 MiB | 77 MiB / 176 MiB |
+
+- A big folder's first listing is Windows' own cost: creating 100,000 placeholder files took 54–80 s on different
+  runners (~0.5–0.8 ms each), with or without real-time scanning; listing it again is instant. Handing Windows each page
+  as it was read (to overlap the engine's 8 s) hung the listing and was reverted: Windows wants the real total.
+- Reads: Windows asks for the next pages while the first are still arriving; each fetching 8 MiB ahead fetched the same
+  bytes several times (14 MiB/s, run 50048977389). Read-ahead now stops where a download of that file in flight begins.
+
+## WebDAV over Files (webdav-*)
+
+`scripts/bench-webdav.ts` (task #1458, Files F1): the gateway in its own process (`scripts/bench-files-resumable-server.ts`)
+over the pramana-shaped corpus (`bench-files-drive-writer.ts --build-only --bytes 0.001`: 1.6M files, the 100k-file
+folder, the 5 GiB file at full size), each WebDAV operation beside the same one through Files' own API; 8 vCPU / 8 GB E2B.
+[webdav-2026-12-17.json](webdav-2026-12-17.json):
+
+- **PROPFIND depth 1 of the 100,000-file folder**: first byte **0.10–0.12 s** warm (5.3 s cold: a new server loads the
+  1.7M-blob index), all 78 MB of XML in **1.6–1.9 s**, server memory +30–180 MB; Files' JSON listing of the same folder
+  0.25–0.30 s (7.6 MB). The first version read it in 20 pages of 5,000 and took ~4 s (Files lists the folder for each);
+  now the first page, then the rest in one read.
+- **After review (bounded pages)** ([webdav-propfind-paged-2026-12-17.json](webdav-propfind-paged-2026-12-17.json)): the rest
+  of the folder is read a page of 10,000 at a time (a read `after` a name is always a page now), so 11 reads of Files:
+  first byte unchanged (0.11–0.33 s warm), whole answer **2.7–2.9 s** in steady runs (each page costs about one Files
+  listing of the folder, ~0.14 s), server memory +0–340 MB. Some runs stalled for seconds, and Files' own whole listing
+  stalled with them (to 2–9 s): not GC (one pause over 300 ms), not the search indexer (throttled): Files' reader at this
+  size, reported separately.
+- **Locks and dead properties at size** ([webdav-store-2026-12-17.json](webdav-store-2026-12-17.json)): 100,000 property
+  rows; a 50-file folder's properties moved by index in 39 ms (SQLite) / 68 ms (PostgreSQL 16, `Index Scan using
+  idx_dav_properties_tree`), where the read it replaced (every row of the project) took 159 / 105 ms alone and grew with
+  the project.
+- **1 MiB at the end of the 5 GiB file**: 0.11–0.15 s warm (0.30–0.43 s the first) against 0.10–0.14 s through files/raw.
+- **PUT 2 GiB** (one request): 28.0 s (73 MiB/s), server memory **+252 MB**, no temporary disk; Files' resumable upload of
+  the same bytes 26.1 s (78.5 MiB/s). [4 GiB on a fresh repository](webdav-put4g-2026-12-17.json): 50.3 s (81 MiB/s),
+  **+303 MB** — flat in the file's size. (A first version piped the PUT through `fetch` and grew 2.4 GB: no backpressure.)
+- **PUT 10 KB**: median **243 ms** (p90 246) against 217 ms for Files' upload + change: WebDAV's own checks (the file,
+  its folder) add ~26 ms.
+
+Interoperability: [webdav-interop-2026-12-14.json](webdav-interop-2026-12-14.json) (litmus 0.13 all groups in data and
+Git; rclone v1.69.1 copy, sync, check, lsjson, mount). Wiki `features/project-files` § WebDAV.
+
+## Camera backup in the phone apps (camera-backup-*)
+
+[camera-backup-2026-12-14.json](camera-backup-2026-12-14.json), from `tsx benchmarks/camera-backup.ts --photos 1000` (wiki `features/project-files` § Camera backup): the apps' own engines — Android's Java (`mobile/android/app/src/main/java/io/tavya/app/backup`) and iOS's Swift (`mobile/ios/CameraBackupCore`) — as command-line programs against a tavya in the same process (SQLite, a real restic repository, loopback: the "fast link"), on an 8-vCPU / 8 GB E2B sandbox. 1,000 photos of 2–3 MiB (2.4 GiB of random bytes, as HEIC/JPEG are: incompressible), three resumable uploads at a time, written in batches of 20.
+
+| | Android engine (Java) | iOS engine (Swift) |
+|---|---|---|
+| 1,000 photos | 93.9 s: **10.7 photos/s, 26.6 MiB/s** | 99.2 s: **10.1 photos/s, 25.4 MiB/s** |
+| Client memory, peak | 77 MiB Java heap in use (-Xmx256m) | 53 MiB resident |
+| Server resident memory | +163 MiB while it ran | +64 MiB |
+| The same 1,000 again, nothing changed | 158 ms, no request | 27 ms, no request |
+| 200 MiB video killed at 100 MiB, then resumed | resumed sending 100 MiB: **0 bytes again** | 100 MiB: **0 bytes again** |
+
+What bounds it: each photo is one tus creation and one part (each part waits ~0.2 s on restic's shared lock and ends with an anchor snapshot: wiki `features/project-files` § Resumable uploads), so small photos are bound by the server's per-part cost, not the link. tests/camera-backup.test.ts's harder kill (the process halted mid-stream by the JVM, the dead connection's last bytes landing after the restart asked for the offset) re-sent one 8 MiB part, the bound.

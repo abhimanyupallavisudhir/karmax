@@ -46,9 +46,11 @@ describe('workflow code trust boundary', () => {
       const api = new KarmaxApi({ store, tokens, hosted: true, taskQueue: 'test',
         workflows: { install } as unknown as WorkflowManager,
         client: { workflow: { start } } as any });
-      await expect(api.installWorkflow(token, { url: '/evil' })).rejects.toThrow(/disabled.*hosted/);
+      // Switched off, not denied: 409 feature_off (no grant can change it).
+      const off = { status: 409, code: 'feature_off', message: expect.stringMatching(/disabled.*hosted/) };
+      await expect(api.installWorkflow(token, { url: '/evil' })).rejects.toMatchObject(off);
       await expect(api.proposeWorkflowEdit(token, { projectId: project.id, title: 'edit',
-        repo: '/evil', branch: 'change', target: 'main' })).rejects.toThrow(/disabled.*hosted/);
+        repo: '/evil', branch: 'change', target: 'main' })).rejects.toMatchObject(off);
       expect(install).not.toHaveBeenCalled();
       expect(start).not.toHaveBeenCalled();
       expect((await store.listTasks(project.id))).toEqual([]);

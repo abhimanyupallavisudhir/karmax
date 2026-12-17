@@ -145,10 +145,12 @@ it('two tabs of one person stay in step, and a read mention leaves For me', asyn
   await B.waitForURL(/\/personal$/);
   const kept = await request('POST', `/api/projects/${project.id}/tasks`, { title: 'Offline mode', prompt: 'later', workflow: 'software-dev', draft: true });
   const draftRow = (page: Page) => page.locator(`#main .task-row[data-draft="${kept.id}"], #main .task-row[data-id="${kept.id}"]`);
-  await step('a draft made elsewhere is for me in both tabs, and the sidebar counts it', async () => {
+  // A draft of yours is in For me (after what asks you), in both tabs; the
+  // sidebar's number counts only what waits on you, so not it (#1520).
+  await step('a draft made elsewhere is for me in both tabs, not counted in the sidebar', async () => {
     await expect.poll(() => draftRow(A.page).count(), within).toBe(1);
     await expect.poll(() => draftRow(B).count(), within).toBe(1);
-    await expect.poll(async () => [await counts(A.page), await counts(B)], within).toEqual(['1', '1']);
+    expect([await counts(A.page), await counts(B)]).toEqual(['', '']);
   });
   await step('deleting it elsewhere takes it away again', async () => {
     await request('DELETE', `/api/tasks/${kept.id}`);

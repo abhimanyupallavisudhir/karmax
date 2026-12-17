@@ -319,8 +319,8 @@ describe.each(storeBackends)('organization and collaboration domain ($name)', ({
       }, updatedAt: Date.now() }));
 
     expect((await store.humanAudience(task.id))).toEqual(expect.arrayContaining(['owner', 'developer', 'designer', 'outsider']));
-    expect((await store.humanMayAct(task.id, 'designer'))).toBe(true);
-    expect((await store.humanMayAct(task.id, 'unknown'))).toBe(false);
+    expect((await store.humanAudience(task.id)).includes('designer')).toBe(true);
+    expect((await store.humanAudience(task.id)).includes('unknown')).toBe(false);
     expect((await store.humanAudience(task.id, ['@team:design']))).toEqual(['designer']);
     expect((await store.updateTeam(design.id, { name: 'Product Design' }))).toMatchObject({ name: 'Product Design', slug: 'product-design' });
     // Renaming a team must not strand workflows that already stored its old route.

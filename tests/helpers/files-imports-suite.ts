@@ -219,8 +219,9 @@ describe(`imports from Google Drive and Dropbox into Files (${name})`, () => {
     const deadline = Date.now() + 60_000;
     while (f.google.sent < 20 * 1024 * 1024 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     expect(f.google.sent).toBeGreaterThanOrEqual(20 * 1024 * 1024);
-    await new Promise((resolve) => setTimeout(resolve, 300));
     await first.halt();
+    // What the first server kept: how many of the bytes in flight when it stopped were stored is timing, not behaviour.
+    const kept = Number((await f.store.db.prepare('SELECT received FROM resumable_uploads WHERE principal = ?').get(`import:${started.id}`) as any).received);
     f.google.hold = undefined;
     f.google.release();
     // Its lease lapses; a second server takes the import up where it was.
@@ -230,9 +231,11 @@ describe(`imports from Google Drive and Dropbox into Files (${name})`, () => {
     cleanups.push(() => second.stop());
     const { import: done } = await f.until(started.id, ['done', 'failed', 'paused'], 120_000);
     expect(done).toMatchObject({ state: 'done', files: { found: 31, done: 31, failed: 0 } });
-    // The big file resumed exactly where its bytes stopped (what arrived of a part is kept), not from byte 0.
+    // The big file resumed exactly where its stored bytes end, not from byte 0; what arrived of the unfinished second part was kept.
+    expect(kept).toBeGreaterThan(16 * 1024 * 1024);
+    expect(kept).toBeLessThanOrEqual(20 * 1024 * 1024 + 7);
     const resumed = f.google.log.filter((entry) => entry.path.includes('/files/big') && entry.range).slice(rangesBefore).map((entry) => entry.range);
-    expect(resumed[0]).toBe(`bytes=${20 * 1024 * 1024 + 7}-${20 * 1024 * 1024 + 7 + 16 * 1024 * 1024 - 1}`);
+    expect(resumed[0]).toBe(`bytes=${kept}-${kept + 16 * 1024 * 1024 - 1}`);
     const hash = crypto.createHash('sha256');
     hash.update(await f.read('site/data/raw/My Drive/A/video.mp4'));
     const { generatedHash } = await import('./fake-drive-providers.js');

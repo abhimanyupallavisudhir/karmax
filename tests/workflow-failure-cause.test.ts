@@ -70,7 +70,7 @@ it('tells the agent a sub-task\'s snapshot failed, and goes on', async () => {
     },
     commitWork: async () => { commits++; throw ApplicationFailure.nonRetryable('git add -A: index.lock exists', 'Error'); },
     prepareChildTask: async () => { throw new Error('no sub-task may be prepared without its snapshot'); },
-    pendingServiceConnections: async () => 0,
+    pendingServiceConnections: async () => 0, pendingRelayAsk: async () => null,
     buildReview: async () => ({ summary: 'fixture', changedFiles: [] }),
     suspendWorldForRecovery: async () => {}, closePrs: async () => [], destroyWorld: async () => {},
   });
@@ -109,6 +109,7 @@ it('tells its task\'s agent when a pull request cannot move, and waits', async (
     recordEvent: stub('recordEvent'), parkWaitingWorld: stub('parkWaitingWorld'),
     restoreChildTasks: stub('restoreChildTasks', []), releaseTaskRun: stub('releaseTaskRun', 'unpinned'), adoptTaskRun: stub('adoptTaskRun', true),
     pendingServiceConnections: stub('pendingServiceConnections', 0),
+    pendingRelayAsk: stub('pendingRelayAsk', null),
     buildReview: stub('buildReview', { summary: 'fixture', changedFiles: [] }),
     movePullRequest: async () => { called.add('movePullRequest'); throw ApplicationFailure.nonRetryable("could not move the pull request to 77a46722: fatal: Could not parse object '77a46722'.\n", 'Error'); },
     suspendWorldForRecovery: stub('suspendWorldForRecovery'), closePrs: stub('closePrs', []), destroyWorld: stub('destroyWorld'),

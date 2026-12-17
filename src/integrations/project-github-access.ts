@@ -71,6 +71,14 @@ function roleForUse(caps: Capability[], use: RepositoryUse): GitHubRepositoryRol
   return allows(caps, 'project:read') ? 'pull' : undefined;
 }
 
+/** Access tavya gave on one repository by mirroring its projects, by lower-cased login. */
+export async function repositoryAccessGrants(store: Pick<Store, 'kvGet'>, repositoryId: string): Promise<Record<string, RepositoryAccessGrant>> {
+  try {
+    const value = JSON.parse((await store.kvGet(grantsKey(repositoryId))) ?? '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+
 export class ProjectGithubAccess {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private lanes = new Map<string, Promise<unknown>>();
@@ -276,10 +284,7 @@ export class ProjectGithubAccess {
 
   /** Access tavya gave on one repository, by lower-cased login. */
   async grants(repositoryId: string): Promise<Record<string, RepositoryAccessGrant>> {
-    try {
-      const value = JSON.parse((await this.deps.store.kvGet(grantsKey(repositoryId))) ?? '{}');
-      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-    } catch { return {}; }
+    return repositoryAccessGrants(this.deps.store, repositoryId);
   }
 
   private async record(repositoryId: string, login: string, grant: RepositoryAccessGrant | undefined): Promise<void> {

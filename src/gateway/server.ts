@@ -1,9 +1,12 @@
 import type { HistoryArchive } from '../agent/history-archive.js';
+import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
+import { Readable as NodeReadable } from 'node:stream';
+import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
@@ -21,17 +24,20 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
+import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
-import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
+import { contentDays } from './page-dates.js';
+import { composedPages, LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
-import { MAX_REVIEW_ARTIFACT_BYTES, savedReviewArtifact } from '../store/review-artifacts.js';
+import { MAX_REVIEW_ARTIFACT_BYTES, artifactShownByTask, releaseReviewArtifacts, savedReviewArtifact } from '../store/review-artifacts.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
+import { requestedRange } from '../edge/byte-range.js';
 import { TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
@@ -47,10 +53,13 @@ import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover
 import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
-import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
+import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
+import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
+import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
 import type { Readable } from 'node:stream';
-import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
+import { pipeline } from 'node:stream/promises';
+import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
 import { CONNECTION_CARD, OPEN_CONNECTION } from '../integrations/connection-requests.js';
@@ -58,12 +67,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { validTimeZone } from '../domain/ring-policy.js';
+import { pushTag } from '../domain/alert-text.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
+import type { RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
+import { ConflictError, FeatureOffError } from '../platform/errors.js';
+import { isTaskReference } from '../platform/task-ref.js';
+import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
+import { documentedAuthorizer } from '../domain/task-authorizer.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -84,7 +100,8 @@ import { LOCAL_WORLD_KINDS, NO_COMPUTER, browseViaOf, isComputerless, machineSha
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
-import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { forkedAgent } from '../domain/forks.js';
+import { openStoredSession, storedSession } from '../agent/session-store.js';
 import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
@@ -119,7 +136,7 @@ import { FilesSearch } from '../platform/files-search.js';
 import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
 import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
-import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -127,42 +144,55 @@ import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } fr
 import { connectionProvider } from '../domain/file-imports.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, listingPageOf, pageListing, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
-import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
+import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
 import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
+import { filesOnlyRoute } from '../platform/files-only.js';
+import { WebDav } from './webdav.js';
+import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
+import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
+  PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
+  runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
+  type ReviewShare } from './review-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
-  openCodeKeyModels, openCodeLoginModels, mergeModels,
+  openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, freehandModelCatalog, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
-import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
+import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
+import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
+import { canonicalApiPath, storedEntryKind } from '../domain/memory-tools.js';
+import { GithubGitAccess } from '../platform/github-git-access.js';
+import { createRepositoryWithinLimit, decideRepositoryCreation, requestedVisibility } from '../platform/repository-creation.js';
+import { GithubRest, GithubToolError } from '../platform/github-rest.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+import { AGENT_PROVIDERS, apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
   openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -178,10 +208,11 @@ import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, app
 import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
-import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
+import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader, previewShareOrigin,
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
+import { GitHubUnreachableError, githubRefused } from '../integrations/github-merge-rights.js';
 import { CHAT_CREDENTIALS } from '../integrations/chat-platforms.js';
 import { GITHUB_APP_PUBLIC_URL_KEY, GitHubInstallationNotAdministeredError,
   type GithubVaultPushEvent } from '../integrations/github-app.js';
@@ -191,7 +222,7 @@ import { managedRepoPath } from '../world/worktree.js';
 import { paths } from '../config/paths.js';
 import { ensureProjectWikiRepositoryAsync } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/project-wiki-remote.js';
-import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
+import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type World, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
 import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
@@ -199,10 +230,10 @@ import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisio
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
-import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
+import { EmptyReportError, errorReporter, reportError, reportFromPerson, reportReceipt, ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
-import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
-import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
+import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
+import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
@@ -215,6 +246,9 @@ import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { SETTLES_REQUESTS } from '../platform/settled-requests.js';
 import { AuthorizationRequests } from '../platform/authorization-requests.js';
+import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
+import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
+import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
 import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
@@ -305,6 +339,10 @@ export interface GatewayDeps {
   nativePush?: import('../collaboration/native-push.js').NativePush;
   /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
   desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
+  /** Who is at a console page now (src/collaboration/presence.ts): their devices' rings wait. */
+  presence?: import('../collaboration/presence.js').PresenceBoard;
+  /** A test alert to each of a person's devices, and each push service's answer (PushDeliveryAdapter.test). */
+  pushTest?: (userId: string, urgency: import('../domain/types.js').Urgency) => Promise<import('../domain/types.js').PushSend[]>;
   remoteAccess?: RemoteAccessController;
   /** Fetches OAuth client ID metadata documents (default: the outbound SSRF guard). */
   oauthMetadataFetch?: typeof fetch;
@@ -325,11 +363,13 @@ export interface GatewayDeps {
 /** The capability a route requires. Typed as the catalogue, so a route can
  * never require something a grant cannot name (or a `*` grant held back from
  * a task without a computer could silently lose). */
-export function routeCapability(method: string, p: string, url?: URL): KnownCapability | 'none' | undefined {
+export function routeCapability(method: string, path: string, url?: URL): KnownCapability | 'none' | undefined {
+  // Memory's routes are the wiki's under their new name: one capability for both.
+  const p = canonicalApiPath(path);
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or
-  // their authorized agent's) whatever their level (wiki features/personal-items): the
+  // their Authorizer's) whatever their level (wiki features/personal-items): the
   // handler checks who decides; an Ignore otherwise needs the asking task's
   // edit authority or its project's maintainers', checked there too.
   if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
@@ -338,6 +378,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/early-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (p === '/api/settings/feature-flags') return read ? 'settings:read' : 'settings:write';
   if (/^\/api\/projects\/[^/]+\/conversation-sharing$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
+  // Public read-only browsing (wiki features/public-projects): /api/public is answered before any session is
+  // read (PublicReads, Gateway.handle) and needs no capability; the organization allows it, each project opts in.
+  if (p.startsWith('/api/public/')) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/public-access$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  if (/^\/api\/projects\/[^/]+\/public-access$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/conversation-share$/.test(p)) return 'task:conversation:share';
   if (p === MCP_CLIENT_METADATA_PATH && read) return 'none';
   if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
@@ -361,12 +406,16 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // A report's receipt: the handler shows it only to its sender (and its task's other agents) or the reports' project.
+  if (/^\/api\/error-reports\/[^/]+$/.test(p) && read) return 'none';
   // A console page's own health: its stylesheet (counted like a person's report), its cache.
   if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
+  // A person's own automation tips; each link's gate is asked as its own request (Gateway.automationTip).
+  if ((p === '/api/user/tips' || /^\/api\/user\/tips\/[a-z]+$/.test(p)) && method === 'POST') return 'none';
   // A signed-in person always owns their own Git identity. It is not an
   // organization credential grant and must remain editable after they join a
   // project only as a Developer (or before they join any project at all).
@@ -378,10 +427,18 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's browsing relay (wiki features/browsing-relay): theirs; only its
-  // owner (or their authorized agent) decides a request for it — the handlers check.
+  // owner (or their Authorizer) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  // A task's Authorizer and "Approve all I hold" (wiki features/task-authorizer): a person's
+  // own opt-in and list are theirs (the handler takes the human subject); Revoke and the
+  // task's field are checked by the API (the person approved for, or who may edit the task).
+  if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/auto-approve$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  // Approval budgets (wiki features/approval-budgets): every member reads the pills; the handler asks payment authority to top one up, and payment:read (or being it) for its history.
+  if (/^\/api\/organizations\/[^/]+\/approval-budgets(?:\/[^/]+(?:\/top-up)?)?$/.test(p)) return read ? 'organization:read' : 'none';
+  if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
   if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
@@ -390,7 +447,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
-  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p)) return 'none';
+  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test'
+    || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
@@ -431,13 +489,15 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // project:read on it; both decided in the handler, as metrics' projects are.
   if (/^\/api\/organizations\/[^/]+\/storage-usage$/.test(p) && read) return 'none';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/.test(p)) return 'subscription:gift';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
     return 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/payments\/stripe\/platform$/.test(p)) return read ? 'settings:read' : 'settings:write';
   if (/^\/api\/organizations\/[^/]+\/payments(?:\/|$)/.test(p)) return read ? 'payment:read' : 'payment:write';
   if (/^\/api\/tasks\/[^/]+\/payments$/.test(p)) return read ? 'task:read' : 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/settings\/payments$/.test(p)) return read ? 'payment:read' : 'payment:write';
+  // Creating one: a private GitHub repository is repository:create's; the handler asks more of the rest (repository-creation.ts).
+  if (/^\/api\/organizations\/[^/]+\/repositories\/create$/.test(p) && method === 'POST') return 'repository:create';
   if (/^\/api\/organizations\/[^/]+\/repositories/.test(p)) return read ? 'repository:read' : 'repository:write';
   if (/^\/api\/organizations\/[^/]+\/github\/app-manifest$/.test(p)) return 'settings:write';
   if (/^\/api\/organizations\/[^/]+\/github\/app$/.test(p)) return read ? 'repository:read' : 'settings:write';
@@ -580,6 +640,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
   if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/read|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/sync$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -617,6 +678,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/file-shares\/people(?:\/[^/]+)?$/.test(p)) return 'project:files:share';
   // What is shared with the caller by name, from every organization: a person's own, decided in the handler.
   if (/^\/api\/files\/shared-with-me(?:\/[^/]+)?$/.test(p) && (read || p === '/api/files/shared-with-me/claim')) return 'none';
+  // Public links to a task's Review attachments and live previews (wiki features/share-review-info):
+  // whoever reads the task sees them; making or revoking one is sharing the task (a preview also needs running it, checked inside).
+  if (/^\/api\/tasks\/[^/]+\/review-shares$/.test(p)) return read ? 'task:read' : 'task:conversation:share';
   if (/^\/api\/organizations\/[^/]+\/cli-git-credentials$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
@@ -632,6 +696,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/(?:secrets|services|environment)(?:\/|$)/.test(p))
     return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/resources/.test(p)) return read ? 'task:read' : 'task:review:execute';
+  // A task's environment changes (wiki features/project-environment): who may exclude, apply or decline one is decided in the service.
+  if (/^\/api\/tasks\/[^/]+\/environment-changes(?:\/[^/]+\/(?:selection|apply|decline))?$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/resource-candidates/.test(p)) return read ? 'task:read' : 'task:review:execute';
   if (/^\/api\/projects\/[^/]+\/readiness$/.test(p)) return 'task:read';
   // The computer quote (wiki features/compute-routing § Quote): a read; raising a task's ceiling edits it.
@@ -650,6 +716,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
   // message it may change it; whoever reads it marks what they have seen (their own read state).
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  // A Status item's attachment: whoever reads the task opens it; running one is checked as a review action's run.
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/[^/]+\/attachment$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
   if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
@@ -675,7 +743,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/git/publish') return 'task:git:publish';
   if (p === '/api/agent/git/import' || p === '/api/agent/git/refresh-upstream') return 'task:git:import';
   if (p.startsWith('/api/agent/github/actions')) return read ? 'github:actions:read' : 'github:actions:write';
+  // The github tool decides each call itself, by repository and route (src/platform/github-rest.ts).
+  if (p === '/api/agent/github/request' || p === '/api/agent/github/release-asset') return 'project:read';
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
+  if (p === '/api/agent/environment-changes') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   // A task takes back a question or request it asked (withdraw_ask).
@@ -718,6 +789,17 @@ function linkExpiry(value: unknown): number {
 
 /** Files routes someone holding only shares in a project may use (each decides per path). */
 const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
+
+/** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
+export const BODY_IDLE_MS = 2 * 60_000;
+/** Routes whose body may take as long as it keeps arriving: a WebDAV PUT of a large file over a home connection, Files' uploads (a resumable part). */
+const LONG_BODY_ROUTE = /^(?:\/dav(?:\/|$)|\/api\/projects\/[^/]+\/files\/uploads(?:\/|$))/;
+/** How long a request's whole body may take (Node's own default, 5 minutes), or undefined on {@link LONG_BODY_ROUTE}s. */
+export function bodyDeadlineMs(pathname: string): number | undefined {
+  return LONG_BODY_ROUTE.test(pathname) ? undefined : 5 * 60_000;
+}
+const requestHasBody = (req: http.IncomingMessage): boolean =>
+  req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
 
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
@@ -793,14 +875,19 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
 /** An OpenCode agent's session, which is kept as its export (a cloud world's)
  * or in this machine's own OpenCode: `opencode import` takes it as it is. */
 async function storedOpenCodeSession(store: Store, taskId: string, role: string):
-  Promise<{ id: string; available: boolean; read: () => Promise<Buffer | undefined> } | undefined> {
+  Promise<{ id: string; available: boolean; read: () => Promise<{ bytes: number; chunks: AsyncIterable<Buffer> } | undefined> } | undefined> {
   const id = (await store.kvGet(`session:${taskId}:${role}`)) || undefined;
   let meta: { provider?: string; home?: string } = {};
   try { meta = JSON.parse((await store.kvGet(`sessionmeta:${taskId}:${role}`)) ?? '{}'); } catch { /* legacy metadata */ }
   if (!id || meta.provider !== 'opencode' || !validAcpSessionId(id)) return undefined;
-  const kept = fs.existsSync(hostAcpSessionFile('opencode', id));
-  return { id, available: kept || !store.hosted,
-    read: async () => readHostAcpSession('opencode', id) ?? (store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id)) };
+  const kept = storedSession('opencode', id);
+  return { id, available: !!kept || !store.hosted,
+    // Streamed: a session can be hundreds of MB (session-store.ts).
+    read: async () => {
+      if (kept) return { bytes: kept.bytes, chunks: openStoredSession(kept) };
+      const local = store.hosted ? undefined : await exportLocalOpenCodeSession(meta.home || undefined, id);
+      return local ? { bytes: local.length, chunks: (async function* () { yield local; })() } : undefined;
+    } };
 }
 
 function requestHeaders(headers: Record<string, string | string[] | undefined>): Headers {
@@ -1004,6 +1091,8 @@ const PREVIEW_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'
 export { parseUploadMetadata } from './tus.js';
 const MAX_PREVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_TERMINAL_TICKETS_PER_SESSION = 8;
+/** How long a preview link's check holds (its server still running, the link still live). */
+const SHARED_LEASE_CHECK_MS = 3_000;
 const PREVIEW_REQUEST_HEADERS = new Set([
   'accept', 'accept-language', 'content-type', 'if-match', 'if-modified-since',
   'if-none-match', 'if-unmodified-since', 'range', 'user-agent',
@@ -1035,6 +1124,9 @@ const TERMINAL_CWD_PROBE = `const fs = require('node:fs'), path = require('node:
 const [root, dir] = JSON.parse(process.argv[1]);
 try { const r = fs.realpathSync(root), d = fs.realpathSync(dir);
   if ((d === r || d.startsWith(r + path.sep)) && fs.statSync(d).isDirectory()) process.stdout.write('ok'); } catch {}`;
+
+/** What admitted a browsing relay: the sign-in its re-checks ask about (wiki features/browsing-relay § Sign-in). */
+type RelaySignIn = { kind: 'grant'; id: string } | { kind: 'session'; id: string } | { kind: 'legacy'; id: string } | { kind: 'token'; token: string };
 
 interface Session {
   user: string;
@@ -1070,6 +1162,8 @@ function offlineEditOrigin(raw: unknown): OfflineEditOrigin | undefined {
 
 export class Gateway {
   private sessions = new Map<string, Session>();
+  /** The time zone each person's pages last reported (quiet hours): written only when it changes. */
+  private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
   /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
@@ -1171,6 +1265,108 @@ export class Gateway {
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
   private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
 
+  private publicReadsMade?: PublicReads;
+  /** `/api/public/*` (wiki features/public-projects). */
+  private publicReads(): PublicReads {
+    return this.publicReadsMade ??= new PublicReads({
+      view: this.publicView(), api: this.deps.api,
+      projectFiles: () => this.projectFiles(),
+      hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId),
+      clientAddress: (req) => this.clientAddress(req),
+      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download, false, PUBLIC_HEADERS),
+      sendArtifact: (req, res, artifact, download) => this.serveSavedArtifact(req, res, artifact, { download }),
+      sendBytes: (res, name, data) => {
+        const type = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? (path.extname(name).toLowerCase() === '.svg' ? 'image/svg+xml' : 'application/octet-stream');
+        res.writeHead(200, { ...artifactHeaders(type, name), 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow', 'content-length': String(data.length) });
+        res.end(data);
+      },
+    });
+  }
+  private publicViewMade?: PublicView;
+  private publicView(): PublicView {
+    return this.publicViewMade ??= new PublicView({ store: this.deps.store, engine: this.authz,
+      hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId) });
+  }
+
+  /**
+   * Whether a refused caller may be told that what a request names exists:
+   * only someone inside its organization — a member, one of its tasks' agents,
+   * or an installation operator. Anyone else gets the answer a missing one gets
+   * (wiki features/public-projects § Zero leakage); members keep the refusal
+   * that says what is missing and who can grant it.
+   */
+  private async maySee(token: string, record: ScopedToken, userId: string | undefined,
+    scope: { projectId?: string; organizationId?: string; taskId?: string }): Promise<boolean> {
+    const { store } = this.deps;
+    // A task or project that is in no organization is none.
+    if (scope.taskId && !scope.projectId) return false;
+    const organizationId = scope.organizationId ?? (scope.projectId ? await store.projectOrganizationAsync(scope.projectId) : undefined);
+    if (!organizationId) return !scope.projectId;
+    if (!(await store.getOrganization(organizationId))) return false;
+    // Who the caller is: a session's person, else the person a token of theirs names (a personal token without a session).
+    const person = userId ?? (record.kind === 'human' && record.principal.startsWith('user:') ? record.principal.slice(5) : undefined);
+    if (person && await store.organizationMembership(organizationId, person)) return true;
+    if (record.taskId && record.taskId !== '*') {
+      const taskProject = await store.taskProjectIdAsync(record.taskId);
+      if (taskProject && await store.projectOrganizationAsync(taskProject) === organizationId) return true;
+    }
+    // A token minted there: an agent's or tavya's own always; a person's session (minted
+    // for whatever scope a request names) only with something granted there.
+    const mintedThere = record.organizationId === organizationId
+      || (!!record.projectId && record.projectId !== '*' && await store.projectOrganizationAsync(record.projectId) === organizationId);
+    if (mintedThere && (record.kind !== 'human' || record.caps.length > 0)) return true;
+    return this.authz.can(token, 'organization:read', { organizationId });
+  }
+
+  /** The public-access settings as People & authorization and Project settings show them. */
+  /** Each answer's `canManage` is what its `PUT` then does (shown = works, `routeFlags`). */
+  private async publicAccess(scope: { organizationId: string } | { projectId: string }, may: (method: string, target: string) => Promise<boolean>) {
+    const { store } = this.deps;
+    const projectPut = (id: string) => may('PUT', `/api/projects/${encodeURIComponent(id)}/public-access`);
+    if ('projectId' in scope) {
+      const project = await store.getProject(scope.projectId);
+      if (!project) throw new Error('project not found');
+      const organization = await store.getOrganization(project.organizationId ?? 'org_personal');
+      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, publicData: !!project.publicData, organizationAllows: !!organization?.publicProjects,
+        effective: await this.publicView().readable({ projectId: project.id }), canManage: !project.coordinator && await projectPut(project.id) };
+    }
+    const organization = await store.getOrganization(scope.organizationId);
+    if (!organization) throw new Error('organization not found');
+    const projects = (await store.listOrganizationProjects(organization.id)).filter((project) => !project.coordinator);
+    return { organizationId: organization.id, publicProjects: !!organization.publicProjects, publicWiki: !!organization.publicWiki,
+      canManage: await may('PUT', `/api/organizations/${encodeURIComponent(organization.id)}/public-access`),
+      projects: await Promise.all(projects.map(async (project) => ({ id: project.id, name: project.name, publicReadOnly: !!project.publicReadOnly,
+        publicData: !!project.publicData,
+        effective: !!(organization.publicProjects && project.publicReadOnly), canManage: await projectPut(project.id) }))) };
+  }
+
+  /** Git in task worlds reaches GitHub through here (wiki features/github-gateway). */
+  private githubGitGateway = new GithubGitGateway({
+    decide: (token, owner, name, service) => this.githubGitAccess.decide(token, owner, name, service),
+  });
+  private githubGitAccessMade?: GithubGitAccess;
+  private get githubGitAccess(): GithubGitAccess { return this.githubGitAccessMade ??= new GithubGitAccess({
+    store: this.deps.store,
+    caller: async (token) => {
+      const record = await this.deps.tokens.verify(token);
+      if (record) return { record, apiToken: token };
+      // A person's own token (the CLI, an app grant): as they are now.
+      const session = await this.auth({ headers: { authorization: `Bearer ${token}` } } as http.IncomingMessage).catch(() => undefined);
+      const person = session?.apiToken ? await this.deps.tokens.verify(session.apiToken) : undefined;
+      return person ? { record: person, apiToken: session!.apiToken } : undefined;
+    },
+    check: async (apiToken, capability, scope) => (await this.authz.check(apiToken, capability, scope)).ok,
+    githubToken: async (repository, access) => {
+      if (!this.deps.githubApp) throw new Error('this installation has no GitHub App');
+      return (await this.deps.githubApp.gatewayToken(repository, access)).token;
+    },
+    emit: (event) => this.deps.bus.emit(event),
+  }); }
+  private githubRestMade?: GithubRest;
+  /** The github tool (wiki features/github-tool): the API's, as the MCP server's in-process path uses it. */
+  private get githubRest(): GithubRest { return this.deps.api?.githubRest ?? (this.githubRestMade ??= new GithubRest({ store: this.deps.store,
+    access: this.githubGitAccess, ...(this.deps.githubApp ? { app: this.deps.githubApp } : {}), emit: (event) => this.deps.bus.emit(event) })); }
+
   constructor(private deps: GatewayDeps) {
   }
 
@@ -1194,7 +1390,8 @@ export class Gateway {
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
-      bearerValid: async (token) => isAppBearer(token) ? !!(await this.appGrantAuth(token)) : !!(await deps.tokens.verify(token)),
+      bearerValid: async (token) => isAppBearer(token) ? await this.appGrantAuth(token).then((session) => !!session && !session.appGrant?.ceiling?.files)
+        : !!(await deps.tokens.verify(token)),
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
@@ -1348,6 +1545,8 @@ export class Gateway {
     let answered = true;
     let forgetPushDevice: (() => void) | undefined;
     lifetime.add(() => forgetPushDevice?.());
+    const pageId = crypto.randomUUID();
+    lifetime.add(() => this.deps.presence?.leave(pageId));
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
@@ -1379,6 +1578,17 @@ export class Gateway {
             ws.send(JSON.stringify(push));
             return true;
           });
+          return;
+        }
+        // A person's page says whether it is shown and was just used (presence.ts), and its time zone (quiet hours).
+        if (message?.type === 'presence') {
+          if (!person || lifetime.closed) return;
+          this.deps.presence?.report(pageId, auth.userId!, { visible: message.visible === true, active: message.active === true });
+          const timeZone = validTimeZone(message.timeZone);
+          if (timeZone && this.knownTimeZones.get(auth.userId!) !== timeZone) {
+            this.knownTimeZones.set(auth.userId!, timeZone);
+            if (await this.deps.store.userTimeZone(auth.userId!) !== timeZone) await this.deps.store.setUserTimeZone(auth.userId!, timeZone);
+          }
           return;
         }
         if (message?.type === 'watch') {
@@ -1563,6 +1773,33 @@ export class Gateway {
       { relevant, code: 4401, reason: 'credential no longer valid' });
   }
 
+  /**
+   * What opening a Review action or a Status item's attachment answers: a web
+   * page as itself; a file as a signed URL (a viewer can play, show or
+   * download it with no header, and nothing is fetched here), of its saved
+   * copy when it has one, and the type it will be served as, which decides
+   * how the viewer presents it.
+   */
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
+    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+    const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
+    const mediaType = untrustedContentHeaders(saved?.mediaType
+      ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
+    // A saved file comes from the artifact edge when there is one: the
+    // nearest Cloudflare location reads it from the bucket, instead of
+    // every byte crossing this server (wiki features/review-artifacts).
+    const edge = saved && artifactEdge();
+    const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
+    const signed = edge && saved && headers
+      ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
+        type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+      : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
+        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+    return { kind: 'open' as const, url: signed, external: false, name, mediaType,
+      ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
+  }
+
   /** Whether a review-action process id was started for `taskId`. Ids are
    *  guessable, so the task in the route is the authority, not the id. */
   private async reviewActionBelongsTo(procId: string, taskId: string): Promise<boolean> {
@@ -1600,7 +1837,7 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
-  /** " Decided by authorized agent Atlas in task #16 (…)." for an agent's note, when an authorized agent decided `requestId` (avatar-decisions.ts). */
+  /** " Decided by Authorizer Atlas in task #16 (…)." for an agent's note, when an Authorizer decided `requestId` (avatar-decisions.ts). */
   private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
     return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
   }
@@ -1634,6 +1871,9 @@ export class Gateway {
         ? `${c.label} was signed in again${c.scopes?.length ? `, asking for ${scopeLabels(c.scopes).map((s) => s.label).join('; ')}` : ''}. Retry with connection ${c.id}: it and every connection to this account now use the new sign-in.`
         : c.status === 'active'
         ? `${c.label} is connected. Use list_connections, search_connection_tools, and execute_connection_tool with connection ${c.id}. The account is authorized for this task; continue the requested work.`
+        // Composio cannot connect the app at all: no retry helps (personal-website #9).
+        : c.status === 'expired' && c.unavailable
+        ? `${c.label} can’t be connected: ${c.unavailable} Its card says so; asking for the same app again would not help. ${OTHER_ROUTES} Continue without it, or tell the person what it needs.`
         : c.reconnects
         ? `${c.label} was not signed in again (${unfinished ?? 'declined'}); the account works as before.${unfinished ? ` ${stays}` : ''} Continue without the missing access or explain what it needs.`
         : unfinished
@@ -1942,7 +2182,7 @@ export class Gateway {
    * never a task's token (an agent cannot turn a person's computer into its
    * relay) — or a task's turn token for `/ws/relay/task`.
    */
-  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string } | { kind: 'task'; taskId: string; token: string } | undefined> {
+  private async relayAdmission(req: http.IncomingMessage, url: URL): Promise<{ kind: 'relay'; userId: string; signIn: RelaySignIn } | { kind: 'task'; taskId: string; token: string } | undefined> {
     if (!this.sameOriginRequest(req)) return undefined;
     if (url.pathname === '/ws/relay') {
       const auth = await this.auth(req);
@@ -1951,7 +2191,14 @@ export class Gateway {
       const record = auth.userId ? undefined : await this.deps.tokens.verify(auth.apiToken);
       const userId = auth.userId ?? (record?.kind === 'human' && record.taskId === '*' ? record.humanSubject?.userId : undefined);
       if (!userId || await this.deps.store.kvGet(`account-closed:${userId}`)) return undefined;
-      return { kind: 'relay', userId };
+      // What admitted it, so the re-check asks whether that sign-in holds, not whether the bearer it
+      // showed (an access token that lives an hour) is still fresh.
+      const sid = this.requestSessionId(req);
+      const signIn: RelaySignIn = auth.appGrant ? { kind: 'grant', id: auth.appGrant.id }
+        : auth.identitySessionId ? { kind: 'session', id: auth.identitySessionId }
+        : sid && this.sessions.get(sid) === auth ? { kind: 'legacy', id: sid }
+        : { kind: 'token', token: auth.apiToken };
+      return { kind: 'relay', userId, signIn };
     }
     const header = req.headers.authorization;
     const token = header?.startsWith('Bearer ') ? header.slice(7) : '';
@@ -1959,6 +2206,34 @@ export class Gateway {
     const record = await this.deps.tokens.verify(token);
     if (!record?.taskId || record.kind !== 'agent') return undefined;
     return { kind: 'task', taskId: record.taskId, token };
+  }
+
+  /**
+   * Does the sign-in a relay was admitted with still hold? `live`, or why it ended;
+   * a failure to read is thrown, never taken for an ending (RelayHub keeps the relay).
+   */
+  private async relaySignIn(userId: string, signIn: RelaySignIn): Promise<RelaySignInState> {
+    if (await this.deps.store.kvGet(`account-closed:${userId}`)) return 'account-closed';
+    switch (signIn.kind) {
+      case 'grant': return await this.appGrants.inUse(signIn.id, userId) ? 'live' : 'revoked';
+      case 'session': {
+        if (!this.deps.identity) return 'live';
+        const state = await this.deps.identity.sessionState(signIn.id);
+        return state && state.expiresAt > Date.now() ? 'live' : 'signed-out';
+      }
+      case 'legacy': {
+        const legacy = this.sessions.get(signIn.id);
+        return legacy && (legacy.expiresAt ?? Infinity) > Date.now() && await this.deps.tokens.verify(legacy.apiToken) ? 'live' : 'signed-out';
+      }
+      case 'token': return await this.deps.tokens.verify(signIn.token) ? 'live' : 'signed-out';
+    }
+  }
+
+  /** The bearer or session cookie a request signs in with (as `auth` reads it). */
+  private requestSessionId(req: http.IncomingMessage): string | undefined {
+    const header = req.headers['authorization'];
+    return header?.startsWith('Bearer ') ? header.slice(7)
+      : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
   }
 
   private async upgradePrincipal(req: http.IncomingMessage, url: URL): Promise<string | undefined> {
@@ -1969,6 +2244,8 @@ export class Gateway {
       if (!preview.ownHost && configuredPreviewOrigin()) return;
       const current = await this.deps.store.currentWorld(lease.worldId);
       if (!current || (current.generation ?? 1) !== lease.generation) return;
+      const shareId = leaseShareId(lease);
+      if (shareId) return (await this.sharedLeaseAllowed(lease)) ? `preview-share:${shareId}` : undefined;
       if (lease.tokenHash) {
         if (!previewTokenMatches(lease.tokenHash, previewCookieValue(req.headers.cookie, lease.id))) return;
       } else {
@@ -1996,12 +2273,28 @@ export class Gateway {
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
-    const server = http.createServer((req, res) => {
+    // Every request's body must arrive within Node's 5 minutes, but the Git
+    // gateway's: a push of several GB takes longer, and it times out a stalled
+    // transfer itself. Headers still have to arrive within headersTimeout.
+    const server = serverWithRequestDeadline((req, res) => {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
+      // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
+      if (requestHasBody(req)) {
+        req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+        const deadline = bodyDeadlineMs((req.url ?? '/').split('?')[0]!);
+        const whole = deadline === undefined ? undefined : setTimeout(() => { if (!req.complete) req.destroy(); }, deadline);
+        whole?.unref();
+        req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
+        req.once('close', () => { if (whole) clearTimeout(whole); });
+      }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
-    });
+    }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
+    // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
+    // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
+    server.requestTimeout = 0;
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2016,7 +2309,10 @@ export class Gateway {
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
-    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
+    const relayApi = this.deps.api && 'relayNotice' in this.deps.api ? this.deps.api : undefined;
+    this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens,
+      ...(relayApi ? { presence: { tell: (taskId, text, opts) => relayApi.relayNotice(taskId, text, opts),
+        settled: (request) => relayApi.relayAskSettled(request) } } : {}) });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
     server.on('upgrade', (req, socket, head) => {
@@ -2028,9 +2324,18 @@ export class Gateway {
       void (async () => {
         const url = new URL(req.url ?? '/', 'http://localhost');
         if (url.pathname === '/ws/relay' || url.pathname === '/ws/relay/task') {
-          // Answered on the socket (a 4401 close says "sign in again"), so a relay never retries blindly.
-          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch(() => undefined);
-          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`) : `relay-refused:${clientAddress(req)}`;
+          // Answered on the socket: a 4401 close says "sign in again" (the relay renews once, then stops), so it is
+          // sent only when tavya could tell. An admission that failed or did not answer (a database blip, a gateway
+          // still warming after a deploy) is 1013 "try again later": the relay reconnects with its backoff, its one
+          // renewal kept (features/browsing-relay § Sign-in and staying on).
+          let undecided = false;
+          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch((error) => {
+            undecided = true;
+            console.warn(`[relay] could not admit a relay socket (asked to retry): ${(error as Error)?.message ?? error}`);
+            return undefined;
+          });
+          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`)
+            : `relay-${undecided ? 'undecided' : 'refused'}:${clientAddress(req)}`;
           if (socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= (admitted ? 8 : 4)) { socket.destroy(); return; }
           socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
           socket.once('close', () => {
@@ -2039,9 +2344,9 @@ export class Gateway {
           });
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
-            if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
+            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later' : 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
-              async () => (await this.relayAdmission(req, url).catch(() => undefined))?.kind === 'relay');
+              () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
           });
           return;
@@ -2113,7 +2418,7 @@ export class Gateway {
     const announced = process.env.KARMAX_PUBLIC_URL?.trim().replace(/\/$/, '');
     if (this.deps.hosted && announced?.startsWith('https://')) void (async () => {
       const submitted = await announceChangedPages({ store: this.deps.store, origin: announced,
-        entries: publicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
+        entries: await this.datedPublicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
       if (submitted.length) console.log(`[search] announced ${submitted.length} changed public pages`);
     })().catch((error) => console.warn('[search] announcing changed pages failed:', error instanceof Error ? error.message : error));
     // Webhooks give GitHub-backed stores low latency; this durable-state scan is
@@ -2406,18 +2711,18 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
-    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
-    // path `/api/login`; the edge's matchers read another path, so it passed
-    // their limits. The edge refuses these too (deploy/Caddyfile).
-    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
+    // Routed on the same URL the request deadline's exemption reads.
+    const url = routedUrl(req.url);
+    if (!url) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
     // Resource repositories: restic in task worlds (and the worker), with
     // grants of their own, never a session; each grant is metered on its own
     // (GrantLimits), not by the address it came from.
     if (p.startsWith(REPOSITORY_ROUTE) && this.deps.resources?.repositoryServer)
       return this.deps.resources.repositoryServer.handle(req, res, p.slice(REPOSITORY_ROUTE.length) + url.search);
+    // GitHub through tavya: Git in task worlds, with the task's token as the password.
+    if (p.startsWith(GITHUB_GIT_ROUTE)) return this.githubGitGateway.handle(req, res, p.slice(GITHUB_GIT_ROUTE.length) + url.search);
     // Repositories tavya hosts: Git clients with a token as the password, never a session.
     if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit) {
       await this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
@@ -2436,6 +2741,7 @@ export class Gateway {
     // Repository applications are untrusted. In hosted mode they get an origin
     // that exposes only opaque preview leases, never Karmax API/static routes or
     // the reviewer's authenticated application cookies.
+    if (onPreviewOrigin && this.requestIsShareHost(req)) return this.serveSharePage(req, res, url);
     if (onPreviewOrigin) return this.serveLeasedPreview(req, res, url);
     if (p.startsWith('/api/') && p !== '/api/health/live' && this.deps.runtimeReady?.() === false)
       return this.json(res, 503, { ok: false, error: 'runtime is not ready', ts: Date.now() });
@@ -2453,7 +2759,8 @@ export class Gateway {
     // preventing arbitrary public certificate issuance through the catch-all.
     if (p === '/api/tls/preview-allow' && req.method === 'GET') {
       const domain = (url.searchParams.get('domain') ?? '').trim().toLowerCase();
-      const allowed = (await this.deps.store.previewHostnameAllowed(domain));
+      const shareOrigin = previewShareOrigin();
+      const allowed = (await this.deps.store.previewHostnameAllowed(domain)) || (!!shareOrigin && domain === new URL(shareOrigin).hostname);
       // Counted toward Let's Encrypt's weekly limit (Installation → Service limits).
       if (allowed) await this.deps.store.recordPreviewCertificateRequest(domain).catch(() => {});
       res.writeHead(allowed ? 204 : 403, { 'cache-control': 'no-store', 'content-length': '0' });
@@ -2493,7 +2800,9 @@ export class Gateway {
     // A shared snapshot of project files: the page, and what it reads (no sign-in).
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
-      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!) : undefined;
+      // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
+      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!)
+        ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
@@ -2514,6 +2823,11 @@ export class Gateway {
     if (sharedUploadPart && (req.method === 'HEAD' || req.method === 'PATCH' || req.method === 'DELETE'))
       return this.linkUploads().request(req, res, req.method, sharedUploadPart[1]!, sharedUploadPart[2]!);
     if (sharedUploadPart) { req.resume(); return this.json(res, 404, { error: 'Nothing there' }); }
+    // Public organizations and projects (wiki features/public-projects): their own
+    // routes, which never read a session; the rest of /api/ is unchanged for them.
+    if (await this.publicReads().handle(req, res, url)) return;
+    // WebDAV over Files (wiki features/project-files § WebDAV): mounts in Finder, Explorer, rclone and Linux file managers.
+    if (p === DAV_PREFIX || p.startsWith(`${DAV_PREFIX}/`)) return this.webdav().handle(req, res, url);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -2530,7 +2844,7 @@ export class Gateway {
   }
 
   private async api(req: http.IncomingMessage, res: http.ServerResponse, url: URL, receivedAt?: { monoMs: number; wallMs: number }) {
-    const p = url.pathname;
+    let p = url.pathname;
     const method = req.method ?? 'GET';
 
     // A public OAuth application identity, derived only from operator configuration.
@@ -2560,8 +2874,11 @@ export class Gateway {
           }
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
+          const missedAlert = await this.missedAlertView(current.user.id);
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
           preferences: (await this.deps.store.userPreferences(current.user.id)),
+          // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
+          ...(missedAlert ? { missedAlert } : {}),
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -3092,6 +3409,8 @@ export class Gateway {
         // Repositories tavya hosts can be made here (world/hosted-git.ts).
         hostsRepositories: Boolean(this.deps.hostedGit),
         hostLocal: this.hostLocal,
+        // A running app can be shared only where previews have their own domain (wiki features/share-review-info).
+        previewSharing: Boolean(previewShareOrigin()),
         siteName: (await this.siteName),
         skin: skinOf((await this.deps.store.getSettings('global', 'appearance'))),
         taskList: taskListOf((await this.deps.store.getSettings('global', 'appearance'))),
@@ -3119,6 +3438,9 @@ export class Gateway {
         // Where an agent's form may save: the console draws forms by this, the
         // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
         messageForms: messageFormPolicy(),
+        // The model each harness runs when nothing names one (defaultModel);
+        // absent: its login's own default, unknown until it runs.
+        defaultModels: Object.fromEntries(AGENT_PROVIDERS.map((harness) => [harness, defaultModel(harness)]).filter(([, model]) => model)),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -3180,6 +3502,10 @@ export class Gateway {
     }
 
     // ── authenticated endpoints ──
+    // A task named by number or as `<project>#12` reaches every task route as its id.
+    const named = await this.taskRouteRef(req, url);
+    if (named) return this.json(res, named.status, { error: named.error });
+    p = url.pathname;
     const requestedScope = await this.requestScope(p, url);
     const auditScope = requestedScope.projectId ? `project:${requestedScope.projectId}`
       : requestedScope.organizationId ? `organization:${requestedScope.organizationId}` : 'global';
@@ -3238,6 +3564,10 @@ export class Gateway {
         (await this.deps.authorization?.audit(principal, `http.denied.${required}`, auditScope,
           { path: p, method, reason: checked.reason ?? `missing capability ${required}`,
             ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
+        // A caller who may not see the project or organization a request names
+        // learns nothing of it — not its name, not that it exists: the answer a
+        // missing one gets (wiki features/public-projects § Zero leakage).
+        if (!(await this.maySee(token, authRecord, callerIdentity.humanSubject?.userId ?? session.userId, requestedScope))) return this.json(res, 404, { error: 'Not found' });
         return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
       }
       if (checked.ok && checked.record) {
@@ -3267,6 +3597,36 @@ export class Gateway {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
+      // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
+      const publicAccess = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/public-access$/);
+      if (publicAccess) {
+        const organization = publicAccess[1] === 'organizations';
+        const id = publicAccess[2]!;
+        if (method !== 'GET' && method !== 'PUT') return this.json(res, 405, { error: 'method not allowed' });
+        try {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const flag = (key: string) => body[key] === undefined ? undefined : typeof body[key] === 'boolean' ? body[key] as boolean : null;
+            if (organization) {
+              const change = { publicProjects: flag('publicProjects'), publicWiki: flag('publicWiki') };
+              if (change.publicProjects === null || change.publicWiki === null || (change.publicProjects === undefined && change.publicWiki === undefined))
+                return this.json(res, 400, { error: 'publicProjects and publicWiki are true or false' });
+              await store.setOrganizationPublicAccess(id, { ...(change.publicProjects !== undefined ? { publicProjects: change.publicProjects } : {}),
+                ...(change.publicWiki !== undefined ? { publicWiki: change.publicWiki } : {}) });
+            } else {
+              const change = { publicReadOnly: flag('publicReadOnly'), publicData: flag('publicData') };
+              if (change.publicReadOnly === null || change.publicData === null || (change.publicReadOnly === undefined && change.publicData === undefined))
+                return this.json(res, 400, { error: 'publicReadOnly and publicData are true or false' });
+              if (change.publicReadOnly !== undefined) await store.setProjectPublicReadOnly(id, change.publicReadOnly);
+              if (change.publicData !== undefined) await store.setProjectPublicData(id, change.publicData);
+            }
+          }
+          return this.json(res, 200, await this.publicAccess(organization ? { organizationId: id } : { projectId: id }, this.routeFlags(req, authRecord)));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, /not found/.test(message) ? 404 : 400, { error: message });
+        }
+      }
       const sharingSettings = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/conversation-sharing$/);
       if (sharingSettings) {
         const [, scope, id] = sharingSettings;
@@ -3343,7 +3703,7 @@ export class Gateway {
         }
         let share = (await currentShare(store, taskId, role));
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public conversation sharing is disabled by organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(SHARING_OFF);
           const view = await api.getTaskView(token, taskId);
           const transcript = view?.transcripts?.find(t => t.role === role);
           const messages = transcript?.messages ?? (role === 'do' ? view?.messages : undefined);
@@ -3541,14 +3901,22 @@ export class Gateway {
         if (!save) return this.json(res, 400, { error: 'This form saves nothing.' });
         return this.asCaller(req, res, save.method, save.path, fillFormTemplate(save.body, formValues(verdict.form, b.values)));
       }
-      // Report an error seen in the console (wiki features/error-reports): a
-      // task's current error ({taskId}), or one in the caller's words
-      // ({message, where}). It is counted on the bug's event; `reported: false`
-      // when this installation sends reports nowhere.
+      // Report a bug of tavya's, or feedback (wiki features/error-reports): a
+      // task's current error ({taskId}), or the sender's words ({message}, or
+      // {title, description} as agents tend to write them), with an optional
+      // note; `kind: feedback` for a wish. It is counted on the bug's event,
+      // and the sender gets a receipt to look it up. 400 when there is nothing
+      // to report, 409 when this installation sends reports nowhere.
       if (p === '/api/error-reports' && method === 'POST') {
         const b = await this.body(req);
         const by = actorPrincipal(callerIdentity.actor);
         if (!this.errorReportAdmission.admit(by)) return this.json(res, 429, { error: 'too many reports; try again later' });
+        if (b.kind !== undefined && b.kind !== 'bug' && b.kind !== 'feedback')
+          return this.json(res, 400, { error: '`kind` is "bug" (the default) or "feedback".' });
+        const kind: ReportKind = b.kind === 'feedback' ? 'feedback' : 'bug';
+        const ignored = Object.keys(b).filter((key) => !REPORT_FIELDS.has(key));
+        const words = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+        const message = [words(b.title), words(b.message), words(b.description)].filter(Boolean).join('\n\n') || undefined;
         let task: { id: string; projectId: string; error?: string; stage?: string; failedAt?: number } | undefined;
         if (typeof b.taskId === 'string' && b.taskId) {
           // The caller must be able to read the task where it lives: its
@@ -3569,10 +3937,26 @@ export class Gateway {
             ...(changed.length ? { failedAt: Math.min(...changed) } : {}) };
         }
         const organizationId = task ? (await store.getProject(task.projectId))?.organizationId : undefined;
-        const reported = await reportFromPerson(store, { by, ...(task ? { task } : {}), ...(organizationId ? { organizationId } : {}),
-          ...(typeof b.message === 'string' ? { message: b.message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
-          ...(typeof b.note === 'string' ? { note: b.note } : {}) });
-        return this.json(res, 200, { reported });
+        let receipt: ReportReceipt;
+        try {
+          receipt = await reportFromPerson(store, { by, kind, ...(task ? { task } : {}), ...(organizationId ? { organizationId } : {}),
+            ...(message ? { message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
+            ...(typeof b.note === 'string' ? { note: b.note } : {}) });
+        } catch (error) {
+          if (error instanceof ReportsOffError) return this.json(res, 409, { error: error.message, code: error.code });
+          if (error instanceof EmptyReportError) return this.json(res, 400, { error: error.message });
+          throw error;
+        }
+        return this.json(res, 200, { reported: true, kind: receipt.kind, id: receipt.id, lookup: `/api/error-reports/${receipt.id}`,
+          ...(ignored.length ? { ignored } : {}) });
+      }
+      // A report's receipt: where it stands, for its sender.
+      const reportMatch = p.match(/^\/api\/error-reports\/([^/]+)$/);
+      if (reportMatch && method === 'GET') {
+        const receipt = await reportReceipt(store, reportMatch[1]!);
+        const caller = actorPrincipal(callerIdentity.actor);
+        if (!receipt || !(await this.mayReadReport(token, caller, receipt))) return this.json(res, 404, { error: `no report ${reportMatch[1]}` });
+        return this.json(res, 200, await reportStatus(store, receipt));
       }
       // A console page that ran without its own stylesheet, and what it did
       // about it (web/app.js `// ── One build`, task #1312): counted on one
@@ -3604,6 +3988,22 @@ export class Gateway {
         const dismiss = keys(b.dismiss), undismiss = keys(b.undismiss);
         if (!dismiss || !undismiss) return this.json(res, 400, { error: 'dismiss and undismiss are lists of up to 50 keys (strings of up to 200 characters)' });
         return this.json(res, 200, (await store.updateUserPreferences(subject.userId, { dismiss, undismiss })));
+      }
+      // Automation tips (wiki features/automation-tips): whether one shows at this
+      // manual action, decided and counted here; what the person did with it.
+      if (p === '/api/user/tips' && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        return this.json(res, 200, { tip: await this.automationTip(req, authRecord, subject.userId, b).catch(() => null) });
+      }
+      const tipEvent = p.match(/^\/api\/user\/tips\/([a-z]+)$/);
+      if (tipEvent && method === 'POST') {
+        const subject = requireInteractiveHuman(callerIdentity);
+        const b = await this.body(req);
+        const kind = tipEvent[1], event = b.event;
+        if (!isTipKind(kind) || !isTipEvent(event)) return this.json(res, 400, { error: `kind is ${TIP_KINDS.join('|')}; event is ${TIP_EVENTS.join('|')}` });
+        const place = typeof b.taskId === 'string' ? await this.tipPlace(req, authRecord, b.taskId) : undefined;
+        return this.json(res, 200, await new AutomationTips(store).event(subject.userId, kind, event, place, isTipLink(b.link) ? b.link : undefined));
       }
       if (p === '/api/user/onboarding' && (method === 'GET' || method === 'PUT')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -4270,7 +4670,7 @@ export class Gateway {
           queuedAgentRuns,
         });
       }
-      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|compute-markup)$/);
+      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/);
       if (subscription) {
         const organizationId = subscription[1]!;
         const action = subscription[2]!;
@@ -4290,10 +4690,20 @@ export class Gateway {
           const entitlementsNow = await store.organizationEntitlements(organizationId);
           const prepaid = entitlementsNow.computeCreditMicros == null ? null
             : await prepaidCredit(store, organizationId, entitlementsNow.computeCreditMicros);
+          // Gifts that begin later (a monthly gift's one-time grant, at its reset).
+          const now = Date.now();
+          const upcoming = prepaid ? (await store.computeTopUps(organizationId))
+            .filter((row) => row.kind === 'gift' && row.state === 'paid' && (row.settledAt ?? 0) > now && row.revokedAt === undefined)
+            .map((row) => ({ id: row.id, kind: row.kind, packs: row.packs, creditMicros: row.creditMicros, settledAt: row.settledAt!,
+              ...(row.expiresAt ? { expiresAt: row.expiresAt } : {}), leftMicros: row.creditMicros, ...(row.note ? { note: row.note } : {}),
+              ...(canGift && row.requestedBy ? { grantedBy: row.requestedBy } : {}) })) : [];
           return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, credit,
             prepaid: prepaid ? { balanceMicros: prepaid.balanceMicros, ...(prepaid.nextExpiry ? { nextExpiry: prepaid.nextExpiry } : {}),
-              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros }) =>
-                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros })) } : null,
+              // Gifted packs show like bought ones (amount, expiry, gifted); the note and giver to the operator.
+              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros, note, grantedBy }) =>
+                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros,
+                  ...(kind === 'gift' && note ? { note } : {}), ...(kind === 'gift' && canGift && grantedBy ? { grantedBy } : {}) })),
+              upcoming } : null,
             canManage, canGift });
         }
         if (action === 'next-bill') {
@@ -4315,15 +4725,20 @@ export class Gateway {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
           }
         }
-        if (action === 'gift-storage' || action === 'gift-compute') {
+        if (action === 'gift-storage' || action === 'gift-compute' || action === 'gift-compute-remove') {
           try {
             const body = await this.body(req);
             const key = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '';
             const actor = actorPrincipal(callerIdentity.actor);
             const result = action === 'gift-storage' ? await billing.giftStoragePacks(organizationId, body.packs, actor, key)
-              : await billing.giftComputePacks(organizationId, body.packs, actor, key);
+              : action === 'gift-compute' ? await billing.giftComputePacks(organizationId, body.packs, actor, key, body.note)
+                : await billing.removeComputeGift(organizationId, body.id, actor, key);
+            const granted = (result as { granted?: { id: string } }).granted;
             await this.deps.authorization?.audit(actor, `subscription.${action}`, `organization:${organizationId}`,
-              { packs: body.packs, requestKey: key, ...identityAuditDetail(callerIdentity) });
+              { ...(action === 'gift-compute-remove' ? { id: body.id } : { packs: body.packs }),
+                ...(action === 'gift-compute' && body.note ? { note: body.note } : {}),
+                ...(granted ? { giftId: granted.id } : {}),
+                requestKey: key, ...identityAuditDetail(callerIdentity) });
             return this.json(res, 200, result);
           } catch (error) {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -4896,9 +5311,11 @@ export class Gateway {
       const createOrganizationRepository = p.match(/^\/api\/organizations\/([^/]+)\/repositories\/create$/);
       const repositoryRequest = createOrganizationRepository && method === 'POST' ? await this.body(req) : undefined;
       if (createOrganizationRepository && repositoryRequest?.provider === 'tavya') {
-        // A repository tavya hosts: no GitHub account involved.
+        // A repository tavya hosts: no GitHub account involved. The route takes repository:create (a private GitHub one); this needs more.
         const b = repositoryRequest;
         const organizationId = createOrganizationRepository[1]!;
+        if (!(await this.authz.check(token, 'repository:write', { organizationId })).ok)
+          return this.json(res, 403, { error: 'Creating a repository tavya hosts needs repository:write: ask with request_permission(capabilities: ["repository:write"]).' });
         if (!this.deps.hostedGit) return this.json(res, 503, { error: 'this installation does not host repositories' });
         const name = String(b.name ?? '').trim();
         if (!isValidHostedName(name)) return this.json(res, 400, { error: 'Use letters, digits, ".", "-" and "_" for the name' });
@@ -4919,17 +5336,29 @@ export class Gateway {
         const subject = requireHumanSubject(callerIdentity);
         if (!this.deps.githubApp || !await this.deps.githubApp.configured()) return this.json(res, 503, { error: 'Set up and install the GitHub App first' });
         const b = repositoryRequest!;
+        const organizationId = createOrganizationRepository[1]!;
         const connection = (await store.getGitConnection(String(b.gitConnectionId ?? '')));
-        if (!connection || connection.organizationId !== createOrganizationRepository[1])
+        if (!connection || connection.organizationId !== organizationId)
           return this.json(res, 404, { error: 'GitHub connection not found in this organization' });
+        const githubApp = this.deps.githubApp;
+        // A task's agent makes it the task's own, to push to as it likes (wiki features/github-gateway).
+        const taskId = authRecord?.kind === 'agent' && authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         try {
+          // Private needs repository:create (the route's); public or internal, repository:write, as before (repository-creation.ts).
+          const visibility = requestedVisibility({ ...(b.private !== undefined ? { private: b.private } : {}),
+            ...(b.visibility !== undefined ? { visibility: b.visibility } : {}) });
+          const { limited } = await decideRepositoryCreation({ visibility, publicNeeds: 'repository:write',
+            allows: async (capability) => (await this.authz.check(token, capability, { organizationId })).ok });
           // Honor an explicit account scope for either actor; otherwise use
           // the represented user's active account, including after onboarding.
           const githubAccountId = subject.externalIdentities?.githubAccountId;
-          return this.json(res, 200, await this.deps.githubApp.createRepository(connection.id, subject.userId,
+          const created = await createRepositoryWithinLimit(store, { ...(taskId ? { taskId } : {}), limited }, () => githubApp.createRepository(connection.id, subject.userId,
             { name: String(b.name ?? ''), description: b.description ? String(b.description) : undefined,
-              private: b.private !== false, autoInit: b.autoInit !== false,
-              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }));
+              // A branch name alone means an empty repository: its first push names its default branch.
+              visibility, autoInit: b.autoInit === undefined ? !b.defaultBranch : b.autoInit !== false,
+              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }),
+          { organizationId, visibility, userId: subject.userId, principal: authRecord?.principal ?? `user:${subject.userId}`, via: 'api' });
+          return this.json(res, 200, created);
         } catch (error) {
           const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 400;
           return this.json(res, status, { error: error instanceof Error ? error.message : String(error) });
@@ -5086,8 +5515,7 @@ export class Gateway {
             if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-          await this.installDefaultTasks(project);
-          await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+          await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
@@ -5168,7 +5596,8 @@ export class Gateway {
           try {
             return this.json(res, 200, (await this.deps.providerConnections.save({ organizationId, provider,
               apiKey: b.apiKey ? String(b.apiKey) : undefined, name: b.name ? String(b.name) : undefined,
-              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled !== false })));
+              // Left out, a field keeps its stored value (a new account starts on).
+              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false })));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -5305,8 +5734,11 @@ export class Gateway {
           { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
         const asks = await store.inboxAsks(items);
+        // What its notification says (the console's own popup: the same words and tag as a push).
+        const alerts = await store.inboxAlerts(items.filter((item) => item.unread), await this.siteName);
         return this.json(res, 200, (await __asyncCollections.map(items, async (item) => {
-          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}) };
+          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}),
+            ...(alerts.has(item.id) ? { alert: { ...alerts.get(item.id)!, tag: pushTag(item.taskId) } } : {}) };
         })));
       }
       if (p === '/api/inbox' && method === 'PATCH') {
@@ -5323,6 +5755,18 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
       }
+      // The first urgent ask that could not interrupt this person, while still
+      // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
+      // Without organizationId: whichever of the person's organizations has one.
+      if (p === '/api/inbox/unalerted') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
+        if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
+        if (method === 'DELETE') {
+          await store.dismissMissedAlert(subject.userId, requestedScope.organizationId);
+          return this.json(res, 200, { missed: null });
+        }
+      }
       if (p === '/api/inbox/preferences') {
         const subject = requireHumanSubject(callerIdentity);
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
@@ -5333,11 +5777,17 @@ export class Gateway {
             && Object.entries(value as object).every(([key, on]) => ['low', 'normal', 'high', 'critical'].includes(key) && typeof on === 'boolean');
           for (const field of ['emailUrgencies', 'pushUrgencies'])
             if (!byUrgency(b[field])) return this.json(res, 400, { error: `${field} must map urgency levels to booleans` });
+          if (b.quietHours !== undefined && typeof b.quietHours !== 'boolean') return this.json(res, 400, { error: 'quietHours must be true or false' });
           const previous = (await store.getDeliveryPreferences(subject.userId, requestedScope.organizationId));
           return this.json(res, 200, (await store.setDeliveryPreferences({ userId: subject.userId, organizationId: requestedScope.organizationId,
             emailUrgencies: b.emailUrgencies ?? previous.emailUrgencies,
             pushUrgencies: { ...previous.pushUrgencies, ...b.pushUrgencies },
-            browser: b.browser !== false, email: Boolean(b.email), slack: Boolean(b.slack), routine: b.routine !== false })));
+            quietHours: b.quietHours === undefined ? previous.quietHours !== false : b.quietHours,
+            // A field the body leaves out keeps its value: a save changes what it names.
+            browser: b.browser === undefined ? previous.browser : b.browser !== false,
+            email: b.email === undefined ? previous.email : Boolean(b.email),
+            slack: b.slack === undefined ? previous.slack : Boolean(b.slack),
+            routine: b.routine === undefined ? previous.routine : b.routine !== false })));
         }
       }
 
@@ -5346,6 +5796,37 @@ export class Gateway {
       if (p === '/api/push/key' && method === 'GET') {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
+      }
+      // What the person's devices should still show (#1546): the service worker and every page close the rest.
+      if (p === '/api/push/open-tags' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, { tags: await store.openPushTags(subject.userId) });
+      }
+      // A notification was tapped or swiped away (the service worker, the desktop app): kept on its push log row.
+      if (p === '/api/push/events' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        if (typeof b.id !== 'string' || b.id.length > 64 || !['opened', 'dismissed'].includes(String(b.event)))
+          return this.json(res, 400, { error: 'Pass {id, event: opened|dismissed}' });
+        return this.json(res, 200, { recorded: await store.recordPushInteraction(subject.userId, b.id, b.event as 'opened' | 'dismissed') });
+      }
+      // The push log (7 days): each push to each of the person's devices and what its push service answered.
+      if (p === '/api/user/push-sends' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const device = url.searchParams.get('device') ?? undefined;
+        return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
+          ...(device ? { deviceId: device } : {}) }));
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      if (p === '/api/user/push-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const sent = await this.deps.pushTest(subject.userId, urgency as import('../domain/types.js').Urgency);
+        if (!sent.length) return this.json(res, 409, { error: 'No device of yours has push on: turn on Push to this device first.' });
+        return this.json(res, 200, { sent });
       }
       const pushSubscription = p.match(/^\/api\/user\/push-subscriptions(?:\/([^/]+))?$/);
       if (pushSubscription) {
@@ -5359,7 +5840,7 @@ export class Gateway {
           return browser;
         };
         if (!pushSubscription[1] && method === 'GET')
-          return this.json(res, 200, (await store.listPushSubscriptions(subject.userId)).map(shown));
+          return this.json(res, 200, (await store.listPushDevices(subject.userId)).map(shown));
         if (!pushSubscription[1] && method === 'POST') {
           const b = await this.body(req);
           if (b.label !== undefined && typeof b.label !== 'string') return this.json(res, 400, { error: 'label must be text' });
@@ -5694,7 +6175,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
+        const inOrganization = url.searchParams.get('organization');
+        const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -5724,8 +6207,7 @@ export class Gateway {
           if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-        await this.installDefaultTasks(project);
-        await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+        await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
@@ -6027,13 +6509,12 @@ export class Gateway {
         }
       }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
-      if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
+      if (projectEnvironment && ['GET', 'PUT', 'PATCH', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
           transferGeneration: (await store.kvGet(`project-transfer-current:${project.id}`)) ?? '' };
-        const { ProjectEnvironment, proposeEnvironment, beginEnvironmentBuild, finishEnvironmentBuild,
-          recoverEnvironmentBuild, environmentBuildRevision, environmentBuildIsActive, recordEnvironmentBuilder,
+        const { ProjectEnvironment, proposeEnvironment, recoverEnvironmentBuild, environmentBuildRevision,
         } = await import('../store/project-environment.js');
         const environments = new ProjectEnvironment(store);
         const sub = projectEnvironment[2];
@@ -6051,17 +6532,33 @@ export class Gateway {
               builds.push({ ...build, recoveryRevision: environmentBuildRevision(build),
                 ...(base !== undefined && build.base !== base ? { stale: true } : {}) });
             }
+            res.setHeader('etag', recordEtag(spec ?? {}));
             return this.json(res, 200, { spec: spec ?? null, repositories,
               digest: spec ? environments.digest(spec) : null, builds });
           }
-          if (method === 'PUT' && !sub) {
+          // PATCH changes only the fields it names (`install` per repository;
+          // null or empty clears one). PUT replaces the recipe (wholeRecordRefusal).
+          if ((method === 'PUT' || method === 'PATCH') && !sub) {
             const body = await this.body(req);
             const list = (value: unknown) => Array.isArray(value) ? value.map(String)
               : typeof value === 'string' ? value.split('\n') : [];
-            const spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
-              setup: list(body.setup), install: body.install && typeof body.install === 'object' && !Array.isArray(body.install)
-                ? Object.fromEntries(Object.entries(body.install).map(([name, commands]) => [name, list(commands)])) : undefined,
-              boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            const installs = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).map(([name, commands]) => [name, list(commands)])) : undefined;
+            let spec;
+            if (method === 'PATCH') {
+              const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
+              spec = (await environments.patchSpec(project.id, {
+                ...(has('image') ? { image: body.image ? String(body.image) : undefined } : {}),
+                ...(has('setup') ? { setup: list(body.setup) } : {}),
+                ...(has('install') ? { install: installs(body.install) ?? {} } : {}),
+                ...(has('boot') ? { boot: list(body.boot) } : {}),
+                ...(has('includeDocker') ? { includeDocker: Boolean(body.includeDocker) } : {}) }));
+            } else {
+              const refused = wholeRecordRefusal(req, (await environments.spec(project.id)) as Record<string, unknown> | undefined, body);
+              if (refused) return this.json(res, refused.status, refused.body);
+              spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
+                setup: list(body.setup), install: installs(body.install), boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            }
             return this.json(res, 200, { spec, digest: environments.digest(spec) });
           }
           if (method === 'GET' && sub === 'proposal') {
@@ -6080,37 +6577,11 @@ export class Gateway {
             return this.json(res, 200, { recovered: true });
           }
           if (method === 'POST' && sub === 'build') {
-            const spec = (await environments.spec(project.id));
-            if (!spec) return this.json(res, 400, { error: 'accept or configure an environment proposal first' });
             const body = await this.body(req);
-            const executionConfig = (await store.effectiveProjectConfig(project));
-            let provider = String(body.provider ?? executionConfig.worldProvider ?? 'worktree');
-            // "Any": build for the computer it tries first among those that
-            // bake environments (E2B, Daytona); a VM world runs setup live.
-            if (provider === 'any') {
-              const reach = (await this.deps.providerConnections?.reachable(project.organizationId ?? 'org_personal')) ?? [];
-              const ordered = [...reach].sort((a, b) => Number(!!a.managed) - Number(!!b.managed));
-              const chosen = ordered.find((view) => view.features.environmentBuilds) ?? ordered[0];
-              if (!chosen) return this.json(res, 400, { error: 'connect a computer in Settings → Computers first' });
-              provider = chosen.provider;
-            }
-            const digest = environments.digest(spec);
-            const connection = ['e2b', 'daytona'].includes(provider)
-              ? (await this.deps.providerConnections?.resolve(project.organizationId, provider)) : undefined;
-            const { buildEnvironment } = await import('../world/environment-build.js');
-            const attempt = await beginEnvironmentBuild(store, project.id, buildScope, provider, digest);
-            void buildEnvironment({ provider, projectId: project.id, digest, spec, buildId: attempt.buildId,
-              resources: (await store.effectiveProjectConfig(project)).resources,
-              onBuilderCreated: id => recordEnvironmentBuilder(store, attempt, id),
-              assertActive: async () => { if (!await environmentBuildIsActive(store, attempt)) throw new Error('Environment build was invalidated.'); },
-              ...(connection ? { connection: { apiKey: connection.apiKey,
-                apiUrl: (connection.config as any)?.apiUrl, target: (connection.config as any)?.target,
-                template: (connection.config as any)?.template } } : {}) })
-              .then((result) => finishEnvironmentBuild(store, attempt, { ref: result.ref, ...(result.base ? { base: result.base } : {}), status: 'ready' }),
-                (error) => finishEnvironmentBuild(store, attempt,
-                  { status: 'failed', error: String(error instanceof Error ? error.message : error).slice(0, 800) }))
-              .catch(error => console.error('Failed to persist environment build completion', error));
-            return this.json(res, 202, { building: { provider, digest } });
+            const { startEnvironmentBuild } = await import('../world/environment-build-start.js');
+            const building = await startEnvironmentBuild(store, project, this.deps.providerConnections,
+              body.provider === undefined ? undefined : String(body.provider));
+            return this.json(res, 202, { building });
           }
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -6180,6 +6651,8 @@ export class Gateway {
         if (method === 'GET') return this.json(res, 200, (await __asyncCollections.map((await store.listResourceAttachments(project.id, true))
           .filter((resource) => !stagedResourceCandidate(resource)), async (resource) => ({
           ...redactResource(resource),
+          // Whether a task chooses how much of it it gets (the task form's Data rows).
+          ...(choosableResource(resource) ? { choosable: true } : {}),
           revision: resource.currentRevisionId ? redactResourceRevision((await store.getResourceRevision(resource.currentRevisionId))) : undefined,
         }))));
         if (method === 'POST') {
@@ -6520,6 +6993,17 @@ export class Gateway {
           return this.json(res, 200, { discarded: true });
         } catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
       }
+      const taskEnvironmentChange = p.match(/^\/api\/tasks\/([^/]+)\/environment-changes(?:\/([^/]+)\/(selection|apply|decline))?$/);
+      if (taskEnvironmentChange && ((method === 'GET' && !taskEnvironmentChange[2])
+        || (taskEnvironmentChange[3] === 'selection' && method === 'PUT') || (['apply', 'decline'].includes(taskEnvironmentChange[3] ?? '') && method === 'POST'))) {
+        try {
+          const [, taskId, changeId, action] = taskEnvironmentChange;
+          if (!changeId) return this.json(res, 200, await api.listEnvironmentChanges(token, taskId!));
+          const body = await this.body(req);
+          if (action === 'selection') return this.json(res, 200, await api.setEnvironmentChangeExcluded(token, taskId!, changeId, body.excluded));
+          return this.json(res, 200, await api.decideEnvironmentChange(token, taskId!, changeId, action as 'apply' | 'decline', { dismiss: body.dismiss === true }));
+        } catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
+      }
       const taskResourceCandidate = p.match(/^\/api\/tasks\/([^/]+)\/resource-candidates\/([^/]+)\/(adopt|discard)$/);
       if (taskResourceCandidate && method === 'POST') {
         try {
@@ -6751,7 +7235,7 @@ export class Gateway {
           return this.json(res, 200, await linkOut(link));
         }
         if (method === 'POST') {
-          if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
+          if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
           const body = await this.body(req).catch(() => ({}) as Record<string, unknown>);
           // Without a kind: Latest, as Drive's Get link (wiki features/project-files § Sharing).
           const kind = (body.kind ?? kindParam ?? DEFAULT_FILE_LINK_KIND) as FileLinkKind;
@@ -6778,6 +7262,8 @@ export class Gateway {
                 return { kind: node.kind };
               } });
           } catch (error) {
+            // An error that names its own status (links switched off meanwhile: 409) is answered as such.
+            if (errorStatus(error, 0)) throw error;
             const message = error instanceof Error ? error.message : String(error);
             return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
           }
@@ -6836,6 +7322,82 @@ export class Gateway {
         for (const entry of page.shared) if (await reaches(entry)) shown.push(entry);
         return this.json(res, 200, { ...page, shared: shown });
       }
+      // Public links to a task's Review attachments and live previews (wiki features/share-review-info).
+      const reviewShares = p.match(/^\/api\/tasks\/([^/]+)\/review-shares$/);
+      if (reviewShares) {
+        const taskId = reviewShares[1]!;
+        const task = await store.getTask(taskId);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        const organizationId = (await store.getProject(task.projectId))?.organizationId;
+        const scope = { taskId, projectId: task.projectId, organizationId };
+        const may = async (capability: Capability) => (await this.authz.check(token, capability, scope)).ok;
+        // A live preview gives whoever has the link the app's server: only a
+        // person makes one, never an agent, whatever it was granted (text an
+        // agent reads could otherwise talk it into publishing a console).
+        const person = callerIdentity.actor.kind === 'interactive-human' && !!callerIdentity.humanSubject
+          && authRecord.kind === 'human' && !(authRecord.taskId && authRecord.taskId !== '*');
+        const shareOrigin = previewShareOrigin();
+        const canShare = await may('task:conversation:share');
+        const canSharePreview = canShare && person && !!shareOrigin && await may('task:review:execute');
+        const policy = await sharingPolicy(store, task.projectId);
+        const describe = async (share: ReviewShare) => ({ key: share.key, kind: share.kind, createdAt: share.createdAt,
+          url: share.kind === 'file' ? `/share/files/${share.id}` : `${shareOrigin ?? ''}/p/${share.id}`,
+          ...(share.kind === 'file' ? { name: share.name, artifact: share.artifact } : { label: share.label, expiresAt: share.expiresAt,
+            expired: share.expiresAt! <= Date.now(), live: !!(await this.sharedPreviewNow(share)) }) });
+        if (method === 'GET' && !url.searchParams.has('key')) {
+          return this.json(res, 200, { enabled: policy.effective, canShare, canSharePreview,
+            shares: await Promise.all((await taskReviewShares(store, taskId)).map(describe)) });
+        }
+        const key = url.searchParams.get('key') ?? '';
+        if (method === 'DELETE') {
+          if (!key) return this.json(res, 400, { error: 'key is required' });
+          const old = await revokeReviewShare(store, taskId, key);
+          if (old?.kind === 'preview') await this.endSharedLeases(taskId, old.id);
+          if (old?.kind === 'file' && old.artifact) await releaseReviewArtifacts(store, this.deps.objects, taskId, [old.artifact]);
+          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'review.share.revoke', `task:${taskId}`, { key });
+          return this.json(res, 200, { revoked: true });
+        }
+        let share: ReviewShare | undefined;
+        if (method === 'POST') {
+          const body = await this.body(req);
+          if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
+          if (body.kind === 'file') {
+            const artifact = typeof body.artifact === 'string' ? body.artifact : '';
+            const saved = artifact.startsWith('review-') ? await store.getPromotedArtifact(artifact) : undefined;
+            if (!saved || saved.taskId !== taskId || !(await currentReviewShare(store, taskId, fileShareKey(artifact))
+              || await artifactShownByTask(store, taskId, artifact)))
+              return this.json(res, 404, { error: 'This attachment isn’t in the task’s Review or Status any more.' });
+            share = await createReviewShare(store, { kind: 'file', taskId, artifact, name: saved.name,
+              createdBy: actorPrincipal(callerIdentity.actor) });
+          } else if (body.kind === 'preview') {
+            if (!person) return this.json(res, 403, { error: 'Only a person can share a live preview, not an agent.' });
+            if (!shareOrigin) return this.json(res, 409, { error: 'Live previews can’t be shared on this installation: it has no preview domain.' });
+            if (!(await may('task:review:execute'))) return this.json(res, 403, { error: 'Sharing a live preview needs permission to run this task’s Review actions.' });
+            const label = typeof body.label === 'string' ? body.label : '';
+            if (!previewTarget(previewAction(task.lastView, label)))
+              return this.json(res, 404, { error: 'This task’s Review has no app by that name.' });
+            const userId = callerIdentity.humanSubject!.userId;
+            if (!(await previewShareAcknowledged(store, userId))) {
+              if (body.acknowledged !== true) return this.json(res, 400, { error: 'Confirm first: anyone with this link can use this app as you can.', acknowledge: true });
+              await acknowledgePreviewShare(store, userId);
+            }
+            const before = await currentReviewShare(store, taskId, previewShareKey(label));
+            share = await createReviewShare(store, { kind: 'preview', taskId, label, days: body.days === undefined ? undefined : Number(body.days),
+              createdBy: actorPrincipal(callerIdentity.actor) });
+            // An expired link it replaced: its lease goes with it.
+            if (before && before.id !== share.id) await this.endSharedLeases(taskId, before.id);
+          } else return this.json(res, 400, { error: 'kind is file or preview' });
+          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'review.share.create', `task:${taskId}`, { key: share.key });
+        } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        else share = key ? await currentReviewShare(store, taskId, key) : undefined;
+        const settings = policy.effective ? null : !policy.organization
+          ? { scope: 'organization', id: organizationId!, canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok }
+          : { scope: 'project', id: task.projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
+        const userId = callerIdentity.humanSubject?.userId;
+        return this.json(res, 200, { enabled: policy.effective, canShare, canSharePreview, settings,
+          acknowledged: userId ? await previewShareAcknowledged(store, userId) : false, days: PREVIEW_SHARE_DAYS,
+          ...(share ? await describe(share) : { url: null }) });
+      }
       // Files Review attached that nothing superseded (wiki features/project-files).
       const projectArtifacts = p.match(/^\/api\/projects\/([^/]+)\/artifacts$/);
       if (projectArtifacts && method === 'GET') {
@@ -6865,7 +7427,12 @@ export class Gateway {
         catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
       }
       const fileUpload = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads\/([^/]+)$/);
-      if (fileUpload && (method === 'HEAD' || method === 'PATCH' || method === 'DELETE')) {
+      // tus 1.0's X-HTTP-Method-Override: a part sent as POST by an HTTP stack that can't send PATCH
+      // (the phone apps' camera backup on HttpURLConnection, wiki features/project-files § Camera backup).
+      if (fileUpload && method === 'POST' && String(req.headers['x-http-method-override'] ?? '').toUpperCase() !== 'PATCH')
+        return this.json(res, 405, { error: 'A part is sent as PATCH (or POST with X-HTTP-Method-Override: PATCH).' });
+      const uploadMethod = fileUpload && method === 'POST' ? 'PATCH' : method;
+      if (fileUpload && (uploadMethod === 'HEAD' || uploadMethod === 'PATCH' || uploadMethod === 'DELETE')) {
         const projectId = fileUpload[1]!, id = decodeURIComponent(fileUpload[2]!);
         const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
         // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
@@ -6876,8 +7443,8 @@ export class Gateway {
           return void res.end();
         }
         // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
-        const writes = method === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
-        return this.resumableUploadRequest(req, res, method, projectId, id, writes ? principal : '');
+        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        return this.resumableUploadRequest(req, res, uploadMethod, projectId, id, writes ? principal : '');
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
@@ -6951,7 +7518,8 @@ export class Gateway {
           const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
             mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
-          const via = origin ? 'offline' as const : 'files' as const;
+          // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
+          const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
           // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
@@ -6963,12 +7531,14 @@ export class Gateway {
           try {
             result = origin
               ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-              : await changer.apply(projectId, view, changes, author, applyOptions);
+              : await changer.apply(projectId, view, changes, author, { ...applyOptions, via });
           } catch (error) {
             if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
             throw error;
           }
+          // A batch may have made a place (the top level's data): the places Files' log and shares locate paths in are read anew.
+          this.filesActivity().forgetLayout(projectId);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
           // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
           try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
@@ -7051,8 +7621,10 @@ export class Gateway {
         }
         try {
           if (!projectFiles[2]) {
+            const page = listingPageOf(url.searchParams);
+            if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = await this.projectFiles().stat(projectId, relative, { data, view });
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
@@ -7096,6 +7668,27 @@ export class Gateway {
         // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
         const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
         return this.json(res, 200, { automations, mayAutomate });
+      }
+      // The activity log read forward from a cursor, with the project's places: what sync clients apply (wiki planned/files-drive P4-2).
+      const filesSync = p.match(/^\/api\/projects\/([^/]+)\/files\/sync$/);
+      if (filesSync) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/projects/:id/files/sync?cursor=&limit=' });
+        const projectId = filesSync[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 5_000)) return this.json(res, 400, { error: 'limit must be a whole number from 1 to 5000' });
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await this.filesActivity().syncFeed(this.filesCaller(session, callerIdentity, req), projectId,
+            { ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}), ...(limit !== undefined ? { limit } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof SyncCursorError) return this.json(res, error.expired ? 410 : 400, { error: message, ...(error.expired ? { code: 'cursor_expired' } : {}) });
+          if (error instanceof FileNotFoundError) return this.json(res, 404, { error: 'Nothing here' });
+          // Anything else is the server's: logged here, never told (it may name what the caller can't see).
+          console.error(`files/sync ${projectId}:`, error);
+          return this.json(res, 502, { error: 'Couldn’t read the project’s changes: try again.' });
+        }
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
       const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);
@@ -7414,7 +8007,11 @@ export class Gateway {
           if (!accountId) continue;
           const permissions = await Promise.all(repositories.map(async (slug) => {
             try { return await this.deps.githubApp!.repositoryPermission(userId, slug, accountId); }
-            catch (error) { errors[userId] = error instanceof Error ? error.message : String(error); return undefined; }
+            catch (error) {
+              // Only GitHub's own no leaves someone out; not reaching it is a 503.
+              if (!githubRefused(error)) throw GitHubUnreachableError.from(error, slug);
+              errors[userId] = error instanceof Error ? error.message : String(error); return undefined;
+            }
           }));
           if (permissions.every((permission) => permission?.canMerge)) eligibleUserIds.push(userId);
         }
@@ -7500,6 +8097,9 @@ export class Gateway {
           return this.json(res, 200, listed);
         }
         if (method === 'POST') {
+          // Who a task is for is whoever creates it: its pull requests merge as
+          // them, so no request names someone else (createTask takes it only as
+          // a platform-internal argument).
           const b = await this.body(req);
           // Files the task is about, read as its caller may (wiki features/project-files § Ask and tasks on files).
           const given = b.projectFiles ?? b.params?.projectFiles;
@@ -7584,6 +8184,30 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
       }
+      // An attachment of a Status item (wiki features/task-status § Attachments): open a
+      // file (its copy saved when attached) or a page, for whoever reads the task; run a
+      // command, for whoever may run its review actions. The client names it by its
+      // target (a file) or index, never by a command, so only what the agent attached runs.
+      const attachmentMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)\/([^/]+)\/attachment$/);
+      if (attachmentMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/tasks/:id/status/:itemId/attachment {index | target}' });
+        const taskId = attachmentMatch[1]!;
+        const b = await this.body(req);
+        const { task, attachment } = await api.statusAttachment(token, taskId, decodeURIComponent(attachmentMatch[2]!), { index: b.index, target: b.target });
+        if (attachment.kind === 'open') {
+          const target = String(attachment.target ?? '');
+          const saved = attachment.artifact ? await store.getPromotedArtifact(attachment.artifact) : undefined;
+          if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
+        }
+        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
+        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
+        const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
+          server: attachment.server, openUrls: attachment.openUrls });
+        return this.json(res, 200, { kind: 'run', procId: rec.procId, server: rec.server, openUrls: rec.openUrls });
+      }
       // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
@@ -7631,38 +8255,54 @@ export class Gateway {
         if (!service) return this.json(res, 503, { error: 'Credential vault unavailable' });
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
-        // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
-        // An authorized agent's principal alone proves nothing (every fork of it has it, whoever
-        // started it): only a fork tavya started to decide answers as the authorized agent.
-        const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
-          && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
+        // Who may answer is the engine's rule (decide-request `elicitation`, wiki features/mcp-elicitation § Who answers):
+        // the card's mayDecide/waitingOn and this route ask it alike. A person reads it as one of those it asks (or not);
+        // an agent by the agents' rule. An Authorizer's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the Authorizer.
+        const asker = await this.authz.principalOf(authRecord, token);
+        const decisionFork = asker.kind === 'avatar' && asker.avatarRole === 'decide' && !!asker.taskId;
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
-          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: authRecord.principal.slice(7) } : {}) } : undefined;
+          ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: asker.avatarId! } : {}) } : undefined;
         const reader = agentReader ?? callerIdentity.humanSubject?.userId;
+        const judge = async (record: McpElicitation, verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(asker, { kind: 'decide-request',
+          type: 'elicitation', verb, organizationId: record.organizationId, request: record, policy: (await service.policy(record.source))?.policy ?? 'ask' } as never);
+        // The code it replaced, as the shadow comparator (wiki features/permission-engine § Migration).
+        const legacy = (record: McpElicitation, action?: string) => async () => agentReader
+          ? !(action === 'dismiss') && await service.legacyAgentMay(record, agentReader, action)
+          : !!reader && typeof reader === 'string' && await service.legacyMayDecide(reader, record);
         if (!elicitationMatch[2] && method === 'GET')
-          return this.json(res, 200, await Promise.all((await service.records(task.id)).map((record) => service.view(record, reader))));
+          return this.json(res, 200, await Promise.all((await service.records(task.id)).map(async (record) => {
+            if (record.status !== 'open' || !reader) return service.view(record, reader);
+            const decision = await judge(record, 'approve');
+            await this.authz.shadow('elicitation.view', asker, decision, legacy(record), { taskId: task.id, elicitationId: record.id });
+            return service.view(record, reader, { mayDecide: decision.allow,
+              ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) });
+          })));
         if (elicitationMatch[2] && method === 'POST') {
           const b = elicitationMatch[3] ? {} : await this.body(req);
           const elicitationId = decodeURIComponent(elicitationMatch[2]);
           const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
+          const verb = elicitationMatch[3] ? 'dismiss' as const : !b.action || b.action === 'accept' ? 'approve' as const : 'deny' as const;
           try {
+            // A person decides only from a live session of one of the people it asks (an identity requirement, not authority).
+            const subject = agentReader ? undefined : requireInteractiveHuman(callerIdentity);
+            const record = await service.get(task.id, elicitationId);
+            if (!record) return this.json(res, 404, { error: 'Request not found' });
+            if (!agentReader && record.status !== 'open')
+              return this.json(res, 409, { error: record.status === 'expired' ? 'This request expired' : 'This request was already answered' });
+            const decision = await judge(record, verb);
+            await this.authz.shadow('elicitation.decide', asker, decision, legacy(record, elicitationMatch[3] ? 'dismiss' : b.action),
+              { taskId: task.id, elicitationId, verb });
+            if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
             if (agentReader) {
-              // An agent answers only as the authorized agent the card was routed to, or for an approval the account's policy makes automatic;
-              // never the asking task's own agent, which is the party being checked.
-              const record = await service.get(task.id, elicitationId);
-              if (!record) return this.json(res, 404, { error: 'Request not found' });
-              if (elicitationMatch[3]) return this.json(res, 403, { error: 'An agent cannot ignore an app\'s request; it stays for the people it asks.' });
-              const refusal = await service.agentRefusal(record, agentReader, b.action);
-              if (refusal) return this.json(res, 403, { error: refusal });
+              // An agent answers only as the Authorizer the card was routed to, or for an approval the account's policy makes automatic.
               const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
               return this.json(res, 200, await service.answer(task.id, elicitationId,
                 avatarRouted ? { avatarId: agentReader.avatarId!, taskId: agentReader.taskId, reason: b.reason }
                   : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
             }
-            // A person decides only from a live session of one of the people it asks.
-            const subject = requireInteractiveHuman(callerIdentity);
-            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject.userId));
-            return this.json(res, 200, await service.answer(task.id, elicitationId, subject.userId, b.action, content, { always: b.always === true }));
+            if (elicitationMatch[3]) return this.json(res, 200, await service.dismiss(task.id, elicitationId, subject!.userId));
+            return this.json(res, 200, await service.answer(task.id, elicitationId, subject!.userId, b.action, content, { always: b.always === true }));
           } catch (error) {
             const status = (error as { status?: number }).status;
             if (status) return this.json(res, status, { error: (error as Error).message });
@@ -7783,16 +8423,26 @@ export class Gateway {
         }
       }
       // Task templates — saved task forms, a project's and its organization's.
+      // Each listed template says whether the reader may edit and delete it: what `/api/templates/:id` then does
+      // (its gate, and the service's own check, with the token that route runs with).
+      const withManage = async (templates: TaskTemplate[]) => {
+        const may = this.routeFlags(req, authRecord);
+        return __asyncCollections.map(templates, async (template) => {
+          const target = `/api/templates/${encodeURIComponent(template.id)}`;
+          const manages = (bearer: string) => api.mayManageTemplate(bearer, template.id);
+          return { ...template, canManage: await may('PATCH', target, manages) && await may('DELETE', target, manages) };
+        });
+      };
       const projectTemplatesMatch = p.match(/^\/api\/projects\/([^/]+)\/templates$/);
       if (projectTemplatesMatch) {
         const projectId = decodeURIComponent(projectTemplatesMatch[1]!);
-        if (method === 'GET') return this.json(res, 200, await api.listProjectTemplates(token, projectId));
+        if (method === 'GET') return this.json(res, 200, await withManage(await api.listProjectTemplates(token, projectId)));
         if (method === 'POST') return this.json(res, 200, await api.createTemplate(token, { ...(await this.body(req)), organizationId: undefined, projectId }));
       }
       const organizationTemplatesMatch = p.match(/^\/api\/organizations\/([^/]+)\/templates$/);
       if (organizationTemplatesMatch) {
         const organizationId = decodeURIComponent(organizationTemplatesMatch[1]!);
-        if (method === 'GET') return this.json(res, 200, await api.listOrganizationTemplates(token, organizationId));
+        if (method === 'GET') return this.json(res, 200, await withManage(await api.listOrganizationTemplates(token, organizationId)));
         if (method === 'POST') return this.json(res, 200, await api.createTemplate(token, { ...(await this.body(req)), projectId: undefined, organizationId }));
       }
       const templateMatch = p.match(/^\/api\/templates\/([^/]+)$/);
@@ -7995,7 +8645,7 @@ export class Gateway {
           await api.setTaskPaymentPolicy(token, task.id, body);
           if (this.deps.paymentRegistry || this.deps.payments) {
             const service = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-            // The budget may be a pool (an authorized agent's, shared by its forks): what
+            // The budget may be a pool (an Authorizer's, shared by its forks): what
             // now fits anywhere in it is released, each task told of its own.
             const family = (await store.paymentBudgetFamily(task.id)).taskIds;
             for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
@@ -8015,7 +8665,7 @@ export class Gateway {
         return this.json(res, 200, { ...policy, cards,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
             && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
-          // An authorized agent's budget is shared by its forks: what all of them spent.
+          // An Authorizer's budget is shared by its forks: what all of them spent.
           spent: (await store.paymentSpent(task.id, !!task.params?.avatar, policy.currency)), released });
       }
       const deliverData = p.match(/^\/api\/tasks\/([^/]+)\/deliver-data$/);
@@ -8188,7 +8838,11 @@ export class Gateway {
           const sent = await api.signalFollowUp(token, signalMatch[1]!, { text: b.text, role: b.role, images: b.images, files: b.files }, receivedAt);
           return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
         }
+        // A landing step (publishing data, merging) is never stopped halfway: a cancel waits for it to end.
+        const landing = b.signal === 'cancel' && !!(await store.getTask(signalMatch[1]!))?.lastView?.state?.lifecycleTransitionBlocked;
         const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
+        if (landing) return this.json(res, 202, { ok: true, cancelPending: true,
+          note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
       }
       const stopAgentMatch = p.match(/^\/api\/tasks\/([^/]+)\/agents\/([^/]+)\/stop$/);
@@ -8266,6 +8920,19 @@ export class Gateway {
       const runAgainMatch = p.match(/^\/api\/tasks\/([^/]+)\/run-again$/);
       if (runAgainMatch && method === 'POST') {
         return this.json(res, 200, await api.runAgain(token, runAgainMatch[1]!));
+      }
+      // Who decides the task's requests (wiki features/task-authorizer).
+      const authorizerMatch = p.match(/^\/api\/tasks\/([^/]+)\/authorizer$/);
+      if (authorizerMatch && method === 'PUT') {
+        const b = await this.body(req);
+        if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
+        return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
+      }
+      if (authorizerMatch && method === 'GET') {
+        const task = await store.getTask(authorizerMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        const effective = await api.taskAuthorizer(task);
+        return this.json(res, 200, { authorizer: effective ? documentedAuthorizer(effective) : null });
       }
       const delegationMatch = p.match(/^\/api\/tasks\/([^/]+)\/delegation$/);
       if (delegationMatch && method === 'DELETE') {
@@ -8421,6 +9088,25 @@ export class Gateway {
           (await this.deps.handoffs.fileCheckout(taskId, view, String(body.path ?? ''), line))); }
         catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
       }
+      // The github tool: GitHub's REST API through tavya's authorization (wiki features/github-tool).
+      if (p === '/api/agent/github/request' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await this.githubRest.call(token, { method: String(b.method ?? 'GET'), path: String(b.path ?? ''), body: b.body })); }
+        catch (error) { return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502),
+          { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // A release asset, streamed: `curl -T file` with the task's token (never the 2 MiB JSON limit).
+      if (p === '/api/agent/github/release-asset' && (method === 'POST' || method === 'PUT')) {
+        try {
+          return this.json(res, 200, await this.githubRest.uploadReleaseAsset(token, { repository: url.searchParams.get('repository') ?? '',
+            release: Number(url.searchParams.get('release')), name: url.searchParams.get('name') ?? '',
+            ...(url.searchParams.get('label') ? { label: url.searchParams.get('label')! } : {}),
+            size: Number(req.headers['content-length'] ?? NaN), contentType: String(req.headers['content-type'] ?? ''), body: req }));
+        } catch (error) {
+          req.resume();
+          return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       if (p === '/api/agent/git/publish' && method === 'POST') {
         try { return this.json(res, 200, await api.publishTaskBranch(token)); }
         catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
@@ -8491,15 +9177,18 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes (an agent called in: tasks/<num>/notes-agent-N), on the main wiki.
       const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
       if (taskNotes && (method === 'GET' || method === 'PUT')) {
         const key = decodeURIComponent(taskNotes[1]!);
         try {
           res.setHeader('cache-control', 'private, no-store');
-          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          // Whose page: ?agent=do|agent-N (absent: the caller's own, else the main agent's).
+          const agent = url.searchParams.get('agent') ?? undefined;
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key, agent ? { agent } : {}));
           const b = await this.body(req);
           return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(agent ?? (typeof b.agent === 'string' ? b.agent : undefined) ? { agent: agent ?? b.agent } : {}),
             ...(typeof b.content === 'string' ? { content: b.content } : {}),
             ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
             ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
@@ -8562,6 +9251,11 @@ export class Gateway {
         catch (error) { return this.json(res, errorStatus(error, 409),
           { error: error instanceof Error ? error.message : String(error) }); }
       }
+      if (p === '/api/agent/environment-changes' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await api.proposeEnvironmentChange(token, b)); }
+        catch (error) { return this.json(res, errorStatus(error, 400), { error: error instanceof Error ? error.message : String(error) }); }
+      }
       if (p === '/api/agent/escalate' && method === 'POST') {
         const b = await this.body(req);
         try {
@@ -8570,6 +9264,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             message: String(b.message ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
             ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
           }));
         } catch (error) {
@@ -8582,6 +9277,7 @@ export class Gateway {
           to: Array.isArray(b.to) ? b.to.map(String) : [],
           message: String(b.message ?? ''),
           ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+          ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
           ...(Array.isArray(b.agents) ? { agents: b.agents } : {}),
         }));
       }
@@ -8856,28 +9552,9 @@ export class Gateway {
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
-          if (/^https?:\/\//i.test(target)) return this.json(res, 200, { kind: 'open', url: target, external: true });
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
-          // A signed URL, so the viewer can play, show or download it with
-          // no header (and nothing is fetched here); the type it will be served
-          // as decides how the viewer presents it.
-          const saved = await savedReviewArtifact(store, taskId, target);
-          const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
-          const mediaType = untrustedContentHeaders(saved?.mediaType
-            ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
-          // A saved file comes from the artifact edge when there is one: the
-          // nearest Cloudflare location reads it from the bucket, instead of
-          // every byte crossing this server (wiki features/review-artifacts).
-          const edge = saved && artifactEdge();
-          const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
-          const signed = edge && saved && headers
-            ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
-              type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-              csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
-            : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-              ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
-          return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target,
+            /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
@@ -8926,13 +9603,15 @@ export class Gateway {
         try {
           access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
           const world = access?.world ?? await this.deps.worlds.open(handle);
-          const data = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
-          if (data.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
+          const read = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
+          if (read.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
           const id = newId('artifact');
           const name = String(b.name ?? path.basename(relPath)).slice(0, 240) || 'artifact';
           // The type is derived from the name, never taken from the request: a
           // caller-chosen `text/html` would be echoed back inline on this origin.
           const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+          // An MP4/MOV is kept with its index first (src/store/mp4-faststart.ts).
+          const data = savedMediaBytes(read, mediaType);
           const objectKey = `artifacts/${project.organizationId}/${project.id}/${taskId}/${id}`;
           const managedStorage = (await store.listStorageLocations(project.organizationId)).find((location) => location.kind === 'managed');
           if (managedStorage) (await store.reserveStorageUpload(`artifact:${id}`, project.organizationId, managedStorage.id,
@@ -9076,9 +9755,20 @@ export class Gateway {
           const openCode = boundId ? undefined : await storedOpenCodeSession(store, taskId, requestedRole);
           const openCodeData = await openCode?.read();
           if (openCode && openCodeData) {
-            data = openCodeData;
-            filename = `opencode-${openCode.id}.json`;
-            source = 'native';
+            // Masked as it streams: masking keeps every byte where it is, so the length is known.
+            const scrubber = await (await this.taskSecrets(taskId)).refresh();
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'content-disposition': `attachment; filename="opencode-${openCode.id}.json"`,
+              'content-length': String(openCodeData.bytes),
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'x-karmax-conversation-source': 'native',
+              'x-karmax-cell': this.deps.cellId ?? 'local',
+            });
+            try { await streamPipeline(NodeReadable.from(scrubber.maskStream(openCodeData.chunks)), res); }
+            catch { res.destroy(); }
+            return;
           } else if (boundId) {
             const exported = await readCodexConversationExport(objects, taskId, requestedRole, boundId, store);
             ({ data, filename, source, warnings } = exported);
@@ -9260,7 +9950,9 @@ export class Gateway {
         const view = await api.getTaskView(token, id).catch(liveViewUnavailable);
         const agents = view?.agents;
         const transcriptRoles = (view?.transcripts ?? []).map((transcript) => transcript.role);
-        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles])];
+        // Agents called in with @ (Agent 1…) keep sessions of their own: forkable too.
+        const participantRoles = (view?.participants ?? []).map((participant) => participant.key);
+        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles, ...participantRoles])];
         const out: Record<string, { id: string; home?: string; provider?: string; model?: string; effort?: AgentSpec['effort'];
           exportId?: string; downloadable?: boolean; generated?: boolean; filename?: string;
           downloadUrl?: string; requiredCodexVersion?: string; exportError?: string }> = {};
@@ -9281,10 +9973,16 @@ export class Gateway {
               effort = m.effort || undefined;
             } catch { /* ignore */ }
           }
-          const spec = agents?.[role];
+          const spec = agents?.[role] ?? view?.participants?.find((participant) => participant.key === role)?.spec;
+          // What a fork of it starts on (`forkedAgent`): the model and effort
+          // that ran the session, never another harness's.
+          const ranAs = (harness: string | undefined) => harness ? forkedAgent(
+            { provider: harness as Provider, ...(provider === harness ? { model, effort } : {}) },
+            spec) : undefined;
           const openCode = await storedOpenCodeSession(store, id, role);
           if (openCode) {
-            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+            const ran = ranAs('opencode');
+            out[role] = { id: openCode.id, provider: 'opencode', ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
             continue;
           }
@@ -9312,13 +10010,14 @@ export class Gateway {
                 downloadUrl: `/api/tasks/${encodeURIComponent(id)}/conversation.jsonl?role=${encodeURIComponent(role)}&exportId=${exportId}` };
             }
             if (!s && !exportId) continue;
+            const ran = ranAs(resolvedProvider);
             out[role] = {
               id: s ?? exportId!,
               ...exportMetadata,
               ...((stored.home ?? home) ? { home: stored.home ?? home } : {}),
               ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-              ...(spec?.model || model ? { model: spec?.model ?? model } : {}),
-              ...(spec?.effort || effort ? { effort: spec?.effort ?? effort } : {}),
+              ...(ran?.model ? { model: ran.model } : {}),
+              ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(exportId ? { ...(!metadataOnly ? { exportId } : {}), downloadable: true, ...(generated ? { generated: true } : {}) } : {}),
             };
           } catch (error) {
@@ -9355,12 +10054,12 @@ export class Gateway {
       }
       if (p === '/api/queue/prioritize' && method === 'POST') {
         const b = await this.body(req);
-        await api.reorderQueue(token, b.domain, b.taskId);
+        await api.reorderQueue(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/queue/move' && method === 'POST') {
         const b = await this.body(req);
-        await api.moveQueueItem(token, b.domain, b.taskId, b.beforeTaskId || undefined);
+        await api.moveQueueItem(token, typeof b.domain === 'string' && b.domain ? b.domain : undefined, b.taskId, b.beforeTaskId || undefined);
         return this.json(res, 200, { ok: true });
       }
       if (p === '/api/agent-queue' && method === 'GET') {
@@ -9434,7 +10133,7 @@ export class Gateway {
             if (method === 'PUT') {
               const b = await this.body(req);
               return this.json(res, 200, await api.saveWikiPageResolved(token, scope, id, {
-                path: String(b.path ?? ''), content: String(b.content ?? ''), kind: b.kind === 'memory' ? 'memory' : 'skill',
+                path: String(b.path ?? ''), content: String(b.content ?? ''), kind: storedEntryKind(b.kind),
                 create: b.create === true, prevPath: b.prevPath ? String(b.prevPath) : undefined,
                 ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
               }, selector));
@@ -9521,8 +10220,17 @@ export class Gateway {
             return this.json(res, 200, { redirectUri: origin ? new URL('/mcp-callback', origin).href : undefined,
               clientMetadataUrl: mcpClientMetadata()?.client_id });
           }
-          if (p === '/api/mcp' && method === 'GET') return this.json(res, 200, await Promise.all((await connections.list(projectId)).map(async (c) => ({ ...c,
-            connected: c.auth === 'none' || (c.auth === 'secrets' ? c.secretNames.length > 0 : !!(await connections.secret(c)).tokens?.access_token) }))));
+          if (p === '/api/mcp' && method === 'GET') {
+            // Whether the reader may edit, sign in or remove each server where it is managed (its own project's or
+            // the organization's settings): what those routes then do.
+            const may = this.routeFlags(req, authRecord);
+            return this.json(res, 200, await Promise.all((await connections.list(projectId)).map(async (c) => {
+              const owner = c.projectId ? `?projectId=${encodeURIComponent(c.projectId)}` : `?organizationId=${encodeURIComponent(organizationId)}`;
+              return { ...c,
+                connected: c.auth === 'none' || (c.auth === 'secrets' ? c.secretNames.length > 0 : !!(await connections.secret(c)).tokens?.access_token),
+                canManage: await may('POST', `/api/mcp${owner}`) && await may('DELETE', `/api/mcp/${c.id}${owner}`) };
+            })));
+          }
           if (p === '/api/mcp' && method === 'POST') {
             const saved = (await connections.save(await this.body(req), projectId));
             (await store.appendAudit({ principalId: actor, action: 'mcp.connection.saved', scopeKey: auditScope, detail: { id: saved.id, revision: saved.revision } }));
@@ -9668,7 +10376,10 @@ export class Gateway {
           capabilities: _legacyCapabilities,
           ...rest
         } = b;
-        (await store.upsertProfile({ provider: 'claude', ...rest, name: definition.label, id }));
+        // No console form shows the prompt template: left out, it keeps its value (null clears it).
+        const { promptTemplate, ...knobs } = rest;
+        const template = promptTemplate === undefined ? (await store.getProfile(id))?.promptTemplate : promptTemplate ?? undefined;
+        (await store.upsertProfile({ provider: 'claude', ...knobs, ...(template ? { promptTemplate: template } : {}), name: definition.label, id }));
         return this.json(res, 200, (await store.getProfile(id)) ?? null);
       }
       // Reset one scoped override back to the next inherited layer.
@@ -9863,15 +10574,15 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
-        /** A task's new card for an app: told to its parent and its project's authorized agent, if any. */
+        /** A task's new card for an app: told to its parent and its project's Authorizer, if any. */
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's authorized agent may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-              console.warn(`[autonomy] could not route connection request ${c.id} to the authorized agent:`, error instanceof Error ? error.message : error));
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Authorizer:`, error instanceof Error ? error.message : error));
         };
         try {
           if (p === '/api/connections/config') {
@@ -9904,7 +10615,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              // An authorized agent called in to decide it (avatar-decisions.ts), for its card.
+              // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
@@ -9965,7 +10676,7 @@ export class Gateway {
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
                 ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the authorized agent they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Authorizer they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
@@ -10042,8 +10753,8 @@ export class Gateway {
             }
             if (action === 'allow') {
               // A task's request answered with a person's own account: its owner
-              // decides, or the authorized agent they chose — never organization authority
-              // or the organization's authorized agent (wiki features/personal-items).
+              // decides, or the Authorizer they chose — never organization authority
+              // or the organization's Authorizer (wiki features/personal-items).
               if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/connections/:id/allow {account?, action?: task|always|deny}' });
               const mine = ownerId ? await this.offersOf(org, c, ownerId) : [];
               const accountId = typeof b.account === 'string' && b.account ? b.account : c.offers?.length === 1 ? c.offers[0] : mine[0];
@@ -10051,19 +10762,13 @@ export class Gateway {
               const account = (await service.get(org, accountId));
               if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
-              // Its owner decides, or their authorized agent — only what the request asks of them, as their sharing lets it,
+              // Its owner decides, or their Authorizer — only what the request asks of them, as their sharing lets it,
               // and only while they still show it to the asking task's person (src/platform/authz/rules/requests.ts).
               const answer0 = b.action ?? 'task';
               const decider = await this.authz.principalOf(authRecord, token);
               const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'connection', organizationId: org,
                 verb: answer0 === 'deny' ? 'deny' : 'approve', request: { id: c.id, taskId: c.taskId, offers: c.offers, label: c.label },
                 account: { id: account.id, ownerId: account.ownerId, label: account.label, sharing: accountSharing(account) } } as never);
-              await this.authz.shadow('connection.allow', decider, judged, async () => {
-                const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId!, org) : undefined;
-                const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
-                return decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
-                  && sharingShows(accountSharing(account), account.ownerId!, asker ?? undefined));
-              }, { requestId: c.id, accountId: account.id });
               if (!judged.allow) return this.json(res, 403, { error: await this.authz.refusal(decider, judged) });
               const answer = b.action ?? 'task';
               if (!['task', 'always', 'deny'].includes(answer)) return this.json(res, 400, { error: 'action must be task, always or deny' });
@@ -10115,7 +10820,7 @@ export class Gateway {
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
                   { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
-                    // An account whose answer policy lets the project's authorized agent decide its app's questions (wiki features/mcp-elicitation).
+                    // An account whose answer policy lets the project's Authorizer decide its app's questions (wiki features/mcp-elicitation).
                     ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
                   undefined, undefined, toolFailed)));
               }
@@ -10152,7 +10857,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's authorized agent among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomy).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -10225,9 +10930,13 @@ export class Gateway {
         // Authority over an item is its owner's (owner-authority.ts): the
         // organization's vault capability, or for a project's own item writing
         // that project's settings.
+        // The installation's operator outside this organization reads none of
+        // its credentials, a project's own included (OB-1, owner-authority.ts).
+        const outsider = async () => operatorOutside(store, authRecord?.principal, organizationId);
         const ownerPower = async (owner: string | undefined, power: OwnerPower) =>
           (await this.authz.check(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId })).ok
-          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok);
+          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok
+            && !(power === 'reveal' && await outsider()));
         const ownerRefusal = async (owner: string | undefined, power: OwnerPower, doing: string) => {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
@@ -10463,14 +11172,30 @@ export class Gateway {
           if (!item) return this.json(res, 404, { error: `no vault item ${viReveal[1]}` });
           // A person's item is revealed to its owner on their own page, to a task only through its owner's decision.
           if (item.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, item.ownerUserId, item.label, 'revealing') });
-          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
-          if (refused) return this.json(res, 403, { error: refused });
           const b = await this.body(req);
+          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
+          // Break-glass (OB-1): the operator outside this organization may read
+          // one item with a stated reason, recorded in the organization's own
+          // audit log before anything is revealed.
+          let breakGlass: string | undefined;
+          if (refused) {
+            if (!(await outsider())) return this.json(res, 403, { error: refused });
+            if (b.breakGlass == null)
+              return this.json(res, 403, { error: `${refused} You run this installation but are not a member of this organization. `
+                + 'To read it once (break-glass), send {"breakGlass": {"reason": "…"}}: the read and its reason are recorded in the organization’s audit log.' });
+            breakGlass = String(b.breakGlass?.reason ?? '').trim();
+            if (breakGlass.length < 10)
+              return this.json(res, 400, { error: 'A break-glass reveal needs a reason of at least 10 characters (why you must read this secret).' });
+          }
           const field = String(b.field ?? defaultField(item.type)) as any;
           if (!ITEM_FIELDS[item.type].includes(field))
             return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
           if (!item.fields.includes(field))
             return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
+          if (breakGlass)
+            (await this.deps.authorization!.audit(authRecord!.principal, 'vault.break-glass', `organization:${organizationId}`,
+              { itemId: item.id, label: item.label, field, reason: breakGlass, actor: principal,
+                ...(item.ownerProjectId ? { projectId: item.ownerProjectId } : {}) }));
           const value = (await vault.resolveField(item, field, { principal, mode: 'reveal', ...(callerTaskId ? { taskId: callerTaskId } : {}) }));
           res.setHeader('cache-control', 'private, no-store');
           return this.json(res, 200, { itemId: item.id, field, value });
@@ -10669,7 +11394,7 @@ export class Gateway {
           // Whether this reader may decide each pending one, as the resolve route
           // below would answer, so the console shows no button it then refuses (task #1093).
           // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
-          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
+          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId);
           const readerUser = authRecord?.humanSubject?.userId ?? (callerTaskId ? await store.taskPersonUserId(callerTaskId) : undefined);
           return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
             ({ ...(await this.credentialRequestView(request, organizationId, readerUser)), ...(await decision(request)) }))));
@@ -10703,7 +11428,7 @@ export class Gateway {
           // Decided already: that is the answer, before whether this caller could have.
           if (asking && asking.status !== 'pending')
             return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
-          // A person's item is decided by its owner (or the authorized agent they chose)
+          // A person's item is decided by its owner (or the Authorizer they chose)
           // alone, never by organization authority (wiki features/personal-items).
           // The asking task's parent may still decline, and anyone it asks may Ignore.
           // Who decides is the engine's (src/platform/authz/rules/requests.ts): the same rule the
@@ -10719,47 +11444,6 @@ export class Gateway {
             return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
           const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
             ...(chosenItemId ? { itemId: chosenItemId } : {}) } as never);
-          await this.authz.shadow('vault.request.resolve', asker, decision, async () => {
-            const legacyItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
-            const legacyOwner = legacyItem?.ownerUserId ?? asking?.ownerUserId;
-            const legacyDecides = legacyOwner && authRecord ? (await personalDecider(store, authRecord, legacyOwner, organizationId)) : undefined;
-            if (legacyOwner && !legacyDecides) {
-              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-              const told = action === 'dismiss' && !!authRecord?.humanSubject && callerTaskId !== asking?.taskId
-                && (asking?.audience ?? []).includes(`user:${authRecord.humanSubject.userId}`);
-              if (!parentDeclines && !told)
-                return false;
-            }
-            if (!legacyOwner) {
-              const unreadable = (await this.refusal(token, 'credential:read', requestedScope));
-              if (unreadable) return false;
-            }
-            const unwritable = legacyOwner ? undefined : (await this.refusal(token, 'credential:write', requestedScope));
-            if (unwritable) {
-              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-              // A project's maintainers decide what its tasks ask for: they may
-              // refuse anything, and approve what the project owns (below).
-              const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
-              const maintainsAsker = !!asking && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY,
-                { projectId: askerProject, organizationId })).ok;
-              // The vault's request is authority-based: anyone who holds it may decide,
-              // and the refusal names them (task #1093).
-              if (!parentDeclines && !maintainsAsker) {
-                return false;
-              }
-            }
-            // (In the old route Ignore returned before this: only approving needs the item's reveal authority.)
-            if (action !== 'deny' && action !== 'dismiss' && !legacyOwner) {
-              const itemId = asking?.itemId ?? chosenItemId;
-              const item = itemId ? (await vault.get(itemId)) : undefined;
-              if (item?.ownerUserId || !item) return false;
-              if (!(await ownerPower(item.ownerProjectId, 'reveal'))) return false;
-            }
-            if (action === 'dismiss' && callerTaskId === asking.taskId) return false;
-            return true;
-          }, { requestId: asking.id, verb, principal: asker.id });
           if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
           if (action === 'dismiss') {
             // Silencing an ask is for whoever it would notify, never the agent asking.
@@ -10777,24 +11461,9 @@ export class Gateway {
             }
           }
           try {
-            const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
-            await recordAvatarDecision(store, authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, b.reason).catch(() => false);
-            const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
-            const label = item?.label ?? resolved.domain ?? 'credential';
-            const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-            const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
-              ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action as "once" | "task" | "always")}`);
-            const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
-            const task = (await store.getTask(resolved.taskId));
-            if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
-              (await this.emitTaskEvent({
-                taskId: resolved.taskId,
-                type: 'credential.approval-resolved',
-                ts: Date.now(),
-                payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed },
-              }));
-            }
+            const { resolved, resume } = await this.applyCredentialDecision(vault, vres[1]!, action as 'once' | 'task' | 'always' | 'deny',
+              personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, organizationId,
+              { authRecord, reason: b.reason, ...(b.itemId ? { itemId: String(b.itemId) } : {}) });
             return this.json(res, 200, { ...(await this.credentialRequestView(resolved, organizationId)), resume });
           } catch (e) {
             return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -11084,10 +11753,12 @@ export class Gateway {
       // A phrase of dictation → its words (src/agent/transcription.ts): the
       // audio is the body, read into memory, sent on and dropped; never stored.
       if (p === '/api/speech/transcriptions') {
-        if (method !== 'POST') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
+        if (method !== 'POST' && method !== 'GET') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
         const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
         if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
         const transcription = await import('../agent/transcription.js');
+        // Would a phrase be transcribed now? {ready} or {ready: false, reason: setup | credit}; nothing spent.
+        if (method === 'GET') return this.json(res, 200, await transcription.transcriptionReadiness({ store, broker: this.deps.broker, configHomes: this.deps.configHomes }, organizationId));
         const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
         const speaker = actorPrincipal(callerIdentity.actor);
         if (!dictation.admit(speaker)) {
@@ -11121,6 +11792,7 @@ export class Gateway {
         const jobId = orgGeneration[2] ? decodeURIComponent(orgGeneration[2]) : undefined;
         const generation = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        const { GENERATION_REQUEST_MAX_BYTES } = await import('../domain/generation-limits.js');
         const deps = { store, broker: this.deps.broker, configHomes: this.deps.configHomes };
         const callerTaskId = authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         const callerTask = callerTaskId ? await store.getTask(callerTaskId) : undefined;
@@ -11128,7 +11800,9 @@ export class Gateway {
           ? { taskId: callerTask.id, projectId: callerTask.projectId } : undefined;
         try {
           if (!jobId && method === 'POST') {
-            const result = await generation.generate(deps, organizationId, generation.parseGenerationRequest(await this.body(req)), task);
+            // Reference images ride in the body as base64 (#1396), so it may be larger than other bodies.
+            const result = await generation.generate(deps, organizationId,
+              generation.parseGenerationRequest(await this.body(req, GENERATION_REQUEST_MAX_BYTES)), task);
             return this.json(res, result.jobId ? 202 : 200, result);
           }
           if (jobId && !orgGeneration[3] && method === 'GET')
@@ -11149,6 +11823,7 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
           if (error instanceof generation.GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `this request is larger than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024} MiB: send fewer or smaller reference images, or https URLs to them` });
           if (error instanceof generation.GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
         }
@@ -11297,9 +11972,13 @@ export class Gateway {
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
-        // Whether the reader may raise its limit or revoke it — what those routes need (payment:write there) — so the
-        // console shows the buttons only where they work. A person's card is theirs to manage from Profile → Personal.
-        const manages = await this.authz.can(token, 'payment:write', { ...(pid ? { projectId: pid } : {}), ...(cardOrg ? { organizationId: cardOrg } : {}) });
+        // Whether the reader may raise its limit or revoke it: those routes' own decisions (the gate, and the card
+        // being this organization's), so the console shows a button only where it works. A person's card is theirs
+        // to manage from Profile → Personal.
+        const may = this.routeFlags(req, authRecord!);
+        const orgQuery = cardOrg ? `?organizationId=${encodeURIComponent(cardOrg)}` : '';
+        const cardAction = async (card: import('../autonomy/payments.js').Card, method: string, action: string) =>
+          await this.cardInOrganization(card, cardOrg ?? 'org_personal') && may(method, `/api/cards/${encodeURIComponent(card.id)}${action}${orgQuery}`);
         return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
@@ -11309,7 +11988,7 @@ export class Gateway {
           // A person's card says only what a task may know of it.
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
           return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
-            canManage: manages && card.scope !== 'user' };
+            mayRaiseLimit: await cardAction(card, 'POST', '/fund'), mayRevoke: await cardAction(card, 'DELETE', '') };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {
@@ -11360,12 +12039,7 @@ export class Gateway {
           return this.json(res, 400, { error: 'no payment provider configured' });
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId ?? 'org_personal';
         const card = (await store.getCard(fundMatch[1]!));
-        const belongs = card?.scope === 'organization'
-          ? card.scopeId === cardOrg
-          : card?.scope === 'project'
-            ? Boolean(card.scopeId && (await store.getProject(card.scopeId))?.organizationId === cardOrg)
-            : card?.scope === 'global' && cardOrg === 'org_personal';
-        if (!belongs)
+        if (!card || !(await this.cardInOrganization(card, cardOrg)))
           return this.json(res, 404, { error: 'card not found in this organization' });
         const provider = this.deps.paymentRegistry?.forCard(card) ?? this.deps.payments;
         if (!provider) return this.json(res, 400, { error: 'payment provider not found' });
@@ -11381,12 +12055,7 @@ export class Gateway {
       if (cardMatch && method === 'DELETE') {
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId ?? 'org_personal';
         const card = (await store.getCard(cardMatch[1]!)) as import('../autonomy/payments.js').Card | undefined;
-        const belongs = card?.scope === 'organization'
-          ? card.scopeId === cardOrg
-          : card?.scope === 'project'
-            ? Boolean(card.scopeId && (await store.getProject(card.scopeId))?.organizationId === cardOrg)
-            : card?.scope === 'global' && cardOrg === 'org_personal';
-        if (!card || !belongs) return this.json(res, 404, { error: 'card not found in this organization' });
+        if (!card || !(await this.cardInOrganization(card, cardOrg))) return this.json(res, 404, { error: 'card not found in this organization' });
         const provider = this.deps.paymentRegistry?.forCard(card) ?? this.deps.payments;
         if (!provider) return this.json(res, 400, { error: 'payment provider not found' });
         await provider.revoke(card.id);
@@ -11615,9 +12284,14 @@ export class Gateway {
         }
       }
 
-      // ── a person's own vault items and the authorized agent deciding for them (wiki features/personal-items) ──
+      // ── a person's own vault items and the Authorizer deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
+      if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)
+        || /^\/api\/organizations\/[^/]+\/auto-approve$/.test(p))
+        return this.autoApproveRoute(req, res, method, p, url, callerIdentity, token);
+      const approvalBudget = p.match(/^\/api\/organizations\/([^/]+)\/approval-budgets(?:\/([^/]+)(\/top-up)?)?$/);
+      if (approvalBudget) return this.approvalBudgetRoute(req, res, method, url, token, approvalBudget);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
@@ -11841,8 +12515,17 @@ export class Gateway {
           .filter((login) => !login.loggedIn && isLoginProvider(login.provider) && login.account)
           .map((login) => ({ key: loginKey(login.provider, login.account), label: `${login.provider}:${login.account}`,
             provider: login.provider, kind: 'login' as const, account: login.account, signedOut: true }));
+        // Whether the reader may rename/edit and delete a login or an API key: what its route then does.
+        const may = this.routeFlags(req, authRecord);
+        const accountsPath = `/api/organizations/${encodeURIComponent(scopedOrganizationId)}/accounts`;
+        const canManage = async (c: { kind: string; key: string; provider: string; account?: string }) => {
+          const target = c.kind === 'login' && c.account ? `${accountsPath}/logins/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}`
+            : c.kind === 'key' && c.key.startsWith('key:handle:') && c.account
+              ? `${accountsPath}/keys/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}` : undefined;
+          return !!target && await may('PATCH', target) && await may('DELETE', target);
+        };
         return this.json(res, 200, {
-          credentials: [
+          credentials: await __asyncCollections.map([
             ...creds.map((c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
@@ -11850,7 +12533,7 @@ export class Gateway {
                 ...(signInExpiresAt ? { signInExpiresAt } : {}) };
             }),
             ...signedOut,
-          ],
+          ], async (c) => ({ ...c, canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
           ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
@@ -12016,26 +12699,55 @@ export class Gateway {
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/settings\/([^/]+)$/);
       if (organizationSettings) {
         const [_, organizationId, wf] = organizationSettings;
-        if (method === 'GET') return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
-        if (method === 'PUT') {
+        const scopeKey = `organization:${organizationId}`;
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings(scopeKey, wf!)));
+          return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
+        }
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(scopeKey, wf!)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the organization's execution policy (§11). Save it
           // first: a refused provider must not leave half the form saved.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveOrganizationComputer(store, organizationId!, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(`organization:${organizationId}`, wf!, values));
+            if (method === 'PUT') (await store.setSettings(scopeKey, wf!, values));
+            else (await store.patchSettings(scopeKey, wf!, values));
+          } catch (error) { return this.badRequest(res, error); }
           return this.json(res, 200, { ok: true });
         }
       }
       const gset = p.match(/^\/api\/settings\/global\/([^/]+)$/);
       if (gset) {
         const wf = gset[1]!;
-        if (method === 'GET') return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
-        if (method === 'PUT') {
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings('global', wf)));
+          return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
+        }
+        // These rows are each one card's own, saved whole and checked below:
+        // PATCH lays its fields over the stored row first.
+        const ownCard = ['timing', 'agent-queue', 'appearance'].includes(wf);
+        // PATCH changes only the fields it names (null: back to the default).
+        if (method === 'PATCH' && !ownCard) {
           const b = await this.body(req);
+          try {
+            (await store.patchSettings('global', wf, hostedSettingsValues(b.values ?? {}, this.deps.hosted === true)));
+          } catch (error) { return this.badRequest(res, error); }
+          return this.json(res, 200, { ok: true });
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const b = await this.body(req);
+          if (method === 'PATCH') b.values = Object.fromEntries(Object.entries({ ...(await store.getSettings('global', wf)), ...b.values })
+            .filter(([key, value]) => value !== null && key !== 'revision'));
+          // Appearance always merges; timing's revision is the server's own.
+          const refused = method === 'PUT' && !['appearance', 'timing'].includes(wf)
+            ? wholeRecordRefusal(req, (await store.getSettings('global', wf)), b.values ?? {}) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           if (wf === 'timing' && typeof b.values?.enabled !== 'boolean') return this.json(res, 400, { error: 'enabled must be a boolean' });
           if (wf === 'agent-queue' && (!Number.isFinite(Number(b.values?.capacity)) || Number(b.values.capacity) < 1)) {
             return this.json(res, 400, { error: 'Concurrent agent turns must be at least 1' });
@@ -12066,22 +12778,30 @@ export class Gateway {
         if (method === 'GET') {
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          res.setHeader('etag', recordEtag(await store.getSettings(projectId, wf)));
           return this.json(res, 200, (await projectSettingsFor(async (s, w) => (await store.getSettings(s, w)), project, wf)));
         }
-        if (method === 'PUT') {
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(projectId, wf)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the project's execution-policy override (§11); empty inherits the organization's.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveProjectComputer(store, project, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(projectId, wf, values));
+            if (method === 'PUT') (await store.setSettings(projectId, wf, values));
+            else (await store.patchSettings(projectId, wf, values));
+          } catch (error) { return this.badRequest(res, error); }
           // Mirror bound-project fields into ProjectConfig for back-compat.
           const m = manifest(wf);
-          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, values)));
+          const saved = method === 'PUT' ? values
+            : { ...(await store.getSettings(projectId, '__common__')), ...(await store.getSettings(projectId, wf)) };
+          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, saved)));
           return this.json(res, 200, { ok: true });
         }
       }
@@ -12186,41 +12906,23 @@ export class Gateway {
    * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
-    images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
+    images?: ImageRef[], files?: FileRef[]): Promise<StartedCeo | undefined> {
     const { api, store, tokens } = this.deps;
     const userId = caller.humanSubject?.userId;
-    const ceo = await ensureCeo({ api, store, tokens }, projectId, userId ? { createdBy: { kind: 'user', userId } } : {});
-    if (!ceo.params?.draft) {
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    const existing = await projectCeo(store, projectId);
+    if (existing && !existing.params?.draft) {
       // Telling a CEO what to do is acting with its authority: only someone who holds all of it may.
-      const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
+      const held = (existing.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
+      try { await api.followUpAsSender(token, existing.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
-      return (await store.getTask(ceo.id)) ?? ceo;
+      return (await store.getTask(existing.id)) ?? existing;
     }
-    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
-    if (!String(ceo.params?.prompt ?? '').trim()) {
-      // A draft from before the role was its prompt: it starts with its role.
-      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
-      try {
-        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
-          { keepArmed: false, allowAttenuation: true });
-      } finally { await tokens.revoke(writer); }
-    }
-    try {
-      const started = await api.queueTask(token, ceo.id);
-      await api.keepMessageFor(token, ceo.id, ask);
-      return (await store.getTask(ceo.id)) ?? started;
-    } catch (error) {
-      if (!(error instanceof AuthorizationGrantError)) throw error;
-      const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
-        authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
-        audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
-      await api.keepMessageFor(token, ceo.id, ask);
-      return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
-    }
+    return startCeo({ api, store, tokens }, token, projectId, { message: ask,
+      ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}),
+      reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
   }
 
   /** Agents' replies (a turn's output) in one organization from now on, so a
@@ -12251,8 +12953,9 @@ export class Gateway {
     };
   }
 
-  /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
-   * project. Best effort: the project stands without it, and boot makes it. */
+  /** The organization's CEO draft in its CEO project (src/platform/ceo.ts), for
+   * the person who made the organization. Best effort: the organization stands
+   * without it, and boot makes it. Other projects get theirs from the Task store. */
   private async giveCeo(projectId: string, userId?: string): Promise<void> {
     try { await ensureCeo({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens }, projectId,
       userId ? { createdBy: { kind: 'user', userId } } : {}); }
@@ -12267,11 +12970,12 @@ export class Gateway {
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async installDefaultTasks(project: import('../domain/types.js').Project): Promise<void> {
+  /** `causedBy`: the person whose action installs them (who made the project), their sponsor. */
+  async installDefaultTasks(project: import('../domain/types.js').Project, causedBy?: string): Promise<void> {
     // Repositories tavya hosts run no GitHub workflows to repair. Moved to
     // GitHub, the project gets it with its first failure (recordFailures).
     if (landsByPushOnTavya(project.config.repos)) return;
-    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal'); }
+    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal', causedBy ? { causedBy } : {}); }
     catch (error) { console.warn(`[karmax] could not install the repair task in ${project.id}:`, error instanceof Error ? error.message : error); }
   }
 
@@ -12362,10 +13066,9 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
-    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
-      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
-    const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${listed?.displayName ?? included.model} · included`,
+    const listed = included ? await openCodeKeyModel(includedAgentModel(included)).catch(() => undefined) : undefined;
+    const includedEntry = included ? [{ id: includedAgentModel(included),
+      displayName: `${await includedModelName(included)} · included`,
       ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
@@ -12484,7 +13187,10 @@ export class Gateway {
       // one the organization can't run gives way to the included model.
       const prof = (await this.defaultAgent(f.role, projectId, organizationId));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
-      const model = spec.model ?? prof?.model ?? defaultModel(provider);
+      // As a turn resolves it (applyAgentSpec): the Task default's model only on
+      // its own harness; another harness's own default (none: its login's).
+      const modelFor = (harness: string, own?: string) => own ?? (prof && prof.provider === harness ? prof.model : defaultModel(harness as Provider));
+      const model = modelFor(provider, spec.model);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
       const mcpConnections = spec.mcpConnections ?? prof?.mcpConnections;
       const agent = { ...(mcpConnections !== undefined ? { mcpConnections } : {}), provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(spec.resumeFrom ? { resumeFrom: spec.resumeFrom } : {}) };
@@ -12498,7 +13204,7 @@ export class Gateway {
             layers: confirmLayersOf(Object.keys(spec).length ? spec : (f.default as any)).map((l) => {
               if (l.kind !== 'agent') return { kind: l.kind };
               const lprov = l.provider ?? prof?.provider ?? defaultProvider().provider;
-              const lmodel = l.model ?? prof?.model ?? defaultModel(lprov);
+              const lmodel = modelFor(lprov, l.model);
               const leffort = l.effort ?? prof?.effort ?? defaultEffort(lprov);
               return { ...l, ...(l.mcpConnections === undefined && prof?.mcpConnections !== undefined ? { mcpConnections: prof.mcpConnections } : {}), provider: lprov, ...(lmodel ? { model: lmodel } : {}), ...(leffort ? { effort: leffort } : {}) };
             }),
@@ -12510,7 +13216,7 @@ export class Gateway {
                 ...spec,
                 kind: 'agent',
                 provider: spec.provider ?? prof?.provider ?? defaultProvider().provider,
-                model: spec.model ?? prof?.model ?? defaultModel(spec.provider ?? prof?.provider ?? defaultProvider().provider),
+                model: modelFor(spec.provider ?? prof?.provider ?? defaultProvider().provider, spec.model),
                 effort: spec.effort ?? prof?.effort ?? defaultEffort(spec.provider ?? prof?.provider ?? defaultProvider().provider),
                 agentDefault: agent,
               }
@@ -12576,6 +13282,12 @@ export class Gateway {
       ? ((await this.deps.providerConnections?.managedConnections().catch(() => [])) ?? []).map((value) => value.provider) : [];
   }
 
+  /** The included model's name for a page that names it; a page waits at
+   * most a second on the model catalog (it is read once, then kept). */
+  private includedModelName(): Promise<string | undefined> {
+    return offeredIncludedModelName(this.deps.store, this.deps.broker, { timeoutMs: 1_000 }).catch(() => undefined);
+  }
+
   /** Everything the public pages are rendered from, for this request; the
    * policy document only for the policy page `pathname` names. */
   private async publicPageContext(req?: http.IncomingMessage, pathname = ''): Promise<PublicPageContext> {
@@ -12583,7 +13295,9 @@ export class Gateway {
     const launch = (await this.deps.paidLaunchSettings?.publicLaunchInfo(siteName)) ?? publicLaunchInfo(process.env, undefined, siteName);
     const slug = policySlugOf(pathname);
     const document = slug ? ((await this.deps.paidLaunchSettings?.policyDocument(slug, siteName)) ?? policyDocument(slug, process.env, undefined, siteName)) : undefined;
+    const includedModel = await this.includedModelName();
     return { staticDir: this.deps.staticDir, siteName, launch, managedCompute: await this.managedComputeProviders(),
+      ...(includedModel ? { includedModel } : {}),
       policy: (wanted) => (wanted === document?.slug ? document : undefined),
       origin: req ? this.publicUrl(req) : process.env.KARMAX_PUBLIC_URL?.replace(/\/$/, '') ?? '' };
   }
@@ -12635,6 +13349,21 @@ export class Gateway {
     return page ?? undefined;
   }
 
+  /** The public pages with the day each last changed: the landing's and Pricing's from their words (page-dates.ts). */
+  private async datedPublicEntries(context: PublicPageContext) {
+    // Fingerprinted without the origin, so the address a request came by never counts as a change.
+    const days = await contentDays(this.deps.store, composedPages({ ...context, origin: '' })
+      .map((composed) => ({ path: composed.path, content: composed.body })));
+    return publicEntries(context).map((entry) => (days[entry.path] ? { ...entry, lastmod: days[entry.path] } : entry));
+  }
+
+  /** `/index.md` or `/pricing.md`: the landing's or Pricing's Markdown, for agents. */
+  private async composedSource(req: http.IncomingMessage | undefined, pathname: string) {
+    const context = await this.publicPageContext(req).catch(() => undefined);
+    const composed = context && composedPages(context).find((candidate) => candidate.source === pathname);
+    return composed && { page: composed.path, body: composed.body };
+  }
+
   /** A known crawler fetched `path` of the public site. */
   private countCrawl(req: http.IncomingMessage | undefined, path: string) {
     if (req?.method !== 'GET') return;
@@ -12650,7 +13379,7 @@ export class Gateway {
     if (p === '/robots.txt' || p === '/sitemap.xml') {
       const origin = req ? this.publicUrl(req) : '';
       if (p === '/sitemap.xml' && !indexable) return void res.writeHead(404).end('not found');
-      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, publicEntries((await this.publicPageContext(req))));
+      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, await this.datedPublicEntries(await this.publicPageContext(req)));
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME[path.extname(p)]!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12663,7 +13392,7 @@ export class Gateway {
     }
     if (p === '/llms-full.txt') {
       const origin = req ? this.publicUrl(req) : '';
-      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin);
+      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin, await this.includedModelName());
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.txt']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12676,7 +13405,9 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p, origin) : undefined;
+    const source = !p.endsWith('.md') ? undefined
+      : p === '/index.md' || p === '/pricing.md' ? await this.composedSource(req, p)
+      : markdownSource(this.deps.staticDir, p, { origin, includedModel: await this.includedModelName(), siteName: await this.siteName });
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),
@@ -12833,7 +13564,7 @@ export class Gateway {
    * mean reading the whole object for each seek. */
   private async serveSavedArtifact(req: http.IncomingMessage, res: http.ServerResponse,
     artifact: { objectKey: string; sha256: string; bytes: number; mediaType: string; name: string },
-    options: { download?: boolean; cache?: string } = {}) {
+    options: { download?: boolean; cache?: string; publicLink?: boolean } = {}) {
     const objects = this.deps.objects;
     if (!objects) return this.json(res, 503, { error: 'artifact storage is unavailable' });
     const integrity = new Error('artifact integrity check failed');
@@ -12853,7 +13584,7 @@ export class Gateway {
       return stream.body;
     } };
     try {
-      await sendArtifact(req, res, source, { ...artifactHeaders(artifact.mediaType, artifact.name, options.download),
+      await sendArtifact(req, res, source, { ...(options.publicLink ? publicLinkHeaders : artifactHeaders)(artifact.mediaType, artifact.name, options.download),
         'cache-control': options.cache ?? 'private, no-store' });
     } catch (error) {
       if (res.headersSent) return void res.destroy();
@@ -12866,7 +13597,8 @@ export class Gateway {
    * stay server-side. Request credentials are deliberately not forwarded: the
    * repository application receives only a small HTTP header allowlist. */
   private async servePreview(req: http.IncomingMessage, res: http.ServerResponse, taskId: string,
-    port: number, requestPath: string, proxyBase: string) {
+    port: number, requestPath: string, proxyBase: string, extraHeaders: Record<string, string> = {},
+    sharedLease?: import('../domain/types.js').PreviewLease) {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) return this.json(res, 404, { error: 'no world for this task' });
@@ -12879,8 +13611,18 @@ export class Gateway {
     let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
     try {
       const body = method === 'GET' || method === 'HEAD' ? undefined : await this.rawBody(req, MAX_PREVIEW_REQUEST_BYTES);
-      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-      const world = access?.world ?? await this.deps.worlds.open(handle);
+      let world: World;
+      if (!sharedLease) {
+        access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
+        world = access?.world ?? await this.deps.worlds.open(handle);
+      } else {
+        // A preview link's visitor never starts, wakes or keeps a computer
+        // running: it only rides on the lease the running server holds.
+        try {
+          access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, { wake: false, borrowOnly: true }) : undefined;
+          world = access?.world ?? await this.deps.worlds.open(handle, { wake: false });
+        } catch { return this.sharedPreviewGone(req, res, sharedLease); }
+      }
       if (!world.fetchPort) throw new Error('this world provider does not expose remote previews');
       const forwarded: Record<string, string> = {};
       for (const name of PREVIEW_REQUEST_HEADERS) {
@@ -12901,6 +13643,7 @@ export class Gateway {
       headers['x-content-type-options'] = 'nosniff';
       if (!configuredPreviewOrigin() || !this.requestIsPreviewOrigin(req))
         headers['content-security-policy'] = 'sandbox allow-scripts allow-forms allow-downloads';
+      Object.assign(headers, extraHeaders);
       res.writeHead(response.status, headers);
       res.end(method === 'HEAD' ? undefined : response.body);
     } catch (error) {
@@ -12908,6 +13651,129 @@ export class Gateway {
       this.json(res, tooLarge ? 413 : 502,
         { error: tooLarge ? error.message : `preview unavailable: ${String((error as Error)?.message ?? error)}` });
     } finally { await access?.release(); }
+  }
+
+  /** Requests each preview link may make (wiki features/share-review-info). */
+  private previewLinkRate = new LinkRateLimiter();
+  /** A shared lease's last check, for {@link SHARED_LEASE_CHECK_MS}: a page loads hundreds of modules at once. */
+  private sharedLeaseChecks = new Map<string, { ok: boolean; until: number }>();
+
+  /** A preview link's app as it is now: the action's page and, if its server
+   * runs in the task's current world, that world and the server. */
+  private async sharedPreviewNow(share: ReviewShare) {
+    const store = this.deps.store;
+    const task = await store.getTask(share.taskId);
+    const target = previewTarget(previewAction(task?.lastView, share.label ?? ''));
+    const handle = task && target ? worldHandleForView(task.lastView, task.id, await store.effectiveProjectConfig(task.projectId)) : undefined;
+    if (!task || !target || !handle) return undefined;
+    const current = await store.currentWorld(handle.id);
+    if (!current) return undefined;
+    const generation = current.generation ?? 1;
+    const execution = runningPreview(await store.listExecutions(task.id), share.label!, generation);
+    return execution ? { task, target, handle, generation, execution } : undefined;
+  }
+
+  /** Whether a preview link's lease may answer now: the link is live and its
+   * action's server runs on that very port of that world. Nothing else, even
+   * another process listening there after the server stopped. */
+  private async sharedLeaseAllowed(lease: import('../domain/types.js').PreviewLease, now = Date.now()): Promise<boolean> {
+    const cached = this.sharedLeaseChecks.get(lease.id);
+    if (cached && cached.until > now) return cached.ok;
+    const share = await publicReviewShare(this.deps.store, leaseShareId(lease) ?? '', now);
+    const running = share?.kind === 'preview' ? await this.sharedPreviewNow(share) : undefined;
+    const ok = !!running && running.target.port === lease.port && running.handle.id === lease.worldId && running.generation === lease.generation;
+    if (this.sharedLeaseChecks.size > 5_000) this.sharedLeaseChecks.clear();
+    this.sharedLeaseChecks.set(lease.id, { ok, until: now + SHARED_LEASE_CHECK_MS });
+    return ok;
+  }
+
+  /** End a preview link's leases (the link was revoked). */
+  private async endSharedLeases(taskId: string, shareId: string): Promise<void> {
+    for (const lease of await this.deps.store.listPreviewLeases(taskId)) {
+      if (lease.revokedAt || lease.createdBy !== `${SHARED_LEASE_CREATOR}${shareId}`) continue;
+      await this.deps.store.revokePreviewLease(lease.id);
+      this.sharedLeaseChecks.delete(lease.id);
+    }
+  }
+
+  /** The lease a preview link frames its app through, made when first needed:
+   * no token (its unguessable host is the credential), no cookie, and no hold
+   * on the world, so a viewer never keeps a computer awake. */
+  private async sharedPreviewLease(share: ReviewShare, running: NonNullable<Awaited<ReturnType<Gateway['sharedPreviewNow']>>>,
+    now = Date.now()): Promise<import('../domain/types.js').PreviewLease> {
+    const store = this.deps.store;
+    const creator = `${SHARED_LEASE_CREATOR}${share.id}`;
+    for (const lease of await store.listPreviewLeases(share.taskId)) {
+      if (lease.createdBy !== creator || lease.revokedAt) continue;
+      if (lease.expiresAt > now && lease.worldId === running.handle.id && lease.generation === running.generation
+        && lease.port === running.target.port) return lease;
+      await store.revokePreviewLease(lease.id);
+    }
+    return store.createPreviewLease({ id: newId('preview'), organizationId: share.organizationId, projectId: share.projectId,
+      taskId: share.taskId, worldId: running.handle.id, generation: running.generation, port: running.target.port, public: true,
+      provider: running.handle.kind, createdBy: creator, createdAt: now, expiresAt: share.expiresAt! });
+  }
+
+  /** A request to a preview link's app (its lease's own host): the app as it
+   * is, the whole page, with nothing of tavya's around it. */
+  private async serveSharedLease(req: http.IncomingMessage, res: http.ServerResponse, lease: import('../domain/types.js').PreviewLease,
+    appPath: string, redirectToRoot: boolean) {
+    const framing = { 'content-security-policy': SHARED_APP_FRAMING, 'x-robots-tag': 'noindex, nofollow' };
+    if (lease.revokedAt || lease.expiresAt <= Date.now() || !(await this.sharedLeaseAllowed(lease)))
+      return this.sharedPreviewGone(req, res, lease);
+    if (blockedPreviewPath(appPath)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...framing });
+      return void res.end('Not available on a shared preview.');
+    }
+    const wait = this.previewLinkRate.take(leaseShareId(lease)!);
+    if (wait) {
+      res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8', 'retry-after': String(wait), 'cache-control': 'no-store', ...framing });
+      return void res.end('Too many requests. Try again in a moment.');
+    }
+    if (redirectToRoot) {
+      res.writeHead(303, { location: appPath, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      return void res.end();
+    }
+    return this.servePreview(req, res, lease.taskId, lease.port, appPath, '', framing, lease);
+  }
+
+  /** A preview link's lease whose app isn't there now: "not running" with a
+   * way back to the link (which finds the app wherever it runs next), or
+   * "unavailable" once the link itself no longer works. */
+  private async sharedPreviewGone(req: http.IncomingMessage, res: http.ServerResponse, lease: import('../domain/types.js').PreviewLease) {
+    const share = await publicReviewShare(this.deps.store, leaseShareId(lease) ?? '');
+    const origin = previewShareOrigin();
+    return this.sharedPreviewPage(req, res, 404, share?.kind === 'preview' && origin
+      ? { state: 'stopped', retryUrl: `${origin}/p/${share.id}` } : { state: 'unavailable' });
+  }
+
+  /** {@link sharedPreviewHtml} to a browser; API clients (an app's own fetches) get JSON. */
+  private sharedPreviewPage(req: http.IncomingMessage, res: http.ServerResponse, status: number, page: SharedPreviewState) {
+    const html = req.method === 'HEAD' || String(req.headers.accept ?? '').includes('text/html');
+    if (!html) return this.json(res, status, { error: page.state === 'stopped' ? 'preview stopped' : 'preview link unavailable' });
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+      'x-robots-tag': 'noindex, nofollow', 'x-content-type-options': 'nosniff', 'content-security-policy': SHARED_PREVIEW_PAGE_CSP });
+    res.end(req.method === 'HEAD' ? undefined : sharedPreviewHtml(page));
+  }
+
+  /** The share host (share.<preview base>): a preview link, `/p/<id>`. While
+   * its app runs, the link sends the visitor to it, on the link's own lease
+   * host; otherwise it says why there is nothing to see. */
+  private async serveSharePage(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+    const id = url.pathname.match(/^\/p\/([A-Za-z0-9_-]{43})\/?$/)?.[1];
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }); return void res.end(); }
+    const share = id ? await publicReviewShare(this.deps.store, id) : undefined;
+    const running = share?.kind === 'preview' ? await this.sharedPreviewNow(share) : undefined;
+    if (share && running) {
+      const lease = await this.sharedPreviewLease(share, running);
+      // Just seen running: the lease host must not answer from an older "stopped".
+      this.sharedLeaseChecks.delete(lease.id);
+      res.writeHead(302, { location: previewLeaseUrl(lease, running.target.path), 'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow' });
+      return void res.end();
+    }
+    return this.sharedPreviewPage(req, res, share?.kind === 'preview' ? 200 : 404,
+      share?.kind === 'preview' ? { state: 'stopped', retryUrl: url.pathname } : { state: 'unavailable' });
   }
 
   /** The lease a preview request is for, and the application path it asks
@@ -12931,17 +13797,19 @@ export class Gateway {
   private async serveLeasedPreview(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
     const target = await this.previewTarget(req, url);
     const lease = target?.lease;
-    if (!target || !lease || lease.revokedAt || lease.expiresAt <= Date.now()) return this.previewStopped(req, res, 404, 'preview not found or expired');
     // With a preview origin configured, a lease is served on its own host only.
-    if (!target.ownHost && configuredPreviewOrigin()) return this.previewStopped(req, res, 404, 'preview not found or expired');
-    const current = (await this.deps.store.currentWorld(lease.worldId));
-    if (!current || (current.generation ?? 1) !== lease.generation) return this.previewStopped(req, res, 410, 'preview world generation is no longer current');
+    if (target && lease && !target.ownHost && configuredPreviewOrigin()) return this.previewStopped(req, res, 404, 'preview not found or expired');
     const query = new URLSearchParams(url.searchParams);
     query.delete('token');
-    const appPath = `${target.appPath}${query.size ? `?${query}` : ''}`;
+    const appPath = `${target?.appPath ?? '/'}${query.size ? `?${query}` : ''}`;
     const navigation = req.method === 'GET' || req.method === 'HEAD';
     // On its own host, a link that still names the lease in its path lands at the root.
-    const moved = target.ownHost && target.prefixed;
+    const moved = !!target?.ownHost && !!target.prefixed;
+    // A preview link's lease, even an ended one, answers as the link would (wiki features/share-review-info).
+    if (lease && leaseShareId(lease)) return this.serveSharedLease(req, res, lease, appPath, navigation && moved);
+    if (!target || !lease || lease.revokedAt || lease.expiresAt <= Date.now()) return this.previewStopped(req, res, 404, 'preview not found or expired');
+    const current = (await this.deps.store.currentWorld(lease.worldId));
+    if (!current || (current.generation ?? 1) !== lease.generation) return this.previewStopped(req, res, 410, 'preview world generation is no longer current');
     if (lease.tokenHash) {
       const queryToken = url.searchParams.get('token') ?? '';
       const cookieToken = previewCookieValue(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined, lease.id);
@@ -12983,6 +13851,7 @@ export class Gateway {
     /** The connect-time decision, made again while the socket stays open. */
     let stillAllowed: () => Promise<boolean>;
     let previewProjectId: string | undefined;
+    let sharedLink: string | undefined;
     // On a preview origin every path belongs to the host's lease's application.
     const onPreviewOrigin = Boolean(configuredPreviewOrigin() && this.requestIsPreviewOrigin(req));
     const taskMatch = onPreviewOrigin ? null : url.pathname.match(/^\/api\/tasks\/([^/]+)\/preview\/(\d+)(\/.*)?$/);
@@ -13009,6 +13878,7 @@ export class Gateway {
         const current = await this.deps.store.previewLease(lease!.id);
         if (!current || current.revokedAt || current.expiresAt <= Date.now()) return false;
         if (((await this.deps.store.currentWorld(current.worldId))?.generation ?? 1) !== current.generation) return false;
+        if (leaseShareId(current)) return this.sharedLeaseAllowed(current);
         if (current.tokenHash) return true;
         const session = await this.auth(req, current.projectId, current.organizationId);
         return !!session && await this.sessionMay(session, 'task:read', current.projectId, current.taskId);
@@ -13018,7 +13888,13 @@ export class Gateway {
       if (!preview!.ownHost && configuredPreviewOrigin()) { browser.close(4404, 'preview expired'); return; }
       const current = (await this.deps.store.currentWorld(lease.worldId));
       if (!current || (current.generation ?? 1) !== lease.generation) { browser.close(4410, 'world changed'); return; }
-      if (lease.tokenHash) {
+      sharedLink = leaseShareId(lease);
+      if (sharedLink) {
+        // A preview link: no credential but the host; the same checks as its pages.
+        if (!(await this.sharedLeaseAllowed(lease))) { browser.close(4404, 'preview stopped'); return; }
+        if (blockedPreviewPath(preview!.appPath)) { browser.close(4403, 'not available on shared previews'); return; }
+        if (this.previewLinkRate.take(leaseShareId(lease)!)) { browser.close(4429, 'too many requests'); return; }
+      } else if (lease.tokenHash) {
         const queryToken = url.searchParams.get('token') ?? '';
         const cookieToken = previewCookieValue(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined, lease.id);
         if (!previewTokenMatches(lease.tokenHash, queryToken || cookieToken)) {
@@ -13038,10 +13914,19 @@ export class Gateway {
     const task = (await this.deps.store.getTask(taskId));
     const handle = worldHandleForView(task?.lastView, taskId, task ? (await this.deps.store.effectiveProjectConfig(task.projectId)) : undefined);
     if (!handle) { browser.close(4404, 'world unavailable'); return; }
-    const access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
-    lifetime.add(() => access?.release());
-    if (lifetime.closed) return;
-    const world = access?.world ?? await this.deps.worlds.open(handle);
+    // A preview link's visitor rides only on the running server's lease, as its pages do.
+    const shared = Boolean(sharedLink);
+    let access: Awaited<ReturnType<NonNullable<GatewayDeps['worldAccess']>['open']>> | undefined;
+    let world: World;
+    try {
+      access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle, shared ? { wake: false, borrowOnly: true } : {}) : undefined;
+      lifetime.add(() => access?.release());
+      if (lifetime.closed) return;
+      world = access?.world ?? await this.deps.worlds.open(handle, ...(shared ? [{ wake: false }] : []));
+    } catch (error) {
+      if (!shared) throw error;
+      lifetime.close(); browser.close(4404, 'preview stopped'); return;
+    }
     if (!world.previewSocketTarget) { lifetime.close(); browser.close(4400, 'provider has no WebSocket previews'); return; }
     let target: Awaited<ReturnType<NonNullable<typeof world.previewSocketTarget>>>;
     try { target = await world.previewSocketTarget(port, requestPath); }
@@ -13347,6 +14232,13 @@ export class Gateway {
   }
 
   /** On a preview origin: the current one or one previews moved away from. */
+  /** The preview links' page host (share.<preview base>), not a lease's. */
+  private requestIsShareHost(req: http.IncomingMessage): boolean {
+    const origin = previewShareOrigin();
+    if (!origin) return false;
+    try { return new URL(`http://${String(req.headers.host ?? '').trim()}`).hostname === new URL(origin).hostname; } catch { return false; }
+  }
+
   private requestIsPreviewOrigin(req: http.IncomingMessage): boolean {
     try {
       const requested = new URL(`http://${String(req.headers.host ?? '').trim()}`);
@@ -13386,14 +14278,14 @@ export class Gateway {
   /**
    * Approve or deny a waiting spend as `caller`. An organization's or a
    * project's card is decided with `payment:write` there; a person's only by
-   * its owner — their own session or app grant — or the authorized agent they chose
+   * its owner — their own session or app grant — or the Authorizer they chose
    * for it, never organization authority (wiki features/personal-items §
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
-      /** An authorized agent's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
+      /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
@@ -13416,37 +14308,32 @@ export class Gateway {
     const decider = await this.authz.principalOf(caller, token);
     const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
       organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    await this.authz.shadow('spend.decide', decider, judged, async () => {
-      if (owner) {
-        const legacyDecider = await personalDecider(store, caller, owner, request.organizationId);
-        const decides = legacyDecider === 'owner' || (legacyDecider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
-        const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
-          && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
-        if (!decides && !declines) return false;
-      } else {
-        const permission = (await this.authz.check(token, 'payment:write',
-          { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
-        if (!permission.ok) return false;
-      }
-      return true;
-    }, { requestId: request.id, verb: decision });
     if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
     if (owner) principal = decidingPrincipal(caller);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
     let result;
     try {
       // Either answers a request already decided with its outcome, changing nothing.
+      // An approval draws on the approver's approval budget (wiki features/approval-budgets):
+      // an Authorizer's fork draws on the Authorizer's.
       result = decision === 'deny' ? await budget.deny(request.id, principal)
-        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true });
+        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller) });
     } catch (error) {
       if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
       throw error;
+    }
+    // Past what is left of it: refused for this approver, still waiting, and asked of whoever can top them up.
+    if (result.approvalShort && card) {
+      const routed = await this.deps.api!.routeApprovalShortfall(request, card, result.approvalShort);
+      await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
+      return { status: 409, body: { error: `${routed.text}. It still waits${routed.audience.length ? ' and was passed on to whoever can top that budget up' : ''}.`,
+        status: result.status, requestId: request.id, approvalShort: result.approvalShort } };
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
     await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
-      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request.`;
+      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request: it is reserved for 30 minutes from this approval.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);
@@ -13459,16 +14346,107 @@ export class Gateway {
   }
 
   /**
+   * "Approve all I hold" (wiki features/task-authorizer):
+   * - `GET /api/user/auto-approve`: per organization of yours, whether you
+   *   turned it on and whether the organization allows it;
+   * - `PUT /api/user/auto-approve {organizationId, enabled}`: only you, from
+   *   your own session or the CLI — never an agent acting for you, never an
+   *   administrator; refused while the organization disallows it;
+   * - `GET /api/user/auto-approvals?organizationId=`: what it approved for you,
+   *   newest first, each with Revoke;
+   * - `POST /api/auto-approvals/:requestId/revoke`: you, or whoever may edit the task;
+   * - `GET|PUT /api/organizations/:id/auto-approve {allowed}`: the organization's
+   *   switch (organization:edit, checked by the gateway); off stops every
+   *   automatic approval there at once.
+   */
+  private async autoApproveRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string, url: URL,
+    identity: CallerIdentity, token: string) {
+    const store = this.deps.store;
+    const orgSetting = p.match(/^\/api\/organizations\/([^/]+)\/auto-approve$/);
+    if (orgSetting) {
+      const organizationId = orgSetting[1]!;
+      if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+      if (method === 'PUT') {
+        const body = await this.body(req);
+        if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
+        await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
+      } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
+      return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
+        canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
+    }
+    const revoke = p.match(/^\/api\/auto-approvals\/([^/]+)\/revoke$/);
+    if (revoke) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+      try { return this.json(res, 200, await this.deps.api.revokeAutoApproval(token, revoke[1]!)); }
+      catch (error) {
+        return this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : error instanceof ConflictError ? 409 : 400,
+          { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person is required' }); }
+    if (p === '/api/user/auto-approvals') {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
+      const organizationId = url.searchParams.get('organizationId') ?? '';
+      if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+      const records = await listAutoApprovals(store, userId, organizationId);
+      return this.json(res, 200, await Promise.all(records.map(async (record) => {
+        const task = await store.getTask(record.taskId);
+        return { ...record, task: task ? { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId } : undefined };
+      })));
+    }
+    if (method === 'GET') {
+      const organizations = [];
+      for (const organizationId of (await store.personReachAsync(userId)).memberOf)
+        organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
+          enabled: await personAutoApproves(store, userId, organizationId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
+      return this.json(res, 200, { organizations });
+    }
+    if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
+    // Only the person, signed in themselves: never an agent acting for them, never someone for them.
+    if (identity.actor.kind !== 'interactive-human')
+      return this.json(res, 403, { error: 'Only you can turn this on or off, from your own session or the CLI; an agent acting for you cannot.' });
+    const body = await this.body(req);
+    if (typeof body.organizationId !== 'string' || typeof body.enabled !== 'boolean')
+      return this.json(res, 400, { error: 'organizationId and enabled (true or false) required' });
+    if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+    if (body.enabled && !(await organizationAllowsAutoApprove(store, body.organizationId)))
+      return this.json(res, 409, { error: 'This organization turned off automatic approvals.' });
+    await setPersonAutoApprove(store, userId, body.organizationId, body.enabled);
+    return this.json(res, 200, { organizationId: body.organizationId, enabled: body.enabled,
+      allowed: await organizationAllowsAutoApprove(store, body.organizationId) });
+  }
+
+  /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
-   * authorized agent decide, to the authorized agent they chose (called for them). Called by the
+   * Authorizer decide, to the Authorizer they chose (called for them). Called by the
    * asking task's own agent turn once; again, it changes nothing.
    */
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
-    if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    if (!card || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    // An organization's or project's card: to the task's Authorizers who may approve it
+    // (wiki features/task-authorizer), once; none can, it waits on the task's card as before.
+    if (card.scope !== 'user') {
+      const key = `spend-routed:${request.id}`;
+      if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
+      await store.kvSet(key, String(Date.now()));
+      const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
+      // approved at once as its person; refused, it is announced and waits for them.
+      if (routed?.auto) {
+        const approved = await this.autoApproveSpend(request, card, routed.auto);
+        if (approved) return { status: 200, body: { routed: true, approvedAutomatically: true, result: approved } };
+        const audience = await this.deps.api!.announceSpend(request, card, routed.authorizerRoute, [`user:${routed.auto}`]);
+        return { status: 200, body: { routed: true, audience, authorizerRoute: routed.authorizerRoute } };
+      }
+      return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
+    }
+    if (!card.scopeId) return { status: 200, body: { routed: false } };
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
     // Its owner gone (or the card no longer shared): nobody can approve it.
@@ -13478,7 +14456,75 @@ export class Gateway {
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
   }
 
-  /** Ask a person's card's owner (their inbox; their authorized agent when the card says so), once per request. */
+  /**
+   * Approval budgets (wiki features/approval-budgets):
+   * - `GET /api/organizations/:id/approval-budgets?principals=user:a,avatar:b`: each one's pill (left,
+   *   original, tone, topped up when and by whom; `unlimited` shows none);
+   * - `GET …/approval-budgets/:principal`: its pill and audit trail (it, or payment:read);
+   * - `POST …/approval-budgets/:principal/top-up {amount}`: payment authority over it; from the giver's own pool when limited;
+   * - `DELETE …/approval-budgets/:principal`: a person's budget removed (unlimited again).
+   */
+  private async approvalBudgetRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL, token: string, match: RegExpMatchArray) {
+    const api = this.deps.api!;
+    const organizationId = decodeURIComponent(match[1]!);
+    const principal = match[2] ? decodeURIComponent(match[2]) : undefined;
+    const failed = (error: unknown) => this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : 400,
+      { error: error instanceof Error ? error.message : String(error) });
+    try {
+      if (!principal) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
+        const principals = (url.searchParams.get('principals') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+        return this.json(res, 200, await api.approvalBudgets(token, organizationId, principals));
+      }
+      if (match[3]) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+        const body = await this.body(req);
+        const view = await api.topUpApprovalBudget(token, organizationId, principal, body.amount);
+        return this.json(res, 200, view);
+      }
+      if (method === 'GET') return this.json(res, 200, await api.approvalBudgetTrail(token, organizationId, principal));
+      if (method === 'DELETE') return this.json(res, 200, await api.removeApprovalBudget(token, organizationId, principal));
+      return this.json(res, 405, { error: 'GET or DELETE' });
+    } catch (error) { return failed(error); }
+  }
+
+  /**
+   * A spend approved under `userId`'s "Approve all I hold" (wiki
+   * features/approval-budgets § Approve all I hold): re-checked now, then
+   * approved as they would, drawing on the approval budget someone set them —
+   * never past it, Owners included. Recorded as theirs, listed with Revoke, and
+   * the task is told. Undefined when it did not approve.
+   */
+  private async autoApproveSpend(request: any, card: import('../autonomy/payments.js').Card, userId: string) {
+    const api = this.deps.api!;
+    const store = this.deps.store;
+    const task = await store.getTask(request.taskId);
+    if (!task || !this.deps.paymentRegistry && !this.deps.payments) return undefined;
+    if (!(await api.autoApprovalStillApplies(task, userId, request.organizationId))) return undefined;
+    const token = await api.autoApproverToken(userId, task, request.organizationId);
+    if (!token) return undefined;
+    try {
+      const caller = await this.deps.tokens.verify(token);
+      const judged = caller && await this.authz.authorize(await this.authz.principalOf(caller, token), { kind: 'decide-request', type: 'spend',
+        verb: 'approve', organizationId: request.organizationId, request, card } as never);
+      if (!judged?.allow) return undefined;
+    } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const result = await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!)
+      .approve(request.id, `user:${userId}`, false, { automatic: true }).catch(() => undefined);
+    if (result?.status !== 'granted') return undefined;
+    const at = Date.now();
+    const route = { ...JSON.parse(await store.kvGet(`spend-authorizer-route:${request.id}`) ?? 'null'), auto: { userId, at } };
+    await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
+    const amount = `${(request.amount / 100).toFixed(2)} ${String(request.currency).toUpperCase()}`;
+    await api.noteAutoApproval({ kind: 'spend', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId: request.organizationId,
+      userId, at, what: `pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”` });
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: at,
+      payload: { requestId: request.id, status: result.status, by: `user:${userId}`, automatic: true } });
+    return result;
+  }
+
+  /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */
   private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
     const key = `spend-routed:${request.id}`;
     if (await this.deps.store.kvGet(key)) return undefined;
@@ -13496,7 +14542,7 @@ export class Gateway {
    *   another person to let it use their relay (its own agent, or whoever may
    *   edit it);
    * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
-   *   relay's owner, or the authorized agent they chose, decides (reason: its one sentence).
+   *   relay's owner, or the Authorizer they chose, decides (reason: its one sentence).
    */
   private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
     identity: CallerIdentity, token: string, authRecord: ScopedToken) {
@@ -13537,8 +14583,8 @@ export class Gateway {
         return this.json(res, 403, { error: 'only the task’s own agent, or someone who may edit it, asks for a relay for it' });
       const body = await this.body(req);
       try {
-        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' ? body.owner : undefined,
-          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined });
+        const answer = await this.deps.api!.requestRelay(taskId, { owner: typeof body.owner === 'string' && body.owner !== 'person' ? body.owner : undefined,
+          why: typeof body.why === 'string' ? body.why.slice(0, 500) : undefined, online: (userId) => this.relayHub?.relayStatus(userId).online ?? false });
         void this.relayHub?.recheckAll(taskId);
         return this.json(res, 200, answer);
       } catch (error) { return failed(error); }
@@ -13581,7 +14627,8 @@ export class Gateway {
       const t = await taskOf(entry.taskId);
       return { ...entry, ...(t?.num != null ? { taskNum: t.num } : {}), ...(t?.title ? { taskTitle: t.title } : {}) };
     }));
-    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed)
+    // Approvals only: a step to turn it on is done on the computer, and ticks itself.
+    const pending = await Promise.all((await relays.relayRequests(store, { owner: userId })).filter((r) => r.status === 'pending' && !r.dismissed && !r.want)
       .map(async (r) => {
         const num = (await taskOf(r.taskId))?.num;
         return { id: r.id, taskId: r.taskId, ...(num != null ? { taskNum: num } : {}),
@@ -13655,7 +14702,7 @@ export class Gateway {
    * `/api/user/vault/items[/:id[/reveal]]` and `/api/user/personal-avatars`:
    * a person's own vault. Their session or app grant (the CLI) does
    * everything; an agent acting for them may add a private item, rotate or
-   * narrow, never widen who reaches one, reveal one or choose their authorized agent.
+   * narrow, never widen who reaches one, reveal one or choose their Authorizer.
    */
   private async personalVaultRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
     identity: CallerIdentity, match: RegExpMatchArray | null) {
@@ -13684,7 +14731,7 @@ export class Gateway {
         if (!interactive) return onlyYou('choose who decides for your items');
         const b = await this.body(req);
         if (typeof b.organizationId !== 'string') return this.json(res, 400, { error: 'organizationId required' });
-        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an authorized agent task id or null' });
+        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Authorizer task id or null' });
         await setPersonalAvatar(store, userId, b.organizationId, b.avatarId);
         return this.json(res, 200, { organizationId: b.organizationId, avatarId: b.avatarId });
       }
@@ -13865,20 +14912,92 @@ export class Gateway {
     return { kind: 'organization' };
   }
 
+  /** Decide a credential request (its resolve route, or a person's "Approve all I
+   *  hold"): resolve it, record an Authorizer's decision, tell the agent and resume it, announce it. */
+  private async applyCredentialDecision(vault: VaultItems, requestId: string, action: 'once' | 'task' | 'always' | 'deny', by: string,
+    organizationId: string, opts: { authRecord?: ScopedToken; reason?: unknown; itemId?: string; automatic?: string } = {}) {
+    const store = this.deps.store;
+    const resolved = (await vault.resolve(requestId, { action, by, ...(opts.itemId ? { itemId: opts.itemId } : {}) }));
+    await recordAvatarDecision(store, opts.authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, opts.reason).catch(() => false);
+    const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
+    const label = item?.label ?? resolved.domain ?? 'credential';
+    const decidedBy = opts.automatic ? ` Approved automatically for ${opts.automatic}.` : await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
+    const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+      ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+      : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action)}`);
+    const resume = await this.deps.api.resumeAfterCredentialDecision(resolved.taskId, message);
+    const task = (await store.getTask(resolved.taskId));
+    if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
+      (await this.emitTaskEvent({
+        taskId: resolved.taskId,
+        type: 'credential.approval-resolved',
+        ts: Date.now(),
+        payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed, ...(opts.automatic ? { automatic: true } : {}) },
+      }));
+    }
+    return { resolved, resume };
+  }
+
+  /**
+   * A person's "Approve all I hold" (wiki features/task-authorizer): a request
+   * the task's Authorizer field routed to them quietly is approved for this
+   * task, as them — the engine's rule for their click decides whether it may
+   * be, now. When it may not, the request is announced and waits for them
+   * like any other.
+   */
+  private async approveCredentialAutomatically(vault: VaultItems, raised: CredentialAccessRequest, organizationId: string): Promise<void> {
+    const store = this.deps.store;
+    const api = this.deps.api;
+    const userId = raised.authorizerRoute?.asked[0]?.startsWith('user:') ? raised.authorizerRoute.asked[0].slice(5) : undefined;
+    const task = await store.getTask(raised.taskId);
+    let approved = false;
+    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId))) {
+      const token = await api.autoApproverToken(userId, task, organizationId);
+      const record = token ? await this.deps.tokens.verify(token) : undefined;
+      try {
+        if (token && record) {
+          const asker = await this.authz.principalOf(record, token);
+          const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: raised, organizationId, verb: 'approve' } as never);
+          if (decision.allow) {
+            const name = (await store.userDisplayName(userId)) ?? 'its Authorizer';
+            await this.applyCredentialDecision(vault, raised.id, 'task', `user:${userId}`, organizationId, { automatic: name });
+            const at = Date.now();
+            await vault.markAuto(raised.id, { userId, at });
+            const item = raised.itemId ? await vault.decisionItem(raised.itemId) : undefined;
+            await api.noteAutoApproval({ kind: 'credential', requestId: raised.id, taskId: task.id, projectId: task.projectId, organizationId,
+              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item?.label ?? raised.domain ?? 'a credential'}` });
+            approved = true;
+          }
+        }
+      } catch { approved = false; } finally { if (token) await this.deps.tokens.revoke(token).catch(() => undefined); }
+    }
+    if (!approved) await vault.announceRequest(raised.id);
+  }
+
   /** Every credential request an agent raises: a sub-task's comes through its
    * parent, whose agent is told (src/platform/sub-task-asks.ts). */
   private async requestCredential(token: string, vault: VaultItems, args: Parameters<VaultItems['request']>[0] & { taskId: string }) {
-    const { raised, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId) }));
+    const { raised, quiet, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId),
+      // Whom the task's Authorizer field asks (wiki features/task-authorizer).
+      route: (item) => this.deps.api.credentialAuthorizerRoute(args.taskId, item) }));
+    // Parked without telling anyone: a person's "Approve all I hold" decides it now.
+    if (raised && quiet) {
+      const organizationId = (await this.deps.store.taskAttribution?.(raised.taskId))?.organizationId ?? 'org_personal';
+      await this.approveCredentialAutomatically(vault, raised, organizationId);
+      const after = (await vault.requests({ taskId: raised.taskId })).find((request) => request.id === raised.id);
+      if (after?.status === 'granted') return { ...decision, status: 'granted' as const,
+        next: 'Approved automatically for this task. Your next turn holds it: retry then.' };
+    }
     if (raised?.via) {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's authorized agent decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
     // Best effort: people are told of the request either way, so a failure to call
-    // the authorized agent in never refuses the agent's request.
+    // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')
       await this.deps.api.routeCredentialRequest(token, raised).catch((error: unknown) =>
-        console.warn(`[autonomy] could not route credential request ${raised.id} to the authorized agent:`, error instanceof Error ? error.message : error));
+        console.warn(`[autonomy] could not route credential request ${raised.id} to the Authorizer:`, error instanceof Error ? error.message : error));
     return decision;
   }
 
@@ -14108,7 +15227,7 @@ export class Gateway {
   }
 
   /** The project's data and secrets as the Files page changes them (FileKeeping). */
-  private fileKeeping(principal: () => string, via: 'files' | 'offline' = 'files'): FileKeeping | undefined {
+  private fileKeeping(principal: () => string, via: FileChangeVia = 'files'): FileKeeping | undefined {
     const resources = this.deps.resources, store = this.deps.store;
     if (!resources || !this.deps.broker) return undefined;
     return {
@@ -14118,12 +15237,23 @@ export class Gateway {
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
         const actor = activityActor(principal());
-        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+        const { revisionId, changes } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
           : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
             : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
         { ...(actor ? { actor } : {}), via });
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId, via: 'files' } });
+        // What each written file is now (its content identity), for the caller to keep as the version it holds.
+        const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
+        const versions: Record<string, string> = {};
+        for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
+        // Where the version's rows sit in the log: a sync client knows which rows it reads are older than its change.
+        const seq = await store.fileActivityVersionSeq(attachment.projectId, id, revisionId);
+        return { versions, revision: revisionId, ...(seq !== undefined ? { seq } : {}) };
+      },
+      changedSince: async (id, inside, seq) => {
+        const attachment = await store.getResourceAttachment(id);
+        return !attachment || store.fileActivityChangedUnder(attachment.projectId, id, inside, seq);
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -14135,6 +15265,7 @@ export class Gateway {
         const revision = await resources.importDirectory(id, source, actor ? { actor, via } : undefined);
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId: revision.id, via: 'files' } });
+        return { revision: revision.id };
       },
       create: async (projectId, place, shape, source) => {
         const project = await store.getProject(projectId);
@@ -14581,8 +15712,10 @@ export class Gateway {
     const data = shareReadsData(roots, segments);
     try {
       if (!kind) {
+        const page = listingPageOf(url.searchParams);
+        if ('error' in page) return this.json(res, 400, { error: page.error });
         res.setHeader('cache-control', 'private, no-cache');
-        const node = await this.projectFiles().stat(projectId, relative, { data, view });
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
@@ -14659,12 +15792,12 @@ export class Gateway {
 
   /** Commits the Files page pushed, into the activity log from each one's own diff. */
   private async recordFilesCommits(projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>,
-    actor: string | undefined, via: 'files' | 'offline'): Promise<void> {
+    actor: string | undefined, via: FileChangeVia): Promise<void> {
     if (!actor || !commits.length) return;
     await this.filesActivity().recordCommits(projectId, commits, actor, via);
   }
 
-  private fileChanges(principal = () => 'system', via: 'files' | 'offline' = 'files'): ProjectFileChanges {
+  private fileChanges(principal = () => 'system', via: FileChangeVia = 'files'): ProjectFileChanges {
     return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal, via),
       gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       // Writing wakes a parked world (a person is at work in it); the idle sweep parks it again.
@@ -14847,7 +15980,15 @@ export class Gateway {
     }
     if (op === 'mkdir' || op === 'delete') {
       const where = named(raw.path);
-      return where ? { op, path: where } : { error: `${op} needs a path`, status: 400 };
+      if (!where) return { error: `${op} needs a path`, status: 400 };
+      if (op === 'delete' && (raw.expect !== undefined || raw.seen !== undefined)) {
+        if (raw.expect !== undefined && (typeof raw.expect !== 'string' || !raw.expect)) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
+        // A sync client's folder delete: the cursor of the log it read to (GET …/files/sync); nothing inside logged since.
+        const seen = raw.seen === undefined ? undefined : typeof raw.seen === 'string' ? parseFeedCursor(raw.seen) : undefined;
+        if (raw.seen !== undefined && !seen) return { error: 'A delete’s seen is a cursor from …/files/sync.', status: 400 };
+        return { op, path: where, ...(raw.expect !== undefined ? { expect: raw.expect as string } : {}), ...(seen ? { seen: seen.id ? seen.seq - 1 : seen.seq } : {}) }; // mid-version: all of it counts as unseen
+      }
+      return { op, path: where };
     }
     if (op === 'copy' || op === 'move') {
       const from = named(raw.from), to = named(raw.to);
@@ -14930,13 +16071,39 @@ export class Gateway {
     return this.projectFiles().citedPath(task.projectId, task.id, cited, data);
   }
 
+  /** A Review attachment's link as the shared-files page draws it: one file, named by itself, a saved copy. */
+  private async sharedAttachmentPage(id: string): Promise<Pick<FileLink, 'id' | 'path' | 'kind' | 'nodeKind' | 'createdAt'> | undefined> {
+    const share = await publicReviewShare(this.deps.store, id);
+    return share?.kind === 'file' ? { id: share.id, path: share.name ?? 'Attachment', kind: 'snapshot', nodeKind: 'file', createdAt: share.createdAt } : undefined;
+  }
+
+  /** `GET /api/shared-files/:share[/raw]` for a Review attachment's link: the saved copy it pinned. */
+  private async serveSharedAttachment(req: http.IncomingMessage, res: http.ServerResponse, url: URL, share: ReviewShare, raw: boolean): Promise<void> {
+    const artifact = share.artifact ? await this.deps.store.getPromotedArtifact(share.artifact) : undefined;
+    if (!artifact || artifact.taskId !== share.taskId) return this.json(res, 404, { error: 'Nothing there' });
+    if (url.searchParams.get('path')) return this.json(res, 404, { error: 'Nothing there' });
+    if (!raw) {
+      res.setHeader('cache-control', 'private, no-cache');
+      res.setHeader('x-robots-tag', 'noindex, nofollow');
+      return this.json(res, 200, { path: share.name ?? artifact.name, kind: 'file', source: { kind: 'project' }, size: artifact.bytes,
+        version: artifact.sha256, shared: { kind: 'file', createdAt: share.createdAt } });
+    }
+    res.setHeader('x-robots-tag', 'noindex, nofollow');
+    return this.serveSavedArtifact(req, res, { ...artifact, name: share.name ?? artifact.name },
+      { download: url.searchParams.has('download'), cache: 'private, no-cache', publicLink: true });
+  }
+
   /** `GET /api/shared-files/:share[/raw]?path=`: a public link — its
    * snapshot, or (Latest) what is there now — with `path` relative to what was
    * shared. Paths and sources are given relative to it too, so nothing outside
    * the shared path is named. An upload-only link says only what it is. */
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
     const share = await publicFileLink(this.deps.store, id);
-    if (!share) return this.json(res, 404, { error: 'This link expired or was revoked, or sharing was turned off.' });
+    if (!share) {
+      const attachment = await publicReviewShare(this.deps.store, id);
+      if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
+      return this.json(res, 404, { error: 'This link expired or was revoked, or sharing was turned off.' });
+    }
     res.setHeader('cache-control', 'private, no-cache');
     res.setHeader('x-robots-tag', 'noindex, nofollow');
     const rootName = share.path.split('/').filter(Boolean).pop() || 'Files';
@@ -14969,7 +16136,7 @@ export class Gateway {
       }
       if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, share.projectId, full, read);
       return await this.projectFiles().open(share.projectId, full, read,
-        (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download')));
+        (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download'), true));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
       const message = error instanceof Error ? error.message : String(error);
@@ -15075,12 +16242,13 @@ export class Gateway {
 
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
-  private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
+  private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean,
+    publicLink = false, headers: Record<string, string> = {}): Promise<void> {
     // A read that fails to start (its source removed meanwhile) rejects `done`
     // before it is awaited below, once the stream ends: never an unhandled rejection.
     file.done.catch(() => {});
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
-    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
+    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag, ...headers }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
     const wanted = req.headers['if-match'];
     if (typeof wanted === 'string' && wanted.trim() !== '*' && !wanted.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
@@ -15095,27 +16263,26 @@ export class Gateway {
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
     // A range only of the version the client holds (If-Range, compared
     // strongly; no Last-Modified is sent, so a date never matches): else the whole file.
+    // One range as the artifact routes read it: any satisfiable range is a 206,
+    // `bytes=0-` too (Safari and Chrome's media stack treat a 200 to a range as a
+    // server that cannot seek); none, several or junk is the whole file.
     const ifRange = req.headers['if-range'];
     const ranged = ifRange === undefined || (etag !== undefined && String(ifRange).trim() === etag);
-    const range = ranged ? /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? '')) : null;
-    let start = 0, end = file.size - 1;
-    if (range && file.size > 0 && (range[1] || range[2])) {
-      start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
-      end = range[1] && range[2] ? Math.min(Number(range[2]), file.size - 1) : file.size - 1;
-      if (start > end || start >= file.size) {
-        file.stop(); file.done.catch(() => {});
-        res.writeHead(416, { 'content-range': `bytes */${file.size}` }).end();
-        return;
-      }
+    const range = ranged && file.size ? requestedRange(req.headers.range, file.size) : undefined;
+    if (range === null) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes', ...headers }).end();
+      return;
     }
-    const partial = start !== 0 || end !== file.size - 1;
+    const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
+    const partial = range !== undefined;
     let headWritten = false;
     const writeHead = (head: Buffer) => {
       headWritten = true;
       const type = media ?? (head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8');
-      res.writeHead(partial ? 206 : 200, { ...artifactHeaders(type, name, download), 'cache-control': 'private, no-cache',
+      res.writeHead(partial ? 206 : 200, { ...(publicLink ? publicLinkHeaders : artifactHeaders)(type, name, download), 'cache-control': 'private, no-cache',
         'accept-ranges': 'bytes', 'content-length': String(file.size ? end - start + 1 : 0),
-        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}) });
+        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}), ...headers });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
     };
     // A file that can be read from any byte (data read natively) is read from
@@ -15288,7 +16455,7 @@ export class Gateway {
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
-    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page));
+    return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page, Date.now(), { everywhere: true }));
   }
 
   /** A project's task list: `q` evaluated over the project, a page of it when
@@ -15383,7 +16550,12 @@ export class Gateway {
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
       : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
     // An app grant's bearer (CLI login, MCP client, personal token) acts as its person.
-    if (h?.startsWith('Bearer ') && isAppBearer(sid)) return this.appGrantAuth(sid, projectId, organizationId);
+    if (h?.startsWith('Bearer ') && isAppBearer(sid)) {
+      const granted = await this.appGrantAuth(sid, projectId, organizationId);
+      // A Files-only token (an app password, a desktop app's) opens Files and WebDAV, and is no credential anywhere else.
+      if (granted?.appGrant?.ceiling?.files && !filesOnlyRoute(req.method ?? 'GET', new URL(req.url ?? '/', 'http://gateway.invalid').pathname)) return undefined;
+      return granted;
+    }
     if (sid) {
       const legacy = this.sessions.get(sid);
       if (legacy) {
@@ -15569,6 +16741,16 @@ export class Gateway {
   /** Bind the pre-OAuth affirmative click to the identity returned by the social
    * provider. The opaque, short-lived HttpOnly cookie contains no policy data or
    * user identifier; the server consumes its hashed one-time record here. */
+  /** The first urgent ask that could not alert this person, as the console shows it
+   * (wiki features/push-and-voice § Who an ask can alert): in one organization, or any. */
+  private async missedAlertView(userId: string, organizationId?: string) {
+    const store = this.deps.store;
+    const missed = organizationId ? await store.missedAlert(userId, organizationId) : await store.missedAlertAnywhere(userId);
+    if (!missed) return null;
+    const task = (await store.taskHeaders([missed.taskId])).get(missed.taskId);
+    return { at: missed.at, urgency: missed.urgency, organizationId: missed.organizationId, taskId: missed.taskId, ...(task ? { task } : {}) };
+  }
+
   private async consumeSignupPolicyAcceptance(req: http.IncomingMessage, userId: string, email: string): Promise<void> {
     const cookie = String(req.headers.cookie ?? '').split(';').map((part) => part.trim())
       .find((part) => part.startsWith('krmax_policy_acceptance='));
@@ -15623,6 +16805,37 @@ export class Gateway {
     return `mailbox:${provider}:${organizationId}:auth`;
   }
 
+  /**
+   * `/api/tasks/<ref>/…` with a task named other than by its id — `12`, `#12`,
+   * `site#12`, `acme/site#12`, a console link (src/platform/task-ref.ts)
+   * — rewritten in `url` to the task's id, before its scope and capability are
+   * decided, so every task route and every agent tool that names a task in its
+   * path reads one the same way. A bare number is the caller's task's project's
+   * (or `?projectId=`'s). Unauthenticated requests are left alone (answered 401
+   * as before); a reference that names no task answers where it looked.
+   */
+  private async taskRouteRef(req: http.IncomingMessage, url: URL): Promise<{ status: number; error: string } | undefined> {
+    const match = url.pathname.match(/^\/api\/tasks\/([^/]+)(.*)$/);
+    if (!match) return undefined;
+    let named: string;
+    try { named = decodeURIComponent(match[1]!); } catch { return undefined; }
+    if (!isTaskReference(named)) return undefined;
+    const session = await this.auth(req);
+    const caller = session ? await this.deps.tokens.verify(session.apiToken) : undefined;
+    // Without the API (a bare test gateway) the reference stays, and the route answers "no task".
+    if (!caller || !this.deps.api?.visibleTaskByRef) return undefined;
+    try {
+      // A task the caller may not see answers as a missing one, never with the route's own refusal (#1102).
+      const projectId = url.searchParams.get('projectId') ?? undefined;
+      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, projectId ? { projectId } : {});
+      url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
+      return undefined;
+    } catch (error) {
+      if (error instanceof NotFoundError || error instanceof ValidationError) return { status: error.status, error: error.message };
+      throw error;
+    }
+  }
+
   private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string }> {
     // Routes whose only identifier is a bare record id still belong to exactly
     // one project. Resolving that project here is what arms the tenant guard in
@@ -15675,8 +16888,7 @@ export class Gateway {
   private previewStopped(req: http.IncomingMessage, res: http.ServerResponse, status: number, error: string) {
     if (!String(req.headers.accept ?? '').includes('text/html')) return this.json(res, status, { error });
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
-      'content-security-policy': SERVER_PAGE_CSP });
+      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow', 'content-security-policy': SERVER_PAGE_CSP });
     res.end(PREVIEW_STOPPED_HTML);
   }
 
@@ -15717,15 +16929,28 @@ export class Gateway {
    * One of: `capability` (in `projectId`/`taskId`/`organizationId`), for the
    * caller or — with `task=<id>` — for that task as its next turn holds it;
    * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
-   * with `verb` (approve | deny | dismiss). It explains only what the caller
-   * may see: another task, an authorized agent or a request it cannot read is "not found".
+   * with `verb` (approve | deny | dismiss): a credential, spend, permission or
+   * authorization request, an app's question (`elicitation:<card id>`) or a
+   * task waiting on a person (`confirmation:<task id>`, `signal=openPr` for
+   * opening its held proposal). It explains only what the caller
+   * may see: another task, an Authorizer or a request it cannot read is "not found".
    */
   private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
     const store = this.deps.store;
     const q = (name: string) => url.searchParams.get(name) ?? undefined;
     const readable = async (taskId: string) => !!(await store.getTask(taskId)) && await this.authz.can(token, 'task:read', { taskId });
-    const subject = q('task');
-    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${subject} you can read` } };
+    // `task` names it as any tool does (src/platform/task-ref.ts): `#12`, `site#12` or its id.
+    const named = q('task');
+    let subject = named;
+    if (named && isTaskReference(named)) {
+      // A task it may not see is refused as a missing one, in its own words: never by the id it resolved to.
+      const projectId = q('projectId');
+      const found = await this.deps.api?.visibleTaskByRef(token, named, projectId ? { projectId } : {})
+        .catch((error: unknown) => error instanceof NotFoundError || error instanceof ValidationError ? error : Promise.reject(error));
+      if (!found || found instanceof Error) return { status: found instanceof ValidationError ? 400 : 404, body: { error: found?.message ?? `no task ${named} you can read` } };
+      subject = found.id;
+    }
+    if (subject && !(await readable(subject))) return { status: 404, body: { error: `no task ${named} you can read` } };
     const explained = async (decision: Decision) => ({ status: 200, body: await this.authz.explain(reader, decision) });
     const capability = q('capability');
     const avatarId = q('avatar');
@@ -15740,7 +16965,7 @@ export class Gateway {
     }
     if (avatarId) {
       const avatar = await store.getAvatar(avatarId);
-      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no authorized agent ${avatarId} you can see` } };
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Authorizer ${avatarId} you can see` } };
       const { avatarEnabled } = await import('../platform/avatars.js');
       const task = subject ? await store.getTask(subject) : undefined;
       const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;
@@ -15770,7 +16995,18 @@ export class Gateway {
       const request = (await new AuthorizationRequests(store, organizationId).requests()).find((candidate) => candidate.id === id);
       if (request) action = { type: 'authorization', request };
       if (request && !(await readable(request.target.taskId))) return notFound;
-    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization' } };
+    } else if (kind === 'elicitation') {
+      // An app's question during a tool call (wiki features/mcp-elicitation): its card id.
+      const row = (await store.kvEntries(ELICITATION_PREFIX)).find((entry) => entry.key.endsWith(`:${id}`));
+      const record = row ? (() => { try { return JSON.parse(row.value) as McpElicitation; } catch { return undefined; } })() : undefined;
+      if (!record || !(await readable(record.taskId))) return notFound;
+      const policy = (await this.elicitations()?.policy(record.source))?.policy;
+      action = { type: 'elicitation', request: record, organizationId: record.organizationId, ...(policy ? { policy } : {}) };
+    } else if (kind === 'confirmation') {
+      // A task waiting on a person: its id (Review's Confirm, escalate_to_human, a pause with needs_input).
+      if (!(await readable(id))) return notFound;
+      action = { type: 'confirmation', request: { taskId: id }, ...(q('signal') === 'openPr' ? { signal: 'openPr' } : {}) };
+    } else return { status: 400, body: { error: 'request kinds: credential, spend, permission, authorization, elicitation, confirmation' } };
     if (!action) return notFound;
     return explained(await this.authz.authorize(reader, { kind: 'decide-request', organizationId, verb, ...action } as never));
   }
@@ -15788,7 +17024,7 @@ export class Gateway {
     // These endpoints operate on the authenticated calling task. Collaboration
     // additionally authorizes its target in the service after parsing the body.
     const callingTaskRoute = p === '/api/agent/git/publish'
-      || p === '/api/agent/resource-candidates' || p === '/api/agent/collaboration/request'
+      || p === '/api/agent/resource-candidates' || p === '/api/agent/environment-changes' || p === '/api/agent/collaboration/request'
       || /^\/api\/agent\/collaboration\/[^/]+\/cancel$/.test(p);
     const scope = callingTaskRoute && authRecord.taskId && authRecord.taskId !== '*'
       ? { ...requestedScope, taskId: authRecord.taskId } : requestedScope;
@@ -15846,21 +17082,200 @@ export class Gateway {
     return [stored?.level, stored?.profileId, record.profileId].find((candidate) => candidate && levels.includes(candidate));
   }
 
+  /**
+   * The gate's decision for `method target`, made exactly as for the request
+   * itself: the scope its record or path names (`requestScope`), the caller's
+   * session for that scope (a person's token is minted per scope), and
+   * `routeDecision`. Also the token the route would run with, for a handler's
+   * own check.
+   */
+  private async gateFor(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string,
+    resolved?: Awaited<ReturnType<Gateway['requestScope']>>, sessions?: Map<string, Promise<Session | undefined>>): Promise<{ refused: string }
+    | { decision: RouteDecision; scope: Awaited<ReturnType<Gateway['requestScope']>>; record: ScopedToken; token: string }> {
+    const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
+    const scope = resolved ?? await this.requestScope(url.pathname, url);
+    if (scope.conflict) return { refused: scope.conflict };
+    const sessionKey = `${scope.projectId ?? ''} ${scope.organizationId ?? ''}`;
+    let pending = sessions?.get(sessionKey);
+    if (!pending) {
+      pending = this.auth(req, scope.projectId, scope.organizationId);
+      sessions?.set(sessionKey, pending);
+    }
+    const session = await pending;
+    if (!session) return { refused: 'unauthorized' };
+    const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
+    const decision = await this.routeDecision(session.apiToken, record, session, method, url.pathname, url, scope);
+    return { decision, scope, record, token: session.apiToken };
+  }
+
+  /** The caller's token for a task's own scope, as the gate mints it for that task's routes. */
+  private async taskScopedToken(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<string | undefined> {
+    const gate = await this.gateFor(req, authRecord, 'GET', `/api/tasks/${encodeURIComponent(taskId)}`).catch(() => undefined);
+    return gate && !('refused' in gate) && (!gate.decision.required || gate.decision.allowed) ? gate.token : undefined;
+  }
+
+  /** Where a tip was shown, if the caller may read its task. */
+  private async tipPlace(req: http.IncomingMessage, authRecord: ScopedToken, taskId: string): Promise<TipPlace | undefined> {
+    const token = await this.taskScopedToken(req, authRecord, taskId);
+    const task = token ? await this.deps.api.taskParams(token, taskId).catch(() => undefined) : undefined;
+    if (!task) return undefined;
+    const project = await this.deps.store.getProject(task.projectId);
+    return { organizationId: project?.organizationId ?? 'org_personal', projectId: task.projectId, taskId };
+  }
+
+  /**
+   * Whether an automation tip shows now, and its links (wiki
+   * features/automation-tips). Everything is decided here, never in the
+   * console: the moment must be a real manual action of this person (their
+   * Review or Responder-route question waiting on them, or a request they
+   * just approved that an Authorizer could have decided), the cap must allow
+   * it, and each link shows only when the gate of the request it leads to
+   * lets them make it (Shown = works) and its scope is not already an agent.
+   * No link, no tip. The action is counted whatever the answer.
+   */
+  private async automationTip(req: http.IncomingMessage, authRecord: ScopedToken, userId: string, body: Record<string, unknown>) {
+    const kind = body.kind;
+    if (!isTipKind(kind)) return null;
+    const store = this.deps.store, api = this.deps.api;
+    const tips = new AutomationTips(store);
+    if (await tips.muted(userId, kind)) return null;
+    const taskId = typeof body.taskId === 'string' ? body.taskId : '';
+    let task: TaskRecord | undefined, subject: string, view: TaskView | undefined, token: string | undefined;
+    if (kind === 'approve') {
+      const request = body.request as { type?: unknown; id?: unknown } | undefined;
+      const approved = typeof request?.id === 'string' && (request.type === 'permission' || request.type === 'authorization' || request.type === 'credential')
+        ? await this.approvedByHand(userId, request.type, request.id, typeof (request as { organizationId?: unknown }).organizationId === 'string'
+          ? String((request as { organizationId?: unknown }).organizationId) : undefined) : undefined;
+      if (!approved) return null;
+      task = await store.getTask(approved.taskId);
+      // A task's own Authorizer already being an agent, or one installed where it runs: nothing to suggest.
+      if (!task || !(await this.taskScopedToken(req, authRecord, task.id))) return null;
+      const field = await api.taskAuthorizer(task).catch(() => undefined);
+      if (field?.some((selector) => /^(?:avatar|task):/.test(selector))) return null;
+      if (await projectJudge(store, task.projectId) || await organizationJudgeReaching(store, task.projectId)) return null;
+      if (!(await store.avatarAvailability(task.projectId)).effective) return null;
+      subject = `${request!.type}:${request!.id}`;
+    } else {
+      token = taskId ? await this.taskScopedToken(req, authRecord, taskId) : undefined;
+      view = token ? await api.getTaskView(token, taskId).catch(() => undefined) : undefined;
+      task = view ? await store.getTask(taskId) : undefined;
+      if (!view || !task || view.status !== 'waiting' || view.waitingFor?.kind !== 'human') return null;
+      if (kind === 'review') {
+        if (view.stage !== 'review' || !view.todos?.reviewsForYou?.includes(taskId)) return null;
+      } else {
+        // Only a question its Responder route brought (an agent Responder could
+        // have answered it): never an escalation to named people, nor a request.
+        if ((view.waitingFor.reason ?? 'input') !== 'input' || view.waitingFor.route !== 'responder'
+          || !(view.todos?.items ?? []).some((item) => item.kind === 'question' && item.wait && item.mayDecide === true)) return null;
+      }
+      subject = taskId;
+    }
+    const verdict = await tips.count(userId, kind, subject);
+    if (verdict === 'not-yet') return null;
+    const project = await store.getProject(task.projectId);
+    if (!project) return null;
+    const organizationId = project.organizationId ?? 'org_personal';
+    const may = this.routeFlags(req, authRecord);
+    const projectSettings = `/api/settings/project/${encodeURIComponent(project.id)}/__common__`;
+    const links: TipLink[] = [];
+    if (kind === 'approve') {
+      // Installing it is the store's POST; it decides only once someone who may change the project's settings gave it all it asks for.
+      if (await may('POST', `/api/projects/${encodeURIComponent(project.id)}/task-store/avatar`) && await may('PATCH', projectSettings)) links.push('store');
+    } else {
+      const field = kind === 'review' ? 'confirm' : 'responder';
+      const getSettings = async (scope: string, workflow: string) => (await store.getSettings(scope, workflow));
+      // Unset at a scope is the built-in default, a person for both routes.
+      const organizationValue = (await globalSettingsFor(getSettings, task.workflow, organizationId))[field];
+      const projectValue = (await projectSettingsFor(getSettings, project, task.workflow))[field];
+      // A Review waiting on this person has a person's step by definition; a question
+      // may reach people after an agent Responder gave up, and then there is nothing to switch.
+      const own = kind === 'answer' ? (await api.taskParams(token!, task.id).catch(() => undefined))?.effective?.fields?.[field]?.value : undefined;
+      if (view!.editableParams?.includes(field) && !agentOnlyRoute(field, own)
+        && await may('PATCH', `/api/tasks/${encodeURIComponent(task.id)}/params`)) links.push('task');
+      if (!agentOnlyRoute(field, projectValue ?? organizationValue) && await may('PATCH', projectSettings)) links.push('project');
+      if (!agentOnlyRoute(field, organizationValue)
+        && await may('PATCH', `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`)) links.push('organization');
+    }
+    if (!links.length) return null;
+    if (verdict === 'due') await tips.shown(userId, kind, subject, { organizationId, projectId: project.id, taskId: task.id });
+    const organization = await store.getOrganization(organizationId).catch(() => undefined);
+    return { kind, subject, taskId: task.id, ...(task.num != null ? { taskNum: task.num } : {}), projectId: project.id, organizationId,
+      projectName: project.name, ...(organization?.name ? { organizationName: organization.name } : {}), links };
+  }
+
+  /** The request `type`/`id`, if `userId` approved it by hand in the last ten
+   *  minutes and it is one an Authorizer could have decided: a permission
+   *  (never one that spends), a held task's authorization, or an
+   *  organization's or project's vault item (never a person's own). */
+  private async approvedByHand(userId: string, type: 'permission' | 'authorization' | 'credential', id: string, organizationId?: string): Promise<{ taskId: string } | undefined> {
+    const store = this.deps.store;
+    const recent = (resolution: { by: string; at: number; action: string } | undefined) => !!resolution && resolution.action !== 'deny'
+      && resolution.by === `user:${userId}` && Date.now() - resolution.at < 10 * 60_000;
+    const organizations = organizationId ? [{ id: organizationId }] : await store.listOrganizations(userId);
+    for (const organization of organizations) {
+      if (type === 'permission') {
+        const request = (await new PermissionRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.authorizerRoute?.auto
+          && !request.capabilities.some((cap) => /^(?:use-card|payment):/.test(cap)) ? { taskId: request.taskId } : undefined;
+      } else if (type === 'authorization') {
+        const request = (await new AuthorizationRequests(store, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && request.target.taskId ? { taskId: request.target.taskId } : undefined;
+      } else {
+        const request = (await new VaultItems(store, undefined, undefined, organization.id).requests({ status: 'granted' })).find((r) => r.id === id);
+        if (request) return recent(request.resolution) && !request.ownerUserId && request.taskId ? { taskId: request.taskId } : undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Flags for the console's controls (wiki features/permission-engine § Shown
+   * = works): `may(method, target, handler?)` is true only when the gate lets
+   * the caller make that request and, if given, the route handler's own check
+   * passes with the token the route would run with. Fail-closed: a route the
+   * gate leaves to its handler (`none`) is false unless `handler` decides it.
+   * Decisions are shared within one read by capability and scope.
+   */
+  private routeFlags(req: http.IncomingMessage, authRecord: ScopedToken) {
+    const decided = new Map<string, Promise<boolean>>();
+    const sessions = new Map<string, Promise<Session | undefined>>();
+    return async (method: string, target: string, handler?: (token: string) => Promise<boolean>): Promise<boolean> => {
+      const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
+      const scope = await this.requestScope(url.pathname, url);
+      // Same capability and request scope → the same gate answer; a handler check is per target.
+      const key = handler ? `${method} ${target}` : `${capabilityForRequest(method, url.pathname, url) ?? ''} ${JSON.stringify(scope)}`;
+      let answer = decided.get(key);
+      if (!answer) decided.set(key, answer = (async () => {
+        const gate = await this.gateFor(req, authRecord, method, target, scope, sessions);
+        if ('refused' in gate) return false;
+        if (gate.decision.required && !gate.decision.allowed) return false;
+        if (!gate.decision.required && !handler) return false;
+        return handler ? handler(gate.token).catch(() => false) : true;
+      })());
+      return answer;
+    };
+  }
+
+  /** Whether `/api/cards/:id` (revoke, raise its limit) reaches `card` from `organizationId`: the organization's own
+   * cards and its projects' (the legacy global card in the personal one); never a person's (Profile → Personal). */
+  private async cardInOrganization(card: import('../autonomy/payments.js').Card, organizationId: string): Promise<boolean> {
+    if (card.scope === 'organization') return card.scopeId === organizationId;
+    if (card.scope === 'project') return Boolean(card.scopeId && (await this.deps.store.getProject(card.scopeId))?.organizationId === organizationId);
+    return card.scope === 'global' && organizationId === 'org_personal';
+  }
+
   /** Whether the caller could make `method target`, decided exactly as the
    * gate decides it, without making the request. */
   private async routeCheck(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string) {
-    const url = new URL(target, 'http://gateway.invalid');
+    const url = new URL(target, 'http://gateway.invalid'); url.pathname = canonicalApiPath(url.pathname);
     const p = url.pathname;
     const result = (allowed: boolean, extra: Record<string, unknown> = {}) =>
       ({ method, path: target, capability: capabilityForRequest(method, p, url) ?? null, allowed, ...extra });
     const excluded = platformRequestPathError(target);
     if (excluded) return result(false, { reason: excluded });
-    const scope = await this.requestScope(p, url);
-    if (scope.conflict) return result(false, { reason: scope.conflict });
-    const session = await this.auth(req, scope.projectId, scope.organizationId);
-    if (!session) return result(false, { reason: 'unauthorized' });
-    const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
-    const decision = await this.routeDecision(session.apiToken, record, session, method, p, url, scope);
+    const gate = await this.gateFor(req, authRecord, method, target);
+    if ('refused' in gate) return result(false, { reason: gate.refused });
+    const { decision, scope, record } = gate;
     if (decision.allowed || !decision.required) return result(true);
     const organizationId = scope.organizationId ?? (scope.projectId ? await this.deps.store.projectOrganizationAsync(scope.projectId) : undefined);
     const request = permissionRequestFor(decision.checked, decision.checked.record ?? record, { projectId: scope.projectId, organizationId });
@@ -15873,6 +17288,39 @@ export class Gateway {
     const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
+  }
+
+  private webdavService?: WebDav;
+  /** WebDAV: a protocol adapter over Files' own routes, called as the caller through this gateway's front door (src/gateway/webdav.ts). */
+  private webdav(): WebDav {
+    return this.webdavService ??= new WebDav({ db: this.deps.store.db, clientAddress: (req) => this.clientAddress(req),
+      authenticate: async (token, req) => {
+        // Only the token: never a cookie, so no web page can make a mounted drive act.
+        const bare = { headers: { authorization: `Bearer ${token}`, 'user-agent': req.headers['user-agent'] }, url: req.url, method: req.method, socket: req.socket } as unknown as http.IncomingMessage;
+        const session = await this.auth(bare).catch(() => undefined);
+        const record = session && await this.deps.tokens.verify(session.apiToken);
+        return record ? { principal: session!.userId ? `user:${session!.userId}` : record.principal } : undefined;
+      },
+      call: async (token, method, target, init = {}) => {
+        if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
+        const headers = { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret };
+        if (init.body === undefined || typeof init.body === 'string')
+          return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', headers, ...(init.signal ? { signal: init.signal } : {}),
+            ...(init.body !== undefined ? { body: init.body } : {}) });
+        // A body streamed from the client (a PUT): piped, so it is read only as fast as Files takes it (fetch's web stream would buffer it).
+        const body = init.body;
+        return new Promise<Response>((resolve, reject) => {
+          const out = http.request(new URL(target, this.loopbackUrl), { method, headers, ...(init.signal ? { signal: init.signal } : {}) }, (answer) => {
+            const chunks: Buffer[] = [];
+            answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+            answer.on('end', () => resolve(new Response(answer.statusCode === 204 ? null : Buffer.concat(chunks), { status: answer.statusCode ?? 502,
+              headers: Object.entries(answer.headers).flatMap(([name, value]) => value === undefined ? [] : (Array.isArray(value) ? value : [value]).map((one) => [name, one] as [string, string])) })));
+            answer.on('error', reject);
+          });
+          out.on('error', reject);
+          pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
+        });
+      } });
   }
 
   /** Make `method path` as the caller of `req` (its session cookie or bearer),
@@ -15932,7 +17380,13 @@ export class Gateway {
     res.end(body);
   }
   private async body(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
-    const value = await this.rawBody(req, maxBytes);
+    // Its limit by name: a body cut at it is not "invalid JSON", nor an upload.
+    // Still an AttachmentError, so a route that says more about its own limit (generate) can.
+    const value = await this.rawBody(req, maxBytes).catch((error: unknown) => {
+      if (!(error instanceof AttachmentError)) throw error;
+      const size = maxBytes % (1024 * 1024) ? `${maxBytes} bytes` : `${maxBytes / 1024 / 1024} MiB`;
+      throw Object.assign(new AttachmentError(`the request body is larger than ${size}, the most a JSON request may carry`), { status: 413 });
+    });
     if (!value.length) return {};
     let parsed: unknown;
     try {
@@ -15987,6 +17441,21 @@ export class Gateway {
       return true;
     } };
   })();
+  /** Who may follow a report: its sender, the other agents of the task that
+   *  sent it and whoever can read that task, and those who can read the
+   *  project reports go to. */
+  private async mayReadReport(token: string, caller: string, receipt: ReportReceipt): Promise<boolean> {
+    if (caller === receipt.by) return true;
+    const sender = /^task-agent:([^:]+):/.exec(receipt.by)?.[1];
+    if (sender && caller.startsWith(`task-agent:${sender}:`)) return true;
+    const scopeOf = async (projectId: string) => ({ projectId, organizationId: (await this.deps.store.getProject(projectId))?.organizationId });
+    if (sender) {
+      const task = await this.deps.store.taskMetadata(sender);
+      if (task && (await this.authz.check(token, 'task:read', { taskId: task.id, ...await scopeOf(task.projectId) })).ok) return true;
+    }
+    return (await this.authz.check(token, 'project:read', await scopeOf(receipt.projectId))).ok;
+  }
+
   private fail(res: http.ServerResponse, e: unknown, req?: http.IncomingMessage) {
     // The client went away mid-request (a closed tab, a reload, lost signal):
     // nobody is left to answer and nothing in tavya failed, so it is no bug to
@@ -16010,6 +17479,9 @@ export class Gateway {
     }
   }
 }
+
+/** What `POST /api/error-reports` reads; anything else is named back as ignored. */
+const REPORT_FIELDS = new Set(['kind', 'message', 'title', 'description', 'where', 'note', 'taskId']);
 
 /** What `/api/vault/fill` may type into a page, per item type. */
 const BROWSER_FILL_FIELDS: Partial<Record<VaultItemType, string[]>> = {
@@ -16125,12 +17597,14 @@ function isWorldGone(error: unknown): boolean {
 const INERT_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|application\/pdf|video\/(?:mp4|webm|quicktime)|audio\/(?:mpeg|mp4|wav|ogg|flac)|text\/(?:plain|csv)|application\/json)(?:;|$)/i;
 const ACTIVE_DOCUMENT_MEDIA = /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:;|$)/i;
 export function untrustedContentHeaders(mediaType: string, filename: string): Record<string, string> {
-  const name = filename.replace(/["\\\r\n]/g, '_');
+  // An ASCII name for every client, and the real one (RFC 6266 `filename*`) where it is not ASCII: a header can't carry `€` or `日本`.
+  const name = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_');
+  const exact = name === filename ? '' : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
   const inert = INERT_MEDIA.test(mediaType);
   const active = ACTIVE_DOCUMENT_MEDIA.test(mediaType);
   return {
     'content-type': inert || active ? mediaType : 'application/octet-stream',
-    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"`,
+    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"${exact}`,
     'content-security-policy': active
       ? "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; form-action 'none'"
       : "sandbox; default-src 'none'",
@@ -16149,6 +17623,16 @@ function isDerivedVariant(url: URL): boolean {
 export function artifactHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
   const headers = untrustedContentHeaders(mediaType, filename);
   return download ? { ...headers, 'content-disposition': headers['content-disposition']!.replace(/^inline/, 'attachment') } : headers;
+}
+
+/** {@link artifactHeaders} for a public link's file (a shared file or Review
+ *  attachment, served on the console's own origin): a document that can run
+ *  script or draw a form (HTML, SVG) is only ever a download there, never a page
+ *  at tavya's address (wiki features/share-review-info § No tavya chrome). An
+ *  `<img>` still draws an SVG: images ignore Content-Disposition and run no script. */
+export function publicLinkHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
+  if (!ACTIVE_DOCUMENT_MEDIA.test(mediaType)) return artifactHeaders(mediaType, filename, download);
+  return { ...artifactHeaders(mediaType, filename, true), 'content-security-policy': "sandbox; default-src 'none'" };
 }
 
 /** For the gateway's own static pages (callbacks, a stopped preview): markup and
@@ -16188,6 +17672,29 @@ function normalizeConfig(
     return { ...config, repos: config.repos.filter(Boolean).map(expandPath) };
   }
   return config;
+}
+
+/** A stored record's version, as its GET reports it (ETag). A whole-record PUT
+ * that carries it as If-Match replaces the record only if nobody changed it since. */
+function recordEtag(record: unknown): string {
+  return `"${crypto.createHash('sha256').update(JSON.stringify(record ?? {})).digest('base64url').slice(0, 22)}"`;
+}
+
+/** Why a whole-record PUT may not replace `stored` with `values`, or undefined
+ * to let it. With If-Match it must name the version it read (412 otherwise).
+ * Without one it may not leave out a key the record holds: a client that never
+ * loaded a field (an old console, a form saved before it loaded) would remove it
+ * (2026-12-07: an organization's base and target branch). PATCH changes only
+ * the fields it names; null clears one. */
+function wholeRecordRefusal(req: http.IncomingMessage, stored: Record<string, unknown> | undefined,
+  values: Record<string, unknown>): { status: number; body: Record<string, unknown> } | undefined {
+  const ifMatch = req.headers['if-match'];
+  if (ifMatch) return ifMatch === '*' || ifMatch === recordEtag(stored) ? undefined
+    : { status: 412, body: { error: 'These settings changed since you loaded them. Reload and try again.' } };
+  const left = Object.keys(stored ?? {}).filter((key) => !Object.prototype.hasOwnProperty.call(values, key));
+  return left.length ? { status: 409, body: {
+    error: `This save would remove ${left.join(', ')}, which it did not include. Reload the page and try again. To clear a setting, send PATCH with it set to null; to replace every field, send PUT with If-Match set to the ETag from GET.`,
+    left } } : undefined;
 }
 
 function hostedSettingsValues(values: Record<string, unknown>, hosted: boolean): Record<string, unknown> {
@@ -16366,10 +17873,21 @@ function stagedResourceCandidate(resource: ResourceAttachment): boolean {
   return resource.enabled === false && resource.source.candidate === true;
 }
 
-function redactResourceRevision(revision: ResourceRevision | undefined): Omit<ResourceRevision, 'sealedRef'> | undefined {
+/** A revision without its storage reference; an on-demand one's top-level
+ * parts (name, bytes, files: what a task can choose, wiki
+ * features/resource-storage § A task chooses its data) stay. */
+function redactResourceRevision(revision: ResourceRevision | undefined): (Omit<ResourceRevision, 'sealedRef'>
+  & { parts?: Array<{ name: string; bytes: number; files: number }> }) | undefined {
   if (!revision) return undefined;
-  const { sealedRef: _sealedRef, ...safe } = revision;
-  return safe;
+  const { sealedRef, ...safe } = revision;
+  let parts: Array<{ name: string; bytes: number; files: number }> | undefined;
+  try {
+    const stored = JSON.parse(sealedRef) as { parts?: Record<string, { bytes?: number; files?: number }> };
+    if (stored?.parts && typeof stored.parts === 'object') parts = Object.entries(stored.parts)
+      .map(([name, part]) => ({ name, bytes: Number(part?.bytes) || 0, files: Number(part?.files) || 0 }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch { /* not JSON: a legacy reference, no parts */ }
+  return parts ? { ...safe, parts } : safe;
 }
 
 function normalizeResourceTarget(value: unknown, driver: string, name: string): ResourceTarget {
@@ -16479,8 +17997,8 @@ function attemptParam(value: string): number {
 /** A wiki page the version asked for does not have, said with which version that was. */
 async function wikiPageMissing(page: string, view: { taskId?: string; branch?: string } | undefined, store: Store): Promise<string> {
   const task = view?.taskId ? await store.getTask(view.taskId) : undefined;
-  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of the wiki`
-    : view?.branch && view.branch !== 'main' ? ` on wiki branch ${view.branch}` : ' in the wiki';
+  const where = task ? ` in task ${taskViewLabel(task.num, (task.attemptNumber ?? 1) > 1 ? task.attemptNumber : undefined)}'s version of Memory`
+    : view?.branch && view.branch !== 'main' ? ` on Memory branch ${view.branch}` : ' in Memory';
   return `There is no page ${page || '(none named)'}${where}`;
 }
 

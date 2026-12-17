@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { vmBootScript, volumeTmpScript, vmProvisionFailure, vmProvisionScript } from '../src/world/vm/provision.js';
+import { bootedProbe, vmBootScript, volumeTmpScript, vmProvisionFailure, vmProvisionScript } from '../src/world/vm/provision.js';
 
 /**
  * The provisioning script every Fly/Hetzner machine without karmax's image
@@ -115,6 +115,46 @@ describe('vmProvisionFailure', () => {
   });
 });
 
+/**
+ * tavya-error ad4736100ca368ad (2026-12-13): a restarted AWS machine's own sshd
+ * answered, with the last boot's configuration, before karmax's boot script
+ * had run; tavya started a turn, and the boot script then moved /tmp from
+ * under it ("mkdir: cannot create directory '/tmp/karmax-sessions'"). A
+ * machine is ready once the boot script has finished this boot.
+ */
+describe('VM boot marker', () => {
+  const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8');
+  const probe = (marker: string) => spawnSync('sh', ['-c', bootedProbe(marker)]).status;
+
+  it('is the boot script’s last step, naming the boot, written whole', () => {
+    const background = vmBootScript({ foreground: false }).trimEnd().split('\n');
+    expect(background.at(-1)).toBe('cat /proc/sys/kernel/random/boot_id > "$K/booted.new" && mv -f "$K/booted.new" "$K/booted"');
+    expect(background.at(-2)).toMatch(/systemctl restart ssh/);
+    // Fly's: the marker, then sshd as the machine's main process for ever.
+    const foreground = vmBootScript({ foreground: true });
+    expect(foreground.indexOf('> "$K/booted.new"')).toBeLessThan(foreground.indexOf('sshd -D -e'));
+    expect(foreground.indexOf('> "$K/booted.new"')).toBeGreaterThan(foreground.indexOf(volumeTmpScript('/home/user')));
+  });
+
+  it('says booted only for this boot’s marker, or one an older boot script touched since this boot began', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-booted-'));
+    try {
+      const marker = path.join(dir, 'booted');
+      expect(probe(marker)).not.toBe(0); // a new machine whose boot script has not finished
+      fs.writeFileSync(marker, 'b6f5c808-0000-4000-8000-the-boot-before\n');
+      expect(probe(marker)).not.toBe(0); // a restarted machine: the last boot's
+      fs.writeFileSync(marker, bootId);
+      expect(probe(marker)).toBe(0);
+      // A boot script from before the marker named the boot only touched it.
+      fs.writeFileSync(marker, '');
+      expect(probe(marker)).toBe(0);
+      fs.utimesSync(marker, 1_000_000, 1_000_000); // touched in a boot of 1970
+      expect(probe(marker)).not.toBe(0);
+      expect(probe(path.join(dir, "it's not there"))).not.toBe(0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 /** Mounting needs a mount namespace of our own; CI images may forbid one. */
 const namespaces = spawnSync('unshare', ['-rm', 'true']).status === 0;
 
@@ -130,7 +170,7 @@ describe('VM /tmp on the world\'s volume', () => {
       const boot = vmBootScript({ foreground });
       const at = boot.indexOf(volumeTmpScript('/home/user'));
       expect(at).toBeGreaterThan(boot.indexOf('mount /home/user'));
-      expect(at).toBeLessThan(boot.indexOf('touch "$K/booted"'));
+      expect(at).toBeLessThan(boot.indexOf('> "$K/booted.new"'));
     }
   });
 

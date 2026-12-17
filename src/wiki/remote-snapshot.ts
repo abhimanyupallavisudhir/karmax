@@ -131,7 +131,7 @@ export async function copyRemoteWiki(world: World, prefix: string, root: string)
   const base = path.resolve(root);
   await forEachConcurrent(files, async (file) => {
     const target = path.resolve(base, relative(file));
-    if (!target.startsWith(`${base}${path.sep}`)) throw new Error('invalid file path in project wiki checkout');
+    if (!target.startsWith(`${base}${path.sep}`)) throw new Error('invalid file path in the project Memory checkout');
     const content = await world.readFileBuffer(file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, content);

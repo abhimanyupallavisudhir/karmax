@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { codexRecordsThrough } from './session-cut.js';
 
 /** Includes the canonical-decoder fix for decimal values in rollout records. */
-export const CODEX_VERSION = '0.174.0';
+export const CODEX_VERSION = '0.177.3';
 export const CODEX_PACKAGE = `@openai/codex@${CODEX_VERSION}`;
 
 export class CodexHistoryError extends Error {
@@ -180,6 +180,14 @@ function leadingMetadata(record: any): any {
  * change the frozen prefix inherited by an already-created child. The callback
  * is confined to one authorized home by the caller. It also works for sandboxes.
  */
+/** Dynamic tools as Codex reads them: a field it stores as null is the same as
+ * one left out (since 0.177.0 every stored tool carries `outputSchema: null`), so
+ * only a real change to the offered tools gives a resumed thread a new identity. */
+function storedTools(tools: unknown): unknown {
+  return Array.isArray(tools) ? tools.map((tool) => tool && typeof tool === 'object' && !Array.isArray(tool)
+    ? Object.fromEntries(Object.entries(tool).filter(([, value]) => value != null)) : tool) : tools;
+}
+
 export async function prepareCodexHistory(session: string,
   read: (session: string) => Promise<CodexHistoryFile>,
   options: { snapshot?: boolean; dynamicTools?: unknown[]; identity?: string;
@@ -222,7 +230,7 @@ export async function prepareCodexHistory(session: string,
   const leaf = segments.at(-1)!;
   const metadata = structuredClone(leaf.first);
   const toolsChanged = options.dynamicTools !== undefined
-    && !isDeepStrictEqual(metadata.payload.dynamic_tools, options.dynamicTools);
+    && !isDeepStrictEqual(storedTools(metadata.payload.dynamic_tools), storedTools(options.dynamicTools));
   const canonicalName = /(?:^|\/)rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[0-9a-f-]{36}\.jsonl$/i.test(leaf.source.file);
   const invented = imported && inventedIds;
   if (!options.snapshot && options.through === undefined && !repaired && !invented && !toolsChanged && canonicalName) return undefined;

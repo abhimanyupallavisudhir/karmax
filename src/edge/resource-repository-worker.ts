@@ -16,20 +16,22 @@
  * Web-standard code only (no Node APIs): it runs in workerd, and in Node for tests.
  */
 
+import { EDGE_MARKER } from './markers.js';
+
 export interface EdgeEnv {
   /** tavya's public URL. */
   ORIGIN: string;
+  /** The deployed build (src/ops/repository-edge-deploy.ts edgeBuild), which `/` shows. */
+  BUILD?: string;
 }
 
 const ROUTE = '/resource-repositories/';
-/** What `/` answers: tells a deploy this Worker is live, not Cloudflare's 404 for a route still propagating. */
-export const EDGE_MARKER = 'tavya resource repositories edge';
 const UPLOAD = /^\/resource-repositories\/[A-Za-z0-9_-]+@[A-Za-z0-9_-]+\/(?:data|index|snapshots)\/([0-9a-f]{64})$/;
 
 export default {
   async fetch(request: Request, env: EdgeEnv): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/') return new Response(`${EDGE_MARKER}\n`);
+    if (url.pathname === '/') return new Response(`${EDGE_MARKER}\n${env.BUILD ? `build ${env.BUILD}\n` : ''}`);
     if (!url.pathname.startsWith(ROUTE)) return new Response('not found', { status: 404 });
     const origin = `${env.ORIGIN.replace(/\/+$/, '')}${url.pathname}${url.search}`;
     const upload = request.method === 'POST' && !url.search ? UPLOAD.exec(url.pathname) : null;

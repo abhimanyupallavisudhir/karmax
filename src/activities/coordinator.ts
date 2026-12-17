@@ -1,7 +1,9 @@
 import { installationTiming, timingEnabled } from '../timing/index.js';
 import { WorkflowNotFoundError, type Client } from '@temporalio/client';
 import { Context } from '@temporalio/activity';
+import { queryCoordinator } from './coordinator-query.js';
 import type { ProviderNativeDiagnostic } from '../agent/limits.js';
+import type { AccountLeaseAnswer } from '../coordinators/account.js';
 import {
   MERGE_QUEUE_WORKFLOW,
   AGENT_QUEUE_WORKFLOW,
@@ -61,9 +63,14 @@ function transitionProvenance(failure?: FailureTransitionInput) {
   };
 }
 
+/** How long a "needs a credential" answer must hold before a turn says so (leaseAccount). */
+const LOGIN_CONFIRM_MS = 1_000;
+
 export interface CoordinatorActivityDeps {
   client: Client;
   taskQueue: string;
+  /** Tests shorten LOGIN_CONFIRM_MS. */
+  loginConfirmMs?: number;
   store?: {
     readonly hosted: boolean;
     appendEvent?(event: import('../domain/types.js').KarmaxEvent): (number) | Promise<number>;
@@ -351,14 +358,24 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       // Retry that acknowledgement without issuing another lease request. While
       // the quota scheduler is deciding (a credential has room), wait for its
       // answer briefly, so a turn granted at once is acknowledged as granted.
+      // A wait that asks a person for a credential is published only once a
+      // second look agrees: the turn's task shows it as "Needs an … account"
+      // and parks its computer, so a passing state of the coordinator must
+      // never reach it (pramana#231).
       let planning: { waiting: boolean } | undefined;
+      let loginSeen = false;
       for (let attempt = 0; attempt < 12; attempt++) {
-        const acknowledgement = await client.workflow.getHandle(accountCoordinatorId()).query(
+        const acknowledgement = await queryCoordinator(() => client.workflow.getHandle(accountCoordinatorId()).query(
           QRY_ACCOUNT_LEASE,
           { taskId, turnId },
-        ) as { waiting: boolean; earliestResetAt?: number; detail?: string; continuingAsNew?: true; planning?: true; heldUntil?: number };
+        )) as AccountLeaseAnswer;
         if (acknowledgement.planning) planning = { waiting: true };
-        else if (!acknowledgement.continuingAsNew) return acknowledgement;
+        else if (!acknowledgement.continuingAsNew) {
+          if (acknowledgement.reason !== 'login' || loginSeen) return acknowledgement;
+          loginSeen = true;
+          await new Promise((resolve) => setTimeout(resolve, deps.loginConfirmMs ?? LOGIN_CONFIRM_MS));
+          continue;
+        }
         await new Promise((resolve) => setTimeout(resolve, Math.min(100 * 2 ** attempt, 1000)));
       }
       if (planning) return planning;
@@ -428,15 +445,16 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
     /** How many accounts are in the pool (0 if the coordinator isn't running). */
     async accountPoolSize(): Promise<number> {
       try {
-        const view = (await client.workflow.getHandle(accountCoordinatorId()).query(QRY_ACCOUNTS)) as { accounts: unknown[] };
+        const view = (await queryCoordinator(() => client.workflow.getHandle(accountCoordinatorId()).query(QRY_ACCOUNTS))) as { accounts: unknown[] };
         return view.accounts.length;
       } catch (error) {
         // "No coordinator yet" genuinely means the optional pool is disabled.
         // A timeout / unavailable workflow task is different: returning 0 here
         // permanently bakes credential passthrough into the task execution. That
         // is fatal for a recovered remote world, whose provider subscription must
-        // be copied from the leased config home. Let Temporal retry transient
-        // query failures under the workflow's bounded coordinator policy.
+        // be copied from the leased config home. A coordinator that cannot
+        // answer yet is waited out above; what persists past this attempt is
+        // retried under the workflow's bounded coordinator policy.
         if (error instanceof WorkflowNotFoundError) return 0;
         throw error;
       }

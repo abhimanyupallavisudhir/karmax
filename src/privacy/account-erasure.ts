@@ -188,7 +188,7 @@ export class AccountErasureService {
         for (const row of await this.store.kvEntries(`github-app:user:${userId}:`))
           if (row.key.startsWith(`github-app:user:${userId}:`)) await this.store.kvDelete(row.key);
         // A person's own vault items (wiki features/personal-items): their
-        // index, usage, owner lookups and the authorized agents deciding for them; the
+        // index, usage, owner lookups and the Authorizers deciding for them; the
         // secrets go with the shred below.
         const personal = await this.store.kvGet(kvPersonalItems(userId));
         try { for (const item of personal ? JSON.parse(personal) as Array<{ id?: unknown }> : []) if (typeof item.id === 'string') await this.store.kvDelete(kvPersonalOwner(item.id)); }
@@ -239,10 +239,12 @@ export class AccountErasureService {
       const db = this.store.db, principal = `user:${userId}`;
       for (const org of await this.store.listOrganizations(userId)) await this.store.removeOrganizationMembership(org.id, userId);
       await db.prepare('DELETE FROM delivery_outbox WHERE inboxId IN (SELECT id FROM inbox WHERE userId=?)').run(userId);
-      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
+      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'push_sends', 'alert_rings', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
         await db.prepare(`DELETE FROM ${table} WHERE userId=?`).run(userId);
       for (const table of ['project_memberships', 'task_subscribers']) await db.prepare(`DELETE FROM ${table} WHERE principalKey=?`).run(principal);
       await db.prepare('DELETE FROM principal_grants WHERE principalId=?').run(principal);
+      // Which devices they had (labels like "Chrome on Android") and why each went: theirs alone, kept for nothing else.
+      await db.prepare("DELETE FROM audit_log WHERE scopeKey=? AND action IN ('push-device.added', 'push-device.removed')").run(principal);
       await db.prepare('UPDATE preview_leases SET revokedAt=? WHERE createdBy IN (?,?)').run(Date.now(), userId, principal);
       // Every task's permission to act for them is revoked, keeping nothing of
       // them but that it was (a tombstone naming its task: never restored).

@@ -205,7 +205,7 @@ describe('paid-launch policies', () => {
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!;
     const text = [...apps.paragraphs, ...(apps.bullets ?? [])].join(' ');
     expect(text).toContain('stores the device’s push token');
-    expect(text).toContain('tavya receives and keeps no audio');
+    expect(text).toContain('tavya keeps no audio');
     expect(text).toContain('never your password');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('Google (Firebase Cloud Messaging)');
   });
@@ -217,6 +217,27 @@ describe('paid-launch policies', () => {
     expect(dictation).toContain('tavya does not store the audio');
     const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
     expect(openRouter).toContain('the audio of dictated phrases');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('charges computers at twice list and everything else at what tavya pays plus fees, as a new policy version (2026-12-15.1)', () => {
+    const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
+    expect(billing).toContain('Managed computers are charged against the month’s amount at twice the provider’s list price');
+    expect(billing).toContain('the images, video, speech, dictation and paid app tools they buy through tavya. These are charged at what tavya pays for them: '
+      + 'the provider’s charge as it reports it, plus the fees tavya pays to buy it (OpenRouter’s 5.5%) and to take payment for credit (10%): '
+      + '1.17× what OpenRouter charged, 1.11× what other providers charged.');
+    expect(billing).not.toContain('twice what the model’s provider charged');
+    expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
+  });
+
+  it('says Android dictation goes to tavya\'s transcription, in the browser and the app (2026-12-10.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const dictation = privacy.sections.find((section) => section.heading === 'Dictation')!.paragraphs.join(' ');
+    expect(dictation).toContain('On Android (in any browser and in the tavya app)');
+    expect(dictation).toContain('the browser’s or phone’s own recognizer takes over');
+    const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!.bullets!.join(' ');
+    expect(apps).toContain('On Android the app records and tavya transcribes');
+    expect(apps).toContain('tavya keeps no audio');
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
@@ -242,6 +263,20 @@ describe('paid-launch policies', () => {
     expect(text).toContain('which also signs the task’s browser out of that site');
     expect(text).toContain('the task’s computer can read what its browser holds');
     expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says what camera backup reads and sends, only when it is turned on (2026-12-14.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Phone apps')!;
+    const phones = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(phones).toContain('Camera backup: only when you turn it on');
+    expect(phones).toContain('the originals of new photos and videos');
+    expect(phones).toContain('in the background');
+    expect(phones).toContain('Deleting a photo on the phone does not delete it from tavya');
+    expect(phones).not.toContain('do not read your contacts, location or photos');
+    expect(phones).toContain('read your photos only for Camera backup');
+    // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped: one new version.
+    expect(POLICY_VERSION).toBe('2026-12-17.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -283,7 +318,7 @@ describe('paid-launch policies', () => {
     const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
     expect(billing).toContain('a new organization gets a free trial of $5 of managed compute, usable for its first 14 days, once per person');
     expect(billing).toContain('does not renew and expires unused at its end');
-    expect(billing).toContain('at twice what the model’s provider charged tavya for it');
+    expect(billing).toContain('the included model, where tavya offers one');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('OpenRouter — prompts');
   });
 

@@ -30,6 +30,7 @@ it.each(cases)('keeps the $name sidebar whole and in view', async ({ width, tabs
     const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: app });
     await page.evaluate((tabs) => (globalThis as any).eval(`
       const proj = { id: 'proj', name: 'pramana', organizationId: 'org' };
