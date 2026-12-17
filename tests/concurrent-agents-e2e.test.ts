@@ -229,4 +229,53 @@ describe('concurrent agents end to end (real Temporal, real checkouts, mock agen
     await finish(handle);
     fs.rmSync(data, { recursive: true, force: true });
   }, 120_000);
+
+  /** A task whose main agent asks for Review while Agent 1 still works, then Agent 1 stops (so-arena#6). */
+  const stoppedAfterReviewAsked = async (name: string) => {
+    const repo = await makeRepo(name);
+    const taskId = newId('task');
+    const handle = await start(taskId, input({ taskId, repo, title: 'Agent stops', prompt: 'Work.\n@sleep 3000\n@write main.txt :: from main' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    await handle.executeUpdate('updateParams', { args: [{ 'agent:agent-1': { provider: 'mock' } }] });
+    await handle.signal('followUp', { id: newId('m'), role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), to: ['agent:agent-1'],
+      text: 'Slow work.\n@sleep 9000\n@noprogressonce' });
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('subagent');
+    await expect.poll(async () => (await view(handle)).status, { timeout: 40_000 }).toBe('blocked');
+    return handle;
+  };
+
+  it('an agent that stops after Review was asked holds the task in Do, stopped, with Retry; Confirm cannot land it; Retry runs it again, then Review', async () => {
+    const handle = await stoppedAfterReviewAsked('stop-retry');
+    let v = await view(handle);
+    expect(v.stage).toBe('do');
+    expect(v.waitingFor).toMatchObject({ kind: 'human', reason: 'error', participant: 'agent-1' });
+    expect(v.error).toMatch(/^Agent 1 stopped: The agent made no progress/);
+    expect(agent1(v)?.stopped?.error).toMatch(/made no progress/);
+    expect(v.actions.map((a: any) => a.label)).toEqual(expect.arrayContaining(['Retry', 'Review anyway']));
+    expect(v.actions.some((a: any) => a.name === 'confirm')).toBe(false);
+    // Confirm sent anyway: nothing is in Review, nothing lands.
+    await handle.signal('confirm');
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    v = await view(handle);
+    expect(v.stage).toBe('do');
+    expect(v.status).toBe('blocked');
+    // Retry: Agent 1 runs again; its Stopped clears at once, and Review follows its work.
+    await handle.signal('retry');
+    await expect.poll(async () => agent1(await view(handle))?.stopped, { timeout: 20_000 }).toBeUndefined();
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 60_000 }).toBe('review');
+    v = await view(handle);
+    expect(v.error).toBeFalsy();
+    expect(v.waitingFor?.participant).toBeUndefined();
+    await finish(handle);
+  }, 150_000);
+
+  it('Review anyway takes a task held for a stopped agent to Review, as Open PR does', async () => {
+    const handle = await stoppedAfterReviewAsked('stop-review');
+    await handle.signal('openPr', { userId: 'user:ann' });
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 40_000 }).toBe('review');
+    const v = await view(handle);
+    expect(v.status).not.toBe('blocked');
+    expect(v.actions.some((a: any) => a.name === 'confirm')).toBe(true);
+    await finish(handle);
+  }, 150_000);
 });

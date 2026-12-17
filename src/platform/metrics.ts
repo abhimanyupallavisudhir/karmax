@@ -1,6 +1,6 @@
 import type { Store } from '../store/db.js';
 import {
-  boundedDim, branchCiRun, CI_CLASSES, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
+  boundedDim, branchCiRun, CI_CLASSES, MODEL_FAILURE_EVENT, modelFailureDim, parseModelFailureDim, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
   parseSetupSummary, SETUP_CAUSES, SETUP_ENDED_EVENT, setupCause, setupPhaseLabel, setupSummaryFromSteps, setupTimeRose, taskOutcome, THRESHOLD_RULES,
   type MetricName, type RateWindows, type RuleFinding, type SetupSummary, type TaskOutcome, type ThresholdRuleId, type Thresholds,
 } from '../domain/metrics.js';
@@ -35,7 +35,7 @@ import { consoleOrigin, taskPath } from '../domain/console-links.js';
 export const METRIC_EVENT_TYPES = [
   'view.updated', 'world.resized', 'world.hibernated', 'world.auto-sized',
   'github.ci.rerun-requested', 'github.ci.target-red', 'github.ci.elsewhere-red', 'github.ci.repair-requested', 'github.ci.validation-current',
-  SETUP_ENDED_EVENT,
+  SETUP_ENDED_EVENT, MODEL_FAILURE_EVENT,
 ] as const;
 /** Project events: every GitHub delivery is one (src/integrations/github-app.ts inboxEvents), and each release says so. */
 export const METRIC_PROJECT_EVENT_TYPES = ['github.workflow_run.completed', 'tavya.deployed'] as const;
@@ -296,6 +296,14 @@ export class MetricsLedger {
       if (status === 'done' || status === 'cancelled' || !['merge', 'pr'].includes(stage)) closeCiWait(ts);
       state.status = status;
       if (rawStage !== 'escalated') state.stage = rawStage;
+      return;
+    }
+    // A turn its model provider failed: written as it is recorded, by kind, context size, effort, harness and model.
+    if (type === MODEL_FAILURE_EVENT) {
+      const dim = modelFailureDim(payload);
+      const drops = Number(payload.drops);
+      if (dim) add({ id: factId('modelfail', taskId, seq), metric: 'model.failure', dim, at: ts,
+        value: Number.isFinite(drops) && drops > 0 ? Math.round(drops) : 0 });
       return;
     }
     if (type === SETUP_ENDED_EVENT) {
@@ -919,6 +927,14 @@ export interface SetupReport {
   recordedFrom?: string;
 }
 
+export interface ModelFailureRow {
+  kind: string; context: string; effort: string; harness: string; model: string;
+  /** Failed turns (or stops) in the period and the one before. */
+  now: number; prev: number;
+  /** Requests the provider dropped in them, this period. */
+  drops: number;
+}
+
 export interface MetricsReport {
   organizationId: string; projectId?: string;
   /** UTC days: the last `days` (today included) against as many before. */
@@ -939,7 +955,9 @@ export interface MetricsReport {
     setupFailures: Compared;
     setupByCause: Array<{ cause: string; label: string; now: number; prev: number }>; resized: Record<string, number>;
     /** Each time a task stopped on an error for someone to fix, whatever came of it; by the stage it stopped in. */
-    stops: Compared; stopsByStage: Record<string, number> };
+    stops: Compared; stopsByStage: Record<string, number>;
+    /** Turns a model provider failed (`model.failure`), by kind, context bucket, effort, harness and model: this period and the one before. */
+    modelFailures: ModelFailureRow[] };
   setup: SetupReport;
   ci: { failures: Record<string, Compared>; reruns: Compared; rerunsByReason: Record<string, number>;
     hoursWaitedOnTarget: { total: Compared; median: number | null };
@@ -956,6 +974,20 @@ export interface MetricsReport {
   incidents: Array<{ id: string; rule: string; label: string; scope: string; projectId?: string; openedAt: string; closedAt?: string;
     summary: string; examples: string[] }>;
   thresholds: Thresholds;
+}
+
+/** `model.failure` rows grouped by their dim: counts now and before, drops now; most first. */
+function modelFailures(rows: ReadonlyArray<{ day: number; metric: string; dim: string; count: number; total: number }>,
+  firstDay: number, today: number, previousFirst: number): ModelFailureRow[] {
+  const by = new Map<string, { now: number; prev: number; drops: number }>();
+  for (const row of rows) {
+    if (row.metric !== 'model.failure' || row.day < previousFirst || row.day > today) continue;
+    const entry = by.get(row.dim) ?? { now: 0, prev: 0, drops: 0 };
+    if (row.day >= firstDay) { entry.now += row.count; entry.drops += row.total; } else entry.prev += row.count;
+    by.set(row.dim, entry);
+  }
+  return [...by].map(([dim, entry]) => ({ ...parseModelFailureDim(dim), now: Math.round(entry.now), prev: Math.round(entry.prev), drops: Math.round(entry.drops) }))
+    .sort((a, b) => b.now - a.now || b.drops - a.drops || b.prev - a.prev || a.model.localeCompare(b.model));
 }
 
 const isoDay = (day: number) => new Date(day * DAY_MS).toISOString().slice(0, 10);
@@ -1143,6 +1175,7 @@ export async function metricsReport(store: Store, organizationId: string, option
         .sort((a, b) => b.now - a.now || b.prev - a.prev),
       resized: dims('world.resized'),
       stops: cmp('task.stopped'), stopsByStage: dims('task.stopped'),
+      modelFailures: modelFailures(rows, firstDay, today, previousFirst),
     },
     setup: {
       runs: compared(ready, readyPrev),

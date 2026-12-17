@@ -145,6 +145,9 @@ export interface RemoteAcpTurn {
   /** Where the stall guard leaves its record (KARMAX_OPENCODE_STALL_FILE),
    * in the turn's private files. */
   stallFile: string;
+  /** Where the stall guard counts the provider's failed requests
+   * (KARMAX_OPENCODE_PROVIDER_FILE), in the turn's private files. */
+  providerFile: string;
   /** Imports the session before the harness starts, when the sandbox lacks it. */
   prelude?: string;
   /** Removes the turn's private files. */
@@ -224,6 +227,7 @@ export async function prepareRemoteAcpTurn(world: World, opts: { provider: Provi
     promptFile,
     plugins: plugins.map((plugin) => `file://${path.posix.join(world.handle.root, plugin.relative)}`),
     stallFile: path.posix.join(world.handle.root, turnRelative, 'model-stall.json'),
+    providerFile: path.posix.join(world.handle.root, turnRelative, 'model-provider.json'),
     ...(prelude ? { prelude } : {}),
     async cleanup() {
       await world.exec('rm', ['-rf', '--', path.posix.join(world.handle.root, turnRelative)]).catch(() => undefined);

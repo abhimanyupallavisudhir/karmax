@@ -2,6 +2,7 @@ import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './typ
 import { briefed } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { ProviderCapacityFull, ProviderStreamError, providerErrorFromMessage } from './limits.js';
+import { AgentMadeNoProgress } from './no-progress.js';
 import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/types.js';
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
@@ -62,6 +63,8 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  *   @inputlostonce                  the FIRST time per world, run the real Agent SDK over an
  *                                   agent in a sandbox whose input fails once, failing as the
  *                                   Claude adapter does (a lost channel; tavya-error a4e530f886122123)
+ *   @noprogressonce                 the FIRST time per world, stop as the no-progress guard
+ *                                   does (10 empty responses over 31 minutes; so-arena#6)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -513,6 +516,15 @@ export class MockAdapter implements AgentAdapter {
         case 'failworld':
           failingWorlds.set(input.world.handle.id, rest || 'mock persistent failure');
           throw providerErrorFromMessage('mock', failingWorlds.get(input.world.handle.id)!);
+        case 'noprogressonce': {
+          const key = `${input.world.handle.id}:noprogress:${rest}`;
+          if (!failedOnce.has(key)) {
+            failedOnce.add(key);
+            throw new AgentMadeNoProgress(10, 31 * 60_000);
+          }
+          outputs.push('recovered from no progress');
+          break;
+        }
         case 'failonce': {
           const key = `${input.world.handle.id}:${rest}`;
           if (!failedOnce.has(key)) {
