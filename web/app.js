@@ -33918,7 +33918,10 @@ function deciderLineHtml(request, why = '') {
     || (request?.mayApprove === true || request?.mayDecide === true ? { who: 'you', why }
       : request?.waitingOn ? { who: request.waitingOn, why } : null);
   if (!decider?.who) return '';
-  return `<div class="request-decider">Decided by: ${esc(decider.who)}${decider.why ? ` ${policyTip(decider.why)}` : ''}</div>`;
+  // One approver named: their approval budget beside them, as wherever an approver shows.
+  const approvers = (request?.audience || []).filter((selector) => approvalPrincipal(selector));
+  const pill = approvers.length === 1 ? approvalPillSlot(approvers[0]) : '';
+  return `<div class="request-decider">Decided by: ${esc(decider.who)}${pill}${decider.why ? ` ${policyTip(decider.why)}` : ''}</div>`;
 }
 // Whom a card waits on, beside where its buttons would be, when its foot doesn't already say so.
 function waitingUnlessDecider(request, why) {
@@ -34514,7 +34517,7 @@ async function wireInstallationComposioCard() {
   try {
     const config = await api('/api/connections/config');
     if (!box.isConnected) return;
-    const tip = 'One Composio project API key serves every organization. People connect their own accounts in Settings → Connected apps or the Tools picker and choose which projects may use them.';
+    const tip = 'One Composio project API key serves every organization. People connect their own accounts in Settings → Vault & payments or the Tools picker and choose which projects may use them.';
     box.innerHTML = config.canConfigure
       ? `<form data-composio-config class="setting-rows">${instRow(`API key ${policyTip(tip)}`,
         `<input class="setting-input" type="password" name="apiKey" placeholder="${config.configured ? 'Saved — paste to replace' : 'Composio project API key'}" autocomplete="new-password" required aria-label="Composio project API key">`,
