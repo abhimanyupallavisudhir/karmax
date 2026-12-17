@@ -317,7 +317,8 @@ final class BackgroundUploads: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let entry = waiting.removeValue(forKey: task.taskIdentifier); lock.unlock()
-        guard let (done, box) = entry else { return } // a part from a run the app was killed in: the next run asks for the offset
+        guard let entry else { return } // a part from a run the app was killed in: the next run asks for the offset
+        let (done, box) = entry
         box.response = task.response as? HTTPURLResponse
         box.error = error
         done.signal()
