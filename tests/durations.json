@@ -127,6 +127,8 @@
   "tests/browsing-relay.test.ts": 0.5,
   "tests/bundled-start.test.ts": 0.1,
   "tests/caddy-build.test.ts": 0.2,
+  "tests/camera-backup.browser.test.ts": 25,
+  "tests/camera-backup.test.ts": 170,
   "tests/canary-script.test.ts": 0,
   "tests/card-fill.test.ts": 1.1,
   "tests/card-form.test.ts": 0.1,
