@@ -374,6 +374,30 @@ restic data on local disk (8 vCPU / 8 GB E2B). `npx tsx benchmarks/files-sync-en
   0.81 s (79 MiB/s, so the whole file would take ≈ 65 s); the engine's memory 6 MB. Uploading it (resumable) took
   129 s (40 MiB/s).
 
+## tavya in File Explorer (files-explorer-windows-*)
+
+`tavya-files.exe bench` (task #1550, F4 — wiki `features/project-files` § Desktop sync (Windows)): the Cloud Files layer
+over the sync engine on GitHub Actions' Windows runner (4 vCPU, Windows 10.0.26100), against the engine's **in-memory**
+tavya, so it measures what Windows and the layer add (the server's share is the section above). Files are used from
+another process, as Explorer and apps use them. desktop.yml runs it on request (`benchmark`, or `[bench]` in a pull
+request's title), once as is and once with Defender's real-time scanning off.
+[files-explorer-windows-2026-12-17.json](files-explorer-windows-2026-12-17.json):
+
+| | real-time scan on | off |
+|---|---|---|
+| **A folder of 100,000 files**, first open | **89 s** (engine 8.4 s, Windows making placeholders 80 s, the layer's index 0.7 s) | 82 s |
+| the same folder again | 86 ms | 81 ms |
+| **10,000 log rows** (new files in a folder open here), signal → placeholders | **5.9 s** | 4.8 s |
+| **A 5 GiB file**: first 1 MiB / last 1 MiB | **50 ms** / 77 ms | 106 ms / 3 ms |
+| 64 MiB from its middle | 1.76 s (36 MiB/s) | 1.42 s (45 MiB/s) |
+| on disk afterwards / provider's peak memory | 73 MiB / 172 MiB | 77 MiB / 176 MiB |
+
+- A big folder's first listing is Windows' own cost: creating 100,000 placeholder files took 54–80 s on different
+  runners (~0.5–0.8 ms each), with or without real-time scanning; listing it again is instant. Handing Windows each page
+  as it was read (to overlap the engine's 8 s) hung the listing and was reverted: Windows wants the real total.
+- Reads: Windows asks for the next pages while the first are still arriving; each fetching 8 MiB ahead fetched the same
+  bytes several times (14 MiB/s, run 50048977389). Read-ahead now stops where a download of that file in flight begins.
+
 ## WebDAV over Files (webdav-*)
 
 `scripts/bench-webdav.ts` (task #1458, Files F1): the gateway in its own process (`scripts/bench-files-resumable-server.ts`)
