@@ -3169,7 +3169,7 @@ describe('PR stage (remote policy "pr")', () => {
       base: 'main', target: 'main', kind: 'worktree' });
     // The companion was enrolled from its network source while attached …
     handle.repos![1]!.source = companionRepository.sshUrl;
-    const durable = (await core.store.updateWorldCheckouts((await core.store.currentWorld(task.id))!, handle.repos!)) as typeof handle;
+    const durable = (await core.store.updateWorldCheckouts((await core.store.currentWorld(task.id))!, () => handle.repos!)) as typeof handle;
     // … and detached again before the task landed (or, uncatalogued, it is a
     // repository tavya has no identity for at all).
     (await core.store.detachProjectRepository(project.id, companionRepository.id));
