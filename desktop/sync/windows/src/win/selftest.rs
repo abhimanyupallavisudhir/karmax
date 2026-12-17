@@ -18,16 +18,39 @@ use tavya_sync::SyncEngine;
 
 struct Run { steps: Vec<Value>, started: Instant }
 
+/// The step running now and since when, and the steps done: a watchdog reads them if one never returns.
+static NOW: std::sync::Mutex<Option<(String, Instant, Vec<Value>, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+/// A step longer than this is stuck (a file-system call Windows never completed): the report so far is written and
+/// the process exits, so CI says which step instead of hanging.
+const STUCK: Duration = Duration::from_secs(180);
+
 impl Run {
     fn step(&mut self, name: &str, work: impl FnOnce() -> Result<Value, String>) -> Result<(), String> {
         let at = Instant::now();
+        eprintln!("selftest: {name}…");
+        if let Ok(mut now) = NOW.lock() { if let Some(n) = now.as_mut() { n.0 = name.to_string(); n.1 = at; n.2 = self.steps.clone(); } }
         let outcome = work();
         let ms = at.elapsed().as_millis() as u64;
+        eprintln!("selftest: {name}: {} in {ms} ms", if outcome.is_ok() { "ok" } else { "FAILED" });
         match outcome {
             Ok(detail) => { self.steps.push(json!({ "step": name, "ok": true, "ms": ms, "detail": detail })); Ok(()) }
             Err(why) => { self.steps.push(json!({ "step": name, "ok": false, "ms": ms, "error": why })); Err(format!("{name}: {why}")) }
         }
     }
+}
+
+fn watchdog(report: Option<PathBuf>) {
+    *NOW.lock().unwrap_or_else(|p| p.into_inner()) = Some((String::new(), Instant::now(), Vec::new(), report));
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let now = NOW.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((step, since, steps, report)) = now.as_ref() else { return };
+        if step.is_empty() || since.elapsed() < STUCK { continue; }
+        let stuck = json!({ "ok": false, "error": format!("{step}: stuck for {}s", since.elapsed().as_secs()), "report": { "steps": steps } });
+        eprintln!("{stuck}");
+        if let Some(file) = report { let _ = std::fs::write(file, serde_json::to_vec_pretty(&stuck).unwrap_or_default()); }
+        std::process::exit(3);
+    });
 }
 
 fn wait(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Result<Value, String> {
@@ -49,7 +72,11 @@ fn attrib(flags: &[&str], path: &Path) -> Result<(), String> {
 }
 
 /// Runs the scenario in a new folder under `base`; the report, or the step that failed (with the report so far).
-pub fn run(base: &Path) -> Result<Value, (String, Value)> {
+pub fn run(base: &Path) -> Result<Value, (String, Value)> { run_reporting(base, None) }
+
+/// As `run`, writing the report to `report` too if a step gets stuck.
+pub fn run_reporting(base: &Path, report: Option<PathBuf>) -> Result<Value, (String, Value)> {
+    watchdog(report);
     let mut run = Run { steps: Vec::new(), started: Instant::now() };
     let tag = format!("selftest-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
     let folder = base.join(&tag);
@@ -69,6 +96,7 @@ pub fn run(base: &Path) -> Result<Value, (String, Value)> {
     }
     let _ = std::fs::remove_dir_all(&folder);
     let _ = std::fs::remove_dir_all(&state_dir);
+    *NOW.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let report = json!({ "packaged": service_packaged(), "windows": windows_version(), "ms": run.started.elapsed().as_millis() as u64, "steps": run.steps });
     match outcome { Ok(()) => Ok(report), Err(why) => Err((why, report)) }
 }

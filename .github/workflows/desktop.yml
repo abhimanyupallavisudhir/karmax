@@ -41,6 +41,10 @@ on:
         description: Build the Mac app too (always when releasing)
         type: boolean
         default: true
+      benchmark:
+        description: Measure tavya in File Explorer at size (100,000 files, 10,000 log rows, 5 GiB; ~15 min)
+        type: boolean
+        default: false
   push:
     # Branches are covered by their pull request run.
     branches: [master]
@@ -392,6 +396,7 @@ jobs:
       # tavya's changes, a conflict, a full storage and lost write access (desktop/sync/windows/src/win/selftest.rs).
       - name: Sync engine and the Cloud Files layer (cargo test)
         working-directory: desktop/sync
+        timeout-minutes: 20
         run: cargo test --locked -p tavya-sync -p tavya-cloud-files -- --nocapture
       # Each check below runs even when one before it failed (each needs only what it builds), so one run says all.
       - name: Build tavya-files.exe
@@ -498,7 +503,23 @@ jobs:
         shell: bash
         env:
           TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
+        timeout-minutes: 15
         run: npx vitest run tests/files-explorer.test.ts
+      # On request (a manual run's `benchmark`, or "[bench]" in the pull request's title): results in the artifact,
+      # committed to benchmarks/results/ by hand.
+      - name: Measure tavya in File Explorer (benchmarks/files-explorer.ts)
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
+        working-directory: .
+        shell: bash
+        env:
+          TAVYA_FILES_EXE: ${{ github.workspace }}/desktop/sync/target/release/tavya-files.exe
+        run: npx tsx benchmarks/files-explorer.ts --files 100000 --rows 10000 --big-gib 5 --out "$RUNNER_TEMP/files-explorer.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
+        with:
+          name: files-explorer-benchmark
+          path: ${{ runner.temp }}/files-explorer.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:

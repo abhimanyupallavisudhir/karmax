@@ -7,7 +7,7 @@ use std::sync::Arc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::IO::CancelIoEx;
+use windows::Win32::System::IO::CancelSynchronousIo;
 
 pub enum Event {
     /// Something at this full path was made, written, renamed into place or had its attributes changed (pinned…).
@@ -58,11 +58,21 @@ impl Watcher {
 }
 
 impl Drop for Watcher {
+    /// The watching thread waits inside a synchronous ReadDirectoryChangesW, which only CancelSynchronousIo on that thread
+    /// ends (CancelIoEx does not): cancelled until it has gone (a cancel landing just before it enters the call misses,
+    /// so it is repeated), then joined; one that never goes is let go rather than hanging whoever drops this.
     fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
         self.stopped.store(true, Ordering::SeqCst);
         let handle = HANDLE(self.handle as *mut _);
-        unsafe { let _ = CancelIoEx(handle, None); }
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() {
+            let started = std::time::Instant::now();
+            while !thread.is_finished() && started.elapsed() < std::time::Duration::from_secs(5) {
+                unsafe { let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle())); }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if thread.is_finished() { let _ = thread.join(); }
+        }
         unsafe { let _ = CloseHandle(handle); }
     }
 }

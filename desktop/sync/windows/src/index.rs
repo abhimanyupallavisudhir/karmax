@@ -24,7 +24,7 @@ impl Index {
         let conn = Connection::open(file)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS placed (id TEXT PRIMARY KEY, path TEXT NOT NULL COLLATE NOCASE UNIQUE, folder INTEGER NOT NULL, version TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
@@ -55,6 +55,22 @@ impl Index {
                       ON CONFLICT(id) DO UPDATE SET path = excluded.path, folder = excluded.folder, version = excluded.version",
             params![placed.id, placed.path, placed.folder as i64, placed.version])?;
         Ok(())
+    }
+
+    /// Notes many placeholders in one transaction (a folder listed, a burst of tavya's changes).
+    pub fn put_many(&self, placed: &[Placed]) -> rusqlite::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut clear = tx.prepare_cached("DELETE FROM placed WHERE path = ?1 AND id <> ?2")?;
+            let mut insert = tx.prepare_cached("INSERT INTO placed (id, path, folder, version) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(id) DO UPDATE SET path = excluded.path, folder = excluded.folder, version = excluded.version")?;
+            for p in placed {
+                clear.execute(params![p.path, p.id])?;
+                insert.execute(params![p.id, p.path, p.folder as i64, p.version])?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn set_version(&self, id: &str, version: &str) -> rusqlite::Result<()> {
@@ -135,6 +151,19 @@ mod tests {
         assert_eq!(index.remove_tree("z/b").unwrap(), 2);
         assert_eq!(index.by_id("i3").unwrap(), None);
         assert_eq!(index.folders().unwrap().iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), vec!["z"]);
+    }
+
+    #[test]
+    fn notes_many_at_once() {
+        let index = Index::memory();
+        index.put(&placed("i1", "big/a.txt", false)).unwrap();
+        let many: Vec<Placed> = (0..10_000).map(|n| placed(&format!("i{}", n + 10), &format!("big/f{n}.txt"), false)).collect();
+        index.put_many(&many).unwrap();
+        assert_eq!(index.count().unwrap(), 10_001);
+        assert_eq!(index.by_path("BIG/F9999.TXT").unwrap().unwrap().id, "i10009");
+        // The same rule as one at a time: another item at a path replaces it.
+        index.put_many(&[placed("i2", "big/a.txt", false)]).unwrap();
+        assert_eq!(index.by_id("i1").unwrap(), None);
     }
 
     #[test]

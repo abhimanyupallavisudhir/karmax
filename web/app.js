@@ -41888,6 +41888,7 @@ async function renderSitePage(path = '/docs') {
 function downloadTarget(agent = navigator.userAgent, platform = navigator.platform || '') {
   if (/iPhone|iPad|Android/i.test(agent)) return null;
   if (/Macintosh|Mac OS X/.test(agent)) return { file: 'tavya-mac.dmg', label: 'Download for Mac' };
+  if (/Windows NT/.test(agent)) return { file: 'tavya-windows-x64.exe', label: 'Download for Windows' };
   if (!/Linux|X11/.test(agent)) return null;
   const arch = /aarch64|arm64|armv8/i.test(`${platform} ${agent}`) ? 'arm64' : 'x64';
   // Debian and Ubuntu say so in some browsers' user agent; otherwise the AppImage runs anywhere.
@@ -41917,7 +41918,8 @@ async function enhanceDownloadPage() {
   const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
   const version = $('#download-version');
   if (!version) return;
-  if (latest && !latest.version) {
+  // No release yet, or none with this computer's file yet (Windows' first): coming soon.
+  if (latest && (!latest.version || !latest.files?.[target.file])) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
   } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');

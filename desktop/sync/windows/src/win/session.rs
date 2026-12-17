@@ -191,7 +191,7 @@ impl Session {
             let batch: Vec<NewPlaceholder> = chunk.iter().map(|item| placeholder(item)).collect();
             let last = (n + 1) * BATCH >= total;
             if cf::transfer_placeholders(&request, cf::ok(), &batch, total, last).is_err() { return; }
-            for item in chunk { let _ = self.index.put(&placed(item)); }
+            let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
         }
     }
 
@@ -338,7 +338,16 @@ impl Session {
                 Err(SyncError::AnchorExpired) => { self.reconcile(); return true; }
                 Err(error) => { self.set_problem(Some(&error)); return changed; }
             };
-            for item in &page.updated { self.apply(plan::for_update(item, self.index.by_id(&item.id).ok().flatten().as_ref())); }
+            // New items are made folder by folder in batches (10,000 files added at once are a few calls, not 10,000);
+            // anything else is applied as it comes, after the new items before it.
+            let mut new_items: Vec<Item> = Vec::new();
+            for item in &page.updated {
+                match plan::for_update(item, self.index.by_id(&item.id).ok().flatten().as_ref()) {
+                    Action::Create { item } => new_items.push(item),
+                    other => { self.create_all(std::mem::take(&mut new_items)); self.apply(other); }
+                }
+            }
+            self.create_all(new_items);
             for id in &page.deleted { self.apply(plan::for_delete(id, self.index.by_id(id).ok().flatten().as_ref())); }
             anchor = page.anchor;
             let _ = self.index.set_meta("anchor", &anchor);
@@ -392,17 +401,34 @@ impl Session {
         out
     }
 
+    /// Placeholders for new items, a batch per folder: only in folders here that were already listed (else listing
+    /// them brings these).
+    fn create_all(&self, items: Vec<Item>) {
+        if items.is_empty() { return; }
+        let mut by_folder: Vec<(String, Vec<Item>)> = Vec::new();
+        for item in items {
+            let parent = tavya_sync::paths::parent(&item.path).to_string();
+            match by_folder.iter_mut().find(|(p, _)| *p == parent) { Some((_, list)) => list.push(item), None => by_folder.push((parent, vec![item])) }
+        }
+        for (parent, items) in by_folder {
+            let full = self.full(&parent);
+            if !Path::new(&full).is_dir() || cf::partial(&full) { continue; }
+            let mut seen = HashSet::new();
+            let fresh: Vec<Item> = items.into_iter().filter(|i| seen.insert(names::fold(&i.name)) && !Path::new(&self.full(&i.path)).exists()).collect();
+            for chunk in fresh.chunks(BATCH) {
+                let made: Vec<NewPlaceholder> = chunk.iter().map(placeholder).collect();
+                let Ok(results) = cf::create_placeholders(&full, &made) else { continue };
+                let done: Vec<Placed> = chunk.iter().zip(results).filter(|(_, r)| r.is_ok()).map(|(i, _)| placed(i)).collect();
+                let _ = self.index.put_many(&done);
+            }
+        }
+    }
+
     fn apply(&self, action: Action) {
         match action {
             Action::Nothing => {}
-            Action::Create { item } => {
-                let parent = self.full(tavya_sync::paths::parent(&item.path));
-                // Not shown here yet, or not listed yet: opening it lists it, with this item.
-                if !Path::new(&parent).is_dir() || cf::partial(&parent) || Path::new(&self.full(&item.path)).exists() { return; }
-                if let Ok(results) = cf::create_placeholders(&parent, &[placeholder(&item)]) {
-                    if results.first().is_some_and(|r| r.is_ok()) { let _ = self.index.put(&placed(&item)); }
-                }
-            }
+            // Not shown here yet, or not listed yet: opening it lists it, with this item.
+            Action::Create { item } => self.create_all(vec![item]),
             Action::Move { from, item, contents_changed } => {
                 let target_parent = self.full(tavya_sync::paths::parent(&item.path));
                 let (source, target) = (self.full(&from), self.full(&item.path));

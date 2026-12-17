@@ -281,3 +281,11 @@ pub fn report_status(folder: &str, problem: Option<&str>) -> Result<()> {
         CfReportSyncStatus(&HSTRING::from(folder), Some(buffer.as_ptr() as *const CF_SYNC_STATUS))
     }
 }
+
+/// Bytes of a file actually on this disk (a placeholder holds only what was downloaded).
+pub fn on_disk(path: &str) -> Option<u64> {
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(&HSTRING::from(path), Some(&mut high)) };
+    if low == INVALID_FILE_SIZE && high == 0 { return None; }
+    Some(((high as u64) << 32) | low as u64)
+}

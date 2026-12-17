@@ -280,6 +280,7 @@ pub fn state(path: &str) -> Value {
         "id": placeholder.as_ref().and_then(|s| s.identity.as_ref().map(|i| i.id.clone())),
         "version": placeholder.as_ref().and_then(|s| s.identity.as_ref().map(|i| i.version.clone())),
         "partial": Path::new(path).is_dir().then(|| cf::partial(path)),
+        "onDisk": cf::on_disk(path),
     })
 }
 

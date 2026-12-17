@@ -39,7 +39,7 @@ fn command(args: &[String]) -> Result<Value, String> {
         "registered" => Ok(service::registered()),
         "selftest" => {
             let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);
-            let outcome = tavya_cloud_files::win::selftest::run(&base);
+            let outcome = tavya_cloud_files::win::selftest::run_reporting(&base, flag(args, "--report").map(std::path::PathBuf::from));
             // Inside an MSIX (Invoke-CommandInDesktopPackage) nothing reads stdout: the report goes to a file too.
             if let Some(file) = flag(args, "--report") {
                 let written = match &outcome { Ok(report) => json!({ "ok": true, "report": report }), Err((why, report)) => json!({ "ok": false, "error": why, "report": report }) };
