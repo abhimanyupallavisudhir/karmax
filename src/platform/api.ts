@@ -72,7 +72,7 @@ import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
   normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
-import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
+import { CEO_TEMPLATE_ID, STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
 import { newId } from '../util/id.js';
@@ -179,7 +179,7 @@ import { slug } from '../cli/refs.js';
 import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
-import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
+import { CEO_PRINCIPAL, ensureCeo, projectCeo, retiredCeoKey, startCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
@@ -190,6 +190,7 @@ import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { forkSourceRan, turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
+import { textRecipients } from '../domain/recipients.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
 import { lifecycleReplacementKey } from './lifecycle-replacement.js';
@@ -301,7 +302,6 @@ function withoutCoordinatorCancel(actions: TaskView['actions'], task?: Pick<Task
   return task && coordinatorSetting(task.params) ? actions.filter((action) => action.name !== 'cancel' && action.name !== 'finish') : [...actions];
 }
 /** A CEO a person retired, with its project: Restore makes it the CEO again. */
-const retiredCeoKey = (taskId: string) => `ceo:retired:${taskId}`;
 // Human-facing stage names. `do` is the replay-stable internal key; a person
 // reads it as "Working" (the console's stageLabel says the same).
 const stageName = (stage: string) => stage === 'human'
@@ -2950,9 +2950,9 @@ export class KarmaxApi {
           ...(wikiRepository ? [`${wikiRepository.owner}/${wikiRepository.name}`] : []),
         ])];
         const accountId = githubAccountId;
-        const creatorCanMerge = Boolean(accountId && slugs.length && (await Promise.all(slugs.map((slug) =>
-          this.deps.githubApp!.repositoryPermission(createdBy.userId, slug, accountId).catch(() => undefined))))
-          .every((permission) => permission?.canMerge));
+        // GitHub not answering throws (GitHubUnreachableError) and so warns of
+        // nothing: only GitHub's own no is worth a warning.
+        const creatorCanMerge = Boolean(accountId && (await canMergeAll(this.deps.githubApp, createdBy.userId, slugs, accountId)));
         if (!creatorCanMerge && slugs.length) {
           const confirmer = manifest.params.find((field) => field.type === 'confirmer');
           const layers = confirmer ? confirmLayersOf(resolved[confirmer.name] as any) : [];
@@ -2961,9 +2961,7 @@ export class KarmaxApi {
           for (const userId of routedUsers) {
             const reviewerAccount = (await this.deps.githubApp.activeUserAccountId(userId));
             if (!reviewerAccount) continue;
-            const permissions = await Promise.all(slugs.map((slug) =>
-              this.deps.githubApp!.repositoryPermission(userId, slug, reviewerAccount).catch(() => undefined)));
-            if (permissions.every((permission) => permission?.canMerge)) { routedEligible = true; break; }
+            if (await canMergeAll(this.deps.githubApp, userId, slugs, reviewerAccount)) { routedEligible = true; break; }
           }
           if (!routedEligible) {
             const warning = 'The task creator cannot merge every GitHub repository and no selected human Review step currently routes to a connected person who can. The task may proceed, but it will stop at Merge for an eligible human.';
@@ -5298,6 +5296,7 @@ export class KarmaxApi {
     const project = (await this.deps.store.getProject(projectId));
     if (!project) throw new NotFoundError(`no project ${projectId}`);
     const judge = (await projectJudge(this.deps.store, projectId));
+    const ceo = await projectCeo(this.deps.store, projectId);
     const tasks = (await this.deps.store.listTasks(projectId));
     const repositories = (await this.deps.store.listProjectRepositories(projectId));
     const has: Record<StoreNeed, boolean> = {
@@ -5312,6 +5311,8 @@ export class KarmaxApi {
         repeatable: storeTaskRepeatable({ task }),
         // The project's Authorizer is one per project: an autonomous project's from before the store too.
         installed: template.id === JUDGE_TEMPLATE_ID ? (judge ? [judge.task.id] : [])
+          // So is its CEO: the one it has, started or not, however it came.
+          : template.id === CEO_TEMPLATE_ID ? (ceo ? [ceo.id] : [])
           : tasks.filter((candidate) => takenFromStore(candidate, { id: template.id, task }))
             .sort((a, b) => b.createdAt - a.createdAt).map((candidate) => candidate.id),
         missing: storeTaskNeeds({ task, needs: template.needs }).filter((need) => !has[need]),
@@ -5376,6 +5377,12 @@ export class KarmaxApi {
     // The project's Authorizer is one per project: installing it again opens it.
     const judge = templateId === JUDGE_TEMPLATE_ID ? (await projectJudge(this.deps.store, projectId)) : undefined;
     if (judge) return judge.task;
+    // So is its CEO: installing starts it (or the one it has), and a second install opens it.
+    if (templateId === CEO_TEMPLATE_ID) {
+      const userId = (await this.deps.tokens.verify(token))?.humanSubject?.userId;
+      return startCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId,
+        { ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}), reason: 'Install the CEO' });
+    }
     const task = this.storeTaskIn(template, project);
     const { params, ...rest } = overrides;
     // The authority its agent needs, in this project (or organization); a caller
@@ -7445,32 +7452,34 @@ export class KarmaxApi {
   }
 
   /** Retire a permanent co-ordinator: cancel it, exactly as Cancel would (its
-   * sub-tasks and open pull requests with it). A project's CEO is replaced
-   * at once by a new CEO draft, as boot would replace it, so the project
-   * shows a CEO to start (wiki features/coordinator § Retiring). */
+   * sub-tasks and open pull requests with it). A CEO retired is none from now
+   * (`retiredCeoKey`): a project is left without one, to install again from the
+   * Task store when someone wants one; the organization's CEO project gets a
+   * new CEO draft at once, as boot would give it (wiki features/coordinator § Retiring). */
   private async retireCoordinator(token: string, caller: ScopedToken, task: TaskRecord): Promise<TaskView> {
     const ceo = await this.isProjectCeo(task);
     await this.deliverSignal('signal_task', token, task.id, SIG.cancel);
     if (ceo) {
       (await this.deps.store.kvSet(retiredCeoKey(task.id), task.projectId));
       const userId = caller.humanSubject?.userId;
-      await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
-        { retired: task.id, ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) })
-        .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
+      if ((await this.deps.store.getProject(task.projectId))?.coordinator)
+        await ensureCeo({ api: this, store: this.deps.store, tokens: this.deps.tokens }, task.projectId,
+          userId ? { createdBy: { kind: 'user' as const, userId } } : {})
+          .catch((error) => console.warn(`[karmax] could not give ${task.projectId} a new CEO:`, error instanceof Error ? error.message : error));
     }
     return (await this.getTaskView(token, task.id, { live: true }))!;
   }
 
   /** A retired CEO restored (Restore Working) is its project's CEO again,
-   * while the draft that replaced it is still untouched: a retirement undone. */
+   * unless another CEO took its place and someone has started or written to it
+   * (an untouched draft the organization's got is a retirement undone). */
   private async reinstateRetiredCeo(task: TaskRecord): Promise<void> {
     const key = retiredCeoKey(task.id);
     if ((await this.deps.store.kvGet(key)) !== task.projectId) return;
     (await this.deps.store.kvDelete(key));
     const current = await this.deps.store.kvGet(CEO_KEY(task.projectId));
-    if (current?.startsWith('creating:')) return;
+    if (current === task.id || current?.startsWith('creating:')) return;
     const replacement = current ? await this.deps.store.getTask(current) : undefined;
-    // Someone has started, or written to, the CEO that replaced it: that one stays.
     const kept = replacement && replacement.lastView?.status !== 'cancelled' && !(await untouchedCeoDraft(this.deps.store, replacement));
     if (kept || !(await this.deps.store.kvCompareAndSet(CEO_KEY(task.projectId), current, task.id))) return;
     if (replacement?.params?.draft) (await this.deps.store.deleteTask(replacement.id));
@@ -11441,7 +11450,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const counts: Record<string, number> = {};
     // A CEO is in every For me list for good, so it would put a 1 by every
     // project for ever: the numbers count what came to wait on someone instead.
-    const counted = result.tasks.filter((task) => !isCeo(task, { ceos }));
+    // So are one's own drafts, which wait on nobody.
+    const onlyDraft = (id: string) => !!result.reasons?.[id]?.length && result.reasons[id]!.every((why) => why === 'draft');
+    const counted = result.tasks.filter((task) => !isCeo(task, { ceos }) && !onlyDraft(task.id));
     for (const task of counted) counts[task.projectId] = (counts[task.projectId] ?? 0) + 1;
     return { total: counted.length, counts };
   }
@@ -12043,7 +12054,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
     if ([...text].length > 100_000) throw new ValidationError('a message must be at most 100000 characters');
     const shared = this.sharedConversation(task);
-    const to = input.to === undefined ? undefined
+    let to = input.to === undefined ? undefined
       : [...new Set(input.to.map((selector) => String(selector).trim()).filter(Boolean))];
     if (to && to.length > 32) throw new ValidationError('at most 32 recipients');
     const newAgents = Object.entries(input.agents ?? {});
@@ -12080,6 +12091,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       if (current) (await this.deps.store.updateTaskParams(taskId, { ...current.params, ...patch }));
       // An agent called in as a fork starts from the forked agent's Notes, on its own page.
       for (const [key, spec] of newAgents) if (spec.resumeFrom?.taskId) await this.copyAgentSourceNotes(token, current ?? task, spec.resumeFrom, key);
+    }
+    // A person's words that start with an agent's mention ("@Agent 1 …") are
+    // for the agents they mention, whatever else `to` says: the console's
+    // message box reads its text by the same rules (web/recipients.js), so a
+    // recipient chip can never send it elsewhere (so-arena#6). An agent's own
+    // `notify` names its recipients itself.
+    const ownAgentSpeaks = caller.kind === 'agent' && caller.taskId === taskId;
+    if (shared && !ownAgentSpeaks) {
+      const keys = [...listed];
+      const named = textRecipients(text, keys.map((key) => ({ key, label: participantLabel(key, keys) })));
+      if (named) to = [...named, ...(to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR))];
     }
     for (const selector of to ?? []) {
       const key = selectorAgent(selector);

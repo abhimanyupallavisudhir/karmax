@@ -6093,6 +6093,11 @@ function plainTaskError(text) {
     const summary = full ? `${said} Retry once there’s room.` : said;
     return { summary, detail: summary === raw ? '' : raw, generic: !full };
   }
+  // The model's provider keeps failing at this conversation's size (the
+  // server's stuck stop): its two sentences; the provider, error, drops and
+  // size stay in Details and the Retry tooltip (stuckProviderStop).
+  const stuck = stuckProviderStop(body);
+  if (stuck) return { summary: stuck.summary, detail: raw, generic: false };
   const retry = /— retrying (\w+) in (\d+\s*\w+) \((\d+)\/(\d+)\)\s*$/.exec(body);
   const retrying = retry ? ` tavya will try again in ${retry[2]} (attempt ${retry[3]} of ${retry[4]}).` : '';
   // Out of credits (it names "Plan & billing", which the AI-limit pattern below
@@ -6135,6 +6140,15 @@ function plainTaskError(text) {
   const said = summary || plainError(body.replace(/\s*— retrying \w+ in .*$/, ''));
   const plain = /[.!?]$/.test(said) || !said ? said : `${said}.`;
   return { summary: plain + retrying, detail: plain + retrying === raw ? '' : raw, generic };
+}
+// The server's stop when a model's provider keeps dropping requests at the
+// conversation's size (src/agent/no-progress.ts STUCK_PROVIDER_HEADLINE):
+// `[Agent N stopped: ]<headline> <what to do> (<detail>)`. Its summary is the
+// two sentences, its detail the parenthesis; undefined for any other text.
+function stuckProviderStop(text) {
+  const body = String(text || '').trim().replace(/^infrastructure: /, '').replace(/^(?:Activity task failed → )+/, '');
+  const match = /^((?:Agent \d+ stopped: )?The model provider keeps failing at this conversation[’']s size\.(?:\s+[^(]*?[.!?])?)\s*(?:\(([^)]*)\))?\s*$/.exec(body);
+  return match ? { summary: match[1].trim(), detail: (match[2] || '').trim() } : undefined;
 }
 // The tools a turn's start-up named as not started ("chrome-devtools"), if that is what failed.
 function toolsDidNotStart(text) {
@@ -6716,7 +6730,7 @@ async function boot() {
   // emailed password-reset link lands signed out, so it is one of them.
   const legalSlug = location.pathname.match(/^\/legal\/([^/]+)$/)?.[1];
   const sitePath = location.pathname.replace(/\/$/, '');
-  const sitePage = /^\/(docs|compare)(\/[^/]+)?$/.test(sitePath) || sitePages().some((page) => page.path === sitePath);
+  const sitePage = /^\/(docs|compare|use-cases)(\/[^/]+)?$/.test(sitePath) || sitePages().some((page) => page.path === sitePath);
   const publicPage = legalSlug ? () => renderLegalPage(legalSlug)
     : sitePage ? () => renderSitePage(sitePath)
     : { '/legal': renderLegalIndex, '/pricing': renderPricing,
@@ -7429,8 +7443,6 @@ async function searchOnce(flight) {
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
     S.searchResultKey = key;
-    // For me carries how many drafts of yours the list holds: the Drafts chip says so in every view of it.
-    if (typeof r.drafts === 'number') S.draftCounts = { ...S.draftCounts, [scope]: r.drafts };
     S.searchFailed = false;
     S.searchTimedOut = false;
     S.searchPending = false;
@@ -9309,7 +9321,6 @@ function effectiveQuery(q, facets = ['run', 'subtask']) {
 // can't be deleted (no ✕). Keep the queries in step with the facets in src/domain/search.ts.
 // Views filter the list; grouping lives in the Group menu, so no view only groups.
 const BUILTIN_VIEWS = [
-  { id: 'builtin:drafts', name: 'Drafts', query: 'is:my-draft -is:archived' },
   { id: 'builtin:scheduled', name: 'Scheduled', query: 'is:scheduled -is:archived sort:nextRun-asc' },
   { id: 'builtin:series', name: 'Repeatable', query: 'is:series -is:archived' },
   { id: 'builtin:archived', name: 'Archived', query: 'is:archived' },
@@ -9324,7 +9335,6 @@ const BUILTIN_VIEWS = [
 const ACTIVE_VIEW_QUERY = '-is:archived';
 const ACTIVE_VIEW = '__active__'; // the chip for every task that isn't archived
 const FOR_ME_VIEW = '__for_me__'; // the default chip: what waits on you
-const DRAFTS_VIEW = 'builtin:drafts'; // beside it: your drafts, which ask nothing
 // The task store lists ready-made tasks, not the project's: the console answers
 // `is:store` itself (the rest of the query filters the store by its words).
 const STORE_VIEW = '__store__';
@@ -9361,12 +9371,10 @@ async function loadOrgViews(organizationId = S.organizationId) {
 function listViewChips(tab = S.tab) {
   // A public view lists every task: nothing there is "for" its reader, and it has no store or saved views.
   if (S.publicView) return [{ id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY }, BUILTIN_VIEWS.find((view) => view.id === 'builtin:archived')];
-  const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
-    drafts,
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
-    ...builtins,
+    ...BUILTIN_VIEWS,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
     ...savedViews(tab).map((v) => ({ id: v.id, name: v.name, icon: v.icon, query: stringifyQuery(v.query || {}), saved: true })),
   ];
@@ -9381,11 +9389,9 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [DRAFTS_VIEW]: conceptText('drafts'), [STORE_VIEW]: conceptText('task-store') };
-  const drafts = S.draftCounts?.[listScope()];
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
   const chips = listViewChips().map((v, i) => {
-    const count = v.id === DRAFTS_VIEW && drafts ? ` <span class="view-count">${drafts}</span>` : '';
-    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${count}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
+    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
     return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
@@ -9548,7 +9554,9 @@ function tasksView() {
       }).join(''));
   } else {
     // A task's place in the order: how loudly it asks, and when (the server's sort keys).
-    const keyed = flat.map((t) => ({ urgency: urgencyRank(r?.urgency?.[t.id]), at: r?.updated?.[t.id] || 0, html: row(t) }));
+    // A draft of yours asks nothing: it comes after every ask and notice.
+    const rank = (t) => (r?.reasons?.[t.id]?.length && r.reasons[t.id].every((why) => why === 'draft') ? -1 : urgencyRank(r?.urgency?.[t.id]));
+    const keyed = flat.map((t) => ({ urgency: rank(t), at: r?.updated?.[t.id] || 0, html: row(t) }));
     body = list(withInboxNotices(keyed, noticeRows));
   }
   // Every empty list is one muted line; the query it ran is in the search box.
@@ -9650,8 +9658,10 @@ function storeInstalledRoute(item, projectId) {
 }
 // The project's Authorizer (src/domain/judge.ts): one per project, saved rather than run.
 function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
+// The project's CEO (src/platform/ceo.ts): one per project, started when installed.
+function storeItemIsCeo(item) { return !!item?.task?.params?.coordinator; }
 // Kept rather than run: what it installed is there to open.
-function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
+function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item) || storeItemIsCeo(item); }
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
@@ -9685,7 +9695,7 @@ function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
   const disabled = need ? ` disabled title="${esc(need[1])}"` : '';
   if (storeItemKept(item) && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
-  if (storeItemIsAvatar(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
+  if (storeItemIsAvatar(item) || storeItemIsCeo(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
   return item.repeatable
     ? `<button class="btn sm" data-store-run="${esc(item.id)}"${disabled}>Install</button>`
     : `<button class="btn sm primary" data-store-run="${esc(item.id)}"${disabled}>Run</button>`;
@@ -9719,11 +9729,13 @@ function storeRowHtml(listed) {
   const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
-  // The project's Authorizer, once there, opens itself: there is only ever one.
-  const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
-  const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
+  // The project's Authorizer or CEO, once there, opens itself: there is only
+  // ever one. The CEO has no form: Install starts it.
+  const ceoItem = storeItemIsCeo(item);
+  const href = (avatar || ceoItem) && installed ? storeInstalledRoute(item, projectId) : ceoItem ? null : storeTaskRoute(projectId, item.id);
+  const link = !href ? '' : home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
     : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
-  return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
+  return `<div class="task-row store-row${link ? ' has-row-link' : ''}" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
         ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<a class="store-need" data-spa href="${esc(`${projectRoute(projectId, 'settings')}#${need[2]}`)}" title="${esc(need[1])}">${esc(need[0])}</a>` : ''}</div>` : ''}
@@ -9751,8 +9763,10 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
-  // A second install of the project's Authorizer opens the one it has.
-  if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
+  // A second install of the project's Authorizer or CEO opens the one it has;
+  // the CEO has no form (Install starts it), so its address shows the store.
+  if ((storeItemIsAvatar(item) || storeItemIsCeo(item)) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
+  if (storeItemIsCeo(item)) return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
@@ -9776,9 +9790,17 @@ function storeFormHint(item) {
 // Which project a store task chosen on the organization home is for; its form
 // opens there.
 function chooseStoreProject(id) {
-  const name = (S.taskStore?.[storeProjectId()] || []).find((item) => item.id === id)?.name || 'Task';
+  const item = (S.taskStore?.[storeProjectId()] || []).find((candidate) => candidate.id === id);
+  const name = item?.name || 'Task';
   // Chosen from this list, it goes back here (taskOrigin), like a row's own link.
   const from = hereOrigin();
+  // The CEO installs at once, in a project of the organization (the CEO project has the organization's).
+  if (storeItemIsCeo(item)) return pickProject(`${name} in…`, async (projectId) => {
+    await loadTaskStore(projectId, { force: true });
+    const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+    if (there?.installed?.length) return go(storeInstalledRoute(there, projectId), { from });
+    return runStoreItem(projectId, id, null);
+  }, (project) => !project.coordinator);
   pickProject(`${name} in…`, (projectId) => spaNavigate(storeTaskRoute(projectId, id), { from }));
 }
 // The store's rows the query's words match (name or summary).
@@ -9827,8 +9849,8 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  // An Authorizer is at your own risk: there to take, never recommended.
-  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
+  // An Authorizer, or a CEO (it acts and spends for good), is yours to take, never recommended.
+  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item) && !storeItemIsCeo(item));
   if (!items.length) return '';
   // All of them: what can run now first, then the rest, each row saying what it lacks.
   const ready = items.filter((item) => !item.missing?.length);
@@ -9864,6 +9886,11 @@ async function runStoreItem(projectId, id, button) {
     // One that starts its first run when installed shows that run, as Run does.
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
     if (run) { toast('Installed'); go(taskUrl(run.id, run), { from }); }
+    // The CEO: started, or waiting for someone who can grant its authority.
+    else if (storeItemIsCeo(item)) {
+      if (task.awaitingApproval) toast('Waiting for approval — the CEO starts once approved');
+      go(taskUrl(task.id, task), { from });
+    }
     else if (storeItemKept(item || {})) {
       // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
@@ -10293,7 +10320,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     </div>`;
   }
   const v = t.lastView || {};
-  const tone = statusTone(v);
+  const { tone } = taskStatus(v);
   // In a for: list the reason says what the task waits for; a stage status
   // that waits on a person ("Needs input") would only repeat it. Not when the
   // ask is its pull request's: the task itself may be waiting on something else.
@@ -10312,7 +10339,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}${t.params?.coordinator ? ` ${coordinatorChip(t)}` : ''}${statusUnseenChip(t)}</div>
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
-      <div class="task-state">${why}${ownAsk && tone === 'human' ? '' : why ? statusHtml(stageLabel(v), tone) : viewStatusHtml(v)}</div>
+      <div class="task-state">${why}${ownAsk && tone === 'human' ? '' : why ? statusHtml(taskStatus(v).label, tone) : viewStatusHtml(v)}</div>
       <div class="task-right">${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
@@ -10619,6 +10646,19 @@ function wirePullRequestMenu(v) {
 
 const PARKED_WAITS = new Set(['timer', 'job', 'subtask', 'collaboration', 'parent']);
 
+/** A task held for a person after a turn stopped on an error (its own, or a
+ * called-in agent's: `waitingFor.participant`): Retry or a message moves it.
+ * A coordinator's error that retries by itself (`until`) is not one. */
+function stoppedHold(v) {
+  return v?.status === 'blocked' && v.stage !== 'escalated' && v.waitingFor?.reason === 'error' && !Number.isFinite(v.waitingFor.until);
+}
+
+/** A task's status as every list, header and For you row shows it: its label
+ * and its tone, derived once (stageLabel, statusTone). */
+function taskStatus(v) {
+  return { label: stageLabel(v || {}), tone: statusTone(v) };
+}
+
 // Human-facing pipeline label. Keep this stable while the immediate wait changes:
 // GitHub may alternate between queue admission, checks, and mergeability without
 // the task ever leaving Landing. The short wait reason is rendered separately.
@@ -10630,6 +10670,10 @@ function stageLabel(v) {
   if (v.outOfDisk) return 'Out of disk';
   // A co-ordinator that failed says when it tries again.
   if (v.status === 'blocked' && v.waitingFor?.reason === 'error' && Number.isFinite(v.waitingFor.until)) return `Retries at ${waitDeadline(v.waitingFor.until)}`;
+  // Held for a person after a turn stopped (an error, a stall, an agent that
+  // stopped): no turn runs, so it never reads as the stage's "Working".
+  if (stoppedHold(v)) return 'Stopped';
+  if (v.status === 'blocked' && v.stage !== 'escalated' && v.waitingFor) return waitingText(v.waitingFor);
   // A human hold is a public software-dev stage, even though the workflow keeps
   // its replay-safe Do/Review/Landing checkpoint internally so a follow-up knows
   // where to resume. Direct provider blockers may supply a concise specific
@@ -10661,6 +10705,7 @@ function statusTone(view) {
   if (v.status === 'done' || v.stage === 'done') return 'done';
   if (v.status === 'failed') return 'failed';
   if (v.status === 'cancelled') return 'stopped';
+  if (stoppedHold(v)) return 'failed';
   if (v.status === 'blocked' || v.stage === 'escalated') return 'human';
   if (v.status !== 'waiting') return 'working';
   const w = v.waitingFor;
@@ -10701,8 +10746,7 @@ function waitTitle(v) {
 /** A task view's status, with its pending approval folded in: one fact, said once. */
 function viewStatusHtml(view) {
   const v = view || {};
-  const tone = statusTone(v);
-  const label = stageLabel(v);
+  const { label, tone } = taskStatus(v);
   if (!v.approvalRequests) return statusHtml(label, tone, { title: waitTitle(v) });
   // A generic hold on a person that is really an approval says so; otherwise
   // the approval is a second ask beside what the task is doing.
@@ -10715,8 +10759,8 @@ function viewStatusHtml(view) {
 // menus (e.g. the Jayadratha winner vs a superseded/cancelled attempt).
 function stageIndicator(v, taskId, compact = false) {
   const moves = v.stageTransitions || [];
-  const label = stageLabel(v);
-  if (!moves.length) return statusHtml(label, statusTone(v), { title: waitTitle(v) });
+  const { label, tone } = taskStatus(v);
+  if (!moves.length) return statusHtml(label, tone, { title: waitTitle(v) });
   return `<label class="stage-picker${compact ? ' compact' : ''}" title="Move this attempt to another stage">
     <span class="sr-only">Move ${esc(label)} stage</span>
     <select data-stage-move="${esc(taskId)}" aria-label="Move attempt from ${esc(label)}">
@@ -10736,7 +10780,11 @@ function retireMove(v, move) {
 async function confirmRetire(v, move) {
   const ceo = /\bCEO\b/.test(move.label);
   const what = ceo ? 'CEO' : 'co-ordinator';
-  const tip = `Its open pull requests close.${ceo ? ' The project gets a new CEO draft to start when you want.' : ''} Restore brings it back.`;
+  // The organization's CEO project gets a new CEO draft at once; another project
+  // is left without one, to install again from the Task store.
+  const organization = ceo && !!projectById(taskRecord(v?.taskId)?.projectId)?.coordinator;
+  const tip = `Its open pull requests close.${!ceo ? '' : organization ? ' The organization gets a new CEO draft to start when you want.'
+    : ' Install a new one from the Task store when you want.'} Restore brings it back.`;
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'modal-card retire-dialog';
@@ -11051,8 +11099,9 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
 
   const rowHtml = (t) => {
     const v = t.lastView || {};
-    const tone = awaitingApproval(t) ? 'human' : t.params?.draft ? 'draft' : t.params?.triggerState === 'armed' ? 'waiting' : statusTone(v);
-    const chipLabel = awaitingApproval(t) ? 'Waiting for approval' : t.params?.draft ? 'Draft' : t.params?.triggerState === 'armed' ? 'Waiting for trigger' : stageLabel(v);
+    const status = taskStatus(v);
+    const tone = awaitingApproval(t) ? 'human' : t.params?.draft ? 'draft' : t.params?.triggerState === 'armed' ? 'waiting' : status.tone;
+    const chipLabel = awaitingApproval(t) ? 'Waiting for approval' : t.params?.draft ? 'Draft' : t.params?.triggerState === 'armed' ? 'Waiting for trigger' : status.label;
     const open = expanded.has(t.id);
     return `<div class="pick-row" data-nav data-task="${t.id}">
       <div class="task-main">
@@ -14249,12 +14298,13 @@ function attemptCard(a, g, v, { tab = '', form = false } = {}) {
   const committed = a.id === g.committedAttemptId;
   const selected = a.id === v.taskId;
   const draft = !!a.params?.draft;
-  const label = stageLabel(draft ? { ...av, state: { ...av.state, draft: true } } : av);
+  const status = taskStatus(draft ? { ...av, state: { ...av.state, draft: true } } : av);
+  const label = status.label;
   const pinnedTab = draft ? '' : tab;
   const href = taskAddress(projectBase(a.projectId || taskRecord(v.taskId)?.projectId || S.projectId),
     { id: a.id, num: a.num, attempt: a.attemptNumber || 1 }, pinnedTab);
   const body = `<span class="attempt-name">Attempt ${a.attemptNumber || 1}</span>
-      ${statusHtml(label, draft ? 'draft' : statusTone(av), { className: 'attempt-state' })}
+      ${statusHtml(label, status.tone, { className: 'attempt-state' })}
       ${committed ? (g.otherAttempts === 'keep' ? '<span class="attempt-note" title="Other attempts are kept">Selected to merge</span>' : '<span class="attempt-note">Selected to merge</span>') : ''}`;
   if (form && selected) return `<span class="attempt-card selected" data-attempt-select="${esc(a.id)}" aria-current="true">${body}</span>`;
   return `<a class="attempt-card${selected ? ' selected' : ''}" data-spa data-attempt-select="${esc(a.id)}" href="${esc(href)}" ${selected ? 'aria-current="true"' : ''}>${body}</a>`;
@@ -17422,8 +17472,8 @@ function subTaskState(rec) {
   // A draft sub-task waits to be run; once queued, for its parent to start it.
   if (v.state?.draft) return { label: v.state.queued ? 'Queued' : 'Draft', tone: v.state.queued ? 'waiting' : 'draft',
     complete: false, approval: false, draft: !v.state.queued };
-  const tone = statusTone(v);
-  return { label: stageLabel(v), tone, complete: done, approval: !!v.approvalRequests };
+  const { label, tone } = taskStatus(v);
+  return { label, tone, complete: done, approval: !!v.approvalRequests };
 }
 
 function subTaskStateHtml(state, className) {
@@ -18634,8 +18684,9 @@ function conversationAgents(v) {
 // (defaultRecipientFor), once the conversation has more than one agent.
 function composerRecipient(v, t) {
   if (!t.shared) return t.role === 'do' ? 'Message the agent' : `Message ${t.label || t.role}`;
-  const to = defaultRecipientFor(v).slice(6);
-  if (to !== 'do') return `Reply to ${participantLabelOf(to, v)}`;
+  const partner = conversationPartnerOf(v);
+  const to = partner.selector.slice(6);
+  if (to !== 'do') return `${partner.spoke ? 'Reply to' : 'Message'} ${participantLabelOf(to, v)}`;
   return conversationAgents(v).length > 1 ? `Message ${participantLabelOf('do', v)}` : 'Message the agent';
 }
 // The box's placeholder: whom it messages and, on a computer, how to call others
@@ -18643,7 +18694,8 @@ function composerRecipient(v, t) {
 function followupPlaceholder(v, t) {
   // With the recipient chip the chip names whom; the words only say how.
   const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
-  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
+  const replying = () => { const partner = conversationPartnerOf(v); return partner.spoke && chip.selector === partner.selector; };
+  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && replying() ? 'Reply' : 'Message';
   return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for Memory`;
 }
 // How to address someone else and cite the wiki: the box's tooltip (hover) and
@@ -23653,6 +23705,8 @@ function taskActionLabel(v, action) {
   // Keep Cancel in older task views that still declare the post-landing label as Finish.
   if (action.name === 'finish') return 'Cancel';
   if (action.name === 'openPr' && v?.stage === 'escalated') return action.label || 'Manually send to review';
+  // Held for a called-in agent that stopped: go on to Review without it.
+  if (action.name === 'openPr' && action.label === 'Review anyway') return action.label;
   if (action.name === 'openPr')
     return hasOpenPullRequest(v) ? 'Back to review' : 'Manually send to review';
   // Waiting for the person to open the upstream pull request: Confirm checks now.
@@ -23679,6 +23733,8 @@ function taskActionTip(v, action) {
   // Do waits with Retry only after a turn that ended without a reply.
   if (action.name === 'retry' && v?.stage === 'do' && v.waitingFor?.kind === 'human' && !v.error) return 'Ask the agent to reply again.';
   // Why it failed, on the button itself: the error is at the end of the conversation.
+  // The stuck stop says what to do in its message; the button carries the evidence.
+  if (action.name === 'retry' && stuckProviderStop(v?.error)) return stuckProviderStop(v.error).detail || 'Send the same conversation again.';
   if (action.name === 'retry' && v?.error) return plainTaskError(v.error).summary.replace(/(?<=[.!?])\s+(?:Press )?Retry\b[^.]*\.$/, '') || 'Try the last step again.';
   if (action.name === 'retry') return 'Try the last step again.';
   return '';
@@ -23711,7 +23767,10 @@ function taskActions(v) {
     // A sub-task starts from this task's data, saved first: gigabytes take minutes.
     : v.state?.preparingSubTask && v.status === 'active'
       ? `<button class="btn primary action-pending" disabled aria-busy="true" title="A sub-task starts from this task’s data, so it is saved first.">${esc(stagingProgress()?.text || 'Saving data for a sub-task…')}</button>` : '';
-  let html = `<div class="actions"${refreshing || accepted ? ' role="status" aria-live="polite"' : ''}>${accepted}${refreshing}${biggerDiskButton(v)}`;
+  // A model whose provider keeps failing at this size: another model first, Retry second.
+  const changeModel = !accepted && stuckProviderStop(v.error) && simple.some((a) => a.name === 'retry')
+    ? '<button class="btn primary" data-change-model="1">Change model</button>' : '';
+  let html = `<div class="actions"${refreshing || accepted ? ' role="status" aria-live="polite"' : ''}>${accepted}${refreshing}${biggerDiskButton(v)}${changeModel}`;
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
   for (const a of simple) {
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
@@ -23835,6 +23894,9 @@ function wireActions(v) {
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
     btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+  // The model is chosen in Parameters (the agent's block).
+  $('#tp-foot').querySelectorAll('[data-change-model]').forEach((btn) =>
+    btn.addEventListener('click', () => setTaskTab('parameters')));
   // The same two under a failed setup (setupFixesHtml).
   $('#main')?.querySelectorAll('[data-setup-act]').forEach((btn) => {
     if (btn.dataset.wired) return;
@@ -24036,15 +24098,17 @@ function activeAgentsHtml(v) {
   const own = (p) => p.state === 'waiting' && p.waitingFor ? waitingText({ ...p.waitingFor, participant: undefined }) : '';
   return v.participants.map((p) => {
     const wait = held[p.turn?.state];
-    const state = p.turn?.state === 'running' ? 'working' : wait ? 'queued' : tone[p.state] || (p.landing ? 'landing' : '');
+    // Its last turn stopped (server: `stopped`, cleared when it runs again).
+    const stopped = !p.turn && p.state === 'idle' && p.stopped?.error ? plainTaskError(p.stopped.error).summary : '';
+    const state = p.turn?.state === 'running' ? 'working' : wait ? 'queued' : stopped ? 'failed' : tone[p.state] || (p.landing ? 'landing' : '');
     if (!state) return '';
-    const said = wait?.[0] || own(p);
-    const title = wait?.[1] || own(p) || hint[p.turn?.state === 'running' ? 'running' : p.state] || landingTip(p.landing);
+    const said = wait?.[0] || (stopped ? 'Stopped' : own(p));
+    const title = wait?.[1] || stopped || own(p) || hint[p.turn?.state === 'running' ? 'running' : p.state] || landingTip(p.landing);
     const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
     const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
     return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
       ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(participantLabelOf(p.key, v))}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
-      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(participantLabelOf(p.landing.after, v))}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop', v)}</span>`;
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(participantLabelOf(p.landing.after, v))}</span>` : ''}${fix}${mark}${state === 'landing' || stopped ? '' : stopAgentButton(p, 'ck-stop', v)}</span>`;
   }).join('');
 }
 // An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
@@ -24072,9 +24136,18 @@ function stoppableAgent(v) {
   return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
     || [...listed].reverse().find((p) => p.state === 'waiting');
 }
+// Every mention in a box's text as sent: picked from the @ menu (or the chip),
+// groups and teams typed by hand, and agents' names typed by hand.
+function boxMentions(v, said, key) {
+  const picked = locateMentions(said.text, said.mentions);
+  const typed = [...typedMentions(said.text), ...typedAgentMentions(v, said.text, key)];
+  const out = [...picked];
+  for (const t of typed) if (!out.some((m) => t.index < m.index + m.token.length && m.index < t.index + t.token.length)) out.push(t);
+  return out;
+}
 // The agent a box's text addresses: its first @-agent, else whom it replies to.
-function addressedAgent(v, text, mentions) {
-  const to = composeRecipients(text, locateMentions(text, mentions), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
+function addressedAgent(v, said, key) {
+  const to = composeRecipients(said.text, boxMentions(v, said, key), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
   return to ? to.slice(6) : 'do';
 }
 // What the composer's Stop stops: while several agents work at once, the one
@@ -24082,7 +24155,7 @@ function addressedAgent(v, text, mentions) {
 function composerStopTarget(v, text, key) {
   if (!concurrentAgents(v)) return stoppableAgent(v);
   const said = chippedText(v, key, text);
-  const p = v.participants.find((x) => x.key === addressedAgent(v, said.text, said.mentions));
+  const p = v.participants.find((x) => x.key === addressedAgent(v, said, key));
   return p && (p.state !== 'idle' || p.turn) ? p : undefined;
 }
 // The composer's Stop. While several agents work at once it follows whom the
@@ -24123,31 +24196,37 @@ function wireStopAgents(v) {
   }));
 }
 
-// Whom unaddressed text goes to: you are replying to the agent that last spoke
-// to you (a helper answering or asking you, or the main agent), until you have
-// spoken since; else the main agent. A group (@creator, @maintainers…) may
-// include you, so a helper asking one is asking you.
-function defaultRecipientFor(v) {
+// Whom unaddressed text goes to: the agent you are in conversation with — the
+// last you addressed, or one that spoke to you since (a helper answering or
+// asking you; a group such as @creator may include you) — else the main agent.
+// tavya's notices change nobody's conversation. One rule for the console and
+// the server (web/recipients.js).
+function conversationPartnerOf(v) {
   const me = S.user?.id && `user:${S.user.id}`;
-  for (const m of [...(v?.messages || [])].reverse()) {
-    if (m.role === 'user' && (!m.author || m.author === me)) break;
-    if (m.role !== 'agent') continue;
-    const author = m.author || 'do';
-    // The main agent's own words (no recipients) are for the task's people.
-    const toMe = m.to ? m.to.some((s) => s === me || s.startsWith('@')) : author === 'do';
-    if (toMe) return `agent:${author}`;
-  }
-  return 'agent:do';
+  // Your messages still waiting for their agent (wiki features/queued-messages) are the newest you said.
+  const waiting = (v?.pendingMessages || []).filter((p) => p.mine && p.message).map((p) => p.message);
+  return globalThis.TavyaRecipients.conversationPartner([...(v?.messages || []), ...waiting], me, (m) => messageOrigin(m) === 'platform');
 }
+function defaultRecipientFor(v) { return conversationPartnerOf(v).selector; }
 // Recipients of a composed message: text before the first mention also reaches
 // the default recipient (first); a message starting with a mention reaches only those.
 function composeRecipients(text, mentions, defaultRecipient = 'agent:do') {
-  const ordered = [...mentions].sort((a, b) => a.index - b.index);
-  const first = ordered.length ? ordered[0].index : text.length;
-  const out = [];
-  if (!ordered.length || text.slice(0, first).trim()) out.push(defaultRecipient);
-  for (const mention of ordered) if (!out.includes(mention.selector)) out.push(mention.selector);
-  return out;
+  return globalThis.TavyaRecipients.composeRecipients(text, mentions, defaultRecipient);
+}
+// The task's agents as their names are typed ("@Agent 1"), the server's way:
+// the main agent, the agents it lists and any added for this message.
+function mentionableAgents(v, key) {
+  const keys = [...new Set(['do', ...(v?.participants || []).map((p) => p.key), ...(key ? Object.keys(followupNewAgents(key)) : [])])];
+  return keys.map((agentKey) => ({ key: agentKey, label: participantLabelOf(agentKey, v) }));
+}
+// Agents' names typed by hand, where they stand: [{ token, selector, index }].
+function typedAgentMentions(v, text, key) {
+  return globalThis.TavyaRecipients.agentMentions(text, mentionableAgents(v, key));
+}
+// Text that starts with an agent's mention addresses those it mentions by itself:
+// the recipient chip then steps aside (the server reads it the same way).
+function leadsWithAgentMention(v, text, key) {
+  return !!globalThis.TavyaRecipients.textRecipients(text, mentionableAgents(v, key));
 }
 function nextAgentKeyFor(existing) {
   const used = new Set(existing);
@@ -24266,7 +24345,7 @@ function recipientChip(v, key) {
 }
 // A box's text as it is sent — after the chip's mention — and its mentions.
 function chippedText(v, key, text) {
-  const chip = recipientChip(v, key);
+  const chip = leadsWithAgentMention(v, text, key) ? null : recipientChip(v, key);
   if (!chip) return { text, mentions: followupMentions(key) };
   return { text: `${chip.token} ${text}`.trimEnd(), mentions: [{ token: chip.token, selector: chip.selector }, ...followupMentions(key)] };
 }
@@ -24282,7 +24361,7 @@ function syncRecipientChip(ta, v, key) {
   if (!shell) return;
   const backdrop = shell.querySelector(':scope > .wiki-ref-backdrop');
   let el = shell.querySelector(':scope > .recipient-chip');
-  const chip = v ? recipientChip(v, key) : null;
+  const chip = v && !leadsWithAgentMention(v, ta.value, key) ? recipientChip(v, key) : null;
   const indent = (value) => {
     if (ta.style.textIndent === value) return;
     ta.style.textIndent = value;
@@ -24592,7 +24671,12 @@ function wireFollowups(v) {
     const draft = messageDraft(key);
     const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => { setMessageDraft(key, ta.value); syncComposerStop(ta, key); });
+    if (!ta.followupWired) ta.addEventListener('input', () => {
+      setMessageDraft(key, ta.value);
+      syncComposerStop(ta, key);
+      // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
+      if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
+    });
     ta.followupWired = true;
     const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
@@ -24635,8 +24719,7 @@ function wireFollowups(v) {
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
-        const picked = shared ? locateMentions(said.text, said.mentions) : [];
-        const mentions = shared ? [...picked, ...typedMentions(said.text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
+        const mentions = shared ? boxMentions(v, said, key) : [];
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
         const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
@@ -42447,7 +42530,7 @@ function legalFooter() {
 // shows work on a self-hosted installation too.
 const sitePages = () => globalThis.KarmaxSite?.pages || [];
 // /download is a page; /download/desktop/<file> are files the gateway serves.
-const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|about|changelog)(\/|$)|download\/?$)/;
+const PUBLIC_PATH = /^\/(?:(docs|pricing|legal|compare|use-cases|about|changelog)(\/|$)|download\/?$)/;
 
 function docsAnchor(text) { return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''); }
 
@@ -42480,6 +42563,8 @@ function renderPublicShell(current, content) {
   $('#app').innerHTML = `<div class="legal-shell docs-shell"><header class="legal-nav"><a href="/" class="landing-brand">${brandMark()}<span>${wordmarkMarkup()}</span></a><a href="/">Open ${siteNameMarkup()}</a></header>
     <div class="docs-layout"><nav class="docs-nav" aria-label="Documentation">
       ${['Docs', 'Guides'].map((group) => `<div class="docs-nav-group"><span>${group}</span>${sitePages().filter((page) => page.group === group).map((page) => link(page.path, page.label)).join('')}</div>`).join('')}
+      <div class="docs-nav-group">${link('/use-cases', 'Use cases')}<div class="docs-nav-sub">${sitePages()
+        .filter((page) => page.path.startsWith('/use-cases/')).map((page) => link(page.path, page.label)).join('')}</div></div>
       <div class="docs-nav-group">${link('/compare', 'Compare')}${current.startsWith('/compare') ? `<div class="docs-nav-sub">${sitePages()
         .filter((page) => page.path.startsWith('/compare/')).map((page) => link(page.path, page.label)).join('')}</div>` : ''}</div>
       <div class="docs-nav-group">${link('/pricing', 'Pricing')}</div>
@@ -42495,7 +42580,7 @@ function renderPublicShell(current, content) {
 async function renderSitePage(path = '/docs') {
   const page = sitePages().find((candidate) => candidate.path === path);
   // A page that does not exist is its section's front page.
-  if (!page) { const front = path.startsWith('/compare') && path !== '/compare' ? '/compare' : '/docs'; history.replaceState({}, '', front); return renderSitePage(front); }
+  if (!page) { const front = ['/compare', '/use-cases'].find((section) => path.startsWith(`${section}/`)) || '/docs'; history.replaceState({}, '', front); return renderSitePage(front); }
   document.title = `${page.title} · ${siteName()}`;
   const response = await feedbackFetch(`/${page.file}`).catch(() => null);
   if (location.pathname.replace(/\/$/, '') !== page.path) return; // navigated on meanwhile
@@ -42528,6 +42613,21 @@ async function renderSitePage(path = '/docs') {
     wrap.className = 'docs-table';
     table.replaceWith(wrap);
     wrap.append(table);
+  }
+  // A screenshot saved as <name>-light.webp has a <name>-dark.webp twin: show the one matching the theme.
+  for (const img of template.content.querySelectorAll('img[src$="-light.webp"]')) {
+    const figure = document.createElement('figure');
+    figure.className = 'docs-shot';
+    img.replaceWith(figure);
+    img.classList.add('lp-light');
+    const dark = img.cloneNode();
+    dark.className = 'lp-dark';
+    dark.src = img.getAttribute('src').replace(/-light\.webp$/, '-dark.webp');
+    dark.alt = '';
+    dark.setAttribute('aria-hidden', 'true');
+    figure.append(img, dark);
+    const para = figure.parentElement;
+    if (para?.tagName === 'P' && para.children.length === 1 && !para.textContent.trim()) para.replaceWith(figure);
   }
   for (const block of template.content.querySelectorAll('pre')) {
     const wrap = document.createElement('div');
@@ -42600,13 +42700,19 @@ async function renderLegalPage(slug) {
   const contactRows = Object.entries(policy.contacts || {}).filter(([, email]) => email)
     .map(([kind, email]) => `<a href="mailto:${esc(email)}">${esc(kind)}: ${esc(email)}</a>`).join('');
   renderPublicShell(`/legal/${policy.slug}`, `<main class="legal-document"><div class="legal-kicker">Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</div>
-    <h1>${esc(policy.title)}</h1><p class="legal-summary">${esc(policy.summary)}</p>
+    <h1>${esc(policy.title)}</h1><p class="legal-summary">${esc(policy.summary)}</p>${policyLinksMarkup(policy.slug)}
     ${policy.draftNotice ? `<div class="legal-draft" role="note"><b>Launch draft</b><span>${esc(policy.draftNotice)}</span></div>` : ''}
     ${policy.operator ? `<p class="legal-operator"><b>Configured operator:</b> ${esc(policy.operator.name)}${policy.operator.country ? ` · ${esc(policy.operator.country)}` : ''}${policy.operator.governingLaw ? `<br><b>Governing law:</b> ${esc(policy.operator.governingLaw)}` : ''}${policy.operator.legalNoticeAddress ? `<br><b>Legal notices:</b> ${esc(policy.operator.legalNoticeAddress)}` : ''}</p>`
       : '<p class="legal-unresolved"><b>Launch configuration incomplete:</b> the contracting entity and jurisdiction fields are intentionally not represented.</p>'}
     ${policy.sections.map((section) => `<section><h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}
       ${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}</section>`).join('')}
     ${contactRows ? `<div class="legal-contacts">${contactRows}</div>` : ''}</main>`);
+}
+
+/** The pages a policy points to beyond its own (versioned) text: web/site.js policyLinks. */
+function policyLinksMarkup(slug) {
+  const links = globalThis.KarmaxSite?.policyLinks?.[slug] || [];
+  return links.length ? `<p class="legal-related">${links.map(([label, href]) => `<a href="${esc(href)}" data-public>${esc(label)} →</a>`).join(' ')}</p>` : '';
 }
 
 function renderLegalIndex() {
@@ -42801,11 +42907,13 @@ function renderLanding() {
       <section class="lp-built" id="built-with-tavya" aria-labelledby="lp-built-title">
         <h2 id="lp-built-title">${esc(builtTitle)}</h2>
         <ul class="lp-built-grid">${built.map(([name, title, line, href, alt]) => {
-          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${href ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
+          const away = /^https?:/.test(href);
+          const inner = `<figure class="lp-built-art">${builtArt(name, alt)}</figure><h3>${esc(title)}${away ? ` ${external}` : ''}</h3><p>${esc(line)}</p>`;
           return `
-          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}">${inner}</a>` : `<div>${inner}</div>`}</li>`;
+          <li class="lp-built-card" data-name="${name}">${href ? `<a href="${esc(href)}"${away ? '' : ' data-public'}>${inner}</a>` : `<div>${inner}</div>`}</li>`;
         }).join('')}
         </ul>
+        <p class="lp-trust-foot lp-built-foot"><a href="/use-cases" data-public>How they were made</a></p>
       </section>
 
       ${comparison}
@@ -42827,7 +42935,7 @@ function renderLanding() {
       <section class="lp-trust" aria-labelledby="lp-trust-title">
         <h2 id="lp-trust-title">${esc(trustTitle)}</h2>
         <ul>${trust.map(([title, line]) => `<li><h3>${esc(title)}</h3><p>${esc(line)}</p></li>`).join('')}</ul>
-        <p class="lp-trust-foot"><a href="/legal/security">How ${site} keeps your accounts safe</a></p>
+        <p class="lp-trust-foot"><a href="/docs/security-architecture" data-public>How ${site} keeps your accounts safe</a></p>
       </section>
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">

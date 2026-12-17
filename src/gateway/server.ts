@@ -6,7 +6,7 @@ import { Readable as NodeReadable } from 'node:stream';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
@@ -29,7 +29,8 @@ import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
-import { LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
+import { contentDays } from './page-dates.js';
+import { composedPages, LANDING_TAGLINE, llmsFullText, llmsPageList, markdownSource, policySlugOf, publicBody, publicEntries, publicHead, publicPath, resolvePublicRoute, robotsTxt, sitemapXml, type PublicPageContext, type PublicRoute } from './public-pages.js';
 import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, artifactShownByTask, releaseReviewArtifacts, savedReviewArtifact } from '../store/review-artifacts.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
@@ -183,6 +184,7 @@ import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCook
   previewCookieValue, previewLeaseUrl, previewOrigins, previewTokenMatches } from './previews.js';
 import type { RemoteAccessController } from '../remote/access.js';
 import { GithubEvents } from '../integrations/github-events.js';
+import { GitHubUnreachableError, githubRefused } from '../integrations/github-merge-rights.js';
 import { CHAT_CREDENTIALS } from '../integrations/chat-platforms.js';
 import { GITHUB_APP_PUBLIC_URL_KEY, GitHubInstallationNotAdministeredError,
   type GithubVaultPushEvent } from '../integrations/github-app.js';
@@ -2282,7 +2284,7 @@ export class Gateway {
     const announced = process.env.KARMAX_PUBLIC_URL?.trim().replace(/\/$/, '');
     if (this.deps.hosted && announced?.startsWith('https://')) void (async () => {
       const submitted = await announceChangedPages({ store: this.deps.store, origin: announced,
-        entries: publicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
+        entries: await this.datedPublicEntries(await this.publicPageContext()), log: (message) => console.warn(`[search] ${message}`) });
       if (submitted.length) console.log(`[search] announced ${submitted.length} changed public pages`);
     })().catch((error) => console.warn('[search] announcing changed pages failed:', error instanceof Error ? error.message : error));
     // Webhooks give GitHub-backed stores low latency; this durable-state scan is
@@ -5297,7 +5299,6 @@ export class Gateway {
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
-          await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
@@ -5970,7 +5971,6 @@ export class Gateway {
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
-        await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
@@ -7260,7 +7260,11 @@ export class Gateway {
           if (!accountId) continue;
           const permissions = await Promise.all(repositories.map(async (slug) => {
             try { return await this.deps.githubApp!.repositoryPermission(userId, slug, accountId); }
-            catch (error) { errors[userId] = error instanceof Error ? error.message : String(error); return undefined; }
+            catch (error) {
+              // Only GitHub's own no leaves someone out; not reaching it is a 503.
+              if (!githubRefused(error)) throw GitHubUnreachableError.from(error, slug);
+              errors[userId] = error instanceof Error ? error.message : String(error); return undefined;
+            }
           }));
           if (permissions.every((permission) => permission?.canMerge)) eligibleUserIds.push(userId);
         }
@@ -12137,41 +12141,23 @@ export class Gateway {
    * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
-    images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
+    images?: ImageRef[], files?: FileRef[]): Promise<StartedCeo | undefined> {
     const { api, store, tokens } = this.deps;
     const userId = caller.humanSubject?.userId;
-    const ceo = await ensureCeo({ api, store, tokens }, projectId, userId ? { createdBy: { kind: 'user', userId } } : {});
-    if (!ceo.params?.draft) {
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    const existing = await projectCeo(store, projectId);
+    if (existing && !existing.params?.draft) {
       // Telling a CEO what to do is acting with its authority: only someone who holds all of it may.
-      const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
+      const held = (existing.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
+      try { await api.followUpAsSender(token, existing.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
-      return (await store.getTask(ceo.id)) ?? ceo;
+      return (await store.getTask(existing.id)) ?? existing;
     }
-    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
-    if (!String(ceo.params?.prompt ?? '').trim()) {
-      // A draft from before the role was its prompt: it starts with its role.
-      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
-      try {
-        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
-          { keepArmed: false, allowAttenuation: true });
-      } finally { await tokens.revoke(writer); }
-    }
-    try {
-      const started = await api.queueTask(token, ceo.id);
-      await api.keepMessageFor(token, ceo.id, ask);
-      return (await store.getTask(ceo.id)) ?? started;
-    } catch (error) {
-      if (!(error instanceof AuthorizationGrantError)) throw error;
-      const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
-        authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
-        audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
-      await api.keepMessageFor(token, ceo.id, ask);
-      return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
-    }
+    return startCeo({ api, store, tokens }, token, projectId, { message: ask,
+      ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}),
+      reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
   }
 
   /** Agents' replies (a turn's output) in one organization from now on, so a
@@ -12202,8 +12188,9 @@ export class Gateway {
     };
   }
 
-  /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
-   * project. Best effort: the project stands without it, and boot makes it. */
+  /** The organization's CEO draft in its CEO project (src/platform/ceo.ts), for
+   * the person who made the organization. Best effort: the organization stands
+   * without it, and boot makes it. Other projects get theirs from the Task store. */
   private async giveCeo(projectId: string, userId?: string): Promise<void> {
     try { await ensureCeo({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens }, projectId,
       userId ? { createdBy: { kind: 'user', userId } } : {}); }
@@ -12597,6 +12584,21 @@ export class Gateway {
     return page ?? undefined;
   }
 
+  /** The public pages with the day each last changed: the landing's and Pricing's from their words (page-dates.ts). */
+  private async datedPublicEntries(context: PublicPageContext) {
+    // Fingerprinted without the origin, so the address a request came by never counts as a change.
+    const days = await contentDays(this.deps.store, composedPages({ ...context, origin: '' })
+      .map((composed) => ({ path: composed.path, content: composed.body })));
+    return publicEntries(context).map((entry) => (days[entry.path] ? { ...entry, lastmod: days[entry.path] } : entry));
+  }
+
+  /** `/index.md` or `/pricing.md`: the landing's or Pricing's Markdown, for agents. */
+  private async composedSource(req: http.IncomingMessage | undefined, pathname: string) {
+    const context = await this.publicPageContext(req).catch(() => undefined);
+    const composed = context && composedPages(context).find((candidate) => candidate.source === pathname);
+    return composed && { page: composed.path, body: composed.body };
+  }
+
   /** A known crawler fetched `path` of the public site. */
   private countCrawl(req: http.IncomingMessage | undefined, path: string) {
     if (req?.method !== 'GET') return;
@@ -12612,7 +12614,7 @@ export class Gateway {
     if (p === '/robots.txt' || p === '/sitemap.xml') {
       const origin = req ? this.publicUrl(req) : '';
       if (p === '/sitemap.xml' && !indexable) return void res.writeHead(404).end('not found');
-      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, publicEntries((await this.publicPageContext(req))));
+      const body = p === '/robots.txt' ? robotsTxt(origin, indexable) : sitemapXml(origin, await this.datedPublicEntries(await this.publicPageContext(req)));
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME[path.extname(p)]!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12638,8 +12640,9 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p,
-      { origin, includedModel: await this.includedModelName(), siteName: await this.siteName }) : undefined;
+    const source = !p.endsWith('.md') ? undefined
+      : p === '/index.md' || p === '/pricing.md' ? await this.composedSource(req, p)
+      : markdownSource(this.deps.staticDir, p, { origin, includedModel: await this.includedModelName(), siteName: await this.siteName });
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),

@@ -87,7 +87,6 @@ it('the new-task form: the title follows the prompt, keeps what is typed, and fo
     await title.fill('Dark mode');
     await expect.poll(async () => (await draft())?.title, { timeout: 10_000 }).toBe('Dark mode');
     await page.locator('#tf-close').click();
-    await page.locator('.view-chip[data-view="builtin:drafts"]').click();
     await page.locator('.task-row[data-draft]', { hasText: 'Dark mode' }).click();
     await title.waitFor();
     expect(await title.inputValue()).toBe('Dark mode');

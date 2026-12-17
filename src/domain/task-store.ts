@@ -1,6 +1,7 @@
 import { BRAND } from './brand.js';
 import type { EventTrigger, TaskTrigger } from './triggers.js';
 import { ALL_DUTIES, JUDGE_AVATAR, JUDGE_TEMPLATE_ID, JUDGE_TITLE, judgeAvatarPrompt } from './judge.js';
+import { ceoTitle, coordinatorRolePrompt, DEFAULT_COORDINATOR_WAKE_HOURS } from './coordinator.js';
 
 /**
  * The task store (wiki features/events-and-automations): ready-made tasks.
@@ -144,7 +145,21 @@ const FIX_ERRORS_PROMPT = [
   FIX_ERRORS_KEY_RULES,
 ].join('\n');
 
+/** The project's CEO (src/platform/ceo.ts `startCeo`): one per project,
+ * started the moment it is installed, recorded as the project's CEO. */
+export const CEO_TEMPLATE_ID = 'ceo';
+
 export const STORE_TASKS: readonly StoreTask[] = [
+  {
+    // Its authority is fixed, as an autonomous project's: whoever installs it
+    // grants it, and someone who cannot has it sent for approval. In the CEO
+    // project it is the organization's CEO, which is always there.
+    id: CEO_TEMPLATE_ID,
+    name: 'CEO',
+    summary: 'A permanent agent that runs this project for you: it plans the work, starts and follows up tasks, and remembers what you tell it.',
+    task: { title: ceoTitle('project'), prompt: coordinatorRolePrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
+      params: { coordinator: { wakeHours: DEFAULT_COORDINATOR_WAKE_HOURS } } },
+  },
   {
     id: PROJECT_WIKI_TEMPLATE_ID,
     name: 'Maintain the project’s Memory',

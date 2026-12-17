@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  addressedTo, calledAgents, composeRecipients, conversationFor, enqueueAgents, isParticipantKey,
+  addressedTo, calledAgents, conversationFor, enqueueAgents, isParticipantKey,
   conversationAgentKeys, mainAgentLabel, mentionedPeople, nextAgentKey, participantLabel, participantLabels, participantRole, reviewerKey, withPlatformNotices,
 } from '../src/domain/participants.js';
+import { composeRecipients } from '../src/domain/recipients.js';
 import type { Message } from '../src/domain/types.js';
 
 const msg = (m: Partial<Message> & Pick<Message, 'role' | 'text'>, i = 0): Message => ({ id: `m${i}`, ts: i, ...m });

@@ -38,14 +38,22 @@ describe('sites', () => {
     expect(at({ sites: {}, otherSites: 'allow' }, 'http://127.0.0.1:4505/api')).toMatchObject({ access: 'blocked', category: 'tavya' });
     expect(at({ sites: {}, otherSites: 'allow' }, 'http://127.0.0.1:8080/')).toMatchObject({ access: 'allowed', site: '127.0.0.1:8080' });
   });
-  it('keeps email, banking, payments, password managers, government and sign-in sites blocked until the person allows each', () => {
+  it('asks about email, banking, payments, password managers, government and sign-in sites until the person allows each', () => {
     const everything = { sites: { 'google.com': { access: 'allowed' } }, otherSites: 'allow' as const };
-    for (const [url, category] of [['https://mail.google.com/mail', 'email'], ['https://www.chase.com/', 'banking'], ['https://netbanking.hdfcbank.com/', 'banking'],
-      ['https://www.paypal.com/myaccount', 'payments'], ['https://my.1password.com/', 'passwords'], ['https://www.irs.gov/', 'government'],
-      ['https://www.gov.uk/', 'government'], ['https://accounts.google.com/', 'accounts'], ['https://www.mybank.example/', 'banking']] as const)
-      expect(at(everything, url), url).toMatchObject({ access: 'blocked', category });
+    for (const [url, category, site] of [['https://mail.google.com/mail', 'email', 'mail.google.com'], ['https://www.chase.com/', 'banking', 'chase.com'],
+      ['https://netbanking.hdfcbank.com/', 'banking', 'hdfcbank.com'], ['https://www.paypal.com/myaccount', 'payments', 'paypal.com'],
+      ['https://my.1password.com/', 'passwords', '1password.com'], ['https://www.irs.gov/', 'government', 'irs.gov'], ['https://www.gov.uk/', 'government', 'www.gov.uk'],
+      ['https://accounts.google.com/o/oauth2/v2/auth', 'accounts', 'accounts.google.com'], ['https://www.mybank.example/', 'banking', 'mybank.example']] as const)
+      // Never allowed by a wider rule (google.com) or by "Other sites: allow"; never refused either: the person is asked about that very site.
+      expect(at(everything, url), url).toMatchObject({ access: 'ask', category, site });
     // Allowed by the person themself, for that very site.
     expect(at({ ...everything, sites: { ...everything.sites, 'mail.google.com': { access: 'allowed' } } }, 'https://mail.google.com/mail').access).toBe('allowed');
+    expect(at({ ...everything, sites: { ...everything.sites, 'accounts.google.com': { access: 'allowed' } } }, 'https://accounts.google.com/x'))
+      .toMatchObject({ access: 'allowed', rule: 'accounts.google.com', category: 'accounts' });
+    // Blocked only by the person: their block of the wider site covers it.
+    expect(at({ sites: { 'google.com': { access: 'blocked' } }, otherSites: 'ask' }, 'https://accounts.google.com/'))
+      .toMatchObject({ access: 'blocked', rule: 'google.com', category: 'accounts' });
+    expect(at({ sites: { 'accounts.google.com': { access: 'blocked' } }, otherSites: 'ask' }, 'https://accounts.google.com/').access).toBe('blocked');
     // google.com itself is ordinary.
     expect(at(everything, 'https://www.google.com/search').access).toBe('allowed');
   });
@@ -375,5 +383,144 @@ describe('sites and actions', () => {
   });
   it('relies on the server’s and the extension’s site rules being the same function', () => {
     expect(access({ sites: { 'example.com': { access: 'allowed' } }, otherSites: 'ask' }, 'https://a.example.com/', [])).toMatchObject({ access: 'allowed', rule: 'example.com' });
+  });
+});
+
+/**
+ * personal-website #9 (16 Dec 2026): the person allowed google.com and approved
+ * “Authorize APIs”; Google went on to accounts.google.com, and the agent's next
+ * call was refused as “blocked” by the extension, with no card. A sensitive site
+ * (sign-in, email, banking…) is asked about, site by site, wherever the agent
+ * meets it: refused only once the person blocked it.
+ *
+ * The stand-in extension below decides exactly as the real one does: the shared
+ * browser-extension/lib/policy.js, on the policy tavya last sent it.
+ */
+describe('sensitive sites ask the person (personal-website #9)', () => {
+  const PLAYGROUND = 'https://developers.google.com/oauthplayground/';
+  const SIGN_IN = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x';
+  async function google(options: { legacy?: boolean } = {}) {
+    const f = await fixture();
+    const own = await f.task('ada');
+    await f.service.setSite('ada', 'google.com', { access: 'allowed' }, 'user:ada');
+    // One tab: where it is, and a navigation tavya stopped on its way (as the extension's Fetch pause does).
+    const tab: { url: string; stopped?: { url: string; method: string } } = { url: PLAYGROUND };
+    let policy: any = f.service.policyFor(await f.service.settings('ada'));
+    const verdict = (url: string) => {
+      policy = f.broadcasts.at(-1)?.message.policy ?? policy;
+      return siteAccess(sites, policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite });
+    };
+    // An extension published before sensitive sites were asked about: it calls them blocked.
+    const refusal = (url: string, acted: boolean, method?: string) => {
+      const v = verdict(url);
+      const code = v.access === 'ask' && !(options.legacy && v.category) ? 'needs_site' : 'blocked';
+      return { ok: false as const, error: `${v.site} isn't allowed yet.`, code, site: v.site, url, ...(v.category ? { category: v.category } : {}),
+        ...(options.legacy ? {} : { acted, ...(method ? { method } : {}) }) };
+    };
+    /** What the agent's click on the page does: `goes` is where the page then goes, and whether before its command returned. */
+    let goes: { url: string; method: string; late: boolean } | undefined;
+    f.respondWith(((command: { name: string; args: Record<string, unknown> }) => {
+      if (command.name === 'navigate_page') {
+        const resuming = command.args.type === 'reload' && tab.stopped?.method === 'GET';
+        const target = resuming ? tab.stopped!.url : command.args.type === 'reload' ? tab.url : String(command.args.url);
+        if (verdict(target).access !== 'allowed') return refusal(target, false, resuming ? tab.stopped!.method : undefined);
+        tab.stopped = undefined; tab.url = target;
+        return { ok: true, data: { page_id: 1, url: target, site: verdict(target).site } };
+      }
+      // Any other action first checks the page it would act on, a stopped navigation's target included.
+      const here = tab.stopped?.url ?? tab.url;
+      if (verdict(here).access !== 'allowed') return refusal(here, false, tab.stopped?.method);
+      if (tab.stopped) { tab.url = tab.stopped.url; tab.stopped = undefined; }
+      if (command.name === 'click' && goes) {
+        const { url, method, late } = goes;
+        goes = undefined;
+        if (verdict(url).access !== 'allowed') {
+          tab.stopped = { url, method };
+          if (!late) { tab.stopped = undefined; return refusal(url, true, method); }
+        } else tab.url = url;
+        return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, clicked: 'Authorize APIs' } };
+      }
+      return { ok: true, data: { page_id: 1, url: tab.url, site: verdict(tab.url).site, snapshot: 'uid=1 button "Continue"' } };
+    }) as any);
+    const signInCard = async () => {
+      const shown = await f.card(own.id);
+      expect(shown.request.message).toBe('Let agents use **accounts.google.com** in your browser? It is a sign-in and account security site: agents could act as you there.');
+      return shown;
+    };
+    return { ...f, own, tab, go: (to: typeof goes) => { goes = to; }, signInCard };
+  }
+
+  it('a click lands on accounts.google.com after it returned: the next action raises its card; allowed, it acts there', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: true });
+    expect(await f.run(f.own.id, 'click', { uid: '4' })).toMatchObject({ status: 'done' });
+    const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN, site: 'accounts.google.com' });
+    expect((await f.service.settings('ada')).sites['accounts.google.com']).toMatchObject({ access: 'allowed', by: 'user:ada' });
+    // From now on it is allowed without asking: the snapshot reads the sign-in page.
+    expect(await f.run(f.own.id, 'take_snapshot')).toMatchObject({ status: 'done', url: SIGN_IN });
+    expect((await f.elicitations.records(f.own.id)).length).toBe(1);
+  });
+  it('…and declined, it is refused with what to do, never “never”', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: true });
+    await f.run(f.own.id, 'click', { uid: '4' });
+    const snapshot = f.run(f.own.id, 'take_snapshot');
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'decline');
+    const refused = await snapshot as any;
+    expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
+    expect(refused.reason).toMatch(/^Ada said no to accounts\.google\.com\. .*make the same call and they get the card again/);
+    expect(f.sent.map((s) => s.name)).toEqual(['click', 'take_snapshot']);
+  });
+  it('a click whose own page load stops there: allowed, the page goes on (once, the click is not repeated)', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'GET', late: false });
+    const clicking = f.run(f.own.id, 'click', { uid: '4' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await clicking).toMatchObject({ status: 'done', url: SIGN_IN, note: expect.stringMatching(/^Done; the page then went to google\.com, which Ada allowed/) });
+    expect(f.sent.map((s) => [s.name, s.args.url ?? s.args.uid])).toEqual([['click', '4'], ['navigate_page', SIGN_IN]]);
+  });
+  it('a form sent there (POST) is not sent again: the agent repeats it once allowed', async () => {
+    const f = await google();
+    f.go({ url: SIGN_IN, method: 'POST', late: false });
+    const clicking = f.run(f.own.id, 'click', { uid: '4' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await clicking).toMatchObject({ status: 'refused', code: 'site_allowed' });
+    expect(f.sent.map((s) => s.name)).toEqual(['click']);
+  });
+  it('navigating to a sensitive site asks before anything is sent, and reloading one asks too', async () => {
+    const f = await google();
+    const opening = f.run(f.own.id, 'navigate_page', { url: SIGN_IN });
+    await f.signInCard();
+    expect(f.sent).toEqual([]);
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await opening).toMatchObject({ status: 'done', url: SIGN_IN });
+    // The person takes it back ("ask" again): a reload there asks again.
+    await f.service.setSite('ada', 'accounts.google.com', { access: 'ask' }, 'user:ada');
+    const reloading = f.run(f.own.id, 'navigate_page', { type: 'reload' });
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    expect(await reloading).toMatchObject({ status: 'done', url: SIGN_IN });
+  });
+  it('an extension that still calls sensitive sites blocked: tavya asks all the same', async () => {
+    const f = await google({ legacy: true });
+    f.tab.url = SIGN_IN;
+    const reading = f.run(f.own.id, 'take_snapshot');
+    await f.elicitations.answer(f.own.id, (await f.signInCard()).id, 'ada', 'accept');
+    // It cannot say whether the snapshot was taken, so the agent is told to repeat it; then it reads the page.
+    expect(await reading).toMatchObject({ status: 'refused', code: 'site_allowed', reason: 'accounts.google.com is allowed now. Repeat your last call if it did not happen.' });
+    expect(await f.run(f.own.id, 'take_snapshot')).toMatchObject({ status: 'done', url: SIGN_IN });
+  });
+  it('refused only where the person blocked it, saying who can allow it again', async () => {
+    const f = await google();
+    await f.service.setSite('ada', 'google.com', { access: 'blocked' }, 'user:ada');
+    const refused = await f.run(f.own.id, 'navigate_page', { url: SIGN_IN }) as any;
+    expect(refused).toMatchObject({ status: 'refused', code: 'blocked' });
+    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); '
+      + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.');
+    expect(await f.elicitations.records(f.own.id)).toEqual([]);
+    // The same words when the extension is the one that refuses (the page went there).
+    f.tab.url = SIGN_IN;
+    expect(((await f.run(f.own.id, 'take_snapshot')) as any).reason).toBe(refused.reason);
   });
 });

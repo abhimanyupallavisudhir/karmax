@@ -120,6 +120,10 @@ export interface PlatformToolContext {
    *  Undefined when there is no live channel (a resumed retry, or a unit test with no
    *  workflow) — the adapter then just runs the snapshot it was given. */
   pullFollowUps?: (fromIndex: number) => Promise<Message[]>;
+  /** This agent's key in a conversation of several agents (`do`, `agent-1`…):
+   *  an adapter that must end its turn to hand over a follow-up does so only
+   *  for one that calls it (`callsAgent`). Absent: a conversation of one agent. */
+  participant?: string;
   /** Report the absolute `msgs` index delivered after injecting follow-ups, so the
    *  turn journal survives an interrupted attempt without re-sending them. */
   followUpsDelivered?(delivered: number): void;
@@ -145,6 +149,10 @@ export interface TurnInput {
    *  folds the agent's own past replies back in as user input. Ignored on a fresh
    *  session / fork (the full transcript is sent). See `messagesToDeliver`. */
   deliveredMessages?: number;
+  /** The conversation's size (tokens) at which its model provider already
+   * failed it, with nothing finished since (so-arena#6): an OpenCode turn
+   * stops at its first provider failure at this size instead of retrying it. */
+  stuckContext?: number;
   /** A fresh session's memory (long-running mode, wiki features/long-running):
    *  sent first, then only the messages after `deliveredMessages` — the old
    *  session held the rest. Set only with no `session`. */

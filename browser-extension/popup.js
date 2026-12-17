@@ -56,7 +56,7 @@ async function render() {
     if (here.access === 'ask') $('here-access').value = '';
     $('here-access').dataset.site = here.site;
     $('here-access').dataset.sensitive = here.category ? '1' : '';
-    $('here-hint').textContent = here.category && here.access !== 'allowed' ? `${here.label}: blocked until you allow it.` : '';
+    $('here-hint').textContent = here.category && here.access === 'ask' ? `${here.label} site: agents ask you first.` : '';
   }
 
   // Giving a sign-in needs a web site and tavya on the line.
@@ -183,7 +183,7 @@ function showRefused(site, reason) {
   $('give-refused').hidden = false;
   $('give-fields').hidden = true;
   $('give-go').hidden = true;
-  // The site, not a sign-in page under it (accounts.google.com stays blocked until allowed on its own).
+  // The site, not a sign-in page under it (accounts.google.com is still asked about on its own).
   const here = $('here-access').dataset;
   $('give-use-here').dataset.site = here.site && !here.sensitive ? here.site : approxSite(site);
   $('give').hidden = false;

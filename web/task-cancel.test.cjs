@@ -77,7 +77,7 @@ test('routine task actions do not prompt', () => {
 
 test('cancellation after a landing keeps the Cancel label, including older task views', () => {
   const context = vm.createContext({ esc: text => text });
-  vm.runInContext(['taskActionLabel', 'taskActionTip', 'biggerDiskButton', 'taskActions', 'actionToast'].map(fn).join('\n'), context);
+  vm.runInContext(['taskActionLabel', 'taskActionTip', 'stuckProviderStop', 'biggerDiskButton', 'taskActions', 'actionToast'].map(fn).join('\n'), context);
   for (const label of ['Finish', 'Cancel']) {
     const action = { name: 'finish', label, enabled: true, danger: true };
     const view = { actions: [action] };

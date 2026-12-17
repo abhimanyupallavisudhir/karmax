@@ -79,6 +79,8 @@ The task list's **Task store** view holds repeatable tasks you can **Install**:
 - **Fix reported errors**, one task per error your software reports.
 - **Triage issues daily** and **Tag tasks daily**.
 
+![The Task store view: repeatable tasks to install, each saying what it still needs]({{origin}}/media/guides/scheduled-tasks-light.webp)
+
 A started task takes triggers too: **Follow-up triggers** on its **Parameters** tab tell its agent when other tasks finish, at a time, or when something happens.
 
 ## What a run costs, and how to stop it

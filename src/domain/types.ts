@@ -1937,6 +1937,9 @@ export interface TaskParticipant {
    * main agent's is also `TaskView.agentTurn`. `waiting-memory`: admitted
    * only once the world has room (§ Decided 3). */
   turn?: { turnId: string; state: 'running' | 'waiting-slot' | 'waiting-memory'; provider?: Provider };
+  /** Its last turn failed and it has not run since (software-dev ≥ line stop
+   * holds, so-arena#6): the console shows it Stopped, with why. */
+  stopped?: { error: string; at: number };
   /** Its work not yet in the task's checkout: `ready` lands when the main
    * line is not working (`after`: whose turn it waits for), `conflict` was
    * handed back to it. */
@@ -2659,6 +2662,8 @@ export interface TaskContinuation {
     landings?: Record<string, { state: 'ready' | 'conflict'; files: number; conflicts?: string[]; rounds: number; branch?: string }>;
     pairs?: Record<string, number>;
     serialAgents?: string[];
+    /** Called-in agents whose last turn failed (software-dev-line-stop-holds-v1). */
+    stopped?: Record<string, { error: string; at: number; holdsReview?: boolean }>;
   };
 }
 

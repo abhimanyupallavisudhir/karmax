@@ -1109,6 +1109,7 @@ describe('GitHub-authoritative merge activity', () => {
   it('marks a reviewed draft ready with the App installation, and says which permission GitHub lacks when it refuses', async () => {
     let draft = true;
     let refuse = false;
+    let outage = false;
     const marks: Array<string | undefined> = [];
     const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
       const url = new URL(String(input));
@@ -1120,6 +1121,7 @@ describe('GitHub-authoritative merge activity', () => {
       });
       if (url.pathname === '/graphql' && String(body.query).includes('markPullRequestReadyForReview')) {
         marks.push(auth);
+        if (outage) return Response.json({ message: 'Server Error' }, { status: 502 });
         if (refuse) return Response.json({ data: { markPullRequestReadyForReview: null },
           errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
         draft = false;
@@ -1176,6 +1178,11 @@ describe('GitHub-authoritative merge activity', () => {
     expect(refused.detail).toContain('could not mark it ready: GitHub answered "Resource not accessible by integration".');
     expect(refused.detail).toContain('Its installation on acme has not approved Pull requests: Read and write (https://github.com/organizations/acme/settings/installations/7).');
     expect(marks).toEqual(['Bearer installation-token', 'Bearer installation-token']);
+
+    // GitHub not answering is retried, never put to a person (#1006).
+    outage = true;
+    await expect(core.mergeGithubPrs(handle, refs, { mode: 'preflight' })).resolves.toMatchObject({
+      status: 'retryable-error', detail: expect.stringMatching(/502/) });
   });
 
   it('classifies terminal CI, GitHub review, draft/closed PRs, and stale targets instead of polling forever', async () => {

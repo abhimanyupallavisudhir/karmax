@@ -49,6 +49,7 @@ async function open(viewport: { width: number; height: number }, theme: 'light' 
     .tips-stage-foot { display: flex; justify-content: flex-end; gap: 8px; }` });
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
   await page.evaluate(() => (globalThis as any).eval(`Object.assign(S, { user: { id: 'abhi' }, organizationId: 'org', projectId: 'proj_app',
     organizations: [{ id: 'org', slug: 'acme', name: 'Acme' }], projects: [{ id: 'proj_app', name: 'Website', slug: 'website', organizationId: 'org' }],

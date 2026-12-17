@@ -45,6 +45,7 @@ it('shows the environment change in Review, with its diff, and Exclude saves the
     await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     await evaluate(page, `toast = () => {}; window.v = { taskId: 't', stage: 'review', status: 'waiting', updatedAt: 1, state: {} }; wireResourceReview(window.v)`);
 

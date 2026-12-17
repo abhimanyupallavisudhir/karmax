@@ -8,6 +8,8 @@ When a task's agent finishes, the task moves to **Review**. Its **Review route**
 
 By default the route is one human step: the task's creator. A route with no steps says **Auto-confirms**.
 
+![A task waiting in Review: the agent's summary, its test report and Confirm]({{origin}}/media/guides/agent-review-light.webp)
+
 ## Add a reviewer on another model
 
 1. Press **New task** (or **N**) and write the task. Under **Agent**, choose the model that does the work, say a Claude model.

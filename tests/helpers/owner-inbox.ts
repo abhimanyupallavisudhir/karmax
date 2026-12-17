@@ -8,14 +8,15 @@ import { CEO_KEY } from '../../src/domain/coordinator.js';
  * started. They hold three drafts of their own and a handful of real asks, and
  * the operator notices (sign-ins, service limits) carry the made-up task ids
  * production gives them. Before #1495 this Inbox listed 42 rows, 33 of them
- * drafts, and none of the notices.
+ * drafts, and none of the notices. Since #1520 his own drafts are back, after
+ * everything that asks him; the CEO drafts are still none of his.
  */
 export interface OwnerInbox {
   owner: { id: string; email: string };
   password: string;
   organization: { id: string; slug: string };
-  /** The rows the Inbox should list, most urgent first, then newest. */
-  expected: Array<{ kind: 'task' | 'notice'; id: string; label: string; urgency: string }>;
+  /** The rows the Inbox should list, most urgent first, then newest; then his drafts, newest first (#1520). */
+  expected: Array<{ kind: 'task' | 'notice' | 'draft'; id: string; label: string; urgency: string }>;
   drafts: string[];
   ceos: string[];
 }
@@ -110,6 +111,7 @@ export async function seedOwnerInbox(g: HostedGateway, options: { organizations?
       { kind: 'task', id: views.id, label: 'Needs review', urgency: 'normal' },
       { kind: 'task', id: promotion.id, label: 'Needs review', urgency: 'normal' },
       { kind: 'task', id: question.id, label: 'Needs input', urgency: 'normal' },
+      ...[...drafts].reverse().map((id) => ({ kind: 'draft' as const, id, label: 'Draft', urgency: 'normal' })),
     ],
   };
 }

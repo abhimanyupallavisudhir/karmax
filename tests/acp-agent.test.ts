@@ -129,7 +129,12 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   else if (msg.method === 'session/prompt') {
     pendingPrompt = msg.id;
-    if (process.env.STUB_AWAIT_CANCEL) return; // run long; wait for a steer-driven session/cancel
+    if (process.env.STUB_AWAIT_CANCEL) { // run long; wait for a steer-driven session/cancel
+      const prompt = msg.id;
+      // …or, given a time, finish then as an uninterrupted turn would.
+      if (process.env.STUB_FINISH_AFTER_MS) setTimeout(() => { if (pendingPrompt === prompt) finish(); }, Number(process.env.STUB_FINISH_AFTER_MS));
+      return;
+    }
     send({ jsonrpc: '2.0', method: 'session/update', params: {
       sessionId: msg.params.sessionId,
       update: { sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: 'Edit file', kind: 'edit', status: 'pending' },
@@ -169,6 +174,7 @@ describe('generic ACP agent adapter', () => {
     delete process.env.STUB_REQUESTS_OUT;
     delete process.env.STUB_STOP_REASON;
     delete process.env.STUB_AWAIT_CANCEL;
+    delete process.env.STUB_FINISH_AFTER_MS;
     delete process.env.STUB_MESSAGES;
     delete process.env.STUB_PROMPT_ERROR;
     delete process.env.KARMAX_HOME;
@@ -192,6 +198,7 @@ describe('generic ACP agent adapter', () => {
     model?: string;
     modelProvider?: string;
     pullFollowUps?: (from: number) => Promise<any[]>;
+    participant?: string;
     systemPrompt?: string;
     homeLock?: unknown;
   } = {}) {
@@ -240,6 +247,7 @@ describe('generic ACP agent adapter', () => {
       emitActivity(activity: any) { activities.push(activity); },
       onSession() {},
       ...(opts.pullFollowUps ? { pullFollowUps: opts.pullFollowUps } : {}),
+      ...(opts.participant ? { participant: opts.participant } : {}),
     } as any);
     const records = fs.readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     return { turn, output, activities, records };
@@ -403,6 +411,30 @@ describe('generic ACP agent adapter', () => {
     expect(turn.delivered).toBe(1); // follow-up left for the next turn, not marked delivered
     expect(records.some((r) => r.method === 'session/cancel')).toBe(true);
   }, 15000);
+
+  // so-arena#6: Agent 1 (OpenCode) was handed work while Agent 0 worked beside
+  // it; "Agent 0 stopped working", a quiet notice to it, ended its turn with
+  // nothing said, and no turn followed — quiet notices never start one.
+  it('ends a turn early only for a follow-up that calls this agent, never for a quiet notice', async () => {
+    process.env.STUB_AWAIT_CANCEL = '1';
+    process.env.STUB_FINISH_AFTER_MS = '3000';
+    const peer = { id: 'prn-peer-8', role: 'system', to: ['agent:agent-1'], text: 'Agent 0 stopped working.', ts: 5 };
+    const landed = { id: 'prn-9', role: 'user', text: 'Agent 2\'s work landed.', ts: 6 };
+    const forOthers = { id: 'u2', role: 'user', author: 'user:ann', to: ['agent:do'], text: 'Agent 0, also the docs.', ts: 7 };
+    const quiet = await run({ participant: 'agent-1', pullFollowUps: async (from: number) => (from >= 1 ? [peer, landed, forOthers] : []) });
+    expect(quiet.records.some((r) => r.method === 'session/cancel')).toBe(false);
+    expect(quiet.turn.termination).toMatchObject({ kind: 'success', status: 'end_turn' });
+
+    // A message that calls it still hands over at once, after the notices before it.
+    const call = { id: 'u3', role: 'user', author: 'user:ann', to: ['agent:agent-1'], text: 'Agent 1, use the new brief.', ts: 8 };
+    const called = await run({ participant: 'agent-1', pullFollowUps: async (from: number) => (from >= 1 ? [peer, call] : []) });
+    expect(called.records.some((r) => r.method === 'session/cancel')).toBe(true);
+    expect(called.turn.delivered).toBe(1);
+
+    // A conversation of one agent: anything but a quiet notice hands over.
+    const alone = await run({ pullFollowUps: async (from: number) => (from >= 1 ? [landed] : []) });
+    expect(alone.records.some((r) => r.method === 'session/cancel')).toBe(false);
+  }, 30000);
 
   it('uses advertised native resume and fork instead of transcript emulation', async () => {
     const resumed = await run({ session: 'session-old' });

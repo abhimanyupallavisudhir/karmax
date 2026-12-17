@@ -810,11 +810,17 @@ async function main() {
   const coordinatorRevival = new AsyncInterval(() => api.reviveFailedCoordinators().then(() => undefined), 5 * 60_000);
   coordinatorRevival.unref();
   startupJobs.push(() => coordinatorRevival.run());
-  // Every organization has a CEO project, and every project a CEO (src/platform/ceo.ts);
-  // those made before that get theirs here.
+  // Every organization has a CEO project and its CEO there (src/platform/ceo.ts);
+  // those made before that get theirs here. Projects' CEOs come from the Task store.
   startupJobs.push(async () => {
-    const { ensureEveryCeo, refreshCoordinatorPrompts } = await import('./platform/ceo.js');
+    const { ensureEveryCeo, refreshCoordinatorPrompts, removeUntouchedProjectCeoDrafts, CEO_DRAFTS_REMOVED_KEY } = await import('./platform/ceo.js');
     await ensureEveryCeo({ api, store, tokens });
+    // The CEO drafts projects used to get, nobody touched: counted, and removed once allowed (wiki features/coordinator § CEOs).
+    if (!(await store.kvGet(CEO_DRAFTS_REMOVED_KEY))) {
+      const report = await removeUntouchedProjectCeoDrafts(store);
+      if (report.removed.length || report.kept.length)
+        console.log(`[karmax] project CEO drafts: ${report.removed.length} untouched ${report.applied ? 'removed' : 'to remove (not allowed yet)'}, ${report.kept.length} kept`);
+    }
     // Role prompts nobody edited take the current role text (wiki features/coordinator § Role prompt).
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });

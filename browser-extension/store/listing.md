@@ -44,7 +44,7 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Their own tab group. Each task's agent works only in tabs it opens itself, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
 
-• Only sites you allow. A new site asks you first, on the task in tavya. Email, banking, payments, password managers, government and sign-in sites stay blocked until you allow each one yourself.
+• Only sites you allow. A new site asks you first, on the task in tavya. Email, banking, payments, password managers, government and sign-in sites each ask you, even under a site you allowed.
 
 • They ask before it matters. Sending a message, buying or paying, deleting, changing account or security settings, posting publicly and uploading a file wait for your “Allow once”.
 

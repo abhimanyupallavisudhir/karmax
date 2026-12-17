@@ -1,5 +1,5 @@
 import type { SqlDatabase } from './sql.js';
-import { boundedDim, DAY_MS, type MetricName, type TaskOutcome } from '../domain/metrics.js';
+import { boundedDim, DAY_MS, factDim, type MetricName, type TaskOutcome } from '../domain/metrics.js';
 
 type Row = Record<string, unknown>;
 
@@ -76,7 +76,7 @@ export const dayOf = (ts: number) => Math.floor(ts / DAY_MS);
 export async function insertFacts(db: SqlDatabase, facts: readonly Fact[]): Promise<number> {
   let written = 0;
   for (const fact of facts) {
-    const dim = boundedDim(fact.dim);
+    const dim = factDim(fact.metric, fact.dim);
     const value = fact.value ?? 1;
     const result = await db.prepare(`INSERT INTO metric_facts (id, organizationId, projectId, taskId, metric, dim, at, value)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`)

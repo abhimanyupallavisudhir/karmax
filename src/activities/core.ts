@@ -88,7 +88,7 @@ import {
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
-import { AgentMadeNoProgress } from '../agent/no-progress.js';
+import { AgentMadeNoProgress, ProviderKeepsFailing, providerTraceOf, sameContext, type ProviderTrace } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
 import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
@@ -169,7 +169,7 @@ import {
 } from '../integrations/ci-triage.js';
 import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
-import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
+import { GitHubUnreachableError, githubRefused, mergeCapableUsers, mergePermission } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
 import { openTaskRequests } from '../platform/settled-requests.js';
@@ -365,7 +365,8 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   }
   // The model kept answering without doing anything (no-progress.ts): a person
   // decides, with Retry continuing the session; no Resolve turn, no blind retry.
-  if (err instanceof AgentMadeNoProgress) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause });
+  if (err instanceof AgentMadeNoProgress) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause,
+    ...(err instanceof ProviderKeepsFailing ? { details: [{ stuck: err.trace }] } : {}) });
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
     const failure = err instanceof ProviderPolicyFailure ? err : new ProviderPolicyFailure(err, provider);
     return ApplicationFailure.create({
@@ -413,7 +414,7 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // once; the workflow waits it out and continues the session
   // (failures.ts PROVIDER_WAIT_MS), and asks a person only after that.
   const outage = modelProviderUnavailable(err);
-  if (outage !== undefined) return providerOutageFailure(msg, outage, cause);
+  if (outage !== undefined) return providerOutageFailure(msg, outage, cause, providerTraceOf(err));
   if (isTransportError(err)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   return ApplicationFailure.create({ message: msg, type: 'agent-error', nonRetryable: true, cause });
 }
@@ -436,14 +437,21 @@ interface StoppedTurn {
   /** The config home of the login the stopped turn ran on, which holds its
    * session ('(profile)' for none): the continuation may be leased another. */
   home?: string;
+  /** The conversation's size (tokens) when its model provider failed it, the
+   * steps that finished in the stopped turn, and its model (so-arena#6): a
+   * continuation with none finished, on the same model, is at the size the
+   * provider fails (TurnInput.stuckContext). */
+  context?: number;
+  finished?: number;
+  model?: string;
 }
 const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
 
 /** A turn its model provider failed temporarily: infrastructure, waited out by
  * the workflow rather than retried at once (`providerOutage` in failures.ts). */
-function providerOutageFailure(message: string, reason: string, cause?: Error): ApplicationFailure {
+function providerOutageFailure(message: string, reason: string, cause?: Error, trace?: ProviderTrace): ApplicationFailure {
   return ApplicationFailure.create({ message, type: 'agent-infra', nonRetryable: true, cause,
-    details: [{ outage: 'provider', reason }] });
+    details: [{ outage: 'provider', reason, ...(trace ? { trace } : {}) }] });
 }
 
 /** A classified turn failure's provider outage (providerOutageFailure): its reason, else undefined. */
@@ -1722,7 +1730,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       || repositories[0]!.defaultBranch || 'main';
     const organizationId = (await store.getProject(task.projectId))?.organizationId;
     for (const userId of candidates) {
-      if ((await app.activeUserAccountId(userId).catch(() => undefined))
+      if ((await app.activeUserAccountId(userId))
         || (typeof app.hasLinkedUserAccount === 'function' && await app.hasLinkedUserAccount(userId))) continue;
       const caps = await deps.authorization.capabilitiesAsync(`user:${userId}`, task.projectId, organizationId);
       if (!allows(caps, `merge-into:${target}`)) continue;
@@ -3935,6 +3943,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // reached the conversation meanwhile (a person's message ending the wait)
       // follows the notice, so it is read now, not after the continued work.
       let stoppedResumed: { seen: number } | undefined;
+      // The size at which the model provider already failed the continued
+      // session, with nothing finished since (so-arena#6): the turn stops at
+      // its first provider failure there (TurnInput.stuckContext).
+      let stuckFrom: { context: number; model?: string } | undefined;
       // The config home of the login that made `session`, when it may be another
       // than this turn's: the session is carried here (below), else dropped.
       let sessionHome = args.sessionHome;
@@ -3961,9 +3973,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const reason = stopped.reason === 'provider' || stopped.reason === 'no-progress' ? stopped.reason : 'compute';
           // A person chose to go on: the guard counts afresh.
           if (reason === 'no-progress' && restoredJournal) delete restoredJournal.noProgress;
+          const failedAt = reason !== 'compute' && stopped.finished === 0 && Number(stopped.context) > 0 ? Number(stopped.context) : undefined;
+          if (failedAt) stuckFrom = { context: failedAt, ...(stopped.model ? { model: stopped.model } : {}) };
+          // Once per size: what to do differently where the provider fails.
+          const noteKey = `stuck-noted:${args.taskId}:${speaker}`;
+          const noted = failedAt ? Number(await store.kvGet(noteKey).catch(() => undefined)) || 0 : 0;
+          const sizeNote = failedAt && !sameContext(noted, failedAt)
+            ? ` Your last requests failed at this conversation's size (~${Math.round(failedAt / 1000)}K tokens): do the next step in smaller pieces (long text to a file in parts, short tool arguments).`
+            : '';
+          if (sizeNote) (await store.kvSet(noteKey, String(failedAt)));
+          const stuckStop = reason === 'no-progress' && failedAt !== undefined;
           messages = [{ id: `${reason}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
-            text: reason === 'provider'
-              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+            text: stuckStop
+              ? `(${BRAND} stopped this turn: the model provider kept failing at this conversation's size. A person chose to continue it.${sizeNote} ${INTERRUPTED_REPLY})`
+              : reason === 'provider'
+              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it.${sizeNote} ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
               : reason === 'no-progress'
                 ? `(${BRAND} stopped this turn: ${stopped.detail?.replace(/\s*Retry continues[\s\S]*$/, '') ?? 'your responses did nothing for a long time.'} A person chose to continue it. `
                   + 'Do not repeat what did not work: if a tool call kept failing, put any long text in a file first and make the call short. '
@@ -5363,6 +5387,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           messages: turnMessages,
           session,
           deliveredMessages,
+          // Only on the model the provider failed it on: another model may take it.
+          ...(stuckFrom && (!stuckFrom.model || stuckFrom.model === profile.model) ? { stuckContext: stuckFrom.context } : {}),
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
@@ -5405,6 +5431,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           signal: computeHold ? AbortSignal.any([...(signal ? [signal] : []), computeStop.signal]) : signal,
           heartbeat,
           pullFollowUps,
+          ...(sharedConversation ? { participant: speaker } : {}),
           // `open_pr` with `branch` (SPEC §11.1): the workflow ships it while this
           // turn goes on, and answers once the sub-task owning it exists.
           ...(deps.client && (args.role === 'do' || args.role === 'agent') ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {
@@ -5685,13 +5712,27 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // continues it rather than starting this one over.
         // The same when its model provider was unavailable: the workflow's wait
         // ends in a turn that continues this session (stoppedTurnKey).
-        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string) => {
+        // A turn its model provider failed, or that a guard stopped: one event,
+        // which the metrics count at write time (turn.model-failure, so-arena#6).
+        const recordModelFailure = async (failure: unknown, trace: ProviderTrace | undefined) => {
+          if (!(failure instanceof ApplicationFailure)) return;
+          const kind = failure.type === 'agent-stalled'
+            ? ((failure.details?.[0] as { stuck?: unknown } | undefined)?.stuck ? 'provider-stuck' : 'no-progress')
+            : providerOutageReason(failure) !== undefined ? 'provider-drop' : undefined;
+          if (!kind) return;
+          (await record(args.taskId, 'turn.model-failure', { role: args.role, ...(args.participant ? { participant: args.participant } : {}),
+            harness: profile.provider, ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
+            kind, ...(trace ? { drops: trace.drops, context: trace.context, ...(trace.error ? { error: trace.error } : {}) } : {}) })
+            .catch(() => undefined));
+        };
+        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string, trace?: ProviderTrace) => {
           const session_ = hbSession ?? session;
           if (!session_) return;
           const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
             seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
-            reason, ...(detail ? { detail } : {}), home: resolvedAuth?.configHome ?? '(profile)' };
+            reason, ...(detail ? { detail } : {}), home: resolvedAuth?.configHome ?? '(profile)',
+            ...(trace?.context ? { context: trace.context, finished: trace.finished, model: profile.model } : {}) };
           (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
         };
         if (computeStop.signal.aborted && !signal?.aborted) {
@@ -5780,9 +5821,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         if (!diagnosing) {
           const outage = providerOutageReason(failure);
-          if (outage !== undefined) await rememberStopped('provider', outage);
+          const trace = providerTraceOf(turnError);
+          await recordModelFailure(failure, trace);
+          if (outage !== undefined) await rememberStopped('provider', outage, trace);
           // A person's Retry continues this session, told why it stopped.
-          if (failure instanceof ApplicationFailure && failure.type === 'agent-stalled') await rememberStopped('no-progress', failure.message);
+          if (failure instanceof ApplicationFailure && failure.type === 'agent-stalled') await rememberStopped('no-progress', failure.message, trace);
           throw failure;
         }
         const diagnosis = await diagnosing;
@@ -5795,7 +5838,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         const diagnosed = classifyTurnError(turnError, profile.provider, { diagnosis });
         const outage = providerOutageReason(diagnosed);
-        if (outage !== undefined) await rememberStopped('provider', outage);
+        await recordModelFailure(diagnosed, providerTraceOf(turnError));
+        if (outage !== undefined) await rememberStopped('provider', outage, providerTraceOf(turnError));
         throw diagnosed;
       } finally {
         stopDiskWatch?.();
@@ -7432,6 +7476,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
+      // GitHub could not say who may merge: this landing step is retried (the
+      // workflow's GitHub backoff), and nobody is asked as if they could not
+      // (#1006: one dropped call put the creator's own task in front of them).
+      const couldNotCheck = (error: unknown): GitHubMergeAuthorization => ({
+        status: 'retryable-error', prs, detail: GitHubUnreachableError.from(error).message,
+      });
       let actorUserId: string | undefined;
       let actorPermissions = new Map<string, GitHubRepositoryPermission>();
       for (const userId of candidates) {
@@ -7450,7 +7500,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let eligible = true;
         const permissions = new Map<string, GitHubRepositoryPermission>();
         for (const ref of prs.filter((candidate) => !candidate.merged && !candidate.headRepository)) {
-          const permission = await deps.githubApp.repositoryPermission(userId, ref.slug, accountId).catch(() => undefined);
+          let permission: GitHubRepositoryPermission | undefined;
+          try { permission = await mergePermission(deps.githubApp, userId, ref.slug, accountId); }
+          catch (error) { return couldNotCheck(error); }
           if (!permission?.canMerge) { eligible = false; break; }
           permissions.set(ref.slug, permission);
         }
@@ -7463,10 +7515,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // person has; anyone who linked GitHub is judged by GitHub's instead.
       let landedByApp: Awaited<ReturnType<typeof appLanding>>;
       if (!actorUserId) {
-        landedByApp = await appLanding(task, candidates, prs).catch((error) => {
+        try { landedByApp = await appLanding(task, candidates, prs); }
+        catch (error) {
+          if (!githubRefused(error)) return couldNotCheck(error);
           console.warn(`[karmax] could not prepare an App merge for ${handle.id}:`, error instanceof Error ? error.message : error);
-          return undefined;
-        });
+        }
         if (landedByApp) { actorUserId = landedByApp.userId; actorPermissions = landedByApp.permissions; }
       }
 
@@ -7474,8 +7527,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // This scan is advisory only (for the reviewer picker); it is the same
         // answer GET /api/tasks/:id/merge-eligibility gives. Revalidation above
         // always happens again immediately before a real merge request.
-        const eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
-          [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
+        let eligibleUserIds: string[];
+        try {
+          eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
+            [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
+        } catch (error) {
+          if (!(error instanceof GitHubUnreachableError)) throw error;
+          return couldNotCheck(error);
+        }
         (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
           ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
         // Why nobody it acts for lands it, naming only someone who exists.
@@ -7601,12 +7660,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
        * installation. When GitHub refuses, `why` names the permission it
        * lacks, and where (the App's registration or its installation). */
       const markDraftReady = async (ref: TaskPullRequest, nodeId: string,
-        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string }> => {
+        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string } | { ready: false; unreachable: unknown }> => {
         if (!inspection.connectionId)
           return { ready: false, why: `its GitHub App is not installed on ${ref.slug}, and ${BRAND} never uses a person's GitHub account for this` };
         let result: Awaited<ReturnType<GithubPrApi['markReadyForReview']>>;
         try { result = await inspection.api.markReadyForReview(nodeId); }
         catch (error) {
+          // GitHub not answering is retried, never put to a person.
+          if (!githubRefused(error)) return { ready: false, unreachable: error };
           result = { ready: false, message: error instanceof Error ? error.message : String(error),
             forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
         }
@@ -8390,6 +8451,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               status: 'waiting', prs: current, actorUserId,
               detail: `${BRAND} marked pull request ${ref.slug}#${ref.number} ready for review; waiting for its checks.`,
             };
+            if (marked && 'unreachable' in marked) return errorDecision(marked.unreachable, current);
             return {
               status: 'needs-human', prs: current, actorUserId,
               detail: `Pull request ${ref.slug}#${ref.number} is a draft${marked ? ` and ${BRAND} could not mark it ready: ${marked.why}` : ''}. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,

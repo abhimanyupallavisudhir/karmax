@@ -33,13 +33,15 @@ const PAGES: Record<string, string> = {
   'shop.test/': `<!doctype html><title>Shop</title><h1>Shop</h1><p>secret-page-text-7Q</p>
     <button onclick="document.title='Added'">Add to cart</button>
     <form action="/order" method="post"><button>Place order</button></form>
-    <a href="http://blocked.test:PORT/">Partner</a> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
+    <a href="http://blocked.test:PORT/">Partner</a> <a href="http://mybank.test:PORT/">My bank</a>
+    <button onclick="setTimeout(() => { location.href = 'http://mycreditunion.test:PORT/'; }, 2500)">Sign in later</button> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,
   'shop.test/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
   'shop.test/terms': '<!doctype html><title>Terms</title><h1>Terms</h1>',
   'news.test/': '<!doctype html><title>News</title><h1>news</h1>',
   'blocked.test/': '<!doctype html><title>Blocked</title><h1>should never load in an agent tab</h1>',
   'mybank.test/': '<!doctype html><title>Bank</title><h1>bank</h1>',
+  'mycreditunion.test/': '<!doctype html><title>Credit union</title><h1>credit union</h1>',
   'mine.test/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
 };
 
@@ -152,6 +154,9 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `http://shop.test:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  // The person's For you list, open in a tab of its own.
+  const home = await context.newPage();
+  await home.goto(`${url}/`);
   const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Buy the thing', workflow: 'software-dev',
     params: { 'agent:do': { provider: 'mock' }, prompt: `${tool({ action: 'new_page', url: shop })}\n${tool({ action: 'take_snapshot' })}\n@pause 60` } });
   const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
@@ -199,8 +204,21 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   };
 
   // 1. A site nobody decided on: a card for the person; allowed, the page opens in the agent's own group and window.
+  // While the card is open (the agent mid-turn, the task Working), the task is in the person's For you and Inbox at
+  // its urgency, live; answered, it leaves both (personal-website #9).
+  const organizationId = project.organizationId ?? 'org_personal';
+  const asking = async () => (await api('GET', `/api/inbox?organizationId=${organizationId}`))
+    .filter((item: any) => item.taskId === task.id && item.kind === 'approval-requested' && item.actionable);
+  const forYouRow = () => home.locator('.task-row', { hasText: 'Buy the thing' });
+  await expect.poll(async () => (await openCards()).length, { timeout: 30_000 }).toBe(1);
+  expect((await view()).status).toBe('active');
+  await expect.poll(asking, { timeout: 5_000 }).toEqual([expect.objectContaining({ urgency: 'high' })]);
+  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs approval[\s\S]*high/);
   const siteCard = await answer(/shop\.test/, 'accept', 'card-site');
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
+  await expect.poll(asking, { timeout: 5_000 }).toEqual([]);
+  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).not.toMatch(/Needs approval/);
+  await home.close();
   let [opened, snapshot] = await turn();
   expect(opened).toMatchObject({ status: 'done', page_id: 1, title: 'Shop' });
   expect(snapshot.status).toBe('done');
@@ -274,6 +292,33 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await bank).message).toMatch(/banking site/);
   expect(sensitive).toMatchObject({ status: 'refused', code: 'declined' });
   expect(requests.filter((r) => r.includes('mybank.test'))).toEqual([]);
+
+  // 5b. Sensitive sites are asked about wherever the agent meets one, even under a site the person allowed (#9: Google
+  // went on from an allowed google.com to accounts.google.com). A link to one stops on its way; allowed, it goes on.
+  const [, shopAgain] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
+  const toBank = answer(/mybank\.test/, 'accept');
+  const [banked] = await turn(tool({ action: 'click', uid: shopAgain.snapshot.match(/uid=(\d+) link "My bank"/)?.[1] }));
+  expect((await toBank).message).toMatch(/\*\*mybank\.test\*\* in your browser\? It is a banking site/);
+  expect(banked).toMatchObject({ status: 'done', title: 'Bank', note: expect.stringMatching(/^Done; the page then went to mybank\.test/) });
+  // A page that goes to one by itself after the agent's click returned: the next call (a reload, as in #9) asks, then goes on.
+  const [, bankPage] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
+  const [later] = await turn(tool({ action: 'click', uid: bankPage.snapshot.match(/uid=(\d+) button "Sign in later"/)?.[1] }));
+  expect(later).toMatchObject({ status: 'done', title: 'Shop' });
+  // It went there 2.5 s later, and was stopped on its way: nothing reached the site.
+  await new Promise((resolve) => setTimeout(resolve, 3500));
+  expect(requests.filter((r) => r.includes('mycreditunion.test'))).toEqual([]);
+  const toUnion = answer(/mycreditunion\.test/, 'accept');
+  const [reloaded] = await turn(tool({ action: 'navigate_page', type: 'reload' }));
+  expect((await toUnion).message).toMatch(/It is a banking site/);
+  expect(reloaded).toMatchObject({ status: 'done', title: 'Credit union' });
+  expect(requests.filter((r) => r.includes('mycreditunion.test') && !r.includes('favicon'))).toEqual(['GET mycreditunion.test/']);
+  // Once the person declines one, the agent is told so, never that it is impossible.
+  const union = answer(/mycreditunion\.test/, 'decline');
+  await api('PUT', '/api/user/browser/sites/mycreditunion.test', { access: 'ask' });
+  const [declinedSite] = await turn(tool({ action: 'navigate_page', type: 'reload' }));
+  await union;
+  expect(declinedSite).toMatchObject({ status: 'refused', code: 'declined' });
+  expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.test\./);
 
   // 6. A download from an agent's page is stopped: downloads are off for the site.
   const [, again] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);

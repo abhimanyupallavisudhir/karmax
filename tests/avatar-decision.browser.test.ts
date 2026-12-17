@@ -34,6 +34,7 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
       .shot-main { display: flex; flex-direction: column; gap: 14px; } .shot-rail { border-left: 1px solid var(--line); padding-left: 20px; }` });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     const deciding = { state: 'deciding', avatarId: 'task_judge', taskId: 'task_16', num: 16, projectId: 'proj_ceo' };
     const approved = { ...deciding, state: 'approved', scope: 'for this task',

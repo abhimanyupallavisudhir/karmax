@@ -140,6 +140,32 @@ export function addressedTo(m: Pick<Message, 'role' | 'author' | 'to'>, key: str
   return m.to.includes(agentSelector(key));
 }
 
+/** tavya's quiet notices (a pull request landed, another agent started or
+ * stopped working, a file another agent wrote…) are news to read, not a call:
+ * their ids start with this. */
+export const QUIET_NOTICE = 'prn-';
+/** Whether `m` is one of tavya's quiet notices (QUIET_NOTICE). */
+export function isQuietNotice(m: Pick<Message, 'id'>): boolean { return String(m.id ?? '').startsWith(QUIET_NOTICE); }
+
+/** Whether `m` asks agent `key` for a turn while several agents work at once:
+ * addressed to it, and not a quiet notice. One rule for both sides of a turn:
+ * the workflow starts the agent's next turn for such a message, and an agent
+ * that cannot read messages mid-turn (an ACP harness: OpenCode, Kimi Code,
+ * Antigravity) ends its turn early only for one, so an ended turn always has a
+ * next one (so-arena#6: "Agent 0 stopped working" ended Agent 1's turn, and no
+ * turn followed). */
+export function callsAgent(m: Pick<Message, 'id' | 'role' | 'author' | 'to'>, key: string): boolean {
+  return addressedTo(m, key) && !isQuietNotice(m);
+}
+
+/** Whether a follow-up that arrives mid-turn should end the turn of an agent
+ * that cannot read it until its next one (an ACP harness), to hand it over:
+ * one that calls it (callsAgent) in a conversation of several agents
+ * (`participant`, its key), else anything but a quiet notice. */
+export function handsOverMidTurn(m: Pick<Message, 'id' | 'role' | 'author' | 'to'>, participant?: string): boolean {
+  return participant ? callsAgent(m, participant) : !isQuietNotice(m);
+}
+
 /** The agents `m` calls, in mention order. */
 export function calledAgents(m: Pick<Message, 'role' | 'author' | 'to'>): string[] {
   if (!m.to) return addressedTo(m, MAIN_AGENT) ? [MAIN_AGENT] : [];
@@ -154,22 +180,6 @@ export function calledAgents(m: Pick<Message, 'role' | 'author' | 'to'>): string
 /** The people `m` mentions (everything in `to` that is not an agent). */
 export function mentionedPeople(m: Pick<Message, 'to'>): string[] {
   return [...new Set((m.to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR)))];
-}
-
-/**
- * The recipients of a message typed in a composer: `mentions` are the
- * selectors in the order they first appear in the text. Text before the first
- * mention is spoken to the default recipient (the main agent), which then goes
- * first; a message that starts with a mention reaches only those mentioned.
- */
-export function composeRecipients(text: string, mentions: Array<{ selector: string; index: number }>,
-  defaultRecipient = agentSelector(MAIN_AGENT)): string[] {
-  const ordered = [...mentions].sort((a, b) => a.index - b.index);
-  const first = ordered[0]?.index ?? text.length;
-  const out: string[] = [];
-  if (!ordered.length || text.slice(0, first).trim()) out.push(defaultRecipient);
-  for (const mention of ordered) if (!out.includes(mention.selector)) out.push(mention.selector);
-  return out;
 }
 
 /**

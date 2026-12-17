@@ -18,6 +18,8 @@ import { Vault } from '../src/autonomy/vault.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 import { ChatLinks } from '../src/integrations/chat-links.js';
 import type { Project } from '../src/domain/types.js';
+import { projectCeo } from '../src/platform/ceo.js';
+import { CEO_KEY } from '../src/domain/coordinator.js';
 
 /**
  * The console's side of events (wiki features/events-and-automations):
@@ -254,7 +256,8 @@ describe('events in the console', () => {
     // Every entry the project has not taken: what can run now first, then the
     // rest, each in the store's own order and each saying what it lacks.
     const token = (await tokens.mintPrincipal('user:test', ['*'], project.id)).token;
-    const listing = (await api.listTaskStore(token, project.id)).filter((item) => !item.installed?.length && !item.task.params?.avatar);
+    // Never an Authorizer or the CEO: they act for good, so they are taken, not recommended.
+    const listing = (await api.listTaskStore(token, project.id)).filter((item) => !item.installed?.length && !item.task.params?.avatar && item.id !== 'ceo');
     const ready = listing.filter((item) => !item.missing?.length).map((item) => item.id);
     const waiting = listing.filter((item) => item.missing?.length).map((item) => item.id);
     expect(ready).toEqual(['project-wiki', 'tag-tasks']);
@@ -511,7 +514,7 @@ describe('events in the console', () => {
     const row = (id: string) => page.locator(`.store-row[data-store-task="${id}"]`);
     await row('build-planned-issues').waitFor();
     expect(await page.locator('.view-chip[data-view="__store__"]').getAttribute('class')).toContain('active');
-    expect(await page.locator('.store-row').count()).toBe(9);
+    expect(await page.locator('.store-row').count()).toBe(10);
     // Without a GitHub repository there is nothing for it to hear yet.
     expect(await row('build-planned-issues').locator('[data-store-run]').isDisabled()).toBe(true);
     expect(await row('build-planned-issues').textContent()).toContain('Needs GitHub');
@@ -566,5 +569,35 @@ describe('events in the console', () => {
     await expect.poll(async () => row.count()).toBe(0);
     expect(await store.getTask(created.id)).toBeFalsy();
     expect(errors).toEqual([]);
+  });
+
+  // #1520: a project gets its CEO from the store, started at once; there is only ever one.
+  it('installs the project\'s CEO from the Task store: it starts, and its row then opens it', async () => {
+    const { page, errors } = await open('/personal/factory?q=is%3Astore');
+    const row = page.locator('.store-row[data-store-task="ceo"]');
+    await row.waitFor();
+    expect(await row.locator('.task-title').textContent()).toMatch(/^CEO/);
+    // No form to open: Install starts it.
+    expect(await row.locator('a.row-link').count()).toBe(0);
+    expect(await row.locator('[data-store-run]').textContent()).toBe('Install');
+    if (process.env.KARMAX_SCREENSHOT_DIR) await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-ceo.png') });
+    try {
+      await row.locator('[data-store-run]').click();
+      await expect.poll(() => page.url()).toMatch(/\/tasks\/\d+$/);
+      const ceo = (await projectCeo(store, project.id))!;
+      expect(ceo.params).toMatchObject({ draft: false, coordinator: expect.anything() });
+      expect(page.url()).toMatch(new RegExp(`/tasks/${ceo.num}$`));
+      // Installed: the row opens the one there is, never a second.
+      await page.goto(`${base}/personal/factory?q=is%3Astore`);
+      await expect.poll(async () => row.textContent()).toMatch(/Installed[\s\S]*Open/);
+      if (process.env.KARMAX_SCREENSHOT_DIR) await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-ceo-installed.png') });
+      await row.locator('a', { hasText: 'Open' }).click();
+      await expect.poll(() => page.url()).toMatch(new RegExp(`/tasks/${ceo.num}$`));
+      expect((await store.listTasks(project.id)).filter((task) => task.params?.coordinator)).toHaveLength(1);
+      expect(errors).toEqual([]);
+    } finally {
+      const ceo = await projectCeo(store, project.id);
+      if (ceo) { await store.kvCompareAndSet(CEO_KEY(project.id), ceo.id, undefined); await store.deleteTask(ceo.id); }
+    }
   });
 });
