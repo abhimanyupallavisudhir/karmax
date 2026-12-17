@@ -6,7 +6,7 @@ import pg from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { projectFilesFixture, sh } from './helpers/project-files-fixture.js';
 import { backfillFromPathHash, insertFileActivity, migrateFileActivity, revertFromPathHash, FROM_PATH_HASH_DONE } from '../src/store/file-activity.js';
-import { createFileLink, convertLinkToLatest, fileLinkById } from '../src/store/file-shares.js';
+import { createFileLink, convertLinkToLatest, fileLinkById, migrateFileShares } from '../src/store/file-shares.js';
 import { recordGitLandings } from '../src/world/git-file-activity.js';
 import { projectRepositoryCredential, type ProjectFiles } from '../src/world/project-files.js';
 import { FOLLOW_ROUNDS } from '../src/platform/file-link-follow.js';
@@ -222,28 +222,43 @@ describe.each(backends)('Latest links follow their file ($name)', ({ postgres })
 
   it('backfills old moves\' hashes in batches, resumably, serving nothing until done; undone and done again', async () => {
     const f = await fixture();
+    // As a release before the column: no fromPathHash, no index, no marker, and a log with rows.
+    await insertFileActivity(f.store.db, { projectId: f.project.id, place: 'site', version: 'b'.repeat(40), at: 1, actor: 'task:t1', via: 'task', changes: [{ path: 'old.txt', op: 'add', kind: 'file' }] });
+    await revertFromPathHash(f.store.db, f.store);
+    await migrateFileShares(f.store.db, f.store);
+    await migrateFileActivity(f.store.db, f.store);
+    expect(await f.store.kvGet(FROM_PATH_HASH_DONE)).toBeUndefined();
     const guide = await f.latest('site/docs/guide.md');
     const unknown = await f.unknown();
     await f.land('rename', f.rename('docs/guide.md', 'docs/handbook.md'));
-    // As a log written before the column: its moves have no hash, and the backfill has not run.
+    // Its move logged before the column existed: no hash yet.
     await f.store.db.prepare('UPDATE file_activity SET fromPathHash = NULL').run();
-    await f.store.kvDelete(FROM_PATH_HASH_DONE);
-    await revertFromPathHash(f.store.db, f.store);
-    await migrateFileActivity(f.store.db, f.store);
+    // Until the backfill is done, nothing is served (a move without its hash could not be found), and nothing ends.
     expect(await f.serve(guide)).toEqual(expect.objectContaining({ status: 404, body: unknown }));
-    expect((await f.link(guide))?.endedAt).toBeUndefined(); // not known is not gone
+    expect((await f.link(guide))?.endedAt).toBeUndefined();
     // Batched and resumable: a run that stops after its first batch goes on from its cursor.
     for (let i = 0; i < 250; i++) await insertFileActivity(f.store.db, { projectId: f.project.id, place: 'site', version: `${i}`.padStart(40, 'f'), at: 1_000 + i,
       actor: 'task:t1', via: 'task', changes: [{ path: `old/n${i}.txt`, op: 'add', kind: 'file' }] });
+    let sets = 0;
+    const stopping = { kvGet: (key: string) => f.store.kvGet(key), kvDelete: (key: string) => f.store.kvDelete(key),
+      kvSet: async (key: string, value: string) => { await f.store.kvSet(key, value); if (++sets === 1) throw new Error('stopped'); } };
+    await expect(backfillFromPathHash(f.store.db, stopping, { batch: 100 })).rejects.toThrow('stopped');
+    const stoppedAt = await f.store.kvGet('migration:file-activity-from-hash:cursor');
+    expect(stoppedAt).toBeTruthy();
+    expect(await f.serve(guide)).toEqual(expect.objectContaining({ status: 404, body: unknown }));
     const done = await backfillFromPathHash(f.store.db, f.store, { batch: 100 });
-    expect(done).toEqual(expect.objectContaining({ moves: 1 }));
-    expect(done!.rows).toBeGreaterThan(250);
+    const total = Number((await f.store.db.prepare('SELECT COUNT(*) AS n FROM file_activity').get() as { n: number }).n);
+    // Went on from its cursor: the first batch is not read again.
+    expect(done!.rows).toBe(total - 100);
+    expect(Number((await f.store.db.prepare('SELECT COUNT(*) AS n FROM file_activity WHERE fromPath IS NOT NULL AND fromPathHash IS NULL').get() as { n: number }).n)).toBe(0);
     expect(await backfillFromPathHash(f.store.db, f.store)).toBeUndefined();
     expect((await f.serve(guide)).text).toBe('## Guide\n');
-    // Down: the index and the column go; up again: the same.
+    // Down: the index and the columns go (the log's and the links' cursors); up again: the same, each link starting from where it is, as of the way up.
     await revertFromPathHash(f.store.db, f.store);
-    const columns = (await f.store.db.prepare('PRAGMA table_info(file_activity)').all() as Array<{ name: string }>).map((column) => column.name.toLowerCase());
-    expect(columns).not.toContain('frompathhash');
+    const columns = async (table: string) => (await f.store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((column) => column.name.toLowerCase());
+    expect(await columns('file_activity')).not.toContain('frompathhash');
+    expect(await columns('file_links')).not.toContain('followat');
+    await migrateFileShares(f.store.db, f.store);
     await migrateFileActivity(f.store.db, f.store);
     expect(await backfillFromPathHash(f.store.db, f.store)).toEqual(expect.objectContaining({ moves: 1 }));
     expect((await f.serve(guide)).text).toBe('## Guide\n');

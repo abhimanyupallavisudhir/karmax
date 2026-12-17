@@ -27,7 +27,7 @@ export const FILE_ACTIVITY_TABLES = `
   CREATE TABLE IF NOT EXISTS file_activity (
     id TEXT PRIMARY KEY, projectId TEXT NOT NULL, place TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL,
     op TEXT NOT NULL, fromPath TEXT, kind TEXT NOT NULL, version TEXT NOT NULL, previousVersion TEXT,
-    contentId TEXT, size INTEGER, at INTEGER NOT NULL, actor TEXT NOT NULL, via TEXT NOT NULL, seq INTEGER
+    contentId TEXT, size INTEGER, at INTEGER NOT NULL, actor TEXT NOT NULL, via TEXT NOT NULL, seq INTEGER, fromPathHash TEXT
   );
   -- One row per logged version (or commit): its seq orders the log as it was committed, for readers going forward from a
   -- cursor (sync clients, planned/files-drive P4-2). Handed out as events' are (karmax_seq on PostgreSQL: Store.fileActivityFeed
@@ -156,12 +156,20 @@ export async function backfillFromPathHash(db: SqlDatabase, kv: Kv, options: { b
   return { rows, moves, ms };
 }
 
-/** Down: the index and the column gone, and the backfill's records with them (going up again backfills anew). */
+/**
+ * Down of Latest links following their file: the index and `fromPathHash`
+ * gone, the links' cursors (`file_links.followPath`, `followAt`) too, and the
+ * backfill's records (going up again — Store.create's migrations, then the
+ * backfill — makes them anew; a link then starts again from its path and
+ * creation).
+ */
 export async function revertFromPathHash(db: SqlDatabase, kv: Kv): Promise<void> {
   fromPathHashReady.delete(db);
   await db.exec('DROP INDEX IF EXISTS idx_file_activity_from');
   const columns = await db.prepare('PRAGMA table_info(file_activity)').all() as Array<{ name: string }>;
   if (columns.some((column) => column.name.toLowerCase() === 'frompathhash')) await db.exec('ALTER TABLE file_activity DROP COLUMN fromPathHash');
+  const links = (await db.prepare('PRAGMA table_info(file_links)').all() as Array<{ name: string }>).map((column) => column.name.toLowerCase());
+  for (const column of ['followPath', 'followAt']) if (links.includes(column.toLowerCase())) await db.exec(`ALTER TABLE file_links DROP COLUMN ${column}`);
   await kv.kvDelete(FROM_PATH_HASH_DONE);
   await kv.kvDelete(FROM_PATH_HASH_CURSOR);
 }

@@ -89,10 +89,12 @@ export async function followLink(deps: FollowDeps, link: FileLink): Promise<stri
     const hashes = paths.map(pathHash);
     const marks = hashes.map(() => '?').join(', ');
     const columns = 'id, path, fromPath, op, kind, version, at';
+    // SQLite without statistics would rather walk the project's rows after the cursor (idx_file_activity_project): named.
+    const by = (index: string) => db.dialect === 'postgres' ? '' : ` INDEXED BY ${index}`;
     const [arriving, leaving] = await Promise.all([
-      db.prepare(`SELECT ${columns} FROM file_activity WHERE projectId = ? AND place = ? AND pathHash IN (${marks}) AND at > ? ORDER BY at, id LIMIT ?`)
+      db.prepare(`SELECT ${columns} FROM file_activity${by('idx_file_activity_file')} WHERE projectId = ? AND place = ? AND pathHash IN (${marks}) AND at > ? ORDER BY at, id LIMIT ?`)
         .all(link.projectId, info.place, ...hashes, cursor, FOLLOW_ROWS) as Promise<Row[]>,
-      db.prepare(`SELECT ${columns} FROM file_activity WHERE projectId = ? AND place = ? AND fromPathHash IN (${marks}) AND at > ? ORDER BY at, id LIMIT ?`)
+      db.prepare(`SELECT ${columns} FROM file_activity${by('idx_file_activity_from')} WHERE projectId = ? AND place = ? AND fromPathHash IN (${marks}) AND fromPathHash IS NOT NULL AND at > ? ORDER BY at, id LIMIT ?`)
         .all(link.projectId, info.place, ...hashes, cursor, FOLLOW_ROWS) as Promise<Row[]>,
     ]);
     // Paths are only hashed in the index: each row is checked against the path it stands for.

@@ -494,7 +494,11 @@ export async function migrateFileShares(db: SqlDatabase, kv: Kv): Promise<void> 
   await db.exec(FILE_SHARE_TABLES);
   for (const table of FILE_SHARE_TABLE_NAMES) {
     const columns = new Set((await db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((column) => column.name.toLowerCase()));
-    for (const column of ADDED_COLUMNS[table]) if (!columns.has(column.split(' ')[0]!.toLowerCase())) await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+    for (const column of ADDED_COLUMNS[table]) if (!columns.has(column.split(' ')[0]!.toLowerCase())) {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+      // Links there before links followed their file: each starts from where it is now (Files kept its path), as of now.
+      if (column.startsWith('followAt')) await db.prepare("UPDATE file_links SET followPath = path, followAt = ? WHERE followAt IS NULL AND kind = 'latest'").run(Date.now());
+    }
   }
   await db.exec(FILE_SHARE_INDEXES);
   if (await kv.kvGet(MIGRATED)) return;
