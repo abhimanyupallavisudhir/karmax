@@ -206,11 +206,12 @@ export function coordinatorCheckIn(setting: CoordinatorSetting): string {
 }
 
 /**
- * The CEO (wiki features/coordinator § CEOs): every project has a permanent
- * co-ordinator, and every organization one in its own project, its CEO
- * project. Each starts as a draft named for what it is, its role as its
- * prompt, and runs once someone starts it — or, for an organization's, on its
- * first Ask when the organization sends Ask there (the Ask is its first message).
+ * The CEO (wiki features/coordinator § CEOs): a permanent co-ordinator named
+ * for what it is, its role as its prompt. Every organization has one in its
+ * own project, its CEO project: a draft until someone starts it, or its first
+ * Ask when the organization sends Ask there (the Ask is its first message). A
+ * project has one only once someone installs it from the Task store, which
+ * starts it at once.
  */
 export type CeoScope = 'organization' | 'project';
 /** The organization's own project, where its CEO (and its Asks) live. */

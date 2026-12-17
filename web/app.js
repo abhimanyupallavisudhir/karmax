@@ -7327,8 +7327,6 @@ async function searchOnce(flight) {
     // session tombstones as loadTasks so that late response cannot restore its row.
     S.searchResult = filterDeletedFromSearchResult(r);
     S.searchResultKey = key;
-    // For me carries how many drafts of yours the list holds: the Drafts chip says so in every view of it.
-    if (typeof r.drafts === 'number') S.draftCounts = { ...S.draftCounts, [scope]: r.drafts };
     S.searchFailed = false;
     S.searchTimedOut = false;
     S.searchPending = false;
@@ -9207,7 +9205,6 @@ function effectiveQuery(q, facets = ['run', 'subtask']) {
 // can't be deleted (no ✕). Keep the queries in step with the facets in src/domain/search.ts.
 // Views filter the list; grouping lives in the Group menu, so no view only groups.
 const BUILTIN_VIEWS = [
-  { id: 'builtin:drafts', name: 'Drafts', query: 'is:my-draft -is:archived' },
   { id: 'builtin:scheduled', name: 'Scheduled', query: 'is:scheduled -is:archived sort:nextRun-asc' },
   { id: 'builtin:series', name: 'Repeatable', query: 'is:series -is:archived' },
   { id: 'builtin:archived', name: 'Archived', query: 'is:archived' },
@@ -9222,7 +9219,6 @@ const BUILTIN_VIEWS = [
 const ACTIVE_VIEW_QUERY = '-is:archived';
 const ACTIVE_VIEW = '__active__'; // the chip for every task that isn't archived
 const FOR_ME_VIEW = '__for_me__'; // the default chip: what waits on you
-const DRAFTS_VIEW = 'builtin:drafts'; // beside it: your drafts, which ask nothing
 // The task store lists ready-made tasks, not the project's: the console answers
 // `is:store` itself (the rest of the query filters the store by its words).
 const STORE_VIEW = '__store__';
@@ -9259,12 +9255,10 @@ async function loadOrgViews(organizationId = S.organizationId) {
 function listViewChips(tab = S.tab) {
   // A public view lists every task: nothing there is "for" its reader, and it has no store or saved views.
   if (S.publicView) return [{ id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY }, BUILTIN_VIEWS.find((view) => view.id === 'builtin:archived')];
-  const [drafts, ...builtins] = BUILTIN_VIEWS;
   return [
     { id: FOR_ME_VIEW, name: 'For me', query: DEFAULT_LIST_QUERY },
-    drafts,
     { id: ACTIVE_VIEW, name: 'Active', query: ACTIVE_VIEW_QUERY },
-    ...builtins,
+    ...BUILTIN_VIEWS,
     ...(tab === 'inbox' ? [] : [{ id: STORE_VIEW, name: 'Task store', query: STORE_VIEW_QUERY }]),
     ...savedViews(tab).map((v) => ({ id: v.id, name: v.name, icon: v.icon, query: stringifyQuery(v.query || {}), saved: true })),
   ];
@@ -9279,11 +9273,9 @@ function listViewChips(tab = S.tab) {
 function viewsBar() {
   const exact = viewIdForQuery(S.search);
   const active = exact || queryView(S.search)?.id;
-  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [DRAFTS_VIEW]: conceptText('drafts'), [STORE_VIEW]: conceptText('task-store') };
-  const drafts = S.draftCounts?.[listScope()];
+  const title = { [FOR_ME_VIEW]: conceptText('for-me'), [STORE_VIEW]: conceptText('task-store') };
   const chips = listViewChips().map((v, i) => {
-    const count = v.id === DRAFTS_VIEW && drafts ? ` <span class="view-count">${drafts}</span>` : '';
-    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${count}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
+    const label = `${v.icon ? esc(v.icon) + ' ' : ''}${esc(v.name)}${v.saved ? `<span class="view-x" data-delview="${esc(v.id)}" title="Delete view">✕</span>` : ''}`;
     const tip = title[v.id] || (v.saved ? '' : v.query);
     return `<a class="view-chip${BUILTIN_VIEWS.includes(v) || v.id === STORE_VIEW ? ' builtin' : ''}${active === v.id ? ' active' : ''}" data-view="${esc(v.id)}" href="${esc(listQueryRoute(v.query))}"${tip ? ` title="${esc(tip)}"` : ''}${i < 9 ? ` data-shortcut="view.${i + 1}"` : ''}>${label}</a>`;
   }).join('');
@@ -9446,7 +9438,9 @@ function tasksView() {
       }).join(''));
   } else {
     // A task's place in the order: how loudly it asks, and when (the server's sort keys).
-    const keyed = flat.map((t) => ({ urgency: urgencyRank(r?.urgency?.[t.id]), at: r?.updated?.[t.id] || 0, html: row(t) }));
+    // A draft of yours asks nothing: it comes after every ask and notice.
+    const rank = (t) => (r?.reasons?.[t.id]?.length && r.reasons[t.id].every((why) => why === 'draft') ? -1 : urgencyRank(r?.urgency?.[t.id]));
+    const keyed = flat.map((t) => ({ urgency: rank(t), at: r?.updated?.[t.id] || 0, html: row(t) }));
     body = list(withInboxNotices(keyed, noticeRows));
   }
   // Every empty list is one muted line; the query it ran is in the search box.
@@ -9548,8 +9542,10 @@ function storeInstalledRoute(item, projectId) {
 }
 // The project's Authorizer (src/domain/judge.ts): one per project, saved rather than run.
 function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
+// The project's CEO (src/platform/ceo.ts): one per project, started when installed.
+function storeItemIsCeo(item) { return !!item?.task?.params?.coordinator; }
 // Kept rather than run: what it installed is there to open.
-function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
+function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item) || storeItemIsCeo(item); }
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
@@ -9583,7 +9579,7 @@ function storeActionHtml(item, projectId) {
   const need = storeNeed(item);
   const disabled = need ? ` disabled title="${esc(need[1])}"` : '';
   if (storeItemKept(item) && item.installed?.length) return `<a class="btn sm" data-spa href="${esc(storeInstalledRoute(item, projectId))}">Open</a>`;
-  if (storeItemIsAvatar(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
+  if (storeItemIsAvatar(item) || storeItemIsCeo(item)) return `<button class="btn sm" data-store-run="${esc(item.id)}" data-store-project="${esc(projectId)}"${disabled}>Install</button>`;
   return item.repeatable
     ? `<button class="btn sm" data-store-run="${esc(item.id)}"${disabled}>Install</button>`
     : `<button class="btn sm primary" data-store-run="${esc(item.id)}"${disabled}>Run</button>`;
@@ -9617,11 +9613,13 @@ function storeRowHtml(listed) {
   const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
-  // The project's Authorizer, once there, opens itself: there is only ever one.
-  const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
-  const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
+  // The project's Authorizer or CEO, once there, opens itself: there is only
+  // ever one. The CEO has no form: Install starts it.
+  const ceoItem = storeItemIsCeo(item);
+  const href = (avatar || ceoItem) && installed ? storeInstalledRoute(item, projectId) : ceoItem ? null : storeTaskRoute(projectId, item.id);
+  const link = !href ? '' : home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
     : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
-  return `<div class="task-row store-row has-row-link" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
+  return `<div class="task-row store-row${link ? ' has-row-link' : ''}" data-store-task="${esc(item.id)}" tabindex="0" role="group" aria-label="${esc(item.name)}">
       <div class="task-main">
         <div class="task-title">${esc(item.name)} ${item.summary ? policyTip(item.summary) : ''}</div>
         ${need || where ? `<div class="task-sub">${where ? `<span class="store-where" title="${esc(whereTip)}">${esc(judgeWhereLabel(where))}</span>` : ''}${need ? `<a class="store-need" data-spa href="${esc(`${projectRoute(projectId, 'settings')}#${need[2]}`)}" title="${esc(need[1])}">${esc(need[0])}</a>` : ''}</div>` : ''}
@@ -9649,8 +9647,10 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
-  // A second install of the project's Authorizer opens the one it has.
-  if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
+  // A second install of the project's Authorizer or CEO opens the one it has;
+  // the CEO has no form (Install starts it), so its address shows the store.
+  if ((storeItemIsAvatar(item) || storeItemIsCeo(item)) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
+  if (storeItemIsCeo(item)) return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
   openTaskForm(item.task.workflow || NEW_TASK_WORKFLOW, undefined, '',
@@ -9677,7 +9677,15 @@ function storeFormHint(item) {
 // Which project a store task chosen on the organization home is for; its form
 // opens there.
 function chooseStoreProject(id) {
-  const name = (S.taskStore?.[storeProjectId()] || []).find((item) => item.id === id)?.name || 'Task';
+  const item = (S.taskStore?.[storeProjectId()] || []).find((candidate) => candidate.id === id);
+  const name = item?.name || 'Task';
+  // The CEO installs at once, in a project of the organization (the CEO project has the organization's).
+  if (storeItemIsCeo(item)) return pickProject(`${name} in…`, async (projectId) => {
+    await loadTaskStore(projectId, { force: true });
+    const there = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
+    if (there?.installed?.length) return go(storeInstalledRoute(there, projectId));
+    return runStoreItem(projectId, id, null);
+  }, (project) => !project.coordinator);
   pickProject(`${name} in…`, (projectId) => spaNavigate(storeTaskRoute(projectId, id)));
 }
 // The store's rows the query's words match (name or summary).
@@ -9726,8 +9734,8 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  // An Authorizer is at your own risk: there to take, never recommended.
-  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
+  // An Authorizer, or a CEO (it acts and spends for good), is yours to take, never recommended.
+  const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item) && !storeItemIsCeo(item));
   if (!items.length) return '';
   // All of them: what can run now first, then the rest, each row saying what it lacks.
   const ready = items.filter((item) => !item.missing?.length);
@@ -9762,6 +9770,11 @@ async function runStoreItem(projectId, id, button) {
     // One that starts its first run when installed shows that run, as Run does.
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
     if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
+    // The CEO: started, or waiting for someone who can grant its authority.
+    else if (storeItemIsCeo(item)) {
+      if (task.awaitingApproval) toast('Waiting for approval — the CEO starts once approved');
+      go(taskUrl(task.id, task));
+    }
     else if (storeItemKept(item || {})) {
       // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
@@ -10633,7 +10646,11 @@ function retireMove(v, move) {
 async function confirmRetire(v, move) {
   const ceo = /\bCEO\b/.test(move.label);
   const what = ceo ? 'CEO' : 'co-ordinator';
-  const tip = `Its open pull requests close.${ceo ? ' The project gets a new CEO draft to start when you want.' : ''} Restore brings it back.`;
+  // The organization's CEO project gets a new CEO draft at once; another project
+  // is left without one, to install again from the Task store.
+  const organization = ceo && !!projectById(taskRecord(v?.taskId)?.projectId)?.coordinator;
+  const tip = `Its open pull requests close.${!ceo ? '' : organization ? ' The organization gets a new CEO draft to start when you want.'
+    : ' Install a new one from the Task store when you want.'} Restore brings it back.`;
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'modal-card retire-dialog';

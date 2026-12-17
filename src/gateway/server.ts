@@ -6,7 +6,7 @@ import { Readable as NodeReadable } from 'node:stream';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
-import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
+import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
@@ -5298,7 +5298,6 @@ export class Gateway {
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
-          await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
@@ -5971,7 +5970,6 @@ export class Gateway {
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
-        await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
@@ -12142,41 +12140,23 @@ export class Gateway {
    * of their own.
    */
   private async askCeo(token: string, caller: ReturnType<typeof resolveCallerIdentity>, projectId: string, prompt: string,
-    images?: ImageRef[], files?: FileRef[]): Promise<(TaskRecord & { awaitingApproval?: { requestId: string; audience: string[] } }) | undefined> {
+    images?: ImageRef[], files?: FileRef[]): Promise<StartedCeo | undefined> {
     const { api, store, tokens } = this.deps;
     const userId = caller.humanSubject?.userId;
-    const ceo = await ensureCeo({ api, store, tokens }, projectId, userId ? { createdBy: { kind: 'user', userId } } : {});
-    if (!ceo.params?.draft) {
+    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
+    const existing = await projectCeo(store, projectId);
+    if (existing && !existing.params?.draft) {
       // Telling a CEO what to do is acting with its authority: only someone who holds all of it may.
-      const held = (ceo.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
+      const held = (existing.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities;
       const asker = (await tokens.verify(token))?.caps ?? [];
       if (!held || !held.every((capability) => allows(asker, capability as Capability))) return undefined;
-      try { await api.followUpAsSender(token, ceo.id, prompt, images, files); }
+      try { await api.followUpAsSender(token, existing.id, prompt, images, files); }
       catch (error) { if (error instanceof CapabilityError) return undefined; throw error; } // may not write to it
-      return (await store.getTask(ceo.id)) ?? ceo;
+      return (await store.getTask(existing.id)) ?? existing;
     }
-    const ask = { text: prompt, ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}) };
-    if (!String(ceo.params?.prompt ?? '').trim()) {
-      // A draft from before the role was its prompt: it starts with its role.
-      const organizationId = (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-      const { token: writer } = await tokens.mintPrincipal(CEO_PRINCIPAL, ['task:edit', 'task:read', 'project:read'], projectId, 60_000, organizationId);
-      try {
-        await api.updateArmedParams(writer, ceo.id, { prompt: coordinatorRolePrompt(await coordinatorRoleKind(store, (await store.getProject(projectId))!)) },
-          { keepArmed: false, allowAttenuation: true });
-      } finally { await tokens.revoke(writer); }
-    }
-    try {
-      const started = await api.queueTask(token, ceo.id);
-      await api.keepMessageFor(token, ceo.id, ask);
-      return (await store.getTask(ceo.id)) ?? started;
-    } catch (error) {
-      if (!(error instanceof AuthorizationGrantError)) throw error;
-      const asked = await api.requestAuthorization(token, { projectId, target: { kind: 'task', taskId: ceo.id, queueAfterApproval: true },
-        authorization: ceoAuthorization(ceoScopeOf((await store.getProject(projectId))!), projectId), credentialGrants: [...CEO_CREDENTIAL_GRANTS],
-        audience: [], reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
-      await api.keepMessageFor(token, ceo.id, ask);
-      return { ...((await store.getTask(ceo.id)) ?? ceo), awaitingApproval: { requestId: asked.id, audience: asked.audience } };
-    }
+    return startCeo({ api, store, tokens }, token, projectId, { message: ask,
+      ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}),
+      reason: `Start the CEO, asked: ${prompt.length > 200 ? `${prompt.slice(0, 200)}…` : prompt}` });
   }
 
   /** Agents' replies (a turn's output) in one organization from now on, so a
@@ -12207,8 +12187,9 @@ export class Gateway {
     };
   }
 
-  /** The project's CEO draft (src/platform/ceo.ts), for the person who made the
-   * project. Best effort: the project stands without it, and boot makes it. */
+  /** The organization's CEO draft in its CEO project (src/platform/ceo.ts), for
+   * the person who made the organization. Best effort: the organization stands
+   * without it, and boot makes it. Other projects get theirs from the Task store. */
   private async giveCeo(projectId: string, userId?: string): Promise<void> {
     try { await ensureCeo({ api: this.deps.api, store: this.deps.store, tokens: this.deps.tokens }, projectId,
       userId ? { createdBy: { kind: 'user', userId } } : {}); }

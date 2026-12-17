@@ -145,16 +145,17 @@ it('two tabs of one person stay in step, and a read mention leaves For me', asyn
   await B.waitForURL(/\/personal$/);
   const kept = await request('POST', `/api/projects/${project.id}/tasks`, { title: 'Offline mode', prompt: 'later', workflow: 'software-dev', draft: true });
   const draftRow = (page: Page) => page.locator(`#main .task-row[data-draft="${kept.id}"], #main .task-row[data-id="${kept.id}"]`);
-  // A draft asks nothing of anyone: it is not in For me, nor counted in the sidebar,
-  // but the Drafts chip beside For me counts it, in both tabs.
-  const drafts = async (page: Page) => (await page.locator('.view-chip[data-view="builtin:drafts"] .view-count').textContent({ timeout: 800 }).catch(() => null)) ?? '';
-  await step('a draft made elsewhere is counted on the Drafts chip in both tabs, not listed in For me', async () => {
-    await expect.poll(async () => [await drafts(A.page), await drafts(B)], within).toEqual(['1', '1']);
-    expect([await draftRow(A.page).count(), await draftRow(B).count(), await counts(A.page), await counts(B)]).toEqual([0, 0, '', '']);
+  // A draft of yours is in For me (after what asks you), in both tabs; the
+  // sidebar's number counts only what waits on you, so not it (#1520).
+  await step('a draft made elsewhere is for me in both tabs, not counted in the sidebar', async () => {
+    await expect.poll(() => draftRow(A.page).count(), within).toBe(1);
+    await expect.poll(() => draftRow(B).count(), within).toBe(1);
+    expect([await counts(A.page), await counts(B)]).toEqual(['', '']);
   });
   await step('deleting it elsewhere takes it away again', async () => {
     await request('DELETE', `/api/tasks/${kept.id}`);
-    await expect.poll(async () => [await drafts(A.page), await drafts(B)], within).toEqual(['', '']);
+    await expect.poll(async () => [await draftRow(A.page).count(),
+      await draftRow(B).count(), await counts(A.page), await counts(B)], within).toEqual([0, 0, '', '']);
   });
   await step('a project renamed and one made elsewhere show in the sidebar', async () => {
     await request('PATCH', `/api/projects/${project.id}`, { name: 'Storefront' });

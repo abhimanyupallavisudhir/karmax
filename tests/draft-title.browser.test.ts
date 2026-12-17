@@ -21,7 +21,7 @@ it('the task list names a draft by what its prompt says now, after it was backsp
   try {
     await signIn(context, g.url, 'ada@example.test', PASSWORD);
     const project = await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Website' });
-    const draft = async () => (await g.store.listTasks(project.id)).find((task) => task.params?.draft && !task.params?.coordinator); // not the project's CEO
+    const draft = async () => (await g.store.listTasks(project.id)).find((task) => task.params?.draft);
     const prompt = page.locator('#tf-body textarea[data-field="prompt"]');
 
     await step('type a prompt, wait for the draft', async () => {
@@ -44,11 +44,8 @@ it('the task list names a draft by what its prompt says now, after it was backsp
 
     await step('the list shows the new words', async () => {
       await page.locator('#tf-close').click();
-      // A draft asks nothing: the Drafts chip beside For me counts and lists it.
-      const chip = page.locator('.view-chip[data-view="builtin:drafts"]');
-      await expect.poll(() => chip.locator('.view-count').textContent({ timeout: 500 }).catch(() => '')).toBe('1');
-      await chip.click();
       const row = page.locator('.task-row[data-draft] .task-title');
+      // Her draft is in For me, by its words; the project has no CEO draft (#1520).
       await expect.poll(() => row.allInnerTexts()).toEqual([expect.stringContaining('Add a dark mode')]);
       if (process.env.KARMAX_SCREENSHOT) await page.screenshot({ path: process.env.KARMAX_SCREENSHOT });
     });
