@@ -72,22 +72,68 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web Push (wiki features/push-and-voice): the server sends {title, body, url,
-// tag, urgency}, encrypted for this browser. Every push must show a
-// notification (userVisibleOnly). The tag is the inbox item's, the same as the
-// console's own popup for it, so the two never stack.
+// tag, urgency, renotify, id}, encrypted for this browser. The tag is the
+// task's (`tavya:<task id>`), the same as the console's own popup for it, so a
+// task shows one notification, replaced by its next. `renotify` is the
+// server's call (louder than the last, or critical); a replacement otherwise
+// stays silent. {close: tag} takes a notification away once nothing about its
+// task is unread (answered here or anywhere else): the push service's budget
+// for such a silent push is measured in tests/web-push-close.browser.test.ts.
+// After every push the shown notifications are checked against what is still
+// unread (/api/push/open-tags), so one whose close never came goes too.
+const TAG_PREFIX = 'tavya:';
+
 self.addEventListener('push', (event) => {
   let message = {};
   try { message = event.data ? event.data.json() : {}; } catch { message = { body: event.data?.text() }; }
-  event.waitUntil(self.registration.showNotification(message.title || 'tavya', {
-    body: message.body || '',
-    tag: message.tag || undefined,
-    data: { url: sameOrigin(message.url) },
-    icon: '/brand/icon-192.png',
-    requireInteraction: message.urgency === 'critical',
-    // The same ask again (asked anew, or louder) alerts again instead of silently replacing its notification.
-    renotify: !!message.tag && (message.urgency === 'high' || message.urgency === 'critical'),
-  }));
+  event.waitUntil((async () => {
+    if (typeof message.close === 'string') {
+      await closeTag(message.close);
+      await resync();
+      return;
+    }
+    await self.registration.showNotification(message.title || 'tavya', {
+      body: message.body || '',
+      tag: message.tag || undefined,
+      data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined },
+      icon: '/brand/icon-192.png',
+      requireInteraction: message.urgency === 'critical',
+      renotify: !!message.tag && message.renotify === true,
+    });
+    await resync(message.tag);
+  })());
 });
+
+async function closeTag(tag) {
+  for (const notification of await self.registration.getNotifications({ tag })) notification.close();
+}
+
+// Closes what is no longer unread anywhere; `keep` is the one just shown.
+async function resync(keep) {
+  try {
+    const shown = (await self.registration.getNotifications()).filter((n) => n.tag?.startsWith(TAG_PREFIX) && n.tag !== keep);
+    if (!shown.length) return;
+    const response = await fetch('/api/push/open-tags', { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) return;
+    const open = new Set((await response.json()).tags || []);
+    for (const notification of shown) if (!open.has(notification.tag)) notification.close();
+  } catch { /* offline or signed out: they stay until the next push or page */ }
+}
+
+// The console asks for a resync when it reads something (message `push-resync`).
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'push-resync') event.waitUntil(resync());
+});
+
+// Taps and swipes are kept on the push log (Chrome weighs engagement; so do we).
+function report(notification, kind) {
+  const id = notification.data?.id;
+  if (!id) return Promise.resolve();
+  return fetch('/api/push/events', { method: 'POST', credentials: 'same-origin', keepalive: true,
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, event: kind }) }).catch(() => {});
+}
+
+self.addEventListener('notificationclose', (event) => event.waitUntil(report(event.notification, 'dismissed')));
 
 // Opens only this console's own pages, whatever a payload says.
 function sameOrigin(url) {
@@ -102,6 +148,7 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = sameOrigin(event.notification.data?.url);
   event.waitUntil((async () => {
+    await report(event.notification, 'opened');
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const open = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (open) {

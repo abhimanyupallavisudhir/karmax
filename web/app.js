@@ -7999,6 +7999,7 @@ function connectWs() {
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
+    reportPresence({ connected: true });
     // A drop is most often a deploy: perhaps a new console.
     if (wsHadDropped) automatic('revision', checkConsoleRevision);
     wsHadDropped = false;
@@ -22592,13 +22593,7 @@ function openStatusTab(v, itemId, options) {
   if (!v) return;
   const opts = options || {};
   const state = statusTabState(v);
-  if (itemId) {
-    state.expanded.add(itemId);
-    state.focus = itemId;
-    const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
-    if (item?.archived) state.folds.add('archive');
-    else if (item && (todoClosed(item) && itemSection(item) === 'you' || statusSeen(item))) state.folds.add(`seen:${itemSection(item)}`);
-  }
+  if (itemId) focusStatusItem(v, state, itemId);
   if (opts.add) { state.add = state.add || { section: 'work', title: '', body: '' }; state.focusField = 'add'; }
   state.scrollTo = itemId || (opts.add ? 'add' : null);
   if (S.taskTab === 'status') paintStatusTab();
@@ -22608,6 +22603,27 @@ function openStatusTab(v, itemId, options) {
 
 // The tab's frame; paintStatusTab fills it. Its live key never changes, so a
 // repaint of the page keeps it, and with it every row, open editor and caret.
+function focusStatusItem(v, state, itemId) {
+  state.expanded.add(itemId);
+  state.focus = itemId;
+  const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
+  if (item?.archived) state.folds.add('archive');
+  else if (item && (todoClosed(item) && itemSection(item) === 'you' || statusSeen(item))) state.folds.add(`seen:${itemSection(item)}`);
+}
+// A tapped notification opens its ask (src/collaboration/push-delivery.ts pushUrl):
+// /tasks/<n>/status?item=<an item's id, or its request's>, once the card has loaded.
+function focusStatusItemFromAddress(v, state) {
+  const params = new URLSearchParams(location.search);
+  const wanted = params.get('item');
+  if (!wanted || !v.todos) return;
+  const item = (v.todos.items || []).find((candidate) => candidate.id === wanted || candidate.requestId === wanted || candidate.id.endsWith(`:${wanted}`));
+  params.delete('item');
+  history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
+  if (!item) return;
+  focusStatusItem(v, state, item.id);
+  state.scrollTo = item.id;
+}
+
 function statusTabHtml(v) {
   return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
     <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
@@ -22802,6 +22818,7 @@ function paintStatusTab() {
   const host = document.getElementById('status-tab');
   if (!v || !host || S.taskTab !== 'status' || host.dataset.taskId !== v.taskId) return;
   const state = statusTabState(v);
+  focusStatusItemFromAddress(v, state);
   if (!host.statusWired) { host.statusWired = true; wireStatusTab(host); }
   const nowSlot = host.querySelector('#status-tab-now-slot');
   const nowHtml = statusNowHtml(v, 'tab');
@@ -36963,24 +36980,66 @@ function announceDesktopPush() {
   if (!desktopShell() || S.ws?.readyState !== WebSocket.OPEN) return;
   S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
 }
-// A push for this app: the system's notification, its tag replacing an earlier
-// one for the same ask (the console's own popup has the same tag). Not when it
-// is about the page already in front of the person.
+// A push for this app: the system's notification, one per task (its tag; the
+// console's own popup has the same one), replaced by the next and alerting
+// again only when the server says (`renotify`). {close: tag} takes it away once
+// it was answered anywhere. Not shown for the page already in front of the person.
+const desktopNotifications = new Map();
 function showDesktopPush(push) {
+  if (typeof push.close === 'string') {
+    const shown = desktopNotifications.get(push.close);
+    desktopNotifications.delete(push.close);
+    if (shown) { shown.closedHere = true; shown.close(); }
+    return;
+  }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   let path = '';
   try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
   if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
   try {
+    const replacing = push.tag && desktopNotifications.get(push.tag);
+    if (replacing) replacing.closedHere = true;
     const notification = new Notification(push.title || siteName(), { body: push.body || '', tag: push.tag,
-      silent: !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+      silent: replacing ? push.renotify !== true : !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+    if (push.tag) desktopNotifications.set(push.tag, notification);
     notification.onclick = () => {
+      notification.closedHere = true;
+      reportPushEvent(push.id, 'opened');
       desktopShell()?.show?.().catch?.(() => {});
       window.focus();
       notification.close();
       openPushedUrl(push.url);
     };
+    notification.onclose = () => {
+      if (desktopNotifications.get(push.tag) === notification) desktopNotifications.delete(push.tag);
+      if (!notification.closedHere) reportPushEvent(push.id, 'dismissed');
+    };
   } catch {}
+}
+// Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
+function reportPushEvent(id, event) {
+  if (typeof id === 'string' && id) api('/api/push/events', { method: 'POST', body: JSON.stringify({ id, event }) }).catch(() => {});
+}
+
+// Presence (src/collaboration/presence.ts): whether this page is shown and
+// being used, so the person's devices do not ring for an ask already in front
+// of them, and their time zone, for quiet hours. Sent when the socket opens,
+// when the page is shown or hidden, and on use at most every 30 s.
+const PRESENCE_EVERY_MS = 30_000;
+let presenceSent = { at: 0, visible: null };
+function reportPresence({ used = false, connected = false } = {}) {
+  if (!S.user || typeof document === 'undefined' || S.ws?.readyState !== WebSocket.OPEN) return;
+  const visible = document.visibilityState === 'visible';
+  const active = visible && (used || document.hasFocus?.() === true);
+  if (!connected && visible === presenceSent.visible && (!active || Date.now() - presenceSent.at < PRESENCE_EVERY_MS)) return;
+  presenceSent = { at: active ? Date.now() : presenceSent.at, visible };
+  let timeZone;
+  try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch {}
+  S.ws.send(JSON.stringify({ type: 'presence', visible, active, ...(timeZone ? { timeZone } : {}) }));
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => reportPresence());
+  for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) document.addEventListener(type, () => reportPresence({ used: true }), { passive: true, capture: true });
 }
 
 // Signing out: the shell forgets its device token (it dies with the session
@@ -37401,6 +37460,18 @@ function syncNotificationAlerts() {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
   for (const [id, notification] of systemNotifications) if (!live.has(id)) { systemNotifications.delete(id); notification.close(); }
+  resyncPushNotifications();
+}
+// This device's pushed notifications leave once their task has nothing unread
+// (read or answered here, or anywhere): the service worker checks them against
+// the server on the first inbox read and whenever a task's last unread row goes.
+let pushTagsUnread = null;
+function resyncPushNotifications() {
+  const unread = new Set(S.inbox.filter((item) => item.unread && item.taskId).map((item) => item.taskId));
+  const gone = !pushTagsUnread || [...pushTagsUnread].some((taskId) => !unread.has(taskId));
+  pushTagsUnread = unread;
+  if (gone && typeof navigator !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted')
+    navigator.serviceWorker?.getRegistration?.().then((registration) => registration?.active?.postMessage({ type: 'push-resync' })).catch(() => {});
 }
 // The row may have been replaced by a refresh since the alert was shown.
 const liveInboxItem = (item) => S.inbox.find((candidate) => candidate.id === item.id) || item;
@@ -37444,11 +37515,12 @@ function notificationSoundPrefs() {
 function showSystemNotification(item) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
   try {
+    // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
     const number = item.task?.num != null ? `#${item.task.num} · ` : '';
-    const notification = new Notification(inboxTitle(item, '') || siteName(), {
-      body: `${URGENCY_LEVELS[urgencyRank(item.urgency)].toUpperCase()} · ${number}${inboxRowLabel(item)}`,
+    const notification = new Notification(item.alert?.title || inboxTitle(item, '') || siteName(), {
+      body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
       silent: true, // Sound is controlled separately by this browser’s per-level preference.
-      tag: item.id,                                    // a restated ask replaces its own popup
+      tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
       requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
     });
     notification.onclick = () => { window.focus(); notification.close(); openInboxItem(liveInboxItem(item)); };
@@ -38113,6 +38185,11 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
+      ${behaviours.some((behaviour) => behaviour.key === 'push') ? `<div class="setting-row">
+        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Push waits from 22:00 to 08:00 your time. Critical still rings.')}</span>
+        <span class="setting-value"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="notify-quiet-hours" aria-label="Quiet at night" ${S.deliveryPreferences?.quietHours === false ? '' : 'checked'} ${S.deliveryPreferences?.organizationId !== S.organizationId ? 'disabled' : ''}/></span>
+      </div>` : ''}
       ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
         : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
     </div>
@@ -38133,7 +38210,18 @@ function wireNotificationsCard() {
       box.checked = !!prefs.pushUrgencies?.[box.dataset.notify.split(':')[0]];
       box.disabled = false;
     });
+    const quiet = $('#notify-quiet-hours');
+    if (quiet) { quiet.checked = prefs.quietHours !== false; quiet.disabled = false; }
   }).catch((error) => toast(error.message, true));
+  $('#notify-quiet-hours')?.addEventListener('change', async (event) => {
+    const box = event.target;
+    box.disabled = true;
+    try {
+      const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ quietHours: box.checked }) });
+      if (S.organizationId === organizationId) S.deliveryPreferences = saved;
+    } catch (error) { box.checked = !box.checked; toast(error.message, true); }
+    finally { box.disabled = false; }
+  });
   wirePushDevices();
   for (const id of ['notify-tone', 'notify-duration']) $('#' + id)?.addEventListener('change', () => {
     try { localStorage.setItem('karmax-notify-sound', JSON.stringify({ tone: $('#notify-tone').value, duration: Number($('#notify-duration').value) })); } catch {}

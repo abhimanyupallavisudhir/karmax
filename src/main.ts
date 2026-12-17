@@ -48,6 +48,7 @@ import { LoginSandboxes } from './agent/login-sandbox.js';
 import { BrowserDeliveryAdapter, DeliveryDispatcher, WebhookDeliveryAdapter } from './collaboration/delivery.js';
 import { PushDeliveryAdapter, vaultVapidKeys } from './collaboration/push-delivery.js';
 import { DesktopPushSockets } from './collaboration/desktop-push.js';
+import { PresenceBoard } from './collaboration/presence.js';
 import { NativePush } from './collaboration/native-push.js';
 import { hydrateEnvFile, loadSecretFiles, validateDeployment } from './config/deployment.js';
 import { WorldHandoffService } from './world/handoff.js';
@@ -380,7 +381,10 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
+  // Who is at a tavya page now: their devices do not ring for what the page shows them (wiki features/push-and-voice § What rings).
+  const presence = new PresenceBoard();
   const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    presence: (userId) => presence.activeUntil(userId),
     siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
     log: (line) => console.warn(`[push] ${line}`) });
   const deliveryAdapters = {
@@ -395,7 +399,7 @@ async function main() {
   const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
-  });
+  }, undefined, () => pushDelivery.sweepClears());
   // Hosted-plan billing is deliberately a different provider and ledger from
   // the agent card registry above. Self-hosted installs construct the service so
   // status calls can report "unmetered", but it never contacts Stripe there.
@@ -539,6 +543,7 @@ async function main() {
     pushTest: (userId: string, urgency: import('./domain/types.js').Urgency) => pushDelivery.test(userId, urgency),
     nativePush,
     desktopPush,
+    presence,
     deliveryChannels: [
       'browser',
       'push',

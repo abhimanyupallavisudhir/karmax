@@ -209,6 +209,7 @@ import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
+import { headlineOf } from '../domain/alert-text.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -7993,7 +7994,7 @@ export class KarmaxApi {
    */
   async escalateToHuman(
     token: string,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
@@ -8027,7 +8028,7 @@ export class KarmaxApi {
   private async escalateToHumanAsked(
     token: string,
     caller: ScopedToken,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; ringAsk?: string;
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -8042,7 +8043,7 @@ export class KarmaxApi {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
-        ...(args.urgency ? { urgency: args.urgency } : {}) });
+        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}) });
       return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
         note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
@@ -8125,7 +8126,8 @@ export class KarmaxApi {
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}) },
+        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}),
+        ...(headlineOf(args.headline) ? { headline: headlineOf(args.headline) } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
@@ -12041,6 +12043,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async postTaskMessage(token: string, taskId: string, input: {
     text: string; to?: string[]; agents?: Record<string, AgentSpec>;
     images?: ImageRef[]; files?: FileRef[]; urgency?: Urgency;
+    /** What a ringing notification says instead of its fixed line (scrubbed when shown). */
+    headline?: string;
     /** The platform delivering a person's words (a linked chat sender's reply,
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
@@ -12148,6 +12152,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         recipients: humans, by: authorFields.author ?? caller.principal, text: text.slice(0, 500),
         ...(message ? { messageId: message.id } : {}),
         urgency: normalizeUrgency(input.urgency, DEFAULT_URGENCY.mentioned),
+        ...(headlineOf(input.headline) ? { headline: headlineOf(input.headline) } : {}),
       } };
       const seq = (await this.deps.store.appendEvent(event));
       this.deps.bus?.emit({ ...event, seq });
@@ -12176,7 +12181,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * its turn — people are notified now, agents are called when it ends.
    * `agents` calls new agents in (each the next `agent-N`, called after `to`);
    * the returned message's `to` names the keys they were given. */
-  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
+  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
     const caller = (await this.require(token, 'notify'));
     if (!caller.taskId || caller.taskId === '*') throw new ValidationError('notify is for a task agent; use POST /api/tasks/:id/messages');
     assertMessageForms(String(args.message ?? ''));
@@ -12193,7 +12198,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const to = [...(args.to ?? []), ...Object.keys(agents).map(agentSelector)];
     return this.postTaskMessage(token, caller.taskId, { text: args.message, to,
-      ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}) });
+      ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}),
+      ...(args.headline ? { headline: args.headline } : {}) });
   }
 
   /** The agents a task lists, its main agent first. */

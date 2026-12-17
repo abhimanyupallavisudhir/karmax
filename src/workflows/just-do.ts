@@ -533,6 +533,7 @@ async function justDoImpl(
           audience: needsInput.audience?.length ? needsInput.audience : ['@creator'],
           detail: needsInput.message ?? (turn.output?.trim() || 'The agent paused for your input.'),
           ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+          ...(needsInput.headline ? { headline: needsInput.headline } : {}),
         } } : {}),
         park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
         interrupted: () => cancelled || msgs.length > seen,

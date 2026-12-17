@@ -66,7 +66,7 @@ describe.skipIf(!runnable)('Web Push through Google\'s push service, in Google C
     expect((await g.store.listPushSubscriptions(user.id))[0]?.lastPushedAt).toBeGreaterThan(0);
     // It arrives: the service worker showed it.
     await expect.poll(() => page.evaluate(async () => (await (await (globalThis as any).navigator.serviceWorker.ready).getNotifications() as Array<{ title: string; tag: string }>)
-      .map((shown) => [shown.title, shown.tag])), { timeout: 60_000 }).toEqual([['Verify the store account', 'inbox_live_1']]);
+      .map((shown) => [shown.title, shown.tag])), { timeout: 60_000 }).toEqual([[`Reply to #${urgent.num}`, `tavya:${urgent.id}`]]);
     if (SHOTS) {
       fs.mkdirSync(SHOTS, { recursive: true });
       await page.waitForTimeout(800);

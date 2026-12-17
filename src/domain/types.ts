@@ -344,6 +344,8 @@ export interface DeliveryPreferences {
   /** Which levels are pushed to the person's devices (Web Push). Read back
    * complete: a level never set takes {@link PUSH_DEFAULT_URGENCIES}. */
   pushUrgencies?: Partial<Record<Urgency, boolean>>;
+  /** Quiet hours (22:00–08:00 in the person's time zone): only critical rings then. Read back complete: on unless turned off. */
+  quietHours?: boolean;
   slack: boolean;
   routine: boolean;
 }
@@ -375,6 +377,8 @@ interface PushDeviceBase {
  * `retry` (429/5xx/network), `skipped` (a desktop app not running).
  */
 export interface PushSend {
+  /** Its push log row's id; the device's notification carries it, so a tap or a swipe is recorded against it. */
+  id?: string;
   deviceId: string;
   kind: PushSubscriptionRecord['kind'];
   label?: string;
@@ -386,12 +390,22 @@ export interface PushSend {
   detail?: string;
 }
 
+/** What a push did: showed (or replaced) a notification, closed one whose ask was answered, or a test alert. */
+export type PushSendKind = 'ring' | 'clear' | 'test';
+
 /** A push log row: a send, when, and what it was about (an inbox row, or a test alert). */
 export interface PushSendRecord extends Omit<PushSend, 'kind' | 'label'> {
   at: number;
   inboxId?: string;
   taskId?: string;
   test?: boolean;
+  /** The notification's tag (one per task or notice) and level. */
+  tag?: string;
+  urgency?: Urgency;
+  kind?: PushSendKind;
+  /** When the person tapped it, or swiped it away, on that device. */
+  openedAt?: number;
+  dismissedAt?: number;
 }
 
 /** A browser receiving Web Push (RFC 8030): its subscription. `keys` (p256dh,
@@ -2336,6 +2350,8 @@ export interface TaskView {
     since?: number;
     /** `human`: how loudly the ask was raised; omitted means the inbox kind's default. */
     urgency?: Urgency;
+    /** `human`: what a ringing notification says (the agent's `headline`, scrubbed when shown). */
+    headline?: string;
     /** `human`: why people are asked. `input` (default) is an agent's question;
      * `error` a failure automatic recovery could not fix (the stage is kept —
      * there is no Escalated stage from software-dev 1.27); `authorization` and
@@ -2755,7 +2771,7 @@ export interface AgentWait {
    * a sub-task's parent, a configured Responder, or its creator),
    * and `minutes`, when given, becomes the deadline after which the agent
    * carries on without it. `message` defaults to the turn's final response. */
-  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency };
+  needsInput?: { message?: string; audience?: HumanAudience; urgency?: Urgency; /** What a ringing notification says (scrubbed; src/domain/alert-text.ts). */ headline?: string };
 }
 
 /** A child-agent's explicit request up to its parent (the `raise_to_parent` tool). */

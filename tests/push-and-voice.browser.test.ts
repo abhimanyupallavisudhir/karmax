@@ -437,6 +437,17 @@ it('turns push on for this device from the notification settings, asking permiss
       await shot(page, 'push-settings', '#notifications');
     });
 
+    // #1546: quiet at night is on unless turned off; critical still rings (ring-policy.ts).
+    await step('quiet at night is on by default and turns off from its switch', async () => {
+      const quiet = card.locator('#notify-quiet-hours');
+      await expect.poll(() => quiet.isChecked()).toBe(true);
+      await card.getByRole('button', { name: 'Push waits from 22:00 to 08:00 your time. Critical still rings.' }).waitFor();
+      await quiet.uncheck();
+      await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).quietHours).toBe(false);
+      await quiet.check();
+      await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).quietHours).toBe(true);
+    });
+
     // #1494: FCM took an alert for each of the owner's devices; neither showed it, and nothing said so.
     await step('each device says what its last alert did, and a level\'s Test rings them all', async () => {
       await g.store.recordPushSends(user.id, [{ deviceId: phone.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
