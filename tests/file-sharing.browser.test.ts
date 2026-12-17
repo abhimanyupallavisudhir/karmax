@@ -95,6 +95,8 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     expect([await getLink.innerText(), await getLink.getAttribute('class')]).toEqual(['Get link', expect.stringContaining('primary')]);
     expect(await dialog.locator('[data-new-link]').evaluateAll((buttons: any[]) => buttons.map((button) => [button.textContent, !!button.title])))
       .toEqual([['Get link', true], ['Share this version', true], ['Upload only', true]]);
+    await page.waitForFunction(() => !document.querySelector('.action-pending, .action-succeeded'));
+    await grace.shoot('dialog-get-link');
     await getLink.click();
     expect(await dialog.locator('[data-kind="latest"] .files-share-kind').innerText()).toBe('Latest');
     await dialog.locator('[data-kind="latest"] [data-link]').waitFor();

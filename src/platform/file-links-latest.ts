@@ -70,7 +70,7 @@ export async function creatorOf(db: SqlDatabase, createdBy: string | undefined):
   if (createdBy?.startsWith('user:')) return { kind: 'user' };
   const task = creatorTask(createdBy);
   if (!task) return { kind: 'other' };
-  const person = await runAudienceAsync(taskPerson(task), async (sql, params) => (await db.prepare(sql).all(...params)) as any[]);
+  const person = await runAudienceAsync(taskPerson(task), async (sql, params) => db.prepare(sql).all(...params));
   return { kind: 'agent', ...(person ? { actsFor: `user:${person}` } : {}) };
 }
 

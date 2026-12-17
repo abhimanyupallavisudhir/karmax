@@ -336,6 +336,7 @@
   "tests/file-automations.test.ts": 30,
   "tests/file-events.test.ts": 8,
   "tests/file-link-uploads.test.ts": 70,
+  "tests/file-links-latest.test.ts": 19.2,
   "tests/file-lock.test.ts": 0.7,
   "tests/file-shares-store.test.ts": 13.4,
   "tests/file-sharing-sessions.test.ts": 14.3,
