@@ -16,6 +16,16 @@
  */
 import type { World } from './types.js';
 
+/** The path under tavya's address where the gateway serves GitHub's repositories. */
+export const GATEWAY_GIT_PATH = '/git/github/';
+
+/** Whether Git reaches `url` (as `git ls-remote --get-url` rewrote it) through tavya's gateway. */
+export const throughGateway = (url: string): boolean => /^https?:\/\/[^/\s]+(?:\/[^\s]*)?\/git\/github\/[^/\s]+\/[^/\s]+$/.test(url.trim());
+
+/** Sent by the Git of a copy import_task_branch made (git-broker.ts referenceCopy),
+ * so a refusal of the gateway says how to rebuild it. Names the repository, never a secret. */
+export const IMPORT_HEADER = 'X-Tavya-Import';
+
 /** Where the world keeps it, under its $HOME. */
 export const GITHUB_GATEWAY_CONFIG = '.config/tavya/github.gitconfig';
 
@@ -31,7 +41,7 @@ export function githubGatewayGitConfig(base: string, owners: string[]): string {
     '# Written by tavya at each turn: Git reaches GitHub through tavya, which checks each push',
     '# against the task\'s authorization. No GitHub token is kept in this computer.',
     ...unique.flatMap((owner) => [
-      `[url "${root}/git/github/${owner}/"]`,
+      `[url "${root}${GATEWAY_GIT_PATH}${owner}/"]`,
       ...[`https://github.com/${owner}/`, `git@github.com:${owner}/`, `ssh://git@github.com/${owner}/`,
         `ssh://git@ssh.github.com:443/${owner}/`].map((prefix) => `\tinsteadOf = ${prefix}`),
     ]),

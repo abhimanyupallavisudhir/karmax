@@ -5,7 +5,10 @@ import { timed } from '../timing/index.js';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { createGitBundle, knownGitCommits, downloadGitBundle, uploadGitBundle, GitBundleTooLarge, largestAddedFiles,
-  type AddedFile, type GitBundle } from './git-transfer.js';
+  gitTransferCheck, type AddedFile, type GitBundle } from './git-transfer.js';
+import { ensureWorldExcluded } from './secret-exclude.js';
+import { IMPORT_HEADER, throughGateway } from './github-gateway-config.js';
+import { PLATFORM_DIR } from '../domain/changed-files.js';
 import { validGitBranch } from '../util/git-ref.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -683,7 +686,13 @@ export async function brokerRefreshBranch(world: World, auth: GitBrokerAuth): Pr
   return { updated };
 }
 
-export interface ImportedGitRef { repo: string; branch: string; ref: string; sha: string }
+export interface ImportedGitRef {
+  repo: string; branch: string; ref: string; sha: string;
+  /** World-relative path of the copy it went into, when the world has no checkout of its repository. */
+  path?: string;
+  /** A copy's file contents: fetched when read, through tavya's Git gateway, or all there. */
+  contents?: 'on-demand' | 'full';
+}
 export interface GitBrokerRefreshResult {
   refs: ImportedGitRef[];
   skipped: string[];
@@ -691,41 +700,137 @@ export interface GitBrokerRefreshResult {
   errors?: Record<string, string>;
 }
 
+/**
+ * Where import_task_branch keeps a copy of a repository the world has no
+ * checkout of (a task of another project): `<root>/.karmax-injection/imports/<repo>`.
+ * The platform directory is out of Git, checkpoints, changed files and task
+ * files, so a copy is never saved, proposed or landed.
+ */
+export const IMPORTS_DIR = `${PLATFORM_DIR}/imports`;
+
+export interface ImportOptions {
+  /** Give the world a copy of each of the source's repositories it has no
+   * checkout of, its base history fetched with this access (the source
+   * project's). Without it such repositories are skipped. */
+  copyMissing?: GitBrokerAuth;
+}
+
+/** A world checkout (or a copy) to receive a source checkout's branch. */
+interface ImportTarget { repo: WorldRepo; source: WorldRepo; copy?: { path: string; contents: 'on-demand' | 'full' } }
+
+async function importTargets(destination: World, sources: WorldRepo[], options: ImportOptions): Promise<ImportTarget[]> {
+  const own = new Map(worldRepos(destination.handle).map((repo) => [canonicalRepositoryIdentity(worldRepoSource(repo)), repo]));
+  const targets: ImportTarget[] = [];
+  for (const source of sources) {
+    const repo = own.get(canonicalRepositoryIdentity(worldRepoSource(source)));
+    if (repo) targets.push({ repo, source });
+    else if (options.copyMissing && source.role !== 'project-wiki') targets.push(await referenceCopy(destination, source, options.copyMissing));
+  }
+  if (!targets.length) throw new Error('source and destination tasks do not share an enrolled repository');
+  return targets;
+}
+
+const importRef = (sourceTaskId: string, repo: WorldRepo) =>
+  `refs/tavya/tasks/${sourceTaskId.replace(/[^A-Za-z0-9._-]/g, '-')}/${repo.name.replace(/[^A-Za-z0-9._-]/g, '-')}`;
+const imported = (target: ImportTarget, ref: string, sha: string): ImportedGitRef => ({ repo: target.repo.name, branch: target.source.branch, ref, sha,
+  ...(target.copy ? { path: target.copy.path, contents: target.copy.contents } : {}) });
+
+/**
+ * The world's copy of `source`'s repository, made or reused. Blobless
+ * (`--filter=blob:none`, file contents fetched when read) when `git ls-remote`
+ * reaches the repository through tavya's Git gateway, which then checks the
+ * importing task's access at every read; otherwise, or once the gateway no
+ * longer serves it, a full copy built from a bundle the broker makes with
+ * `auth`. Its config holds the repository's plain URL and nothing else that
+ * opens it: never a credential.
+ */
+async function referenceCopy(world: World, source: WorldRepo, auth: GitBrokerAuth): Promise<ImportTarget> {
+  const url = worldRepoSource(source);
+  const identity = canonicalRepositoryIdentity(url);
+  const name = (source.name || 'repository').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'repository';
+  const root = world.handle.root;
+  const at = (dir: string) => world.exec('git', ['-C', dir, 'config', '--get', 'tavya.importSource'], { cwd: root });
+  // Out of the checkout at the world's root, if there is one.
+  await ensureWorldExcluded(world, PLATFORM_DIR).catch(() => undefined);
+  let relative = '';
+  for (const candidate of [name, `${name}-${crypto.createHash('sha256').update(identity).digest('hex').slice(0, 8)}`]) {
+    const dir = `${IMPORTS_DIR}/${candidate}`;
+    const marker = await at(path.posix.join(root, dir));
+    const exists = (await world.exec('test', ['-e', dir], { cwd: root })).code === 0;
+    if (!exists || (marker.code === 0 && marker.stdout.trim() === identity)) { relative = dir; break; }
+  }
+  if (!relative) relative = `${IMPORTS_DIR}/${name}-${crypto.randomUUID().slice(0, 8)}`;
+  const absolute = path.posix.join(root, relative);
+  const repo: WorldRepo = { ...source, name: path.posix.basename(relative), root: absolute };
+  const target = (contents: 'on-demand' | 'full'): ImportTarget => ({ repo, source, copy: { path: relative, contents } });
+
+  const made = (await at(absolute)).code === 0;
+  const blobless = made && (await world.exec('git', ['-C', absolute, 'config', '--get', 'remote.origin.promisor'], { cwd: root })).stdout.trim() === 'true';
+  if (made && !blobless) return target('full');
+  const gateway = await reachableThroughGateway(world, url);
+  if (made && gateway) return target('on-demand');
+  // A blobless copy the gateway no longer serves would fail every read: rebuilt in full.
+  if (made) await world.exec('rm', ['-rf', '--', relative], { cwd: root });
+  await world.exec('mkdir', ['-p', IMPORTS_DIR], { cwd: root });
+  const settings = ['--config', `tavya.importSource=${identity}`, '--config', `http.extraHeader=${IMPORT_HEADER}: ${identity}`];
+  const base = source.target ?? source.base;
+  if (gateway) {
+    for (const branch of validGitBranch(base) ? [['--branch', base], []] : [[]]) {
+      const cloned = await world.exec('git', ['clone', '-q', '--filter=blob:none', '--no-checkout', '--single-branch', ...branch, ...settings,
+        url, relative], { cwd: root, timeoutMs: 30 * 60_000, env: { GIT_TERMINAL_PROMPT: '0' } });
+      if (cloned.code === 0) return target('on-demand');
+      await world.exec('rm', ['-rf', '--', relative], { cwd: root });
+    }
+  }
+  const init = await world.exec('git', ['init', '-q', relative], { cwd: root });
+  if (init.code !== 0) throw new Error(`could not make a copy of "${source.name}" in the world: ${init.stderr || init.stdout}`);
+  for (const [key, value] of [['tavya.importSource', identity], ['remote.origin.url', url], ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']] as const)
+    await gitTransferCheck(world.exec('git', ['config', key, value], { cwd: absolute }));
+  // Its base history, through the broker: the task's branch then comes as a thin
+  // bundle. A base the broker cannot read (a parent task's unpublished branch)
+  // leaves the copy empty, and the branch's bundle then carries all its history.
+  if (validGitBranch(base)) await brokerFetchRef(world, repo, base, `refs/remotes/origin/${base}`, auth, false, { readOnly: true }).catch(() => undefined);
+  return target('full');
+}
+
+/** Whether the world's Git reaches `url` through tavya's gateway, and the gateway serves it now. */
+async function reachableThroughGateway(world: World, url: string): Promise<boolean> {
+  const cwd = world.handle.root;
+  const routed = await world.exec('git', ['ls-remote', '--get-url', url], { cwd });
+  if (routed.code !== 0 || !throughGateway(routed.stdout)) return false;
+  const probe = await world.exec('git', ['-c', `http.extraHeader=${IMPORT_HEADER}: ${canonicalRepositoryIdentity(url)}`, 'ls-remote', url, 'HEAD'],
+    { cwd, timeoutMs: 60_000, env: { GIT_TERMINAL_PROMPT: '0' } });
+  return probe.code === 0;
+}
+
 /** Fetch another task branch through the trusted broker and expose it as a
  * namespaced local ref. Nothing is merged automatically: the receiving agent
  * can inspect, test, cherry-pick, or merge it using ordinary local Git. */
 export async function brokerImportTaskBranch(destination: World, source: import('./types.js').WorldHandle,
-  sourceTaskId: string, auth: GitBrokerAuth): Promise<ImportedGitRef[]> {
-  const sourceByRemote = new Map(worldRepos(source)
-    .map((repo) => [canonicalRepositoryIdentity(worldRepoSource(repo)), repo]));
-  const imported: ImportedGitRef[] = [];
-  for (const repo of worldRepos(destination.handle)) {
-    const sourceRepo = sourceByRemote.get(canonicalRepositoryIdentity(worldRepoSource(repo)));
-    if (!sourceRepo) continue;
-    const suffix = sourceTaskId.replace(/[^A-Za-z0-9._-]/g, '-');
-    const ref = `refs/tavya/tasks/${suffix}/${repo.name.replace(/[^A-Za-z0-9._-]/g, '-')}`;
-    const sha = await brokerFetchRef(destination, repo, sourceRepo.branch, ref, auth);
-    imported.push({ repo: repo.name, branch: sourceRepo.branch, ref, sha });
+  sourceTaskId: string, auth: GitBrokerAuth, options: ImportOptions = {}): Promise<ImportedGitRef[]> {
+  const result: ImportedGitRef[] = [];
+  for (const target of await importTargets(destination, worldRepos(source), options)) {
+    const ref = importRef(sourceTaskId, target.repo);
+    const sha = await brokerFetchRef(destination, target.repo, target.source.branch, ref, auth);
+    result.push(imported(target, ref, sha));
   }
-  if (!imported.length) throw new Error('source and destination tasks do not share an enrolled repository');
-  return imported;
+  return result;
 }
 
 /** Import another task's branch straight from its running world, through the
  * host: no push, no remote, and nothing asked of its agent (wiki
- * features/task-files). Each checkout the two worlds share: a bundle of what
- * the destination lacks, made in the source world, carried over in bounded
- * pieces, fetched into `refs/tavya/tasks/<source>/<repo>` (where
- * brokerImportTaskBranch puts a published branch). */
-export async function brokerImportLiveTaskBranch(destination: World, source: World, sourceTaskId: string): Promise<ImportedGitRef[]> {
-  const sourceByRemote = new Map(worldRepos(source.handle).map((repo) => [canonicalRepositoryIdentity(worldRepoSource(repo)), repo]));
-  const imported: ImportedGitRef[] = [];
-  const suffix = sourceTaskId.replace(/[^A-Za-z0-9._-]/g, '-');
-  for (const repo of worldRepos(destination.handle)) {
-    const sourceRepo = sourceByRemote.get(canonicalRepositoryIdentity(worldRepoSource(repo)));
-    if (!sourceRepo) continue;
+ * features/task-files). Each checkout the two worlds share (or a copy, with
+ * `copyMissing`): a bundle of what the destination lacks, made in the source
+ * world, carried over in bounded pieces, fetched into
+ * `refs/tavya/tasks/<source>/<repo>` (where brokerImportTaskBranch puts a
+ * published branch). */
+export async function brokerImportLiveTaskBranch(destination: World, source: World, sourceTaskId: string,
+  options: ImportOptions = {}): Promise<ImportedGitRef[]> {
+  const result: ImportedGitRef[] = [];
+  for (const target of await importTargets(destination, worldRepos(source.handle), options)) {
+    const { repo, source: sourceRepo } = target;
     if (!validGitBranch(sourceRepo.branch)) throw new Error('Git broker rejected an invalid task branch');
-    const ref = `refs/tavya/tasks/${suffix}/${repo.name.replace(/[^A-Za-z0-9._-]/g, '-')}`;
+    const ref = importRef(sourceTaskId, repo);
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-git-live-import-'));
     const outgoing = `.karmax-transfer-${crypto.randomUUID()}.bundle`;
     const incoming = `.karmax-import-${crypto.randomUUID()}.bundle`;
@@ -742,15 +847,14 @@ export async function brokerImportLiveTaskBranch(destination: World, source: Wor
       const fetched = await destination.exec('git', ['fetch', bundle.path ? incoming : '.', `+${bundle.ref}:${ref}`],
         { cwd: repo.root, timeoutMs: 10 * 60_000 });
       if (fetched.code !== 0) throw new Error(`world could not import branch "${sourceRepo.branch}": ${fetched.stderr || fetched.stdout}`);
-      imported.push({ repo: repo.name, branch: sourceRepo.branch, ref, sha: bundle.sha });
+      result.push(imported(target, ref, bundle.sha));
     } finally {
       await source.exec('rm', ['-f', outgoing], { cwd: sourceRepo.root }).catch(() => undefined);
       await destination.exec('rm', ['-f', incoming], { cwd: repo.root }).catch(() => undefined);
       fs.rmSync(temp, { recursive: true, force: true });
     }
   }
-  if (!imported.length) throw new Error('source and destination tasks do not share an enrolled repository');
-  return imported;
+  return result;
 }
 
 /** Refresh an upstream branch without putting a clone key in the sandbox. The
@@ -777,7 +881,7 @@ export async function brokerRefreshUpstream(world: World, auth: GitBrokerAuth,
 }
 
 async function brokerFetchRef(world: World, destinationRepo: WorldRepo, branch: string, destinationRef: string,
-  auth: GitBrokerAuth, preferOrigin = false): Promise<string> {
+  auth: GitBrokerAuth, preferOrigin = false, options: { readOnly?: boolean } = {}): Promise<string> {
   if (!validGitBranch(branch)) throw new Error(`Git broker rejected invalid branch "${branch}"`);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-git-import-'));
   const bundleName = `.karmax-import-${crypto.randomUUID()}.bundle`;
@@ -786,7 +890,7 @@ async function brokerFetchRef(world: World, destinationRepo: WorldRepo, branch: 
     const known = await knownGitCommits(args => world.exec('git', args, { cwd: destinationRepo.root }),
       [recordedBase(destinationRepo)].filter((sha): sha is string => !!sha), [destinationRef]);
     const bundle = await authorityBundle(temp, destinationRepo, branch, auth,
-      known, sharesHostRefDatabase(world.handle.kind), preferOrigin);
+      known, sharesHostRefDatabase(world.handle.kind), preferOrigin, options);
     if (bundle.path) await uploadGitBundle(world, bundle.path, bundleRelative);
     // Tracking/staging refs may legitimately move backwards or diverge.
     const fetched = await world.exec('git', ['fetch', bundle.path ? bundleName : '.', `+${bundle.ref}:${destinationRef}`],
@@ -809,7 +913,7 @@ function cryptoSafeName(value: string): string { return value.replace(/[^A-Za-z0
  * otherwise an authenticated clone of the SSH remote. Destination-owned commit
  * IDs thin the bundle to missing history. */
 async function authorityBundle(temp: string, repo: WorldRepo, branch: string, auth: GitBrokerAuth,
-  known: string[], worldRepoIsLocal = false, preferOrigin = false): Promise<GitBundle> {
+  known: string[], worldRepoIsLocal = false, preferOrigin = false, options: { readOnly?: boolean } = {}): Promise<GitBundle> {
   const bundlePath = path.join(temp, 'incoming.bundle');
   const local = preferOrigin ? undefined : await localAuthority(repo, worldRepoIsLocal);
   if (local && (await git(local, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0)
@@ -818,7 +922,7 @@ async function authorityBundle(temp: string, repo: WorldRepo, branch: string, au
   if (!brokerRemote(source)) throw new Error('Git broker requires an SSH remote');
   const credential = await resolveCredential(auth, repo);
   const { env } = materializeGitCredential(temp, credential);
-  if (branch === repo.base) await publishInitialBase(repo, source, env, temp);
+  if (branch === repo.base && !options.readOnly) await publishInitialBase(repo, source, env, temp);
   let scratch;
   try { scratch = await mirroredClone(source, path.join(temp, 'repo'), env, { branch, scratch: temp, scope: mirrorScope(credential) }); }
   catch (error) { throw new Error(`could not fetch branch "${branch}": ${error instanceof Error ? error.message : String(error)}`); }
