@@ -21,6 +21,8 @@ declare const navigator: PageNavigator;
 let browser: Browser, g: HostedGateway;
 const PASSWORD = 'correct horse battery staple 46';
 const vapid = generateVapidKeys();
+/** How long the worker gets to show a delivered push (~20 ms when measured) before the test reads it. */
+const PUSH_SETTLE_MS = 500;
 
 beforeAll(async () => {
   browser = await chromium.launch({ channel: 'chromium', headless: true, args: ['--no-sandbox'] });
@@ -59,6 +61,14 @@ it('one notification per task, replaced by its next, closed once answered anywhe
       const data = decryptPush(Buffer.from(init.body as Uint8Array), device.ecdh.getPrivateKey(), device.ecdh.getPublicKey(), device.auth);
       received.push(JSON.parse(data));
       await cdp.send('ServiceWorker.deliverPushMessage', { origin: g.url, registrationId, data });
+      // DevTools answers once the push is dispatched, before the worker has
+      // shown it, and says nothing when the worker is done. A
+      // getNotifications() that lands while showNotification() is still under
+      // way drops that notification for good (Chromium prunes what it has
+      // stored but not yet displayed), so this test read [] about one run in
+      // three (CI #4622). The device gets its push the way a real one does:
+      // later, by itself. Here, before anything looks.
+      await new Promise((resolve) => setTimeout(resolve, PUSH_SETTLE_MS));
       return new Response(null, { status: 201 });
     }) as unknown as typeof fetch;
     let ahead = 0;
