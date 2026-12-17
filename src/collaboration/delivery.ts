@@ -1,5 +1,6 @@
 import type { Store } from '../store/db.js';
 import type { DeliveryChannel, InboxItem } from '../domain/types.js';
+import type { AlertText } from '../domain/alert-text.js';
 import { consoleOrigin, organizationPath, taskPath, type LinkOrganization, type LinkProject } from '../domain/console-links.js';
 
 export interface DeliveryEnvelope {
@@ -10,10 +11,19 @@ export interface DeliveryEnvelope {
   url?: string;
   /** What an approval asks, in words (Store.inboxAsks). */
   ask?: string;
+  /** What a notification says (Store.inboxAlerts): what to do, and about which task. */
+  alert?: AlertText;
+  /** When this delivery was queued (the outbox row's createdAt). */
+  queuedAt?: number;
 }
 
 export interface DeliveryAdapter {
   deliver(envelope: DeliveryEnvelope): Promise<void>;
+}
+
+/** Thrown by an adapter for a delivery that is due later (a ring held: src/domain/ring-policy.ts): retried at `until`, no attempt counted. */
+export class DeliveryHeld extends Error {
+  constructor(readonly until: number, readonly why: string) { super(`held until ${new Date(until).toISOString()}: ${why}`); }
 }
 
 /** Browser delivery is the durable inbox itself; the UI's event/poll cursor is
@@ -67,8 +77,13 @@ export class WebhookDeliveryAdapter implements DeliveryAdapter {
 export class DeliveryDispatcher {
   private timer?: NodeJS.Timeout;
   private active?: Promise<number>;
+  private lastSweep = 0;
   constructor(private store: Store, private adapters: Partial<Record<DeliveryChannel, DeliveryAdapter>>,
-    private user?: (id: string) => { id: string; name?: string; email?: string } | undefined | Promise<{ id: string; name?: string; email?: string } | undefined>, private intervalMs = 1_000) {}
+    private user?: (id: string) => { id: string; name?: string; email?: string } | undefined | Promise<{ id: string; name?: string; email?: string } | undefined>, private intervalMs = 1_000,
+    /** Runs after a drain, at most every `sweepMs`: closing the notifications of answered asks (PushDeliveryAdapter.sweepClears). */
+    private sweep?: () => Promise<unknown>, private sweepMs = 5_000,
+    /** The clock deliveries come due by (tests move it; a held ring waits on it). */
+    private now: () => number = Date.now) {}
 
   start(): void {
     if (this.timer) return;
@@ -94,30 +109,38 @@ export class DeliveryDispatcher {
 
   drain(limit = 100): Promise<number> {
     if (this.active) return Promise.resolve(0);
-    return this.active = this.drainOnce(limit).finally(() => { this.active = undefined; });
+    return this.active = this.drainOnce(limit).then(async (delivered) => {
+      if (this.sweep && this.now() - this.lastSweep >= this.sweepMs) {
+        this.lastSweep = this.now();
+        await this.sweep().catch((error) => this.onDrainError(error));
+      }
+      return delivered;
+    }).finally(() => { this.active = undefined; });
   }
 
   private async drainOnce(limit: number): Promise<number> {
     let delivered = 0;
     for (let i = 0; i < limit; i++) {
-      const claim = (await this.store.claimDelivery());
+      const claim = (await this.store.claimDelivery(this.now()));
       if (!claim) break;
       try {
         const adapter = this.adapters[claim.channel];
         if (!adapter) throw new Error(`${claim.channel} delivery is enabled but no adapter is configured`);
         const task = (await this.store.taskHeaders([claim.inbox.taskId])).get(claim.inbox.taskId);
         const ask = (await this.store.inboxAsks([claim.inbox])).get(claim.inbox.id);
+        const alert = claim.channel === 'push' ? (await this.store.inboxAlerts([claim.inbox])).get(claim.inbox.id) : undefined;
         const header = task ? { id: task.id, num: task.num, ...(task.attempt ? { attempt: task.attempt } : {}), title: task.title, projectId: task.projectId,
           ...(task.status ? { status: task.status } : {}) } : undefined;
         const organization = await this.store.getOrganization(claim.inbox.organizationId);
         const project = task ? await this.store.getProject(task.projectId) : undefined;
-        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}), task: header,
+        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}), ...(alert ? { alert } : {}), queuedAt: claim.queuedAt, task: header,
           url: consoleOrigin() + inboxItemPath(claim.inbox, header, organization, project),
           user: (await this.user?.(claim.inbox.userId)) });
         (await this.store.completeDelivery(claim.id));
         delivered++;
       } catch (error) {
-        (await this.store.failDelivery(claim.id, error instanceof Error ? error.message : String(error), claim.attempts));
+        if (error instanceof DeliveryHeld) (await this.store.deferDelivery(claim.id, error.until));
+        else (await this.store.failDelivery(claim.id, error instanceof Error ? error.message : String(error), claim.attempts));
       }
     }
     return delivered;

@@ -174,8 +174,9 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
       for (const send of alerts) {
         expect(send.url).toBe('https://fcm.googleapis.com/v1/projects/tavya-push/messages:send');
         expect(send.authorization).toBe('Bearer ya29.token-1');
-        expect(send.body.message.notification.title).toBe('Loud one');
-        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+$/);
+        // What is wanted, then the task (#1546).
+        expect(send.body.message.notification).toMatchObject({ title: expect.stringMatching(/^Approve secret use for #\d+$/), body: 'Loud one' });
+        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+\/status$/);
       }
       expect((await f.store.listPushSubscriptions('owner')).every((device) => device.kind === 'web' || device.lastPushedAt)).toBe(true);
     } finally { await f.store.close(); }

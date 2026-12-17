@@ -126,8 +126,13 @@ ok(shown.map((n) => n.title).join(',') === 'Task a,Task b', 'critical and high p
 ok(shown[0].requireInteraction === true && shown[1].requireInteraction === false,
   'only a critical popup waits to be dismissed');
 ok(shown[0].silent === true, 'native sound cannot override the sound preference');
-ok(shown[0].body.startsWith('CRITICAL'), 'system notification names priority');
-ok(shown[0].tag === 'a', 'a popup is tagged with its ask, so a restatement replaces it');
+// #1546: no shouted level ("CRITICAL ·" reads like a scam); the popup says what its push says, under the task's tag.
+ok(!/CRITICAL|HIGH/.test(shown[0].body), 'a popup does not shout its level');
+ok(shown[0].tag === 'a', 'without the server\'s words a popup is tagged with its ask');
+shown.length = 0;
+showSystemNotification({ ...item('w', 'high'), alert: { title: 'Approve SSH key use for #9', body: 'Deploy the site', tag: 'tavya:task_9' } });
+ok(shown[0].title === 'Approve SSH key use for #9' && shown[0].body === 'Deploy the site' && shown[0].tag === 'tavya:task_9',
+  'a popup says what its push says, one per task');
 shown.length = 0;
 showSystemNotification({ id: 'z', urgency: 'critical', kind: 'escalated' });
 ok(shown[0].title === 'tavya', 'an ask with no task title falls back to the product name, spelled right');

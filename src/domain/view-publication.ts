@@ -260,6 +260,7 @@ export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 
     // Only an ask that states its urgency carries one: the inbox keeps the
     // level an ask was raised at when a later tick says nothing.
     ...(view.waitingFor?.urgency ? { urgency: view.waitingFor.urgency } : {}),
+    ...(view.waitingFor?.kind === 'human' && view.waitingFor.headline ? { headline: view.waitingFor.headline } : {}),
     agentTurn: view.agentTurn?.state ?? null,
     agentRole: view.agentTurn?.role ?? null,
   };

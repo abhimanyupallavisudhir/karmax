@@ -1,0 +1,206 @@
+import type { InboxItem } from './types.js';
+
+/**
+ * What a notification says (wiki features/push-and-voice § What it says; task
+ * #1546): its title is what the person is asked to do, its body the task it is
+ * about. Never the agent's own words: Chrome on Android reads each
+ * notification's title and body with an on-device spam model, and an agent's
+ * first line ("<site> has just texted a 6-digit code to <phone>…", "Approve
+ * $<amount> at <site>") is exactly what a scam says. The words come from
+ * fixed templates; the only free text is a question's optional headline, which
+ * is scrubbed of anything a scam would carry (digits, amounts, links, emails).
+ *
+ * Pure: the push adapter, the Inbox API (the console's own popup) and the
+ * replay script all use it.
+ */
+export interface AlertText {
+  /** What to do: "Connect Gmail for #2", "Reply to #1531". */
+  title: string;
+  /** What about: the task's title (with its number when the title has none). */
+  body: string;
+  /** The request it asks to decide (its id), so a tap opens that item of the task's Status card. */
+  item?: string;
+}
+
+/** One notification per task (or per notice): a new ask on it replaces the last. */
+export const pushTag = (taskId: string): string => `tavya:${taskId}`;
+/** The task (or notice) a tag stands for. */
+export const tagTaskId = (tag: string): string | undefined => tag.startsWith('tavya:') ? tag.slice('tavya:'.length) : undefined;
+
+/** How long an agent's headline may be. */
+export const ALERT_HEADLINE_MAX = 60;
+
+/** An agent's headline as stored on its ask's event: trimmed, at most 120
+ * characters (scrubbed and clipped to ALERT_HEADLINE_MAX only when shown). */
+export function headlineOf(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text ? [...text].slice(0, 120).join('') : undefined;
+}
+const TITLE_MAX = 80;
+const BODY_MAX = 100;
+
+const clip = (text: string, max: number): string => {
+  const chars = [...text];
+  if (chars.length <= max) return text;
+  // At a word boundary when there is one in the last third.
+  const cut = chars.slice(0, max - 1).join('');
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.66 ? cut.slice(0, space) : cut).replace(/[\s,;:.–—-]+$/, '')}…`;
+};
+
+/** Markdown and layout away: one plain line. */
+function plainLine(text: unknown): string {
+  return String(text ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?(?:```|$)/g, '\n').split('\n')
+    .map((part) => part.replace(/^[#>*\-\s]+/, '').replace(/\*\*|__|[`*_~]/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim())
+    .find(Boolean) ?? '';
+}
+
+const URL_RE = /\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S+/gi;
+const EMAIL_RE = /[^\s@<>()]+@[^\s@<>()]+/g;
+const AMOUNT_RE = /(?:[$€£¥₹]|\b(?:USD|EUR|GBP|INR)\s?)\s?\d[\d,.]*|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars?|euros?|pounds?|rupees?)\b/gi;
+const PHONE_RE = /\+?\d[\d\s().-]{5,}\d/g;
+
+/**
+ * An agent's headline as a notification may show it: one plain line without
+ * links, email addresses, amounts, phone numbers or any word holding a digit
+ * (codes, numbers, task references), at most {@link ALERT_HEADLINE_MAX}
+ * characters. Empty when little is left: the caller falls back to its template.
+ */
+export function scrubHeadline(text: unknown, max = ALERT_HEADLINE_MAX): string {
+  const words = plainLine(text).replace(URL_RE, ' ').replace(EMAIL_RE, ' ').replace(AMOUNT_RE, ' ').replace(PHONE_RE, ' ')
+    .split(/\s+/)
+    // A word with a digit is a code, a number or a reference; one with a dot between letters a domain or a file.
+    .filter((word) => word && !/\d/.test(word) && !/[a-z]\.[a-z]/i.test(word) && !/^[$€£¥₹#@]+$/.test(word));
+  const line = words.join(' ').replace(/\s+([,.;:!?])/g, '$1').replace(/^[\s,.;:!?–—-]+|[\s,;:–—-]+$/g, '').trim();
+  if ((line.match(/\p{L}/gu) ?? []).length < 3) return '';
+  return clip(line, max);
+}
+
+/** A task's own title, as a notification's body: links, email addresses and phone numbers out. */
+export function scrubTaskTitle(text: unknown): string {
+  return plainLine(text).replace(URL_RE, '').replace(EMAIL_RE, '').replace(PHONE_RE, '')
+    .replace(/\s+/g, ' ').replace(/^[\s,.;:–—-]+|[\s,;:–—-]+$/g, '').trim();
+}
+
+/** Known apps by their connection's toolkit; others are named from their slug. */
+const APP_NAMES: Record<string, string> = {
+  gmail: 'Gmail', gmailmcp: 'Gmail', googlecalendar: 'Google Calendar', calendarmcp: 'Google Calendar',
+  googledrive: 'Google Drive', drivemcp: 'Google Drive', googledocs: 'Google Docs', googlesheets: 'Google Sheets',
+  github: 'GitHub', gitlab: 'GitLab', slack: 'Slack', notion: 'Notion', linear: 'Linear', jira: 'Jira',
+  twitter: 'X', x: 'X', reddit: 'Reddit', linkedin: 'LinkedIn', discord: 'Discord', blogger: 'Blogger',
+  youtube: 'YouTube', dropbox: 'Dropbox', figma: 'Figma', stripe: 'Stripe', cloudflare: 'Cloudflare',
+};
+
+/** "mcp:gmailmcp.googleapis.com" → Gmail, "googlecalendar" → Google Calendar, "blogger" → Blogger. */
+export function appDisplayName(toolkit: unknown): string | undefined {
+  let slug = String(toolkit ?? '').trim().toLowerCase();
+  if (!slug) return undefined;
+  if (slug.startsWith('mcp:')) slug = slug.slice(4).replace(/^https?:\/\//, '').split(/[./]/)[0] ?? '';
+  if (APP_NAMES[slug]) return APP_NAMES[slug];
+  const base = slug.replace(/mcp$/, '').replace(/[^a-z]+/g, ' ').trim();
+  if (base.length < 2) return undefined;
+  return base.split(' ').map((word) => word[0]!.toUpperCase() + word.slice(1)).join(' ');
+}
+
+const PROVIDERS: Record<string, string> = { claude: 'Claude', codex: 'Codex', openai: 'OpenAI', opencode: 'OpenCode',
+  gemini: 'Gemini', copilot: 'Copilot', kimi: 'Kimi', antigravity: 'Antigravity', grok: 'Grok' };
+
+/** The vault item kinds a credential request names, as a person says them. */
+function secretWord(type: unknown): string {
+  const kind = String(type ?? '').toLowerCase();
+  if (kind.includes('ssh')) return 'SSH key';
+  if (kind.includes('card')) return 'card';
+  if (kind.includes('login') || kind.includes('password')) return 'sign-in';
+  if (kind.includes('key') || kind.includes('token')) return 'API key';
+  return 'secret';
+}
+
+export interface AlertTextInput {
+  kind: InboxItem['kind'];
+  subject?: Record<string, unknown> | undefined;
+  task?: { num?: number; title?: string; status?: string };
+  /** The event the inbox row points at (its eventSeq): what was asked. */
+  event?: { type: string; payload?: Record<string, unknown> };
+  /** A credential request's vault item type (ssh-key, api-key, login, card…). */
+  credentialType?: string;
+  organizationName?: string;
+  siteName?: string;
+}
+
+/** What a notification about this inbox row says (see the module comment). */
+export function alertText(input: AlertTextInput): AlertText {
+  const { kind, subject, task, event } = input;
+  const site = input.siteName || 'tavya';
+  const notice = subject && typeof subject.kind === 'string' ? noticeText(subject, input.organizationName || site) : undefined;
+  if (notice) return { title: clip(notice.title, TITLE_MAX), body: clip(notice.body, BODY_MAX) };
+  const ref = task?.num != null ? `#${task.num}` : 'a task';
+  const taskTitle = scrubTaskTitle(task?.title) || site;
+  const body = (withNumber: boolean) => clip(withNumber && task?.num != null ? `#${task.num} · ${taskTitle}` : taskTitle, BODY_MAX);
+  const payload = (event?.payload ?? {}) as Record<string, unknown>;
+  const headline = scrubHeadline(payload.headline);
+  if (headline && (kind === 'escalated' || kind === 'mentioned')) return { title: headline, body: body(true) };
+  const action = actionFor(kind, event, payload, input.credentialType, task);
+  const item = kind === 'approval-requested' && typeof payload.requestId === 'string' && payload.requestId ? payload.requestId : undefined;
+  return { title: clip(action.replace('{ref}', ref), TITLE_MAX), body: body(false), ...(item ? { item } : {}) };
+}
+
+function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payload: Record<string, unknown>,
+  credentialType: string | undefined, task: AlertTextInput['task']): string {
+  const type = event?.type ?? '';
+  switch (kind) {
+    case 'approval-requested':
+      if (type === 'credential.approval-requested')
+        return payload.mode === 'reveal' ? 'Approve showing a secret to {ref}' : `Approve ${secretWord(credentialType ?? payload.itemType)} use for {ref}`;
+      if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;
+      if (type === 'relay.approval-requested') return 'Approve browsing for {ref}';
+      if (type.startsWith('spend.')) return 'Approve a payment for {ref}';
+      if (type === 'permission.approval-requested') return 'Approve a permission for {ref}';
+      if (type === 'authorization.approval-requested') return 'Approve access for {ref}';
+      if (type === 'repository-access.approval-requested') return 'Approve repository access for {ref}';
+      if (type === 'environment.approval-requested') return 'Approve an environment change for {ref}';
+      if (type === 'mcp.elicitation-requested') {
+        const via = String(payload.connectionId ?? '');
+        if (via.startsWith('browser-site:')) return 'Allow a site in your browser for {ref}';
+        if (via.startsWith('browser-action:')) return 'Approve a browser step for {ref}';
+        return 'Answer an app for {ref}';
+      }
+      return 'Approve a request for {ref}';
+    case 'escalated':
+      if (type === 'view.updated' && payload.waitingFor === 'account') return 'Sign in a model account for {ref}';
+      if (type === 'view.updated' && payload.waitingFor !== 'human' && ['failed', 'blocked'].includes(String(payload.status ?? '')))
+        return '{ref} stopped: check it';
+      if (type === 'view.updated' && payload.stage === 'escalated' && payload.waitingFor !== 'human') return '{ref} needs your help';
+      return 'Reply to {ref}';
+    case 'mentioned': return 'New message on {ref}';
+    case 'review-requested': return 'Review {ref}';
+    case 'assigned': return 'Pick up {ref}';
+    case 'update': {
+      const status = String(task?.status ?? payload.status ?? '');
+      return status === 'failed' ? '{ref} failed' : status === 'cancelled' ? '{ref} was cancelled' : '{ref} is done';
+    }
+  }
+  return 'Open {ref}';
+}
+
+/** The notices that are about no task: sign-ins, storage, credits, billing, service limits. */
+function noticeText(subject: Record<string, unknown>, organization: string): AlertText | undefined {
+  switch (subject.kind) {
+    case 'credential': {
+      const provider = PROVIDERS[String(subject.provider ?? '').toLowerCase()] ?? (appDisplayName(subject.provider) || 'model');
+      const account = scrubTaskTitle(subject.account);
+      return { title: subject.reason === 'signed-out' ? `Sign in to ${provider} again` : `Renew the ${provider} sign-in`,
+        body: account ? `${account} · ${organization}` : organization };
+    }
+    case 'storage': return { title: subject.stage === 'deleted' ? 'Stored data was removed' : 'Free up storage', body: organization };
+    case 'compute': return { title: subject.trial ? 'Choose a plan' : 'Add credits', body: organization };
+    case 'billing': return { title: 'Update the payment method', body: organization };
+    case 'service-limit': {
+      const service = scrubTaskTitle(subject.serviceName) || 'A service';
+      const over = Number(subject.used) >= Number(subject.limit) && Number(subject.limit) > 0;
+      return { title: subject.level === 'failed' ? `Check ${service} usage` : `${service} is ${over ? 'over' : 'near'} its limit`,
+        body: 'Installation limits' };
+    }
+  }
+  return undefined;
+}
