@@ -6133,7 +6133,7 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-media { display: grid; place-items: center; padding: 20px; }
 .files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
 /* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
-@media (max-width: 640px) { .files-media video { --files-above: 300px; } }
+@media (max-width: 640px) { .files-media video { --files-above: 340px; } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }

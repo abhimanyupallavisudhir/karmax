@@ -46,7 +46,7 @@ it('browses repositories, the wiki and mounted data with an address bar, and sho
     await page.goto(`${f.server.url}/projects/site-builder/files`);
     await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     expect(await page.locator('.tab.active').innerText()).toBe('Files');
-    expect(await rows()).toEqual(['site', 'Memory']);
+    expect(await rows()).toEqual(['Memory', 'site']); // sorted by what shows: the wiki's row says Memory
     await shoot('root');
   });
 

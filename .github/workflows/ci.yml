@@ -184,7 +184,7 @@ jobs:
       - name: WebDAV interoperability (litmus, rclone)
         if: matrix.shard == 2
         run: |
-          sudo apt-get install -y --no-install-recommends libexpat1-dev fuse3
+          .github/actions/apt-sources/retry.sh sudo apt-get install -y --no-install-recommends libexpat1-dev fuse3
           tar -xzf "$RUNNER_TEMP/litmus.tar.gz" -C "$RUNNER_TEMP"
           # litmus 0.13 probes with undeclared calls (`socket();`), an error since GCC 14: build it as GNU C17
           # with those errors back to warnings, as its era's compilers did.

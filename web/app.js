@@ -27645,7 +27645,7 @@ function filesState() { return (S.files ||= { cache: new Map(), sharing: new Map
 function filesWikiAt(pid) { return pid ? filesState().wikiAt.get(pid) ?? null : null; }
 function learnFilesWiki(pid, node) {
   if (!pid || !node) return;
-  const wiki = (node.entries || []).find((entry) => entry.mount === 'wiki');
+  const wiki = Array.isArray(node.entries) ? node.entries.find((entry) => entry.mount === 'wiki') : undefined;
   if (wiki) filesState().wikiAt.set(pid, FV.join(node.path, wiki.name));
   else if (node.source?.kind === 'repository' && node.source.role === 'project-wiki') {
     const parts = FV.parts(node.path), at = parts.indexOf(node.source.name);
@@ -29664,6 +29664,11 @@ function filesUpTarget() {
   if (page.dataset.view === 'trash') return null;
   return filesUpRoute(page.dataset.project, page.dataset.path);
 }
+// Where Up goes, as a place (a registry command's href: a tapped Shift opens it in a new tab).
+function filesUpHref() {
+  const up = filesUpTarget();
+  return up && up !== 'offline' ? up : null;
+}
 function filesGoUp() {
   const up = filesUpTarget();
   if (up === 'offline') offlineUp();
@@ -29804,11 +29809,12 @@ function filesFind(query) {
 }
 
 // `g a`: the Files page's Artifacts (the project's, or the organization's).
+function filesArtifactsHref() { return S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''); }
 function goFilesArtifacts() {
   const page = $('#files-page');
   filesKeyState.toArtifacts = true;
   if (page && !page.dataset.path && !page.dataset.view && $('#files-artifacts')) return jumpToFilesArtifacts();
-  go(S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''));
+  go(filesArtifactsHref());
 }
 function jumpToFilesArtifacts() {
   const section = $('#files-artifacts');
@@ -29853,9 +29859,10 @@ function filesMoveCommands() {
   move('right', 'ArrowRight', 'Next', 'next', grid);
   move('left', 'ArrowLeft', 'Previous', 'prev', grid);
   out.push({ id: 'files.into', title: 'Open the folder', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false,
-    available: here && !grid && row?.dataset.kind === 'directory', run: () => row.querySelector('.files-link').click() });
+    available: here && !grid && row?.dataset.kind === 'directory', href: () => row?.querySelector('.files-link')?.getAttribute('href') || null,
+    run: () => row.querySelector('.files-link').click() });
   out.push({ id: 'files.out', title: 'Up a folder', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false,
-    available: here && !grid && !!filesUpTarget(), run: filesGoUp });
+    available: here && !grid && !!filesUpTarget(), href: filesUpHref, run: filesGoUp });
   // A file: → and ← step where it does not use them.
   const step = filesStepKeysFree();
   out.push({ id: 'files.nextFile.arrow', title: 'Next file', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(1) });
@@ -30610,7 +30617,8 @@ async function wireSharedFilesPage() {
 
 // A file opened in Files (the default view): into your Recent, once a minute at most per file.
 function noteFileOpened(pid, node) {
-  if (node.kind !== 'file' || filesShownView() || !node.path) return;
+  // A public view has no Recent (and writes nothing).
+  if (node.kind !== 'file' || filesShownView() || !node.path || S.publicView) return;
   const opened = filesState().opened ||= new Map();
   const key = `${pid}\n${node.path}`;
   if (Date.now() - (opened.get(key) || 0) < 60_000) return;
@@ -30706,7 +30714,8 @@ function paintFilesBookmarks() {
 // Read again when a listing is drawn a few seconds later: an automation just saved shows when its folder is next seen.
 const FILES_AUTOMATIONS_MS = 5_000;
 function filesAutomations(pid) {
-  if (!pid || filesShownView()) return null;
+  // A public view reads only /api/public (features/public-projects): no automations there.
+  if (!pid || filesShownView() || S.publicView) return null;
   const known = (filesState().automations ||= new Map());
   const entry = known.get(pid);
   if (entry && (entry.loading || Date.now() - entry.at < FILES_AUTOMATIONS_MS)) return entry.value;
@@ -44525,7 +44534,7 @@ const HOST_COMMANDS = [
   { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
   // Search in Files (wiki planned/files-drive D10): the address bar's search mode, from anywhere on a Files page.
   { id: 'files.search', title: 'Search files', key: 'S', group: 'Files', available: () => isFilesTab() && !!$('#files-search-open') && !filesSearching(), run: () => openFilesSearch() },
-  { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), run: () => goFilesArtifacts() },
+  { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), href: filesArtifactsHref, run: () => goFilesArtifacts() },
   // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
   { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
     run: () => { const target = filesBookmarkTarget(); if (target) toggleFilesBookmark(filesProjectId(), target, !target.bookmarked); } },
@@ -44536,7 +44545,7 @@ const HOST_COMMANDS = [
   { id: 'files.deleteForever', title: 'Delete forever', key: 'Delete', group: 'Files', available: () => filesTrashHere() && trashTargets().some((item) => item.mayChange),
     run: () => deleteTrashForever(filesProjectId()) },
   { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
-  { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), run: () => filesGoUp() },
+  { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), href: filesUpHref, run: () => filesGoUp() },
   { id: 'files.back', title: 'Back', key: 'alt+ArrowLeft', group: 'Files', available: () => filesKeysHere(), run: () => history.back() },
   { id: 'files.forward', title: 'Forward', key: 'alt+ArrowRight', group: 'Files', available: () => filesKeysHere(), run: () => history.forward() },
   { id: 'files.preview', title: 'Preview', key: 'Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && filesFocusedRow()?.dataset.kind === 'file',
@@ -44550,7 +44559,7 @@ const HOST_COMMANDS = [
   { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
   { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesJumpName() && !filesHasSelection() && !$('#files-filter'),
     run: () => document.activeElement?.blur() },
-  { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), run: () => filesGoUp() },
+  { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), href: filesUpHref, run: () => filesGoUp() },
   // ⌘C ⌘X ⌘V ride the browser's own copy/cut/paste events (`native`): a keydown binding would swallow a paste of files.
   { id: 'files.copy', title: 'Copy', key: 'meta+c', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode, run: () => copyFilesTargets(false) },
   { id: 'files.cut', title: 'Cut', key: 'meta+x', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => copyFilesTargets(true) },

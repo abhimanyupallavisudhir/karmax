@@ -165,7 +165,7 @@ it('gives the organization one Files page: a folder per project, and every proje
     await page.locator('.files-link', { hasText: 'site-builder' }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder`);
     await page.locator('.files-row[data-name="site-wiki"]').waitFor();
-    expect(await rows()).toEqual(['site', 'Memory']);
+    expect(await rows()).toEqual(['Memory', 'site']); // sorted by what shows: the wiki's row says Memory
     expect(await page.locator('.files-crumb').allInnerTexts()).toEqual([root.split('/')[1], 'site-builder']);
     await page.locator('.files-link', { hasText: /^site$/ }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder/site`);

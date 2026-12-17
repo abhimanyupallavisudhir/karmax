@@ -793,6 +793,16 @@
       body.querySelector(tag).addEventListener('error', (event) => {
         event.target.parentElement.outerHTML = status(`This browser can’t play this file. <a href="${esc(download)}" download="${esc(name)}">Download</a>`);
       }, { once: true });
+      if (tag === 'video') {
+        // A poster sizes the player as the poster (300 × 150 when it is not made yet): the video's own size, once known, sizes it.
+        const player = body.querySelector('video');
+        player.addEventListener('loadedmetadata', () => {
+          if (player.videoWidth && player.videoHeight) { player.width = player.videoWidth; player.height = player.videoHeight; }
+        }, { once: true });
+        const probe = new Image();
+        probe.onerror = () => player.removeAttribute('poster');
+        probe.src = player.poster;
+      }
       return;
     }
     const pdf = /\.pdf$/i.test(name);
