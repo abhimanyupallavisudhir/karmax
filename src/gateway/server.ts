@@ -50,6 +50,7 @@ import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
@@ -139,6 +140,9 @@ import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from
 import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
+import { filesOnlyRoute } from '../platform/files-only.js';
+import { WebDav } from './webdav.js';
+import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -720,6 +724,17 @@ function linkExpiry(value: unknown): number {
 /** Files routes someone holding only shares in a project may use (each decides per path). */
 const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
 
+/** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
+export const BODY_IDLE_MS = 2 * 60_000;
+/** Routes whose body may take as long as it keeps arriving: a WebDAV PUT of a large file over a home connection, Files' uploads (a resumable part). */
+const LONG_BODY_ROUTE = /^(?:\/dav(?:\/|$)|\/api\/projects\/[^/]+\/files\/uploads(?:\/|$))/;
+/** How long a request's whole body may take (Node's own default, 5 minutes), or undefined on {@link LONG_BODY_ROUTE}s. */
+export function bodyDeadlineMs(pathname: string): number | undefined {
+  return LONG_BODY_ROUTE.test(pathname) ? undefined : 5 * 60_000;
+}
+const requestHasBody = (req: http.IncomingMessage): boolean =>
+  req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
+
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
   if (explicit) return explicit === 'none' ? undefined : explicit;
@@ -1195,7 +1210,8 @@ export class Gateway {
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
-      bearerValid: async (token) => isAppBearer(token) ? !!(await this.appGrantAuth(token)) : !!(await deps.tokens.verify(token)),
+      bearerValid: async (token) => isAppBearer(token) ? await this.appGrantAuth(token).then((session) => !!session && !session.appGrant?.ceiling?.files)
+        : !!(await deps.tokens.verify(token)),
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
@@ -2001,8 +2017,21 @@ export class Gateway {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
+      // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
+      if (requestHasBody(req)) {
+        req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+        const deadline = bodyDeadlineMs((req.url ?? '/').split('?')[0]!);
+        const whole = deadline === undefined ? undefined : setTimeout(() => { if (!req.complete) req.destroy(); }, deadline);
+        whole?.unref();
+        req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
+        req.once('close', () => { if (whole) clearTimeout(whole); });
+      }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
     });
+    // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
+    // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
+    server.requestTimeout = 0;
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2515,6 +2544,8 @@ export class Gateway {
     if (sharedUploadPart && (req.method === 'HEAD' || req.method === 'PATCH' || req.method === 'DELETE'))
       return this.linkUploads().request(req, res, req.method, sharedUploadPart[1]!, sharedUploadPart[2]!);
     if (sharedUploadPart) { req.resume(); return this.json(res, 404, { error: 'Nothing there' }); }
+    // WebDAV over Files (wiki features/project-files § WebDAV): mounts in Finder, Explorer, rclone and Linux file managers.
+    if (p === DAV_PREFIX || p.startsWith(`${DAV_PREFIX}/`)) return this.webdav().handle(req, res, url);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -5695,7 +5726,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
+        const inOrganization = url.searchParams.get('organization');
+        const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -6970,6 +7003,8 @@ export class Gateway {
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
             throw error;
           }
+          // A batch may have made a place (the top level's data): the places Files' log and shares locate paths in are read anew.
+          this.filesActivity().forgetLayout(projectId);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
           // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
           try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
@@ -15412,7 +15447,12 @@ export class Gateway {
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
       : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
     // An app grant's bearer (CLI login, MCP client, personal token) acts as its person.
-    if (h?.startsWith('Bearer ') && isAppBearer(sid)) return this.appGrantAuth(sid, projectId, organizationId);
+    if (h?.startsWith('Bearer ') && isAppBearer(sid)) {
+      const granted = await this.appGrantAuth(sid, projectId, organizationId);
+      // A Files-only token (an app password, a desktop app's) opens Files and WebDAV, and is no credential anywhere else.
+      if (granted?.appGrant?.ceiling?.files && !filesOnlyRoute(req.method ?? 'GET', new URL(req.url ?? '/', 'http://gateway.invalid').pathname)) return undefined;
+      return granted;
+    }
     if (sid) {
       const legacy = this.sessions.get(sid);
       if (legacy) {
@@ -15904,6 +15944,39 @@ export class Gateway {
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }
 
+  private webdavService?: WebDav;
+  /** WebDAV: a protocol adapter over Files' own routes, called as the caller through this gateway's front door (src/gateway/webdav.ts). */
+  private webdav(): WebDav {
+    return this.webdavService ??= new WebDav({ db: this.deps.store.db, clientAddress: (req) => this.clientAddress(req),
+      authenticate: async (token, req) => {
+        // Only the token: never a cookie, so no web page can make a mounted drive act.
+        const bare = { headers: { authorization: `Bearer ${token}`, 'user-agent': req.headers['user-agent'] }, url: req.url, method: req.method, socket: req.socket } as unknown as http.IncomingMessage;
+        const session = await this.auth(bare).catch(() => undefined);
+        const record = session && await this.deps.tokens.verify(session.apiToken);
+        return record ? { principal: session!.userId ? `user:${session!.userId}` : record.principal } : undefined;
+      },
+      call: async (token, method, target, init = {}) => {
+        if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
+        const headers = { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret };
+        if (init.body === undefined || typeof init.body === 'string')
+          return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', headers, ...(init.signal ? { signal: init.signal } : {}),
+            ...(init.body !== undefined ? { body: init.body } : {}) });
+        // A body streamed from the client (a PUT): piped, so it is read only as fast as Files takes it (fetch's web stream would buffer it).
+        const body = init.body;
+        return new Promise<Response>((resolve, reject) => {
+          const out = http.request(new URL(target, this.loopbackUrl), { method, headers, ...(init.signal ? { signal: init.signal } : {}) }, (answer) => {
+            const chunks: Buffer[] = [];
+            answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+            answer.on('end', () => resolve(new Response(answer.statusCode === 204 ? null : Buffer.concat(chunks), { status: answer.statusCode ?? 502,
+              headers: Object.entries(answer.headers).flatMap(([name, value]) => value === undefined ? [] : (Array.isArray(value) ? value : [value]).map((one) => [name, one] as [string, string])) })));
+            answer.on('error', reject);
+          });
+          out.on('error', reject);
+          pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
+        });
+      } });
+  }
+
   /** Make `method path` as the caller of `req` (its session cookie or bearer),
    * through this gateway's front door — every check a request of theirs gets —
    * and answer `res` with what it answered. */
@@ -16154,12 +16227,14 @@ function isWorldGone(error: unknown): boolean {
 const INERT_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|application\/pdf|video\/(?:mp4|webm|quicktime)|audio\/(?:mpeg|mp4|wav|ogg|flac)|text\/(?:plain|csv)|application\/json)(?:;|$)/i;
 const ACTIVE_DOCUMENT_MEDIA = /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:;|$)/i;
 export function untrustedContentHeaders(mediaType: string, filename: string): Record<string, string> {
-  const name = filename.replace(/["\\\r\n]/g, '_');
+  // An ASCII name for every client, and the real one (RFC 6266 `filename*`) where it is not ASCII: a header can't carry `€` or `日本`.
+  const name = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_');
+  const exact = name === filename ? '' : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
   const inert = INERT_MEDIA.test(mediaType);
   const active = ACTIVE_DOCUMENT_MEDIA.test(mediaType);
   return {
     'content-type': inert || active ? mediaType : 'application/octet-stream',
-    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"`,
+    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"${exact}`,
     'content-security-policy': active
       ? "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; form-action 'none'"
       : "sandbox; default-src 'none'",

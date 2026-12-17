@@ -159,6 +159,9 @@ export class FilesActivity {
     return layout;
   }
 
+  /** Read the project's places anew next time: a change just made one (the top level's data, made by its first file). */
+  forgetLayout(projectId: string): void { this.layouts.delete(projectId); }
+
   /** A Files path's place and the path inside it; undefined outside every place (the project's own root, say). */
   async locate(projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string } | undefined> {
     let segments: string[];

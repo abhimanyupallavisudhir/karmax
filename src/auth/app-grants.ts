@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { attenuate, type Capability } from '../platform/capabilities.js';
 import type { AuthorizationProfileId } from '../platform/authorization.js';
+import { FILES_CAPABILITIES } from '../platform/files-only.js';
 
 /**
  * App grants: one durable record per approval a person gave an application —
@@ -47,6 +48,10 @@ export interface AppGrantCeiling {
   /** Explicit capability cap, recorded when an agent (or a narrower grant)
    * created this one: it may never exceed the creator's own token. */
   caps?: Capability[];
+  /** Files only (src/platform/files-only.ts): an app password or a desktop
+   * app's token. Its capabilities are cut to Files' and it opens only Files'
+   * routes and WebDAV. */
+  files?: true;
 }
 
 export interface AppGrant {
@@ -334,6 +339,7 @@ function normalizeCeiling(ceiling: AppGrantCeiling | undefined): AppGrantCeiling
     ...(ceiling.projectIds?.length ? { projectIds: [...new Set(ceiling.projectIds)].sort() } : {}),
     ...(ceiling.organizationId ? { organizationId: ceiling.organizationId } : {}),
     ...(ceiling.caps ? { caps: [...new Set(ceiling.caps)].sort() } : {}),
+    ...(ceiling.files ? { files: true as const } : {}),
   };
   return Object.keys(out).length ? out : undefined;
 }
@@ -350,6 +356,7 @@ export function grantCapabilities(ceiling: AppGrantCeiling | undefined, userCaps
   let caps = userCaps;
   if (ceiling.level) caps = levelCaps ? attenuate(levelCaps, caps) : [];
   if (ceiling.caps) caps = attenuate(ceiling.caps, caps);
+  if (ceiling.files) caps = attenuate(FILES_CAPABILITIES, caps);
   return caps;
 }
 
@@ -391,6 +398,7 @@ export function ceilingScope(ceiling: AppGrantCeiling | undefined): string {
     ...(ceiling?.level ? [`level:${ceiling.level}`] : []),
     ...(ceiling?.organizationId ? [`organization:${ceiling.organizationId}`] : []),
     ...(ceiling?.projectIds ?? []).map((id) => `project:${id}`),
+    ...(ceiling?.files ? ['files'] : []),
   ];
   return parts.length ? parts.join(' ') : 'all';
 }
@@ -399,6 +407,7 @@ export function ceilingScope(ceiling: AppGrantCeiling | undefined): string {
 export function scopeCeiling(scope: string | undefined): AppGrantCeiling | undefined {
   const ceiling: AppGrantCeiling = {};
   for (const word of String(scope ?? '').split(/\s+/).filter(Boolean)) {
+    if (word === 'files') { ceiling.files = true; continue; }
     const [kind, ...rest] = word.split(':');
     const value = rest.join(':');
     if (!value || !/^[\w.-]+$/.test(value)) continue;

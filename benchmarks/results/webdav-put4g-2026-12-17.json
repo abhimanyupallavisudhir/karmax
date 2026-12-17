@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-17",
+  "machine": "x64, 8 vCPU, Node v22.16.0",
+  "put4g": {
+    "bytes": 4294967296,
+    "webdav": {
+      "totalS": 50.3,
+      "throughputMiBs": 81.4,
+      "serverRssBaseMB": 452.4,
+      "serverRssPeakMB": 755.1,
+      "serverRssGrowthMB": 302.7,
+      "tempPeakBytes": 0
+    }
+  }
+}

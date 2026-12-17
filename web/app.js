@@ -25135,7 +25135,7 @@ function filesView(proj) {
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
-      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
@@ -25179,7 +25179,7 @@ const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${connectDriveButtonHtml()}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
     ${filesRecentShellHtml()}${filesSharedShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
@@ -25194,6 +25194,7 @@ function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', filesAddressClick);
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(currentOrg()));
   installFilesKeys();
   // A folder per project. Size is its stored data, from the storage meter's
   // write-time totals (once they answer); Modified stays empty: nothing
@@ -25339,6 +25340,7 @@ async function wireFilesView(proj) {
   }
   bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(organizationById(projectById(pid)?.organizationId) || currentOrg(), projectById(pid)));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
@@ -29278,6 +29280,60 @@ function pickShareDate(row, apply) {
   date.showPicker?.();
 }
 function shareInitial(text) { return esc((String(text || '?').trim()[0] || '?').toUpperCase()); }
+
+// Connect a drive (wiki features/project-files § WebDAV): Files as a drive on this computer — Finder, Explorer,
+// rclone, a Linux file manager — over WebDAV at /dav/ (a project: /dav/<organization>/<project>/), signed in with an app password
+// (a personal token that opens Files only, revoked in Profile → Apps and tokens).
+const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.5 13 8 5h8l2.5 8"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>';
+const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
+  + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
+function connectDriveButtonHtml() {
+  return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
+}
+// A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
+function driveAddress(org, project) {
+  return project ? `${location.origin}/dav/${encodeURIComponent(orgSlug(org))}/${encodeURIComponent(projectSlug(project))}/` : `${location.origin}/dav/`;
+}
+function thisDeviceName() {
+  const agent = navigator.userAgent || '';
+  return /iPhone|iPad/.test(agent) ? 'iPhone' : /Mac/.test(agent) ? 'Mac' : /Windows/.test(agent) ? 'Windows' : /Android/.test(agent) ? 'Android' : /Linux/.test(agent) ? 'Linux' : 'Drive';
+}
+function openConnectDrive(org, project) {
+  const previousFocus = document.activeElement;
+  const address = driveAddress(org, project);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-share-dialog files-drive-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-drive-title');
+  const copyRow = (label, value, name) => `<label class="form-row"><span>${label}</span><span class="app-token-value"><input readonly value="${esc(value)}" aria-label="${esc(name)}" data-copy-source="${esc(name)}">
+    <button class="btn sm" type="button" data-copy="${esc(name)}">Copy</button></span></label>`;
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="files-drive-title">Connect a drive</h2>${policyTip(DRIVE_STEPS)}
+      <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+    ${copyRow('Address', address, 'Address')}
+    <div class="files-drive-password" id="files-drive-password"><span class="files-drive-label">Password ${conceptTip('app-password')}</span>
+      <button class="btn sm primary" type="button" data-create>Create app password</button></div>
+    <footer class="files-share-foot"><button type="button" class="btn sm" data-close>Done</button></footer>`;
+  const wireCopy = () => dialog.querySelectorAll('[data-copy]').forEach((button) => { button.onclick = async () => {
+    const value = dialog.querySelector(`[data-copy-source="${button.dataset.copy}"]`)?.value || '';
+    try { await copyToClipboard(value); toast(`${button.dataset.copy} copied`); } catch { toast('Copy failed: select it and copy.', true); }
+  }; });
+  wireCopy();
+  dialog.querySelector('[data-create]').onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const made = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Drive · ${thisDeviceName()}`, expiresInDays: 366, files: true }) });
+      const box = dialog.querySelector('#files-drive-password');
+      box.outerHTML = copyRow(`Password ${conceptTip('app-password', 'Shown only now; it lasts a year.')}`, made.token, 'Password');
+      wireCopy();
+      dialog.querySelector('[data-copy-source="Password"]')?.select();
+    } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
+  };
+  dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-copy="Address"]')?.focus();
+}
 
 async function openFilesShare(pid, filePath) {
   const project = projectById(pid);
@@ -42804,8 +42860,8 @@ async function grantLimitOptions() {
 function grantLimitSummary(levels, projects, limit) {
   const level = levels.find((item) => item.id === limit.level)?.name;
   const names = (limit.projectIds || []).map((id) => projects.find((project) => project.id === id)?.name || id);
-  if (!level && !names.length) return 'Your access';
-  return [level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
+  if (!level && !names.length) return limit.files ? 'Your Files' : 'Your access';
+  return [limit.files ? 'Files' : '', level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
 }
 
 function grantLimitMarkup(levels, projects, requested = {}) {
@@ -42997,7 +43053,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip"${grant.ceiling?.files ? ' title="Opens Files only (a connected drive, a desktop app)"' : ''}>${grant.ceiling?.files ? 'App password' : ((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

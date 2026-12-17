@@ -1,0 +1,79 @@
+{
+  "date": "2026-12-14",
+  "machine": "E2B 8 vCPU / 8 GB, Debian 12, Node v22.16.0",
+  "server": "tests/webdav-interop.test.ts: real gateway, real bare Git remote, real restic data",
+  "litmus": {
+    "version": "0.13",
+    "data": {
+      "groups": {
+        "basic": {
+          "run": 16,
+          "passed": 16,
+          "failed": 0
+        },
+        "copymove": {
+          "run": 13,
+          "passed": 13,
+          "failed": 0
+        },
+        "props": {
+          "run": 30,
+          "passed": 30,
+          "failed": 0
+        },
+        "locks": {
+          "run": 41,
+          "passed": 41,
+          "failed": 0
+        },
+        "http": {
+          "run": 4,
+          "passed": 4,
+          "failed": 0
+        }
+      },
+      "failures": [],
+      "warnings": []
+    },
+    "git": {
+      "groups": {
+        "basic": {
+          "run": 16,
+          "passed": 16,
+          "failed": 0
+        },
+        "copymove": {
+          "run": 13,
+          "passed": 13,
+          "failed": 0
+        },
+        "props": {
+          "run": 30,
+          "passed": 30,
+          "failed": 0
+        },
+        "locks": {
+          "run": 41,
+          "passed": 41,
+          "failed": 0
+        },
+        "http": {
+          "run": 4,
+          "passed": 4,
+          "failed": 0
+        }
+      },
+      "failures": [],
+      "warnings": []
+    }
+  },
+  "rclone": {
+    "version": "rclone v1.69.1",
+    "copy": "pass",
+    "check": "pass",
+    "lsjson": "pass",
+    "sync": "pass",
+    "copy back (download) and compare bytes": "pass",
+    "mount": "pass"
+  }
+}
