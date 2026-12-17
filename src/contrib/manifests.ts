@@ -381,10 +381,12 @@ Someone called you into this task's conversation (each speaker is labelled; the 
 };
 
 // Lifecycle stages per bundled workflow (the pipeline the UI renders).
+// Four stages a person reads: Working → Review → Landing → Done (wiki
+// reviews/concept-consolidation CC-7). Setup and opening the PR are Working;
+// the view keeps the raw keys (setup, do, pr, merge) for the API; `resolve`
+// only exists while the Resolve agent does (the console folds old views).
 const SOFTWARE_DEV_STAGES: StageDef[] = [
-  { key: 'setup', label: 'Setup' },
-  { key: 'do', label: 'Working', ...(RESOLVE_AGENT_ENABLED ? { aliases: ['resolve'] } : {}) },
-  { key: 'pr', label: 'PR' },
+  { key: 'do', label: 'Working', aliases: ['setup', 'pr', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : [])] },
   { key: 'review', label: 'Review' },
   // `merge` is the durable key, but Landing can spend an arbitrary time queued
   // and remains cancellable. The actual point of no return is the provider's
@@ -526,8 +528,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     roles: [DO_ROLE, CONFIRM_ROLE],
     // No merge machinery: do → review → done.
     stages: [
-      { key: 'setup', label: 'Setup' },
-      { key: 'do', label: 'Working' },
+      { key: 'do', label: 'Working', aliases: ['setup'] },
       { key: 'review', label: 'Review' },
       { key: 'done', label: 'Done' },
     ],
@@ -545,8 +546,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     commands: [],
     // No agent: run the command, then show its output.
     stages: [
-      { key: 'setup', label: 'Setup' },
-      { key: 'do', label: 'Run' },
+      { key: 'do', label: 'Run', aliases: ['setup'] },
       { key: 'review', label: 'Output' },
       { key: 'done', label: 'Done' },
     ],
@@ -585,9 +585,8 @@ export const MANIFESTS: WorkflowManifest[] = [
     roles: [DO_ROLE, CONFIRM_ROLE],
     // Review an existing branch, then merge it (no Do).
     stages: [
-      { key: 'setup', label: 'Setup' },
-      { key: 'review', label: 'Review' },
-      { key: 'merge', label: 'Merge', ponr: true }, // 'escalated' is a blocked state, not a position — the UI flags it separately
+      { key: 'review', label: 'Review', aliases: ['setup'] },
+      { key: 'merge', label: 'Landing', ponr: true }, // 'escalated' is a blocked state, not a position — the UI flags it separately
       { key: 'done', label: 'Done' },
     ],
     params: [

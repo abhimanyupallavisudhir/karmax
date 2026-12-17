@@ -4,7 +4,7 @@ import { expect, it } from 'vitest';
 
 // Every kind of approval request can be ignored from the conversation: it
 // leaves the conversation, and stays counted and decidable in the rail's
-// Approval requests, since the agent still waits on it.
+// Requests, since the agent still waits on it.
 it('ignores each kind of approval request without deciding it', async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -26,7 +26,7 @@ it('ignores each kind of approval request without deciding it', async () => {
       if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="main"><div id="app"></div><aside class="tp-rail" id="rail"></aside></div><div id="modal-root"></div>' });
       if (url.pathname.startsWith('/fonts/')) return route.fulfill({ body: fs.readFileSync(`web${url.pathname}`) });
       if (url.pathname === '/state') return route.fulfill({ json: state });
-      // What the rail's Approval requests panel reads.
+      // What the rail's Requests panel reads.
       const lists: Record<string, any[]> = { '/api/vault/requests': state.approvalRequests!, '/api/permission-requests': state.permissionRequests!,
         '/api/authorization-requests': state.authorizationRequests!, '/api/connections': state.connections!,
         '/api/repository-access-requests': state.repositoryAccessRequests!,
@@ -82,7 +82,7 @@ it('ignores each kind of approval request without deciding it', async () => {
     if (process.env.APPROVAL_SCREENSHOT) await page.screenshot({ path: process.env.APPROVAL_SCREENSHOT.replace(/\.png$/, '-before.png'), fullPage: true });
     const ignoreButtons = page.getByRole('button', { name: 'Ignore request' });
     expect(await ignoreButtons.count()).toBe(5);
-    expect((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' ')).toBe('Approval requests 5');
+    expect((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' ')).toBe('Requests 5');
     for (const row of ['[data-connection="connection"]', '[data-preq="permission"]', '[data-areq="authorization"]', '[data-vreq="credential"]',
       '[data-raccess="access"]']) {
       await page.locator(`${row} [aria-label="Ignore request"]`).click();
@@ -91,8 +91,8 @@ it('ignores each kind of approval request without deciding it', async () => {
     expect(dismissed.sort()).toEqual(['authorization', 'connection', 'credential', 'permission', 'repository-access']);
     // Out of the conversation; still counted in the rail.
     expect(await page.locator('#app').innerHTML()).toBe('');
-    expect((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' ')).toBe('Approval requests 5');
-    // Still decidable from the rail's Approval requests.
+    expect((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' ')).toBe('Requests 5');
+    // Still decidable from the rail's Requests.
     await page.locator('#approval-history-open').click();
     const history = page.locator('#task-approval-history');
     await history.locator('.approval-request-dismissed').first().waitFor();

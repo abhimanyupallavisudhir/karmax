@@ -32,7 +32,7 @@ Brief the agent as you would a colleague: the outcome you want, and how you will
 
 A task is a conversation. The agent says what it is doing; you can reply at any time, and it reads your message as it works. Type **@** to call in another agent or a person. **■** stops the agent.
 
-When an agent needs something (a decision, a password, a permission, a payment), the task shows **Needs input**, its project's number in the sidebar goes up, and the bell at the bottom of the sidebar counts it. Often it asks with a small form: answer there, or just reply.
+When an agent needs something (a decision, a password, a permission, a payment), the task shows **Needs you**, and it joins **For me**: its project's number in the sidebar goes up, and so does the bell at the bottom of the sidebar, which counts the same tasks in every organization. Often it asks with a small form: answer there, or just reply.
 
 ### Notifications
 

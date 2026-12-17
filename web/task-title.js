@@ -6,8 +6,8 @@
 // release per page) and needs no build step.
 (function (root) {
   const UNTITLED_TASK = 'Task';
-  /** A permanent co-ordinator whose prompt is its role text (wiki features/coordinator § Role prompt). */
-  const COORDINATOR_TITLE = 'Permanent co-ordinator';
+  /** A CEO (permanent co-ordinator) whose prompt is its role text (wiki features/coordinator § Role prompt). */
+  const COORDINATOR_TITLE = 'CEO';
   const MAX_TITLE = 80;
 
   /** The task whose agent this task's main agent continues (a fork), if any. */
@@ -19,7 +19,7 @@
 
   /**
    * The title of a task nobody named:
-   * - a co-ordinator whose prompt is its untouched role text (`rolePrompt`): "Permanent co-ordinator";
+   * - a co-ordinator whose prompt is its untouched role text (`rolePrompt`): "CEO";
    * - the first non-blank line of its prompt (else its command), whitespace
    *   collapsed, at most 80 characters cut at a word — what a person asked,
    *   a fork's (a Continue's) message too;

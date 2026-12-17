@@ -206,7 +206,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['task:conversation:share', 'Share conversations publicly', 'Create and revoke public conversation snapshots when organization and project policy allows.'],
       ['task:conversation:fork', 'Fork agent conversations', 'Create a new task from an existing agent conversation.'],
       ['task:conversation:message', 'Message agents', 'Message any task’s agents; a running agent reads it at once, an idle one wakes.'],
-      ['task:review:write', 'Write review information', 'Publish structured review summaries and evidence.'],
+      ['task:review:write', 'Attach artifacts', 'Attach a task’s artifacts for review: reports, images, videos and commands to run.'],
       ['review:approve', 'Approve Review gates and route reviews', 'Confirm a task at its Review gate and change who reviews or answers it — the decisions a human reviewer makes. Held by maintainers and above; not by the default developer profile.'],
       ['task:review:execute', 'Execute review actions', 'Run and stop workflow-declared review actions.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),

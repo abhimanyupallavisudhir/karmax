@@ -275,7 +275,7 @@ describe('an Authorizer whose decision task fails, and a browsing relay it decid
   });
 });
 
-describe('the project’s Authorizer deciding a permission or an app request', () => {
+describe('the project’s Approver deciding a permission or an app request', () => {
   it('a permission request: deciding, then approved for this task with its reason, which the asking agent is told', async () => {
     const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id);
     const janes = await running('jane', 'Release 2.0');
@@ -292,7 +292,7 @@ describe('the project’s Authorizer deciding a permission or an app request', (
     expect(resolved.status).toBe(200);
     expect(await read()).toMatchObject({ status: 'granted',
       avatarDecision: { state: 'approved', scope: 'for this task', reason: 'The release is the task it was given.', taskId: decider!.id } });
-    expect(told.at(-1)!.text).toMatch(/Approved by Authorizer .* in task #\d+ \("The release is the task it was given\."\): this task's do agent may now/);
+    expect(told.at(-1)!.text).toMatch(/Approved by the Approver in task #\d+ \("The release is the task it was given\."\): this task's do agent may now/);
   });
 
   it('an app connection request: deciding, then declined by the Authorizer on its card', async () => {

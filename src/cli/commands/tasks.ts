@@ -237,7 +237,7 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       const target = await resolveTask(api, ref, workspace);
       const text = words.join(' ').trim() || (process.stdin.isTTY ? '' : (await readStdin()).trim());
       if (!text) throw new CliError('usage: tavya task say [<task>] <message>', EXIT.usage);
-      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: 'followUp', text, ...(flags.role ? { role: flags.role } : {}) });
+      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: 'followUp', text, ...((flags.agent ?? flags.role) ? { role: flags.agent ?? flags.role } : {}) });
       out.result({ sent: true }, 'Sent.');
       return 0;
     }
@@ -451,10 +451,11 @@ export async function bookmark(api: Api, args: string[], out: Output, flags: Rec
   const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
   const target = await resolveTask(api, ref, workspace);
   const base = `/api/tasks/${encodeURIComponent(target.taskId)}/bookmarks`;
-  const role = typeof flags.role === 'string' && flags.role ? flags.role : 'do';
+  const named = flags.agent ?? flags.role; // `--agent`, or `--role` (its former name)
+  const role = typeof named === 'string' && named ? named : 'do';
   const at = (id: string) => `${base}/${encodeURIComponent(id)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`;
   const needId = (verb: string) => {
-    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--role <agent>]`, EXIT.usage);
+    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--agent <name>]`, EXIT.usage);
     return words[0];
   };
   const when = (ms: number) => ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '';
@@ -556,7 +557,7 @@ export async function fork(api: Api, taskId: string, out: Output, options: { rol
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }
 
-/** Continue (or fork) one of the task's agents on this machine: its native
+/** Continue one of the task's agents on this machine (or a copy of its session, `--copy`): its native
  * history goes where the provider's CLI finds sessions, then that CLI starts
  * in the workspace. The cloud conversation is never changed. */
 export async function resume(api: Api, target: { taskId: string }, cwd: string, out: Output, options: { role?: string; fork: boolean; print?: boolean }): Promise<number> {
@@ -585,7 +586,7 @@ export async function resume(api: Api, target: { taskId: string }, cwd: string, 
     env = { ...process.env, CODEX_HOME: home };
   }
   if (options.print) { out.result({ provider: session.provider, role, sessionId, command: [command, ...args], cwd: real }, `cd ${real} && ${[command, ...args].join(' ')}`); return 0; }
-  out.info(`${options.fork ? 'Forking' : 'Resuming'} the ${role} agent's ${session.provider} conversation in ${real}`);
+  out.info(`${options.fork ? 'Continuing a copy of' : 'Resuming'} the ${role} agent's ${session.provider} conversation in ${real}`);
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd: real, stdio: 'inherit', env });
     child.on('error', (error) => reject((error as NodeJS.ErrnoException).code === 'ENOENT'

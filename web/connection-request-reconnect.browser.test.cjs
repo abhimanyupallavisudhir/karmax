@@ -2,7 +2,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
-const actions = source.slice(source.indexOf('function connectionRows('), source.indexOf('async function wireInstallationComposioCard('));
+const actions = source.slice(source.indexOf('const CONNECTION_DECIDER_WHY'), source.indexOf('async function wireInstallationComposioCard('))
+  // Who decides an open request, at the foot of its card (CC-2), and its ⓘ.
+  + source.slice(source.indexOf('function waitingOnHtml('), source.indexOf('function authorizerRouteHtml('))
+  + source.slice(source.indexOf('function policyTip('), source.indexOf('\n', source.indexOf('function policyTip(')));
 const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -27,6 +30,8 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     const text = await page.locator('#app').innerText();
     assert.match(text, /sign in again/);
     assert.match(text, /Manage your basic mail settings/);
+    // Her own account: the card's foot says she decides (CC-2).
+    assert.match(text, /Decided by: you/);
     // A sign-in again is never answered with an existing account.
     assert.equal(await page.getByRole('button', { name: 'Allow', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Decline', exact: true }).count(), 1);

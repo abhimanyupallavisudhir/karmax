@@ -65,8 +65,9 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     assert.match(text, /Create a filter for mail from github\.com\?/);
     assert.deepEqual(await form.getByRole('button').allInnerTexts(), ['ⓘ', 'Decline', 'Cancel', 'Accept']);
     assert.equal(await form.locator('input[name="apiToken"]').getAttribute('type'), 'password');
-    // Someone else's account: read-only, whom it waits on.
-    assert.match(await page.locator('#other').innerText(), /Waiting on Bob/);
+    // Someone else's account: read-only, and its foot says who decides (CC-2).
+    assert.match(await page.locator('#other .request-decider').innerText(), /^Decided by: Bob/);
+    assert.doesNotMatch(await page.locator('#other').innerText(), /Waiting on/);
     assert.equal(await page.locator('#other input[name="label"]').isDisabled(), true);
     const url = page.locator('[data-elicitation="el_url"]');
     assert.match(await url.innerText(), /Opens\s+bank\.example/);
@@ -104,10 +105,10 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     assert.deepEqual((await page.evaluate(() => window.requests))[2], { url: '/api/tasks/task/elicitations/el_google', body: { action: 'accept', always: true } });
     assert.match((await page.evaluate(() => window.toasts)).at(-1), /Gmail won't ask again/);
     // Who decides, compactly: a chip, its reason on hover.
-    assert.equal(await page.locator('[data-elicitation="el_avatar"] .chip').innerText(), 'Authorizer deciding');
+    assert.equal(await page.locator('[data-elicitation="el_avatar"] .chip').innerText(), 'Approver deciding', 'an app account routes to its project’s Approver');
     assert.equal(await page.locator('[data-elicitation="el_secret"] .chip').innerText(), 'Needs you');
     assert.match(await page.locator('[data-elicitation="el_secret"] .chip').getAttribute('title'), /asks for a secret/);
-    assert.deepEqual(await page.locator('#history .approval-history-row .chip').allInnerTexts(), ['Accepted', 'Declined by the Authorizer', 'Approved automatically']);
+    assert.deepEqual(await page.locator('#history .approval-history-row .chip').allInnerTexts(), ['Accepted', 'Declined by the Approver', 'Approved automatically']);
     assert.deepEqual(errors, []);
     console.log('An app\'s question is a card: its form (secrets masked) or its page, Accept / Decline / Cancel, only for its owner');
   } finally { await browser.close(); }

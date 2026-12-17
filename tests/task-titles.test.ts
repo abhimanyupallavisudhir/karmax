@@ -40,7 +40,7 @@ describe('derivedTitle (one function for the console and the server)', () => {
   });
 
   it('the server wraps it: a co-ordinator by its role, a given title on one line', () => {
-    expect(derivedTaskTitle({ prompt: coordinatorRolePrompt('project'), coordinator: { hours: 4 } })).toBe('Permanent co-ordinator');
+    expect(derivedTaskTitle({ prompt: coordinatorRolePrompt('project'), coordinator: { hours: 4 } })).toBe('CEO');
     expect(derivedTaskTitle({ prompt: 'Own words', coordinator: { hours: 4 } })).toBe('Own words');
     expect(givenTaskTitle('  Ship\n the   thing ')).toBe('Ship the thing');
     expect(givenTaskTitle('   ')).toBeUndefined();

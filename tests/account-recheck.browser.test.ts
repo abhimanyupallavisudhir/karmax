@@ -80,7 +80,7 @@ describe('Check again beside a needs-account wait', () => {
       .toEqual([expect.stringMatching(/login/i), 'Check again']);
     // No retry action (held back, or a person who may not act): no button.
     expect(await buttons({ ...WAITING, actions: [] })).toEqual(['Manage accounts']);
-    expect(await buttons({ ...WAITING, waitingFor: { kind: 'account', provider: 'claude', reason: 'held' }, actions: [] })).toEqual(['Run now']);
+    expect(await buttons({ ...WAITING, waitingFor: { kind: 'account', provider: 'claude', reason: 'held' }, actions: [] })).toEqual(['Skip the queue']);
     await ui.close();
   });
 });

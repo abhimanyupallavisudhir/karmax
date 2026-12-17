@@ -26,7 +26,7 @@ it('limits a saved session to one task at a time from the vault manager', async 
     await signIn(context, g.url, 'ada@example.test', PASSWORD);
     await step('open Passwords & payments', () => page.goto(`${g.url}/${organization.slug}/settings#settings-payments`));
     await step('open the vault manager', async () => {
-      await page.locator('#vault-manage-open').getByText('2 items').waitFor();
+      await page.locator('#vault-manage-open .vault-manage-count', { hasText: /^2$/ }).waitFor();
       await page.locator('#vault-manage-open').click();
     });
     const row = page.locator(`[data-vi="${item.id}"]`);

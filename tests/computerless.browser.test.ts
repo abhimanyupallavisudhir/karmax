@@ -199,7 +199,7 @@ describe('a task without a computer, in the console', () => {
       await dialog.locator('textarea').press('ControlOrMeta+Enter');
       let ceo: Awaited<ReturnType<typeof allTasks>>[number] | undefined;
       await expect.poll(async () => {
-        ceo = (await allTasks()).find((task) => task.params?.coordinator && task.title === 'CEO (Organization Co-ordinator)');
+        ceo = (await allTasks()).find((task) => task.params?.coordinator && task.title === 'CEO');
         return ceo?.params?.draft;
       }, { timeout: 15_000 }).toBe(false);
       // It starts with its role as its prompt; the question is its first message, never part of it.

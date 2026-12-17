@@ -25,7 +25,7 @@ async function open(browser) {
     if (pathname === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, `
       S.organizationId = 'org_personal';
       S.projects = [{ id: 'project_1', name: 'App', organizationId: 'org_personal' }];
-      document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:820px"><button id="opener">Vault credentials</button>' + passwordsCard() + '</main>';
+      document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:820px"><button id="opener">Vault</button>' + passwordsCard() + '</main>';
       wireVaultCards('org_personal');
       // The page's own shortcuts ('n' opens a new task) stay quiet under the dialog,
       // and the keys the dialog handles (list cursor, Esc closes the page) never arrive.
@@ -61,7 +61,7 @@ const focused = (page) => page.evaluate(() => document.activeElement?.className 
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
   try {
     const { page, errors } = await open(browser);
-    const dialog = page.getByRole('dialog', { name: 'Vault credentials' });
+    const dialog = page.getByRole('dialog', { name: 'Vault' });
     const pick = (id) => dialog.locator(`[data-vault-item="${id}"] .vault-grant-pick`);
 
     // ── multi-select picker ──
@@ -148,7 +148,7 @@ const focused = (page) => page.evaluate(() => document.activeElement?.className 
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
 
-    // ── the Passwords card's vault manager ──
+    // ── the Vault card's vault manager ──
     const opener = page.locator('#vault-manage-open');
     await opener.click();
     await dialog.waitFor();

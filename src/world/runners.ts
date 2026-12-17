@@ -375,6 +375,7 @@ export class WorldLifecycleManager {
     if (this.objects instanceof DeferredDeleteObjectStore) await this.objects.purgeDue(now).catch(() => undefined);
     await this.step('provider usage', () => this.reconcileProviderUsage(now));
     await this.step('stuck wakes', () => this.relocateStuckWakes(now));
+    await this.step('cheaper computers', () => this.returnToCheaperComputers(now));
     await this.step('promoted artifacts', async () => {
       for (const artifact of (await this.store.expiredPromotedArtifacts(now))) {
         (await this.store.deletePromotedArtifact(artifact.id));
@@ -811,11 +812,53 @@ export class WorldLifecycleManager {
     return moved;
   }
 
+  /**
+   * A parked "Any" world whose task fell over to a dearer provider (the
+   * cheapest was full when it last got a machine) is hibernated once a
+   * computer at most half its price has room, so its next wake restores it
+   * there (checkpoint.ts cheaperElsewhere, restoreRouted). Without this a
+   * VM world parks and wakes where it is for the rest of its task: CEO #11
+   * of DharmaArtha ran on Google Cloud at 3.6× Agent37's price for days after
+   * Agent37 was full for an afternoon (2026-12-12).
+   *
+   * Only a world parked RETURN_AFTER_MS (a short pause's next turn is not
+   * made to wait for a restore), not one waiting to wake for room
+   * (relocateStuckWakes has it), and only a cheap move: what the new machine
+   * fetches or rebuilds is at most CHEAP_MOVE_BYTES. Its task is not woken:
+   * the move happens at its next wake, and its agent is told then.
+   */
+  async returnToCheaperComputers(now = Date.now()): Promise<number> {
+    let moved = 0;
+    for (const candidate of await this.store.listWorldInstances('parked')) {
+      if (Number(candidate.updatedAt) > now - RETURN_AFTER_MS) continue;
+      if (await this.store.kvGet(wakeFullKey(candidate.handle.id))) continue;
+      if (!this.checkpoints.cheaperElsewhere || (await this.movedBytes(candidate.handle)) === undefined) continue;
+      const cheaper = await this.checkpoints.cheaperElsewhere(candidate.handle as WorldHandle).catch(() => undefined);
+      if (!cheaper) continue;
+      const reason = 'cheaper-elsewhere';
+      const done = await this.hibernate(candidate, { reason, cheaper, onFailure: (error) =>
+        this.recordLifecycle(candidate.handle, 'world.hibernate_failed', { error: error instanceof Error ? error.message : String(error), reason }),
+      }).catch(() => false);
+      if (done) moved++;
+    }
+    return moved;
+  }
+
   /** The bytes a move of this parked world would fetch or rebuild, when that
    * is at most CHEAP_MOVE_BYTES and its task can run elsewhere now; else
-   * undefined. Unknown counts as costly: a park checkpoint that could not list
-   * its ignored files, or listed only some, never moves early. */
+   * undefined. */
   private async cheapMove(handle: WorldHandleRef): Promise<number | undefined> {
+    const bytes = await this.movedBytes(handle);
+    if (bytes === undefined) return undefined;
+    return await this.checkpoints.roomElsewhere?.(handle as WorldHandle) ? bytes : undefined;
+  }
+
+  /** The bytes a move of this parked world would fetch or rebuild (its
+   * Git-ignored files and project data), when that is at most
+   * CHEAP_MOVE_BYTES; else undefined. Unknown counts as costly: a park
+   * checkpoint that could not list its ignored files, or listed only some,
+   * never moves early. */
+  private async movedBytes(handle: WorldHandleRef): Promise<number | undefined> {
     const checkpoint = await this.store.latestWorldCheckpoint(handle.id);
     if (!checkpoint || checkpoint.generation !== (handle.generation ?? 1) || checkpoint.ignoredUnknown || checkpoint.ignored?.truncated) return undefined;
     let bytes = (checkpoint.ignored?.entries ?? []).reduce((sum, entry) => sum + entry.bytes, 0);
@@ -825,8 +868,7 @@ export class WorldLifecycleManager {
       if (!revision) return undefined;
       bytes += revision.bytes;
     }
-    if (bytes > CHEAP_MOVE_BYTES) return undefined;
-    return await this.checkpoints.roomElsewhere?.(handle as WorldHandle) ? bytes : undefined;
+    return bytes > CHEAP_MOVE_BYTES ? undefined : bytes;
   }
 
   /** Checkpoint a parked (or idle ready) world and delete it at its provider;
@@ -840,6 +882,8 @@ export class WorldLifecycleManager {
     released?: boolean; onFailure?: (error: unknown) => Promise<unknown>;
     /** Why, when not the sweep's own reasons (a spent compute credit). */
     reason?: string;
+    /** Where its task would run for less (returnToCheaperComputers), recorded with it. */
+    cheaper?: Record<string, unknown>;
   } = {}): Promise<boolean> {
     const { resize, move } = options;
     const expected = options.expect ?? 'parked';
@@ -915,7 +959,7 @@ export class WorldLifecycleManager {
         await clearSaveFailure(this.store, candidate.handle.id);
         await this.recordLifecycle(candidate.handle, 'world.hibernated', { checkpointId: checkpoint.id,
           ...(providerEvicted ? { providerEvicted: true } : {}), ...reason,
-          ...(resize ? { resize } : {}), ...(move ? { move } : {}) });
+          ...(resize ? { resize } : {}), ...(move ? { move } : {}), ...(options.cheaper ? { cheaper: options.cheaper } : {}) });
         // A move is told when it lands (or fails), by the restore.
         if (resize && !move) await this.checkpoints.addNotice?.(candidate.handle.id, resizeNotice(resize.to));
         return true;
@@ -1188,6 +1232,9 @@ export const COMPUTE_HIBERNATED_NOTICE = 'While this task waited, the organizati
 /** A stuck parked world whose move would fetch or rebuild at most this much
  * (its Git-ignored files and project data) moves at once (relocateStuckWakes). */
 export const CHEAP_MOVE_BYTES = 1024 ** 3;
+
+/** How long a world stays parked before it moves to a cheaper computer (returnToCheaperComputers). */
+export const RETURN_AFTER_MS = 30 * 60_000;
 
 export const STUCK_WAKE_NOTICE = 'This task\'s parked computer could not start again where its disk was (no room there), so it was restored from '
   + 'its last checkpoint on a new machine. You have the same files your repositories track, the same uncommitted changes and the same '
