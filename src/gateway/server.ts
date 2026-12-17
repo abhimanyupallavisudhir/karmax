@@ -8105,7 +8105,11 @@ export class Gateway {
           const sent = await api.signalFollowUp(token, signalMatch[1]!, { text: b.text, role: b.role, images: b.images, files: b.files }, receivedAt);
           return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
         }
+        // A landing step (publishing data, merging) is never stopped halfway: a cancel waits for it to end.
+        const landing = b.signal === 'cancel' && !!(await store.getTask(signalMatch[1]!))?.lastView?.state?.lifecycleTransitionBlocked;
         const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
+        if (landing) return this.json(res, 202, { ok: true, cancelPending: true,
+          note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
       }
       const stopAgentMatch = p.match(/^\/api\/tasks\/([^/]+)\/agents\/([^/]+)\/stop$/);

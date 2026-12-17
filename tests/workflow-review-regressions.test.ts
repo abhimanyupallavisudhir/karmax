@@ -1030,6 +1030,77 @@ describe('resource publication by sub-tasks', () => {
     expect(wf.activities.settleResourceReview.mock.calls.length).toBeGreaterThan(15);
   });
 
+  // pramana#276 (2026-12-16): each attempt ran 45 minutes before it timed out,
+  // and only the pauses between attempts counted toward the three hours: the
+  // task retried for days without asking anyone.
+  it('escalates three hours after the first failure, counting the attempts\' own time', async () => {
+    const attemptsUntilEscalated = async (absent: string[]) => {
+      wf.handlers.clear(); wf.absentPatches = new Set(absent);
+      reviewAndConfirm();
+      let now = Date.parse('2026-12-16T12:00:00Z');
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      wf.activities.settleResourceReview = vi.fn(async () => { now += 45 * 60_000; throw ipLimitFull(); });
+      let escalated: any;
+      wf.wait = () => {
+        const view = wf.handlers.get('view')!();
+        if (view.stage === 'escalated' && !escalated) { escalated = view; wf.handlers.get('cancel')!(); }
+      };
+      try { await softwareDevV1_27(child); } finally { clock.mockRestore(); }
+      expect(escalated.error).toMatch(/^Could not publish resources: Hetzner refused a new server/);
+      return wf.activities.settleResourceReview.mock.calls.length;
+    };
+    // Failures at 0:45, 1:30, 2:15, 3:00 and 3:45: three hours after the first.
+    expect(await attemptsUntilEscalated([])).toBe(5);
+    expect(await attemptsUntilEscalated(['resources-wait-for-world-wall-clock-v1'])).toBeGreaterThan(15);
+  });
+
+  // pramana#276 (2026-12-16): a person cancelled while the task published its
+  // data; the cancel was dropped (the API answered ok) and the task went on.
+  describe('a cancel while a landing step runs', () => {
+    /** Conditions are looked at while the workflow waits, as Temporal does: a publication yields once. */
+    const yieldingPublications = () => {
+      const publishing = wf.activities.publishView.getMockImplementation();
+      wf.activities.publishView.mockImplementation(async (...args: any[]) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return publishing?.(...args);
+      });
+    };
+
+    it('is kept, shown, and honoured when a failing step ends: no further attempt', async () => {
+      const views = reviewAndConfirm();
+      yieldingPublications();
+      let during: any;
+      wf.activities.settleResourceReview = vi.fn(async () => {
+        wf.handlers.get('cancel')!();
+        during = wf.handlers.get('view')!();
+        throw ipLimitFull();
+      });
+      const result = await softwareDevV1_27(child);
+      expect(during.state).toMatchObject({ lifecycleTransitionBlocked: true, cancelPending: true });
+      expect(wf.activities.settleResourceReview).toHaveBeenCalledTimes(1);
+      expect(result.stage).toBe('cancelled');
+      expect(views.at(-1).state).toMatchObject({ cancelled: true });
+      expect(views.at(-1).state.cancelPending).toBeUndefined();
+    });
+
+    it('lets a step that published the data finish the task: its cancel came too late', async () => {
+      const views = reviewAndConfirm();
+      yieldingPublications();
+      wf.activities.settleResourceReview = vi.fn(async () => { wf.handlers.get('cancel')!(); });
+      expect((await softwareDevV1_27(child)).stage).toBe('done');
+      expect(wf.activities.settleResourceReview).toHaveBeenCalledTimes(1);
+      expect(views.at(-1).state.cancelPending).toBeUndefined();
+    });
+
+    it('is dropped as before in histories recorded without it', async () => {
+      wf.absentPatches = new Set(['software-dev-cancel-after-landing-step-v1']);
+      reviewAndConfirm();
+      yieldingPublications();
+      wf.activities.settleResourceReview = vi.fn(async () => { wf.handlers.get('cancel')!(); });
+      expect((await softwareDevV1_27(child)).stage).toBe('done');
+    });
+  });
+
   // pramana#3 (2026-10-09): 7,854 pages both sides had added differently; the
   // escalation's only way forward was removing the task's copy.
   it('offers to keep this task\'s version of conflicting files, and publishes with it', async () => {

@@ -496,6 +496,14 @@ const OPEN_PR_WAITS_FOR_WORLD = 'software-dev-open-pr-waits-for-world-v1';
 /** Saving and publishing resources wait for a machine the provider cannot
  * start yet instead of escalating (pramana#79). */
 const RESOURCES_WAIT_FOR_WORLD = 'resources-wait-for-world-v1';
+/** That wait's three hours run from the first failure, the attempts' own time
+ * included: counting only the pauses between them, attempts of 45 minutes
+ * each kept a task retrying for days (pramana#276). */
+const WORLD_WAIT_WALL_CLOCK = 'resources-wait-for-world-wall-clock-v1';
+/** A cancel while a landing step runs (publishing data, merging) is kept and
+ * honoured once the step ends, unless it landed; it was dropped, though the
+ * API answered ok (pramana#276). */
+const CANCEL_AFTER_LANDING_STEP = 'software-dev-cancel-after-landing-step-v1';
 /** A stage whose provider limit is full waits for room for a day (failures.ts CAPACITY_WAIT_MS). */
 const STAGES_WAIT_FOR_CAPACITY = 'stages-wait-for-capacity-v1';
 /** …for a day of wall-clock time, and once it is spent asks at once instead of waiting out outage retries too. */
@@ -1417,6 +1425,10 @@ async function softwareDevImpl(
   // so it never offers the cancellation or reset that would strand the rest.
   let pointOfNoReturnPassed = carried?.pointOfNoReturnPassed ?? !!recovery?.pointOfNoReturnPassed;
   let lifecycleTransitionBlocked = false;
+  /** Cancel asked during a landing step, honoured when it ends (CANCEL_AFTER_LANDING_STEP). */
+  let cancelPending = false;
+  /** Whether the last landing step ended having landed what it was for (publishing data). */
+  let landingStepLanded = false;
   // Flips true when `target` becomes load-bearing — a PR opened against it, or the
   // merge enqueue keyed by it — closing the in-flight target-edit window (SPEC §5.5).
   let targetLocked = carried ? carried.targetLocked : restoresStagePrerequisites && !!recovery
@@ -1848,7 +1860,8 @@ async function softwareDevImpl(
     };
     const cancel: DeclaredAction = {
       name: 'cancel', kind: 'signal', label: 'Cancel',
-      enabled: !pointOfNoReturnPassed && !lifecycleTransitionBlocked,
+      // During a landing step it is kept until the step ends (CANCEL_AFTER_LANDING_STEP).
+      enabled: !pointOfNoReturnPassed && !cancelPending,
       danger: true,
     };
     // A report with nothing to propose (EXPLICIT_ASKS) has no PR to confirm.
@@ -2026,6 +2039,7 @@ async function softwareDevImpl(
         ...(humanPauseActive ? { humanPauseOrigin: recoveryStage } : {}),
         ...(permanentCoordinator ? { coordinatorFailures } : {}),
         ...(interlocksLandingTransitions && lifecycleTransitionBlocked ? { lifecycleTransitionBlocked: true } : {}),
+        ...(cancelPending ? { cancelPending: true } : {}),
       },
       ...(!repositoryless ? { branch: recordWorld?.branch, base, targetBranch: target } : {}),
       world,
@@ -2091,15 +2105,31 @@ async function softwareDevImpl(
 
   /** Publish an honest point-of-no-return interlock only around an activity that
    * may actually land a reviewed head. Queue/CI/policy waits remain movable. */
-  async function runLandingActivity<T>(operation: () => Promise<T>): Promise<T> {
+  async function runLandingActivity<T>(operation: () => Promise<T>, options: { landsOnSuccess?: boolean } = {}): Promise<T> {
     if (!interlocksLandingTransitions) return operation();
     lifecycleTransitionBlocked = true;
+    landingStepLanded = false;
     try {
       await publish();
-      return await operation();
+      const result = await operation();
+      landingStepLanded = !!options.landsOnSuccess;
+      return result;
     } finally {
       lifecycleTransitionBlocked = false;
     }
+  }
+
+  /** Cancel once no landing step runs (CANCEL_AFTER_LANDING_STEP), unless
+   * the step landed: published the task's data, or passed the point of no
+   * return (a merge, set from its result before the workflow waits again). */
+  function cancelAfterLandingStep(apply: () => void): void {
+    if (cancelPending || cancelled || !patched(CANCEL_AFTER_LANDING_STEP)) return;
+    cancelPending = true;
+    // Conditions are looked at once the workflow waits again: past the step's result.
+    void condition(() => !lifecycleTransitionBlocked || cancelled).then(() => {
+      cancelPending = false;
+      if (!cancelled && !pointOfNoReturnPassed && !landingStepLanded) apply();
+    }, () => undefined);
   }
 
   /** Snapshot proposed outputs while their world is still live: at the start
@@ -2198,7 +2228,7 @@ async function softwareDevImpl(
         const settling = patched(RESOURCE_SETTLE_AS_STAGING) ? resourceStaging : resourceActivities;
         await waitingForWorld(() => runLandingActivity(() => keepOwnRequested
           ? settling.settleResourceReview(taskId, { keepOwn: true })
-          : settling.settleResourceReview(taskId)));
+          : settling.settleResourceReview(taskId), { landsOnSuccess: true }));
         resourcesApplied = true;
         return 'applied';
       } catch (err) {
@@ -2861,14 +2891,18 @@ async function softwareDevImpl(
     const head = checkoutHeads[name];
     if (head) checkoutApprovals = { ...checkoutApprovals, [name]: head };
   });
+  function cancelNow(): void {
+    cancelled = true;
+    activeSetup?.cancel(); // abort provider allocation/provisioning during Setup
+    activeTurn?.cancel(); // abort an in-flight agent turn immediately (SPEC §5.6)
+    activeStaging?.cancel();
+    cancelChildren(); // and tear down any running sub-task agents
+  }
   setHandler(cancelSignal, () => {
-    if (!pointOfNoReturnPassed && !lifecycleTransitionBlocked) {
-      cancelled = true;
-      activeSetup?.cancel(); // abort provider allocation/provisioning during Setup
-      activeTurn?.cancel(); // abort an in-flight agent turn immediately (SPEC §5.6)
-      activeStaging?.cancel();
-      cancelChildren(); // and tear down any running sub-task agents
-    }
+    if (pointOfNoReturnPassed) return;
+    if (!lifecycleTransitionBlocked) cancelNow();
+    // A landing step must not stop halfway: the cancel waits for it to end.
+    else cancelAfterLandingStep(cancelNow);
   });
   setHandler(finishSignal, () => {
     if (!shipsBranches || cancelled || pointOfNoReturnPassed || lifecycleTransitionBlocked
@@ -2994,7 +3028,7 @@ async function softwareDevImpl(
       if (!pointOfNoReturnPassed && !lifecycleTransitionBlocked) {
         cancelled = true;
         activeTurn?.cancel();
-      }
+      } else if (!pointOfNoReturnPassed) cancelAfterLandingStep(() => { cancelled = true; activeTurn?.cancel(); });
     } else if (resp.action === 'comment') {
       // The answer to a question another agent of this task asked its parent
       // goes to that agent (PARTICIPANT_WAITS), and wakes nobody else.
@@ -3662,15 +3696,19 @@ async function softwareDevImpl(
   /** Run work that needs the task's world, waiting while its provider cannot
    * start it (an outage, a full account limit: pramana#79's Hetzner IP limit
    * escalated a publication at once). The wait shows why, and ends early on
-   * Retry; after {@link WORLD_WAIT_LIMIT_MS} the failure goes to the caller,
-   * which asks a person as before. */
+   * Retry; {@link WORLD_WAIT_LIMIT_MS} after the first failure it goes to
+   * the caller, which asks a person as before. */
   async function waitingForWorld<T>(work: () => Promise<T>): Promise<T> {
     if (!patched(RESOURCES_WAIT_FOR_WORLD)) return work();
     let waited = 0;
+    let failingSince: number | undefined;
     for (let round = 0; ; round++) {
       try { return await work(); }
       catch (err) {
-        if (cancelled || halted() || isCancellation(err) || !isInfraFailure(err) || waited >= WORLD_WAIT_LIMIT_MS) throw err;
+        if (cancelled || halted() || isCancellation(err) || !isInfraFailure(err)) throw err;
+        failingSince ??= Date.now();
+        // The waits alone, else (WORLD_WAIT_WALL_CLOCK) all the time since the first failure.
+        if (Math.max(waited, patched(WORLD_WAIT_WALL_CLOCK) ? Date.now() - failingSince : 0) >= WORLD_WAIT_LIMIT_MS) throw err;
         const wait = WORLD_WAIT_MS[Math.min(round, WORLD_WAIT_MS.length - 1)]!;
         waited += wait;
         const resume = { status, waitingFor };
