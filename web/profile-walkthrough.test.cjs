@@ -155,6 +155,7 @@ function beginNavigation(ctx) {
   // Execute the actual router entry, before route-specific rendering starts.
   const start = source.indexOf('async function applyRoute()');
   const end = source.indexOf('  const routePath', start);
+  ctx.adoptOriginParam ??= () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
   vm.runInContext(source.slice(start, end) + '\n}\napplyRoute();', ctx);
 }
 
