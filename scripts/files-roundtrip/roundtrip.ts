@@ -89,7 +89,9 @@ function check(condition: unknown, message: string): asserts condition { if (!co
 const agent = new https.Agent({ keepAlive: true, maxSockets: 16 });
 const jar = new Map<string, string>();
 interface Reply { status: number; headers: Record<string, string | string[] | undefined>; body: any; raw: Buffer }
-function request(method: string, url: string, opts: { json?: unknown; body?: Buffer | NodeJS.ReadableStream; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Reply> {
+function request(method: string, url: string, opts: { json?: unknown; body?: Buffer | NodeJS.ReadableStream; headers?: Record<string, string>; timeoutMs?: number;
+  /** Receives the body as it comes instead of keeping it (big files: hashed, never held). */
+  sink?: (chunk: Buffer) => void } = {}): Promise<Reply> {
   const target = new URL(url, base);
   const payload = opts.json === undefined ? undefined : Buffer.from(JSON.stringify(opts.json));
   return new Promise((resolve, reject) => {
@@ -104,8 +106,9 @@ function request(method: string, url: string, opts: { json?: unknown; body?: Buf
       timeout: opts.timeoutMs ?? 300_000,
     }, (response) => {
       const chunks: Buffer[] = [];
-      response.on('data', (chunk: Buffer) => chunks.push(chunk));
-      response.on('end', () => {
+      const sink = opts.sink && response.statusCode !== undefined && response.statusCode < 300 ? opts.sink : undefined;
+      response.on('data', (chunk: Buffer) => { if (sink) sink(chunk); else chunks.push(chunk); });
+      response.on('end', () => { try {
         for (const set of response.headers['set-cookie'] ?? []) {
           const pair = set.split(';')[0] ?? '';
           const at = pair.indexOf('=');
@@ -113,10 +116,10 @@ function request(method: string, url: string, opts: { json?: unknown; body?: Buf
         }
         const raw = Buffer.concat(chunks);
         let body: any = null;
-        const text = raw.toString('utf8');
+        const text = raw.subarray(0, 64 * 1024 * 1024).toString('utf8');
         try { body = text ? JSON.parse(text) : null; } catch { body = text.slice(0, 2000); }
         resolve({ status: response.statusCode ?? 0, headers: response.headers, body, raw });
-      });
+      } catch (error) { reject(error); } });
       response.on('error', reject);
     });
     req.on('timeout', () => req.destroy(new Error(`${method} ${target.pathname} timed out`)));
@@ -253,6 +256,7 @@ async function runResults(id: string): Promise<Array<{ title: string; phase: str
 
 // ---------------------------------------------------------------- Files helpers
 const DATA = `resources/${RESOURCE}`;
+const META = 'resources/rtmeta';
 const filesUrl = (suffix: string) => `/api/projects/${s.projectId}/files${suffix}`;
 async function changes(list: unknown[]): Promise<any> { return call('POST', filesUrl('/changes'), { changes: list }); }
 async function rawRead(rel: string, range?: string, version?: string): Promise<Reply> {
@@ -260,9 +264,11 @@ async function rawRead(rel: string, range?: string, version?: string): Promise<R
   return request('GET', filesUrl(`${version ? '/versions/raw' : '/raw'}${query}`), { headers: range ? { range } : {} });
 }
 async function rawSha(rel: string, version?: string): Promise<string> {
-  const reply = await rawRead(rel, undefined, version);
+  const hash = createHash('sha256');
+  const query = `?path=${encodeURIComponent(`${DATA}/${rel}`)}${version ? `&id=${encodeURIComponent(version)}` : ''}`;
+  const reply = await request('GET', filesUrl(`${version ? '/versions/raw' : '/raw'}${query}`), { sink: (chunk) => hash.update(chunk), timeoutMs: 1_800_000 });
   if (reply.status !== 200) throw new StepFailed(`read ${rel}${version ? ` (version ${version})` : ''} → ${reply.status} ${JSON.stringify(reply.body).slice(0, 300)}`);
-  return sha256(reply.raw);
+  return hash.digest('hex');
 }
 /** A one-request upload of `size` keystream bytes (≤ 512 MB). */
 async function oneRequestUpload(seed: string, size: number): Promise<string> {
@@ -362,6 +368,11 @@ async function main() {
     const resource = await call('POST', `/api/projects/${s.projectId}/resources`, { name: RESOURCE, driver: 'volume@1', access: 'write',
       isolation: 'fork', publish: 'review', target: { kind: 'path', path: DATA } });
     s.resourceId = resource.id;
+    // The verifier's expectations travel in a small data of their own, so writing them never
+    // touches the data under test (on master a write to data over 2 GiB is refused).
+    const meta = await call('POST', `/api/projects/${s.projectId}/resources`, { name: 'rtmeta', driver: 'volume@1', access: 'write',
+      isolation: 'fork', publish: 'review', target: { kind: 'path', path: META } });
+    s.metaId = meta.id;
     const used = await usage();
     numbers.quotaUsedAtStart = used;
     return `organization ${s.orgId}, project ${s.projectId}, data ${s.resourceId}`;
@@ -404,7 +415,7 @@ async function main() {
     }
     return `${map.size} files, ${(totalBytes(map) / 1e6).toFixed(0)} MB raw`;
   }, { needs: [saved] });
-  numbers.usageAfterWorldSave = manifestA ? await usage().catch(() => undefined) : undefined;
+  numbers.usageAfterWorldSave = manifestA && mode === 'branch' ? await usage().catch(() => undefined) : undefined;
 
   // ---------------------------------------------------------------- M: what master can do too (baseline)
   const exp = s.expected as Map<string, { sha: string; size: number }> | undefined;
@@ -432,9 +443,21 @@ async function main() {
     return JSON.stringify(numbers.midUpload);
   }, { needs: [manifestA] });
 
-  const usageBefore = await usage().catch(() => undefined);
+  const usageBefore = mode === 'branch' ? await usage().catch(() => undefined) : undefined;
   const bigSeed = 'big-upload';
-  const big = await step(`M3 resumable (tus) upload of ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB into data, then write it`, async () => {
+  if (mode === 'master') {
+    // Master has no resumable uploads: the console sends one request, refused past 512 MB.
+    await step(`M3 upload of ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB into data (master: one request, its only way)`, async () => {
+      const started = Date.now();
+      try { await oneRequestUpload(bigSeed, UPLOAD_BIG_BYTES); }
+      catch (error) {
+        numbers.bigUploadOnMaster = { refusedAfterMs: Date.now() - started, answer: error instanceof Error ? error.message : String(error) };
+        throw error;
+      }
+      throw new StepFailed('master accepted it (unexpected)');
+    });
+  }
+  const big = mode === 'master' ? undefined : await step(`M3 resumable (tus) upload of ${(UPLOAD_BIG_BYTES / 1024 ** 3).toFixed(2)} GiB into data, then write it`, async () => {
     const before = s3 ? await repository() : undefined;
     const started = Date.now();
     const { upload, parts } = await tusUpload('media/big-upload.bin', bigSeed, UPLOAD_BIG_BYTES);
@@ -447,12 +470,6 @@ async function main() {
     exp!.set('media/big-upload.bin', { sha: s.bigDigest, size: UPLOAD_BIG_BYTES });
     return `${JSON.stringify(numbers.bigUpload)}; revisions ${JSON.stringify(result.revisions ?? {})}`;
   }, { needs: [manifestA] });
-  if (mode === 'master') {
-    // Master has no tus: record exactly what it answers for a file this big (the old refusal).
-    const refusal = await request('POST', filesUrl('/uploads'), { headers: { 'tus-resumable': '1.0.0', 'upload-length': String(UPLOAD_BIG_BYTES),
-      'upload-metadata': `path ${Buffer.from(`${DATA}/media/big-upload.bin`).toString('base64')}` }, body: Buffer.alloc(0) });
-    numbers.bigUploadOnMaster = { status: refusal.status, body: typeof refusal.body === 'string' ? refusal.body.slice(0, 300) : refusal.body };
-  }
   const bigRead = await step('M4 the big file reads back whole through Files (sha256)', async () => {
     check(await rawSha('media/big-upload.bin') === s.bigDigest, 'sha256 differs');
     return 'identical';
@@ -468,7 +485,7 @@ async function main() {
     numbers.rangeReadMs = ms;
     return `206, 1 MiB at offset ${offset} identical in ${ms} ms (content-range ${reply.headers['content-range']})`;
   }, { needs: [big] });
-  const usageAfter = await usage().catch(() => undefined);
+  const usageAfter = mode === 'branch' ? await usage().catch(() => undefined) : undefined;
   await step('M6 the usage meter moved by the upload', async () => {
     check(usageBefore && usageAfter, 'no reading');
     const moved = usageAfter!.usedBytes - usageBefore!.usedBytes;
@@ -497,6 +514,7 @@ async function main() {
       list.push({ op: 'write', path: `${DATA}/${rel}`, text });
       s.originals ??= {};
       s.originals[rel] = exp!.get(rel)!.sha;
+      (s.editTexts ??= {})[rel] = text;
       exp!.set(rel, { sha: sha256(Buffer.from(text)), size: Buffer.byteLength(text) });
       edited.push(rel);
     }
@@ -519,18 +537,27 @@ async function main() {
     check(gone.status === 404, `a deleted file still reads (${gone.status})`);
     return `${edited.length} edits + ${deletedFiles.length} files deleted in one batch, ${numbers.editBatch && (numbers.editBatch as any).ms} ms; revisions ${JSON.stringify(result.revisions ?? {})}`;
   }, { needs: [native] });
-  const versions = await step('B2 Versions: list, read and restore an earlier version', async () => {
+  const versions = await step('B2 Versions: a file edited twice lists both; the earlier read back and restored', async () => {
     const rel = s.edited[1] as string;
+    const first = s.editTexts[rel] as string;
+    const second = `{"edited":"B2","tag":"${tag}"}\n`;
+    await changes([{ op: 'write', path: `${DATA}/${rel}`, text: second }]);
     const list = await call('GET', filesUrl(`/versions?path=${encodeURIComponent(`${DATA}/${rel}`)}`));
     const all = list.versions ?? [];
-    check(all.length >= 2, `${all.length} versions listed`);
+    // A world's publication of more than FILE_ACTIVITY_ROWS_MAX (20,000) changes is logged folded into
+    // folders, so a file it added has its own history from its next change (a stated trade-off of the
+    // activity log): its world-saved original is listed only when the publication was not folded.
+    const original = await Promise.all(all.map(async (version: any) => (await rawSha(rel, version.id).catch(() => '')) === s.originals[rel]));
+    numbers.versionsOfAFileFromTheWorldSave = { listed: all.length, worldOriginalListed: original.some(Boolean),
+      publicationChanges: (numbers.worldSaveSummary as any)?.added, foldedAbove: 20_000 };
+    check(all.length >= 2, `${all.length} versions listed after two edits`);
     const older = all.find((version: any) => !version.current);
     check(older, 'no earlier version');
-    check(await rawSha(rel, older.id) === s.originals[rel], 'the earlier version\'s bytes differ from the world\'s original');
+    check(await rawSha(rel, older.id) === sha256(Buffer.from(first)), 'the earlier version\'s bytes differ from the first edit');
     const restored = await call('POST', filesUrl('/versions/restore'), { path: `${DATA}/${rel}`, id: older.id });
-    check(await rawSha(rel) === s.originals[rel], 'after restore the file is not the earlier version');
-    exp!.set(rel, (s.manifestA as Map<string, { sha: string; size: number }>).get(rel)!);
-    return `${all.length} versions; the earlier one read back and restored as revision ${restored.version}`;
+    check(await rawSha(rel) === sha256(Buffer.from(first)), 'after restore the file is not the earlier version');
+    exp!.set(rel, { sha: sha256(Buffer.from(first)), size: Buffer.byteLength(first) });
+    return `${all.length} versions (the world's original ${original.some(Boolean) ? 'listed' : 'not listed: its publication was folded'}); the earlier edit read back and restored as revision ${restored.version}`;
   }, { needs: [edits] });
   const trash = await step('B3 Trash: restore a deleted file and a deleted folder', async () => {
     const list = await call('GET', filesUrl('/trash?limit=100'));
@@ -623,17 +650,17 @@ async function main() {
 
   // ---------------------------------------------------------------- E: a NEW task restores the data and checks every byte
   const verified = await step('E1 a NEW task restores the data; sha256 of every file, the count, deleted files gone', async () => {
-    const usageNow = await usage();
-    numbers.usageBeforeVerify = usageNow;
+    if (mode === 'branch') numbers.usageBeforeVerify = await usage();
     const deletedText = deletedFiles.join('\n') + '\n';
-    await changes([{ op: 'write', path: `${DATA}/.roundtrip/expected.tsv`, text: manifestText(exp!) }, { op: 'write', path: `${DATA}/.roundtrip/deleted.txt`, text: deletedText }]);
+    await changes([{ op: 'write', path: `${META}/expected.tsv`, text: manifestText(exp!) }, { op: 'write', path: `${META}/deleted.txt`, text: deletedText }]);
     const { id } = await mockTask('Round trip E: restore and verify', [`@write rt-verify.py :: ${VERIFY}`,
-      `@run python3 rt-verify.py ${DATA} ${DATA}/.roundtrip/expected.tsv ${DATA}/.roundtrip/deleted.txt`]);
+      `@run python3 rt-verify.py ${DATA} ${META}/expected.tsv ${META}/deleted.txt`]);
     s.taskE = id;
     const all = await events(id);
-    const restored = all.find((event) => event.type === 'world.resource-restored');
+    const ofData = (event: any) => (event.payload ?? event.data)?.attachmentId === s.resourceId;
+    const restored = all.find((event) => event.type === 'world.resource-restored' && ofData(event));
     const setupEnded = all.find((event) => event.type === 'setup.ended');
-    const restoring = all.find((event) => event.type === 'world.resource-restoring');
+    const restoring = all.find((event) => event.type === 'world.resource-restoring' && ofData(event));
     numbers.restore = { durationMs: (restored?.payload ?? restored?.data)?.durationMs, setup: (setupEnded?.payload ?? setupEnded?.data)?.phases,
       files: (restoring?.payload ?? restoring?.data)?.files, bytes: (restoring?.payload ?? restoring?.data)?.bytes };
     const runs = await runResults(id);
