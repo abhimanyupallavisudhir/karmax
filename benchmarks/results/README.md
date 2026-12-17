@@ -326,3 +326,24 @@ repository on local disk (8 vCPU / 8 GB E2B). Run with `KARMAX_IMPORT_BENCH_OUT=
 - **One 5 GiB file** ([files-imports-big-file-2026-12-14.json](files-imports-big-file-2026-12-14.json)): 59.5 s (86 MiB/s),
   10 Range requests of 512 MiB streamed into a resumable upload; **the process's memory peaked 306 MiB above its start**
   (96 MiB: 313 MiB, 700 MiB: 327 MiB — flat in the file's size). Read back whole, SHA-256 equal.
+
+## WebDAV over Files (webdav-*)
+
+`scripts/bench-webdav.ts` (task #1458, Files F1): the gateway in its own process (`scripts/bench-files-resumable-server.ts`)
+over the pramana-shaped corpus (`bench-files-drive-writer.ts --build-only --bytes 0.001`: 1.6M files, the 100k-file
+folder, the 5 GiB file at full size), each WebDAV operation beside the same one through Files' own API; 8 vCPU / 8 GB E2B.
+[webdav-2026-12-17.json](webdav-2026-12-17.json):
+
+- **PROPFIND depth 1 of the 100,000-file folder**: first byte **0.10–0.12 s** warm (5.3 s cold: a new server loads the
+  1.7M-blob index), all 78 MB of XML in **1.6–1.9 s**, server memory +30–180 MB; Files' JSON listing of the same folder
+  0.25–0.30 s (7.6 MB). The first version read it in 20 pages of 5,000 and took ~4 s (Files lists the folder for each);
+  now the first page, then the rest in one read.
+- **1 MiB at the end of the 5 GiB file**: 0.11–0.15 s warm (0.30–0.43 s the first) against 0.10–0.14 s through files/raw.
+- **PUT 2 GiB** (one request): 28.0 s (73 MiB/s), server memory **+252 MB**, no temporary disk; Files' resumable upload of
+  the same bytes 26.1 s (78.5 MiB/s). [4 GiB on a fresh repository](webdav-put4g-2026-12-17.json): 50.3 s (81 MiB/s),
+  **+303 MB** — flat in the file's size. (A first version piped the PUT through `fetch` and grew 2.4 GB: no backpressure.)
+- **PUT 10 KB**: median **243 ms** (p90 246) against 217 ms for Files' upload + change: WebDAV's own checks (the file,
+  its folder) add ~26 ms.
+
+Interoperability: [webdav-interop-2026-12-14.json](webdav-interop-2026-12-14.json) (litmus 0.13 all groups in data and
+Git; rclone v1.69.1 copy, sync, check, lsjson, mount). Wiki `features/project-files` § WebDAV.

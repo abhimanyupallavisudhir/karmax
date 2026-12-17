@@ -50,6 +50,7 @@ import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
 import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
@@ -15925,10 +15926,23 @@ export class Gateway {
       },
       call: async (token, method, target, init = {}) => {
         if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
-        const streamed = !!init.body && typeof init.body !== 'string';
-        return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', ...(init.signal ? { signal: init.signal } : {}),
-          headers: { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret },
-          ...(init.body !== undefined ? { body: init.body as RequestInit["body"] } : {}), ...(streamed ? { duplex: 'half' } : {}) } as RequestInit);
+        const headers = { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret };
+        if (init.body === undefined || typeof init.body === 'string')
+          return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', headers, ...(init.signal ? { signal: init.signal } : {}),
+            ...(init.body !== undefined ? { body: init.body } : {}) });
+        // A body streamed from the client (a PUT): piped, so it is read only as fast as Files takes it (fetch's web stream would buffer it).
+        const body = init.body;
+        return new Promise<Response>((resolve, reject) => {
+          const out = http.request(new URL(target, this.loopbackUrl), { method, headers, ...(init.signal ? { signal: init.signal } : {}) }, (answer) => {
+            const chunks: Buffer[] = [];
+            answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+            answer.on('end', () => resolve(new Response(answer.statusCode === 204 ? null : Buffer.concat(chunks), { status: answer.statusCode ?? 502,
+              headers: Object.entries(answer.headers).flatMap(([name, value]) => value === undefined ? [] : (Array.isArray(value) ? value : [value]).map((one) => [name, one] as [string, string])) })));
+            answer.on('error', reject);
+          });
+          out.on('error', reject);
+          pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
+        });
       } });
   }
 

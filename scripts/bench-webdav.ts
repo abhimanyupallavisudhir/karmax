@@ -21,7 +21,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { projectFolder } from '../src/domain/dav.js';
 
-const { values } = parseArgs({ options: { dir: { type: 'string' }, only: { type: 'string' }, out: { type: 'string' } } });
+const { values } = parseArgs({ options: { dir: { type: 'string' }, only: { type: 'string' }, out: { type: 'string' },
+  // The big PUT's size, and whether to time Files' resumable upload beside it.
+  'put-gib': { type: 'string', default: '2' }, 'webdav-only': { type: 'boolean', default: false } } });
 if (!values.dir) throw new Error('usage: bench-webdav.ts --dir DIR [--only …] [--out FILE]');
 const dir = path.resolve(values.dir);
 const tmp = path.join(dir, 'server-tmp');
@@ -141,8 +143,10 @@ try {
     results.range5g = { file, bytes: size, rangeBytes: MiB, webdavMs: out.webdav, filesMs: out.files, note: 'the first pair after a new server loads the index; then warm' };
     log(`range5g: ${JSON.stringify(results.range5g)}`);
   }
+  // WebDAV makes no folders on a PUT's way (RFC 4918: 409): the folders the PUTs go into first.
+  for (const folder of ['big', 'small']) await call(server, 'MKCOL', `${server.dav}/${encoded(`${server.files}/${folder}`)}`, {});
   if (wanted('put2g')) {
-    const size = 2 * GiB;
+    const size = Number(values['put-gib']) * GiB;
     const dav = await watched(server, async () => {
       const where = `${server.files}/big/webdav-2g-${Date.now()}.bin`;
       const answer = await call(server, 'PUT', `${server.dav}/${encoded(where)}`, { 'content-length': String(size), 'content-type': 'application/octet-stream' },
@@ -151,7 +155,7 @@ try {
       return answer;
     });
     const tus = { 'tus-resumable': '1.0.0' };
-    const files = await watched(server, async () => {
+    const files = values['webdav-only'] ? undefined : await watched(server, async () => {
       const where = `${server.files}/big/files-2g-${Date.now()}.bin`;
       const made = await call(server, 'POST', `/api/projects/${server.projectId}/files/uploads`, { ...tus, 'upload-length': String(size),
         'upload-metadata': `path ${Buffer.from(where).toString('base64')}` });
@@ -174,8 +178,8 @@ try {
     });
     const shape = (run: { ms: number; baseRss: number; peakRss: number; peakTmp: number }) => ({ totalS: round(run.ms / 1000, 2), throughputMiBs: round(size / MiB / (run.ms / 1000)),
       serverRssBaseMB: round(run.baseRss / 1e6), serverRssPeakMB: round(run.peakRss / 1e6), serverRssGrowthMB: round((run.peakRss - run.baseRss) / 1e6), tempPeakBytes: run.peakTmp });
-    results.put2g = { bytes: size, webdav: shape(dav), filesResumable: shape(files) };
-    log(`put2g: ${JSON.stringify(results.put2g)}`);
+    results[size === 2 * GiB ? 'put2g' : `put${values['put-gib']}g`] = { bytes: size, webdav: shape(dav), ...(files ? { filesResumable: shape(files) } : {}) };
+    log(`put: ${JSON.stringify(results[size === 2 * GiB ? 'put2g' : `put${values['put-gib']}g`])}`);
   }
   if (wanted('put10k')) {
     const dav: number[] = [], files: number[] = [];

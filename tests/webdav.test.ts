@@ -97,6 +97,13 @@ describe.each(databases)('WebDAV over Files ($name)', ({ url }) => {
     expect(f.dav.hrefs(readme.text)).toEqual([`${f.root}/site/README.md`]);
     expect(readme.text).toContain(`<D:getetag>${(await f.get('site/README.md', f.maintainer, true)).headers.get('etag')!.replace(/"/g, '&quot;')}</D:getetag>`);
     expect(readme.text).toMatch(/<D:getlastmodified>/);
+    // A folder bigger than the first page: all of it, in order, once.
+    (f.gateway as any).webdav().listingPage = 1;
+    expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/data/raw/pages/`, '1')).text))
+      .toEqual([`${f.root}/site/data/raw/pages/`, `${f.root}/site/data/raw/pages/a.txt`, `${f.root}/site/data/raw/pages/b.csv`]);
+    expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/src/`, '1')).text).length)
+      .toBe(1 + (await (await f.get('site/src', f.maintainer)).json()).entries.length);
+    (f.gateway as any).webdav().listingPage = 5_000;
     // Names with spaces and a hash survive.
     expect(f.dav.hrefs((await f.dav.propfind(f.maintainer, `${f.root}/site/src/`, '1')).text)).toContain(`${f.root}/site/src/weird name #1.txt`);
     // Depth infinity is refused, saying why.

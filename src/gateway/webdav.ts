@@ -40,8 +40,9 @@ export interface WebDavDeps {
   db: SqlDatabase;
   /** Who a token acts as (the principal its locks are bound to), or undefined when it is no credential here. */
   authenticate(token: string, req: http.IncomingMessage): Promise<{ principal: string } | undefined>;
-  /** A request of the gateway's own API as the token's holder (the front door: every check a request of theirs gets). */
-  call(token: string, method: string, target: string, init?: { headers?: Record<string, string>; body?: unknown; signal?: AbortSignal }): Promise<Response>;
+  /** A request of the gateway's own API as the token's holder (the front door: every check a request of theirs gets).
+   * A stream body (a PUT's own request) is piped with backpressure: the client is read only as fast as Files takes it. */
+  call(token: string, method: string, target: string, init?: { headers?: Record<string, string>; body?: string | NodeJS.ReadableStream; signal?: AbortSignal }): Promise<Response>;
   clientAddress(req: http.IncomingMessage): string;
   now?: () => number;
 }
@@ -86,6 +87,8 @@ interface Caller { token: string; principal: string; key: string }
 export class WebDav {
   private readonly failures = new Map<string, { count: number; until: number }>();
   private readonly lists = new Map<string, { at: number; value: Promise<unknown> }>();
+  /** A listing's first page (tests make it small). */
+  listingPage = LISTING_PAGE;
   constructor(private readonly deps: WebDavDeps) {}
 
   private now(): number { return (this.deps.now ?? Date.now)(); }
@@ -268,7 +271,8 @@ export class WebDav {
 
   /** What Files says is at a path (a folder with at most `limit` entries after `after`), or undefined when nothing is. */
   private async stat(caller: Caller, place: Extract<Place, { kind: 'files' }>, options: { limit?: number; after?: string } = {}): Promise<Node | undefined> {
-    const query = new URLSearchParams({ path: place.path, versions: '1', limit: String(options.limit ?? 1) });
+    // No limit with `after`: everything after it, in one answer.
+    const query = new URLSearchParams({ path: place.path, versions: '1', ...(options.limit !== undefined || options.after === undefined ? { limit: String(options.limit ?? 1) } : {}) });
     if (options.after !== undefined) query.set('after', options.after);
     const answer = await this.json<Node & { error?: string }>(caller, `${this.filesRoute(place)}?${query}`);
     if (answer.status === 200) return answer.body;
@@ -418,21 +422,23 @@ export class WebDav {
       const [props, locksBelow] = await Promise.all([childProperties(this.deps.db, place.projectId, place.path),
         locksWithin(this.deps.db, place.projectId, place.path, now)]);
       const inherited = ownLocks.filter((lock) => lock.depth === 'infinity');
-      // A big folder streams: each page of Files' listing is written before the next is read.
-      let after: string | undefined;
-      for (;;) {
-        const page = await this.stat(caller, place, { limit: LISTING_PAGE, ...(after !== undefined ? { after } : {}) });
-        if (!page) break;
+      const lockedBelow = new Map<string, DavLock[]>();
+      for (const lock of locksBelow) (lockedBelow.get(lock.path) ?? lockedBelow.set(lock.path, []).get(lock.path)!).push(lock);
+      // A big folder streams: its first page is read and written at once, then the rest in one more read of Files
+      // (each read lists the folder: pages of a 100k-file folder would list it 20 times), written as it is turned into XML.
+      const first = await this.stat(caller, place, { limit: this.listingPage });
+      const rest = first?.next !== undefined ? await this.stat(caller, place, { after: first.next }) : undefined;
+      const entries = [...first?.entries ?? [], ...rest?.entries ?? []];
+      for (let at = 0; at < entries.length; at += 1_000) {
         let chunk = '';
-        for (const entry of page.entries ?? []) {
+        for (const entry of entries.slice(at, at + 1_000)) {
           const childPath = place.path ? `${place.path}/${entry.name}` : entry.name;
-          const locks = [...inherited, ...locksBelow.filter((lock) => lock.path === childPath)];
+          const locks = [...inherited, ...lockedBelow.get(childPath) ?? []];
           chunk += this.entryXml(request, davHref([...segments, entry.name], entry.kind === 'directory'), this.itemOf(entry.name, entry as Node),
             props.get(childPath) ?? [], locks, quota, hrefOf);
         }
-        if (chunk && !res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve));
-        if (!page.next) break;
-        after = page.next;
+        if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve));
+        if (res.destroyed) return;
       }
     }
     res.end(MULTISTATUS_CLOSE);
@@ -584,7 +590,7 @@ export class WebDav {
     if (size !== undefined && size >= RESUMABLE_FROM) upload = await this.resumable(caller, place, req, size);
     if (!upload) {
       const answer = await this.deps.call(caller.token, 'POST', this.filesRoute(place, '/uploads'),
-        { headers: { 'content-type': 'application/octet-stream' }, body: Readable.toWeb(req) });
+        { headers: { 'content-type': 'application/octet-stream' }, body: req });
       const body = await answer.json().catch(() => ({})) as { upload?: string; error?: string };
       if (answer.status !== 200 && answer.status !== 201 || !body.upload) return this.refused(caller, place, answer.status, body.error);
       upload = body.upload;
@@ -609,7 +615,7 @@ export class WebDav {
     const abort = new AbortController();
     req.on('close', () => { if (!req.complete) abort.abort(); });
     const sent = await this.deps.call(caller.token, 'PATCH', location, { headers: { 'tus-resumable': '1.0.0', 'content-type': 'application/offset+octet-stream',
-      'upload-offset': '0', 'content-length': String(size) }, body: Readable.toWeb(req), signal: abort.signal }).catch(() => undefined);
+      'upload-offset': '0', 'content-length': String(size) }, body: req, signal: abort.signal }).catch(() => undefined);
     const offset = Number(sent?.headers.get('upload-offset') ?? -1);
     if (!sent || sent.status !== 204 || offset !== size) {
       const error = sent ? (await sent.json().catch(() => ({})) as { error?: string }).error : undefined;
