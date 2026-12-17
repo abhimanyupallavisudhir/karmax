@@ -7520,7 +7520,9 @@ export class Gateway {
           };
           const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
+            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok,
+            // A Files-only token changes files, never the project's secrets (src/platform/files-only.ts), though it may change data.
+            maySecret: async () => !session.appGrant?.ceiling?.files };
           // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
           const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);

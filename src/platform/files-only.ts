@@ -17,7 +17,15 @@ import type { Capability } from './capabilities.js';
  *   another token.
  */
 
-/** What a Files-only token may hold at most. */
+/**
+ * What a Files-only token may hold at most. `project:settings:write` is what
+ * changing a project's data takes (its top level, data folders, resumable
+ * uploads into them: files/changes, files/uploads), so Files can't do without
+ * it; what else it opens outside Files, the route fence above shuts, and the
+ * one thing beyond files a Files route does with it — keeping an upload as a
+ * project secret (files/changes `keep: secret`) — is refused to these tokens
+ * (ApplyOptions.maySecret), as it is to share-holders.
+ */
 export const FILES_CAPABILITIES: Capability[] = [
   'organization:read', 'project:read', 'repository:read', 'project:settings:read', 'project:settings:write', 'merge-into:*',
 ];

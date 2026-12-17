@@ -72,6 +72,9 @@ export class StorageQuotaError extends FileAccessError {
 export interface StoredUpload { attachmentId: string; content: string[]; size: number }
 
 /** Why a repository refuses what a resumable upload brings (the console shows it on hover). */
+/** A Files-only token's keep: secret (src/platform/files-only.ts): it changes files, never the project's secrets. */
+export const SECRETS_NOT_FROM_FILES_ONLY = 'A Files-only token (an app password, a desktop app’s) changes files, not secrets: keep this as a secret from the console instead.';
+
 export const LARGE_FILES_IN_DATA = 'Large files belong in data: keep this file as data (a repository takes files of up to 512 MB in one request).';
 
 export interface ApplyOptions {
@@ -81,6 +84,8 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
+  /** May the caller keep secrets (keep: secret), beyond `mayKeep`? A Files-only token may not (src/platform/files-only.ts). */
+  maySecret?: () => Promise<boolean>;
   /** How the change came (the file activity log's `via`): an offline edit, a sync client (the desktop apps, WebDAV), or Files (default). */
   via?: FileChangeVia;
 }
@@ -629,6 +634,7 @@ export class ProjectFileChanges {
       if (!this.deps.keeping) throw new FileAccessError('Data and secrets can’t be changed on this server.');
       if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data and secrets needs project settings access (project:settings:write).');
     }
+    if (secrets.length && options.maySecret && !(await options.maySecret())) throw new FileAccessError(SECRETS_NOT_FROM_FILES_ONLY);
     const result: FileChangeResult = { commits: [] };
     // Secrets first: nothing that holds them ever reaches Git.
     for (const secret of secrets)

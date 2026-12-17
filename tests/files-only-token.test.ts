@@ -1,7 +1,13 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { grantCapabilities, scopeCeiling, ceilingScope } from '../src/auth/app-grants.js';
 import { FILES_CAPABILITIES, filesOnlyRoute } from '../src/platform/files-only.js';
 import { peopleFilesFixture } from './helpers/people-files-fixture.js';
+import { sh } from './helpers/project-files-fixture.js';
 
 /**
  * Files-only tokens (src/platform/files-only.ts; wiki features/project-files
@@ -101,4 +107,55 @@ describe('a Files-only personal token, end to end', () => {
       ['GET', `/api/organizations/${f.organization.id}/members`]] as Array<[string, string, unknown?]>)
       expect([method, route, (await f.call(token, method, route, body)).status]).toEqual([method, route, 401]);
   });
+
+  it('can\'t keep or replace a secret (keep: secret), and still writes Git and data', { timeout: 60_000 }, async () => {
+    const f = await peopleFilesFixture(cleanups);
+    // Grace's Files-only token (an app password) writes the project's top level (data) as usual.
+    const made = await f.call('grace', 'POST', '/api/user/tokens', { name: 'Grace’s Mac', expiresInDays: 30, files: true });
+    const token = { bearer: made.body.token as string };
+    expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'top.txt', text: 'top\n', expect: null }])).status).toBe(200);
+    // A repository in the project (a bare "GitHub" remote through url.insteadOf): keep: secret applies inside one.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-only-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const owner = `acme-${crypto.randomBytes(4).toString('hex')}`, work = path.join(dir, 'work'), bare = path.join(dir, 'remotes', owner, 'site.git');
+    fs.mkdirSync(work, { recursive: true });
+    sh(work, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(work, 'README.md'), '# Site\n');
+    sh(work, 'add', '-A');
+    sh(work, 'commit', '-qm', 'initial');
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    sh(path.dirname(bare), 'clone', '-q', '--bare', work, bare);
+    const gitconfig = path.join(dir, 'gitconfig');
+    fs.writeFileSync(gitconfig, `[url "${pathToFileURL(path.join(dir, 'remotes')).href}/"]\n\tinsteadOf = git@github.com:\n`);
+    const previous = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = gitconfig;
+    cleanups.push(() => { if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous; });
+    const repository = await f.store.upsertRepository({ organizationId: f.organization.id, provider: 'github', providerId: '1', owner, name: 'site',
+      sshUrl: `git@github.com:${owner}/site.git`, defaultBranch: 'main', private: true });
+    await f.store.attachProjectRepository({ projectId: f.shared.id, repositoryId: repository.id });
+    const secrets = async () => (await f.store.listResourceAttachments(f.shared.id, true)).filter((resource) => resource.driver === 'secret@1');
+    // Its person keeps one, from the console.
+    const kept = await f.change('grace', f.shared.id, [{ op: 'write', path: 'site/.env', text: 'API_KEY=real\n', keep: 'secret' }]);
+    expect(kept.status, JSON.stringify(kept.body)).toBe(200);
+    const before = await secrets();
+    expect(before.map((secret) => secret.name)).toEqual(['site/.env:API_KEY']);
+    // Their Files-only token: neither replaces it nor keeps a new one.
+    for (const changes of [[{ op: 'write', path: 'site/.env', text: 'API_KEY=stolen\n', keep: 'secret' }],
+      [{ op: 'write', path: 'site/certs/new.pem', text: '-----BEGIN KEY-----\n', keep: 'secret' }],
+      [{ op: 'write', path: 'site/ok.txt', text: 'fine\n' }, { op: 'write', path: 'site/.env.production', text: 'TOKEN=x\n', keep: 'secret' }]]) {
+      const refused = await f.change(token, f.shared.id, changes);
+      expect([refused.status, refused.body.error]).toEqual([403, expect.stringMatching(/secret/i)]);
+    }
+    expect(await secrets()).toEqual(before);
+    // Nothing of a refused batch landed.
+    expect(sh(bare, 'ls-tree', '-r', '--name-only', 'main').trim().split('\n')).toEqual(['README.md']);
+    // Files itself still works with it: Git, data at the top level, and new data in a repository's folder.
+    expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'site/notes.md', text: 'notes\n' }])).status).toBe(200);
+    expect(sh(bare, 'show', 'main:notes.md')).toBe('notes\n');
+    expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'top.txt', text: 'top, again\n' }])).status).toBe(200);
+    expect(await f.raw(token, f.shared.id, 'top.txt')).toBe('top, again\n');
+    expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'site/models/w.bin', text: 'weights', keep: 'data' }])).status).toBe(200);
+    expect(await f.raw(token, f.shared.id, 'site/models/w.bin')).toBe('weights');
+  });
 });
+
