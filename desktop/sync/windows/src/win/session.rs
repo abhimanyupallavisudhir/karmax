@@ -179,39 +179,50 @@ impl Session {
         let started = Instant::now();
         let id = self.id_for(&full, identity.as_ref());
         super::service::log(&format!("list {full} (id {id:?})"));
-        let listed = id.ok_or_else(|| SyncError::NotFound { message: "Not a tavya folder".into() }).and_then(|id| self.list_all(&id));
-        let items = match listed {
-            Ok(items) => items,
-            Err(error) => {
-                super::service::log(&format!("list {full}: {error:?}"));
-                let _ = cf::transfer_placeholders(&request, status_for(&error), &[], 0, true);
-                return;
-            }
+        let Some(id) = id else {
+            let _ = cf::transfer_placeholders(&request, status_for(&SyncError::NotFound { message: "Not a tavya folder".into() }), &[], 0, true);
+            return;
         };
+        // Page by page as the engine reads them, so Windows makes the first placeholders while the rest are read
+        // (making them is most of a big folder's first listing: ~0.5–0.8 ms each on the Windows runner).
         // Names Windows can't hold, and a second name differing only in case, stay on tavya (Files shows them).
         let mut seen = HashSet::new();
-        let shown: Vec<&Item> = items.iter().filter(|item| names::valid_local(&item.name) && seen.insert(names::fold(&item.name))).collect();
-        let total = shown.len();
-        super::service::log(&format!("list {full}: {total} items from the engine in {} ms", started.elapsed().as_millis()));
-        let placing = Instant::now();
-        if total == 0 {
-            if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &[], 0, true) { super::service::log(&format!("list {full}: transfer: {}", e.message())); }
-            return;
-        }
-        let mut indexing = std::time::Duration::ZERO;
-        for (n, chunk) in shown.chunks(BATCH).enumerate() {
-            let batch: Vec<NewPlaceholder> = chunk.iter().map(|item| placeholder(item)).collect();
-            let last = (n + 1) * BATCH >= total;
-            if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &batch, total, last) {
-                super::service::log(&format!("list {full}: transfer: {}", e.message()));
-                return;
-            }
+        let (mut placed_count, mut engine_time, mut indexing) = (0usize, Duration::ZERO, Duration::ZERO);
+        let mut page = None;
+        loop {
             let t = Instant::now();
-            let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
-            indexing += t.elapsed();
+            let got = self.engine.enumerate(id.clone(), page.take());
+            engine_time += t.elapsed();
+            let got = match got {
+                Ok(got) => got,
+                Err(error) => {
+                    super::service::log(&format!("list {full}: {error:?}"));
+                    let _ = cf::transfer_placeholders(&request, status_for(&error), &[], placed_count, true);
+                    return;
+                }
+            };
+            let shown: Vec<&Item> = got.items.iter().filter(|item| names::valid_local(&item.name) && seen.insert(names::fold(&item.name))).collect();
+            let more = got.next_page.is_some();
+            let chunks: Vec<&[&Item]> = shown.chunks(BATCH).collect();
+            if chunks.is_empty() && !more {
+                if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &[], placed_count, true) { super::service::log(&format!("list {full}: transfer: {}", e.message())); }
+            }
+            for (n, chunk) in chunks.iter().enumerate() {
+                let batch: Vec<NewPlaceholder> = chunk.iter().map(|item| placeholder(item)).collect();
+                placed_count += batch.len();
+                let last = !more && n + 1 == chunks.len();
+                if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &batch, placed_count, last) {
+                    super::service::log(&format!("list {full}: transfer: {}", e.message()));
+                    return;
+                }
+                let t = Instant::now();
+                let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
+                indexing += t.elapsed();
+            }
+            match got.next_page { Some(next) => page = Some(next), None => break }
         }
-        super::service::log(&format!("list {full}: {total} placeholders made in {} ms ({} ms of it the index)",
-            placing.elapsed().as_millis(), indexing.as_millis()));
+        super::service::log(&format!("list {full}: {placed_count} placeholders in {} ms ({} ms of it the engine, {} ms the index)",
+            started.elapsed().as_millis(), engine_time.as_millis(), indexing.as_millis()));
     }
 
     fn list_all(&self, id: &str) -> Result<Vec<Item>, SyncError> {
