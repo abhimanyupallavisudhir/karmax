@@ -27801,7 +27801,8 @@ async function loadStorageMeter(organizationId, projectId) {
   catch { return null; }
   // A project's answer narrows the projects, not the total: keep every size the last full answer had.
   const before = storageUsageCached(organizationId);
-  const merged = projectId && before ? { ...usage, projects: [...(before.projects || []).filter((p) => p.projectId !== projectId), ...usage.projects] } : usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const merged = projectId && before ? { ...usage, projects: [...(before.projects || []).filter((p) => p.projectId !== projectId), ...(usage.projects || [])] } : usage;
   STORAGE_USAGE.set(organizationId, merged);
   const slot = $('#files-usage');
   if (slot && slot.dataset.org === organizationId) slot.innerHTML = usage.organization ? storageMeterHtml(usage.organization, organizationId) : '';

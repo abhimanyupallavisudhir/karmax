@@ -127,6 +127,25 @@ it('without the organization’s total shows no bar, only project sizes; a faile
     await page.unroute('**/storage-usage*');
   });
 
+  await step('a project’s answer without a projects list, after a full one: no page error', async () => {
+    // The organization's full answer is kept; a project's narrower one that lists nothing must not throw while merging.
+    await page.goto(`${f.server.url}/personal/files`);
+    await page.locator('.files-row[data-name="site-builder"] .files-size').filter({ hasText: /B$/ }).waitFor();
+    await page.route('**/storage-usage?project=*', (route) => route.fulfill({ json: { organizationId: f.project.organizationId } }));
+    // Within the page (no reload), as a click on the project's folder goes there.
+    await page.evaluate(() => {
+      const a = document.createElement('a');
+      a.dataset.spa = ''; a.href = '/personal/site-builder/files'; a.textContent = 'site-builder';
+      document.querySelector('#main')!.append(a);
+      a.click();
+    });
+    await page.locator('.files-row[data-name="site"]').waitFor();
+    await page.waitForResponse('**/storage-usage?project=*').catch(() => undefined);
+    await page.waitForTimeout(200);
+    expect(errors).toEqual([]);
+    await page.unroute('**/storage-usage?project=*');
+  });
+
   await step('the read fails: no meter, no spinner, the folder list as before', async () => {
     await page.route('**/storage-usage*', (route) => route.fulfill({ status: 500, json: { error: 'boom' } }));
     await page.goto(`${f.server.url}/personal/site-builder/files`);
