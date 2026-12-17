@@ -4,7 +4,7 @@ import { describeMachine, isAnyProvider, machineShape, normalizeComputer } from 
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, currentSetupLog, errorFailure, finishSetupLog, openSetupLog, setupPhase, stoppedBy, withSetupLog } from './setup-log.js';
 import { TaskSecrets, secretScope } from '../autonomy/task-secrets.js';
-import { diskHolding, providerLabel } from '../domain/computer-limits.js';
+import { diskHolding, listPriceMicrosPerHour, providerLabel } from '../domain/computer-limits.js';
 import { BRAND } from '../domain/brand.js';
 import { taskProvider } from './task-provider.js';
 import * as __asyncCollections from '../util/async-collections.js';
@@ -403,29 +403,40 @@ export class WorldCheckpointService {
     }
   }
 
-  /**
-   * A task whose Computer says "Any" comes back where it ran when that
-   * provider still fits and has room, else on the next candidate
-   * (compute-router.ts). So does one whose provider is only inherited (its
-   * project's or organization's default) once that provider can never serve
-   * its world: it can't reach tavya for the project's data, or hold it.
-   * Undefined when the task stays on its provider.
-   */
-  private async restoreRouted(checkpointId: string, handle: WorldHandle): Promise<WorldHandle | undefined> {
-    const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
-    const project = checkpoint ? await this.store.getProject(checkpoint.projectId) : undefined;
+  /** What routing a world restored from `checkpoint` judges: its task's
+   * Computer as sized now, and what its project needs of the machine (tavya
+   * reached for its data, a disk that holds it). */
+  private async routingOf(checkpoint: WorldCheckpoint, taskId: string) {
+    const project = await this.store.getProject(checkpoint.projectId);
     if (!project?.organizationId) return undefined;
-    const sized = await sizedTaskConfig(this.store, project, handle.id);
-    const config = sized.config;
-    const organizationId = project.organizationId;
-    const tavyaNeed = await reachesTavya(this.store, checkpoint!.projectId);
-    const dataNeed = await setupDataNeed(this.store, checkpoint!.projectId, checkpointRevisions(checkpoint!), this.dataOptions(checkpoint!.worldId));
+    const sized = await sizedTaskConfig(this.store, project, taskId);
+    const tavyaNeed = await reachesTavya(this.store, checkpoint.projectId);
+    const dataNeed = await setupDataNeed(this.store, checkpoint.projectId, checkpointRevisions(checkpoint), this.dataOptions(checkpoint.worldId));
     const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
     // Auto's sizes (its world's own) never keep it off an account that allows less: that one gives its most.
     const autoNeeds = { ...more, ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
+    return { organizationId: project.organizationId, config: sized.config, more, autoNeeds };
+  }
+
+  /**
+   * A task whose Computer says "Any" comes back on the cheapest computer that
+   * fits and has room (compute-router.ts), not where it ran: a restore builds
+   * a new machine from the checkpoint wherever it lands, so the provider it
+   * ran on saves nothing, and preferring it kept tasks that once fell over
+   * to a dearer provider there for good (CEO #11, 2026-12-12: Agent37 full,
+   * Google Cloud at 3.6× its price ever after). So does one whose provider
+   * is only inherited (its project's or organization's default) once that
+   * provider can never serve its world: it can't reach tavya for the
+   * project's data, or hold it. Undefined when the task stays on its provider.
+   */
+  private async restoreRouted(checkpointId: string, handle: WorldHandle): Promise<WorldHandle | undefined> {
+    const checkpoint = await this.store.getWorldCheckpoint(checkpointId);
+    const routing = checkpoint ? await this.routingOf(checkpoint, handle.id) : undefined;
+    if (!routing) return undefined;
+    const { organizationId, config, more, autoNeeds } = routing;
     const gaveWay = isAnyProvider(config.worldProvider) ? undefined : await this.router!.cannotServe(organizationId, handle.kind, more);
     if (!isAnyProvider(config.worldProvider) && !gaveWay) return undefined;
-    const route = await this.router!.route(organizationId, config, handle.kind, { taskId: handle.id, worldId: handle.id }, autoNeeds);
+    const route = await this.router!.route(organizationId, config, undefined, { taskId: handle.id, worldId: handle.id }, autoNeeds);
     const { value: restored } = await this.router!.run(organizationId, route,
       (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason, pick: candidatePick(candidate) })
         .catch(async (error) => {
@@ -440,10 +451,12 @@ export class WorldCheckpointService {
     if (restored.kind !== handle.kind) {
       await this.store.appendEvent({ taskId: handle.id, type: 'world.moved', ts: Date.now(),
         payload: { from: handle.kind, to: restored.kind, checkpointId, generation: restored.generation, routed: true } });
+      const order = route.candidates.map((candidate) => candidate.provider);
+      const was = order.indexOf(handle.kind);
       await this.addNotice(handle.id, `This task now runs on ${providerLabel(restored.kind)} (`
         + (gaveWay ? `${providerLabel(handle.kind)}, its default computer, can't serve it: ${gaveWay}). `
           : `its Computer lets ${BRAND} choose, and ${providerLabel(handle.kind)} `
-          + `${route.candidates.some((candidate) => candidate.provider === handle.kind) ? 'had no room' : 'no longer fits it'}). `)
+          + `${was < 0 ? 'no longer fits it' : was > order.indexOf(restored.kind) && !route.candidates[was]!.doubt ? 'costs more' : 'had no room'}). `)
         + 'You are on a new machine with the same files your repositories track, the same uncommitted changes and the same project data. '
         + 'Git-ignored files (installed dependencies, build output, caches) and running processes did not carry over: reinstall or restart what you need.');
     }
@@ -481,6 +494,36 @@ export class WorldCheckpointService {
     const needs = { ...computeNeeds(config), ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
     const route = rankComputeOptions(needs, await this.router.options(project.organizationId, needs));
     return route.candidates.some((candidate) => candidate.provider !== handle.kind && !candidate.doubt);
+  }
+
+  /**
+   * Where this parked world's task would run for at most half of what an
+   * hour of it costs where it is (list prices, computer-limits.ts), when its
+   * Computer says "Any" and that account fits it and has room now; else
+   * undefined. A task routed to a dearer provider because the cheapest was
+   * full stays there while its world parks and wakes in place; this is what
+   * tells the lifecycle sweep to move it back (runners.ts
+   * returnToCheaperComputers). Half, not any saving: a move costs a restore
+   * and the agent's Git-ignored files, and list prices are estimates, so a
+   * small difference never moves a world, nor two prices that swap back and
+   * forth. Only looks: it joins no account's queue.
+   */
+  async cheaperElsewhere(handle: WorldHandle): Promise<{ provider: string; priceMicrosPerHour: number; currentMicrosPerHour: number } | undefined> {
+    if (!this.router || await taskProvider(this.store, handle.id)) return undefined;
+    const checkpoint = await this.store.latestWorldCheckpoint(handle.id);
+    const routing = checkpoint ? await this.routingOf(checkpoint, handle.id) : undefined;
+    if (!routing || !isAnyProvider(routing.config.worldProvider)) return undefined;
+    const route = await this.router.route(routing.organizationId, routing.config, undefined,
+      { taskId: handle.id, worldId: handle.id, peek: true }, routing.autoNeeds);
+    const best = route.candidates[0];
+    if (!best || best.provider === handle.kind || best.doubt || best.priceMicrosPerHour == null) return undefined;
+    // The organization's own account is its choice of what to pay: never left for tavya's.
+    if (handle.meta?.funding !== 'managed' && best.funding === 'managed') return undefined;
+    const machine = (handle.meta?.machine ?? handle.meta?.computer ?? {}) as { cpu?: number; memoryMb?: number; diskGb?: number };
+    const current = route.candidates.find((candidate) => candidate.provider === handle.kind)?.priceMicrosPerHour
+      ?? listPriceMicrosPerHour(handle.kind, machine);
+    if (current == null || best.priceMicrosPerHour * 2 > current) return undefined;
+    return { provider: best.provider, priceMicrosPerHour: best.priceMicrosPerHour, currentMicrosPerHour: current };
   }
 
   /** Tell the agent something about its world on its next turn, once. */
