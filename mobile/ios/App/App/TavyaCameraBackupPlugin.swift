@@ -1,6 +1,7 @@
 import Capacitor
 import Foundation
 import Photos
+import PhotosUI
 import UIKit
 
 /// TavyaCameraBackup (wiki features/project-files § Camera backup): the
