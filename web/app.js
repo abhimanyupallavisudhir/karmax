@@ -6363,9 +6363,10 @@ function reportErrorHtml(taskId) {
 async function reportShownError(body, control) {
   if (control) control.disabled = true;
   try {
-    const { reported } = await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
-    if (control) control.textContent = reported ? 'Reported ✓' : 'Report';
-    else toast(reported ? 'Reported' : 'Reports are off here');
+    // A refusal (reports off: 409; nothing to report: 400) throws, and its words are the toast.
+    await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
+    if (control) control.textContent = 'Reported ✓';
+    else toast('Reported');
   } catch (error) { if (control) control.disabled = false; toast(error.message || String(error), true); }
 }
 document.addEventListener('click', (event) => {
@@ -23810,6 +23811,8 @@ function taskActions(v) {
   if (!acts.length && !refreshing && !accepted && !biggerDiskButton(v)) html = ''; // nothing to act on: the bar folds away
   return html;
 }
+/** A cancel during a landing step (publishing data, merging) waits for the step to end. */
+const CANCEL_PENDING_TOAST = 'Cancels when this step ends';
 const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
 
 /**
@@ -23941,10 +23944,10 @@ async function runTaskAction(v, act, btn) {
     const choice = await otherAttemptsConfirmation(act, v.taskId);
     if (choice === null) return;
     if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
-    await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
+    const sent = await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
     succeeded = true;
     reflectAcceptedTaskAction(v.taskId, act);
-    toast(actionToast(act, btn.dataset.label));
+    toast(sent?.cancelPending ? CANCEL_PENDING_TOAST : actionToast(act, btn.dataset.label));
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
   } catch (e) {
@@ -41713,9 +41716,9 @@ async function runDeclaredAction(a) {
     const choice = await otherAttemptsConfirmation(a.name, taskId);
     if (choice === null) return;
     if (a.name === 'confirm' || a.name === 'openPr') await waitResourceChoices(taskId);
-    await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: a.name, ...choice }) });
+    const sent = await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: a.name, ...choice }) });
     reflectAcceptedTaskAction(taskId, a.name);
-    toast(actionToast(a.name, taskActionLabel(S.view, a)));
+    toast(sent?.cancelPending ? CANCEL_PENDING_TOAST : actionToast(a.name, taskActionLabel(S.view, a)));
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
   } catch (e) { toast(e.message, true); }

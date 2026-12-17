@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ResourceConflictError } from '../src/world/resources.js';
@@ -274,6 +274,53 @@ describe('on-demand resources', () => {
     for (const part of Object.values(f.parts(second))) expect(snapshots.has(part.snapshot)).toBe(true);
     expect(snapshots.has(f.parts(f.first).ocr!.snapshot)).toBe(false);
     expect(await f.version(second)).toEqual(f.hashed({ ...CORPUS, 'ocr/page-1.txt': 'v2' }));
+  }, 180_000);
+
+  // pramana#276 (2026-12-16): an agent fetched most of a 1 TB on-demand
+  // resource to read it. Every look at Review and the Confirm saved every part
+  // it held again (a restic run per part, ~25 s each), for longer than the
+  // step's 45 minutes; each retry began again from the first part, for days.
+  it('saves nothing of the parts a world fetched and only read, at Review, park or Confirm', async () => {
+    const f = await fixture(CORPUS);
+    const { task, world } = await f.task('Reader');
+    await f.tool(world, 'get', `${RESOURCE}/ocr`, `${RESOURCE}/gretil`);
+    expect(fs.readFileSync(f.at(world, 'ocr/page-1.txt'), 'utf8')).toBe('paid ocr 1');
+    const saves = vi.spyOn(f.resources.restic, 'backup');
+    try {
+      expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 0, modified: 0, deleted: 0 });
+      expect(await f.resources.checkpoint(world.handle)).toEqual([{ attachmentId: f.data.id, revisionId: f.first.id }]);
+      await f.publish(task.id, 'reader');
+      expect(saves).not.toHaveBeenCalled();
+      expect((await f.current()).id).toBe(f.first.id);
+    } finally { saves.mockRestore(); }
+  }, 180_000);
+
+  it('saves only the part that changed, and a save cut short does not begin again from the first part', async () => {
+    const f = await fixture(CORPUS);
+    const { task, world } = await f.task('Editor');
+    await f.tool(world, 'get', `${RESOURCE}/ocr`, `${RESOURCE}/gretil`, `${RESOURCE}/mt`);
+    f.write(world, 'mt/y.txt', 'mt y');
+    const real = f.resources.restic.backup.bind(f.resources.restic);
+    const saves = vi.spyOn(f.resources.restic, 'backup');
+    try {
+      expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 1, modified: 0, deleted: 0 });
+      expect(saves.mock.calls.map(([place]) => place.entries)).toEqual([['mt']]);
+      // A world whose parts came before their stamps did (fetched by an older
+      // tavya-data): its first save looks at each part once, and that is kept.
+      fs.rmSync(path.join(world.handle.root, '.karmax-injection/data', f.data.id, 'stamps.json'));
+      saves.mockClear();
+      saves.mockImplementationOnce(real).mockImplementationOnce(() => Promise.reject(new Error('the step timed out')));
+      await expect(f.resources.summarize(task.id, f.data.id)).rejects.toThrow(/timed out/);
+      expect(saves.mock.calls.map(([place]) => place.entries)).toEqual([['gretil'], ['mt']]);
+      saves.mockClear();
+      expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 1, modified: 0, deleted: 0 });
+      expect(saves.mock.calls.map(([place]) => place.entries)).toEqual([['mt'], ['ocr']]);
+      saves.mockClear();
+      expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 1 });
+      expect(saves.mock.calls.map(([place]) => place.entries)).toEqual([['mt']]);
+    } finally { saves.mockRestore(); }
+    await f.publish(task.id, 'editor');
+    expect(await f.version(await f.current())).toMatchObject({ 'mt/y.txt': sha('mt y'), 'ocr/page-1.txt': sha('paid ocr 1') });
   }, 180_000);
 
   it('leaves resources that are not on demand exactly as before: whole snapshots, restored whole', async () => {
