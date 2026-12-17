@@ -158,7 +158,7 @@ import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
-import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch } from './file-search.js';
+import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch, migrateTextQueue } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
 import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } from './file-imports.js';
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
@@ -1641,6 +1641,8 @@ export class Store {
     await this.db.exec(FILE_UPLOAD_TABLES);
     // Thumbnails, previews and other files derived at write time (wiki planned/files-drive D10; down: DERIVE_DOWN).
     await this.db.exec(DERIVE_TABLES);
+    // Search's texts on that queue, one queue for every extractor (C5b; down: revertTextQueue, which recreates file_text_jobs).
+    await migrateTextQueue(this.db);
     // Imports from Google Drive and Dropbox (wiki features/project-files § Imports; down: FILE_IMPORT_DOWN).
     await this.db.exec(FILE_IMPORT_TABLES);
     // Versions that added files, waiting to be told as file.added events (wiki planned/files-drive Automations; down: FILE_EVENT_DOWN).

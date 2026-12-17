@@ -4,7 +4,7 @@ import { FILE_ACTIVITY_ROWS_MAX, pathHash } from '../domain/file-activity.js';
 import type { FileActivityChange } from '../domain/types.js';
 import {
   MATCH_TIERS, SNIPPET_CLOSE, SNIPPET_OPEN, contentSource, contentWords, likeEscape, nameKeyOf, nameOf, organizationToken, parentOf,
-  pathKeyOf, prefixRange, subtreeRange, TEXT_KEPT_MAX, textIndexable, within, type MatchTier,
+  pathKeyOf, prefixRange, subtreeRange, TEXT_KEPT_MAX, within, type MatchTier,
 } from '../domain/file-search.js';
 
 /**
@@ -29,9 +29,10 @@ import {
  * - **Texts** (`file_texts`): what a file's bytes say, one row per
  *   (organization, source, extractor) — `source` as C4's derivation jobs name
  *   it (`d-<content identity>` | `g-<blob id>`), so the same bytes are read
- *   once in an organization, wherever they are. Phase one extracts plain text;
- *   PDF, Office and OCR extractors (C4's pipeline) only insert rows here
- *   (`putFileText`).
+ *   once in an organization, wherever they are. Written only by the text
+ *   extractors on C4's derivation queue (plain text, PDF, Office, OCR: C5b),
+ *   with their job's record (`putFileText`). What existing files still need
+ *   is fed to that queue from this index (`file_text_feeds`, `feedCandidates`).
  *
  * PostgreSQL: trigram GIN indexes (pg_trgm; with btree_gin the project is a
  * column of the same index, so a common trigram costs what one project holds)
@@ -40,7 +41,7 @@ import {
  * Paths are never a B-tree key whole: hashed, or cut ({@link pathKeyOf}).
  */
 
-export const FILE_SEARCH_TABLE_NAMES = ['file_index_entries', 'file_index_folders', 'file_index_places', 'file_index_gone', 'file_texts', 'file_text_jobs'] as const;
+export const FILE_SEARCH_TABLE_NAMES = ['file_index_entries', 'file_index_folders', 'file_index_places', 'file_index_gone', 'file_texts', 'file_text_feeds'] as const;
 
 /** At most this many candidates of one tier are sorted in memory; past it, the project is walked newest first instead. */
 export const CANDIDATES_MAX = 2_000;
@@ -106,11 +107,6 @@ export async function migrateFileSearch(db: SqlDatabase): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_file_index_entries_recent ON file_index_entries(projectId, modified, id);
     CREATE INDEX IF NOT EXISTS idx_file_index_entries_source ON file_index_entries(projectId, source);
     CREATE TABLE IF NOT EXISTS file_index_gone (folderId TEXT PRIMARY KEY, projectId TEXT NOT NULL, at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS file_text_jobs (
-      organizationId TEXT NOT NULL, source TEXT NOT NULL, projectId TEXT NOT NULL, place TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL,
-      size INTEGER, at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, notBefore INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (organizationId, source)
-    );
-    CREATE INDEX IF NOT EXISTS idx_file_text_jobs_due ON file_text_jobs(notBefore, at);
   `);
   if (postgres) {
     await db.exec(`CREATE TABLE IF NOT EXISTS file_texts (
@@ -169,7 +165,7 @@ export const FILE_SEARCH_DOWN = `
   DROP TABLE IF EXISTS file_index_places;
   DROP TABLE IF EXISTS file_index_gone;
   DROP TABLE IF EXISTS file_texts;
-  DROP TABLE IF EXISTS file_text_jobs;
+  DROP TABLE IF EXISTS file_text_feeds;
 `;
 
 /** Whether names are searched by trigram index here (PostgreSQL without pg_trgm walks instead; stated). */
@@ -271,9 +267,8 @@ export interface IndexBatch {
  * index holds; else the place is left to the indexer: a place it never saw
  * is walked (its first version, from nothing, is applied at once), and a
  * version that skipped one — or changed more than the log keeps file by file
- * — marks it for a catch-up from its tree diff. Also queues plain-text files
- * for their text (the interim runner of C4's derivation queue; texts are
- * per organization, read once).
+ * — marks it for a catch-up from its tree diff. (Its files' texts are
+ * queued beside it with every other derivation: enqueueActivityDerivations.)
  */
 export async function indexFileChanges(db: SqlDatabase, batch: IndexBatch): Promise<void> {
   if (!batch.changes.length) return;
@@ -281,7 +276,6 @@ export async function indexFileChanges(db: SqlDatabase, batch: IndexBatch): Prom
   await lockPlace(db, batch.projectId, batch.place);
   const place = await indexedPlace(db, batch.projectId, batch.place);
   if (place?.kind === 'git' && place.branch && batch.branch && batch.branch !== place.branch) return;
-  await queueTexts(db, batch, kind);
   if (!place) {
     if (batch.previousVersion !== undefined || batch.folded) {
       await notePlace(db, { projectId: batch.projectId, place: batch.place, kind, ...(batch.branch ? { branch: batch.branch } : {}) });
@@ -318,16 +312,6 @@ function bareFolders(changes: IndexBatch['changes']): boolean {
 let indexWaker: (() => void) | undefined;
 /** Who to tell when a write left a place for the indexer (after its transaction commits). */
 export function onIndexWork(wake: (() => void) | undefined): void { indexWaker = wake; }
-
-async function queueTexts(db: SqlDatabase, batch: IndexBatch, kind: 'data' | 'git'): Promise<void> {
-  const wanted = batch.changes.filter((change) => (change.op === 'add' || change.op === 'change') && (change.kind ?? 'file') === 'file'
-    && textIndexable(nameOf(change.path), change.size) && contentSource(kind, change.contentId));
-  if (!wanted.length) return;
-  const organization = await db.prepare('SELECT organizationId FROM projects WHERE id = ?').get(batch.projectId) as { organizationId?: string } | undefined;
-  const organizationId = organization?.organizationId ?? 'org_personal';
-  await queueTextJobs(db, wanted.map((change) => ({ organizationId, source: contentSource(kind, change.contentId)!, projectId: batch.projectId,
-    place: batch.place, path: change.path, version: batch.version, ...(change.size !== undefined ? { size: change.size } : {}), at: batch.at })));
-}
 
 // ── writing the index ────────────────────────────────────────────────────────
 
@@ -544,13 +528,12 @@ export async function clearPlace(db: SqlDatabase, projectId: string, place: stri
 export async function deletePlaceSearchRows(db: SqlDatabase, projectId: string, place: string): Promise<void> {
   await clearPlace(db, projectId, place);
   await db.prepare('DELETE FROM file_index_places WHERE projectId = ? AND place = ?').run(projectId, place);
-  await db.prepare('DELETE FROM file_text_jobs WHERE projectId = ? AND place = ?').run(projectId, place);
 }
 
 /** Everything of these projects (their deletion). Texts are the organization's, shared by its projects: kept until the organization goes. */
 export async function deleteProjectSearchRows(db: SqlDatabase, projectIds: readonly string[]): Promise<void> {
   for (const projectId of projectIds)
-    for (const table of ['file_index_entries', 'file_index_folders', 'file_index_places', 'file_index_gone', 'file_text_jobs'])
+    for (const table of ['file_index_entries', 'file_index_folders', 'file_index_places', 'file_index_gone', 'file_text_feeds'])
       await db.prepare(`DELETE FROM ${table} WHERE projectId = ?`).run(projectId);
 }
 
@@ -558,7 +541,7 @@ export async function deleteProjectSearchRows(db: SqlDatabase, projectIds: reado
 
 export interface FileText { organizationId: string; source: string; extractor: string; text: string; truncated?: boolean }
 
-/** What an extractor read from a source's bytes (C4's PDF, Office and OCR extractors call this too). Idempotent. */
+/** What an extractor read from a source's bytes (the derivation queue's text extractors call it with their record). Idempotent. */
 export async function putFileText(db: SqlDatabase, row: FileText, now = Date.now()): Promise<void> {
   const kept = row.text.length > TEXT_KEPT_MAX ? row.text.slice(0, TEXT_KEPT_MAX) : row.text;
   // NUL is no character a database keeps in text.
@@ -569,36 +552,147 @@ export async function putFileText(db: SqlDatabase, row: FileText, now = Date.now
       row.truncated || kept.length < row.text.length ? 1 : 0, now);
 }
 
-export async function hasFileText(db: SqlDatabase, organizationId: string, source: string): Promise<boolean> {
-  return Boolean(await db.prepare('SELECT 1 AS found FROM file_texts WHERE organizationId = ? AND source = ? LIMIT 1').get(organizationId, source));
+/**
+ * An organization's texts, when nothing may search them any more (its
+ * projects all turned contents off): the texts, the extractors' records
+ * (so turning contents on again extracts them again) and their queued jobs.
+ */
+export async function deleteOrganizationTexts(db: SqlDatabase, organizationId: string, extractors: readonly string[]): Promise<number> {
+  return db.transaction(async () => {
+    if (extractors.length) {
+      const marks = extractors.map(() => '?').join(', ');
+      await db.prepare(`DELETE FROM derived_files WHERE organizationId = ? AND deriver IN (${marks})`).run(organizationId, ...extractors);
+      const dropped = Number((await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND deriver IN (${marks}) AND state = 'queued'`)
+        .run(organizationId, ...extractors)).changes ?? 0);
+      if (dropped) {
+        await db.prepare('UPDATE derive_queues SET queued = queued - ? WHERE organizationId = ?').run(dropped, organizationId);
+        await db.prepare('DELETE FROM derive_queues WHERE organizationId = ? AND queued <= 0').run(organizationId);
+      }
+    }
+    return Number((await db.prepare('DELETE FROM file_texts WHERE organizationId = ?').run(organizationId)).changes ?? 0);
+  });
 }
 
-export interface TextJob { organizationId: string; source: string; projectId: string; place: string; path: string; version: string; size?: number; at: number; attempts?: number }
+// ── one queue: texts on the derivation queue (C5b) ───────────────────────────
 
-/** Sources to read for their text; one already read, or already queued, is left as it is. */
-export async function queueTextJobs(db: SqlDatabase, jobs: readonly TextJob[]): Promise<void> {
-  for (let at = 0; at < jobs.length; at += CHUNK) {
-    const slice = jobs.slice(at, at + CHUNK);
-    await db.prepare(`INSERT INTO file_text_jobs (organizationId, source, projectId, place, path, version, size, at) VALUES ${slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}
-      ON CONFLICT (organizationId, source) DO NOTHING`).run(...slice.flatMap((job) => [job.organizationId, job.source, job.projectId, job.place, job.path, job.version, job.size ?? null, job.at]));
-  }
+/**
+ * Where each project's extraction backfill is (C5b): a walk of the project's
+ * name index by (modified, id) — one index range, resumable from its cursor
+ * — queueing at backfill priority what the extractors named in `signature`
+ * have not made yet. A new extractor or version changes the signature, and
+ * every project's feed starts again.
+ */
+const DERIVE_FEEDS_TABLE = `CREATE TABLE IF NOT EXISTS file_text_feeds (
+  projectId TEXT PRIMARY KEY, signature TEXT NOT NULL, modified INTEGER NOT NULL, entry TEXT NOT NULL, done INTEGER NOT NULL,
+  fed INTEGER NOT NULL, read INTEGER NOT NULL, updatedAt INTEGER NOT NULL)`;
+
+const tableExists = async (db: SqlDatabase, table: string) => db.dialect === 'postgres'
+  ? !!(await db.prepare('SELECT 1 AS found FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?').get(table))
+  : !!(await db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+
+/** The organizations' queued counts, from their jobs (after rows moved in or out of the queue in bulk). */
+async function recountQueues(db: SqlDatabase): Promise<void> {
+  await db.prepare('DELETE FROM derive_queues').run();
+  await db.prepare(`INSERT INTO derive_queues (organizationId, queued, servedAt) SELECT organizationId, COUNT(*), 0 FROM derive_jobs WHERE state = 'queued'
+    GROUP BY organizationId`).run();
 }
 
-export async function dueTextJobs(db: SqlDatabase, limit: number, now = Date.now()): Promise<TextJob[]> {
-  return (await db.prepare('SELECT * FROM file_text_jobs WHERE notBefore <= ? ORDER BY notBefore, at LIMIT ?').all(now, limit) as Row[]).map((row) => ({
-    organizationId: String(row.organizationId), source: String(row.source), projectId: String(row.projectId), place: String(row.place),
-    path: String(row.path), version: String(row.version), ...(num(row.size) !== undefined ? { size: num(row.size)! } : {}), at: Number(row.at), attempts: Number(row.attempts ?? 0) }));
+/**
+ * C5's own text queue (`file_text_jobs`) onto C4's derivation queue, once:
+ * its jobs become `text` jobs at backfill priority, each text already read
+ * gets the `text` deriver's record (so nothing is read again), and the table
+ * goes. Down: {@link revertTextQueue}. Runs after DERIVE_TABLES.
+ */
+export async function migrateTextQueue(db: SqlDatabase): Promise<void> {
+  await db.exec(DERIVE_FEEDS_TABLE);
+  if (!(await tableExists(db, 'file_text_jobs'))) return;
+  await db.transaction(async () => {
+    for (let after = ['', ''];;) {
+      const rows = await db.prepare('SELECT * FROM file_text_jobs WHERE (organizationId, source) > (?, ?) ORDER BY organizationId, source LIMIT 500')
+        .all(...after) as Row[];
+      if (!rows.length) break;
+      after = [String(rows.at(-1)!.organizationId), String(rows.at(-1)!.source)];
+      await db.prepare(`INSERT INTO derive_jobs (organizationId, source, deriver, deriverVersion, projectId, place, path, version, name, size, priority, state,
+        attempts, refusals, runAfter, createdAt, updatedAt) VALUES ${rows.map(() => '(?, ?, \'text\', 1, ?, ?, ?, ?, ?, ?, 1, \'queued\', 0, 0, ?, ?, ?)').join(', ')}
+        ON CONFLICT (organizationId, source, deriver) DO NOTHING`).run(...rows.flatMap((row) => [row.organizationId, row.source, row.projectId, row.place, row.path,
+        row.version, nameOf(String(row.path)), row.size ?? null, Number(row.notBefore ?? 0), Number(row.at), Number(row.at)]));
+    }
+    await db.prepare(`INSERT INTO derived_files (organizationId, source, deriver, deriverVersion, objects, meta, bytes, createdAt)
+      SELECT organizationId, source, 'text', 1, '[]', NULL, 0, extractedAt FROM file_texts WHERE extractor = 'text'
+      ON CONFLICT (organizationId, source, deriver) DO NOTHING`).run();
+    await recountQueues(db);
+    await db.exec('DROP INDEX IF EXISTS idx_file_text_jobs_due; DROP TABLE IF EXISTS file_text_jobs;');
+  });
 }
 
-export async function finishTextJob(db: SqlDatabase, job: Pick<TextJob, 'organizationId' | 'source'>, retryAt?: number): Promise<void> {
-  if (retryAt === undefined) await db.prepare('DELETE FROM file_text_jobs WHERE organizationId = ? AND source = ?').run(job.organizationId, job.source);
-  else await db.prepare('UPDATE file_text_jobs SET attempts = attempts + 1, notBefore = ? WHERE organizationId = ? AND source = ?').run(retryAt, job.organizationId, job.source);
+/**
+ * The way back to C5's own text queue: `file_text_jobs` again, holding the
+ * `text` jobs still to do; the extractors' jobs and records leave the
+ * derivation queue (their texts stay: C5 searches every extractor's rows,
+ * and nothing derived is lost — it is all read again on the way forward).
+ */
+export async function revertTextQueue(db: SqlDatabase, extractors: readonly string[]): Promise<void> {
+  await db.transaction(async () => {
+    await db.exec(`CREATE TABLE IF NOT EXISTS file_text_jobs (
+      organizationId TEXT NOT NULL, source TEXT NOT NULL, projectId TEXT NOT NULL, place TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL,
+      size INTEGER, at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, notBefore INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (organizationId, source));
+      CREATE INDEX IF NOT EXISTS idx_file_text_jobs_due ON file_text_jobs(notBefore, at);`);
+    await db.prepare(`INSERT INTO file_text_jobs (organizationId, source, projectId, place, path, version, size, at)
+      SELECT organizationId, source, projectId, place, path, version, size, createdAt FROM derive_jobs WHERE deriver = 'text' AND state <> 'failed'
+      ON CONFLICT (organizationId, source) DO NOTHING`).run();
+    const marks = extractors.map(() => '?').join(', ');
+    await db.prepare(`DELETE FROM derive_jobs WHERE deriver IN (${marks})`).run(...extractors);
+    await db.prepare(`DELETE FROM derived_files WHERE deriver IN (${marks})`).run(...extractors);
+    await recountQueues(db);
+    await db.exec('DROP TABLE IF EXISTS file_text_feeds');
+  });
 }
 
-/** An organization's texts, when nothing may search them any more (its projects all turned contents off). */
-export async function deleteOrganizationTexts(db: SqlDatabase, organizationId: string): Promise<number> {
-  await db.prepare('DELETE FROM file_text_jobs WHERE organizationId = ?').run(organizationId);
-  return Number((await db.prepare('DELETE FROM file_texts WHERE organizationId = ?').run(organizationId)).changes ?? 0);
+export interface DeriveFeed { projectId: string; signature: string; modified: number; entry: string; done: boolean; fed: number; read: number; updatedAt: number }
+const feedOf = (row: Row): DeriveFeed => ({ projectId: String(row.projectId), signature: String(row.signature), modified: Number(row.modified), entry: String(row.entry),
+  done: !!Number(row.done), fed: Number(row.fed), read: Number(row.read), updatedAt: Number(row.updatedAt) });
+
+/** Every project the index holds gets a feed for the extractors of `signature`; a feed made for others starts again. Returns how many are to do. */
+export async function noteFeeds(db: SqlDatabase, signature: string, now = Date.now()): Promise<number> {
+  await db.prepare(`UPDATE file_text_feeds SET signature = ?, modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = ? WHERE signature <> ?`)
+    .run(signature, now, signature);
+  await db.prepare(`INSERT INTO file_text_feeds (projectId, signature, modified, entry, done, fed, read, updatedAt)
+    SELECT DISTINCT projectId, ?, -1, '', 0, 0, 0, CAST(? AS BIGINT) FROM file_index_places p WHERE NOT EXISTS (SELECT 1 FROM file_text_feeds f WHERE f.projectId = p.projectId)`)
+    .run(signature, now);
+  return Number((await db.prepare('SELECT COUNT(*) AS n FROM file_text_feeds WHERE done = 0').get() as Row | undefined)?.n ?? 0);
+}
+
+/** A project's feed from the start (its contents were just turned on). */
+export async function restartFeed(db: SqlDatabase, projectId: string, signature: string, now = Date.now()): Promise<void> {
+  await db.prepare(`INSERT INTO file_text_feeds (projectId, signature, modified, entry, done, fed, read, updatedAt) VALUES (?, ?, -1, '', 0, 0, 0, ?)
+    ON CONFLICT (projectId) DO UPDATE SET signature = excluded.signature, modified = -1, entry = '', done = 0, fed = 0, read = 0, updatedAt = excluded.updatedAt`)
+    .run(projectId, signature, now);
+}
+
+export async function feedsToRun(db: SqlDatabase, limit = 20): Promise<DeriveFeed[]> {
+  return (await db.prepare('SELECT * FROM file_text_feeds WHERE done = 0 ORDER BY updatedAt, projectId LIMIT ?').all(limit) as Row[]).map(feedOf);
+}
+
+export async function deriveFeed(db: SqlDatabase, projectId: string): Promise<DeriveFeed | undefined> {
+  const row = await db.prepare('SELECT * FROM file_text_feeds WHERE projectId = ?').get(projectId) as Row | undefined;
+  return row ? feedOf(row) : undefined;
+}
+
+export async function updateFeed(db: SqlDatabase, projectId: string, fields: Pick<DeriveFeed, 'modified' | 'entry' | 'done' | 'fed' | 'read' | 'updatedAt'>): Promise<void> {
+  await db.prepare('UPDATE file_text_feeds SET modified = ?, entry = ?, done = ?, fed = ?, read = ?, updatedAt = ? WHERE projectId = ?')
+    .run(fields.modified, fields.entry, fields.done ? 1 : 0, fields.fed, fields.read, fields.updatedAt, projectId);
+}
+
+/** A project's files after a feed's cursor, by (modified, id): one range of the recency index, each with its place and folder. */
+export async function feedCandidates(db: SqlDatabase, projectId: string, after: { modified: number; entry: string }, limit: number)
+  : Promise<Array<{ id: string; name: string; size?: number; modified: number; source?: string; place: string; folder: string }>> {
+  const recency = db.dialect === 'sqlite' ? ' INDEXED BY idx_file_index_entries_recent' : '';
+  const rows = await db.prepare(`SELECT e.id, e.name, e.size, e.modified, e.source, f.place, f.path AS folder FROM file_index_entries e${recency}
+    LEFT JOIN file_index_folders f ON f.id = e.folderId WHERE e.projectId = ? AND (e.modified, e.id) > (?, ?) ORDER BY e.modified, e.id LIMIT ?`)
+    .all(projectId, after.modified, after.entry, limit) as Row[];
+  // A file whose folder is gone (deleted, swept later) still moves the cursor, but is no candidate.
+  return rows.map((row) => ({ id: String(row.id), name: String(row.name), ...(num(row.size) !== undefined ? { size: num(row.size)! } : {}),
+    modified: Number(row.modified ?? 0), ...(text(row.source) ? { source: text(row.source)! } : {}), place: String(row.place ?? ''), folder: String(row.folder ?? '') }));
 }
 
 // ── searching ────────────────────────────────────────────────────────────────
@@ -625,6 +719,8 @@ export interface IndexHit {
   tier: MatchTier;
   /** A content match's snippet, its matches marked ({@link SNIPPET_OPEN} … {@link SNIPPET_CLOSE}). */
   snippet?: string;
+  /** Which extractor's text the snippet is from (`text`, `pdf`, `office`, `ocr`). */
+  extractor?: string;
 }
 
 /** Where a page of results ended: the tier it was in, and the last row's (modified, id) there. */
@@ -937,11 +1033,18 @@ async function addSnippets(db: SqlDatabase, organizationId: string, words: reado
   const anchor = [...words].sort((a, b) => b.length - a.length)[0]!;
   const position = db.dialect === 'postgres' ? 'strpos(lower(text), ?)' : 'instr(lower(text), ?)';
   const start = db.dialect === 'postgres' ? `greatest(1, ${position} - 60)` : `max(1, ${position} - 60)`;
-  const rows = await db.prepare(`SELECT source, substr(text, ${start}, 220) AS around, ${position} > 61 AS cut FROM file_texts
-    WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`).all(anchor, anchor, organizationId, ...sources) as Row[];
-  const snippets = new Map<string, string>();
-  for (const row of rows) if (!snippets.has(String(row.source))) snippets.set(String(row.source), markWords(String(row.around ?? ''), words, Boolean(Number(row.cut ?? 0) || row.cut === true)));
-  for (const hit of hits) if (hit.source && snippets.has(hit.source)) hit.snippet = snippets.get(hit.source)!;
+  const rows = await db.prepare(`SELECT source, extractor, substr(text, ${start}, 220) AS around, ${position} > 61 AS cut, ${position} > 0 AS holds FROM file_texts
+    WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`).all(anchor, anchor, anchor, organizationId, ...sources) as Row[];
+  // A source may have texts of several extractors (a PDF's text layer and OCR of its scanned pages): the one holding the word.
+  const truthy = (value: unknown) => Boolean(Number(value ?? 0) || value === true);
+  rows.sort((a, b) => Number(truthy(b.holds)) - Number(truthy(a.holds)));
+  const snippets = new Map<string, { snippet: string; extractor: string }>();
+  for (const row of rows) if (!snippets.has(String(row.source)))
+    snippets.set(String(row.source), { snippet: markWords(String(row.around ?? ''), words, truthy(row.cut)), extractor: String(row.extractor) });
+  for (const hit of hits) {
+    const found = hit.source ? snippets.get(hit.source) : undefined;
+    if (found) { hit.snippet = found.snippet; hit.extractor = found.extractor; }
+  }
 }
 
 /** A window of text with each query word marked (the last as a prefix), cut at word edges, "…" where it was cut. */

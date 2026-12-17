@@ -4,6 +4,7 @@ import {
 } from '../../domain/derivatives.js';
 import type { OpenedFile } from '../project-files.js';
 import { held, type Converters, type ConversionOp } from './converters.js';
+import { TEXT_EXTRACTORS } from './text.js';
 
 /**
  * How a deriver runs (the other half of src/domain/derivatives.ts's
@@ -22,16 +23,26 @@ export interface DeriveInput {
   /** The file, open: its stream from byte 0, and (data read natively) any byte range without reading what is before it. */
   file: OpenedFile;
   converters: Converters;
+  /** This server is stopping: a conversion hangs up (the job runs again later, no attempt counted). */
+  signal?: AbortSignal;
 }
 export interface DeriveOutput {
   objects: Array<{ variant: string; data: Buffer; type: string }>;
   meta?: Record<string, unknown>;
+  /** An extractor's text for search: kept in `file_texts` with the record, in one transaction (empty: nothing kept). */
+  text?: { text: string; truncated?: boolean };
   /** What was read of the file (a video's ranges, a picture's bytes): measured, never more than needed. */
   bytesRead?: number;
 }
 export interface Deriver extends DeriverSpec {
   /** Whether it needs the converter host: without one (or while it is down) its jobs wait. A text extractor does not. */
   converters?: boolean;
+  /**
+   * Jobs the worker claims at once (one organization's, of this deriver),
+   * opening a repository's files through one `git cat-file --batch`: for a
+   * deriver whose work per file is small next to opening it (plain text).
+   */
+  batch?: number;
   derive(input: DeriveInput): Promise<DeriveOutput>;
 }
 
@@ -41,7 +52,7 @@ const OPS: Record<NonNullable<ReturnType<typeof mediaKind>>, ConversionOp> = { i
 export const mediaDeriver: Deriver = {
   ...MEDIA_DERIVER,
   converters: true,
-  async derive({ name, file: opened, converters }): Promise<DeriveOutput> {
+  async derive({ name, file: opened, converters, signal }): Promise<DeriveOutput> {
     const file = held(opened);
     try {
       const kind = mediaKind(name);
@@ -50,7 +61,7 @@ export const mediaDeriver: Deriver = {
       const needs = kind === 'video' ? tools.video && tools.vips : kind === 'office' ? tools.office && tools.pdf && tools.vips : kind === 'pdf' ? tools.pdf && tools.vips : tools.vips;
       if (!needs) throw new Error(`this server has no converter for ${kind} files`);
       if (file.size > MEDIA_MAX_BYTES[kind]) throw new DeriveRefusal('too large to preview');
-      const result = await converters.convert(OPS[kind], { name, size: file.size, stream: file.stream, ...(file.range ? { range: file.range } : {}) });
+      const result = await converters.convert(OPS[kind], { name, size: file.size, stream: file.stream, ...(file.range ? { range: file.range } : {}) }, signal ? { signal } : {});
       const objects: DeriveOutput['objects'] = [];
       if (result.outputs.thumb) objects.push({ variant: MEDIA_VARIANTS.thumb, data: result.outputs.thumb, type: 'image/webp' });
       // A preview only of the kinds that have one, of the type the kind has: never what the host says it is.
@@ -75,4 +86,4 @@ function pick(meta: Record<string, unknown>): Partial<MediaMeta> {
 }
 
 /** Every deriver that runs here, by name (src/domain/derivatives.ts DERIVERS lists their specs). */
-export const DERIVER_IMPLEMENTATIONS: Readonly<Record<string, Deriver>> = { [mediaDeriver.name]: mediaDeriver };
+export const DERIVER_IMPLEMENTATIONS: Readonly<Record<string, Deriver>> = Object.fromEntries([mediaDeriver, ...TEXT_EXTRACTORS].map((deriver) => [deriver.name, deriver]));
