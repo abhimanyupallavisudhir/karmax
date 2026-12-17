@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { grantCapabilities, scopeCeiling, ceilingScope } from '../src/auth/app-grants.js';
 import { FILES_CAPABILITIES, filesOnlyRoute } from '../src/platform/files-only.js';
-import { peopleFilesFixture } from './helpers/people-files-fixture.js';
+import { PASSWORD, peopleFilesFixture } from './helpers/people-files-fixture.js';
 import { sh } from './helpers/project-files-fixture.js';
 
 /**
@@ -40,6 +40,29 @@ describe('the Files-only rule', () => {
     expect(scopeCeiling('files project:p1')).toEqual({ files: true, projectIds: ['p1'] });
   });
 });
+
+/** A repository "site" in the fixture's project (a bare "GitHub" remote through url.insteadOf): keep: secret applies inside one. */
+async function withRepository(f: Awaited<ReturnType<typeof peopleFilesFixture>>): Promise<string> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-only-'));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const owner = `acme-${crypto.randomBytes(4).toString('hex')}`, work = path.join(dir, 'work'), bare = path.join(dir, 'remotes', owner, 'site.git');
+  fs.mkdirSync(work, { recursive: true });
+  sh(work, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(work, 'README.md'), '# Site\n');
+  sh(work, 'add', '-A');
+  sh(work, 'commit', '-qm', 'initial');
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  sh(path.dirname(bare), 'clone', '-q', '--bare', work, bare);
+  const gitconfig = path.join(dir, 'gitconfig');
+  fs.writeFileSync(gitconfig, `[url "${pathToFileURL(path.join(dir, 'remotes')).href}/"]\n\tinsteadOf = git@github.com:\n`);
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = gitconfig;
+  cleanups.push(() => { if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous; });
+  const repository = await f.store.upsertRepository({ organizationId: f.organization.id, provider: 'github', providerId: '1', owner, name: 'site',
+    sshUrl: `git@github.com:${owner}/site.git`, defaultBranch: 'main', private: true });
+  await f.store.attachProjectRepository({ projectId: f.shared.id, repositoryId: repository.id });
+  return bare;
+}
 
 describe('a Files-only personal token, end to end', () => {
   it('is made by POST /api/user/tokens {files: true}, reads and writes Files, and is refused (401) everywhere else', { timeout: 60_000 }, async () => {
@@ -114,25 +137,7 @@ describe('a Files-only personal token, end to end', () => {
     const made = await f.call('grace', 'POST', '/api/user/tokens', { name: 'Grace’s Mac', expiresInDays: 30, files: true });
     const token = { bearer: made.body.token as string };
     expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'top.txt', text: 'top\n', expect: null }])).status).toBe(200);
-    // A repository in the project (a bare "GitHub" remote through url.insteadOf): keep: secret applies inside one.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-files-only-'));
-    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const owner = `acme-${crypto.randomBytes(4).toString('hex')}`, work = path.join(dir, 'work'), bare = path.join(dir, 'remotes', owner, 'site.git');
-    fs.mkdirSync(work, { recursive: true });
-    sh(work, 'init', '-q', '-b', 'main');
-    fs.writeFileSync(path.join(work, 'README.md'), '# Site\n');
-    sh(work, 'add', '-A');
-    sh(work, 'commit', '-qm', 'initial');
-    fs.mkdirSync(path.dirname(bare), { recursive: true });
-    sh(path.dirname(bare), 'clone', '-q', '--bare', work, bare);
-    const gitconfig = path.join(dir, 'gitconfig');
-    fs.writeFileSync(gitconfig, `[url "${pathToFileURL(path.join(dir, 'remotes')).href}/"]\n\tinsteadOf = git@github.com:\n`);
-    const previous = process.env.GIT_CONFIG_GLOBAL;
-    process.env.GIT_CONFIG_GLOBAL = gitconfig;
-    cleanups.push(() => { if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous; });
-    const repository = await f.store.upsertRepository({ organizationId: f.organization.id, provider: 'github', providerId: '1', owner, name: 'site',
-      sshUrl: `git@github.com:${owner}/site.git`, defaultBranch: 'main', private: true });
-    await f.store.attachProjectRepository({ projectId: f.shared.id, repositoryId: repository.id });
+    const bare = await withRepository(f);
     const secrets = async () => (await f.store.listResourceAttachments(f.shared.id, true)).filter((resource) => resource.driver === 'secret@1');
     // Its person keeps one, from the console.
     const kept = await f.change('grace', f.shared.id, [{ op: 'write', path: 'site/.env', text: 'API_KEY=real\n', keep: 'secret' }]);
@@ -157,5 +162,38 @@ describe('a Files-only personal token, end to end', () => {
     expect((await f.change(token, f.shared.id, [{ op: 'write', path: 'site/models/w.bin', text: 'weights', keep: 'data' }])).status).toBe(200);
     expect(await f.raw(token, f.shared.id, 'site/models/w.bin')).toBe('weights');
   });
-});
 
+  it('is never offered secret keeping by files/plan, nor is a share-holder; a member who may keep secrets still is', { timeout: 60_000 }, async () => {
+    const f = await peopleFilesFixture(cleanups);
+    await withRepository(f);
+    const items = [{ path: 'site/.env', size: 20 }, { path: 'site/certs/server.pem', size: 30 }, { path: 'site/notes.md', size: 5 }];
+    const plan = async (who: Parameters<typeof f.call>[0]) => {
+      const answer = await f.call(who, 'POST', `/api/projects/${f.shared.id}/files/plan`, { items });
+      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+      return answer.body as { items: Array<{ path: string; keep: string; secret?: true }>; canKeep: boolean; canKeepSecrets: boolean };
+    };
+    // Its person, in the console: a .env and a key are best kept as secrets.
+    const member = await plan('grace');
+    expect([member.canKeep, member.canKeepSecrets]).toEqual([true, true]);
+    expect(member.items.map((item) => [item.path, item.keep])).toEqual([['site/.env', 'secret'], ['site/certs/server.pem', 'secret'], ['site/notes.md', 'git']]);
+    // Their Files-only token: data yes, secrets never — each looks like credentials (left out until chosen), never a secret.
+    const made = await f.call('grace', 'POST', '/api/user/tokens', { name: 'Grace’s Mac', expiresInDays: 30, files: true });
+    const filesOnly = await plan({ bearer: made.body.token as string });
+    expect([filesOnly.canKeep, filesOnly.canKeepSecrets]).toEqual([true, false]);
+    expect(filesOnly.items.map((item) => [item.path, item.keep, item.secret ?? false]))
+      .toEqual([['site/.env', 'git', true], ['site/certs/server.pem', 'git', true], ['site/notes.md', 'git', false]]);
+    // Someone the folder is shared with to edit: the same.
+    const priya = await f.identity.createUser({ name: 'Priya', email: 'priya@example.test', password: PASSWORD });
+    await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(priya.id);
+    const own = await f.store.createOrganization({ name: 'Priya Co', ownerUserId: priya.id });
+    await f.authorization.bootstrapOrganizationOwner('system:test', priya.id, own.id);
+    const shared = await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'site', people: ['priya@example.test'], access: 'write' });
+    expect(shared.status, JSON.stringify(shared.body)).toBe(200);
+    const minted = await fetch(`${f.server.url}/api/user/tokens`, { method: 'POST', headers: { cookie: await f.signIn('priya@example.test'), origin: f.server.url,
+      'content-type': 'application/json' }, body: JSON.stringify({ name: 'Priya', expiresInDays: 30 }) });
+    expect(minted.status).toBe(201);
+    const holder = await plan({ bearer: (await minted.json() as any).token as string });
+    expect(holder.canKeepSecrets).toBe(false);
+    expect(holder.items.filter((item) => item.keep === 'secret')).toEqual([]);
+  });
+});

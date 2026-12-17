@@ -195,7 +195,7 @@ export interface UploadPlan {
   why?: string;
   /** Already in data: nothing else is possible. */
   fixed?: true;
-  /** In data, but it looks like credentials: asked about, left out until chosen. */
+  /** It looks like credentials and isn't recommended as a secret (inside data, or the caller can't keep secrets): asked about, left out until chosen. */
   secret?: true;
 }
 
@@ -203,14 +203,18 @@ export interface UploadPlan {
 export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 
 /** The recommendation for one file, from its name, size and whether Git ignores it. Pure. */
-export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean }): UploadPlan {
+export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean; secrets?: boolean }): UploadPlan {
   const name = path.split('/').pop() ?? path;
   // Inside data (a project's top level too) a file that looks like credentials is still never uploaded unasked:
   // the dialog shows it, left out until its person chooses to upload it.
   if (facts.inData) return likelySecret(name) && !exampleEnvironmentFile(name)
     ? { path, keep: 'data', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', fixed: true, secret: true }
     : { path, keep: 'data', why: 'Inside data', fixed: true };
-  if (likelySecret(name) && !exampleEnvironmentFile(name)) return { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
+  // A caller who may not keep secrets (a Files-only token, a share-holder) is never offered one: it looks like credentials,
+  // so it is asked about and left out until chosen, as inside data.
+  if (likelySecret(name) && !exampleEnvironmentFile(name)) return facts.secrets === false
+    ? { path, keep: 'git', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', secret: true }
+    : { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
   if (facts.ignored) return { path, keep: 'data', why: 'Git ignores it' };
   if (size >= LARGE_FILE_BYTES) return { path, keep: 'data', why: 'Over 50 MB' };
   if (sqliteDatabase(name)) return { path, keep: 'data', why: 'A database' };
@@ -440,7 +444,8 @@ export class ProjectFileChanges {
 
   /** Where each upload (`path` where it lands, `size`) is best kept, in a
    * branch view: in Git, as data, or as a secret (`planUpload`). */
-  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>): Promise<UploadPlan[]> {
+  /** Where each upload is best kept; `secrets`: whether the caller may keep secrets (ApplyOptions.maySecret's answer), never offered otherwise. */
+  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>, options: { secrets: boolean }): Promise<UploadPlan[]> {
     const places = await this.deps.files.writePlaces(projectId, view);
     if (places.kind === 'world') return items.map((item) => ({ path: item.path, keep: 'git' }));
     const valid = items.filter((item) => { try { return splitPath(item.path).length > 0; } catch { return false; } });
@@ -450,7 +455,7 @@ export class ProjectFileChanges {
       const segments = splitPath(item.path);
       // At the top level of a project that can hold files there, a file becomes its top-level data.
       const inData = Boolean(placeOf(segments, places.mounts, places.checkouts).mount) || (open && outsidePlaces(segments, places));
-      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path) });
+      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path), secrets: options.secrets });
     });
   }
 
