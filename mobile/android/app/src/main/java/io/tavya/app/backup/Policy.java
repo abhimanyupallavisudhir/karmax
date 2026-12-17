@@ -94,6 +94,13 @@ public final class Policy {
         return Math.min(seconds, max) * 1000;
     }
 
+    /** When a file the phone could not read is tried again: 1 min, doubling to 6 h (never skipped for it). */
+    public static long readBackoffMs(int attempt) {
+        long seconds = 60;
+        for (int i = 0; i < attempt && seconds < 21_600; i++) seconds *= 2;
+        return Math.min(seconds, 21_600) * 1000;
+    }
+
     /** The next part's size after `bytes` went in `ms`. */
     public static long nextPart(long bytes, long ms) {
         double rate = bytes / (double) Math.max(ms, 50) * 1000;

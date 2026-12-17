@@ -77,6 +77,17 @@ public final class BackupServer {
         return names
     }
 
+    /// Which sign-in this is (the device token's grant), or nil when unknown.
+    public func account() -> String? { tokens.account() }
+
+    /// SHA-256 (hex) of the file at `path` as tavya has it now, or nil when there is none.
+    public func hash(_ path: String) throws -> String? {
+        var request = BackupRequest(method: "GET", url: url(files + "/raw", [URLQueryItem(name: "path", value: path)]))
+        request.hashBody = true
+        let r = try call(request, .list)
+        return r.status == 200 ? r.text : nil
+    }
+
     /// A new resumable upload of `size` bytes for `path`: its address.
     public func create(path: String, filename: String, size: Int64) throws -> String {
         var request = BackupRequest(method: "POST", url: url(files + "/uploads"))

@@ -55,6 +55,9 @@ public final class Server {
         this.tokens = tokens;
     }
 
+    /** Which sign-in this is (the device token's grant), or null when unknown. */
+    public String account() { return tokens.account(); }
+
     private String files() { return origin + "/api/projects/" + enc(projectId) + "/files"; }
 
     /** Sends with the access token; once more with a fresh one after a 401; no answer = status 0. */
@@ -93,6 +96,14 @@ public final class Server {
             if (name != null) names.put(name, "directory".equals(Json.str(e, "kind")) ? -2L : Json.num(e, "size", -1));
         }
         return names;
+    }
+
+    /** SHA-256 (hex) of the file at `path` as tavya has it now, or null when there is none (read and hashed as it streams). */
+    public String hash(String path) throws Answer {
+        Request request = new Request("GET", files() + "/raw?path=" + enc(path));
+        request.hashBody = true;
+        Response r = call(request, Policy.Step.LIST);
+        return r.status == 200 ? r.text : null;
     }
 
     /** A new resumable upload of `size` bytes for `path`: its address. */

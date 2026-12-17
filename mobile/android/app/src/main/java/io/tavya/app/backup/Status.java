@@ -11,6 +11,8 @@ public final class Status {
     public int done;
     public int total;
     public int skipped;
+    /** Files the phone could not read (tried again later, never skipped). */
+    public int unread;
     public String reason;
     public String detail;
     public long at;
@@ -18,12 +20,12 @@ public final class Status {
 
     public Status copy() {
         Status s = new Status();
-        s.state = state; s.done = done; s.total = total; s.skipped = skipped; s.reason = reason; s.detail = detail; s.at = at; s.next = next;
+        s.state = state; s.done = done; s.total = total; s.skipped = skipped; s.unread = unread; s.reason = reason; s.detail = detail; s.at = at; s.next = next;
         return s;
     }
 
     public String toJson() {
-        return "{\"state\":" + Json.quote(state) + ",\"done\":" + done + ",\"total\":" + total + ",\"skipped\":" + skipped
+        return "{\"state\":" + Json.quote(state) + ",\"done\":" + done + ",\"total\":" + total + ",\"skipped\":" + skipped + ",\"unread\":" + unread
             + ",\"reason\":" + Json.quote(reason) + ",\"detail\":" + Json.quote(detail) + ",\"at\":" + at + ",\"next\":" + next + "}";
     }
 
@@ -37,6 +39,7 @@ public final class Status {
         s.done = (int) Json.num(m, "done", 0);
         s.total = (int) Json.num(m, "total", 0);
         s.skipped = (int) Json.num(m, "skipped", 0);
+        s.unread = (int) Json.num(m, "unread", 0);
         s.reason = Json.str(m, "reason");
         s.detail = Json.str(m, "detail");
         s.at = Json.num(m, "at", 0);

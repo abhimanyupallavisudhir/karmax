@@ -16,11 +16,16 @@ public final class Settings {
     public boolean wifiOnly = true;
     public boolean videos = true;
     public long since;
+    /** The device token's grant when it was turned on: a run as another grant (another person signed in) stops until the console says whose it is. */
+    public String grant;
+    /** Android: only the camera's folder (DCIM), not screenshots or messaging apps' media. */
+    public boolean cameraOnly = true;
 
     public String toJson() {
         return "{\"enabled\":" + enabled + ",\"projectId\":" + Json.quote(projectId) + ",\"projectName\":" + Json.quote(projectName)
             + ",\"organizationId\":" + Json.quote(organizationId) + ",\"owner\":" + Json.quote(owner)
-            + ",\"wifiOnly\":" + wifiOnly + ",\"videos\":" + videos + ",\"since\":" + since + "}";
+            + ",\"wifiOnly\":" + wifiOnly + ",\"videos\":" + videos + ",\"since\":" + since
+            + ",\"grant\":" + Json.quote(grant) + ",\"cameraOnly\":" + cameraOnly + "}";
     }
 
     public static Settings fromJson(String json) {
@@ -36,9 +41,11 @@ public final class Settings {
         s.wifiOnly = Json.bool(m, "wifiOnly", true);
         s.videos = Json.bool(m, "videos", true);
         s.since = Json.num(m, "since", 0);
+        s.grant = Json.str(m, "grant");
+        s.cameraOnly = Json.bool(m, "cameraOnly", true);
         return s;
     }
 
     /** What decides which assets are wanted: a change re-reads the whole library once. */
-    String scope() { return projectId + "|" + videos + "|" + since; }
+    String scope() { return projectId + "|" + videos + "|" + since + "|" + cameraOnly; }
 }

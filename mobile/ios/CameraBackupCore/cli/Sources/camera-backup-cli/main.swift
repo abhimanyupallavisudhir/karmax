@@ -7,12 +7,12 @@ import CameraBackupCore
 // [{key, file, name, created, video}] (sig = size + modified time).
 //
 //   camera-backup-cli <origin> <token> <projectId> <organizationId> <state dir> <manifest>
-//        [--parallel N] [--manual] [--since MS] [--no-videos] [--exit-after-bytes N]
+//        [--parallel N] [--manual] [--since MS] [--no-videos] [--exit-after-bytes N] [--exit-after-commit]
 
 var args = Array(CommandLine.arguments.dropFirst())
 let origin = URL(string: args[0])!, token = args[1], projectId = args[2], organizationId = args[3]
 let state = URL(fileURLWithPath: args[4]), manifest = URL(fileURLWithPath: args[5])
-var parallel = 3, manual = false, since: Int64 = 0, videos = true, exitAfter: Int64 = -1
+var parallel = 3, manual = false, since: Int64 = 0, videos = true, exitAfter: Int64 = -1, exitAfterCommit = false
 var i = 6
 while i < args.count {
     switch args[i] {
@@ -21,6 +21,7 @@ while i < args.count {
     case "--since": i += 1; since = Int64(args[i])!
     case "--no-videos": videos = false
     case "--exit-after-bytes": i += 1; exitAfter = Int64(args[i])!
+    case "--exit-after-commit": exitAfterCommit = true
     default: fatalError("unknown \(args[i])")
     }
     i += 1
@@ -47,7 +48,10 @@ final class CountingHttp: BackupHttp {
                 exit(137)
             }
         }
-        return try inner.send(request)
+        let response = try inner.send(request)
+        // --exit-after-commit: tavya applies the first files/changes, then the process dies before reading its answer.
+        if exitAfterCommit && request.url.path.hasSuffix("/files/changes") { fflush(stdout); exit(137) }
+        return response
     }
 }
 

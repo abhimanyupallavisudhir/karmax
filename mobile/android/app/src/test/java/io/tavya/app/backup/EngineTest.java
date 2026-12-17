@@ -41,9 +41,11 @@ public class EngineTest {
         @Override public void sleep(long ms) { clock[0] += ms; }
     };
 
+    String account = null;
     final Tokens tokens = new Tokens() {
         @Override public String token() throws SignedOut { if (token == null) throw new SignedOut("Signed out"); return token; }
         @Override public void forget() {}
+        @Override public String account() { return account; }
     };
 
     @Before
@@ -362,5 +364,142 @@ public class EngineTest {
         assertTrue(tavya.files.containsKey("Camera/2026/12/IMG_4.JPG"));
         assertEquals("done", run().state);
         assertEquals(5, tavya.files.size());
+    }
+
+    @Test
+    public void aCommitWhoseReplyIsLostIsAdoptedNotUploadedAgain() throws IOException {
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 40_000), false)
+              .put("image:2", "IMG_0002.HEIC", DEC, bytes("two", 30_000), false)
+              .put("image:3", "IMG_0003.HEIC", DEC, bytes("three", 20_000), false);
+        tavya.loseCommitReplies = 1;
+        Status status = run();
+        assertEquals("done", status.state);
+        assertEquals(3, status.done);
+        assertEquals(List.of("Camera/2026/12/IMG_0001.HEIC", "Camera/2026/12/IMG_0002.HEIC", "Camera/2026/12/IMG_0003.HEIC"), new ArrayList<>(tavya.files.keySet()));
+        for (List<byte[]> versions : tavya.files.values()) assertEquals(1, versions.size());
+        assertEquals("every byte sent once", 90_000, tavya.bytesReceived);
+        assertEquals(1, tavya.commits);
+        // And nothing more on the next run.
+        long received = tavya.bytesReceived;
+        assertEquals(0, run().total);
+        assertEquals(received, tavya.bytesReceived);
+    }
+
+    @Test
+    public void killedAfterTheCommitBeforeRecordingItTheNextRunAdoptsTheFiles() throws IOException {
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 40_000), false)
+              .put("image:2", "IMG_0002.HEIC", DEC, bytes("two", 30_000), false);
+        Engine.killAfterCommit = true;
+        try { run(); } catch (Engine.Killed expected) { /* the app was killed */ } finally { Engine.killAfterCommit = false; }
+        assertEquals(2, tavya.files.size());
+        long received = tavya.bytesReceived;
+        Status status = run();
+        assertEquals("done", status.state);
+        assertEquals(2, tavya.files.size());
+        for (List<byte[]> versions : tavya.files.values()) assertEquals(1, versions.size());
+        assertEquals("nothing sent again", received, tavya.bytesReceived);
+        assertEquals(0, tavya.count("POST /api/projects/p1/files/uploads") - 2);
+    }
+
+    @Test
+    public void anEditWhoseCommitReplyIsLostIsOneNewVersion() throws IOException {
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 40_000), false);
+        run();
+        photos.edit("image:1", bytes("one, brighter", 41_000));
+        tavya.loseCommitReplies = 1;
+        assertEquals("done", run().state);
+        assertEquals(2, tavya.files.get("Camera/2026/12/IMG_0001.HEIC").size());
+        assertEquals(1, tavya.files.size());
+    }
+
+    @Test
+    public void aFileThereWithTheSameNameAndSizeButOtherBytesIsNotAdopted() throws IOException {
+        tavya.files.put("Camera/2026/12/IMG_0001.HEIC", new ArrayList<>(List.of(bytes("theirs", 5_000))));
+        photos.put("image:1042", "IMG_0001.HEIC", DEC, bytes("ours", 5_000), false);
+        assertEquals("done", run().state);
+        assertArrayEquals(bytes("ours", 5_000), tavya.files.get("Camera/2026/12/IMG_0001 (d9529d).HEIC").get(0));
+        assertArrayEquals(bytes("theirs", 5_000), tavya.files.get("Camera/2026/12/IMG_0001.HEIC").get(0));
+    }
+
+    @Test
+    public void aPhotoThePhoneCannotReadIsTriedAgainLaterNeverSkipped() throws IOException {
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 4_000), false)
+              .put("image:2", "IMG_0002.HEIC", DEC - 1, bytes("two", 4_000), false);
+        photos.unreadable.add("image:1");
+        Status first = run();
+        assertEquals("done", first.state);
+        assertEquals(1, first.done);
+        assertEquals(0, first.skipped);
+        assertEquals(1, first.unread);
+        // At once again: not read again before its wait.
+        int opened = photos.opened;
+        Status again = run();
+        assertEquals(opened, photos.opened);
+        assertEquals(1, again.unread);
+        // Many failures still never skip it; once readable it goes.
+        for (int i = 0; i < 5; i++) { clock[0] += 7 * 3_600_000L; run(); }
+        assertEquals(0, run().skipped);
+        photos.unreadable.clear();
+        clock[0] += 7 * 3_600_000L;
+        Status later = run();
+        assertEquals(1, later.done);
+        assertEquals(0, later.unread);
+        assertEquals(2, tavya.files.size());
+    }
+
+    @Test
+    public void photosChosenLaterUnderLimitedAccessAreFound() throws IOException {
+        photos.access = Access.LIMITED;
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 4_000), false);
+        run();
+        // The person chooses one more photo: it was on the phone all along (no new change).
+        photos.reveal("image:2", "IMG_0002.HEIC", DEC, bytes("two", 4_000));
+        assertEquals(1, run().done);
+        assertEquals(2, tavya.files.size());
+    }
+
+    @Test
+    public void cancelledItStopsBetweenFilesAndTheRestWaits() throws IOException {
+        for (int i = 0; i < 4; i++) photos.put("image:" + i, "IMG_" + i + ".JPG", DEC + i, bytes("p" + i, 2_000), false);
+        RecordStore store = new RecordStore(new File(dir, "records-p1.log"));
+        Engine engine = new Engine(settings, store, photos, new Server(tavya, "https://tavya.test", "p1", "o1", tokens), device, heard::add);
+        engine.parallel = 1;
+        Engine.afterFile = engine::cancel;
+        Status status;
+        try { status = engine.run(Long.MAX_VALUE, false); } finally { Engine.afterFile = null; store.close(); }
+        assertEquals("uploading", status.state);
+        assertEquals(1, status.done);
+        assertEquals("what was sent is written", 1, tavya.files.size());
+        assertEquals("done", run().state);
+        assertEquals(4, tavya.files.size());
+    }
+
+    @Test
+    public void anotherAccountOnThePhoneStopsItUntilTheConsoleSaysWhose() throws IOException {
+        photos.put("image:1", "IMG_0001.HEIC", DEC, bytes("one", 4_000), false);
+        settings.grant = "grant-of-a";
+        account = "grant-of-b";
+        Status stopped = run();
+        assertEquals("stopped", stopped.state);
+        assertEquals("other-account", stopped.reason);
+        assertTrue(tavya.requests.isEmpty());
+        account = "grant-of-a";
+        assertEquals("done", run().state);
+    }
+
+    @Test
+    public void aNameTakenAtEveryCandidateSkipsOnlyThatFile() throws IOException {
+        photos.put("image:7", "IMG_0007.HEIC", DEC, bytes("seven", 5_000), false)
+              .put("image:8", "IMG_0008.HEIC", DEC, bytes("eight", 5_000), false);
+        Engine.beforeCommit = () -> {
+            tavya.files.put("Camera/2026/12/IMG_0007.HEIC", new ArrayList<>(List.of(bytes("a", 10))));
+            tavya.files.put("Camera/2026/12/" + Names.clash("IMG_0007.HEIC", "image:7", false), new ArrayList<>(List.of(bytes("b", 11))));
+            tavya.files.put("Camera/2026/12/" + Names.clash("IMG_0007.HEIC", "image:7", true), new ArrayList<>(List.of(bytes("c", 12))));
+        };
+        Status status;
+        try { status = run(); } finally { Engine.beforeCommit = null; }
+        assertEquals("done", status.state);
+        assertArrayEquals(bytes("eight", 5_000), tavya.files.get("Camera/2026/12/IMG_0008.HEIC").get(0));
+        assertEquals(1, tavya.files.get("Camera/2026/12/IMG_0007.HEIC").size());
     }
 }

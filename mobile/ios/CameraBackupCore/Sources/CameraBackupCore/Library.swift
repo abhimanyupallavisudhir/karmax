@@ -31,4 +31,10 @@ public protocol BackupTokens {
     /// A current access token; throws BackupSignedOut when the phone is signed out.
     func token() throws -> String
     func forget()
+    /// Which sign-in this is (the device token's grant), or nil when unknown.
+    func account() -> String?
+}
+
+public extension BackupTokens {
+    func account() -> String? { nil }
 }

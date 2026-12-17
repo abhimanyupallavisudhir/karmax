@@ -66,9 +66,21 @@ public final class UrlHttp implements Http {
             for (Map.Entry<String, List<String>> h : c.getHeaderFields().entrySet())
                 if (h.getKey() != null && !h.getValue().isEmpty()) headers.put(h.getKey().toLowerCase(Locale.ROOT), h.getValue().get(0));
             InputStream body = status >= 400 ? c.getErrorStream() : (request.method.equals("HEAD") ? null : c.getInputStream());
+            if (request.hashBody && status == 200 && body != null) return new Response(status, headers, hash(body));
             return new Response(status, headers, body == null ? "" : read(body));
         } finally {
             c.disconnect();
+        }
+    }
+
+    private static String hash(InputStream in) throws IOException {
+        try (InputStream stream = in) {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            for (int n; (n = stream.read(buffer)) > 0; ) digest.update(buffer, 0, n);
+            return Names.hex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException(e);
         }
     }
 

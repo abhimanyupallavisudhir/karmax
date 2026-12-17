@@ -15,6 +15,7 @@ final class EngineTests: XCTestCase {
     var wifi = true
     var token: String? = "good"
     var heard: [BackupStatus] = []
+    var account: String?
 
     final class TestDevice: BackupDevice {
         unowned let test: EngineTests
@@ -30,6 +31,7 @@ final class EngineTests: XCTestCase {
         init(_ test: EngineTests) { self.test = test }
         func token() throws -> String { guard let t = test.token else { throw BackupSignedOut() }; return t }
         func forget() {}
+        func account() -> String? { test.account }
     }
 
     override func setUpWithError() throws {
@@ -42,6 +44,7 @@ final class EngineTests: XCTestCase {
         settings.projectId = "p1"
         settings.organizationId = "o1"
         clock = Self.dec + 86_400_000
+        account = nil
     }
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
@@ -290,5 +293,122 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(third.count, 2)
         third.close()
         XCTAssertLessThan(try String(contentsOf: url, encoding: .utf8).split(separator: "\n").count, 1_200)
+    }
+
+    func testACommitWhoseReplyIsLostIsAdoptedNotUploadedAgain() throws {
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 40_000))
+            .put("image:2", "IMG_0002.HEIC", Self.dec, bytes("two", 30_000))
+            .put("image:3", "IMG_0003.HEIC", Self.dec, bytes("three", 20_000))
+        tavya.loseCommitReplies = 1
+        let status = try backup()
+        XCTAssertEqual(status.state, "done")
+        XCTAssertEqual(status.done, 3)
+        XCTAssertEqual(tavya.files.keys.sorted(), ["Camera/2026/12/IMG_0001.HEIC", "Camera/2026/12/IMG_0002.HEIC", "Camera/2026/12/IMG_0003.HEIC"])
+        for versions in tavya.files.values { XCTAssertEqual(versions.count, 1) }
+        XCTAssertEqual(tavya.bytesReceived, 90_000)
+        XCTAssertEqual(tavya.commits, 1)
+        let received = tavya.bytesReceived
+        XCTAssertEqual(try backup().total, 0)
+        XCTAssertEqual(tavya.bytesReceived, received)
+    }
+
+    func testKilledAfterTheCommitBeforeRecordingItTheNextRunAdoptsTheFiles() throws {
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 40_000)).put("image:2", "IMG_0002.HEIC", Self.dec, bytes("two", 30_000))
+        BackupEngine.killAfterCommit = true
+        XCTAssertThrowsError(try backup())
+        BackupEngine.killAfterCommit = false
+        XCTAssertEqual(tavya.files.count, 2)
+        let received = tavya.bytesReceived
+        XCTAssertEqual(try backup().state, "done")
+        XCTAssertEqual(tavya.files.count, 2)
+        for versions in tavya.files.values { XCTAssertEqual(versions.count, 1) }
+        XCTAssertEqual(tavya.bytesReceived, received)
+        XCTAssertEqual(tavya.count("POST /api/projects/p1/files/uploads"), 2)
+    }
+
+    func testAnEditWhoseCommitReplyIsLostIsOneNewVersion() throws {
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 40_000))
+        try backup()
+        photos.edit("image:1", bytes("one, brighter", 41_000))
+        tavya.loseCommitReplies = 1
+        XCTAssertEqual(try backup().state, "done")
+        XCTAssertEqual(tavya.files["Camera/2026/12/IMG_0001.HEIC"]?.count, 2)
+        XCTAssertEqual(tavya.files.count, 1)
+    }
+
+    func testAFileThereWithTheSameNameAndSizeButOtherBytesIsNotAdopted() throws {
+        tavya.files["Camera/2026/12/IMG_0001.HEIC"] = [bytes("theirs", 5_000)]
+        photos.put("image:1042", "IMG_0001.HEIC", Self.dec, bytes("ours", 5_000))
+        XCTAssertEqual(try backup().state, "done")
+        XCTAssertEqual(tavya.files["Camera/2026/12/IMG_0001 (d9529d).HEIC"]?.first, bytes("ours", 5_000))
+        XCTAssertEqual(tavya.files["Camera/2026/12/IMG_0001.HEIC"]?.first, bytes("theirs", 5_000))
+    }
+
+    func testAPhotoThePhoneCannotReadIsTriedAgainLaterNeverSkipped() throws {
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 4_000)).put("image:2", "IMG_0002.HEIC", Self.dec - 1, bytes("two", 4_000))
+        photos.unreadable.insert("image:1")
+        let first = try backup()
+        XCTAssertEqual(first.done, 1)
+        XCTAssertEqual(first.skipped, 0)
+        XCTAssertEqual(first.unread, 1)
+        let opened = photos.opened
+        XCTAssertEqual(try backup().unread, 1)
+        XCTAssertEqual(photos.opened, opened)
+        for _ in 0..<5 { clock += 7 * 3_600_000; try backup() }
+        XCTAssertEqual(try backup().skipped, 0)
+        photos.unreadable.removeAll()
+        clock += 7 * 3_600_000
+        let later = try backup()
+        XCTAssertEqual(later.done, 1)
+        XCTAssertEqual(later.unread, 0)
+        XCTAssertEqual(tavya.files.count, 2)
+    }
+
+    func testPhotosChosenLaterUnderLimitedAccessAreFound() throws {
+        photos.access = .limited
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 4_000))
+        try backup()
+        photos.reveal("image:2", "IMG_0002.HEIC", Self.dec, bytes("two", 4_000))
+        XCTAssertEqual(try backup().done, 1)
+        XCTAssertEqual(tavya.files.count, 2)
+    }
+
+    func testCancelledItStopsBetweenFilesAndTheRestWaits() throws {
+        for i in 0..<4 { photos.put("image:\(i)", "IMG_\(i).JPG", Self.dec + Int64(i), bytes("p\(i)", 2_000)) }
+        let store = try BackupRecordStore(url: dir.appendingPathComponent("records-p1.log"))
+        let engine = engine(store)
+        BackupEngine.afterFile = { engine.cancel() }
+        let status = try engine.run()
+        BackupEngine.afterFile = nil
+        store.close()
+        XCTAssertEqual(status.state, "uploading")
+        XCTAssertEqual(status.done, 1)
+        XCTAssertEqual(tavya.files.count, 1)
+        XCTAssertEqual(try backup().state, "done")
+        XCTAssertEqual(tavya.files.count, 4)
+    }
+
+    func testAnotherAccountOnThePhoneStopsIt() throws {
+        photos.put("image:1", "IMG_0001.HEIC", Self.dec, bytes("one", 4_000))
+        settings.grant = "grant-of-a"
+        account = "grant-of-b"
+        let stopped = try backup()
+        XCTAssertEqual(stopped.reason, "other-account")
+        XCTAssertTrue(tavya.requests.isEmpty)
+        account = "grant-of-a"
+        XCTAssertEqual(try backup().state, "done")
+    }
+
+    func testANameTakenAtEveryCandidateSkipsOnlyThatFile() throws {
+        photos.put("image:7", "IMG_0007.HEIC", Self.dec, bytes("seven", 5_000)).put("image:8", "IMG_0008.HEIC", Self.dec, bytes("eight", 5_000))
+        BackupEngine.beforeCommit = { [unowned self] in
+            self.tavya.files["Camera/2026/12/IMG_0007.HEIC"] = [bytes("a", 10)]
+            self.tavya.files["Camera/2026/12/" + BackupNames.clash("IMG_0007.HEIC", key: "image:7", longer: false)] = [bytes("b", 11)]
+            self.tavya.files["Camera/2026/12/" + BackupNames.clash("IMG_0007.HEIC", key: "image:7", longer: true)] = [bytes("c", 12)]
+        }
+        defer { BackupEngine.beforeCommit = nil }
+        XCTAssertEqual(try backup().state, "done")
+        XCTAssertEqual(tavya.files["Camera/2026/12/IMG_0008.HEIC"]?.first, bytes("eight", 5_000))
+        XCTAssertEqual(tavya.files["Camera/2026/12/IMG_0007.HEIC"]?.count, 1)
     }
 }

@@ -40,6 +40,8 @@ final class FakeTavya implements Http {
     boolean full = false;          // quota used up: creates and commits answer 507
     long dropPartAfter = -1;       // cut the next part after this many of its bytes
     boolean listForbidden = false;
+    int loseCommitReplies = 0;     // apply the next commits, then drop the connection before the answer
+    int commits;                   // files/changes calls that were applied
 
     @Override
     public synchronized Response send(Request request) throws IOException {
@@ -50,6 +52,14 @@ final class FakeTavya implements Http {
         requests.add(method + " " + path + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()));
         if (!"Bearer good".equals(request.headers.get("authorization"))) return answer(401, "{\"error\":\"sign in\"}");
         if (path.equals("/api/projects/p1/files") && method.equals("GET")) return list(query(uri).get("path"));
+        if (path.equals("/api/projects/p1/files/raw") && method.equals("GET")) {
+            List<byte[]> versions = files.get(query(uri).get("path"));
+            if (versions == null) return answer(404, "{\"error\":\"Nothing here\"}");
+            byte[] newest = versions.get(versions.size() - 1);
+            if (!request.hashBody) return answer(200, new String(newest, StandardCharsets.ISO_8859_1));
+            try { return answer(200, Names.hex(java.security.MessageDigest.getInstance("SHA-256").digest(newest))); }
+            catch (Exception e) { throw new IOException(e); }
+        }
         if (path.equals("/api/projects/p1/files/uploads") && method.equals("POST")) return create(request);
         if (path.startsWith("/api/projects/p1/files/uploads/")) {
             Upload upload = uploads.get(path.substring(path.lastIndexOf('/') + 1));
@@ -57,7 +67,12 @@ final class FakeTavya implements Http {
             if (method.equals("HEAD")) return answer(200, "", "upload-offset", String.valueOf(upload.bytes.size()));
             if (method.equals("PATCH")) return patch(upload, request);
         }
-        if (path.equals("/api/projects/p1/files/changes") && method.equals("POST")) return changes(new String(request.body, StandardCharsets.UTF_8));
+        if (path.equals("/api/projects/p1/files/changes") && method.equals("POST")) {
+            Response answer = changes(new String(request.body, StandardCharsets.UTF_8));
+            if (answer.status == 200) commits++;
+            if (answer.status == 200 && loseCommitReplies > 0) { loseCommitReplies--; throw new IOException("connection reset after the commit"); }
+            return answer;
+        }
         if (path.equals("/api/organizations/o1/storage-usage")) return answer(200, full ? "{\"usedBytes\":100,\"quotaBytes\":100,\"state\":\"full\"}" : "{\"usedBytes\":10,\"quotaBytes\":100,\"state\":\"ok\"}");
         return answer(404, "{\"error\":\"Nothing here\"}");
     }
@@ -128,7 +143,9 @@ final class FakeTavya implements Http {
         for (Map<String, Object> op : changes) {
             if (!"write".equals(op.get("op"))) return answer(400, "{\"error\":\"only writes\"}");
             Upload upload = uploads.get((String) op.get("upload"));
-            if (upload == null || upload.bytes.size() != upload.size) return answer(409, "{\"error\":\"not complete\"}");
+            // As the server: an upload already written (or expired) is gone; one not complete is a conflict.
+            if (upload == null) return answer(400, "{\"error\":\"That upload is gone\"}");
+            if (upload.bytes.size() != upload.size) return answer(409, "{\"error\":\"not complete\"}");
             if (op.containsKey("expect") && op.get("expect") == null && files.containsKey((String) op.get("path")))
                 return answer(409, "{\"error\":\"already exists.\"}");
         }

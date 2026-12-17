@@ -19,6 +19,8 @@ final class FakeTavya: BackupHttp {
     var commitStatusTimes = 0
     var full = false
     var dropPartAfter: Int64 = -1
+    var loseCommitReplies = 0
+    var commits = 0
 
     func send(_ request: BackupRequest) throws -> BackupResponse {
         lock.lock(); defer { lock.unlock() }
@@ -31,13 +33,22 @@ final class FakeTavya: BackupHttp {
         if path == "/api/projects/p1/files" && method == "GET" {
             return list(components.queryItems?.first { $0.name == "path" }?.value ?? "")
         }
+        if path == "/api/projects/p1/files/raw" && method == "GET" {
+            guard let newest = files[components.queryItems?.first { $0.name == "path" }?.value ?? ""]?.last else { return answer(404, "{\"error\":\"Nothing here\"}") }
+            return answer(200, request.hashBody ? BackupSHA256.hex(newest) : String(decoding: newest, as: UTF8.self))
+        }
         if path == "/api/projects/p1/files/uploads" && method == "POST" { return create(request) }
         if path.hasPrefix("/api/projects/p1/files/uploads/") {
             guard let upload = uploads[String(path.split(separator: "/").last!)] else { return answer(404, "{}") }
             if method == "HEAD" { return answer(200, "", ["upload-offset": String(upload.bytes.count)]) }
             if method == "PATCH" { return try patch(upload, request) }
         }
-        if path == "/api/projects/p1/files/changes" && method == "POST" { return changes(request.body!) }
+        if path == "/api/projects/p1/files/changes" && method == "POST" {
+            let reply = changes(request.body!)
+            if reply.status == 200 { commits += 1 }
+            if reply.status == 200 && loseCommitReplies > 0 { loseCommitReplies -= 1; throw URLError(.networkConnectionLost) }
+            return reply
+        }
         if path == "/api/organizations/o1/storage-usage" {
             return answer(200, full ? "{\"usedBytes\":100,\"quotaBytes\":100,\"state\":\"full\"}" : "{\"usedBytes\":10,\"quotaBytes\":100,\"state\":\"ok\"}")
         }
@@ -94,7 +105,9 @@ final class FakeTavya: BackupHttp {
         if full { return answer(507, "{\"error\":\"Not enough storage\"}") }
         let changes = (try! JSONSerialization.jsonObject(with: body) as! [String: Any])["changes"] as! [[String: Any]]
         for op in changes {
-            guard let upload = uploads[op["upload"] as! String], Int64(upload.bytes.count) == upload.size else { return answer(409, "{\"error\":\"not complete\"}") }
+            // As the server: an upload already written (or expired) is gone; one not complete is a conflict.
+            guard let upload = uploads[op["upload"] as! String] else { return answer(400, "{\"error\":\"That upload is gone\"}") }
+            if Int64(upload.bytes.count) != upload.size { return answer(409, "{\"error\":\"not complete\"}") }
             if op.keys.contains("expect") && op["expect"] is NSNull && files[op["path"] as! String] != nil { return answer(409, "{\"error\":\"already exists.\"}") }
         }
         for op in changes {
@@ -122,8 +135,18 @@ final class MemoryLibrary: BackupLibrary {
     var access: BackupAccess = .granted
     var generation: Int64 = 0
     var opened = 0
+    /// Keys whose bytes can't be read now (an iCloud original that will not download, say).
+    var unreadable = Set<String>()
 
     init(dir: URL) { self.dir = dir }
+
+    /// An asset that became visible without changing (chosen later under limited access).
+    func reveal(_ key: String, _ name: String, _ created: Int64, _ bytes: Data) {
+        let file = dir.appendingPathComponent("revealed-\(key.replacingOccurrences(of: ":", with: "_"))")
+        try! bytes.write(to: file)
+        if items[key] == nil { order.append(key) }
+        items[key] = Item(asset: BackupAsset(key: key, name: name, created: created, size: Int64(bytes.count), sig: "r:\(bytes.count)", video: false), file: file, generation: 0)
+    }
 
     @discardableResult
     func put(_ key: String, _ name: String, _ created: Int64, _ bytes: Data, video: Bool = false) -> MemoryLibrary {
@@ -144,13 +167,14 @@ final class MemoryLibrary: BackupLibrary {
     func delete(_ key: String) { items[key] = nil; order.removeAll { $0 == key } }
 
     func changes(since cursor: String?) throws -> (assets: [BackupAsset], cursor: String?) {
-        let since = Int64(cursor ?? "0") ?? 0
+        let since = cursor.flatMap { Int64($0) } ?? -1
         return (order.compactMap { items[$0] }.filter { $0.generation > since }.map { $0.asset }, String(generation))
     }
 
     func open(_ key: String) throws -> BackupSource {
         guard let item = items[key] else { throw BackupAssetGone() }
         opened += 1
+        if unreadable.contains(key) { throw CocoaError(.fileReadUnknown) }
         return FileSource(file: item.file, size: item.asset.size)
     }
 

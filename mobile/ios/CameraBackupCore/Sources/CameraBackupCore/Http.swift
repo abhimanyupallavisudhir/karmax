@@ -12,6 +12,8 @@ public struct BackupRequest {
     public var file: URL?
     public var offset: Int64 = 0
     public var length: Int64 = 0
+    /// Answer the SHA-256 (hex) of the response body as `text`: a file read only to compare it.
+    public var hashBody = false
 
     public init(method: String, url: URL) { self.method = method; self.url = url }
 }
@@ -88,7 +90,19 @@ public final class URLSessionBackupHttp: BackupHttp {
             done.signal()
         }
         var temp: URL?
-        if request.file != nil {
+        if request.hashBody {
+            // A file read only to compare it: downloaded to a temporary file and hashed as it streams, never held in memory.
+            session.downloadTask(with: urlRequest) { file, response, error in
+                if let error { result = .failure(error); done.signal(); return }
+                let http = response as? HTTPURLResponse
+                var headers: [String: String] = [:]
+                for (name, value) in http?.allHeaderFields ?? [:] { headers[String(describing: name).lowercased()] = String(describing: value) }
+                let status = http?.statusCode ?? 0
+                let text = status == 200 ? (file.flatMap { try? BackupSHA256.hex(file: $0) } ?? "") : (file.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "")
+                result = .success(BackupResponse(status: status, headers: headers, text: text))
+                done.signal()
+            }.resume()
+        } else if request.file != nil {
             let (file, made) = try BackupParts.file(for: request)
             if made { temp = file }
             urlRequest.setValue(String(request.length), forHTTPHeaderField: "content-length")

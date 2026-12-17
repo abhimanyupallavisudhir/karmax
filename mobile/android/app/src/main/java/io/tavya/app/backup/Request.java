@@ -12,6 +12,8 @@ public final class Request {
     public Source source;
     public long offset;
     public long length;
+    /** Answer the SHA-256 (hex) of the response body as `text`, not the body: a file read only to compare it. */
+    public boolean hashBody;
 
     public Request(String method, String url) { this.method = method; this.url = url; }
 

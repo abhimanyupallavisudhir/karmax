@@ -52,6 +52,14 @@ public enum BackupPolicy {
         return min(seconds, top) * 1000
     }
 
+    /// When a file the phone could not read is tried again: 1 min, doubling to 6 h (never skipped for it).
+    public static func readBackoffMs(attempt: Int) -> Int64 {
+        var seconds: Int64 = 60
+        var i = 0
+        while i < attempt && seconds < 21_600 { seconds *= 2; i += 1 }
+        return min(seconds, 21_600) * 1000
+    }
+
     /// The next part's size after `bytes` went in `ms`: ~20 s of sending, within [partMin, partMax].
     public static func nextPart(bytes: Int64, ms: Int64) -> Int64 {
         let rate = Double(bytes) / Double(max(ms, 50)) * 1000

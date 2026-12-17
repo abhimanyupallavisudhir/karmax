@@ -8,4 +8,6 @@ public interface Tokens {
     String token() throws IOException;
     /** The token was refused: the next token() refreshes. */
     void forget();
+    /** Which sign-in this is (the device token's grant), or null when unknown. */
+    default String account() { return null; }
 }

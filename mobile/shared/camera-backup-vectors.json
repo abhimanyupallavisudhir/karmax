@@ -76,7 +76,10 @@
     { "reason": "no-permission", "attempt": 0, "seconds": 3600 },
     { "reason": "no-permission", "attempt": 3, "seconds": 28800 },
     { "reason": "no-permission", "attempt": 5, "seconds": 86400 },
-    { "reason": "no-permission", "attempt": 50, "seconds": 86400 }
+    { "reason": "no-permission", "attempt": 50, "seconds": 86400 },
+    { "reason": "unreadable", "attempt": 0, "seconds": 60, "why": "the phone could not read it: tried again, never skipped" },
+    { "reason": "unreadable", "attempt": 3, "seconds": 480 },
+    { "reason": "unreadable", "attempt": 9, "seconds": 21600 }
   ],
   "parts": [
     { "bytes": 8388608, "ms": 1000, "next": 67108864, "why": "fast: capped at 64 MiB, so a kill re-sends at most that" },

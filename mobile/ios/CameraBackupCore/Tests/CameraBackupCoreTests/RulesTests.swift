@@ -48,8 +48,10 @@ final class RulesTests: XCTestCase {
 
     func testBackoffGrowsAndIsBounded() throws {
         for v in try list("backoff") {
-            XCTAssertEqual(BackupPolicy.backoffMs(BackupPolicy.Outcome(rawValue: v["reason"] as! String)!, attempt: v["attempt"] as! Int),
-                           (v["seconds"] as! NSNumber).int64Value * 1000)
+            let attempt = v["attempt"] as! Int, reason = v["reason"] as! String
+            let ms = reason == "unreadable" ? BackupPolicy.readBackoffMs(attempt: attempt)
+                : BackupPolicy.backoffMs(BackupPolicy.Outcome(rawValue: reason)!, attempt: attempt)
+            XCTAssertEqual(ms, (v["seconds"] as! NSNumber).int64Value * 1000, "\(reason) #\(attempt)")
         }
     }
 

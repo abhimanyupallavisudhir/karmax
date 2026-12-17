@@ -65,9 +65,12 @@ public class RulesTest {
 
     @Test
     public void backoffGrowsAndIsBounded() throws Exception {
-        for (Map<String, Object> v : list("backoff"))
-            assertEquals(v.get("reason") + " #" + v.get("attempt"), ((Number) v.get("seconds")).longValue() * 1000,
-                Policy.backoffMs(Policy.Outcome.of((String) v.get("reason")), ((Number) v.get("attempt")).intValue()));
+        for (Map<String, Object> v : list("backoff")) {
+            int attempt = ((Number) v.get("attempt")).intValue();
+            long ms = "unreadable".equals(v.get("reason")) ? Policy.readBackoffMs(attempt)
+                : Policy.backoffMs(Policy.Outcome.of((String) v.get("reason")), attempt);
+            assertEquals(v.get("reason") + " #" + attempt, ((Number) v.get("seconds")).longValue() * 1000, ms);
+        }
     }
 
     @Test

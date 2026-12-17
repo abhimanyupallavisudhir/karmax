@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * [{key, file, name, created, video}] (sig = size + modified time).
  *
  *   java io.tavya.app.backup.Cli <origin> <token> <projectId> <organizationId> <state dir> <manifest>
- *        [--parallel N] [--manual] [--since MS] [--no-videos] [--exit-after-bytes N]
+ *        [--parallel N] [--manual] [--since MS] [--no-videos] [--exit-after-bytes N] [--exit-after-commit]
  *
  * Prints each status as a JSON line, then {"result":…} with bytes sent, time and peak heap.
  * --exit-after-bytes ends the process abruptly (a kill) once that many bytes were read for parts.
@@ -37,6 +37,7 @@ public final class Cli {
         long since = 0;
         boolean videos = true;
         long exitAfter = -1;
+        boolean exitAfterCommit = false;
         for (int i = 6; i < args.length; i++) {
             switch (args[i]) {
                 case "--parallel": parallel = Integer.parseInt(args[++i]); break;
@@ -44,6 +45,7 @@ public final class Cli {
                 case "--since": since = Long.parseLong(args[++i]); break;
                 case "--no-videos": videos = false; break;
                 case "--exit-after-bytes": exitAfter = Long.parseLong(args[++i]); break;
+                case "--exit-after-commit": exitAfterCommit = true; break;
                 default: throw new IllegalArgumentException(args[i]);
             }
         }
@@ -82,7 +84,15 @@ public final class Cli {
         state.mkdirs();
         Status status;
         try (RecordStore store = new RecordStore(new File(state, "records-" + projectId + ".log"))) {
-            Engine engine = new Engine(settings, store, library, new Server(new UrlHttp(), origin, projectId, organizationId, tokens), device,
+            UrlHttp url = new UrlHttp();
+            boolean dieAfterCommit = exitAfterCommit;
+            // --exit-after-commit: tavya applies the first files/changes, then the process dies before reading its answer.
+            Http http = request -> {
+                Response response = url.send(request);
+                if (dieAfterCommit && request.url.endsWith("/files/changes")) { System.out.flush(); Runtime.getRuntime().halt(137); }
+                return response;
+            };
+            Engine engine = new Engine(settings, store, library, new Server(http, origin, projectId, organizationId, tokens), device,
                 s -> System.out.println(s.toJson()));
             engine.parallel = parallel;
             status = engine.run(Long.MAX_VALUE, manual);

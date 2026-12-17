@@ -177,6 +177,25 @@ describe('camera backup, end to end against a real tavya', () => {
       expect((await t.raw('Camera/2026/12/IMG_0005.HEIC')).toString()).toBe('theirs');
     }, 300_000);
 
+    it(`${label}: killed after tavya wrote its files but before it heard so, it adopts them: nothing sent twice, no renamed copies`, async (context) => {
+      const engine = engines[index]!;
+      if (engine.why) return context.skip(engine.why);
+      const t = await tavya();
+      const p = phone();
+      const a = p.put('image:1', 'IMG_0001.HEIC', DEC, crypto.randomBytes(300_000));
+      const b = p.put('image:2', 'IMG_0002.HEIC', DEC, crypto.randomBytes(200_000));
+      expect((await backup(engine, t, p, ['--exit-after-commit'])).code).toBe(137);
+      expect(await t.names('Camera/2026/12')).toEqual(['IMG_0001.HEIC', 'IMG_0002.HEIC']);
+      const again = await backup(engine, t, p);
+      expect(again.result!.result).toMatchObject({ state: 'done', done: 2 });
+      expect(again.result!.sent).toBe(0);
+      expect(await t.names('Camera/2026/12')).toEqual(['IMG_0001.HEIC', 'IMG_0002.HEIC']);
+      expect((await t.raw('Camera/2026/12/IMG_0001.HEIC')).equals(a)).toBe(true);
+      expect((await t.raw('Camera/2026/12/IMG_0002.HEIC')).equals(b)).toBe(true);
+      const versions = (await t.api(`/files/versions?path=${encodeURIComponent('Camera/2026/12/IMG_0001.HEIC')}`)).body.versions;
+      expect(versions).toHaveLength(1);
+    }, 300_000);
+
     it(`${label}: a full storage stops backup with its reason (no retry loop), and it goes on once there is room`, async (context) => {
       const engine = engines[index]!;
       if (engine.why) return context.skip(engine.why);

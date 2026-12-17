@@ -39,10 +39,14 @@ public struct BackupSettings {
     public var wifiOnly = true
     public var videos = true
     public var since: Int64 = 0
+    /// The device token's grant when it was turned on: a run as another grant (another person signed in) stops until the console says whose it is.
+    public var grant: String?
+    /// Android only (the iOS library has no folders): only the camera's folder.
+    public var cameraOnly = true
 
     public init() {}
 
-    var scope: String { "\(projectId ?? "")|\(videos)|\(since)" }
+    var scope: String { "\(projectId ?? "")|\(videos)|\(since)|\(cameraOnly)" }
 
     public func json() -> [String: Any] {
         var out: [String: Any] = ["enabled": enabled, "wifiOnly": wifiOnly, "videos": videos, "since": since]
@@ -50,6 +54,8 @@ public struct BackupSettings {
         out["projectName"] = projectName ?? NSNull()
         out["organizationId"] = organizationId ?? NSNull()
         out["owner"] = owner ?? NSNull()
+        out["grant"] = grant ?? NSNull()
+        out["cameraOnly"] = cameraOnly
         return out
     }
 
@@ -64,6 +70,8 @@ public struct BackupSettings {
         s.wifiOnly = json["wifiOnly"] as? Bool ?? true
         s.videos = json["videos"] as? Bool ?? true
         s.since = (json["since"] as? NSNumber)?.int64Value ?? 0
+        s.grant = json["grant"] as? String
+        s.cameraOnly = json["cameraOnly"] as? Bool ?? true
         return s
     }
 }
@@ -76,6 +84,8 @@ public struct BackupStatus {
     public var done = 0
     public var total = 0
     public var skipped = 0
+    /// Files the phone could not read (tried again later, never skipped).
+    public var unread = 0
     public var reason: String?
     public var detail: String?
     public var at: Int64 = 0
@@ -84,7 +94,7 @@ public struct BackupStatus {
     public init() {}
 
     public func json() -> [String: Any] {
-        ["state": state, "done": done, "total": total, "skipped": skipped, "reason": reason ?? NSNull(),
+        ["state": state, "done": done, "total": total, "skipped": skipped, "unread": unread, "reason": reason ?? NSNull(),
          "detail": detail ?? NSNull(), "at": at, "next": next]
     }
 
@@ -95,6 +105,7 @@ public struct BackupStatus {
         s.done = json["done"] as? Int ?? 0
         s.total = json["total"] as? Int ?? 0
         s.skipped = json["skipped"] as? Int ?? 0
+        s.unread = json["unread"] as? Int ?? 0
         s.reason = json["reason"] as? String
         s.detail = json["detail"] as? String
         s.at = (json["at"] as? NSNumber)?.int64Value ?? 0
@@ -121,6 +132,11 @@ public struct BackupRecord {
     /// SHA-256 of the bytes `location` is uploading.
     public var sending: String?
     public var fails = 0
+    /// A files/changes naming this upload was sent and its answer not seen: the next try checks the destination first.
+    public var committing = false
+    /// The phone could not read it (readFails times); not tried again before retryAt. Never skipped for it.
+    public var readFails = 0
+    public var retryAt: Int64 = 0
 
     public init(key: String, name: String, created: Int64, size: Int64, sig: String?, video: Bool) {
         self.key = key; self.name = name; self.created = created; self.size = size; self.sig = sig; self.video = video
@@ -135,6 +151,8 @@ public struct BackupRecord {
         if let location { out += ",\"l\":\(BackupJson.quote(location))" }
         if let sending { out += ",\"h\":\(BackupJson.quote(sending))" }
         if fails > 0 { out += ",\"e\":\(fails)" }
+        if committing { out += ",\"w\":1" }
+        if readFails > 0 { out += ",\"rf\":\(readFails),\"rt\":\(retryAt)" }
         return out + "}"
     }
 
@@ -148,6 +166,9 @@ public struct BackupRecord {
         r.location = m["l"] as? String
         r.sending = m["h"] as? String
         r.fails = Int(BackupJson.int(m["e"]))
+        r.committing = BackupJson.int(m["w"]) == 1
+        r.readFails = Int(BackupJson.int(m["rf"]))
+        r.retryAt = BackupJson.int(m["rt"])
         return r
     }
 }

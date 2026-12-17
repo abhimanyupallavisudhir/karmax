@@ -27,6 +27,11 @@ public final class Record {
     /** SHA-256 of the bytes `location` is uploading (an asset edited meanwhile starts a new upload). */
     public String sending;
     public int fails;
+    /** A files/changes naming this upload was sent and its answer not seen yet (lost, or the app killed): the next try checks the destination first. */
+    public boolean committing;
+    /** The phone could not read it (readFails times); not tried again before retryAt. Never a refusal: it is not skipped. */
+    public int readFails;
+    public long retryAt;
 
     public Record(String key, String name, long created, long size, String sig, boolean video) {
         this.key = key;
@@ -47,6 +52,8 @@ public final class Record {
         if (location != null) out.append(",\"l\":").append(Json.quote(location));
         if (sending != null) out.append(",\"h\":").append(Json.quote(sending));
         if (fails > 0) out.append(",\"e\":").append(fails);
+        if (committing) out.append(",\"w\":1");
+        if (readFails > 0) out.append(",\"rf\":").append(readFails).append(",\"rt\":").append(retryAt);
         return out.append('}').toString();
     }
 
@@ -59,12 +66,16 @@ public final class Record {
         r.location = Json.str(m, "l");
         r.sending = Json.str(m, "h");
         r.fails = (int) Json.num(m, "e", 0);
+        r.committing = Json.num(m, "w", 0) == 1;
+        r.readFails = (int) Json.num(m, "rf", 0);
+        r.retryAt = Json.num(m, "rt", 0);
         return r;
     }
 
     Record copy() {
         Record r = new Record(key, name, created, size, sig, video);
         r.state = state; r.fp = fp; r.path = path; r.location = location; r.sending = sending; r.fails = fails;
+        r.committing = committing; r.readFails = readFails; r.retryAt = retryAt;
         return r;
     }
 }
