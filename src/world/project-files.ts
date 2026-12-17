@@ -384,6 +384,21 @@ export class ProjectFiles {
    * VERSION_SEARCH versions that has it there. What an offline edit is merged
    * from (wiki features/offline-files § Offline edits). The default or a
    * branch view; none over `maxBytes`. */
+  /**
+   * Blobs of one of the project's repositories (`place`: its name), by id,
+   * through one `git cat-file --batch` of its host mirror: what a batch of
+   * derivations reads (plain text for search). A blob not there is left out;
+   * a repository the project no longer has gives nothing.
+   */
+  async readBlobs(projectId: string, place: string, ids: readonly string[]): Promise<Map<string, Buffer>> {
+    const found = new Map<string, Buffer>();
+    const wanted = ids.filter((id) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(id));
+    const checkout = (await this.projectLayout(projectId, {})).checkouts.find((candidate) => candidate.name === place);
+    if (!checkout || !wanted.length) return found;
+    await this.withRepository(projectId, checkout, (mirror) => catBlobs(mirror, wanted, (index, data) => { found.set(wanted[index]!, Buffer.from(data)); }));
+    return found;
+  }
+
   async versionBytes(projectId: string, relative: string, version: string, options: FileReadOptions, maxBytes: number): Promise<Buffer | undefined> {
     if (options.view?.kind === 'task') return undefined;
     const segments = splitPath(relative);

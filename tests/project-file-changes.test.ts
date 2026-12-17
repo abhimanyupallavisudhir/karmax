@@ -17,7 +17,8 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function fixture(files: Record<string, string> = {}) {
-  const f = await projectFilesFixture(cleanups, { files });
+  // A derivation worker runs beside the gateway as on a server: texts of what is written are read in the background (C5b).
+  const f = await projectFilesFixture(cleanups, { files, derive: 'background' });
   const developer = await f.tokenFor(capsOf('developer') as string[]);
   const bare = path.join(f.remotes, f.owner, 'site.git');
   const post = (route: string, token: string, body: string | Buffer, query = '', type = 'application/json') =>

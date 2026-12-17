@@ -1,0 +1,191 @@
+{
+  "at": "2026-12-14T16:38:21.909Z",
+  "text": "passages of Pride and Prejudice and Moby-Dick (Project Gutenberg), else made-up words",
+  "host": {
+    "cpus": 8,
+    "model": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGb": 8
+  },
+  "converters": "local host (same tools as the deriver image)",
+  "database": "SQLite",
+  "corpus": {
+    "pdfs": 1000,
+    "office": 200,
+    "scans": 200
+  },
+  "corpusSeconds": 61.5,
+  "corpusBytes": {
+    "pdf": {
+      "files": 1000,
+      "mb": 16.7
+    },
+    "office": {
+      "files": 200,
+      "mb": 5.1
+    },
+    "scan": {
+      "files": 200,
+      "mb": 153.9
+    }
+  },
+  "tools": {
+    "vips": true,
+    "pdf": true,
+    "office": true,
+    "video": true,
+    "text": true,
+    "ocr": true
+  },
+  "distinctSources": {
+    "files": 1200,
+    "sources": 1200
+  },
+  "backfill": {
+    "pdf": {
+      "files": 1000,
+      "wallSeconds": 27.9,
+      "converterCpuSeconds": 31.3,
+      "converterCpuPerFile": 0.031,
+      "appCpuSeconds": 16.3,
+      "appCpuPerFile": 0.0163,
+      "filesPerSecond": 35.89,
+      "indexBytesAdded": 22667264,
+      "indexBytesPerFile": 22667,
+      "jobs": {
+        "pdf": {
+          "jobs": 1000,
+          "p50Ms": 27,
+          "p95Ms": 40,
+          "ok": 1000
+        },
+        "ocr": {
+          "jobs": 1000,
+          "p50Ms": 23,
+          "p95Ms": 35,
+          "ok": 1000
+        }
+      },
+      "texts": [
+        {
+          "extractor": "pdf",
+          "n": 1000,
+          "chars": 13920523,
+          "cut": 0
+        }
+      ],
+      "failed": 0
+    },
+    "office": {
+      "files": 200,
+      "wallSeconds": 18.7,
+      "converterCpuSeconds": 35.7,
+      "converterCpuPerFile": 0.179,
+      "appCpuSeconds": 2.4,
+      "appCpuPerFile": 0.0122,
+      "filesPerSecond": 10.7,
+      "indexBytesAdded": 3252224,
+      "indexBytesPerFile": 16261,
+      "jobs": {
+        "office": {
+          "jobs": 200,
+          "p50Ms": 118,
+          "p95Ms": 1334,
+          "ok": 200
+        }
+      },
+      "texts": [
+        {
+          "extractor": "office",
+          "n": 200,
+          "chars": 1849545,
+          "cut": 0
+        },
+        {
+          "extractor": "pdf",
+          "n": 1000,
+          "chars": 13920523,
+          "cut": 0
+        }
+      ],
+      "failed": 0
+    },
+    "scan": {
+      "files": 200,
+      "wallSeconds": 1113.2,
+      "converterCpuSeconds": 2210.8,
+      "converterCpuPerFile": 11.054,
+      "appCpuSeconds": 21.9,
+      "appCpuPerFile": 0.1094,
+      "filesPerSecond": 0.18,
+      "indexBytesAdded": 2068480,
+      "indexBytesPerFile": 10342,
+      "jobs": {
+        "pdf": {
+          "jobs": 200,
+          "p50Ms": 37,
+          "p95Ms": 51,
+          "ok": 200
+        },
+        "ocr": {
+          "jobs": 200,
+          "p50Ms": 10661,
+          "p95Ms": 16774,
+          "ok": 200
+        }
+      },
+      "texts": [
+        {
+          "extractor": "ocr",
+          "n": 200,
+          "chars": 1200501,
+          "cut": 0
+        },
+        {
+          "extractor": "office",
+          "n": 200,
+          "chars": 1849545,
+          "cut": 0
+        },
+        {
+          "extractor": "pdf",
+          "n": 1000,
+          "chars": 13920523,
+          "cut": 0
+        }
+      ],
+      "failed": 0,
+      "pages": 422,
+      "ocrCpuPerPage": 5.24
+    }
+  },
+  "searchableIdle": {
+    "pdf": {
+      "uploadMs": 258,
+      "searchableMs": 515
+    },
+    "docx": {
+      "uploadMs": 246,
+      "searchableMs": 476
+    },
+    "scan": {
+      "uploadMs": 246,
+      "searchableMs": 5337
+    }
+  },
+  "queueAtBusyUpload": [
+    {
+      "deriver": "ocr",
+      "state": "queued",
+      "n": 18
+    },
+    {
+      "deriver": "ocr",
+      "state": "running",
+      "n": 2
+    }
+  ],
+  "searchableDuringOcrBackfill": {
+    "uploadMs": 228,
+    "searchableMs": 5641
+  }
+}

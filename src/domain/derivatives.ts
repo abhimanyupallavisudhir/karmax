@@ -1,6 +1,6 @@
 /**
  * Derived files: what tavya makes from a file's bytes once, at write time —
- * thumbnails, previews, metadata (C4), later extracted text and OCR (C5) —
+ * thumbnails, previews, metadata (C4), a file's text and OCR for search (C5b) —
  * kept beside the file and served instead of re-reading it (wiki
  * planned/files-drive D10; features/project-files § Thumbnails and previews).
  *
@@ -24,6 +24,8 @@
  *   and its metadata. Objects are tavya's cost, not the customer's quota.
  */
 
+import { textIndexable } from './file-search.js';
+
 /** The priority classes, lowest first served: a write before a backfill. */
 export const DERIVE_PRIORITY = { write: 0, backfill: 1 } as const;
 export type DerivePriority = typeof DERIVE_PRIORITY[keyof typeof DERIVE_PRIORITY];
@@ -38,6 +40,15 @@ export interface DeriverSpec {
   version: number;
   /** Whether it wants this file — by name and size only (no bytes). */
   accepts(file: DeriveCandidate): boolean;
+  /**
+   * Its result is a file's text for search (C5b): it runs only where the
+   * project's *Search inside files* lets it (src/platform/files-search.ts
+   * `contentIndexing`); elsewhere its job is dropped, never recorded, so a
+   * sighting in a project that does index contents queues it again.
+   */
+  contents?: boolean;
+  /** Runs after every other deriver's job of the same priority in its organization (OCR waits behind thumbnails and plain text). */
+  background?: boolean;
 }
 
 /** What a file is, for previews, by its extension. */
@@ -93,8 +104,55 @@ export const MEDIA_DERIVER: DeriverSpec = {
   },
 };
 
-/** Every deriver; C5 adds its text extractor here. */
-export const DERIVERS: readonly DeriverSpec[] = [MEDIA_DERIVER];
+/**
+ * The text extractors (C5b; features/project-files § Search): what a file
+ * says, kept in `file_texts` under the deriver's name (`extractor`), searched
+ * through the name index. Plain text is read by the app (it is only UTF-8);
+ * everything else is parsed by the converter host, never in the app.
+ */
+export const TEXT_DERIVER: DeriverSpec = {
+  name: 'text', version: 1, contents: true,
+  accepts: (file) => textIndexable(file.name, file.size),
+};
+
+/** Largest file each extractor reads (a PDF's text layer, an Office file's XML, a picture or scan to OCR). */
+export const EXTRACT_MAX_BYTES = { pdf: 300 * 2 ** 20, office: 100 * 2 ** 20, image: 100 * 2 ** 20 } as const;
+
+const within = (file: DeriveCandidate, max: number) => file.size === undefined || (file.size > 0 && file.size <= max);
+
+/** A PDF's text layer (poppler's pdftotext). */
+export const PDF_TEXT_DERIVER: DeriverSpec = {
+  name: 'pdf', version: 1, contents: true,
+  accepts: (file) => mediaKind(file.name) === 'pdf' && within(file, EXTRACT_MAX_BYTES.pdf),
+};
+
+/** Word, Excel, PowerPoint and OpenDocument text: OOXML and ODF read from their XML, the binary formats made OOXML by LibreOffice first. */
+export const OFFICE_TEXT_DERIVER: DeriverSpec = {
+  name: 'office', version: 1, contents: true,
+  accepts: (file) => mediaKind(file.name) === 'office' && within(file, EXTRACT_MAX_BYTES.office),
+};
+
+/**
+ * OCR (tesseract): the text of pictures, and of a PDF's pages that have no
+ * text layer (scans). The costly one (≈4 CPU-s a dense page, ≈1 CPU-s a photo
+ * without text), so it runs behind every other job of its priority.
+ */
+export const OCR_DERIVER: DeriverSpec = {
+  name: 'ocr', version: 1, contents: true, background: true,
+  accepts: (file) => {
+    const kind = mediaKind(file.name);
+    return kind === 'pdf' ? within(file, EXTRACT_MAX_BYTES.pdf) : (kind === 'image' || kind === 'heic') && within(file, EXTRACT_MAX_BYTES.image);
+  },
+};
+
+export const EXTRACTORS: readonly DeriverSpec[] = [TEXT_DERIVER, PDF_TEXT_DERIVER, OFFICE_TEXT_DERIVER, OCR_DERIVER];
+
+/** What the extractors are now: raising a version or adding one makes every indexed project look for what it has not extracted yet. */
+export const extractorsSignature = (registry: readonly DeriverSpec[] = EXTRACTORS): string =>
+  registry.filter((deriver) => deriver.contents).map((deriver) => `${deriver.name}${deriver.version}`).join(',');
+
+/** Every deriver. */
+export const DERIVERS: readonly DeriverSpec[] = [MEDIA_DERIVER, ...EXTRACTORS];
 
 export function deriverNamed(name: string, registry: readonly DeriverSpec[] = DERIVERS): DeriverSpec | undefined {
   return registry.find((deriver) => deriver.name === name);
@@ -131,6 +189,14 @@ export function deriveBackoffMs(attempts: number): number {
 
 /** A converter refused the file itself (bad input, too large, too slow): retrying the same bytes will not help much. */
 export class DeriveRefusal extends Error {}
+
+/**
+ * The converter host does not know this deriver yet (the app was updated
+ * before the deriver container: its tools say nothing of it, or it answers
+ * "unknown op"). Not the file's fault, nor an outage of the host: that
+ * deriver's jobs wait, no attempt counted, and the host is asked again later.
+ */
+export class DeriveOutdated extends Error {}
 
 /** This server cannot run a deriver just now (no converter host, or it is down): its job waits, no attempt counted. */
 export class DeriveUnavailable extends Error {}

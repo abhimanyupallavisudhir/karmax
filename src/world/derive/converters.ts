@@ -9,7 +9,7 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { PassThrough, Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
+import { DeriveOutdated, DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
 
 /**
  * The app's side of the converter host (converter-host.mjs): where it is,
@@ -42,14 +42,21 @@ import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
  * file is refused. Unlinking the socket afterwards removes only that name.
  */
 
-export interface ConverterTools { vips: boolean; pdf: boolean; office: boolean; video: boolean }
-/** What a conversion sends back: only these, each at most its limit. */
-export const OUTPUT_VARIANTS = { thumb: 16 * 2 ** 20, preview: 256 * 2 ** 20 } as const;
+export interface ConverterTools { vips: boolean; pdf: boolean; office: boolean; video: boolean;
+  /** pdftotext (a PDF's text layer) and tesseract (OCR): a host built before C5b has neither. */
+  text?: boolean; ocr?: boolean }
+/** What a conversion sends back: only these, each at most its limit (text: 512 Ki characters of UTF-8, with room). */
+export const OUTPUT_VARIANTS = { thumb: 16 * 2 ** 20, preview: 256 * 2 ** 20, text: 4 * 2 ** 20 } as const;
 export type OutputVariant = keyof typeof OUTPUT_VARIANTS;
 /** Everything one conversion may send back (the host refuses past it too). */
 export const OUTPUTS_MAX = 256 * 2 ** 20;
 export interface ConversionResult { outputs: Partial<Record<OutputVariant, Buffer>>; meta: Record<string, unknown>; bytesRead: number }
-export type ConversionOp = 'image' | 'heic' | 'pdf' | 'office' | 'video';
+export type ConversionOp = 'image' | 'heic' | 'pdf' | 'office' | 'video' | 'pdf-text' | 'office-text' | 'ocr';
+/** What each op may send back: a thumbnail op never text, an extractor never a picture. */
+const OP_OUTPUTS: Record<ConversionOp, readonly OutputVariant[]> = {
+  image: ['thumb', 'preview'], heic: ['thumb', 'preview'], pdf: ['thumb', 'preview'], office: ['thumb', 'preview'], video: ['thumb', 'preview'],
+  'pdf-text': ['text'], 'office-text': ['text'], ocr: ['text'],
+};
 /** The file to convert, as the app reads it: from byte 0, and (when it can) any byte range alone. */
 export interface ConversionSource {
   name: string;
@@ -59,8 +66,9 @@ export interface ConversionSource {
 }
 
 const HOST = path.join(path.dirname(fileURLToPath(import.meta.url)), 'converter-host.mjs');
-/** A request's bound on this side: the host's own timeouts end every tool sooner. */
+/** A request's bound on this side: the host's own timeouts end every tool sooner. OCR reads up to 4 minutes longer (the host's OCR_BUDGET_MS). */
 const REQUEST_TIMEOUT_MS = 6 * 60_000;
+const OCR_EXTRA_MS = 4 * 60_000;
 
 export interface ConvertersOptions {
   /** A host already running (its own container): its socket, whose directory is the one shared with this process. */
@@ -153,28 +161,38 @@ export class Converters {
    * what it makes is too large) is a DeriveRefusal; a host that answers out of
    * protocol fails the job like any error (retried, then given up).
    */
-  async convert(op: ConversionOp, file: ConversionSource): Promise<ConversionResult> {
+  async convert(op: ConversionOp, file: ConversionSource, options: { signal?: AbortSignal } = {}): Promise<ConversionResult> {
     file = held(file);
     await this.start();
     let bytesRead = 0;
     const source = await serveSource(this.root, file, op === 'video', (bytes) => { bytesRead += bytes; });
     try {
-      const answer = await this.request({ op, source: source.name, name: file.name, size: file.size });
+      const answer = await this.request({ op, source: source.name, name: file.name, size: file.size }, OP_OUTPUTS[op],
+        (this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS) + (op === 'ocr' ? OCR_EXTRA_MS : 0), options.signal);
       return { outputs: answer.outputs, meta: answer.meta, bytesRead };
     } finally { await source.close(); }
   }
 
-  private request(body: Record<string, unknown>): Promise<{ meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> }> {
+  /**
+   * One request on its own connection. `signal` (this server stopping) hangs
+   * up: the host ends the job's tools, and the job is unavailable here, not
+   * the file's fault (it runs again, no attempt counted).
+   */
+  private request(body: Record<string, unknown>, allowed: readonly OutputVariant[] = [], timeoutMs = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal): Promise<{ meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> }> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(new DeriveUnavailable('stopped')); return; }
       const connection = net.connect(this.socket);
-      const reader = new AnswerReader();
+      const reader = new AnswerReader(allowed);
       let connected = false, settled = false;
       const settle = (error: Error | undefined, value?: { meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> }) => {
         if (settled) return;
-        settled = true; clearTimeout(timer); connection.destroy();
+        settled = true; clearTimeout(timer); connection.destroy(); signal?.removeEventListener('abort', stop);
         if (error) reject(error); else resolve(value!);
       };
-      const timer = setTimeout(() => settle(new Error('the converter host did not answer in time')), this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
+      const timer = setTimeout(() => settle(new Error('the converter host did not answer in time')), timeoutMs);
+      const stop = () => settle(new DeriveUnavailable('stopped'));
+      signal?.addEventListener('abort', stop);
       connection.on('connect', () => { connected = true; connection.write(`${JSON.stringify(body)}\n`); });
       connection.on('data', (chunk: Buffer) => { try { reader.push(chunk); } catch (error) { settle(error as Error); } });
       // No host at the socket (the container is down or restarting): unavailable, not this file's fault.
@@ -182,6 +200,9 @@ export class Converters {
       connection.on('end', () => { try { settle(undefined, reader.end()); } catch (error) { settle(error as Error); } });
     });
   }
+
+  /** Ask a host of its own (a container) for its tools again at the next start(): it may have been updated since. */
+  forget(): void { if (this.options.socket) this.ready = undefined; }
 
   close(): void {
     this.child?.stdin?.end();
@@ -221,6 +242,8 @@ class OutOfProtocol extends Error {
  * as a declared or sent length passes its limit, and anything past the last.
  */
 class AnswerReader {
+  /** The outputs this request's op may send. */
+  constructor(private readonly allowed: readonly OutputVariant[]) {}
   private head = Buffer.alloc(0);
   private header?: { meta: Record<string, unknown>; outputs: Array<{ variant: OutputVariant; bytes: number }> };
   private failure?: Error;
@@ -245,10 +268,12 @@ class AnswerReader {
   }
 
   private parse(line: string): AnswerReader['header'] {
-    let answer: { ok?: unknown; refused?: unknown; error?: unknown; meta?: unknown; outputs?: unknown };
+    let answer: { ok?: unknown; refused?: unknown; unknown?: unknown; error?: unknown; meta?: unknown; outputs?: unknown };
     try { answer = JSON.parse(line); } catch { throw new OutOfProtocol('not JSON'); }
     if (answer?.ok !== true) {
       const error = typeof answer?.error === 'string' ? answer.error.slice(0, 500) : 'conversion failed';
+      // A host older than this app (C4's says only "unknown op …"): its jobs wait for the host to be updated.
+      if (answer?.unknown === true || error.startsWith('unknown op ')) throw this.failure = new DeriveOutdated(error);
       throw this.failure = answer?.refused === true ? new DeriveRefusal(error) : new Error(error);
     }
     if (!Array.isArray(answer.outputs)) throw new OutOfProtocol('no list of outputs');
@@ -256,7 +281,8 @@ class AnswerReader {
     let total = 0;
     for (const output of answer.outputs as Array<{ variant?: unknown; bytes?: unknown }>) {
       const variant = output?.variant, bytes = output?.bytes;
-      if (typeof variant !== 'string' || !Object.hasOwn(OUTPUT_VARIANTS, variant) || outputs.some((seen) => seen.variant === variant))
+      if (typeof variant !== 'string' || !Object.hasOwn(OUTPUT_VARIANTS, variant) || !this.allowed.includes(variant as OutputVariant)
+        || outputs.some((seen) => seen.variant === variant))
         throw new OutOfProtocol(`an output named ${JSON.stringify(String(variant)).slice(0, 80)}`);
       if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) throw new OutOfProtocol('an output without a length');
       total += bytes;
