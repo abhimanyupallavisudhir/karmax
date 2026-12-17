@@ -62,6 +62,74 @@ fn wait(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Result<V
     Err(format!("{what}: not within {}s", limit.as_secs()))
 }
 
+/// FNV-1a: what the child reports of bytes it read, compared with what was expected (no hashing crate needed).
+pub fn fnv(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes { hash = (hash ^ *byte as u64).wrapping_mul(0x100000001b3); }
+    format!("{hash:016x}")
+}
+
+/// The files used from another process, as Explorer and apps use them: Cloud Files calls the provider back for other
+/// processes' opens and listings, never for its own (the provider here is this process). `tavya-files fsop …`.
+struct Fs { exe: PathBuf }
+
+impl Fs {
+    fn op(&self, args: &[&str]) -> Result<Value, String> {
+        let out = std::process::Command::new(&self.exe).arg("fsop").args(args).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let value: Value = serde_json::from_str(text.trim().lines().last().unwrap_or("null")).map_err(|_| format!("fsop {args:?}: {text}"))?;
+        match value.get("error").and_then(|e| e.as_str()) { Some(e) => Err(format!("fsop {}: {e}", args[0])), None => Ok(value) }
+    }
+    fn p(path: &Path) -> String { path.to_string_lossy().to_string() }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, String> {
+        let v = self.op(&["list", &Self::p(dir)])?;
+        Ok(v["names"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default())
+    }
+    /// (length, fnv) of what reading gives: the whole file, or `length` bytes at `offset`.
+    fn read(&self, file: &Path, range: Option<(u64, u64)>) -> Result<(u64, String), String> {
+        let (o, l) = range.map(|(o, l)| (o.to_string(), l.to_string())).unwrap_or_default();
+        let v = if range.is_some() { self.op(&["read", &Self::p(file), &o, &l])? } else { self.op(&["read", &Self::p(file)])? };
+        Ok((v["len"].as_u64().unwrap_or(0), v["fnv"].as_str().unwrap_or("").to_string()))
+    }
+    fn holds(&self, file: &Path, bytes: &[u8]) -> bool { self.read(file, None).ok() == Some((bytes.len() as u64, fnv(bytes))) }
+    fn write(&self, file: &Path, text: &str) -> Result<(), String> { self.op(&["write", &Self::p(file), text]).map(|_| ()) }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), String> { self.op(&["rename", &Self::p(from), &Self::p(to)]).map(|_| ()) }
+    fn delete(&self, file: &Path) -> Result<(), String> { self.op(&["delete", &Self::p(file)]).map(|_| ()) }
+    fn mkdir(&self, dir: &Path) -> Result<(), String> { self.op(&["mkdir", &Self::p(dir)]).map(|_| ()) }
+    fn exists(&self, path: &Path) -> bool { self.op(&["exists", &Self::p(path)]).ok().and_then(|v| v["exists"].as_bool()).unwrap_or(false) }
+}
+
+/// One file-system call for `Fs`, run in its own process: `fsop list|read|write|rename|delete|mkdir|exists …`.
+pub fn fsop(args: &[String]) -> Value {
+    let arg = |n: usize| args.get(n).cloned().unwrap_or_default();
+    let outcome: Result<Value, std::io::Error> = (|| Ok(match arg(0).as_str() {
+        "list" => {
+            let mut names: Vec<String> = std::fs::read_dir(arg(1))?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            json!({ "names": names })
+        }
+        "read" => {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(arg(1))?;
+            let mut bytes = Vec::new();
+            if let (Ok(offset), Ok(length)) = (arg(2).parse::<u64>(), arg(3).parse::<u64>()) {
+                file.seek(SeekFrom::Start(offset))?;
+                file.take(length).read_to_end(&mut bytes)?;
+            } else {
+                file.read_to_end(&mut bytes)?;
+            }
+            json!({ "len": bytes.len(), "fnv": fnv(&bytes) })
+        }
+        "write" => { std::fs::write(arg(1), arg(2))?; json!({}) }
+        "rename" => { std::fs::rename(arg(1), arg(2))?; json!({}) }
+        "delete" => { std::fs::remove_file(arg(1))?; json!({}) }
+        "mkdir" => { std::fs::create_dir(arg(1))?; json!({}) }
+        "exists" => json!({ "exists": Path::new(&arg(1)).exists() }),
+        other => json!({ "error": format!("unknown fsop {other}") }),
+    }))();
+    outcome.unwrap_or_else(|e| json!({ "error": e.to_string() }))
+}
+
 fn state(path: &Path) -> Value { service::state(&path.to_string_lossy()) }
 fn offline(path: &Path) -> bool { cf::attributes(&path.to_string_lossy()).is_some_and(|a| a.2) }
 fn id_at(path: &Path) -> Option<String> { state(path).get("id").and_then(|v| v.as_str()).map(str::to_string) }
@@ -72,10 +140,11 @@ fn attrib(flags: &[&str], path: &Path) -> Result<(), String> {
 }
 
 /// Runs the scenario in a new folder under `base`; the report, or the step that failed (with the report so far).
-pub fn run(base: &Path) -> Result<Value, (String, Value)> { run_reporting(base, None) }
+/// `fs_exe`: a `tavya-files` that runs `fsop` (the file system used from another process).
+pub fn run(base: &Path, fs_exe: &Path) -> Result<Value, (String, Value)> { run_reporting(base, fs_exe, None) }
 
 /// As `run`, writing the report to `report` too if a step gets stuck.
-pub fn run_reporting(base: &Path, report: Option<PathBuf>) -> Result<Value, (String, Value)> {
+pub fn run_reporting(base: &Path, fs_exe: &Path, report: Option<PathBuf>) -> Result<Value, (String, Value)> {
     watchdog(report);
     let mut run = Run { steps: Vec::new(), started: Instant::now() };
     let tag = format!("selftest-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
@@ -85,7 +154,8 @@ pub fn run_reporting(base: &Path, report: Option<PathBuf>) -> Result<Value, (Str
     let mut id = String::new();
     let mut session: Option<Arc<Session>> = None;
     let mut watcher: Option<watch::Watcher> = None;
-    let outcome = scenario(&mut run, &folder, &state_dir, &remote, &tag, &mut id, &mut session, &mut watcher);
+    let fs = Fs { exe: fs_exe.to_path_buf() };
+    let outcome = scenario(&mut run, &fs, &folder, &state_dir, &remote, &tag, &mut id, &mut session, &mut watcher);
     // Always unregistered and removed, whatever happened.
     drop(watcher);
     if let Some(s) = &session { s.disconnect(); }
@@ -111,7 +181,7 @@ fn windows_version() -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemote, tag: &str, id: &mut String,
+fn scenario(run: &mut Run, fs: &Fs, folder: &Path, state_dir: &Path, remote: &MemoryRemote, tag: &str, id: &mut String,
     session_out: &mut Option<Arc<Session>>, watcher_out: &mut Option<watch::Watcher>) -> Result<(), String> {
     let long = Duration::from_secs(60);
     run.step("register a sync root", || {
@@ -145,37 +215,30 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
     })?;
     let at = |p: &str| folder.join(p.replace('/', "\\"));
     run.step("list the top level (FETCH_PLACEHOLDERS)", || {
-        let mut names: Vec<String> = std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        names.sort();
+        let names = fs.list(folder)?;
         if names != ["notes.txt", "photos", "site"] { return Err(format!("listed {names:?}")); }
         if !offline(&at("notes.txt")) { return Err("a file was downloaded by listing it".into()); }
         Ok(json!({ "names": names, "notes": state(&at("notes.txt")) }))
     })?;
     run.step("hydrate a file on open (FETCH_DATA)", || {
-        let bytes = std::fs::read(at("notes.txt")).map_err(|e| e.to_string())?;
-        if bytes != b"notes" { return Err(format!("read {bytes:?}")); }
+        if !fs.holds(&at("notes.txt"), b"notes") { return Err(format!("read {:?}", fs.read(&at("notes.txt"), None))); }
         Ok(json!({ "after": state(&at("notes.txt")) }))
     })?;
     let big: Vec<u8> = (0..(24u32 << 20)).map(|n| (n % 251) as u8).collect();
     run.step("read a range of a big file (partial hydration)", || {
         remote.put("big.bin", &big);
         session.poke();
-        wait("big.bin appears", long, || at("big.bin").exists())?;
+        wait("big.bin appears", long, || fs.exists(&at("big.bin")))?;
         let downloads = remote.calls("download");
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(at("big.bin")).map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(16 << 20)).map_err(|e| e.to_string())?;
-        let mut page = vec![0u8; 4096];
-        file.read_exact(&mut page).map_err(|e| e.to_string())?;
-        drop(file);
-        if page[..] != big[16 << 20..(16 << 20) + 4096] { return Err("wrong bytes".into()); }
+        let page = fs.read(&at("big.bin"), Some((16 << 20, 4096)))?;
+        if page != (4096, fnv(&big[16 << 20..(16 << 20) + 4096])) { return Err("wrong bytes".into()); }
         if !offline(&at("big.bin")) { return Err("the whole file was downloaded for one page".into()); }
         Ok(json!({ "downloads": remote.calls("download") - downloads, "after": state(&at("big.bin")) }))
     })?;
     run.step("Always keep on this device (pin) downloads it", || {
         attrib(&["+P"], &at("big.bin"))?;
         wait("hydrated", long, || !offline(&at("big.bin")))?;
-        if std::fs::read(at("big.bin")).map_err(|e| e.to_string())? != big { return Err("wrong bytes".into()); }
+        if !fs.holds(&at("big.bin"), &big) { return Err("wrong bytes".into()); }
         Ok(json!({ "after": state(&at("big.bin")) }))
     })?;
     run.step("Free up space (unpin) frees it", || {
@@ -185,42 +248,42 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
     })?;
     run.step("an edit is uploaded with expect, logged via sync", || {
         let commits = remote.calls("commit");
-        std::fs::write(at("notes.txt"), b"edited on Windows").map_err(|e| e.to_string())?;
+        fs.write(&at("notes.txt"), "edited on Windows")?;
         wait("uploaded", long, || remote.bytes("notes.txt").as_deref() == Some(&b"edited on Windows"[..]))?;
         wait("in sync with tavya's version", long, || state(&at("notes.txt")).get("version").and_then(|v| v.as_str()) == remote.version("notes.txt").as_deref())?;
         Ok(json!({ "commits": remote.calls("commit") - commits, "after": state(&at("notes.txt")) }))
     })?;
     run.step("a rename keeps the item (NOTIFY_RENAME)", || {
-        let _ = std::fs::read_dir(at("photos")).map_err(|e| e.to_string())?.count();
+        fs.list(&at("photos"))?;
         let before = id_at(&at("photos/trip.jpg")).ok_or("no id")?;
         let version = remote.version("photos/trip.jpg");
-        std::fs::rename(at("photos/trip.jpg"), at("photos/beach.jpg")).map_err(|e| e.to_string())?;
+        fs.rename(&at("photos/trip.jpg"), &at("photos/beach.jpg"))?;
         if !remote.exists("photos/beach.jpg") || remote.exists("photos/trip.jpg") { return Err("not renamed on tavya".into()); }
         if remote.version("photos/beach.jpg") != version { return Err("renamed as a new file".into()); }
         if id_at(&at("photos/beach.jpg")).as_deref() != Some(before.as_str()) { return Err("the id changed".into()); }
         Ok(json!({ "id": before }))
     })?;
     run.step("a folder and a file made here are uploaded", || {
-        std::fs::create_dir(at("docs")).map_err(|e| e.to_string())?;
-        std::fs::write(at("docs/new.txt"), b"made on Windows").map_err(|e| e.to_string())?;
+        fs.mkdir(&at("docs"))?;
+        fs.write(&at("docs/new.txt"), "made on Windows")?;
         wait("uploaded", long, || remote.bytes("docs/new.txt").as_deref() == Some(&b"made on Windows"[..]))?;
         wait("a placeholder in sync", long, || state(&at("docs/new.txt")).get("inSync") == Some(&json!(true)))?;
         Ok(json!({ "after": state(&at("docs/new.txt")) }))
     })?;
     run.step("a delete goes to tavya's Trash (NOTIFY_DELETE)", || {
-        std::fs::remove_file(at("docs/new.txt")).map_err(|e| e.to_string())?;
+        fs.delete(&at("docs/new.txt"))?;
         wait("deleted on tavya", long, || !remote.exists("docs/new.txt"))?;
         Ok(json!({}))
     })?;
     run.step("an app's safe save stays an edit of the same item", || {
-        std::fs::write(at("report.docx"), b"version 1").map_err(|e| e.to_string())?;
+        fs.write(&at("report.docx"), "version 1")?;
         wait("uploaded", long, || remote.bytes("report.docx").as_deref() == Some(&b"version 1"[..]) && id_at(&at("report.docx")).is_some())?;
         let first = id_at(&at("report.docx")).ok_or("no id")?;
         // As Word saves: the document renamed away, the new one moved in, the old one deleted.
-        std::fs::rename(at("report.docx"), at("~WRL0001.tmp")).map_err(|e| e.to_string())?;
-        std::fs::write(at("~WRD0002.tmp"), b"version 2").map_err(|e| e.to_string())?;
-        std::fs::rename(at("~WRD0002.tmp"), at("report.docx")).map_err(|e| e.to_string())?;
-        std::fs::remove_file(at("~WRL0001.tmp")).map_err(|e| e.to_string())?;
+        fs.rename(&at("report.docx"), &at("~WRL0001.tmp"))?;
+        fs.write(&at("~WRD0002.tmp"), "version 2")?;
+        fs.rename(&at("~WRD0002.tmp"), &at("report.docx"))?;
+        fs.delete(&at("~WRL0001.tmp"))?;
         wait("the new contents on tavya", long, || remote.bytes("report.docx").as_deref() == Some(&b"version 2"[..]))?;
         wait("the same item", long, || id_at(&at("report.docx")).as_deref() == Some(first.as_str()))?;
         std::thread::sleep(crate::saves::HOLD + Duration::from_secs(1));
@@ -233,27 +296,27 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
         remote.rename("photos/beach.jpg", "photos/sea.jpg");
         remote.put("photos/new.jpg", b"new");
         session.poke();
-        wait("new contents", long, || std::fs::read(at("notes.txt")).ok().as_deref() == Some(&b"from the web"[..]))?;
-        wait("renamed", long, || at("photos/sea.jpg").exists() && !at("photos/beach.jpg").exists())?;
-        wait("added", long, || at("photos/new.jpg").exists())?;
+        wait("new contents", long, || fs.holds(&at("notes.txt"), b"from the web"))?;
+        wait("renamed", long, || fs.exists(&at("photos/sea.jpg")) && !fs.exists(&at("photos/beach.jpg")))?;
+        wait("added", long, || fs.exists(&at("photos/new.jpg")))?;
         remote.remove("photos/new.jpg");
         session.poke();
-        wait("removed", long, || !at("photos/new.jpg").exists())?;
+        wait("removed", long, || !fs.exists(&at("photos/new.jpg")))?;
         Ok(json!({}))
     })?;
     run.step("a conflict keeps both: name (conflict, <device>).ext", || {
-        let _ = std::fs::read(at("notes.txt"));
+        let _ = fs.read(&at("notes.txt"), None);
         remote.put("notes.txt", b"changed on tavya");
-        std::fs::write(at("notes.txt"), b"changed here").map_err(|e| e.to_string())?;
+        fs.write(&at("notes.txt"), "changed here")?;
         let copy = at("notes (conflict, Test PC).txt");
-        wait("the copy here", long, || std::fs::read(&copy).ok().as_deref() == Some(&b"changed here"[..]))?;
+        wait("the copy here", long, || fs.holds(&copy, b"changed here"))?;
         wait("the copy on tavya", long, || remote.bytes("notes (conflict, Test PC).txt").as_deref() == Some(&b"changed here"[..]))?;
-        wait("tavya's version at the file", long, || std::fs::read(at("notes.txt")).ok().as_deref() == Some(&b"changed on tavya"[..]))?;
+        wait("tavya's version at the file", long, || fs.holds(&at("notes.txt"), b"changed on tavya"))?;
         Ok(json!({}))
     })?;
     run.step("a full storage is shown with its reason", || {
         remote.refuse_writes(Some(RemoteError::Quota("Your organization’s tavya storage is full.".into())));
-        std::fs::write(at("photos/full.jpg"), b"x").map_err(|e| e.to_string())?;
+        fs.write(&at("photos/full.jpg"), "x")?;
         wait("the reason", long, || session.problem().is_some_and(|p| p.contains("full")))?;
         let problem = session.problem();
         remote.refuse_writes(None);
@@ -263,7 +326,7 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
         remote.set_writable("top", false);
         session.poke();
         std::thread::sleep(Duration::from_secs(2));
-        std::fs::write(at("photos/late.jpg"), b"x").map_err(|e| e.to_string())?;
+        fs.write(&at("photos/late.jpg"), "x")?;
         wait("the reason", long, || session.problem().is_some_and(|p| p.contains("can")))?;
         let problem = session.problem();
         remote.set_writable("top", true);
@@ -272,5 +335,8 @@ fn scenario(run: &mut Run, folder: &Path, state_dir: &Path, remote: &MemoryRemot
     Ok(())
 }
 
-/// The default folder for `tavya-files selftest`.
-pub fn default_base() -> PathBuf { std::env::temp_dir().join("tavya-files-selftest") }
+/// The default folder for `tavya-files selftest`: in the user's profile, not under the hidden AppData (Windows refuses
+/// to look a sync root there up by id: UNABLE_TO_MASK_PATH).
+pub fn default_base() -> PathBuf {
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("tavya-selftest")
+}

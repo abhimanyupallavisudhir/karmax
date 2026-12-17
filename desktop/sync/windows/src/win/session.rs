@@ -403,7 +403,10 @@ impl Session {
 
     /// Placeholders for new items, a batch per folder: only in folders here that were already listed (else listing
     /// them brings these).
-    fn create_all(&self, items: Vec<Item>) {
+    fn create_all(&self, items: Vec<Item>) { self.make(items, false) }
+
+    /// `filling`: the folder is being filled by the layer itself (it is still waiting to be listed).
+    fn make(&self, items: Vec<Item>, filling: bool) {
         if items.is_empty() { return; }
         let mut by_folder: Vec<(String, Vec<Item>)> = Vec::new();
         for item in items {
@@ -412,9 +415,10 @@ impl Session {
         }
         for (parent, items) in by_folder {
             let full = self.full(&parent);
-            if !Path::new(&full).is_dir() || cf::partial(&full) { continue; }
+            if !Path::new(&full).is_dir() || (!filling && cf::partial(&full)) { continue; }
             let mut seen = HashSet::new();
-            let fresh: Vec<Item> = items.into_iter().filter(|i| seen.insert(names::fold(&i.name)) && !Path::new(&self.full(&i.path)).exists()).collect();
+            let fresh: Vec<Item> = items.into_iter().filter(|i| names::valid_local(&i.name) && seen.insert(names::fold(&i.name))
+                && !Path::new(&self.full(&i.path)).exists()).collect();
             for chunk in fresh.chunks(BATCH) {
                 let made: Vec<NewPlaceholder> = chunk.iter().map(placeholder).collect();
                 let Ok(results) = cf::create_placeholders(&full, &made) else { continue };
@@ -521,7 +525,7 @@ impl Session {
         match state {
             Some(state) => {
                 if meta.is_dir() {
-                    if state.pinned { spawn_hydrate_tree(full.to_string()); }
+                    if state.pinned { self.keep_tree(full); }
                     return Settled::Done;
                 }
                 if !state.in_sync { return self.upload_edit(full, &path, state.identity); }
@@ -532,6 +536,28 @@ impl Session {
             }
             None => self.upload_new(full, &path, meta.is_dir()),
         }
+    }
+
+    /// *Always keep on this device* on a folder: everything in it, also in folders never opened here, is listed and
+    /// downloaded. The provider lists them through the engine (Windows never calls it back for its own listings).
+    fn keep_tree(&self, full: &str) {
+        let mut files = Vec::new();
+        let mut stack = vec![full.to_string()];
+        while let Some(dir) = stack.pop() {
+            if cf::partial(&dir) {
+                let id = self.files_path(&dir).and_then(|rel| if rel.is_empty() { Some("root".to_string()) } else { self.index.by_path(&rel).ok().flatten().map(|p| p.id) });
+                if let Some(Ok(items)) = id.map(|id| self.list_all(&id)) {
+                    self.make(items, true);
+                    let _ = cf::mark_populated(&dir);
+                }
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path().to_string_lossy().to_string();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) { stack.push(path); } else { files.push(path); }
+            }
+        }
+        std::thread::spawn(move || { for file in files { let _ = cf::hydrate(&file); } });
     }
 
     /// The folder's id for a new item in it (None: the folder itself is not on tavya yet).
@@ -708,18 +734,6 @@ fn in_use(full: &str) -> bool {
 
 fn spawn_hydrate(full: String) { std::thread::spawn(move || { let _ = cf::hydrate(&full); }); }
 
-fn spawn_hydrate_tree(full: String) {
-    std::thread::spawn(move || {
-        let mut stack = vec![PathBuf::from(full)];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() { stack.push(path); } else { let _ = cf::hydrate(&path.to_string_lossy()); }
-            }
-        }
-    });
-}
 
 /// Bytes streamed from the engine to Cloud Files: 1 MiB, 4 KiB-aligned transfers (the last one may end the file).
 struct Handover { request: Request, at: u64, buffer: Vec<u8> }

@@ -155,7 +155,7 @@ test('launch at login on Linux is an XDG autostart entry that starts in the tray
   const entry = autostartEntry({ exec: '/home/me/Apps/tavya 1.0.AppImage' });
   assert.match(entry, /^Exec="\/home\/me\/Apps\/tavya 1\.0\.AppImage" --hidden$/m);
   assert.match(autostartEntry({ exec: '/opt/tavya/tavya' }), /^Exec=\/opt\/tavya\/tavya --hidden$/m);
-  assert.equal(autostartFile({ XDG_CONFIG_HOME: '/c' }), '/c/autostart/io.tavya.app.desktop');
+  assert.equal(autostartFile({ XDG_CONFIG_HOME: '/c' }), path.join('/c', 'autostart', 'io.tavya.app.desktop'));
   assert.equal(linuxExecutable({ APPIMAGE: '/a/t.AppImage' }, '/tmp/.mount/tavya'), '/a/t.AppImage');
   assert.equal(linuxExecutable({}, '/opt/tavya/tavya'), '/opt/tavya/tavya');
   const appImage = appImageEntry({ appImage: '/home/me/tavya.AppImage', icon: '/i.png' });
@@ -391,7 +391,8 @@ test('the bridge answers only the console\'s top frame and passes {code, message
     const opened = store.editToOpen({ id: 'p||site/a.md', name: 'a.md' });
     assert.equal(path.basename(opened), 'a.md');
     assert.equal(fs.readFileSync(opened, 'utf8'), 'mine\n');
-    assert.ok(!(fs.statSync(path.join(root, 'offline-edits')).mode & 0o077));
+    // Only its owner can read it (POSIX permissions; Windows keeps a user's profile to that user).
+    if (process.platform !== 'win32') assert.ok(!(fs.statSync(path.join(root, 'offline-edits')).mode & 0o077));
     store.dropEdit({ id: 'p||site/a.md' });
     assert.deepEqual(store.edits().edits, []);
     assert.throws(() => store.saveEdit({ id: 'x' }), { code: 'invalid' });

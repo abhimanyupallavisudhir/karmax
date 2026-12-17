@@ -196,6 +196,12 @@ pub fn mark_synced(path: &str, identity: &Identity) -> Result<()> {
     unsafe { CfUpdatePlaceholder(handle.raw(), None, Some(bytes.as_ptr() as *const c_void), bytes.len() as u32, None, CF_UPDATE_FLAG_MARK_IN_SYNC, None, None) }
 }
 
+/// A folder the layer filled itself (the provider's own listings never call it back): Windows stops asking for it.
+pub fn mark_populated(path: &str) -> Result<()> {
+    let handle = Handle::writable(path, false)?;
+    unsafe { CfUpdatePlaceholder(handle.raw(), None, None, 0, None, CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, None, None) }
+}
+
 /// A folder is listed again the next time it is opened (after the engine's anchor expired).
 pub fn relist(path: &str) -> Result<()> {
     let handle = Handle::writable(path, false)?;

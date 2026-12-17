@@ -37,9 +37,11 @@ fn command(args: &[String]) -> Result<Value, String> {
         "folder" => service::folder(&need("--project")?),
         "state" => Ok(service::state(args.get(1).map(String::as_str).unwrap_or(""))),
         "registered" => Ok(service::registered()),
+        "fsop" => Ok(tavya_cloud_files::win::selftest::fsop(&args[1..])),
         "selftest" => {
             let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);
-            let outcome = tavya_cloud_files::win::selftest::run_reporting(&base, flag(args, "--report").map(std::path::PathBuf::from));
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let outcome = tavya_cloud_files::win::selftest::run_reporting(&base, &exe, flag(args, "--report").map(std::path::PathBuf::from));
             // Inside an MSIX (Invoke-CommandInDesktopPackage) nothing reads stdout: the report goes to a file too.
             if let Some(file) = flag(args, "--report") {
                 let written = match &outcome { Ok(report) => json!({ "ok": true, "report": report }), Err((why, report)) => json!({ "ok": false, "error": why, "report": report }) };

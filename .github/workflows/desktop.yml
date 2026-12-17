@@ -492,7 +492,8 @@ jobs:
           npm ci --no-audit --no-fund
           version="$(node -p "require('./src/world/restic-release.json').version")"
           curl -sSfL -o "$RUNNER_TEMP/restic.zip" "https://github.com/restic/restic/releases/download/v$version/restic_${version}_windows_amd64.zip"
-          sha="$(sha256sum "$RUNNER_TEMP/restic.zip" | cut -d' ' -f1)"
+          # From stdin: on Windows sha256sum escapes a path with backslashes (and prefixes its hash with one).
+          sha="$(sha256sum < "$RUNNER_TEMP/restic.zip" | cut -d' ' -f1)"
           expected="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
           [ "$sha" = "$expected" ] || { echo "::error::restic for Windows does not match its pinned digest"; exit 1; }
           mkdir -p "$RUNNER_TEMP/restic" && unzip -q -o "$RUNNER_TEMP/restic.zip" -d "$RUNNER_TEMP/restic"

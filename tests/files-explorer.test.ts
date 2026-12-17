@@ -36,7 +36,8 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     const f = await projectFilesFixture(cleanups);
     const token = await f.tokenFor(capsOf('maintainer') as string[]);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-files-home-'));
-    const folders = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-files-folders-'));
+    // In the user's profile, as real sync roots are: Windows won't look up one under the hidden AppData.
+    const folders = fs.mkdtempSync(path.join(os.homedir(), 'tavya-files-folders-'));
     const env = { ...process.env, TAVYA_FILES_HOME: home, TAVYA_FILES_FOLDERS: folders };
     const helper = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
       const child = execFile(exe, args, { env, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {

@@ -58,8 +58,8 @@ async function main() {
     const f = await projectFilesFixture(cleanups);
     const token = await f.tokenFor(capsOf('maintainer') as string[]);
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'explorer-bench-'));
-    const home = path.join(scratch, 'home'), folders = path.join(scratch, 'folders');
-    fs.mkdirSync(folders, { recursive: true });
+    // Sync roots in the user's profile, as real ones are (not under the hidden AppData, where Windows won't look one up).
+    const home = path.join(scratch, 'home'), folders = fs.mkdtempSync(path.join(os.homedir(), 'tavya-bench-'));
     const env = { ...process.env, TAVYA_FILES_HOME: home, TAVYA_FILES_FOLDERS: folders };
     const helper = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
       const child = execFile(exe, args, { env, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -67,7 +67,7 @@ async function main() {
       });
       child.stdin!.end(input);
     });
-    cleanups.push(async () => { await helper(['uninstall']).catch(() => {}); provider?.kill(); fs.rmSync(scratch, { recursive: true, force: true }); });
+    cleanups.push(async () => { await helper(['uninstall']).catch(() => {}); provider?.kill(); fs.rmSync(scratch, { recursive: true, force: true }); fs.rmSync(folders, { recursive: true, force: true }); });
 
     // The data: a folder of 100,000 files and a 5 GiB file of distinct bytes (nothing dedupes), saved as a version.
     const source = path.join(scratch, 'import');

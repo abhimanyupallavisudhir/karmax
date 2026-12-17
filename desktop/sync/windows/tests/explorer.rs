@@ -6,8 +6,10 @@
 #[cfg(windows)]
 #[test]
 fn a_sync_root_end_to_end() {
-    let base = std::env::temp_dir().join(format!("tavya-explorer-test-{}", std::process::id()));
-    match tavya_cloud_files::win::selftest::run(&base) {
+    // In the user's profile (as real sync roots are), not the hidden AppData; files used from another process, as
+    // Explorer uses them (the provider is this test process).
+    let base = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(format!("tavya-explorer-test-{}", std::process::id()));
+    match tavya_cloud_files::win::selftest::run(&base, std::path::Path::new(env!("CARGO_BIN_EXE_tavya-files"))) {
         Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
         Err((why, report)) => panic!("{why}\n{}", serde_json::to_string_pretty(&report).unwrap()),
     }
