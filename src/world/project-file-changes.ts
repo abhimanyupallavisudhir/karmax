@@ -11,8 +11,9 @@ import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
 import { dotenvFile } from '../domain/dotenv.js';
 import { mergeCopies } from './resource-file-merge.js';
-import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, nativeReads } from './restic-native/index.js';
+import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, RepositoryWriteStalled, nativeReads } from './restic-native/index.js';
 import { NativeWriteUnavailable } from './native-write.js';
+import { RESUMABLE_OFF, UploadError } from './resumable-uploads.js';
 import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, placeOf, splitPath, topLevelOpen, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
 
 /**
@@ -380,7 +381,9 @@ export class ProjectFileChanges {
     : Promise<{ attachmentId: string; name: string; made?: true; inside: string }> {
     const keeping = this.deps.keeping;
     if (view.kind === 'task') throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
-    if (!keeping?.change || !nativeReads()) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    if (!keeping?.change) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    // The escape hatch (KARMAX_RESTIC_NATIVE=0): for now, not for good — clients wait and try again (a phone's camera backup too).
+    if (!nativeReads()) throw new UploadError(RESUMABLE_OFF, 503);
     const segments = splitPath(target);
     if (!segments.length) throw new FileAccessError('Say where the file goes (path).');
     let places = await this.deps.files.writePlaces(projectId, view);
@@ -679,7 +682,8 @@ export class ProjectFileChanges {
   private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void> {
     const keeping = this.deps.keeping!;
     const stored = ops.some((op) => op.op === 'write' && op.stored);
-    if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    if (stored && !keeping.change) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    if (stored && !nativeReads()) throw new UploadError(RESUMABLE_OFF, 503);
     if (keeping.change && nativeReads()) {
       // A one-file resource is replaced whole: its one file, whatever it is named.
       const native = mount.shape === 'file' ? [{ ...(ops.at(-1) as Extract<DataOp, { op: 'write' }>), path: '' }] : ops;
@@ -691,9 +695,10 @@ export class ProjectFileChanges {
         }
         if (error instanceof RepositoryQuotaExceeded) throw new StorageQuotaError();
         if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
-        if (error instanceof RepositoryLockLost) throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
+        if (error instanceof RepositoryLockLost || error instanceof RepositoryWriteStalled)
+          throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
         if (!(error instanceof NativeWriteUnavailable)) throw error;
-        if (stored) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+        if (stored) throw error.why === 'off' ? new UploadError(RESUMABLE_OFF, 503) : new FileAccessError(RESUMABLE_UNAVAILABLE);
       }
     }
     const root = path.join(scratch, 'data');

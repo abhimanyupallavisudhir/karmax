@@ -7,6 +7,7 @@ import { ImportRefusal, type ImportAccounts } from '../../src/platform/file-impo
 import { projectActivity } from '../../src/store/file-activity.js';
 import type { ImportView } from '../../src/domain/file-imports.js';
 import { RateLimiter, importHostAllowed } from '../../src/integrations/file-import-providers.js';
+import { RepositoryWriter } from '../../src/world/restic-native/index.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -270,6 +271,45 @@ describe(`imports from Google Drive and Dropbox into Files (${name})`, () => {
     const { import: done } = await f.until(started.id, ['done', 'failed']);
     expect(done).toMatchObject({ state: 'done', files: { found: 6, done: 6, failed: 0 } });
     for (let i = 0; i < 6; i++) expect((await f.read(`site/located/My Drive/photo-${i}.jpg`)).equals(f.google.files.get(`p${i}`)!.bytes!)).toBe(true);
+  }, 120_000);
+
+  it('with native writes off (KARMAX_RESTIC_NATIVE=0): none starts, and one under way waits, writing nothing natively, then goes on by itself', async () => {
+    const big = 3 * 1024 * 1024 + 77;
+    const limits = { small: 1024 * 1024, part: 2 * 1024 * 1024, offRecheckMs: 300 };
+    const f = await fixture({ run: false, limits, setupGoogle: (p) => {
+      for (let i = 0; i < 3; i++) p.add({ id: `s${i}`, name: `small-${i}.txt`, parent: 'root', bytes: Buffer.from(`small ${i}\n`) });
+      p.add({ id: 'big', name: 'video.mp4', parent: 'root', size: big, seed: 'video' });
+    } });
+    const previous = process.env.KARMAX_RESTIC_NATIVE;
+    cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE; else process.env.KARMAX_RESTIC_NATIVE = previous; });
+    const native: string[] = [];
+    for (const method of ['saveFile', 'saveBlob', 'saveUnpacked'] as const) {
+      const original = RepositoryWriter.prototype[method] as (...args: unknown[]) => unknown;
+      vi.spyOn(RepositoryWriter.prototype, method).mockImplementation(function (this: RepositoryWriter, ...args: unknown[]) {
+        if (process.env.KARMAX_RESTIC_NATIVE === '0') native.push(method);
+        return original.apply(this, args) as never;
+      } as never);
+    }
+    process.env.KARMAX_RESTIC_NATIVE = '0';
+    expect(await f.call('POST', '', { connection: 'conn_drive', to: 'site/data/raw' }))
+      .toMatchObject({ status: 503, body: { error: 'Imports are off on this server for now: try again later.' } });
+    // Started while they were on; they are off by the time it runs.
+    process.env.KARMAX_RESTIC_NATIVE = '1';
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    process.env.KARMAX_RESTIC_NATIVE = '0';
+    const { FileImports } = await import('../../src/platform/file-imports.js');
+    const runner = new FileImports({ ...((f.gateway as any).fileImports() as any).deps, limits: { ...f.limits, ...limits } });
+    runner.run();
+    cleanups.push(() => runner.stop());
+    const paused = await f.until(started.id, ['paused', 'done', 'failed']);
+    expect(paused.import).toMatchObject({ state: 'paused', reason: 'unavailable', message: expect.stringMatching(/imports are off on this server/) });
+    expect(paused.import.files.done).toBe(0);
+    expect(native).toEqual([]);
+    process.env.KARMAX_RESTIC_NATIVE = '1';
+    const { import: done } = await f.until(started.id, ['done', 'failed']);
+    expect(done).toMatchObject({ state: 'done', files: { found: 4, done: 4, failed: 0 } });
+    expect((await f.read('site/data/raw/My Drive/small-2.txt')).toString()).toBe('small 2\n');
+    expect((await f.read('site/data/raw/My Drive/video.mp4')).length).toBe(big);
   }, 120_000);
 
   it('pauses when the provider refuses the sign-in, asking to reconnect, and goes on after the account is signed in again', async () => {

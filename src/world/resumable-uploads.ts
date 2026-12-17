@@ -4,7 +4,8 @@ import {
   claimFileUpload, countOpenFileUploads, fileUploadContent, fileUploadPartTrees, getFileUpload, insertFileUpload, listFileUploads, outstandingUploadBytes,
   recordFileUploadPart, releaseFileUploadClaim, renewFileUploadClaim, type FileUploadRow,
 } from '../store/file-uploads.js';
-import { RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from './restic-native/index.js';
+import { RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, RepositoryWriteStalled, nativeReads, stallMs } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
 
 /**
  * Resumable uploads into project data (wiki features/project-files §
@@ -130,6 +131,8 @@ export class ResumableUploads {
     const by = crypto.randomBytes(9).toString('base64url');
     const owned = await getFileUpload(store.db, id);
     if (!owned || owned.principal !== principal || owned.projectId !== projectId) throw new UploadError('No such upload.', 404);
+    // The escape hatch (KARMAX_RESTIC_NATIVE=0) set since it began: a part is stored natively only, so it waits, its body unread.
+    if (!nativeReads()) throw new UploadError(RESUMABLE_OFF, 503, owned.received);
     const claim = await claimFileUpload(store.db, id, principal, offset, by, now + LEASE_MS, now, now + UPLOAD_TTL_MS);
     if (!claim.ok) {
       if (claim.why === 'missing') throw new UploadError('No such upload.', 404);
@@ -171,7 +174,10 @@ export class ResumableUploads {
       if (error instanceof Overflow) throw new UploadError(`This upload has ${remaining} bytes left to send.`, 413, upload.received);
       if (error instanceof RepositoryQuotaExceeded) throw new UploadError(NO_ROOM, 507, upload.received);
       if (error instanceof RepositoryLocked) throw new UploadError('The data is busy (being cleaned up): try again in a few minutes.', 423, upload.received);
-      if (error instanceof RepositoryLockLost) throw new UploadError('The storage stopped answering: send this part again.', 503, upload.received);
+      if (error instanceof RepositoryLockLost || error instanceof RepositoryWriteStalled)
+        throw new UploadError('The storage stopped answering: send this part again.', 503, upload.received);
+      // The escape hatch (KARMAX_RESTIC_NATIVE=0) was set after it began: its parts wait until it is unset.
+      if (error instanceof NativeWriteUnavailable) throw Object.assign(new UploadError(RESUMABLE_OFF, 503, upload.received), { cause: error });
       throw error;
     } finally { clearInterval(renew); }
   }
@@ -233,14 +239,25 @@ export class ResumableUploads {
 
 class Overflow extends Error {}
 
+/** A part refused while native writes are off (`KARMAX_RESTIC_NATIVE=0`): a resumable upload's parts are stored natively only. */
+export const RESUMABLE_OFF = 'Resumable uploads are off on this server for now: upload the file in one request, or send this part later.';
+
 /** `body` up to `limit` bytes; more is an Overflow. It stops early, without
- * an error, when the body fails (a dropped connection): what came is kept. */
+ * an error, when the body fails (a dropped connection), or sends nothing for
+ * half the writer's stall time (a client that stalled: it is let go, its
+ * connection closed): what came is kept, and the client resumes from it. */
 async function* bounded(body: AsyncIterable<Uint8Array>, limit: number): AsyncGenerator<Uint8Array> {
   let total = 0;
   const iterator = body[Symbol.asyncIterator]();
   for (;;) {
     let next: IteratorResult<Uint8Array>;
-    try { next = await iterator.next(); } catch { return; }
+    let timer: NodeJS.Timeout | undefined;
+    const idle = new Promise<'idle'>((resolve) => { timer = setTimeout(() => resolve('idle'), stallMs() / 2); });
+    try {
+      const first = await Promise.race([iterator.next(), idle]);
+      if (first === 'idle') { (body as { destroy?: () => void }).destroy?.(); return; }
+      next = first;
+    } catch { return; } finally { clearTimeout(timer); }
     if (next.done) return;
     total += next.value.length;
     if (total > limit) throw new Overflow();

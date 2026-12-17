@@ -1272,8 +1272,8 @@ export class ProjectResourceService {
   async restoreFiles(attachmentId: string, items: ReadonlyArray<{ revisionId: string; path: string; to: string; expect?: string; free?: boolean; restores?: string }>,
     activity: { actor: string; via?: FileActivityInput['via'] }): Promise<Array<{ ok: true; revisionId: string; path: string } | { ok: false; error: unknown }>> {
     const attachment = await this.requiredAttachment(attachmentId);
-    // KARMAX_RESTIC_NATIVE=0 (the escape hatch): a graft needs the native writer.
-    if (!nativeReads()) throw new NativeWriteUnavailable(attachment.name);
+    // KARMAX_RESTIC_NATIVE=0 (the escape hatch): a graft needs the native writer; each item says so (Versions, Trash).
+    if (!nativeReads()) return items.map(() => ({ ok: false as const, error: new NativeWriteUnavailable(attachment.name, 'off') }));
     const repository = await this.restic.current(attachment);
     return Promise.all(items.map(async (item) => {
       try {

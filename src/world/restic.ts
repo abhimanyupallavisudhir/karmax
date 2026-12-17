@@ -29,11 +29,22 @@ export function hostResticBinary(): string {
 
 export interface ResticRun { code: number; stdout: string; stderr: string }
 
+/** Never `restic unlock`: it deletes every lock it calls stale, and it calls
+ * stale one that names this host and a pid it cannot signal — any lock of
+ * another app instance beside this one (a deploy drain: another container, so
+ * another pid namespace) that shared its hostname. Dead holders' locks expire
+ * on the repository server instead (resource-repository.ts STALE_LOCK_MS);
+ * wiki planned/files-drive § Locks across app instances. */
+function refuseUnlock(args: string[]): void {
+  if (args.find((arg) => !arg.startsWith('-')) === 'unlock') throw new Error('restic unlock is never run by the app: dead locks expire on the repository server');
+}
+
 /** Run restic on this host. `env` carries the repository and its credentials,
  * never the command line, which other users of the host can read. */
 export function runHostRestic(args: string[], env: Record<string, string>, options: { cwd?: string; signal?: AbortSignal;
   onLine?: (line: string) => void } = {}): Promise<ResticRun> {
   return new Promise<ResticRun>((resolve, reject) => {
+    refuseUnlock(args);
     const child = spawn(hostResticBinary(), args, { cwd: options.cwd, signal: options.signal,
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -61,6 +72,7 @@ export function runHostRestic(args: string[], env: Record<string, string>, optio
  * `done` settles when it exits, with stderr for `resticFailure`. */
 export function streamHostRestic(args: string[], env: Record<string, string>): {
   stdout: import('node:stream').Readable; done: Promise<ResticRun>; stop: () => void } {
+  refuseUnlock(args);
   const child = spawn(hostResticBinary(), args, {
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
