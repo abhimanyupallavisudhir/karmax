@@ -8,7 +8,8 @@ const path = require('node:path');
 const { test } = require('node:test');
 
 const config = require('../electron-builder.config.cjs');
-const workflow = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'desktop.yml'), 'utf8');
+// A Windows checkout has CRLF line endings.
+const workflow = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'desktop.yml'), 'utf8').replace(/\r\n/g, '\n');
 const step = (name) => {
   const start = workflow.indexOf(`- name: ${name}\n`);
   assert.notEqual(start, -1, `desktop.yml has a step "${name}"`);

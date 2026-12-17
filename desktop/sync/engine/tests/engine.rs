@@ -283,6 +283,33 @@ fn fetches_contents_with_progress_resuming_a_dropped_connection_on_the_same_vers
     assert!(f.engine.item(&big.id).is_err());
 }
 
+/// Windows' layer streams a range straight to the system: only those bytes, nothing written before them, of the
+/// version asked or nothing at all.
+#[test]
+fn streams_a_range_into_a_writer() {
+    let f = fixture();
+    let raw = f.open("site/data/raw");
+    let big = f.engine.enumerate(&raw.id, None).unwrap().items.into_iter().find(|i| i.name == "big.bin").unwrap();
+    f.remote.put("site/data/raw/big.bin", &(0..300_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>());
+    f.engine.pull().unwrap();
+    let big = f.engine.item(&big.id).unwrap();
+    let mut out = Vec::new();
+    let item = f.engine.read_range(&big.id, Some(&big.content_version), 299_000, 4096, &mut out, None).unwrap();
+    assert_eq!(out.len(), 1000, "to the end of the file, not past it");
+    assert_eq!(&out[..], &f.remote.bytes("site/data/raw/big.bin").unwrap()[299_000..]);
+    assert_eq!((item.size, item.content_version.as_str()), (300_000, big.content_version.as_str()));
+    // Changed on tavya since the placeholder was made: refused, and nothing of the new version is handed over.
+    f.remote.put("site/data/raw/big.bin", b"new");
+    let mut out = Vec::new();
+    assert!(matches!(f.engine.read_range(&big.id, Some(&big.content_version), 0, 10, &mut out, None), Err(SyncError::Failed { .. })));
+    assert!(out.is_empty());
+    // Cancelled: stops.
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let mut out = Vec::new();
+    assert_eq!(f.engine.read_range(&big.id, None, 0, 10, &mut out, Some(&cancel)).unwrap_err(), SyncError::Cancelled);
+}
+
 #[test]
 fn creates_files_and_folders_and_keeps_both_when_the_name_was_taken() {
     let f = fixture();

@@ -98,6 +98,20 @@ impl MemoryRemote {
     /// Someone else writes a file (logged, as Files and tasks are).
     pub fn put(&self, path: &str, bytes: &[u8]) -> String { self.with(|s| write_node(s, path, bytes, true)) }
 
+    /// A file of these bytes, shared rather than copied (benchmarks: a 5 GiB file without a second 5 GiB).
+    pub fn put_arc(&self, path: &str, bytes: Arc<Vec<u8>>) -> String {
+        self.with(|s| {
+            let existed = s.nodes.contains_key(path);
+            make_folders(s, paths::parent(path));
+            s.versions += 1;
+            let version = format!("c{}", s.versions);
+            let size = bytes.len() as u64;
+            s.nodes.insert(path.into(), Node::File { bytes, version: version.clone(), modified: now() });
+            log(s, path, if existed { "change" } else { "add" }, None, "file", Some(version.clone()), Some(size));
+            version
+        })
+    }
+
     /// A version made without log rows (a save the log could not name).
     pub fn put_unlogged(&self, path: &str, bytes: &[u8]) -> String { self.with(|s| write_node(s, path, bytes, false)) }
 
@@ -135,6 +149,8 @@ impl MemoryRemote {
         self.with(|s| match s.nodes.get(path) { Some(Node::File { version, .. }) => Some(version.clone()), _ => None })
     }
     pub fn exists(&self, path: &str) -> bool { self.with(|s| s.nodes.contains_key(path)) }
+    /// Every path it holds (files and folders), for a test to see nothing extra was made.
+    pub fn paths(&self) -> Vec<String> { self.with(|s| s.nodes.keys().cloned().collect()) }
 
     fn count(&self, kind: &'static str) -> Result<(), RemoteError> {
         self.with(|s| { *s.calls.entry(kind).or_default() += 1; if s.unauthorized { Err(RemoteError::Unauthorized) } else { Ok(()) } })

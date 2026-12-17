@@ -4,7 +4,7 @@
 # only translate their OS's calls to and from `tavya_sync::SyncEngine`.
 [workspace]
 resolver = "2"
-members = ["engine", "cli", "uniffi-bindgen"]
+members = ["engine", "cli", "uniffi-bindgen", "windows"]
 
 [workspace.package]
 version = "0.1.0"

@@ -2,7 +2,7 @@
 // /download/desktop/<file> redirects to that file of the newest desktop-v*
 // GitHub release of the public repository (KARMAX_DESKTOP_RELEASES_REPO,
 // default abhimanyupallavisudhir/karmax). electron-updater's generic provider
-// reads latest-mac.yml / latest-linux.yml / latest-linux-arm64.yml here and
+// reads latest-mac.yml / latest-linux.yml / latest-linux-arm64.yml / latest.yml (Windows) here and
 // then the files they name (relative to this folder); the /download page links
 // the stable names in DESKTOP_ALIASES and reads latest.json. Only published,
 // non-prerelease desktop-v<semver> releases count, so the CLI's cli-v*
@@ -21,6 +21,8 @@ export const DESKTOP_ALIASES: Record<string, RegExp> = {
   'tavya-linux-arm64.AppImage': /^tavya-[^/]+-arm64\.AppImage$/,
   'tavya-linux-x64.deb': /^tavya_[^/]+_amd64\.deb$/,
   'tavya-linux-arm64.deb': /^tavya_[^/]+_arm64\.deb$/,
+  // The Windows installer (NSIS); the Store's MSIX is never a release file.
+  'tavya-windows-x64.exe': /^tavya-[^/]+-setup-x64\.exe$/,
 };
 
 const TAG = /^desktop-v(\d+)\.(\d+)\.(\d+)$/;

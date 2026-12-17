@@ -22,11 +22,13 @@ const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme } = require('./plugins/offline-files.cjs');
 const { createRelay, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
 const { finderPlugin, loadNative: loadFinder } = require('./plugins/finder.cjs');
+const { explorerPlugin, helperAt, helperPath } = require('./plugins/explorer.cjs');
 const { integrateAppImage } = require('./appimage.cjs');
 const { cascadedBounds } = require('./windows.cjs');
 
 const MAC = process.platform === 'darwin';
 const LINUX = process.platform === 'linux';
+const WINDOWS = process.platform === 'win32';
 const ASSETS = path.join(__dirname, 'assets');
 const PENDING_OPEN_MS = 2 * 60_000;
 const log = (...args) => console.log('[tavya]', ...args);
@@ -88,9 +90,12 @@ function start() {
   });
   if (process.defaultApp) {
     if (process.argv.length >= 2) app.setAsDefaultProtocolClient(SCHEME, process.execPath, [path.resolve(process.argv[1])]);
-  } else if (MAC) {
+  } else if (MAC || (WINDOWS && !process.windowsStore)) {
+    // Windows: the installer's own copy (a Store copy declares it in its manifest). Links arrive as second instances.
     app.setAsDefaultProtocolClient(SCHEME);
   }
+  // Windows shows a notification only for an app with an identity (the installer's shortcut carries the same one).
+  if (WINDOWS) app.setAppUserModelId('io.tavya.app');
 
   app.on('before-quit', () => { quitting = true; signIn?.cancel(); });
   app.on('will-quit', () => globalShortcut.unregisterAll());
@@ -272,6 +277,8 @@ function start() {
 
     // tavya in Finder (Mac, macOS 13+, builds that carry the extension): src/plugins/finder.cjs.
     const finder = finderPlugin({ native: loadFinder(), origin: ORIGIN, shell, log });
+    // tavya in File Explorer (Windows 10 1809+, builds that carry tavya-files.exe): src/plugins/explorer.cjs.
+    const explorer = explorerPlugin({ helper: helperAt(helperPath()), origin: ORIGIN, shell, log, notify: (title, body) => notify(title, body) });
 
     // ── the bridge's plugins (contract 1) ──
     bridge.register('TavyaSignIn', {
@@ -284,12 +291,16 @@ function start() {
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
         ...(deviceToken.secure() ? { saveDeviceToken: async ({ token }) => { await deviceToken.save(token); relay.reconnect(); } } : {}),
-        // Signing out also takes every project out of Finder and revokes their tokens.
+        // Signing out also takes every project out of Finder / File Explorer (unregistering its sync roots) and
+        // revokes their tokens.
         clearDeviceToken: async () => {
           await deviceToken.clear();
-          const kept = (await finder?.methods.removeAll().catch(() => null))?.kept ?? [];
-          // Edits not yet in tavya were moved out of Finder, never deleted: say where.
-          if (kept.length) notify('Edits kept on this Mac', 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
+          const kept = [
+            ...((await finder?.methods.removeAll().catch(() => null))?.kept ?? []),
+            ...((await explorer?.methods.removeAll().catch(() => null))?.kept ?? []),
+          ];
+          // Edits not yet in tavya were moved out, never deleted: say where.
+          if (kept.length) notify(`Edits kept on this ${MAC ? 'Mac' : 'PC'}`, 'Not yet in tavya. Click to open them.', () => { for (const folder of kept) shell.openPath(folder); });
         },
       },
     });
@@ -321,6 +332,7 @@ function start() {
     });
     bridge.register('TavyaOfflineFiles', offlineFilesPlugin({ app, origin: ORIGIN, session: consoleSession, net, shell }));
     bridge.register('TavyaFinder', finder ? { methods: finder.methods } : null);
+    bridge.register('TavyaExplorer', explorer ? { methods: explorer.methods } : null);
 
     // ── menus ──
     function trayMenu() {

@@ -4,7 +4,7 @@
   "desktopName": "tavya.desktop",
   "version": "1.0.2",
   "private": true,
-  "description": "tavya for Mac and Linux: the hosted console in its own window, with a tray, a global Ask shortcut and notifications.",
+  "description": "tavya for Mac, Windows and Linux: the hosted console in its own window, with a tray, a global Ask shortcut and notifications.",
   "author": "tavya <hello@tavya.io>",
   "homepage": "https://tavya.io",
   "license": "AGPL-3.0-only",
@@ -14,7 +14,8 @@
     "test": "node --test test/*.test.cjs",
     "icons": "node scripts/render-brand-assets.cjs",
     "dist:linux": "node scripts/configure.cjs && electron-builder --config electron-builder.config.cjs --linux --publish never",
-    "dist:mac": "node scripts/configure.cjs && electron-builder --config electron-builder.config.cjs --mac --publish never"
+    "dist:mac": "node scripts/configure.cjs && electron-builder --config electron-builder.config.cjs --mac --publish never",
+    "dist:win": "node scripts/configure.cjs && electron-builder --config electron-builder.config.cjs --win --publish never"
   },
   "dependencies": {
     "electron-updater": "6.8.11"
