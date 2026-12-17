@@ -1,0 +1,45 @@
+2026-12-17T17:41:43.761Z start    setup: administrator, organization (Team gift), mock agent, local E2B
+2026-12-17T17:41:44.195Z passed   setup: administrator, organization (Team gift), mock agent, local E2B (0.4 s): organization org_mxrujbnn91a51a91fc
+2026-12-17T17:41:44.196Z start    T1.0 project with writable data
+2026-12-17T17:41:44.383Z passed   T1.0 project with writable data (0.2 s): project proj_mxrujbtj70192eff89, data resource_mxrujbxx7057f7633d
+2026-12-17T17:41:44.383Z start    T1.1 world writes 20000 small files + 3 medium + one 1200 MiB file
+2026-12-17T17:41:44.501Z   task task_mxrujbzza49f1967f5 "Timing 1: write"
+2026-12-17T17:42:12.364Z passed   T1.1 world writes 20000 small files + 3 medium + one 1200 MiB file (28.0 s): task task_mxrujbzza49f1967f5
+2026-12-17T17:42:12.364Z start    T1.2 world save
+2026-12-17T17:42:47.856Z passed   T1.2 world save (35.5 s): 35492 ms, 20005 files
+2026-12-17T17:42:47.857Z start    T1.3 a NEW task restores it
+2026-12-17T17:42:48.077Z   task task_mxrukp27fda538f7ea "Timing 1: restore"
+2026-12-17T17:43:00.463Z passed   T1.3 a NEW task restores it (12.6 s): 5830 ms
+2026-12-17T17:43:00.464Z start    T1.4 one small edit through Files
+2026-12-17T17:43:02.920Z passed   T1.4 one small edit through Files (2.5 s): 2456 ms
+2026-12-17T17:43:02.920Z start    T1.5 one-request upload of 400 MiB into data
+2026-12-17T17:43:24.538Z passed   T1.5 one-request upload of 400 MiB into data (21.6 s): send 1201 ms, write 20416 ms
+2026-12-17T17:43:24.539Z start    T2.0 project with writable data
+2026-12-17T17:43:25.060Z passed   T2.0 project with writable data (0.5 s): project proj_mxrulh9s97d8ccbe96, data resource_mxrulhmh825878d3ce
+2026-12-17T17:43:25.061Z start    T2.1 world writes 20000 small files + 3 medium + one 1200 MiB file
+2026-12-17T17:43:25.301Z   task task_mxrulhsf6a14d3a855 "Timing 2: write"
+2026-12-17T17:43:53.032Z passed   T2.1 world writes 20000 small files + 3 medium + one 1200 MiB file (28.0 s): task task_mxrulhsf6a14d3a855
+2026-12-17T17:43:53.033Z start    T2.2 world save
+2026-12-17T17:44:26.557Z passed   T2.2 world save (33.5 s): 33524 ms, 20005 files
+2026-12-17T17:44:26.558Z start    T2.3 a NEW task restores it
+2026-12-17T17:44:26.787Z   task task_mxrumt8b39f1436f39 "Timing 2: restore"
+2026-12-17T17:44:39.152Z passed   T2.3 a NEW task restores it (12.6 s): 5720 ms
+2026-12-17T17:44:39.152Z start    T2.4 one small edit through Files
+2026-12-17T17:44:41.697Z passed   T2.4 one small edit through Files (2.5 s): 2545 ms
+2026-12-17T17:44:41.697Z start    T2.5 one-request upload of 400 MiB into data
+2026-12-17T17:45:01.788Z passed   T2.5 one-request upload of 400 MiB into data (20.1 s): send 1073 ms, write 19018 ms
+2026-12-17T17:45:01.789Z start    T3.0 project with writable data
+2026-12-17T17:45:02.376Z passed   T3.0 project with writable data (0.6 s): project proj_mxrunkb90cc189cf73, data resource_mxrunkpn3d306f9e17
+2026-12-17T17:45:02.376Z start    T3.1 world writes 20000 small files + 3 medium + one 1200 MiB file
+2026-12-17T17:45:02.624Z   task task_mxrunkvu9658d448bd "Timing 3: write"
+2026-12-17T17:45:33.370Z passed   T3.1 world writes 20000 small files + 3 medium + one 1200 MiB file (31.0 s): task task_mxrunkvu9658d448bd
+2026-12-17T17:45:33.370Z start    T3.2 world save
+2026-12-17T17:46:06.563Z passed   T3.2 world save (33.2 s): 33193 ms, 20005 files
+2026-12-17T17:46:06.564Z start    T3.3 a NEW task restores it
+2026-12-17T17:46:06.856Z   task task_mxruoyfs53616a1e21 "Timing 3: restore"
+2026-12-17T17:46:19.266Z passed   T3.3 a NEW task restores it (12.7 s): 6970 ms
+2026-12-17T17:46:19.266Z start    T3.4 one small edit through Files
+2026-12-17T17:46:21.552Z passed   T3.4 one small edit through Files (2.3 s): 2286 ms
+2026-12-17T17:46:21.553Z start    T3.5 one-request upload of 400 MiB into data
+2026-12-17T17:46:40.730Z passed   T3.5 one-request upload of 400 MiB into data (19.2 s): send 1232 ms, write 17945 ms
+2026-12-17T17:46:40.731Z DONE: all passed {"worldSaveMs":{"values":[35492,33524,33193],"median":33524,"min":33193,"max":35492},"restoreMs":{"values":[5830,5720,6970],"median":5830,"min":5720,"max":6970},"smallEditMs":{"values":[2456,2545,2286],"median":2456,"min":2286,"max":2545},"midSendMs":{"values":[1201,1073,1232],"median":1201,"min":1073,"max":1232},"midWriteMs":{"values":[20416,19018,17945],"median":19018,"min":17945,"max":20416},"midTotalMs":{"values":[21617,20091,19177],"median":20091,"min":19177,"max":21617}}

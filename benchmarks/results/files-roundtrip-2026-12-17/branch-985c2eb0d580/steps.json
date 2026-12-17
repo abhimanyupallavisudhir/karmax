@@ -1,0 +1,146 @@
+[
+  {
+    "name": "setup: administrator, organization (Team gift), mock agent, local E2B, project, writable data",
+    "status": "passed",
+    "ms": 654,
+    "startedAt": "2026-12-17T18:07:06.634Z",
+    "endedAt": "2026-12-17T18:07:07.288Z",
+    "detail": "organization org_mxrvfyp5420971e2a0, project proj_mxrvfyuu8ac0067d98, data resource_mxrvfyz56b53e89ccb"
+  },
+  {
+    "name": "A1 world writes 20000 small files + 3 medium + one 1200 MiB file",
+    "status": "passed",
+    "ms": 27977,
+    "startedAt": "2026-12-17T18:07:07.461Z",
+    "endedAt": "2026-12-17T18:07:35.438Z",
+    "detail": "task task_mxrvfz7x536acfbb76 at Review"
+  },
+  {
+    "name": "A2 world save (Confirm-style publish of the data: restic in the world, then the version)",
+    "status": "passed",
+    "ms": 31531,
+    "startedAt": "2026-12-17T18:07:35.438Z",
+    "endedAt": "2026-12-17T18:08:06.969Z",
+    "detail": "revision revision_mxrvh7uz437190e9a1, {\"attachmentId\":\"resource_mxrvfyz56b53e89ccb\",\"added\":20005,\"modified\":0,\"deleted\":0,\"bytes\":1952561039,\"changedPaths\":[\".roundtrip/A.tsv\",\"corpus/s00/b00/blob000.bin\",\"corpus/s00/b00/blob001.bin\",\"co"
+  },
+  {
+    "name": "A3 read the world's manifest through Files",
+    "status": "passed",
+    "ms": 1074,
+    "startedAt": "2026-12-17T18:08:06.969Z",
+    "endedAt": "2026-12-17T18:08:08.043Z",
+    "detail": "20004 files, 1951 MB raw"
+  },
+  {
+    "name": "M1 one small edit through Files (one file of a ~1.5 GB resource)",
+    "status": "passed",
+    "ms": 3470,
+    "startedAt": "2026-12-17T18:08:08.079Z",
+    "endedAt": "2026-12-17T18:08:11.549Z",
+    "detail": "2585 ms"
+  },
+  {
+    "name": "M2 one-request upload of 400 MiB into data",
+    "status": "passed",
+    "ms": 28584,
+    "startedAt": "2026-12-17T18:08:11.550Z",
+    "endedAt": "2026-12-17T18:08:40.134Z",
+    "detail": "{\"bytes\":419430400,\"sendMs\":1138,\"writeMs\":10207,\"totalMs\":11345,\"objectsWritten\":30,\"bytesWritten\":419522505}"
+  },
+  {
+    "name": "M3 resumable (tus) upload of 2.50 GiB into data, then write it",
+    "status": "passed",
+    "ms": 64597,
+    "startedAt": "2026-12-17T18:08:40.175Z",
+    "endedAt": "2026-12-17T18:09:44.772Z",
+    "detail": "{\"bytes\":2684354560,\"parts\":5,\"sendMs\":57704,\"writeMs\":2187,\"totalMs\":59891,\"mibPerSecond\":42.7,\"startedAt\":\"2026-12-17T18:08:40.268Z\",\"endedAt\":\"2026-12-17T18:09:40.159Z\",\"objectsWritten\":190,\"bytesWritten\":2686404299}; revisions {\"resource_mxrvfyz56b53e89ccb\":\"revision_mxrvj8z1f122c4fb07\"}"
+  },
+  {
+    "name": "M4 the big file reads back whole through Files (sha256)",
+    "status": "passed",
+    "ms": 228878,
+    "startedAt": "2026-12-17T18:09:44.773Z",
+    "endedAt": "2026-12-17T18:13:33.651Z",
+    "detail": "identical"
+  },
+  {
+    "name": "M5 range read of the big file at an offset past 2 GiB",
+    "status": "passed",
+    "ms": 578,
+    "startedAt": "2026-12-17T18:13:33.652Z",
+    "endedAt": "2026-12-17T18:13:34.230Z",
+    "detail": "206, 1 MiB at offset 2200000123 identical in 577 ms (content-range bytes 2200000123-2201048698/2684354560)"
+  },
+  {
+    "name": "M6 the usage meter moved by the upload",
+    "status": "passed",
+    "ms": 0,
+    "startedAt": "2026-12-17T18:13:34.274Z",
+    "endedAt": "2026-12-17T18:13:34.274Z",
+    "detail": "+2.69 GB (2124652274 → 4811056573)"
+  },
+  {
+    "name": "B1 edits and deletes through Files (native writer)",
+    "status": "passed",
+    "ms": 8020,
+    "startedAt": "2026-12-17T18:13:34.275Z",
+    "endedAt": "2026-12-17T18:13:42.295Z",
+    "detail": "24 edits + 80 files deleted in one batch, 6818 ms; revisions {\"resource_mxrvfyz56b53e89ccb\":\"revision_mxrvoevh3b4f543c1d\"}"
+  },
+  {
+    "name": "B2 Versions: a file edited twice lists both; the earlier read back and restored",
+    "status": "passed",
+    "ms": 6788,
+    "startedAt": "2026-12-17T18:13:42.295Z",
+    "endedAt": "2026-12-17T18:13:49.083Z",
+    "detail": "2 versions (the world's original not listed: its publication was folded); the earlier edit read back and restored as revision revision_mxrvokfu7eac6158b2"
+  },
+  {
+    "name": "B3 Trash: restore a deleted file and a deleted folder",
+    "status": "passed",
+    "ms": 7402,
+    "startedAt": "2026-12-17T18:13:49.084Z",
+    "endedAt": "2026-12-17T18:13:56.486Z",
+    "detail": "Trash listed 31; restored 1 file and the folder (50 files), bytes identical"
+  },
+  {
+    "name": "B4 restic check --read-data after the Trash restore",
+    "status": "passed",
+    "ms": 24441,
+    "startedAt": "2026-12-17T18:13:56.487Z",
+    "endedAt": "2026-12-17T18:14:20.928Z",
+    "detail": "exit 0 in 24 s (no errors were found)"
+  },
+  {
+    "name": "B5 Delete forever (some Trash items), then restic check --read-data",
+    "status": "passed",
+    "ms": 16616,
+    "startedAt": "2026-12-17T18:14:20.929Z",
+    "endedAt": "2026-12-17T18:14:37.545Z",
+    "detail": "10 items deleted forever; exit 0 in 17 s (no errors were found)"
+  },
+  {
+    "name": "C1 concurrency: Files upload + edit while a world save writes, and two Files writers at once",
+    "status": "passed",
+    "ms": 109818,
+    "startedAt": "2026-12-17T18:14:37.546Z",
+    "endedAt": "2026-12-17T18:16:27.364Z",
+    "detail": "{\"spans\":{\"writer 2\":{\"ms\":9596,\"overlapWithWorldSaveMs\":9596},\"writer 1\":{\"ms\":12587,\"overlapWithWorldSaveMs\":12587},\"edit\":{\"ms\":12591,\"overlapWithWorldSaveMs\":12591},\"world save (promote B)\":{\"ms\":35239,\"overlapWithWorldSaveMs\":35239},\"tus upload + write\":{\"ms\":40799,\"overlapWithWorldSaveMs\":33738}},\"errors\":[]}"
+  },
+  {
+    "name": "D1 Delete older versions (forget + prune now), then restic check --read-data",
+    "status": "passed",
+    "ms": 30433,
+    "startedAt": "2026-12-17T18:16:27.365Z",
+    "endedAt": "2026-12-17T18:16:57.798Z",
+    "detail": "{\"deleted\":11,\"bytes\":72829} in 11714 ms; exit 0 in 18 s (no errors were found)"
+  },
+  {
+    "name": "E1 a NEW task restores the data; sha256 of every file, the count, deleted files gone",
+    "status": "passed",
+    "ms": 29494,
+    "startedAt": "2026-12-17T18:16:57.798Z",
+    "endedAt": "2026-12-17T18:17:27.292Z",
+    "detail": "{\"expected\": 22969, \"found\": 22969, \"bytes\": 5712384063, \"missing\": 0, \"extra\": 0, \"mismatched\": 0, \"deletedChecked\": 79, \"deletedStillThere\": 0, \"examples\": []}; restore {\"durationMs\":10630,\"setup\":{\"pick\":102,\"start\":218,\"data\":11984},\"files\":22972,\"bytes\":5714653471}"
+  }
+]
