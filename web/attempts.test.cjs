@@ -38,6 +38,7 @@ global.S = {
 eval(extractFn('taskRecord'));
 eval(extractFn('isSeries'));
 eval(extractFn('stageLabel'));
+eval(extractFn('landingResolve'));
 eval(extractFn('stoppedHold'));
 eval(extractFn('taskStatus'));
 eval(extractFn('waitTitle'));

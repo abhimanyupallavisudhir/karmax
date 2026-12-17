@@ -64,7 +64,7 @@ it('two tabs of one person stay in step, and a read mention leaves For me', asyn
 
   const row = (page: Page, id: string) => page.locator(`#main .task-row[data-id="${id}"]`);
   const chip = (page: Page, id: string) => row(page, id).locator('.status.attention').innerText({ timeout: 500 }).catch(() => '');
-  // The bell's count ('' when it shows none) and the sidebar's count beside the project.
+  // The bell's count ('' when it shows none) and the sidebar's counts: Home (this organization) and the project.
   const bell = (page: Page) => page.evaluate<string>("document.querySelector('#bell-badge').classList.contains('hidden') ? '' : document.querySelector('#bell-badge').textContent");
   const counts = async (page: Page) => (await page.locator('#rail .count').allInnerTexts()).join(',');
   // The For me list on screen, once its search has answered.
@@ -81,7 +81,7 @@ it('two tabs of one person stay in step, and a read mention leaves For me', asyn
   await step('both tabs list the mention as it arrives', async () => {
     await expect.poll(() => chip(A.page, mention.id), { timeout: 60_000 }).toBe('Mentioned');
     await expect.poll(() => chip(B, mention.id), within).toBe('Mentioned');
-    await expect.poll(async () => [await bell(A.page), await bell(B), await counts(A.page), await counts(B)], within).toEqual(['1', '1', '1', '1']);
+    await expect.poll(async () => [await bell(A.page), await bell(B), await counts(A.page), await counts(B)], within).toEqual(['1', '1', '1,1', '1,1']);
   });
   await step('opening it in one tab reads it', async () => {
     await row(A.page, mention.id).locator('.row-link').click();

@@ -17,6 +17,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
     await page.addScriptTag({ content: `
       const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
       const mcpScope = (_,org) => '?organizationId='+org;
+      const policyTip = text => '<button type="button" class="info-dot" title="'+esc(text)+'">ⓘ</button>';
       const S = {user:{id:'alice'}, organizationId:'org', projects:[{id:'project',name:'Project',organizationId:'org'}]};
       const beginAsyncElementRender = el => () => el.isConnected;
       const toast = message => {throw new Error(message);};
@@ -47,7 +48,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
       ${actions}
       hydrateNativeConnections('org');
     ` });
-    await page.getByRole('combobox',{name:'Search MCPs and connectors'}).fill('Example');
+    await page.getByRole('combobox',{name:'Search apps'}).fill('Example');
     await page.locator('[data-registry]').click();
     assert.match(await page.locator('.mcp-editor').innerText(), /shared with this organization/);
     assert.equal(await page.locator('.mcp-auth').inputValue(), 'oauth');
@@ -74,6 +75,9 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
     await page.getByRole('button',{name:'Close MCP form'}).click();
     await page.evaluate(() => { window.failComposio=false; document.getElementById('native-connections').innerHTML=mcpPickerHtml([],[]); return wireMcpPicker(document.querySelector('.mcp-picker'), '?projectId=project'); });
     await page.locator('.mcp-filter').fill('Gmail');
+    // One row per app; how it connects is only its tooltip (CC-5).
+    assert.equal(await page.locator('[data-connector-app]').innerText().then(t => /Composio|MCP/.test(t)), false);
+    assert.match(await page.locator('[data-connector-app]').getAttribute('title'), /Composio/);
     await page.locator('[data-connector-app]').click();
     assert.equal(await page.locator('.mcp-connection-form').count(), 0);
     const composioOpened=page.waitForEvent('popup');

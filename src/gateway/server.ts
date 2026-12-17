@@ -14993,6 +14993,9 @@ export class Gateway {
     const principal = this.searchMember(session) ? `user:${this.searchMember(session)}`
       : (await this.deps.tokens.verify(session.apiToken))?.principal;
     if (!principal) return this.json(res, 401, { error: 'unauthorized' });
+    // `countBy=project`: the counts only, by the sidebar's rule (the bell's For me number).
+    if (url.searchParams.get('countBy') === 'project')
+      return this.json(res, 200, await this.deps.api.countAuthorizedOrganization(projects, query, principal));
     return this.json(res, 200, await this.deps.api.searchAuthorizedOrganization(projects, query, principal, page, Date.now(), { everywhere: true }));
   }
 

@@ -69,7 +69,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // ── the list: a co-ordinator says so ──
     const row = page.locator('.task-row', { hasText: 'Run the firm' }).first();
     await row.waitFor();
-    assert.match(await row.innerText(), /Co-ordinator/);
+    assert.equal(await row.locator('.coordinator-chip').innerText(), 'CEO', 'its chip says it runs as CEO');
     assert.match(await row.innerText(), /Checks in at /, 'resting, it says when it checks in');
     if (shots) await row.screenshot({ path: `${shots}/coordinator-row.png` });
 

@@ -60,7 +60,7 @@ it('notices a socket that went silent, reconnects and shows the task as it is no
     await ui.page.clock.runFor(45_000);
     expect(sockets[0]!.received.map((m) => JSON.parse(m).type)).toContain('ping');
     await expect.poll(() => sockets.length).toBe(2);
-    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs input');
+    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs you: an answer');
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }
 });
@@ -86,7 +86,7 @@ it('reconnects at once when the browser comes back online', async () => {
     setWaiting();
     await ui.run("window.dispatchEvent(new Event('online'))");
     await expect.poll(() => sockets.length).toBe(2);
-    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs input');
+    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs you: an answer');
   } finally { await ui.close(); }
 });
 
@@ -104,7 +104,7 @@ it('a dropped socket comes straight back without saying live updates paused', as
     await sockets[0]!.route.close({ code: 1001 });
     await ui.page.clock.runFor(100);
     await expect.poll(() => sockets.length).toBe(2);
-    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs input');
+    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs you: an answer');
     await ui.page.clock.runFor(10_000);
     expect(await ui.page.locator('#ws-offline').isVisible()).toBe(false);
     expect(ui.errors).toEqual([]);
@@ -139,14 +139,17 @@ it('a background tab still counts and announces what asks for its person', async
   const sockets: WebSocketRoute[] = [];
   let inbox: unknown[] = [];
   const ui = await consolePage({ webSocket: (route) => { sockets.push(route); route.onMessage(() => {}); },
-    api: signedIn(({ method, path }) => (method === 'GET' && path.startsWith('/api/inbox?') ? inbox : undefined)) });
+    api: signedIn(({ method, path }) => (method === 'GET' && path.startsWith('/api/inbox?') ? inbox
+      // For me's one count (CC-4): what the server counts as waiting on this person.
+      : method === 'GET' && path.startsWith('/api/search?') && path.includes('countBy=project')
+        ? { total: inbox.length, counts: { p: inbox.length }, organizations: { o: inbox.length } } : undefined)) });
   try {
     await ui.run(`(async () => {
       window.announced = [];
       window.Notification = class { static permission = 'granted'; constructor(title, options) { window.announced.push(title + ' — ' + options.body); } close() {} };
       S.organizations = [{ id: 'o', name: 'Organization', slug: 'org' }];
       S.projects = [{ id: 'p', organizationId: 'o', name: 'Workspace', config: {} }];
-      S.organizationId = 'o'; S.projectId = 'p'; S.tab = 'tasks'; S.selected = null;
+      S.organizationId = 'o'; S.projectId = 'p'; S.tab = 'tasks'; S.selected = null; S.user = { id: 'u' };
       await loadInbox();
       connectWs();
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
@@ -163,9 +166,9 @@ it('a background tab still counts and announces what asks for its person', async
     sockets[0]!.send(JSON.stringify({ type: 'task.escalated', taskId: 't1', projectId: 'p', payload: {} }));
     await expect.poll(() => ui.page.title()).toMatch(/^\(1\) /);
     expect(await ui.run('window.announced')).toEqual(['Reply to #7 — Pick the launch date']);
-    // Only the inbox was read: the list and the sidebar wait until someone looks.
-    expect(ui.calls.slice(before).map((call) => call.path.split('?')[0])).toEqual(['/api/inbox']);
-    await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['counts', 'search']);
+    // Only the inbox and For me's count were read (the title's number): the list waits until someone looks.
+    expect(ui.calls.slice(before).map((call) => call.path.split('?')[0])).toEqual(['/api/inbox', '/api/search']);
+    await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['search']);
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }
 });
@@ -185,7 +188,7 @@ it('wakes from sleep: the socket proves itself at once and the page resumes from
     await ui.page.clock.runFor(5_000);
     await expect.poll(() => sockets.length).toBe(2);
     expect(sockets[1]!.route.url()).toMatch(/[?&]after=0&notices=g%3A1(&|$)/);
-    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs input');
+    await expect.poll(() => ui.page.locator('#main').textContent()).toContain('Needs you: an answer');
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }
 });

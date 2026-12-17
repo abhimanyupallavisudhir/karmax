@@ -206,7 +206,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   };
 
   // 1. A site nobody decided on: a card for the person; allowed, the page opens in the agent's own group and window.
-  // While the card is open (the agent mid-turn, the task Working), the task is in the person's For you and Inbox at
+  // While the card is open (the agent mid-turn, the task Working), the task is in the person's For me (and the bell) at
   // its urgency, live; answered, it leaves both (personal-website #9).
   const organizationId = project.organizationId ?? 'org_personal';
   const asking = async () => (await api('GET', `/api/inbox?organizationId=${organizationId}`))
@@ -215,11 +215,11 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await expect.poll(async () => (await openCards()).length, { timeout: 30_000 }).toBe(1);
   expect((await view()).status).toBe('active');
   await expect.poll(asking, { timeout: 5_000 }).toEqual([expect.objectContaining({ urgency: 'high' })]);
-  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs approval[\s\S]*high/);
+  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs you: approval[\s\S]*high/);
   const siteCard = await answer(/shop\.test/, 'accept', 'card-site');
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
   await expect.poll(asking, { timeout: 5_000 }).toEqual([]);
-  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).not.toMatch(/Needs approval/);
+  await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).not.toMatch(/Needs you: approval/);
   await home.close();
   let [opened, snapshot] = await turn();
   expect(opened).toMatchObject({ status: 'done', page_id: 1, title: 'Shop' });

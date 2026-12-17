@@ -39,6 +39,7 @@ function extractConst(name) {
   const code = [
     extractFn('waitingLabel'),
     extractFn('waitingText'),
+    extractFn('needsYou'),
     extractFn('accountWaitReason'),
     extractFn('waitDeadline'),
     extractFn('conversationPresence'),
@@ -62,7 +63,7 @@ function extractConst(name) {
     collaboration: 'Waiting for collaborator',
     confirm: 'Waiting for review',
     responder: 'Waiting for responder',
-    human: 'Needs input',
+    human: 'Needs you: an answer',
   };
   for (const kind of Object.keys(concise)) {
     const view = { waitingFor: { kind }, agentTurn: undefined, status: 'active', stage: 'do', roles: ['do'] };
@@ -75,7 +76,7 @@ function extractConst(name) {
   // Detailed workflow diagnostics do not spill into compact status labels.
   const detailed = ctx.conversationPresence(
     { waitingFor: { kind: 'human', detail: 'your approval' }, status: 'active', roles: ['do'] }, { role: 'do' });
-  assert.strictEqual(detailed.label, 'Needs input');
+  assert.strictEqual(detailed.label, 'Needs you: an answer');
   // pramana#231: a Retry restoring 207 GB of data read "Starting agent" for 18
   // minutes; the restore is what it waits on, and it says so.
   const restoring = { waitingFor: { kind: 'agentSlot', summary: 'Restoring its computer', detail: 'A new machine…' },

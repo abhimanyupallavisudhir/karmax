@@ -56,7 +56,7 @@ async function intro(ui: Awaited<ReturnType<typeof consoleWith>>) {
 }
 
 describe('Fully autonomous', () => {
-  it('New project: the switch sends autonomous, and Create opens the co-ordinator saying what running it starts', async () => {
+  it('New project: the switch sends autonomous, and Create opens the CEO saying what running it starts', async () => {
     const ui = await consoleWith('project');
     await ui.run('newProject()');
     const dialog = ui.page.getByRole('dialog');
@@ -64,7 +64,7 @@ describe('Fully autonomous', () => {
     const toggle = dialog.getByRole('checkbox', { name: 'Fully autonomous project' });
     expect(await toggle.isChecked()).toBe(false);
     // What it means is the tip's to say.
-    expect(await dialog.locator('.np-autonomous .info-dot').getAttribute('title')).toMatch(/co-ordinator/);
+    expect(await dialog.locator('.np-autonomous .info-dot').getAttribute('title')).toMatch(/CEO/);
     await dialog.locator('.np-autonomous span', { hasText: 'Fully autonomous project' }).click();
     expect(await toggle.isChecked()).toBe(true);
     expect(await violations(ui, '.new-project-dialog')).toEqual([]);
@@ -76,7 +76,7 @@ describe('Fully autonomous', () => {
     const band = await intro(ui);
     expect(await band.getAttribute('role')).toBe('note');
     const text = await band.innerText();
-    expect(text).toMatch(/This is the co-ordinator: it manages the entire project, and never stops\./);
+    expect(text).toMatch(/This is the CEO: it manages the entire project, and never stops\./);
     expect(text).toMatch(/Feel free to save this as a draft and go fiddle with settings, edit the information in Memory, connect accounts etc\. Running this task will start the autonomous project\./);
     expect(await band.getByRole('link', { name: 'settings' }).getAttribute('href')).toBe('/org/workspace/settings');
     expect(await band.getByRole('link', { name: 'Memory' }).getAttribute('href')).toBe('/org/workspace/memory');
@@ -99,7 +99,7 @@ describe('Fully autonomous', () => {
     await ui.close();
   });
 
-  it('New organization: the switch sends autonomous, and it opens the co-ordinator of the whole organization', async () => {
+  it('New organization: the switch sends autonomous, and it opens the CEO of the whole organization', async () => {
     const ui = await consoleWith('organization');
     const created = ui.run('createOrganization()');
     const dialog = ui.page.getByRole('dialog', { name: 'Organization name' });

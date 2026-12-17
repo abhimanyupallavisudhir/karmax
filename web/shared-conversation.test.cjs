@@ -45,7 +45,7 @@ global.S = {
 global.ICON = { stop: '<svg></svg>' };
 for (const fn of ['defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
   'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry',
-  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
+  'activeAgentsHtml', 'waitingText', 'needsYou', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
   'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
   'conversationAgents', 'composerRecipient', 'followupHint']) eval(extractFn(fn));
 
@@ -213,11 +213,11 @@ const paused = { taskId: 't', messages: [], waitingFor: { kind: 'job', summary: 
   { key: 'agent-2', label: 'Agent 2', state: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'], participant: 'agent-2' } }] };
 const chips = activeAgentsHtml(paused);
 assert.ok(chips.includes('<span class="presence-wait">Waiting for fit until 2:05 PM</span>'), chips);
-assert.ok(chips.includes('<span class="presence-wait">Needs input</span>'), chips);
+assert.ok(chips.includes('<span class="presence-wait">Needs you: an answer</span>'), chips);
 assert.ok(!/Agent 1 · /.test(chips), 'its chip already names it');
 assert.strictEqual(stoppableAgent(paused).key, 'do', 'the one waiting in the task\'s turn');
 assert.deepStrictEqual(conversationPresence({ ...paused, participants: paused.participants.slice(1) }, { shared: true, role: 'do' }),
-  { label: 'Agent 2 · Needs input', tone: 'waiting' });
+  { label: 'Agent 2 · Needs you: an answer', tone: 'waiting' });
 // Nobody waiting or working: no presence from the shared branch, and no throw.
 global.liveRoleFor = () => 'do';
 assert.strictEqual(conversationPresence({ participants: [{ key: 'do', label: 'Agent', state: 'idle' }] }, { shared: true, role: 'do' }).tone, 'idle');

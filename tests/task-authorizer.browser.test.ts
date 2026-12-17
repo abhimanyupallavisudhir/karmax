@@ -135,14 +135,18 @@ for (const device of [
       await row.scrollIntoViewIfNeeded();
       await shoot(page, `${device.name}-parameters-row`, '#tp-params [data-row="authorizer"]');
 
-      // The request cards (the task's Approval requests): the pending fallback line, the history's automatic approval with Revoke.
+      // The request cards (the task's Requests): the pending card's "Decided by" line, whose ⓘ says the
+      // Authorizer fell back to everyone who can; the history's automatic approval with Revoke.
       await page.goto(`${g.url}/acme/website/tasks/${num}`);
       const open = page.locator('#approval-history-open');
       await open.waitFor({ state: 'attached' });
       await open.evaluate((button) => (button as unknown as { click(): void }).click());
       const dialog = page.locator('#task-approval-history');
       await expect.poll(() => dialog.innerText(), { timeout: 10_000 }).toMatch(/Approved automatically for Ada/);
-      expect(await dialog.innerText()).toMatch(/Its Authorizer can’t grant this · asked everyone who can/);
+      const decider = dialog.locator('.approval-request .request-decider');
+      expect(await decider.innerText()).toMatch(/^Decided by: /);
+      expect(await decider.locator('.info-dot').getAttribute('title')).toMatch(/Its Authorizer can’t grant it, so everyone who can was asked\./);
+      expect(await dialog.innerText()).not.toMatch(/asked everyone who can/);
       await shoot(page, `${device.name}-request-cards`, '.ah-dialog');
       await dialog.locator('[data-aa-revoke]').click();
       await expect.poll(async () => (await service.requests({ taskId: task.id })).find((request) => request.id === auto.id)?.status).toBe('revoked');
