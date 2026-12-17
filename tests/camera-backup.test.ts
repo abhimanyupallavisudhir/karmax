@@ -93,7 +93,7 @@ async function tavya() {
   const token = await f.tokenFor(capsOf('maintainer') as string[]);
   const api = async (route: string, init: RequestInit = {}) => {
     const response = await fetch(`${f.server.url}/api/projects/${f.project.id}${route}`, { ...init,
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as Record<string, string> || {}) } });
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(init.headers as Record<string, string>) } });
     return { status: response.status, body: response.headers.get('content-type')?.includes('json') ? await response.json() as any : await response.arrayBuffer() };
   };
   const names = async (folder: string) => ((await api(`/files?path=${encodeURIComponent(folder)}`)).body.entries ?? []).map((e: any) => e.name).sort();
