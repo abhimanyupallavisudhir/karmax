@@ -382,6 +382,14 @@ async function main() {
     void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
       .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
   }
+  // Latest links follow their file through moves the activity log saw (src/platform/file-link-follow.ts): the log's old moves get
+  // their old path hashed and indexed, in batches beside the boot (Latest links answer as unknown until it is done); once.
+  {
+    const { backfillFromPathHash } = await import('./store/file-activity.js');
+    void backfillFromPathHash(store.db, store, { pauseMs: 5 })
+      .then((done) => { if (done) console.log(`  • file activity: moves' old paths indexed (${done.moves} of ${done.rows} rows, ${(done.ms / 1000).toFixed(1)} s)`); })
+      .catch((error: unknown) => console.warn(`[file activity] indexing moves' old paths: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
   // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
   // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
   const { Derivations } = await import('./platform/derivations.js');

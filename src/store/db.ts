@@ -1775,7 +1775,7 @@ export class Store {
     `));
     // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN). Before
     // the seq defaults below: its batches' seq is one of them.
-    await migrateFileActivity(this.db);
+    await migrateFileActivity(this.db, this);
     if (this.db.dialect === 'postgres') {
       await this.db.exec('CREATE INDEX IF NOT EXISTS idx_kv_key_c ON kv (k COLLATE "C")');
       // A seq (events, audit_log) is handed out at insert but becomes visible

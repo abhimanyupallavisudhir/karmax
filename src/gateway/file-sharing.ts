@@ -52,13 +52,21 @@ export async function createFileLinkFor(store: Store, input: { projectId: string
  * src/platform/file-share-creators.ts). A creator who reads Git but no longer
  * data gets the link with `data` off, so the data inside is as nothing.
  */
-export async function publicFileLink(store: Store, id: string, now = Date.now(), creators?: ShareCreators): Promise<FileLink | undefined> {
-  const link = await fileLinkById(store.db, id);
-  if (!link || (link.expiresAt !== undefined && link.expiresAt <= now)) return;
-  if (!(await store.getProject(link.projectId))) return;
-  try { if (!(await sharingPolicy(store, link.projectId)).effective) return; } catch { return; }
-  if (!creators || link.kind === 'upload') return link;
-  const reach = await creators.opens(link.createdBy, link.projectId, link.path);
+export async function publicFileLink(store: Store, id: string, now = Date.now(), options: { creators?: ShareCreators;
+  /** Where a Latest link's file is now, or nothing (gone, or not known now): src/platform/file-link-follow.ts. */
+  follow?: (link: FileLink) => Promise<string | undefined> } = {}): Promise<FileLink | undefined> {
+  const found = await fileLinkById(store.db, id);
+  if (!found || (found.expiresAt !== undefined && found.expiresAt <= now)) return;
+  if (!(await store.getProject(found.projectId))) return;
+  try { if (!(await sharingPolicy(store, found.projectId)).effective) return; } catch { return; }
+  let link = found;
+  if (options.follow && link.kind === 'latest') {
+    const path = await options.follow(link);
+    if (path === undefined) return;
+    link = { ...link, path };
+  }
+  if (!options.creators || link.kind === 'upload') return link;
+  const reach = await options.creators.opens(link.createdBy, link.projectId, link.path);
   if (!reach.read) return;
   return reach.data ? link : { ...link, data: false };
 }

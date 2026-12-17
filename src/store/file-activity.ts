@@ -65,6 +65,7 @@ export const FILE_ACTIVITY_DOWN = `
   DROP INDEX IF EXISTS idx_file_activity_op;
   DROP INDEX IF EXISTS idx_file_activity_deletes;
   DROP INDEX IF EXISTS idx_file_activity_project;
+  DROP INDEX IF EXISTS idx_file_activity_from;
   DROP INDEX IF EXISTS idx_file_opens_person;
   DROP TABLE IF EXISTS file_activity;
   DROP TABLE IF EXISTS file_opens;
@@ -78,11 +79,91 @@ export const FILE_ACTIVITY_TABLE_NAMES = ['file_activity', 'file_opens', 'file_b
  * Rows logged before have none: a sync client starts from a listing, never
  * from them. Down: FILE_ACTIVITY_DOWN.
  */
-export async function migrateFileActivity(db: SqlDatabase): Promise<void> {
+export async function migrateFileActivity(db: SqlDatabase, kv?: Kv): Promise<void> {
   await db.exec(FILE_ACTIVITY_TABLES);
   const columns = await db.prepare('PRAGMA table_info(file_activity)').all() as Array<{ name: string }>;
   if (!columns.some((column) => column.name.toLowerCase() === 'seq')) await db.exec('ALTER TABLE file_activity ADD COLUMN seq INTEGER');
   await db.exec('CREATE INDEX IF NOT EXISTS idx_file_activity_seq ON file_activity(projectId, seq, id)');
+  // A move's old path, hashed (Latest links follow their file: src/platform/file-link-follow.ts). Added here (no table
+  // rewrite on either database); rows logged before get it, and its index is made, by backfillFromPathHash, off start-up.
+  if (!columns.some((column) => column.name.toLowerCase() === 'frompathhash')) await db.exec('ALTER TABLE file_activity ADD COLUMN fromPathHash TEXT');
+  // A log with no rows yet (a new installation) has nothing to backfill: its index is made now, at no cost.
+  if (kv && !(await kv.kvGet(FROM_PATH_HASH_DONE)) && !(await db.prepare('SELECT 1 AS found FROM file_activity LIMIT 1').get()))
+    await backfillFromPathHash(db, kv, { concurrently: false });
+}
+
+/** Set once every move logged before `fromPathHash` has it and its index is made: `{ at, rows, ms }`. */
+export const FROM_PATH_HASH_DONE = 'migration:file-activity-from-hash';
+/** Databases whose backfill is known done (it is never undone but by revertFromPathHash): no kv read per serve. */
+const fromPathHashReady = new WeakSet<SqlDatabase>();
+
+/** Whether every logged move has its old path hashed and indexed (backfillFromPathHash has run to the end). */
+export async function fromPathHashDone(db: SqlDatabase, kv: { kvGet(key: string): Promise<string | undefined> }): Promise<boolean> {
+  if (fromPathHashReady.has(db)) return true;
+  if (!(await kv.kvGet(FROM_PATH_HASH_DONE))) return false;
+  fromPathHashReady.add(db);
+  return true;
+}
+
+/** Where the backfill has read to (a row id), so a restart goes on from there. */
+const FROM_PATH_HASH_CURSOR = 'migration:file-activity-from-hash:cursor';
+
+type Kv = { kvGet(key: string): Promise<string | undefined>; kvSet(key: string, value: string): Promise<void>; kvDelete(key: string): Promise<void> };
+
+/**
+ * The backfill of `fromPathHash` and its index, run in the background after
+ * start-up (src/main.ts): the partial index is made first (CONCURRENTLY on
+ * PostgreSQL: writes go on), then the log is read in id order, `batch` rows at
+ * a time, each batch its own short statement, and each move's old path hashed.
+ * Idempotent and resumable (a kv cursor); done once (`FROM_PATH_HASH_DONE`).
+ * Until it is done, Latest links answer as unknown links rather than serve a
+ * path whose file may have moved (file-link-follow.ts). Undone by
+ * {@link revertFromPathHash}.
+ */
+export async function backfillFromPathHash(db: SqlDatabase, kv: Kv, options: { batch?: number; pauseMs?: number;
+  /** Build the index without blocking writes (PostgreSQL; not inside a transaction). Default: yes. */
+  concurrently?: boolean } = {}): Promise<{ rows: number; moves: number; ms: number } | undefined> {
+  if (await kv.kvGet(FROM_PATH_HASH_DONE)) return undefined;
+  const started = Date.now();
+  const index = 'idx_file_activity_from ON file_activity(projectId, place, fromPathHash, at) WHERE fromPathHash IS NOT NULL';
+  if (db.dialect === 'postgres' && options.concurrently !== false) {
+    // A concurrent build left invalid by a crash is dropped and made again.
+    const invalid = await db.prepare(`SELECT 1 AS found FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.relname = 'idx_file_activity_from' AND NOT i.indisvalid`).get();
+    if (invalid) await db.exec('DROP INDEX CONCURRENTLY IF EXISTS idx_file_activity_from');
+    await db.exec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index}`);
+  } else await db.exec(`CREATE INDEX IF NOT EXISTS ${index}`);
+  const batch = Math.max(100, options.batch ?? 5_000);
+  let after = (await kv.kvGet(FROM_PATH_HASH_CURSOR)) ?? '';
+  let rows = 0, moves = 0;
+  for (;;) {
+    const page = await db.prepare('SELECT id, fromPath, fromPathHash FROM file_activity WHERE id > ? ORDER BY id LIMIT ?').all(after, batch) as Row[];
+    if (!page.length) break;
+    rows += page.length;
+    const missing = page.filter((row) => row.fromPath !== null && row.fromPath !== undefined && !row.fromPathHash);
+    if (missing.length) await db.transaction(async () => {
+      for (const row of missing) await db.prepare('UPDATE file_activity SET fromPathHash = ? WHERE id = ? AND fromPathHash IS NULL').run(pathHash(String(row.fromPath)), String(row.id));
+    });
+    moves += missing.length;
+    after = String(page.at(-1)!.id);
+    await kv.kvSet(FROM_PATH_HASH_CURSOR, after);
+    if (page.length < batch) break;
+    if (options.pauseMs) await new Promise((resolve) => setTimeout(resolve, options.pauseMs));
+  }
+  const ms = Date.now() - started;
+  await kv.kvSet(FROM_PATH_HASH_DONE, JSON.stringify({ at: Date.now(), rows, moves, ms }));
+  await kv.kvDelete(FROM_PATH_HASH_CURSOR);
+  return { rows, moves, ms };
+}
+
+/** Down: the index and the column gone, and the backfill's records with them (going up again backfills anew). */
+export async function revertFromPathHash(db: SqlDatabase, kv: Kv): Promise<void> {
+  fromPathHashReady.delete(db);
+  await db.exec('DROP INDEX IF EXISTS idx_file_activity_from');
+  const columns = await db.prepare('PRAGMA table_info(file_activity)').all() as Array<{ name: string }>;
+  if (columns.some((column) => column.name.toLowerCase() === 'frompathhash')) await db.exec('ALTER TABLE file_activity DROP COLUMN fromPathHash');
+  await kv.kvDelete(FROM_PATH_HASH_DONE);
+  await kv.kvDelete(FROM_PATH_HASH_CURSOR);
 }
 
 /** Where a forward read of the log stands: after the row (`seq`, `id`); no `id` = after all of `seq`. */
@@ -178,7 +259,7 @@ export interface ActivityBatch {
   changes: ReadonlyArray<{ path: string; op: FileActivityOp; fromPath?: string; kind?: FileActivityKind; contentId?: string; size?: number }>;
 }
 
-const INSERT_COLUMNS = '(id, projectId, place, path, pathHash, op, fromPath, kind, version, previousVersion, contentId, size, at, actor, via, seq)';
+const INSERT_COLUMNS = '(id, projectId, place, path, pathHash, op, fromPath, fromPathHash, kind, version, previousVersion, contentId, size, at, actor, via, seq)';
 const CHUNK = 500;
 
 /** Record a batch's rows; a row recorded already (same place, version and path) is left as it is. Returns how many were new. */
@@ -194,12 +275,13 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
       const params: unknown[] = [];
       for (const change of slice) {
         params.push(fileActivityId(batch.projectId, batch.place, batch.version, change.path), batch.projectId, batch.place, change.path,
-          pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
+          pathHash(change.path), change.op, change.fromPath ?? null, change.fromPath !== undefined ? pathHash(change.fromPath) : null,
+          change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
           // A deletion keeps what was deleted's size (Trash shows it), never a content id: nothing is there now.
           change.op === 'delete' ? null : change.contentId ?? null, change.size ?? null,
           batch.at, batch.actor, batch.via, Number(seq));
       }
-      const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
       const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
       written += Number(result.changes ?? 0);
     }

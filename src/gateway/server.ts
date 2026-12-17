@@ -154,6 +154,7 @@ import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
 import { ShareCreators } from '../platform/file-share-creators.js';
+import { followLink, type FollowDeps } from '../platform/file-link-follow.js';
 import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
@@ -2805,7 +2806,7 @@ export class Gateway {
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
       // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
-      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!, Date.now(), this.shareCreators())
+      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!, Date.now(), this.publicLinkChecks())
         ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
       const signedIn = !!(await this.identitySession(req).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
@@ -15786,6 +15787,25 @@ export class Gateway {
     }
   }
 
+  /** What a public link is judged by on every serve: its creator's reach now (review 4a), and where a Latest link's file is (4b). */
+  private publicLinkChecks() {
+    return { creators: this.shareCreators(), follow: (link: FileLink) => followLink(this.linkFollowDeps(), link) };
+  }
+
+  private linkFollow?: FollowDeps;
+  private linkFollowDeps(): FollowDeps {
+    return this.linkFollow ??= { db: this.deps.store.db, kv: this.deps.store,
+      locate: (projectId, filesPath) => this.filesActivity().locate(projectId, filesPath),
+      // A version of one place, read alone: a data revision, or a repository's commit.
+      presentAt: async (projectId, info, filesPath, version, nodeKind) => {
+        const sshUrl = info.kind === 'repository' ? (await this.filesActivity().layout(projectId)).checkouts.find((checkout) => checkout.name === info.place)?.sshUrl : undefined;
+        if (info.kind === 'repository' && !sshUrl) return 'unknown';
+        const pins = info.kind === 'data' ? { repositories: {}, data: { [info.place]: version } } : { repositories: { [sshUrl!]: version }, data: {} };
+        try { return (await this.projectFiles().stat(projectId, filesPath, { data: true, pins })).kind === nodeKind ? 'there' : 'missing'; }
+        catch (error) { return error instanceof FileNotFoundError ? 'missing' : 'unknown'; }
+      } };
+  }
+
   /** Whether a share's creator still reads what it shares (review 4a): judged on every serve. */
   private shareCreatorsService?: ShareCreators;
   private shareCreators(): ShareCreators {
@@ -16171,7 +16191,7 @@ export class Gateway {
    * shared. Paths and sources are given relative to it too, so nothing outside
    * the shared path is named. An upload-only link says only what it is. */
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
-    const share = await publicFileLink(this.deps.store, id, Date.now(), this.shareCreators());
+    const share = await publicFileLink(this.deps.store, id, Date.now(), this.publicLinkChecks());
     if (!share) {
       const attachment = await publicReviewShare(this.deps.store, id);
       if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
