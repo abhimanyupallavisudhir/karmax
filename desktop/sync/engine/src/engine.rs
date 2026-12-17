@@ -576,12 +576,21 @@ impl Engine {
     /// Bytes `offset`..`offset + length` of a file into `destination`, at the same offset (an OS that hydrates part of a file).
     pub fn fetch_range(&self, id: &str, version: Option<&str>, offset: u64, length: u64, destination: &str, cancel: Option<&Cancel>)
         -> Result<Item, SyncError> {
-        let row = Self::live(&self.db(), id)?;
-        // The bytes sit where they are in the file (before them, a sparse hole): what an OS's partial hydration takes.
+        // The bytes sit where they are in the file (before them, a sparse hole): what macOS's partial hydration takes.
         let mut out = File::create(destination)?;
         std::io::Seek::seek(&mut out, std::io::SeekFrom::Start(offset))?;
+        self.read_range(id, version, offset, length, &mut out, cancel)
+    }
+
+    /// Bytes `offset`..`offset + length` of a file, streamed into `out` as they arrive (Windows' Cloud Files layer hands
+    /// them straight to the system: no file in between, so a range near the end of a 5 GB file never allocates the 5 GB
+    /// before it, as a file written at that offset would on NTFS). Of `version` when given: if the file changed since,
+    /// `Failed` and nothing more is written.
+    pub fn read_range(&self, id: &str, version: Option<&str>, offset: u64, length: u64, out: &mut dyn Write, cancel: Option<&Cancel>)
+        -> Result<Item, SyncError> {
+        let row = Self::live(&self.db(), id)?;
         let mut watch = Watch::new(None, cancel);
-        let done = self.remote.download(&row.path, offset, Some(length), version.filter(|v| !v.is_empty()), &mut out, &mut watch)
+        let done = self.remote.download(&row.path, offset, Some(length), version.filter(|v| !v.is_empty()), out, &mut watch)
             .map_err(|e| match e { RemoteError::Conflict(_) => SyncError::Failed { message: "That version is no longer the file’s.".into() }, other => other.into() })?;
         let conn = self.db();
         let layout = self.layout(&conn)?;

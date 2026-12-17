@@ -1,6 +1,6 @@
 //! tavya's portable sync engine (wiki planned/files-drive § Phase 4 design, P4-2, "Sync engine
-//! boundary"). An OS layer — the macOS File Provider extension today, Windows' Cloud Files
-//! provider later — owns placeholders, downloads on open, eviction and "keep downloaded"; it calls
+//! boundary"). An OS layer — the macOS File Provider extension (desktop/macos) and Windows' Cloud
+//! Files provider (desktop/sync/windows) — owns placeholders, downloads on open, eviction and "keep downloaded"; it calls
 //! `SyncEngine` for items, contents and changes, and turns `SyncError`s into its own errors.
 //!
 //! Everything here is plain Rust (no Apple or Windows framework); it builds and is tested on
@@ -71,6 +71,10 @@ impl SyncEngine {
 
     pub fn item(&self, id: String) -> Result<Item, SyncError> { self.inner.item(&id) }
 
+    /// Where tavya's log stands: started before the first listing, so nothing changed in between is missed (an OS layer
+    /// that keeps its own anchor — Windows' — takes it before anything is listed).
+    pub fn start(&self) -> Result<(), SyncError> { self.inner.start() }
+
     /// The item named `name` in folder `parent`, if known.
     pub fn child_named(&self, parent: String, name: String) -> Result<Option<Item>, SyncError> { self.inner.child_named(&parent, &name) }
 
@@ -105,6 +109,21 @@ impl SyncEngine {
 
     pub fn delete(&self, id: String, base_version: Option<String>, recursive: bool) -> Result<(), SyncError> {
         self.inner.delete(&id, base_version.as_deref(), recursive)
+    }
+}
+
+impl SyncEngine {
+    /// A range of a file streamed into `out` (Rust only: Windows' Cloud Files layer hands it to the system as it comes).
+    pub fn read_range(&self, id: &str, version: Option<&str>, offset: u64, length: u64, out: &mut dyn std::io::Write, cancel: Option<&Cancel>)
+        -> Result<Item, SyncError> {
+        self.inner.read_range(id, version, offset, length, out, cancel)
+    }
+
+    /// An engine over any tavya (Rust only: an OS layer's own tests give it `memory::MemoryRemote`).
+    pub fn with_remote(remote: Box<dyn remote::Remote>, state_dir: &str, device_name: &str) -> Result<Arc<Self>, SyncError> {
+        std::fs::create_dir_all(state_dir)?;
+        let state = std::path::Path::new(state_dir).join("state.sqlite");
+        Ok(Arc::new(SyncEngine { inner: Engine::open(remote, &state.to_string_lossy(), device_name)? }))
     }
 }
 
