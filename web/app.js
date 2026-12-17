@@ -29162,11 +29162,14 @@ async function openFilesViewPicker(pid) {
 // Upload only (a drop box for a data folder) — each with an optional expiry.
 // Links follow the organization's Public links setting; people outside the
 // organization follow its "Share outside" setting.
+// [kind, its row's label, what it does (the tooltip), the button that makes it]. Get link
+// (Latest) is the main one, as Drive's; a snapshot and a drop box are the other choices.
 const SHARE_LINK_KINDS = [
-  ['latest', 'Latest', 'Anyone with the link sees what is here now, without signing in.'],
-  ['snapshot', 'Snapshot', 'Anyone with the link sees this as it is now, without signing in. Later changes don’t reach it.'],
-  ['upload', 'Upload only', 'Anyone with the link can add files here without signing in, and sees nothing that is already here.'],
+  ['latest', 'Latest', 'Anyone with the link sees what is here now, without signing in.', 'Get link'],
+  ['snapshot', 'Snapshot', 'Anyone with the link sees this as it is now, without signing in. Later changes don’t reach it.', 'Share this version'],
+  ['upload', 'Upload only', 'Anyone with the link can add files here without signing in, and sees nothing that is already here.', 'Upload only'],
 ];
+const SHARE_LATEST_INSTEAD_TIP = 'Makes a new link that always shows the current version. This link keeps showing the version you shared.';
 // One dropdown per person and per link, as Drive's: what it is now first, then
 // its expiry (in a day, a week, a month, a date picked, never) and the way out.
 const shareDate = (at) => new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
@@ -29248,6 +29251,8 @@ async function openFilesShare(pid, filePath) {
         ${url ? `<input class="files-share-url" data-link readonly value="${esc(url)}" aria-label="${esc(label)} link">
         <button type="button" class="btn sm" data-copy>Copy</button>` : `<span class="files-share-url files-share-hidden" title="Only people who may make this link see its address.">Link exists</span>`}
         <select data-link-menu aria-label="When the ${esc(label)} link ends"><option value="" selected>${esc(link.expired ? 'Expired' : link.expiresAt ? `Until ${shareDate(link.expiresAt)}` : 'No expiry')}</option>
+          ${link.kind === 'snapshot' && state.enabled && !links.some((other) => other.kind === 'latest')
+            ? `<option value="latest-instead" title="${esc(SHARE_LATEST_INSTEAD_TIP)}">Share latest instead</option>` : ''}
           ${shareExpiryChoicesHtml(link.expiresAt && !link.expired)}<option value="stop">Stop this link</option></select></li>`;
     }).join('');
     // What else of the project is shared: links of other paths, and people given other paths.
@@ -29271,8 +29276,8 @@ async function openFilesShare(pid, filePath) {
       <section class="files-share-links" aria-label="Links">
         ${blocked}
         ${linkRows ? `<ul class="files-share-linklist">${linkRows}</ul>` : ''}
-        ${missing.length ? `<div class="files-share-newlink"><span class="files-share-label">${links.length ? 'Other links' : 'Link'}</span>
-          ${missing.map(([kind, label, tip]) => `<button type="button" class="btn sm" data-new-link="${kind}" title="${esc(tip)}"${state.enabled ? '' : ' disabled'}>${esc(label)}</button>`).join('')}</div>` : ''}
+        ${missing.length ? `<div class="files-share-newlink">${missing.map(([kind, , tip, make]) =>
+          `<button type="button" class="btn sm${kind === 'latest' ? ' primary' : ' ghost'}" data-new-link="${kind}" title="${esc(tip)}"${state.enabled ? '' : ' disabled'}>${esc(make)}</button>`).join('')}</div>` : ''}
       </section>
       ${others.length ? `<details class="files-share-others"><summary>Shared elsewhere in this project (${others.length})</summary><ul>${others.map((other) =>
         `<li><a data-spa href="${esc(filesRoute(pid, other.path))}" data-goto>${esc(other.path || projectSlug(project))}</a><span class="files-share-sub">${esc(other.label)}</span>
@@ -29318,6 +29323,14 @@ async function openFilesShare(pid, filePath) {
         const value = select.value;
         select.value = '';
         if (value === 'stop') return act(select, () => api(`${endpoint}&kind=${kind}`, { method: 'DELETE' }));
+        // Share latest instead: a new Latest link, its address copied; this snapshot keeps working as it is.
+        if (value === 'latest-instead') return act(select, () => api(endpoint, { method: 'POST', body: JSON.stringify({ kind: 'latest' }) })).then((done) => {
+          const copy = done && dialog.querySelector('[data-kind="latest"] [data-copy]');
+          if (!copy) return;
+          copy.focus();
+          // Copied where the browser allows it after the round trip; else its Copy, focused, does it.
+          copyToClipboard(dialog.querySelector('[data-kind="latest"] [data-link]').value).then(() => toast('Latest link copied'), () => {});
+        });
         if (value === 'expire:date') return pickShareDate(row, change);
         if (value) change(shareExpiryOf(value, row));
       });

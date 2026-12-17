@@ -90,8 +90,13 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     await him.locator('[data-person]').selectOption('expire:7');
     await him.locator('.files-share-sub', { hasText: /until / }).waitFor();
     expect(await him.locator('[data-person]').inputValue()).toBe('read');
-    // A Latest link, the other kinds offered beside it (Upload only: this is a data folder).
-    await dialog.locator('[data-new-link="latest"]').click();
+    // Get link: a Latest link; the other kinds are offered beside it (Upload only: this is a data folder).
+    const getLink = dialog.locator('[data-new-link="latest"]');
+    expect([await getLink.innerText(), await getLink.getAttribute('class')]).toEqual(['Get link', expect.stringContaining('primary')]);
+    expect(await dialog.locator('[data-new-link]').evaluateAll((buttons: any[]) => buttons.map((button) => [button.textContent, !!button.title])))
+      .toEqual([['Get link', true], ['Share this version', true], ['Upload only', true]]);
+    await getLink.click();
+    expect(await dialog.locator('[data-kind="latest"] .files-share-kind').innerText()).toBe('Latest');
     await dialog.locator('[data-kind="latest"] [data-link]').waitFor();
     // Until a month from now.
     await dialog.locator('[data-kind="latest"] [data-link-menu]').selectOption('expire:30');
@@ -103,6 +108,42 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     // Removing someone takes effect at once.
     await him.locator('[data-person]').selectOption('remove');
     await him.waitFor({ state: 'detached' });
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+  });
+
+  await step(grace.page, grace.errors, 'Share this version makes a Snapshot; Share latest instead adds a Latest link and the snapshot keeps the version shared', async () => {
+    const { page } = grace;
+    await page.goto(`${f.server.url}/${f.organization.slug}/shared-drive/files/Reports/q4.md`);
+    await page.locator('#files-share:not([hidden])').click();
+    await dialog.waitFor();
+    // A file: no Upload only.
+    expect(await dialog.locator('[data-new-link]').evaluateAll((buttons: any[]) => buttons.map((button) => button.textContent))).toEqual(['Get link', 'Share this version']);
+    await dialog.locator('[data-new-link="snapshot"]').click();
+    const row = dialog.locator('[data-kind="snapshot"]');
+    await row.locator('[data-link]').waitFor();
+    expect(await row.locator('.files-share-kind').innerText()).toBe('Snapshot');
+    const old = await row.locator('[data-link]').inputValue();
+    // Its menu offers a Latest link beside it, explained in a tooltip.
+    expect(await row.locator('[data-link-menu] option[value="latest-instead"]').getAttribute('title'))
+      .toBe('Makes a new link that always shows the current version. This link keeps showing the version you shared.');
+    await row.locator('[data-link-menu]').selectOption('latest-instead');
+    await dialog.locator('[data-kind="latest"] [data-copy]:focus').waitFor();
+    expect(await dialog.locator('[data-kind]').evaluateAll((rows: any[]) => rows.map((each) => [each.dataset.kind, each.querySelector('.files-share-kind').textContent])))
+      .toEqual([['latest', 'Latest'], ['snapshot', 'Snapshot']]);
+    const latest = await dialog.locator('[data-kind="latest"] [data-link]').inputValue();
+    expect(latest).not.toBe(old);
+    // With a Latest link there, the choice is not offered again.
+    expect(await row.locator('[data-link-menu] option[value="latest-instead"]').count()).toBe(0);
+    expect(await dialog.locator('[data-new-link]').count()).toBe(0);
+    // After an edit: the old URL shows the version shared, the new one what is there now.
+    expect((await f.change('grace', f.shared.id, [{ op: 'write', path: 'Reports/q4.md', text: '# Q4, revised\n' }])).status).toBe(200);
+    const visitor = await open(f.server.url, undefined, { width: 900, height: 700 });
+    await visitor.page.goto(old);
+    await visitor.page.locator('.files-rendered h1', { hasText: /^Q4$/ }).waitFor();
+    await visitor.page.goto(latest);
+    await visitor.page.locator('.files-rendered h1', { hasText: 'Q4, revised' }).waitFor();
+    expect(visitor.errors).toEqual([]);
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
   });

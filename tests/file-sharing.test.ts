@@ -362,6 +362,35 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
     expect((await f.shared(latestId)).status).toBe(404);
   }, 120_000);
 
+  it('makes a Latest link when no kind is given; a Latest link beside a Snapshot ("Share latest instead") leaves the snapshot showing what was shared', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    // No kind: Latest (as Drive's Get link), and the dialog's own fields name it.
+    const made = await f.call('POST', f.projectRoute('/file-shares?path=site/docs'), f.maintainer, {});
+    expect(made.status).toBe(200);
+    expect(made.body.links.map((entry: any) => entry.kind)).toEqual(['latest']);
+    expect(made.body).toEqual(expect.objectContaining({ url: made.body.links[0].url, kind: 'directory' }));
+    const latestId = linkId(made.body.links[0].url);
+    // Without a kind, changing and ending one mean the Latest link too.
+    expect((await f.call('PATCH', f.projectRoute('/file-shares?path=site/docs'), f.maintainer, { expiresAt: Date.now() + 60_000 })).body.kind).toBe('latest');
+    expect((await f.call('DELETE', f.projectRoute('/file-shares?path=site/docs'), f.maintainer)).status).toBe(200);
+    expect((await f.shared(latestId)).status).toBe(404);
+    // Share this version, then Share latest instead: a new Latest link; the snapshot's URL keeps the version that was shared.
+    const snapshot = await f.link('site/docs/guide.md', 'snapshot');
+    const snapshotId = linkId(snapshot.body.links[0].url);
+    const latest = await f.link('site/docs/guide.md', 'latest');
+    expect(latest.body.links.map((entry: any) => entry.kind)).toEqual(['latest', 'snapshot']);
+    const newId = linkId(latest.body.links[0].url);
+    expect(newId).not.toBe(snapshotId);
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/docs/guide.md', text: '## Guide, now\n' }])).status).toBe(200);
+    expect((await f.shared(newId, '/raw')).text).toBe('## Guide, now\n');
+    expect((await f.shared(snapshotId, '/raw')).text).toBe('## Guide\n');
+    // Removing the snapshot stays its own choice.
+    expect((await f.call('DELETE', f.projectRoute('/file-shares?path=site/docs/guide.md&kind=snapshot'), f.maintainer)).status).toBe(200);
+    expect((await f.shared(snapshotId)).status).toBe(404);
+    expect((await f.shared(newId, '/raw')).text).toBe('## Guide, now\n');
+  }, 120_000);
+
   it('answers every link only while the organization allows public links', async () => {
     const f = await fixture();
     expect((await f.link('site/docs', 'latest')).status).toBe(403);

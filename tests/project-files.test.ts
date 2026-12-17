@@ -137,8 +137,10 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
   const developer = await f.tokenFor(capsOf('developer') as string[]);
   type Reply = { status: number; headers: Headers; json(): Promise<any>; text(): Promise<string> };
-  const shares = (filePath: string, token: string, method = 'GET'): Promise<Reply> => fetch(`${f.server.url}/api/projects/${f.project.id}/file-shares?path=${encodeURIComponent(filePath)}`,
+  // Snapshot links (a POST without a kind makes a Latest one: tests/file-sharing.test.ts).
+  const shares = (filePath: string, token: string, method = 'GET'): Promise<Reply> => fetch(`${f.server.url}/api/projects/${f.project.id}/file-shares?path=${encodeURIComponent(filePath)}${method === 'GET' ? '' : '&kind=snapshot'}`,
     { method, headers: { authorization: `Bearer ${token}` } });
+  const snapshotOf = (state: any) => ({ ...state, url: state.links?.find((link: any) => link.kind === 'snapshot')?.url ?? null });
   const pub = (id: string, filePath = '', raw = false): Promise<Reply> => fetch(`${f.server.url}/api/shared-files/${id}${raw ? '/raw' : ''}?path=${encodeURIComponent(filePath)}`);
 
   // Off until the organization turns public links on (the conversations setting).
@@ -149,11 +151,11 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   // Sharing project files is its own capability: Project maintainers and up.
   expect((await shares('site/src', developer, 'POST')).status).toBe(403);
   expect((await (await shares('site/src', developer)).json()).canShare).toBe(false);
-  const made = await (await shares('site/src', maintainer, 'POST')).json();
-  expect(made).toMatchObject({ enabled: true, kind: 'directory', url: expect.stringMatching(/^\/share\/files\/[A-Za-z0-9_-]{43}$/) });
+  const made = snapshotOf(await (await shares('site/src', maintainer, 'POST')).json());
+  expect(made).toMatchObject({ enabled: true, url: expect.stringMatching(/^\/share\/files\/[A-Za-z0-9_-]{43}$/) });
   const id = made.url.split('/').pop();
   // Sharing again gives the same link.
-  expect((await (await shares('site/src', maintainer, 'POST')).json()).url).toBe(made.url);
+  expect(snapshotOf(await (await shares('site/src', maintainer, 'POST')).json()).url).toBe(made.url);
 
   // Anyone can read it, without signing in, relative to what was shared.
   const folder = await (await pub(id)).json();
@@ -180,7 +182,7 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   expect(await (await pub(id, 'app.ts', true)).text()).toBe('export const answer = 42;\n');
 
   // A file of data, pinned to its version, and a shared file takes no path.
-  const csv = await (await shares('site/data/raw/pages/b.csv', maintainer, 'POST')).json();
+  const csv = snapshotOf(await (await shares('site/data/raw/pages/b.csv', maintainer, 'POST')).json());
   const csvId = csv.url.split('/').pop();
   await f.resources.importFiles(f.data.id, [{ path: 'pages/b.csv', data: Buffer.from('x,y\n9,9\n') }]);
   expect(await (await f.get('site/data/raw/pages/b.csv', f.viewer, true)).text()).toBe('x,y\n9,9\n');

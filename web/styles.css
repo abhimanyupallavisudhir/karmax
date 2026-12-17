@@ -5927,7 +5927,6 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
   font-family: var(--font-mono); font-size: var(--fs-12); }
 .files-share-hidden { color: var(--ink-3); font-style: italic; cursor: help; }
 .files-share-newlink { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.files-share-label { font-size: var(--fs-12); color: var(--ink-2); margin-right: 2px; }
 .files-share-foot { display: flex; justify-content: flex-end; }
 @media (max-width: 560px) {
   .files-share-linkrow { flex-wrap: wrap; }

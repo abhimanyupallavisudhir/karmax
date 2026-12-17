@@ -136,7 +136,7 @@ import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLen
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
-import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
+import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
@@ -6734,7 +6734,7 @@ export class Gateway {
         const kindParam = url.searchParams.get('kind');
         const policy = await sharingPolicy(store, projectId);
         if (method === 'DELETE' || method === 'PATCH') {
-          const kind = (kindParam ?? 'snapshot') as FileLinkKind;
+          const kind = (kindParam ?? DEFAULT_FILE_LINK_KIND) as FileLinkKind;
           if (!FILE_LINK_KINDS.includes(kind)) return this.json(res, 400, { error: 'kind is latest, snapshot or upload' });
           if (method === 'DELETE') {
             await deleteFileLink(store.db, projectId, filePath, kind);
@@ -6753,8 +6753,8 @@ export class Gateway {
         if (method === 'POST') {
           if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
           const body = await this.body(req).catch(() => ({}) as Record<string, unknown>);
-          // Without a kind: a snapshot, as links were before they had kinds.
-          const kind = (body.kind ?? kindParam ?? 'snapshot') as FileLinkKind;
+          // Without a kind: Latest, as Drive's Get link (wiki features/project-files § Sharing).
+          const kind = (body.kind ?? kindParam ?? DEFAULT_FILE_LINK_KIND) as FileLinkKind;
           if (!FILE_LINK_KINDS.includes(kind)) return this.json(res, 400, { error: 'kind is latest, snapshot or upload' });
           let expiresAt: number | undefined;
           try { expiresAt = body.expiresAt === null || body.expiresAt === undefined ? undefined : linkExpiry(body.expiresAt); }
@@ -6789,15 +6789,16 @@ export class Gateway {
             'organization:edit', { organizationId: project.organizationId })).ok }
           : { scope: 'project', id: projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
         const links = await fileLinksAt(store.db, projectId, filePath);
-        const snapshot = links.find((link) => link.kind === 'snapshot');
+        const main = links.find((link) => link.kind === DEFAULT_FILE_LINK_KIND);
         const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
         return this.json(res, 200, { path: filePath, enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
           outside: await outsideSharingAllowed(store, project.organizationId!), settings,
-          // Where an upload-only link can go: a data folder.
-          uploadable: located?.info.kind === 'data' && located.info.shape === 'directory',
+          // Where an upload-only link can go: a data folder (not a file in one).
+          uploadable: located?.info.kind === 'data' && located.info.shape === 'directory'
+            && (await this.projectFiles().stat(projectId, filePath, { data: true, view: { kind: 'default' } }).catch(() => undefined))?.kind === 'directory',
           people: await this.fileSharesService(req).people(projectId, filePath), links: await Promise.all(links.map(linkOut)),
-          // The snapshot link's, as before link kinds.
-          url: snapshot ? (await linkOut(snapshot)).url ?? null : null, createdAt: snapshot?.createdAt ?? null, kind: snapshot?.nodeKind ?? null });
+          // The link a POST without a kind makes (Latest), as before link kinds: its URL, when made, and what the path is.
+          url: main ? (await linkOut(main)).url ?? null : null, createdAt: main?.createdAt ?? null, kind: main?.nodeKind ?? null });
       }
       // What is shared with me by name, from every organization (wiki planned/files-drive D7, D11): a section of the Files page.
       const sharedOne = p.match(/^\/api\/files\/shared-with-me\/([^/]+)$/);

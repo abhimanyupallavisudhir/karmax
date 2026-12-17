@@ -343,6 +343,13 @@ async function main() {
   const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources, handoffs), resources, checkpoints,
     gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }),
     openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; } });
+  // The owner's public links become Latest, once (after migrateFileShares, which Store.create ran; wiki features/project-files
+  // § Sharing). It reads Files (GitHub, data), so it runs beside the boot rather than holding it; undo: revertLinksToLatest.
+  {
+    const { convertOwnerLinksToLatest, filesPathCheck } = await import('./platform/file-links-latest.js');
+    void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
+      .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
   // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
   // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
   const { Derivations } = await import('./platform/derivations.js');

@@ -64,6 +64,8 @@ export const FILE_GRANTS_PER_PATH_MAX = 200;
 export type FileGrantAccess = 'read' | 'write';
 export type FileLinkKind = 'latest' | 'snapshot' | 'upload';
 export const FILE_LINK_KINDS: readonly FileLinkKind[] = ['latest', 'snapshot', 'upload'];
+/** What a link is when its kind is not given: what is there now, as Drive's links (wiki features/project-files § Sharing). */
+export const DEFAULT_FILE_LINK_KIND: FileLinkKind = 'latest';
 
 export interface FileGrant {
   id: string;
@@ -523,10 +525,9 @@ export async function migrateFileShares(db: SqlDatabase, kv: Kv): Promise<void> 
  * (the old records have none, so it would never end).
  */
 export async function revertFileShares(db: SqlDatabase, kv: Kv): Promise<void> {
-  const tables = await db.prepare(db.dialect === 'postgres'
-    ? "SELECT 1 AS found FROM information_schema.tables WHERE table_name = 'file_links' AND table_schema = current_schema()"
-    : "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'file_links'").get();
-  if (!tables) return;
+  if (!(await fileLinksTableExists(db))) return;
+  // The owner's links made Latest at cut-over go back as the snapshots they were first, so the previous release gets them too.
+  await revertLinksToLatest(db, kv);
   const links = (await db.prepare("SELECT * FROM file_links WHERE kind = 'snapshot' AND expiresAt IS NULL AND endedAt IS NULL").all() as Row[]).map(linkFromRow);
   for (const link of links) {
     const share: LegacyFileShare = { id: link.id, projectId: link.projectId, path: link.path, kind: link.nodeKind, pins: link.pins ?? { repositories: {}, data: {} },
@@ -536,4 +537,83 @@ export async function revertFileShares(db: SqlDatabase, kv: Kv): Promise<void> {
   }
   await kv.kvSet(EXPORTED, JSON.stringify(links.map((link) => link.id)));
   await kv.kvDelete(MIGRATED);
+}
+
+/** Whether this database has `file_links` yet (a release before it has only the key/value records). */
+export async function fileLinksTableExists(db: SqlDatabase): Promise<boolean> {
+  return !!(await db.prepare(db.dialect === 'postgres'
+    ? "SELECT 1 AS found FROM information_schema.tables WHERE table_name = 'file_links' AND table_schema = current_schema()"
+    : "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'file_links'").get());
+}
+
+/** The public links the key/value records of a release before `file_links` hold (`file-share-index:` → `file-share:<id>`), read only. */
+export async function legacyFileLinks(kv: Pick<Kv, 'kvEntries' | 'kvGet'>): Promise<Array<Pick<FileLink, 'id' | 'projectId' | 'path' | 'nodeKind' | 'createdBy' | 'createdAt'>>> {
+  const links = [];
+  for (const entry of await kv.kvEntries('file-share-index:')) {
+    if (!entry.key.startsWith('file-share-index:')) continue;
+    const raw = await kv.kvGet(`file-share:${entry.value}`);
+    if (!raw) continue;
+    const share = JSON.parse(raw) as LegacyFileShare;
+    links.push({ id: share.id, projectId: share.projectId, path: share.path, nodeKind: share.kind, createdAt: share.createdAt, ...(share.createdBy ? { createdBy: share.createdBy } : {}) });
+  }
+  return links;
+}
+
+// ── snapshot links made Latest ───────────────────────────────────────────────
+
+/** The one-time conversion of the owner's links (src/platform/file-links-latest.ts): set once it has run to the end. */
+export const LINKS_TO_LATEST_MARKER = 'migration:file-links-owner-latest';
+/** Its undo records, one per link it changed: `<prefix><link id>` → the row as it was (`LinkBeforeLatest`). */
+const LINKS_TO_LATEST_UNDO = 'migration:file-links-owner-latest:undo:';
+
+interface LinkBeforeLatest { id: string; projectId: string; path: string; kind: FileLinkKind; pins?: FileLinkPins }
+
+/**
+ * One snapshot link made Latest, keeping its id (its URL): pins cleared, so it
+ * shows what is at its path now. A path that already has a live Latest link
+ * keeps both as they are (`latest-there`: one live link per path and kind, and
+ * no URL is ended). The row as it was is saved first (`revertLinksToLatest`
+ * puts it back), so a crash between the two leaves an undo record of an
+ * unchanged row: harmless. Anything but a live snapshot is left alone.
+ */
+export async function convertLinkToLatest(db: SqlDatabase, kv: Kv, id: string): Promise<'converted' | 'latest-there' | undefined> {
+  const link = await fileLinkById(db, id);
+  if (!link || link.kind !== 'snapshot') return undefined;
+  if (await fileLinkAt(db, link.projectId, link.path, 'latest')) return 'latest-there';
+  const before: LinkBeforeLatest = { id, projectId: link.projectId, path: link.path, kind: link.kind, ...(link.pins ? { pins: link.pins } : {}) };
+  await kv.kvSet(`${LINKS_TO_LATEST_UNDO}${id}`, JSON.stringify(before));
+  // A Latest link made at that path in between wins: this one stays the snapshot it was.
+  const changed = await db.prepare(`UPDATE file_links SET kind = 'latest', pins = NULL WHERE id = ? AND kind = 'snapshot' AND endedAt IS NULL
+    AND NOT EXISTS (SELECT 1 FROM file_links other WHERE other.projectId = file_links.projectId AND other.pathHash = file_links.pathHash
+      AND other.kind = 'latest' AND other.endedAt IS NULL)`).run(id);
+  return Number(changed.changes) > 0 ? 'converted' : 'latest-there';
+}
+
+/**
+ * Undo of the conversion: each link it made Latest is the snapshot it was
+ * again — its kind, pins and path, open again — unless it was stopped since
+ * (deleted: it stays gone) or the path has a live snapshot made since (the
+ * newer one wins, as `migrateFileShares` decides; this one ends, `replaced`).
+ * The marker goes too, so the conversion runs again on the next boot of a
+ * release that has it. Again: nothing.
+ */
+export async function revertLinksToLatest(db: SqlDatabase, kv: Kv): Promise<number> {
+  let restored = 0;
+  for (const entry of await kv.kvEntries(LINKS_TO_LATEST_UNDO)) {
+    if (!entry.key.startsWith(LINKS_TO_LATEST_UNDO)) continue;
+    const before = JSON.parse(entry.value) as LinkBeforeLatest;
+    await db.transaction(async () => {
+      const row = await db.prepare('SELECT kind FROM file_links WHERE id = ?').get(before.id) as Row | undefined;
+      // Gone, or untouched (a crash after its record was saved): as it is.
+      if (row?.kind !== 'latest') return;
+      const taken = await fileLinkAt(db, before.projectId, before.path, 'snapshot');
+      await db.prepare('UPDATE file_links SET kind = ?, pins = ?, path = ?, pathHash = ?, endedAt = ?, endedWhy = ? WHERE id = ?')
+        .run(before.kind, before.pins ? JSON.stringify(before.pins) : null, before.path, pathHash(before.path),
+          taken ? Date.now() : null, taken ? 'replaced' : null, before.id);
+      if (!taken) restored++;
+    });
+    await kv.kvDelete(entry.key);
+  }
+  await kv.kvDelete(LINKS_TO_LATEST_MARKER);
+  return restored;
 }
