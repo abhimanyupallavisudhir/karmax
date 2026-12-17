@@ -7,6 +7,7 @@ import { MIN_CHUNK } from './chunker.js';
 import { encrypt, sha256 } from './crypto.js';
 import { RepositoryIntegrityError, type BlobType, type PackedBlob } from './format.js';
 import { repositoryKey, type NativeRepository } from './repository.js';
+import { writeBudget } from './write-budget.js';
 
 /**
  * tavya's writer of restic repositories (wiki planned/files-drive D1): what a
@@ -77,7 +78,7 @@ export class RepositoryWriter {
     let headBytes = 0;
     let session: ChunkSession | undefined;
     const chunking: Array<Promise<Array<{ id: string; data: Buffer }>>> = [];
-    const take = (chunks: Array<{ id: string; data: Buffer }>) => { for (const chunk of chunks) content.push(this.saveData(chunk.id, chunk.data)); };
+    const take = async (chunks: Array<{ id: string; data: Buffer }>) => { for (const chunk of chunks) content.push(await this.saveData(chunk.id, chunk.data)); };
     try {
       for await (const piece of source) {
         this.check();
@@ -91,7 +92,7 @@ export class RepositoryWriter {
           chunking.push(session.push(Buffer.concat(head.splice(0))));
         } else chunking.push(session.push(piece));
         // Two pieces ahead in the chunker, then the chunks it cut are saved in order.
-        while (chunking.length > 2) take(await chunking.shift()!);
+        while (chunking.length > 2) await take(await chunking.shift()!);
         while (this.sealingBytes > SEALING && this.sealing.size) await Promise.race(this.sealing);
       }
       const last = options.final ? options.final(size) : true;
@@ -99,14 +100,14 @@ export class RepositoryWriter {
         if (!last) { this.check(); return { content, size, tail: Buffer.concat(head) }; }
         if (headBytes) content.push(await this.saveBlob('data', Buffer.concat(head)));
       } else if (!last) {
-        while (chunking.length) take(await chunking.shift()!);
+        while (chunking.length) await take(await chunking.shift()!);
         const tail = await session.rest();
         session = undefined;
         this.check();
         return { content, size, tail };
       } else {
         chunking.push(session.end());
-        while (chunking.length) take(await chunking.shift()!);
+        while (chunking.length) await take(await chunking.shift()!);
       }
     } catch (error) {
       for (const pending of chunking) pending.catch(() => undefined);
@@ -129,14 +130,16 @@ export class RepositoryWriter {
     return id;
   }
 
-  /** A data blob a worker chunked: its id, sealed in a worker unless known. */
-  private saveData(id: string, plaintext: Buffer): string {
+  /** A data blob a worker chunked: its id, sealed in a worker unless known
+   * (its bytes counted in the process's write budget until they are in a pack). */
+  private async saveData(id: string, plaintext: Buffer): Promise<string> {
     if (!this.claim('data', id)) return id;
     const bytes = plaintext.length;
+    const release = await writeBudget.sealing(bytes);
     this.sealingBytes += bytes;
     const sealing: Promise<void> = blobWorkers.seal(repositoryKey(this.repository), this.compressed, plaintext)
       .then((stored) => this.pack('data', id, bytes, stored), (error) => { this.failed ??= error; })
-      .finally(() => { this.sealingBytes -= bytes; this.sealing.delete(sealing); });
+      .finally(() => { release(); this.sealingBytes -= bytes; this.sealing.delete(sealing); });
     this.sealing.add(sealing);
     return id;
   }
@@ -199,11 +202,16 @@ export class RepositoryWriter {
 
   /** Finish a pack: header (type, length, uncompressed length, id per blob)
    * encrypted after the blobs, then its length; uploaded in the background
-   * (UPLOADS at once). */
+   * (UPLOADS at once), its bytes counted in the process's write budget until stored. */
   private async close(type: BlobType): Promise<void> {
     const pack = this.open[type];
     if (!pack) return;
     this.open[type] = undefined;
+    while (this.uploads.size >= UPLOADS) await Promise.race(this.uploads).catch(() => undefined);
+    this.check();
+    // The joined pack (blobs, encrypted header, length) until it is stored.
+    const release = await writeBudget.pack(pack.bytes + pack.blobs.length * 41 + 36 + 4);
+    try { this.check(); } catch (error) { release(); throw error; }
     const header = Buffer.concat(pack.blobs.map((blob) => {
       const compressed = blob.uncompressedLength !== undefined;
       const entry = Buffer.alloc(compressed ? 41 : 37);
@@ -219,15 +227,13 @@ export class RepositoryWriter {
     const data = Buffer.concat([...pack.parts, sealed, length]);
     pack.parts = [];
     const name = sha256(data);
-    while (this.uploads.size >= UPLOADS) await Promise.race(this.uploads).catch(() => undefined);
-    this.check();
     const upload = this.repository.backend.write!('data', name, data, { quota: this.options.quota })
       .then(() => {
         this.stats.packs++;
         this.finished.push({ id: name, blobs: pack.blobs.map((blob) => ({ id: blob.id, type: blob.type, offset: blob.offset, length: blob.length,
           ...(blob.uncompressedLength !== undefined ? { uncompressed_length: blob.uncompressedLength } : {}) })) });
       }, (error) => { this.failed ??= error; })
-      .finally(() => this.uploads.delete(upload));
+      .finally(() => { release(); this.uploads.delete(upload); });
     this.uploads.add(upload);
   }
 
