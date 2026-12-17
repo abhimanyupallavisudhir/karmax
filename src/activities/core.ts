@@ -7376,7 +7376,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const inspectExact = workflowMinor >= 17 && options?.mode === 'inspect-exact';
       const submitExact = workflowMinor >= 17 && options?.mode === 'submit-exact';
       const frontHeldExact = inspectExact || submitExact;
-      const creator = (await store.taskCreatorUserId(handle.id));
+      // Whom the task is for: the person who made it or, for an automation tavya
+      // installed, its sponsor (wiki features/events-and-automations § Who an
+      // automation is for). Never someone who has left the organization: their
+      // GitHub account no longer merges for it.
+      const taskFor = (await store.taskCreatorUserId(handle.id));
+      const forLeft = !!taskFor && !(await store.organizationMembership(
+        (await store.getProject(task.projectId))?.organizationId ?? 'org_personal', taskFor));
+      const creator = forLeft ? undefined : taskFor;
       const events = await store.eventsOfTypes(handle.id, [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
@@ -7475,12 +7482,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // always happens again immediately before a real merge request.
         const eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
           [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
-        (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug) }));
+        (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
+          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
+        // Why nobody it acts for lands it, naming only someone who exists.
+        const why = !taskFor ? 'This task is for nobody who can merge these pull requests.'
+          : forLeft ? `${await requesterName(taskFor, task.projectId)}, who this task is for, has left the organization.`
+            : sponsor ? `${await requesterName(taskFor, task.projectId)}, who this task is for, cannot merge these pull requests on GitHub.`
+              : 'The reviewed pull request changed since it was confirmed.';
         return {
           status: 'needs-authorizer', prs,
           detail: eligibleUserIds.length
-            ? 'The task creator cannot merge these pull requests. Ask a listed project member with GitHub merge access to confirm the merge.'
-            : 'No connected project member currently has GitHub merge access for every pull request.',
+            ? `${why} Ask a listed project member with GitHub merge access to confirm the merge.`
+            : `${why} No connected project member currently has GitHub merge access for every pull request.`,
           eligibleUserIds,
         };
       }

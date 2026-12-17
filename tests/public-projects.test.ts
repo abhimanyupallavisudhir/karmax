@@ -33,9 +33,13 @@ const get = (path: string, cookie = '') => call('GET', path, cookie);
 /** Nothing of a person, a secret, a private project or task, or an internal id may appear in a public answer. */
 function leaks(text: string): string[] {
   const forbidden = [MARK.adaEmail, MARK.bobEmail, MARK.privateTitle, MARK.draftTitle, MARK.envSecret, MARK.keyFile, MARK.notes,
-    MARK.runCommand, MARK.needsYou, 'Vault Room', f.ada.user.id, f.bob.user.id, f.vaultRoom.id, f.secret.id, f.draft.id, 'recoveryWorld', '"world"', 'img-private'];
+    MARK.runCommand, MARK.needsYou, 'Vault Room', f.ada.user.id, f.bob.user.id, f.vaultRoom.id, f.secret.id, f.draft.id, 'recoveryWorld', '"world"', 'img-private',
+    MARK.dataSecret, MARK.seriesPrompt, MARK.eventType, MARK.approvalTitle, f.awaiting.id, 'PRIVATE-MODEL-NAME', f.data.id];
   return forbidden.filter((needle) => text.includes(needle));
 }
+
+/** Every task anyone may see in Website: the started task, the series, its run, and the armed task. */
+const publicIds = () => [f.task.id, f.series.id, f.run.id, f.armed.id];
 
 beforeAll(async () => {
   f = await publicProjectsFixture(cleanups);
@@ -67,6 +71,20 @@ describe('the permission engine', () => {
       expect(await can({ projectId: f.website.id })).toBe(true);
       expect(await can({ taskId: f.task.id })).toBe(true);
       expect(await can({ taskId: f.draft.id })).toBe(false);
+      expect(await can({ taskId: f.awaiting.id })).toBe(false);
+      // Waiting for its trigger, or a repeatable series: public; only a draft is not.
+      expect(await can({ taskId: f.series.id })).toBe(true);
+      expect(await can({ taskId: f.armed.id })).toBe(true);
+      expect(await can({ taskId: f.run.id })).toBe(true);
+      // Its data is a tier of its own: off until the project turns on "Data too".
+      expect(await can({ projectId: f.website.id }, 'project-data')).toBe(false);
+      await f.store.setProjectPublicData(f.website.id, true);
+      expect(await can({ projectId: f.website.id }, 'project-data')).toBe(true);
+      expect(await can({ projectId: f.vaultRoom.id }, 'project-data')).toBe(false);
+      await f.store.setProjectPublicReadOnly(f.website.id, false);
+      expect(await can({ projectId: f.website.id }, 'project-data')).toBe(false);
+      await f.store.setProjectPublicReadOnly(f.website.id, true);
+      await f.store.setProjectPublicData(f.website.id, false);
       expect(await can({ projectId: f.vaultRoom.id })).toBe(false);
       expect(await can({ taskId: f.secret.id })).toBe(false);
       expect(await can({ projectId: f.vaultRoom.id, taskId: f.task.id })).toBe(false); // a task of another project
@@ -89,7 +107,7 @@ describe('the settings (People & authorization, Project settings) and their API'
   it('is off by default, and only who may edit the organization or the project turns it on', async () => {
     expect((await get(`/api/public/organizations/${f.acme.slug}`)).status).toBe(404);
     expect((await get(`/api/organizations/${f.acme.id}/public-access`, adaCookie)).json).toMatchObject({ publicProjects: false, publicWiki: false, canManage: true,
-      projects: [{ id: f.website.id, publicReadOnly: false, effective: false }, { id: f.vaultRoom.id, publicReadOnly: false, effective: false }] });
+      projects: [{ id: f.website.id, publicReadOnly: false, publicData: false, effective: false }, { id: f.vaultRoom.id, publicReadOnly: false, publicData: false, effective: false }] });
     // Anyone else: refused, whoever they are.
     expect((await call('PUT', `/api/organizations/${f.acme.id}/public-access`, '', { publicProjects: true })).status).toBe(401);
     // Someone who cannot see the organization is not told it exists.
@@ -99,7 +117,7 @@ describe('the settings (People & authorization, Project settings) and their API'
 
     // The project's own opt-in does nothing until the organization allows public projects.
     expect((await call('PUT', `/api/projects/${f.website.id}/public-access`, adaCookie, { publicReadOnly: true })).json)
-      .toEqual({ projectId: f.website.id, publicReadOnly: true, organizationAllows: false, effective: false, canManage: true });
+      .toEqual({ projectId: f.website.id, publicReadOnly: true, publicData: false, organizationAllows: false, effective: false, canManage: true });
     expect((await get(`/api/public/projects/${f.website.id}`)).status).toBe(404);
     expect((await call('PUT', `/api/organizations/${f.acme.id}/public-access`, adaCookie, { publicProjects: true })).json)
       .toMatchObject({ publicProjects: true, publicWiki: false, projects: [{ id: f.website.id, effective: true }, { id: f.vaultRoom.id, effective: false }] });
@@ -135,21 +153,26 @@ describe('what anyone may read', () => {
     for (const [who, cookie] of readers()) {
       const list = await get(`/api/public/projects/${f.website.id}/tasks?limit=200&offset=0`, cookie);
       expect(list.status, who).toBe(200);
-      expect(list.json.total).toBe(1);
-      expect(list.json.tasks[0]).toMatchObject({ id: f.task.id, num: f.task.num, title: 'Speed up the landing page', params: {},
+      expect(list.json.tasks.map((t: any) => t.id).sort()).toEqual(publicIds().sort());
+      expect(list.json.total).toBe(4);
+      expect(list.json.tasks.find((t: any) => t.id === f.task.id)).toMatchObject({ id: f.task.id, num: f.task.num, title: 'Speed up the landing page', params: {},
         lastView: { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' }, messages: [] } });
-      expect(Object.keys(list.json.tasks[0])).not.toContain('createdBy');
+      expect(list.json.tasks.some((t: any) => 'createdBy' in t)).toBe(false);
       expect(leaks(list.text)).toEqual([]);
       expect(list.text).not.toContain(MARK.prompt);
     }
     const search = async (q: string) => (await get(`/api/public/projects/${f.website.id}/search?q=${encodeURIComponent(q)}&limit=50`)).json;
-    expect((await search('speed')).tasks.map((t: any) => t.id)).toEqual([f.task.id]);
-    expect((await search('for:me -is:archived')).tasks.map((t: any) => t.id)).toEqual([f.task.id]);
+    const ids = async (q: string) => (await search(q)).tasks.map((t: any) => t.id).sort();
+    expect(await ids('speed')).toEqual([f.task.id]);
+    expect(await ids('for:me -is:archived')).toEqual([f.task.id, f.series.id, f.armed.id].sort()); // a finished run archives itself
     // Notes, prompts and people are not searchable: no oracle over what is not shown.
     expect((await search(MARK.notes)).tasks).toEqual([]);
-    expect((await search(`creator:${MARK.adaEmail}`)).tasks.map((t: any) => t.id)).toEqual([f.task.id]);
-    expect((await search('is:draft')).tasks.map((t: any) => t.id)).toEqual([f.task.id]);
+    expect((await search(MARK.seriesPrompt)).tasks).toEqual([]);
+    expect(await ids(`creator:${MARK.adaEmail}`)).toEqual(publicIds().sort());
+    expect(await ids('is:draft')).toEqual(publicIds().sort());
+    expect(await ids('is:blocked-on-deps')).toEqual(publicIds().sort());
     expect((await search(MARK.draftTitle)).tasks).toEqual([]);
+    expect((await search(MARK.approvalTitle)).tasks).toEqual([]);
     // The conversation is: it is shown.
     const said = await get(`/api/public/projects/${f.website.id}/search?q=${encodeURIComponent('conversation:"lazy now"')}`);
     expect(said.json.tasks.map((t: any) => t.id)).toEqual([f.task.id]);
@@ -245,11 +268,173 @@ describe('what anyone may read', () => {
   });
 });
 
+describe('project data in Files ("Data too")', () => {
+  const files = (query: string, cookie = '') => get(`/api/public/projects/${f.website.id}/files?path=${encodeURIComponent(query)}`, cookie);
+  const raw = (query: string, headers: Record<string, string> = {}) => fetch(`${f.url}/api/public/projects/${f.website.id}/files/raw?path=${encodeURIComponent(query)}`, { headers });
+  const names = (node: any) => (node.entries ?? []).map((entry: any) => entry.name);
+  const setData = (value: unknown, cookie = adaCookie) => call('PUT', `/api/projects/${f.website.id}/public-access`, cookie, { publicData: value });
+
+  it('is hidden by default: no mount listed, and a data path reads as a missing one', async () => {
+    expect((await get(`/api/projects/${f.website.id}/public-access`, adaCookie)).json).toMatchObject({ publicReadOnly: true, publicData: false });
+    const site = await files('site');
+    expect(site.status).toBe(200);
+    expect(names(site.json)).toContain('README.md');
+    expect(names(site.json)).not.toContain('stats');
+    const missing = await files('nothing-here');
+    expect(missing.status).toBe(404);
+    for (const path of ['site/stats', 'site/stats/README.md', 'site/stats/weekly']) {
+      const reply = await files(path);
+      expect([reply.status, reply.text], path).toEqual([404, missing.text]);
+    }
+    const rawMissing = await raw('nothing-here.md');
+    const rawData = await raw('site/stats/README.md');
+    expect([rawData.status, await rawData.text()]).toEqual([404, await rawMissing.text()]);
+  });
+
+  it('is its own switch: only who may write the project settings turns it on', async () => {
+    expect((await setData(true, '')).status).toBe(401);
+    expect((await setData(true, bobCookie)).status).toBe(404);
+    expect((await setData('yes')).status).toBe(400);
+    expect((await call('PUT', `/api/projects/${f.website.id}/public-access`, adaCookie, {})).status).toBe(400);
+    const on = await setData(true);
+    expect(on.json).toEqual({ projectId: f.website.id, publicReadOnly: true, publicData: true, organizationAllows: true, effective: true, canManage: true });
+    expect((await get(`/api/organizations/${f.acme.id}/public-access`, adaCookie)).json.projects)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: f.website.id, publicReadOnly: true, publicData: true, effective: true })]));
+    // Both at once, as the API allows.
+    expect((await call('PUT', `/api/projects/${f.website.id}/public-access`, adaCookie, { publicReadOnly: true, publicData: false })).json)
+      .toMatchObject({ publicReadOnly: true, publicData: false });
+  });
+
+  it('shows the data at its current version, without hidden files, streaming with byte ranges', async () => {
+    await setData(true);
+    try {
+      for (const [who, cookie] of [['signed out', ''], ['signed in, no member', bobCookie]] as const) {
+        const site = await files('site', cookie);
+        expect(site.json.entries, who).toEqual(expect.arrayContaining([{ name: 'stats', kind: 'directory', mount: 'data' }]));
+        const stats = await files('site/stats', cookie);
+        expect(stats.status, who).toBe(200);
+        expect(names(stats.json).sort()).toEqual(['README.md', 'keys', 'weekly']);
+        // A folder of hidden files shows, empty (as in repositories).
+        expect(names((await files('site/stats/keys', cookie)).json)).toEqual([]);
+        expect(stats.json.source).toEqual({ kind: 'data', name: 'site_stats', access: 'read' });
+        expect(leaks(stats.text), who).toEqual([]);
+        expect(names((await files('site/stats/weekly', cookie)).json)).toEqual(['visits.csv']);
+      }
+      const csv = await raw('site/stats/weekly/visits.csv');
+      expect(csv.status).toBe(200);
+      expect(csv.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+      expect(csv.headers.get('cache-control')).toBe('no-store');
+      expect(await csv.text()).toBe('week,visits\n1,120\n2,180\n');
+      const part = await raw('site/stats/weekly/visits.csv', { range: 'bytes=0-10' });
+      expect(part.status).toBe(206);
+      expect(part.headers.get('content-range')).toBe('bytes 0-10/24');
+      expect(await part.text()).toBe('week,visits');
+      // Hidden files inside data read exactly as missing ones.
+      const missing = await files('site/stats/nothing-here');
+      expect(missing.status).toBe(404);
+      for (const path of ['site/stats/.env', 'site/stats/keys/server.pem']) {
+        const reply = await files(path);
+        expect([reply.status, reply.text], path).toEqual([404, missing.text]);
+        const bytes = await raw(path);
+        const text = await bytes.text();
+        expect([bytes.status, text], path).toEqual([404, missing.text]);
+        expect(leaks(text)).toEqual([]);
+      }
+      // Never another version: no task's, branch's, or older one.
+      for (const query of [`task=${f.task.num}`, 'branch=main', `taskId=${f.task.id}`, 'attempt=1'])
+        expect((await get(`/api/public/projects/${f.website.id}/files?path=site/stats&${query}`)).status, query).toBe(404);
+      // A new version is what shows from then on.
+      await f.resources.importFiles(f.data.id, [{ path: 'README.md', data: Buffer.from('# Site stats v2\n') }]);
+      expect(await (await raw('site/stats/README.md')).text()).toBe('# Site stats v2\n');
+      expect(names((await files('site/stats')).json)).toEqual(['README.md']);
+    } finally { await setData(false); }
+  });
+
+  it('is hidden again while the project or its organization is not public, and private projects never show theirs', async () => {
+    await setData(true);
+    try {
+      expect((await files('site/stats')).status).toBe(200);
+      await call('PUT', `/api/projects/${f.website.id}/public-access`, adaCookie, { publicReadOnly: false });
+      expect((await files('site/stats')).status).toBe(404);
+      expect((await raw('site/stats/README.md')).status).toBe(404);
+      await call('PUT', `/api/projects/${f.website.id}/public-access`, adaCookie, { publicReadOnly: true });
+      expect((await files('site/stats')).status).toBe(200);
+      await call('PUT', `/api/organizations/${f.acme.id}/public-access`, adaCookie, { publicProjects: false });
+      expect((await files('site/stats')).status).toBe(404);
+      expect((await raw('site/stats/README.md')).status).toBe(404);
+      await call('PUT', `/api/organizations/${f.acme.id}/public-access`, adaCookie, { publicProjects: true });
+      expect((await files('site/stats')).status).toBe(200);
+      // Members still need project:settings:read for data; nothing about that changes.
+      expect((await get(`/api/projects/${f.website.id}/files?path=site/stats`, bobCookie)).status).toBe(404);
+    } finally { await setData(false); }
+  });
+});
+
+describe('armed and repeatable tasks', () => {
+  const row = async (id: string) => (await get(`/api/public/projects/${f.website.id}/tasks?limit=200`)).json.tasks.find((t: any) => t.id === id);
+
+  it('lists a live series with only its title, number, tags, priority, created and its projected schedule', async () => {
+    const reply = await get(`/api/public/projects/${f.website.id}/tasks?limit=200`);
+    expect(leaks(reply.text)).toEqual([]);
+    const series = reply.json.tasks.find((t: any) => t.id === f.series.id);
+    expect(series.params).toEqual({ priority: 2, repeatable: true, triggerState: 'armed', triggers: [{ kind: 'schedule', cron: '0 9 * * 1' }] });
+    expect(series).toMatchObject({ id: f.series.id, num: f.series.num, title: 'Weekly dependency update', createdAt: f.series.createdAt });
+    expect(series).not.toHaveProperty('lastView');
+    for (const key of ['createdBy', 'assignee', 'reviewers', 'notes', 'prompt']) expect(series, key).not.toHaveProperty(key);
+    // Waiting on another task and an event: listed as waiting, its triggers not.
+    expect((await row(f.armed.id)).params).toEqual({ triggerState: 'armed', triggers: [] });
+    // Its run nests under it, as for members.
+    expect((await row(f.run.id)).params).toEqual({ archived: true, runOf: f.series.id });
+    expect(reply.text).not.toContain('"dependency"');
+    expect(reply.text).not.toContain('"event"');
+  });
+
+  it('never lists drafts or tasks held for approval', async () => {
+    const reply = await get(`/api/public/projects/${f.website.id}/tasks?limit=200`);
+    expect(reply.json.tasks.map((t: any) => t.id)).not.toEqual(expect.arrayContaining([f.draft.id]));
+    expect(reply.json.tasks.map((t: any) => t.id)).not.toContain(f.awaiting.id);
+    const missing = await get('/api/public/tasks/task_doesnotexist');
+    for (const id of [f.draft.id, f.awaiting.id]) for (const tail of ['', '/runs', '/address']) {
+      const answer = await get(`/api/public/tasks/${id}${tail}`);
+      expect([answer.status, answer.text], `${id}${tail}`).toEqual([404, missing.text]);
+    }
+  });
+
+  it('reads a series\' runs, projected as rows; its page has no execution, as for members', async () => {
+    const runs = await get(`/api/public/tasks/${f.series.id}/runs`);
+    expect(runs.status).toBe(200);
+    expect(runs.json.map((t: any) => t.id)).toEqual([f.run.id]);
+    expect(runs.json[0]).toMatchObject({ title: 'Weekly dependency update', params: { runOf: f.series.id }, lastView: { stage: 'done', status: 'done', messages: [] } });
+    expect(leaks(runs.text)).toEqual([]);
+    expect((await get(`/api/public/tasks/${f.task.id}/runs`)).json).toEqual([]);
+    expect((await get(`/api/public/tasks/${f.secret.id}/runs`)).status).toBe(404);
+    for (const id of [f.series.id, f.armed.id]) {
+      const page = await get(`/api/public/tasks/${id}`);
+      expect([page.status, page.json], id).toEqual([200, null]);
+      expect((await get(`/api/public/tasks/${id}/address`)).json).toEqual({ id, num: id === f.series.id ? f.series.num : f.armed.num });
+    }
+  });
+
+  it('searches the armed, scheduled, recurring and series facets over the projected triggers', async () => {
+    const ids = async (q: string) => (await get(`/api/public/projects/${f.website.id}/search?q=${encodeURIComponent(q)}`)).json.tasks.map((t: any) => t.id).sort();
+    expect(await ids('is:series')).toEqual([f.series.id]);
+    expect(await ids('is:armed')).toEqual([f.series.id, f.armed.id].sort());
+    expect(await ids('is:scheduled')).toEqual([f.series.id]);
+    expect(await ids('is:recurring')).toEqual([f.series.id]);
+    expect(await ids('status:armed')).toEqual([f.series.id, f.armed.id].sort());
+    expect(await ids('is:active')).toEqual([]);
+    // A run folds into its series, and the series counts it.
+    expect(await ids('-is:folded')).not.toContain(f.run.id);
+    const listed = (await get(`/api/public/projects/${f.website.id}/search?q=${encodeURIComponent('is:series')}`)).json;
+    expect(listed.runCounts).toEqual({ [f.series.id]: 1 });
+  });
+});
+
 describe('what nobody without access may read or do (the leak matrix)', () => {
   const memberReads = () => [
     `/api/projects/${f.website.id}`, `/api/projects/${f.website.id}/tasks`, `/api/projects/${f.website.id}/search?q=`,
     `/api/tasks/${f.task.id}`, `/api/tasks/${f.task.id}/params`, `/api/tasks/${f.task.id}/events`, `/api/tasks/${f.task.id}/sessions`,
-    `/api/tasks/${f.task.id}/status`, `/api/tasks/${f.task.id}/notes`,
+    `/api/tasks/${f.task.id}/status`, `/api/tasks/${f.task.id}/notes`, `/api/tasks/${f.series.id}/runs`, `/api/tasks/${f.series.id}/params`,
     `/api/projects/${f.website.id}/settings`, `/api/projects/${f.website.id}/secrets`, `/api/projects/${f.website.id}/environment`,
     `/api/projects/${f.website.id}/webhooks`, `/api/projects/${f.website.id}/members`, `/api/projects/${f.website.id}/resources`,
     `/api/projects/${f.website.id}/files?path=`, `/api/projects/${f.website.id}/wiki`, `/api/projects/${f.website.id}/public-access`,
@@ -276,6 +461,7 @@ describe('what nobody without access may read or do (the leak matrix)', () => {
     ['POST', `/api/tasks/${f.task.id}/status`, { section: 'info', title: 'x' }],
     ['DELETE', `/api/tasks/${f.task.id}`, undefined],
     ['PUT', `/api/projects/${f.website.id}/public-access`, { publicReadOnly: false }],
+    ['PUT', `/api/projects/${f.website.id}/public-access`, { publicData: true }],
     ['PUT', `/api/organizations/${f.acme.id}/public-access`, { publicProjects: false }],
     ['PUT', `/api/projects/${f.website.id}/wiki/page`, { path: 'x', content: 'x' }],
     ['POST', `/api/projects/${f.website.id}/files/changes`, { changes: [] }],

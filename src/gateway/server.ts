@@ -53,7 +53,7 @@ import { BrowserHub } from './browser-hub.js';
 import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
-import { PublicReads } from './public-read.js';
+import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
 import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
@@ -1175,7 +1175,7 @@ export class Gateway {
       projectFiles: () => this.projectFiles(),
       hiddenFiles: (projectId) => this.projectFiles().hiddenFromPublic(projectId),
       clientAddress: (req) => this.clientAddress(req),
-      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download),
+      sendFile: (req, res, file, download) => this.sendProjectFile(req, res, file, download, false, PUBLIC_HEADERS),
       sendArtifact: (req, res, artifact, download) => this.serveSavedArtifact(req, res, artifact, { download }),
       sendBytes: (res, name, data) => {
         const type = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? (path.extname(name).toLowerCase() === '.svg' ? 'image/svg+xml' : 'application/octet-stream');
@@ -1227,7 +1227,7 @@ export class Gateway {
       const project = await store.getProject(scope.projectId);
       if (!project) throw new Error('project not found');
       const organization = await store.getOrganization(project.organizationId ?? 'org_personal');
-      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, organizationAllows: !!organization?.publicProjects,
+      return { projectId: project.id, publicReadOnly: !!project.publicReadOnly, publicData: !!project.publicData, organizationAllows: !!organization?.publicProjects,
         effective: await this.publicView().readable({ projectId: project.id }), canManage: !project.coordinator && await projectPut(project.id) };
     }
     const organization = await store.getOrganization(scope.organizationId);
@@ -1236,6 +1236,7 @@ export class Gateway {
     return { organizationId: organization.id, publicProjects: !!organization.publicProjects, publicWiki: !!organization.publicWiki,
       canManage: await may('PUT', `/api/organizations/${encodeURIComponent(organization.id)}/public-access`),
       projects: await Promise.all(projects.map(async (project) => ({ id: project.id, name: project.name, publicReadOnly: !!project.publicReadOnly,
+        publicData: !!project.publicData,
         effective: !!(organization.publicProjects && project.publicReadOnly), canManage: await projectPut(project.id) }))) };
   }
 
@@ -2187,9 +2188,18 @@ export class Gateway {
       void (async () => {
         const url = new URL(req.url ?? '/', 'http://localhost');
         if (url.pathname === '/ws/relay' || url.pathname === '/ws/relay/task') {
-          // Answered on the socket (a 4401 close says "sign in again"), so a relay never retries blindly.
-          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch(() => undefined);
-          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`) : `relay-refused:${clientAddress(req)}`;
+          // Answered on the socket: a 4401 close says "sign in again" (the relay renews once, then stops), so it is
+          // sent only when tavya could tell. An admission that failed or did not answer (a database blip, a gateway
+          // still warming after a deploy) is 1013 "try again later": the relay reconnects with its backoff, its one
+          // renewal kept (features/browsing-relay § Sign-in and staying on).
+          let undecided = false;
+          const admitted = await withTimeout(this.relayAdmission(req, url), 5000).catch((error) => {
+            undecided = true;
+            console.warn(`[relay] could not admit a relay socket (asked to retry): ${(error as Error)?.message ?? error}`);
+            return undefined;
+          });
+          const principal = admitted ? (admitted.kind === 'relay' ? `relay:${admitted.userId}` : `relay-task:${admitted.taskId}`)
+            : `relay-${undecided ? 'undecided' : 'refused'}:${clientAddress(req)}`;
           if (socket.destroyed || this.closing || (socketCounts.get(principal) ?? 0) >= (admitted ? 8 : 4)) { socket.destroy(); return; }
           socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
           socket.once('close', () => {
@@ -2198,7 +2208,7 @@ export class Gateway {
           });
           wssRelay.handleUpgrade(req, socket, head, (ws) => {
             ws.on('error', () => {});
-            if (!admitted) { ws.close(4401, 'sign in to tavya'); return; }
+            if (!admitted) { ws.close(undecided ? 1013 : 4401, undecided ? 'try again later' : 'sign in to tavya'); return; }
             if (admitted.kind === 'relay') this.relayHub!.acceptRelay(ws, admitted.userId,
               () => this.relaySignIn(admitted.userId, admitted.signIn), clientAddress(req));
             else void this.relayHub!.acceptTask(ws, admitted.token, admitted.taskId).catch(() => { try { ws.close(1011, 'relay unavailable'); } catch {} });
@@ -3441,9 +3451,11 @@ export class Gateway {
               await store.setOrganizationPublicAccess(id, { ...(change.publicProjects !== undefined ? { publicProjects: change.publicProjects } : {}),
                 ...(change.publicWiki !== undefined ? { publicWiki: change.publicWiki } : {}) });
             } else {
-              const value = flag('publicReadOnly');
-              if (value === null || value === undefined) return this.json(res, 400, { error: 'publicReadOnly is true or false' });
-              await store.setProjectPublicReadOnly(id, value);
+              const change = { publicReadOnly: flag('publicReadOnly'), publicData: flag('publicData') };
+              if (change.publicReadOnly === null || change.publicData === null || (change.publicReadOnly === undefined && change.publicData === undefined))
+                return this.json(res, 400, { error: 'publicReadOnly and publicData are true or false' });
+              if (change.publicReadOnly !== undefined) await store.setProjectPublicReadOnly(id, change.publicReadOnly);
+              if (change.publicData !== undefined) await store.setProjectPublicData(id, change.publicData);
             }
           }
           return this.json(res, 200, await this.publicAccess(organization ? { organizationId: id } : { projectId: id }, this.routeFlags(req, authRecord)));
@@ -5284,7 +5296,7 @@ export class Gateway {
             if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-          await this.installDefaultTasks(project);
+          await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
           await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
           project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
@@ -5957,7 +5969,7 @@ export class Gateway {
           if (repos.length) project = await store.setProjectRepositorySources(project.id, repos);
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
-        await this.installDefaultTasks(project);
+        await this.installDefaultTasks(project, callerIdentity.humanSubject?.userId);
         await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
         project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
@@ -7334,6 +7346,9 @@ export class Gateway {
           return this.json(res, 200, listed);
         }
         if (method === 'POST') {
+          // Who a task is for is whoever creates it: its pull requests merge as
+          // them, so no request names someone else (createTask takes it only as
+          // a platform-internal argument).
           const b = await this.body(req);
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
@@ -12203,11 +12218,12 @@ export class Gateway {
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async installDefaultTasks(project: import('../domain/types.js').Project): Promise<void> {
+  /** `causedBy`: the person whose action installs them (who made the project), their sponsor. */
+  async installDefaultTasks(project: import('../domain/types.js').Project, causedBy?: string): Promise<void> {
     // Repositories tavya hosts run no GitHub workflows to repair. Moved to
     // GitHub, the project gets it with its first failure (recordFailures).
     if (landsByPushOnTavya(project.config.repos)) return;
-    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal'); }
+    try { await this.githubEvents.ensureRecoveryTask(project.id, project.organizationId ?? 'org_personal', causedBy ? { causedBy } : {}); }
     catch (error) { console.warn(`[karmax] could not install the repair task in ${project.id}:`, error instanceof Error ? error.message : error); }
   }
 
@@ -14715,9 +14731,9 @@ export class Gateway {
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean,
-    publicLink = false): Promise<void> {
+    publicLink = false, headers: Record<string, string> = {}): Promise<void> {
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
-    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
+    if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag, ...headers }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
     const wanted = req.headers['if-match'];
     if (typeof wanted === 'string' && wanted.trim() !== '*' && !wanted.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag)) {
@@ -14736,7 +14752,7 @@ export class Gateway {
     const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
     if (range === null) {
       file.stop(); file.done.catch(() => {});
-      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes' }).end();
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes', ...headers }).end();
       return;
     }
     const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
@@ -14747,7 +14763,7 @@ export class Gateway {
       const type = media ?? (head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8');
       res.writeHead(partial ? 206 : 200, { ...(publicLink ? publicLinkHeaders : artifactHeaders)(type, name, download), 'cache-control': 'private, no-cache',
         'accept-ranges': 'bytes', 'content-length': String(file.size ? end - start + 1 : 0),
-        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}) });
+        ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}), ...headers });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
     };
     let offset = 0;

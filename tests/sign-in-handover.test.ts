@@ -12,6 +12,8 @@ import { SignInHandovers } from '../src/platform/sign-in-handover.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { MAX_SEALED_BYTES } from '../src/domain/sign-in-handover.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
+import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
+import { refusedSignIn } from '../browser-extension/lib/policy.js';
 
 /**
  * Sign-in handover below the browser (wiki features/browser-extension § Sign-in
@@ -215,5 +217,32 @@ describe('who gives, uses, sees and takes back a sign-in', () => {
     expect(await handovers.risk('shop.example')).toMatchObject({ learned: true });
     await store.kvSet('handover:site:shop.example', JSON.stringify({ held: 3, rejected: 1 }));
     expect(await handovers.risk('shop.example')).toBeUndefined();
+  });
+
+  it('never keeps a Google sign-in: one shared list says why, and the server refuses an older extension’s share with the same words', async () => {
+    const { store, broker, task, handovers, told } = await setup();
+    const reason = 'Google signs out a sign-in moved to another browser, and may sign you out here too.';
+    // The one list (browser-extension/lib/sites.json via lib/policy.js), read by the extension and the server alike.
+    for (const host of ['google.com', 'accounts.google.com', 'mail.google.com', 'google.co.uk', 'www.google.de', 'google.com.au', 'youtube.com',
+      'm.youtube.com', 'gmail.com', 'blogger.com', 'www.blogger.com', 'thewindingnumber.blogspot.com'])
+      expect(refusedSignIn(sites as any, host), host).toBe(reason);
+    for (const host of ['googleapis.com', 'shop.example', 'mygoogle.com', 'google.example.com', 'notgoogle.de'])
+      expect(refusedSignIn(sites as any, host), host).toBeUndefined();
+    // What the extension is shown before anything is copied.
+    expect(await handovers.options('ada', 'https://accounts.google.com/v3/signin')).toMatchObject({ site: 'google.com', risk: { reason, refused: true } });
+    expect(await handovers.risk('blogger.com')).toEqual({ reason, learned: false, refused: true });
+    expect(await handovers.risk('chase.com')).not.toHaveProperty('refused');
+
+    // An older extension (personal-website#9's) still offers Give and sends one: refused with the same words, nothing kept, nobody told.
+    const mine = await task('ada');
+    const { kid, publicKey } = await handovers.key('ada', mine.id);
+    const session = { version: 1, capturedAt: Date.now(), storage: [],
+      cookies: [{ name: '__Secure-1PSID', value: 'x', domain: '.google.com', path: '/', secure: true, httpOnly: true }] };
+    const sealed = await seal(publicKey, { session, site: 'google.com', taskId: mine.id }, { taskId: mine.id, site: 'google.com', kid });
+    await expect(handovers.give('ada', { taskId: mine.id, site: 'google.com', scope: 'task', sealed })).rejects.toThrow(reason);
+    await expect(handovers.give('ada', { taskId: mine.id, site: 'blogger.com', scope: 'mine',
+      session: { ...session, cookies: [{ ...session.cookies[0], domain: '.blogger.com' }] } })).rejects.toThrow(reason);
+    expect(await VaultItems.personal(store, broker, 'ada').list()).toEqual([]);
+    expect(told).toEqual([]);
   });
 });

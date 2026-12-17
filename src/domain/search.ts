@@ -114,9 +114,12 @@ export interface FieldDef {
  * A task gated behind an as-yet-unfired trigger (scheduled/dependency/event) is
  * *armed*: stored-not-started, so it has no `lastView` and would otherwise read as
  * `active`. Surface it as its own `armed` state so search/organization sees it.
+ * Its `triggerState` says so too: a public row (src/platform/public-view.ts)
+ * keeps only its schedule triggers, and one armed on other tasks or events
+ * keeps none.
  */
 const isArmed = (t: SearchTask): boolean =>
-  normalizeTriggers(t.params).length > 0 && t.params?.triggerState !== 'fired' && !t.lastView;
+  (normalizeTriggers(t.params).length > 0 || t.params?.triggerState === 'armed') && t.params?.triggerState !== 'fired' && !t.lastView;
 /** Asked to run, held until someone approves the authorization its creator could not grant. */
 export const awaitingApproval = (t: { params?: Record<string, unknown> }): boolean =>
   !!t.params?.draft && !!t.params?._awaitingApproval;
