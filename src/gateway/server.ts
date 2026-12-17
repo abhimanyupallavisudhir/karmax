@@ -136,7 +136,7 @@ import { FilesSearch } from '../platform/files-search.js';
 import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
 import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
-import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller, type PlaceInfo } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions, VersionsCursorError } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -154,6 +154,8 @@ import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { nativeReads } from '../world/restic-native/index.js';
 import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
+import { ShareCreators } from '../platform/file-share-creators.js';
+import { followLink, type FollowDeps } from '../platform/file-link-follow.js';
 import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
@@ -161,7 +163,7 @@ import { filesOnlyRoute } from '../platform/files-only.js';
 import { WebDav } from './webdav.js';
 import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
-import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
+import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, type ShareRoot } from '../domain/file-shares.js';
 import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
   PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
   runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
@@ -2805,7 +2807,7 @@ export class Gateway {
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
       // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
-      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!)
+      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!, Date.now(), this.publicLinkChecks())
         ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
       const signedIn = !!(await this.identitySession(req).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
@@ -7281,7 +7283,11 @@ export class Gateway {
         const links = await fileLinksAt(store.db, projectId, filePath);
         const main = links.find((link) => link.kind === DEFAULT_FILE_LINK_KIND);
         const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
+        // Repositories and data inside it that a Can edit share of it leaves read-only (it changes only the place it is made in:
+        // shareEditPlace). Data is named only to whoever reads it.
+        const readOnlyInside = await this.placesInside(projectId, filePath, (await this.authz.check(token, 'project:settings:read', scope)).ok);
         return this.json(res, 200, { path: filePath, enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
+          ...(readOnlyInside.length ? { readOnlyInside } : {}),
           outside: await outsideSharingAllowed(store, project.organizationId!), settings,
           // Where an upload-only link can go: a data folder (not a file in one).
           uploadable: located?.info.kind === 'data' && located.info.shape === 'directory'
@@ -15601,7 +15607,7 @@ export class Gateway {
       mayWrite: async (projectId, place, filesPath) => {
         const roots = (await accessTo(projectId)).roots;
         // Through shares, as a change there is decided (sharedChangesRefusal): inside a Can edit share made at or inside its place, never the shared item itself.
-        if (roots) return filesPath !== undefined && this.shareChangesPlace(roots, splitPath(filesPath), place, false);
+        if (roots) return filesPath !== undefined && this.shareChangesPlace(projectId, roots, splitPath(filesPath), place, false);
         return (await this.authz.check(session.apiToken, place.kind === 'data' ? 'project:settings:write' : `merge-into:${place.branch}`, { projectId })).ok;
       },
     };
@@ -15657,20 +15663,51 @@ export class Gateway {
   }
 
   /**
-   * Whether a Can edit share lets the caller change `segments` in its place:
-   * a share made at or inside that repository or data folder (where its
-   * sharer's own right to change it was checked: src/gateway/server.ts
-   * shareTarget), never through a share of a folder above it.
+   * The place a Can edit share made at `segments` changes: the repository or
+   * data folder it is made in (the one at or above it), never another one
+   * inside it. The one answer both sides ask: who may make such a share
+   * (shareTarget: the sharer must change that place themselves) and what it
+   * then lets its holder change (shareChangesPlace, shareChangesInside), so the
+   * two never drift apart. At the project's root that is its top-level data,
+   * if it has some (no repository is checked out at the root: each sits in its
+   * own folder).
    */
-  private shareChangesPlace(roots: readonly ShareRoot[], segments: string[], place: { segments: string[] } | undefined, content: boolean): boolean {
-    if (!place || !shareWrites(roots, segments, content)) return false;
-    return coveringRoots(roots, segments).some((root) => root.access === 'write' && place.segments.every((part, i) => root.segments[i] === part));
+  private async shareEditPlace(projectId: string, segments: readonly string[]): Promise<PlaceInfo | undefined> {
+    return (await this.filesActivity().locate(projectId, segments.join('/')).catch(() => undefined))?.info;
   }
 
-  /** Whether a folder shown at `segments` takes new files through a Can edit share made at or inside its place. */
-  private shareChangesInside(roots: readonly ShareRoot[], segments: string[], place: { segments: string[] } | undefined): boolean {
-    return !!place && shareWritesInside(roots, segments) && coveringRoots(roots, segments)
-      .some((root) => root.access === 'write' && root.kind === 'folder' && place.segments.every((part, i) => root.segments[i] === part));
+  /** The kinds of place lying strictly inside `filesPath` (repositories; data when `data`): what a Can edit share of it leaves read-only. */
+  private async placesInside(projectId: string, filesPath: string, data: boolean): Promise<Array<'repository' | 'data'>> {
+    let segments: string[];
+    try { segments = splitPath(filesPath); } catch { return []; }
+    const layout = await this.filesActivity().layout(projectId).catch(() => undefined);
+    if (!layout) return [];
+    const inside = (place: { segments: string[] }) => place.segments.length > segments.length && segments.every((part, i) => place.segments[i] === part);
+    return [...(layout.checkouts.some(inside) ? ['repository' as const] : []), ...(data && layout.mounts.some(inside) ? ['data' as const] : [])];
+  }
+
+  /** Whether two places are the same repository or data. */
+  private static samePlaceInfo(a: PlaceInfo | undefined, b: PlaceInfo | undefined): boolean {
+    return !!a && !!b && a.kind === b.kind && a.place === b.place;
+  }
+
+  /** Whether a Can edit share covering `segments` lets the caller change it there: in the place it was made in
+   * (`shareEditPlace`), strictly inside a shared folder, or a shared file's content — never the shared item itself. */
+  private async shareChangesPlace(projectId: string, roots: readonly ShareRoot[], segments: string[], place: PlaceInfo | undefined, content: boolean): Promise<boolean> {
+    if (!place) return false;
+    for (const root of coveringRoots(roots, segments)) {
+      if (root.access !== 'write' || !(root.kind === 'folder' ? segments.length > root.segments.length : content && segments.length === root.segments.length)) continue;
+      if (Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+    }
+    return false;
+  }
+
+  /** Whether a folder shown at `segments` takes new files through a Can edit share of a folder at or above it, made in its place. */
+  private async shareChangesInside(projectId: string, roots: readonly ShareRoot[], segments: string[], place: PlaceInfo | undefined): Promise<boolean> {
+    if (!place) return false;
+    for (const root of coveringRoots(roots, segments))
+      if (root.access === 'write' && root.kind === 'folder' && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+    return false;
   }
 
   /**
@@ -15692,13 +15729,13 @@ export class Gateway {
       if (split.some((segments) => !segments || !shareReads(roots, segments))) return outside;
       const placeOfPath = async (segments: string[]) => (await this.filesActivity().locate(projectId, segments.join('/')).catch(() => undefined))?.info;
       if (op === 'write' || op === 'mkdir' || op === 'delete') {
-        if (!this.shareChangesPlace(roots, split[0]!, await placeOfPath(split[0]!), op === 'write')) return readOnly;
+        if (!(await this.shareChangesPlace(projectId, roots, split[0]!, await placeOfPath(split[0]!), op === 'write'))) return readOnly;
       } else if (op === 'move') {
-        for (const segments of split) if (!this.shareChangesPlace(roots, segments!, await placeOfPath(segments!), false)) return readOnly;
+        for (const segments of split) if (!(await this.shareChangesPlace(projectId, roots, segments!, await placeOfPath(segments!), false))) return readOnly;
       } else if (op === 'copy') {
         const from = await placeOfPath(split[0]!);
         if (from?.kind === 'data' && !shareReadsData(roots, split[0]!)) return outside;
-        if (!this.shareChangesPlace(roots, split[1]!, await placeOfPath(split[1]!), false)) return readOnly;
+        if (!(await this.shareChangesPlace(projectId, roots, split[1]!, await placeOfPath(split[1]!), false))) return readOnly;
       }
     }
     return undefined;
@@ -15720,6 +15757,9 @@ export class Gateway {
     if (!shareReads(roots, segments)) return this.json(res, 404, { error: OUTSIDE_SHARE });
     const relative = segments.join('/');
     const data = shareReadsData(roots, segments);
+    // Data no share of theirs reaches (its sharer could not, or no longer can, read data) is as nothing, as readable() answers.
+    if (!data && (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info.kind === 'data')
+      return this.json(res, 404, { error: OUTSIDE_SHARE });
     try {
       if (!kind) {
         const page = listingPageOf(url.searchParams);
@@ -15729,8 +15769,8 @@ export class Gateway {
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
-          ? this.shareChangesInside(roots, segments, place)
-          : this.shareChangesPlace(roots, segments, place, true));
+          ? await this.shareChangesInside(projectId, roots, segments, place)
+          : await this.shareChangesPlace(projectId, roots, segments, place, true));
         const marks = await this.filesActivity().bookmarkState(caller, projectId, relative,
           node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined);
         const { view: _view, source, ...rest } = await this.withDerived(projectId, node, url);
@@ -15754,9 +15794,36 @@ export class Gateway {
     }
   }
 
+  /** What a public link is judged by on every serve: its creator's reach now (review 4a), and where a Latest link's file is (4b). */
+  private publicLinkChecks() {
+    return { creators: this.shareCreators(), follow: (link: FileLink) => followLink(this.linkFollowDeps(), link) };
+  }
+
+  private linkFollow?: FollowDeps;
+  private linkFollowDeps(): FollowDeps {
+    return this.linkFollow ??= { db: this.deps.store.db, kv: this.deps.store,
+      locate: (projectId, filesPath) => this.filesActivity().locate(projectId, filesPath),
+      // A version of one place, read alone: a data revision, or a repository's commit.
+      presentAt: async (projectId, info, filesPath, version, nodeKind) => {
+        const sshUrl = info.kind === 'repository' ? (await this.filesActivity().layout(projectId)).checkouts.find((checkout) => checkout.name === info.place)?.sshUrl : undefined;
+        if (info.kind === 'repository' && !sshUrl) return 'unknown';
+        const pins = info.kind === 'data' ? { repositories: {}, data: { [info.place]: version } } : { repositories: { [sshUrl!]: version }, data: {} };
+        try { return (await this.projectFiles().stat(projectId, filesPath, { data: true, pins })).kind === nodeKind ? 'there' : 'missing'; }
+        catch (error) { return error instanceof FileNotFoundError ? 'missing' : 'unknown'; }
+      } };
+  }
+
+  /** Whether a share's creator still reads what it shares (review 4a): judged on every serve. */
+  private shareCreatorsService?: ShareCreators;
+  private shareCreators(): ShareCreators {
+    return this.shareCreatorsService ??= new ShareCreators({ store: this.deps.store, ...(this.deps.authorization ? { authorization: this.deps.authorization } : {}),
+      inData: async (projectId, filesPath) => (await this.filesActivity().locate(projectId, filesPath))?.info.kind === 'data' });
+  }
+
   /** Sharing files with people, with the invite email for someone without an account. */
   private fileSharesService(req: http.IncomingMessage): FileShares {
-    return new FileShares({ store: this.deps.store, invite: async ({ to, path: sharedPath, kind, sharedBy, organizationName, claim }) => {
+    return new FileShares({ store: this.deps.store, creators: this.shareCreators(),
+      invite: async ({ to, path: sharedPath, kind, sharedBy, organizationName, claim }) => {
       if (!this.deps.email || !(await this.deps.email.configured())) return false;
       const siteName = await this.siteName;
       const name = sharedPath.split('/').filter(Boolean).pop() || 'files';
@@ -15788,12 +15855,16 @@ export class Gateway {
     const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
     const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
     if (located?.info.kind === 'data' && !data) return { error: 'Sharing data needs access to project settings (project:settings:read).', status: 403 };
+    // What a Can edit share there changes is what the sharer must change themselves (shareEditPlace: the same answer its holder gets).
+    const edits = access === 'write' ? await this.shareEditPlace(projectId, splitPath(filePath)) : undefined;
     let node: FileNode;
     try { node = await this.projectFiles().stat(projectId, filePath, { data, view: { kind: 'default' } }); }
     catch (error) { return { error: error instanceof Error ? error.message : String(error), status: error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502 }; }
     if (node.kind !== 'file' && node.kind !== 'directory') return { error: 'Share a file or a folder.', status: 400 };
     if (access === 'write') {
-      const capability = located?.info.kind === 'repository' ? `merge-into:${located.info.branch}` : 'project:settings:write';
+      // A place's own right (a repository's branch, data); with no place at all (the root of a project without top-level data) it
+      // changes nothing yet, and asks what the top-level data it may come to hold will: project:settings:write.
+      const capability = edits?.kind === 'repository' ? `merge-into:${edits.branch}` : 'project:settings:write';
       if (!(await this.authz.check(token, capability, scope)).ok)
         return { error: `Sharing this to edit needs permission to change it yourself (${capability}).`, status: 403 };
     }
@@ -16140,7 +16211,7 @@ export class Gateway {
    * shared. Paths and sources are given relative to it too, so nothing outside
    * the shared path is named. An upload-only link says only what it is. */
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
-    const share = await publicFileLink(this.deps.store, id);
+    const share = await publicFileLink(this.deps.store, id, Date.now(), this.publicLinkChecks());
     if (!share) {
       const attachment = await publicReviewShare(this.deps.store, id);
       if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
@@ -16161,7 +16232,8 @@ export class Gateway {
     const root = splitPath(share.path);
     const full = [...root, ...inside].join('/');
     // A snapshot reads its pinned versions; Latest the default view now.
-    const read = share.kind === 'snapshot' ? { data: true, pins: share.pins ?? { repositories: {}, data: {} } } : { data: share.data, view: { kind: 'default' } as const };
+    // Data only while the link shows it (its creator still reads the project's data: publicFileLink).
+    const read = share.kind === 'snapshot' ? { data: share.data, pins: share.pins ?? { repositories: {}, data: {} } } : { data: share.data, view: { kind: 'default' } as const };
     const relative = (node: FileNode): FileNode => {
       const { source } = node;
       // A shared file is named by its own name; inside a shared folder, by its path there.
@@ -16181,10 +16253,9 @@ export class Gateway {
         (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download'), true));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
-      const message = error instanceof Error ? error.message : String(error);
-      // Nothing about the project's own layout or failures beyond this link.
-      return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502,
-        { error: error instanceof FileNotFoundError ? 'Nothing there' : error instanceof FileAccessError ? message : 'Couldn’t read this file right now.' });
+      // Nothing about the project's own layout or failures beyond this link: data its creator no longer reads is as nothing.
+      return this.json(res, error instanceof FileNotFoundError || error instanceof FileAccessError ? 404 : 502,
+        { error: error instanceof FileNotFoundError || error instanceof FileAccessError ? 'Nothing there' : 'Couldn’t read this file right now.' });
     }
   }
 

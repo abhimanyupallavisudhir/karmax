@@ -4,6 +4,7 @@ import type { FilePins, FileKind } from '../world/project-files.js';
 import { sharingPolicy } from './conversation-sharing.js';
 import { DEFAULT_SITE_NAME, wordmarkHtml } from '../domain/brand.js';
 import { FeatureOffError } from '../platform/errors.js';
+import type { ShareCreators } from '../platform/file-share-creators.js';
 
 /**
  * Public links to a file or folder of a project's Files (wiki
@@ -44,13 +45,30 @@ export async function createFileLinkFor(store: Store, input: { projectId: string
     createdAt: Date.now() });
 }
 
-/** A link anyone may use now, or nothing (unknown, revoked, expired, sharing turned off, project gone). */
-export async function publicFileLink(store: Store, id: string, now = Date.now()): Promise<FileLink | undefined> {
-  const link = await fileLinkById(store.db, id);
-  if (!link || (link.expiresAt !== undefined && link.expiresAt <= now)) return;
-  if (!(await store.getProject(link.projectId))) return;
-  try { if (!(await sharingPolicy(store, link.projectId)).effective) return; } catch { return; }
-  return link;
+/**
+ * A link anyone may use now, or nothing (unknown, revoked, expired, sharing
+ * turned off, project gone, or — for a Latest or Snapshot link, given
+ * `creators` — its creator can no longer read the project: review 4a,
+ * src/platform/file-share-creators.ts). A creator who reads Git but no longer
+ * data gets the link with `data` off, so the data inside is as nothing.
+ */
+export async function publicFileLink(store: Store, id: string, now = Date.now(), options: { creators?: ShareCreators;
+  /** Where a Latest link's file is now, or nothing (gone, or not known now): src/platform/file-link-follow.ts. */
+  follow?: (link: FileLink) => Promise<string | undefined> } = {}): Promise<FileLink | undefined> {
+  const found = await fileLinkById(store.db, id);
+  if (!found || (found.expiresAt !== undefined && found.expiresAt <= now)) return;
+  if (!(await store.getProject(found.projectId))) return;
+  try { if (!(await sharingPolicy(store, found.projectId)).effective) return; } catch { return; }
+  let link = found;
+  if (options.follow && link.kind === 'latest') {
+    const path = await options.follow(link);
+    if (path === undefined) return;
+    link = { ...link, path };
+  }
+  if (!options.creators || link.kind === 'upload') return link;
+  const reach = await options.creators.opens(link.createdBy, link.projectId, link.path);
+  if (!reach.read) return;
+  return reach.data ? link : { ...link, data: false };
 }
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);

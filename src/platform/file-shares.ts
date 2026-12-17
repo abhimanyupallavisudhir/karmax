@@ -6,6 +6,7 @@ import {
 } from '../store/file-shares.js';
 import { outsideSharingAllowed } from './authz/rules/file-shares.js';
 import { CapabilityError, ValidationError } from './errors.js';
+import type { CreatorReach, ShareCreators } from './file-share-creators.js';
 
 /**
  * Sharing files and folders with people (wiki planned/files-drive D11;
@@ -75,6 +76,8 @@ const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
 
 export class FileShares {
   constructor(private readonly deps: { store: Store; now?: () => number;
+    /** Whether each share's sharer still reads what it shares (review 4a). */
+    creators?: ShareCreators;
     /** Tell someone at an address no verified account has that a file was shared with them, with the secret
      * that claims it (`claimByLink`); whether it was sent. */
     invite?: (input: { to: string; path: string; kind: 'file' | 'folder'; sharedBy: string; organizationName: string; claim: string }) => Promise<boolean> }) {}
@@ -212,8 +215,9 @@ export class FileShares {
       ...(options.limit ? { limit: options.limit } : {}) });
     const shared: SharedWithMeView[] = [];
     const usable = new Map<string, Promise<boolean>>();
+    const seen = new Map<string, Promise<CreatorReach>>();
     for (const grant of page.grants) {
-      const view = await this.sharedView(userId, grant, usable);
+      const view = await this.sharedView(userId, grant, usable, seen);
       if (view) shared.push(view);
     }
     return { shared, ...(page.next ? { next: encodeCursor(page.next) } : {}) };
@@ -223,13 +227,18 @@ export class FileShares {
   async sharedItem(userId: string, id: string): Promise<SharedWithMeView | undefined> {
     const grant = await fileGrantById(this.deps.store.db, id);
     if (!grant || grant.grantee !== `user:${userId}` || (grant.expiresAt !== undefined && grant.expiresAt <= this.now())) return undefined;
-    return this.sharedView(userId, grant, new Map());
+    return this.sharedView(userId, grant, new Map(), new Map());
   }
 
-  private async sharedView(userId: string, grant: FileGrant, usable: Map<string, Promise<boolean>>): Promise<SharedWithMeView | undefined> {
-    const { store } = this.deps;
+  private async sharedView(userId: string, grant: FileGrant, usable: Map<string, Promise<boolean>>, seen: Map<string, Promise<CreatorReach>>)
+    : Promise<SharedWithMeView | undefined> {
+    const { store, creators } = this.deps;
     const project = await store.getProject(grant.projectId);
     if (!project) return undefined;
+    // A share opens only while its sharer reads what it shares (fileShareRoots): one that opens nothing is not listed.
+    if (creators) {
+      if (!(await creators.opens(grant.createdBy, grant.projectId, grant.path, seen)).read) return undefined;
+    }
     const organizationId = project.organizationId ?? grant.organizationId;
     let allowed = usable.get(organizationId);
     if (!allowed) usable.set(organizationId, allowed = (async () => Boolean(await store.organizationMembership(organizationId, userId))

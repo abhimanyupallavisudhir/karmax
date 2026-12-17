@@ -1775,7 +1775,7 @@ export class Store {
     `));
     // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN). Before
     // the seq defaults below: its batches' seq is one of them.
-    await migrateFileActivity(this.db);
+    await migrateFileActivity(this.db, this);
     if (this.db.dialect === 'postgres') {
       await this.db.exec('CREATE INDEX IF NOT EXISTS idx_kv_key_c ON kv (k COLLATE "C")');
       // A seq (events, audit_log) is handed out at insert but becomes visible
@@ -10917,7 +10917,7 @@ export class Store {
       // Targeted checks, not referencedResourceRevisionIds(): this runs once per deletion.
       const attachment = (await this.getResourceAttachment(revision.attachmentId));
       const current = attachment?.currentRevisionId === id;
-      if ((current && !options.allowCurrent) || (await this.resourceRevisionReferencedBesidesCurrent(id))) return undefined;
+      if ((current && !options.allowCurrent) || (await this.resourceRevisionReferencedBesidesCurrent(id, attachment?.projectId))) return undefined;
       if (current) (await this.db.prepare('UPDATE resource_attachments SET currentRevisionId=NULL, updatedAt=? WHERE id=? AND currentRevisionId=?')
         .run(Date.now(), revision.attachmentId, id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE id=?').run(id));
@@ -10925,8 +10925,11 @@ export class Store {
     });
   }
 
-  private async resourceRevisionReferencedBesidesCurrent(id: string): Promise<boolean> {
+  private async resourceRevisionReferencedBesidesCurrent(id: string, projectId: string | undefined): Promise<boolean> {
     if ((await this.db.prepare("SELECT 1 FROM resource_leases WHERE state<>'released' AND revisionId=?").get(id))) return true;
+    // A Snapshot link (Share this version) of the project pinned it, unexpired: its project's links (idx_file_links_project).
+    if (projectId && (await this.db.prepare(`SELECT 1 FROM file_links WHERE projectId=? AND kind='snapshot' AND endedAt IS NULL
+      AND (expiresAt IS NULL OR expiresAt > ?) AND pins LIKE ?`).get(projectId, Date.now(), `%"${id}"%`))) return true;
     if ((await this.db.prepare('SELECT 1 FROM world_checkpoints WHERE manifest LIKE ?').get(`%"revisionId":"${id}"%`))) return true;
     if ((await this.kvEntries('resource-checkpoint:')).some((entry) => entry.value.includes(`"revisionId":"${id}"`))) return true;
     if ((await this.kvEntries('resource-pull-request:')).some((entry) => entry.value.includes(`"${id}"`))) return true;

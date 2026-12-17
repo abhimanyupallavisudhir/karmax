@@ -89,7 +89,9 @@ export interface FileGrant {
 }
 
 /** What the permission engine needs of a grant: where, how, and until when. */
-export type GrantRoot = Pick<FileGrant, 'id' | 'path' | 'kind' | 'access' | 'data' | 'expiresAt'>;
+export type GrantRoot = Pick<FileGrant, 'id' | 'path' | 'kind' | 'access' | 'data' | 'expiresAt'> & {
+  /** Who shared it: it opens only while they read what it shares (src/platform/file-share-creators.ts). */
+  createdBy?: string };
 
 export interface FileLinkPins { repositories: Record<string, string>; data: Record<string, string | null> }
 
@@ -110,6 +112,12 @@ export interface FileLink {
   createdAt: number;
   endedAt?: number;
   endedWhy?: string;
+  /**
+   * A Latest link's place in the file activity log (src/platform/file-link-follow.ts): its file was at `followPath`
+   * as of `followAt`, and every logged change after that is still to be replayed. None: its path, as of its creation.
+   */
+  followPath?: string;
+  followAt?: number;
 }
 
 type Row = Record<string, unknown>;
@@ -132,7 +140,9 @@ function linkFromRow(row: Row): FileLink {
   const expiresAt = optionalNumber(row.expiresAt);
   return { id: String(row.id), projectId: String(row.projectId), path: String(row.path), kind: String(row.kind) as FileLinkKind,
     nodeKind: String(row.nodeKind), ...(row.pins ? { pins: JSON.parse(String(row.pins)) } : {}), data: Number(row.data) === 1,
-    ...(expiresAt !== undefined ? { expiresAt } : {}), ...(row.createdBy ? { createdBy: String(row.createdBy) } : {}), createdAt: Number(row.createdAt), ...ended(row) };
+    ...(expiresAt !== undefined ? { expiresAt } : {}), ...(row.createdBy ? { createdBy: String(row.createdBy) } : {}), createdAt: Number(row.createdAt), ...ended(row),
+    ...(row.followPath !== null && row.followPath !== undefined ? { followPath: String(row.followPath) } : {}),
+    ...(optionalNumber(row.followAt) !== undefined ? { followAt: optionalNumber(row.followAt)! } : {}) };
 }
 
 /** A grantee as stored: `user:<id>` as given, an email lower-cased. */
@@ -147,12 +157,12 @@ export function granteeKey(grantee: string): string {
  * index lookup (`idx_file_grants_grantee`); a person holds a handful per project.
  */
 export async function granteeProjectGrants(db: SqlDatabase, grantee: string, projectId: string, now: number): Promise<GrantRoot[]> {
-  const rows = await db.prepare('SELECT id, path, kind, access, data, expiresAt FROM file_grants WHERE grantee = ? AND projectId = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)')
+  const rows = await db.prepare('SELECT id, path, kind, access, data, expiresAt, createdBy FROM file_grants WHERE grantee = ? AND projectId = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)')
     .all(grantee, projectId, now) as Row[];
   return rows.map((row) => {
     const expiresAt = optionalNumber(row.expiresAt);
     return { id: String(row.id), path: String(row.path), kind: row.kind === 'folder' ? 'folder' : 'file', access: row.access === 'write' ? 'write' : 'read',
-      data: Number(row.data) === 1, ...(expiresAt !== undefined ? { expiresAt } : {}) } as GrantRoot;
+      data: Number(row.data) === 1, ...(expiresAt !== undefined ? { expiresAt } : {}), createdBy: String(row.createdBy) } as GrantRoot;
   });
 }
 
@@ -347,6 +357,8 @@ export async function releaseFileShares(db: SqlDatabase, projectId: string, hold
         await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = 'replaced' WHERE projectId = ? AND pathHash = ? AND ${keyColumn} = ? AND endedAt IS NULL`)
           .run(at, projectId, hash, state.key);
         await db.prepare(`UPDATE ${table} SET path = ?, pathHash = ?, endedAt = NULL, endedWhy = NULL WHERE id = ?`).run(state.path, hash, state.id);
+        // Files knows where the file went: a link's replay of the log starts there, now (file-link-follow.ts).
+        if (table === 'file_links' && outcome !== 'failed') await db.prepare('UPDATE file_links SET followPath = ?, followAt = ? WHERE id = ?').run(state.path, at, state.id);
       }
     }
   });
@@ -372,6 +384,8 @@ export async function restoreFileShares(db: SqlDatabase, projectId: string, tras
           .get(projectId, hash, String(row[keyColumn])) as Row | undefined;
         if (taken) { await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = 'replaced' WHERE id = ?`).run(at, String(row.id)); continue; }
         await db.prepare(`UPDATE ${table} SET path = ?, pathHash = ?, endedAt = NULL, endedWhy = NULL WHERE id = ?`).run(path, hash, String(row.id));
+        // The same file, back: a link's replay of the log starts after its delete and this restore.
+        if (table === 'file_links') await db.prepare('UPDATE file_links SET followPath = ?, followAt = ? WHERE id = ?').run(path, at, String(row.id));
         restored++;
       }
     }
@@ -464,7 +478,7 @@ const EXPORTED = 'migration:file-links:exported';
 /** Columns added since the tables were first made (an earlier build of them). */
 const ADDED_COLUMNS: Record<(typeof FILE_SHARE_TABLE_NAMES)[number], string[]> = {
   file_grants: ['endedAt INTEGER', 'endedWhy TEXT', 'claimHash TEXT'],
-  file_links: ['endedAt INTEGER', 'endedWhy TEXT'],
+  file_links: ['endedAt INTEGER', 'endedWhy TEXT', 'followPath TEXT', 'followAt INTEGER'],
 };
 
 /**
@@ -480,7 +494,11 @@ export async function migrateFileShares(db: SqlDatabase, kv: Kv): Promise<void> 
   await db.exec(FILE_SHARE_TABLES);
   for (const table of FILE_SHARE_TABLE_NAMES) {
     const columns = new Set((await db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((column) => column.name.toLowerCase()));
-    for (const column of ADDED_COLUMNS[table]) if (!columns.has(column.split(' ')[0]!.toLowerCase())) await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+    for (const column of ADDED_COLUMNS[table]) if (!columns.has(column.split(' ')[0]!.toLowerCase())) {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+      // Links there before links followed their file: each starts from where it is now (Files kept its path), as of now.
+      if (column.startsWith('followAt')) await db.prepare("UPDATE file_links SET followPath = path, followAt = ? WHERE followAt IS NULL AND kind = 'latest'").run(Date.now());
+    }
   }
   await db.exec(FILE_SHARE_INDEXES);
   if (await kv.kvGet(MIGRATED)) return;
@@ -563,6 +581,13 @@ export async function legacyFileLinks(kv: Pick<Kv, 'kvEntries' | 'kvGet'>): Prom
 
 /** The one-time conversion of the owner's links (src/platform/file-links-latest.ts): set once it has run to the end. */
 export const LINKS_TO_LATEST_MARKER = 'migration:file-links-owner-latest';
+/**
+ * The ids of the live snapshot links at its first run, recorded once (a JSON
+ * array): every later run converts only those. Never removed, also not by the
+ * undo, so going up again after a rollback converts the same links and never
+ * one made since. Outside the marker's prefix on purpose.
+ */
+export const LINKS_TO_LATEST_FIRST_RUN = 'migration:file-links-owner-set';
 /** Its undo records, one per link it changed: `<prefix><link id>` → the row as it was (`LinkBeforeLatest`). */
 const LINKS_TO_LATEST_UNDO = 'migration:file-links-owner-latest:undo:';
 
@@ -583,9 +608,10 @@ export async function convertLinkToLatest(db: SqlDatabase, kv: Kv, id: string): 
   const before: LinkBeforeLatest = { id, projectId: link.projectId, path: link.path, kind: link.kind, ...(link.pins ? { pins: link.pins } : {}) };
   await kv.kvSet(`${LINKS_TO_LATEST_UNDO}${id}`, JSON.stringify(before));
   // A Latest link made at that path in between wins: this one stays the snapshot it was.
-  const changed = await db.prepare(`UPDATE file_links SET kind = 'latest', pins = NULL WHERE id = ? AND kind = 'snapshot' AND endedAt IS NULL
+  // Its cursor starts now: the version it pinned was what it showed until now, so what the log says before must not end it.
+  const changed = await db.prepare(`UPDATE file_links SET kind = 'latest', pins = NULL, followPath = path, followAt = ? WHERE id = ? AND kind = 'snapshot' AND endedAt IS NULL
     AND NOT EXISTS (SELECT 1 FROM file_links other WHERE other.projectId = file_links.projectId AND other.pathHash = file_links.pathHash
-      AND other.kind = 'latest' AND other.endedAt IS NULL)`).run(id);
+      AND other.kind = 'latest' AND other.endedAt IS NULL)`).run(Date.now(), id);
   return Number(changed.changes) > 0 ? 'converted' : 'latest-there';
 }
 
@@ -607,7 +633,7 @@ export async function revertLinksToLatest(db: SqlDatabase, kv: Kv): Promise<numb
       // Gone, or untouched (a crash after its record was saved): as it is.
       if (row?.kind !== 'latest') return;
       const taken = await fileLinkAt(db, before.projectId, before.path, 'snapshot');
-      await db.prepare('UPDATE file_links SET kind = ?, pins = ?, path = ?, pathHash = ?, endedAt = ?, endedWhy = ? WHERE id = ?')
+      await db.prepare('UPDATE file_links SET kind = ?, pins = ?, path = ?, pathHash = ?, endedAt = ?, endedWhy = ?, followPath = NULL, followAt = NULL WHERE id = ?')
         .run(before.kind, before.pins ? JSON.stringify(before.pins) : null, before.path, pathHash(before.path),
           taken ? Date.now() : null, taken ? 'replaced' : null, before.id);
       if (!taken) restored++;

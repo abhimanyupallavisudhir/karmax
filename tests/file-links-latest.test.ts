@@ -197,4 +197,30 @@ describe.each(backends)('the owner\'s links become Latest ($name)', ({ postgres 
     expect(await f.convert()).toEqual({ converted: 2, convertedViaAgents: 0, missing: 0, latestThere: 1, unresolved: 0, unreadable: 0, others: 1 });
     expect(await fileLinkById(f.store.db, guide.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
   }, 180_000);
+
+  it('converts only the links there at its first run: a version the owner shares after it stays a snapshot, on every later boot and after a rollback', async () => {
+    const f = await fixture();
+    const docs = await f.legacy('site/docs', LATEST_LINKS_OWNER);
+    await migrateFileShares(f.store.db, f.store);
+    // GitHub does not answer for docs at the first run: the marker waits for the next boot.
+    let failing = true;
+    const real = filesPathCheck(f.store, f.files);
+    const flaky = async (link: Parameters<typeof real>[0]) => link.path === 'site/docs' && failing ? 'unknown' as const : real(link);
+    expect(await f.convert(flaky)).toEqual(expect.objectContaining({ converted: 0, unreadable: 1 }));
+    // Then the owner deliberately shares this version of a file (Share this version).
+    const pinned = (await f.files.snapshot(f.project.id, 'site/src/app.ts', { data: true })).pins;
+    const version = (await createFileLink(f.store.db, { projectId: f.project.id, path: 'site/src/app.ts', kind: 'snapshot', nodeKind: 'file', pins: pinned,
+      data: true, createdAt: Date.now() + 1, createdBy: LATEST_LINKS_OWNER })).link;
+    // A later boot finishes what was left (docs), and leaves the new snapshot as it is.
+    failing = false;
+    expect(await f.convert(flaky)).toEqual(expect.objectContaining({ converted: 1, unreadable: 0 }));
+    expect(await fileLinkById(f.store.db, docs.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
+    expect(await fileLinkById(f.store.db, version.id)).toEqual(expect.objectContaining({ kind: 'snapshot', pins: pinned }));
+    // A rollback and the way up again: the links of the first run convert again, the later one never.
+    await revertFileShares(f.store.db, f.store);
+    await migrateFileShares(f.store.db, f.store);
+    expect(await f.convert()).toEqual(expect.objectContaining({ converted: 1 }));
+    expect(await fileLinkById(f.store.db, docs.id)).toEqual(expect.objectContaining({ kind: 'latest' }));
+    expect(await fileLinkById(f.store.db, version.id)).toEqual(expect.objectContaining({ kind: 'snapshot', pins: pinned }));
+  }, 180_000);
 });

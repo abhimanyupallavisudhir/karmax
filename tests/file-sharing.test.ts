@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
 import { ProjectFileChanges, StorageQuotaError } from '../src/world/project-file-changes.js';
+import { projectScope } from '../src/platform/authorization.js';
 
 /**
  * Sharing files with people and by link through the API (wiki
@@ -44,10 +45,12 @@ async function postgresStore(): Promise<string> {
   return url.toString();
 }
 
-async function fixture() {
+async function fixture(options: { authorization?: boolean; repositories?: string[] } = {}) {
   const sent: Array<{ to: string; subject: string; text: string }> = [];
   const email = { configured: async () => true, send: async (message: { to: string; subject: string; text: string }) => { sent.push(message); } };
-  const f = await projectFilesFixture(cleanups, { gateway: { email }, ...(backend.postgres ? { store: await postgresStore() } : {}) });
+  const f = await projectFilesFixture(cleanups, { gateway: { email }, ...(options.authorization ? { authorization: true } : {}),
+    ...(options.repositories ? { repositories: options.repositories } : {}),
+    ...(backend.postgres ? { store: await postgresStore() } : {}) });
   const organizationId = f.project.organizationId!;
   f.store.connectUserNames(() => PEOPLE);
   await f.store.setOrganizationMembership(organizationId, 'alice', 'owner');
@@ -561,6 +564,118 @@ describe('what a share may not do (review 1)', () => {
     expect((await f.shared(latest)).status).toBe(404);
     const ended = await f.store.db.prepare("SELECT COUNT(*) AS n FROM file_grants WHERE projectId = ? AND endedWhy LIKE 'deleted:%'").get(f.project.id) as { n: number };
     expect(Number(ended.n)).toBe(1);
+  }, 180_000);
+});
+
+describe('Can edit reaches only the place it is made in (review 5)', () => {
+  beforeEach(() => { backend = chosen; });
+  it('gives nothing to change through a root Can edit share in a project with one repository (no top-level data)', async () => {
+    const f = await fixture();
+    const sharer = await f.tokenFor(['repository:read', 'project:read', 'project:settings:read', 'project:settings:write', 'project:files:share']);
+    expect((await f.share('', ['user:bob'], 'write', {}, sharer)).status).toBe(200);
+    for (const refused of [
+      [{ op: 'write', path: 'site/new.md', text: 'x', expect: null }],
+      [{ op: 'delete', path: 'site/README.md' }],
+      [{ op: 'move', from: 'site/README.md', to: 'site/README2.md' }],
+      [{ op: 'write', path: 'site/data/raw/new.txt', text: 'x', expect: null }],
+      [{ op: 'write', path: 'top.txt', text: 'x', expect: null }],
+    ]) expect([refused, [403, 404]]).toEqual([refused, expect.arrayContaining([(await f.change(f.bob, refused)).status])]);
+    expect((await f.files(f.maintainer, 'site/new.md')).status).toBe(404);
+    expect((await f.files(f.bob, '')).body.writable).toBe(false);
+  }, 180_000);
+
+  it('lets a sharer without merge-into share the root Can edit, which then changes its top-level data and never a repository', async () => {
+    const f = await fixture({ repositories: ['notes'] });
+    // The project's top level holds data of its own (made by its first file there): the place a root share is made in.
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'top.txt', text: 'top\n', expect: null }])).status).toBe(200);
+    // May change data and share, may not change any repository.
+    const sharer = await f.tokenFor(['repository:read', 'project:read', 'project:settings:read', 'project:settings:write', 'project:files:share']);
+    expect((await f.share('site', ['user:bob'], 'write', {}, sharer))).toEqual(expect.objectContaining({ status: 403 }));
+    expect((await f.share('', ['user:bob'], 'write', {}, sharer)).status).toBe(200);
+    // Nothing of a repository changes through it: as nothing outside its place (404) or the shared item's (403), never 200.
+    for (const refused of [
+      [{ op: 'write', path: 'site/new.md', text: 'x', expect: null }],
+      [{ op: 'write', path: 'site/README.md', text: 'x', expect: null }],
+      [{ op: 'mkdir', path: 'site/folder' }],
+      [{ op: 'delete', path: 'site/README.md' }],
+      [{ op: 'move', from: 'site/README.md', to: 'site/README2.md' }],
+      [{ op: 'move', from: 'site/docs', to: 'site/docs2' }],
+      [{ op: 'write', path: 'site-wiki/x.md', text: 'x', expect: null }],
+      [{ op: 'write', path: 'notes/x.md', text: 'x', expect: null }],
+      [{ op: 'move', from: 'top.txt', to: 'site/top.txt' }],
+      [{ op: 'write', path: 'data/raw/x.txt', text: 'x', expect: null }],
+    ]) expect([refused, [403, 404]]).toEqual([refused, expect.arrayContaining([(await f.change(f.bob, refused)).status])]);
+    expect((await f.raw(f.maintainer, 'site/README.md')).text).toContain('# Site');
+    for (const gone of ['site/new.md', 'site/folder', 'site/README2.md', 'site/docs2', 'site-wiki/x.md', 'notes/x.md', 'site/top.txt', 'data/raw/x.txt'])
+      expect([gone, (await f.files(f.maintainer, gone)).status]).toEqual([gone, 404]);
+    expect((await f.files(f.bob, 'site')).body.writable).toBe(false);
+    // Its top-level data changes, as the sharer could change it.
+    expect((await f.change(f.bob, [{ op: 'write', path: 'shared.txt', text: 'by bob\n', expect: null }])).status).toBe(200);
+    expect((await f.raw(f.maintainer, 'shared.txt')).text).toBe('by bob\n');
+    expect((await f.files(f.bob, '')).body.writable).toBe(true);
+    // And one who may change the repository but not data may not share the root Can edit.
+    const developer = await f.tokenFor(['repository:read', 'project:read', 'project:settings:read', 'merge-into:main', 'project:files:share']);
+    expect((await f.share('', ['user:bob'], 'write', {}, developer)).status).toBe(403);
+    expect((await f.share('site', ['user:bob'], 'write', {}, developer)).status).toBe(200);
+  }, 180_000);
+});
+
+describe('a share lasts only while its sharer can read what it shares (review 4a)', () => {
+  beforeEach(() => { backend = chosen; });
+  it('answers Latest and Snapshot links and named shares as nothing once their creator cannot read the target; data only while they read data', async () => {
+    const f = await fixture({ authorization: true });
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    // Dana maintains the project (a grant on it) and shares from it with her own token.
+    await f.store.setOrganizationMembership(f.organizationId, 'dana', 'member');
+    const grantDana = (capabilities?: string[]) => f.authorization!.grant('system:test', { principalId: 'user:dana', scopeKey: projectScope(f.project.id),
+      profileId: 'maintainer', ...(capabilities ? { capabilities } : {}) });
+    await grantDana();
+    const danaSharer = (await f.tokens.mintPrincipal('user:dana', capsOf('maintainer') as string[], f.project.id, undefined, f.organizationId)).token;
+    const latest = linkId((await f.link('site/docs', 'latest', {}, danaSharer)).body.links.find((link: any) => link.kind === 'latest').url);
+    const snapshot = linkId((await f.link('site/README.md', 'snapshot', {}, danaSharer)).body.links.find((link: any) => link.kind === 'snapshot').url);
+    const data = linkId((await f.link('site/data/raw', 'latest', {}, danaSharer)).body.links.find((link: any) => link.kind === 'latest').url);
+    const site = linkId((await f.link('site', 'latest', {}, danaSharer)).body.links.find((link: any) => link.kind === 'latest').url);
+    expect((await f.share('site/docs', ['user:bob'], 'read', {}, danaSharer)).status).toBe(200);
+    expect((await f.share('site/data/raw', ['user:bob'], 'read', {}, danaSharer)).status).toBe(200);
+    const sharedWithBob = async () => ((await f.call('GET', '/api/files/shared-with-me', f.bob)).body.shared ?? []).map((item: any) => item.path).sort();
+    // While she can read them: all open.
+    expect((await f.shared(latest, '/raw?path=guide.md')).text).toBe('## Guide\n');
+    expect((await f.shared(snapshot, '/raw')).text).toContain('# Site');
+    expect((await f.shared(data, '/raw?path=pages/a.txt')).text).toBe('alpha\n');
+    expect((await f.shared(site, '/raw?path=data/raw/pages/a.txt')).text).toBe('alpha\n');
+    expect((await f.raw(f.bob, 'site/docs/guide.md')).status).toBe(200);
+    expect((await f.raw(f.bob, 'site/data/raw/pages/a.txt')).status).toBe(200);
+    expect(await sharedWithBob()).toEqual(['site/data/raw', 'site/docs']);
+
+    // She may read Git but no longer data: what she shared of data is as nothing, the rest opens.
+    await f.authorization!.revoke('system:test', 'user:dana', projectScope(f.project.id));
+    await grantDana(['repository:read', 'project:read']);
+    const unknown = await f.shared('x'.repeat(43));
+    expect((await f.shared(latest, '/raw?path=guide.md')).status).toBe(200);
+    expect((await f.shared(data, '/raw?path=pages/a.txt'))).toEqual(expect.objectContaining({ status: 404, body: unknown.body }));
+    expect((await f.shared(data))).toEqual(expect.objectContaining({ status: 404, body: unknown.body }));
+    expect((await f.shared(site, '/raw?path=data/raw/pages/a.txt')).status).toBe(404);
+    expect((await f.shared(site, '/raw?path=README.md')).status).toBe(200);
+    expect((await f.raw(f.bob, 'site/docs/guide.md')).status).toBe(200);
+    expect((await f.raw(f.bob, 'site/data/raw/pages/a.txt')).status).toBe(404);
+    expect(await sharedWithBob()).toEqual(['site/docs']);
+
+    // She can read nothing of the project now: every link answers as one that does not exist, and Bob holds nothing.
+    await f.authorization!.revoke('system:test', 'user:dana', projectScope(f.project.id));
+    for (const [id, query] of [[latest, ''], [latest, '/raw?path=guide.md'], [snapshot, '/raw'], [site, '']] as const)
+      expect([id === latest ? 'latest' : id === snapshot ? 'snapshot' : 'site', query, await f.shared(id, query)])
+        .toEqual([id === latest ? 'latest' : id === snapshot ? 'snapshot' : 'site', query, expect.objectContaining({ status: 404, body: unknown.body })]);
+    const page = await f.call('GET', `/share/files/${latest}`, undefined);
+    expect(page.status).toBe(404);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
+    expect((await f.raw(f.bob, 'site/docs/guide.md')).status).toBe(403);
+    expect(await sharedWithBob()).toEqual([]);
+
+    // Her access back: they open again (nothing was ended).
+    await grantDana();
+    expect((await f.shared(latest, '/raw?path=guide.md')).status).toBe(200);
+    expect((await f.shared(snapshot, '/raw')).status).toBe(200);
+    expect((await f.raw(f.bob, 'site/docs/guide.md')).status).toBe(200);
   }, 180_000);
 });
 
