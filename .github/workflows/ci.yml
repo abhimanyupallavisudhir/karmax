@@ -192,7 +192,10 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends libexpat1-dev fuse3
           tar -xzf "$RUNNER_TEMP/litmus.tar.gz" -C "$RUNNER_TEMP"
-          (cd "$RUNNER_TEMP/litmus-0.13" && ./configure --quiet && make -s)
+          # litmus 0.13 probes with undeclared calls (`socket();`), an error since GCC 14: build it as GNU C17
+          # with those errors back to warnings, as its era's compilers did.
+          (cd "$RUNNER_TEMP/litmus-0.13" && CFLAGS="-O2 -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types" \
+            ./configure --quiet || { tail -n 40 config.log; exit 1; }; make -s)
           unzip -q -o "$RUNNER_TEMP/rclone.zip" -d "$RUNNER_TEMP"
           KARMAX_LITMUS="$RUNNER_TEMP/litmus-0.13/litmus" KARMAX_RCLONE="$RUNNER_TEMP/rclone-v1.69.1-linux-amd64/rclone" \
             WEBDAV_INTEROP_REPORT="$RUNNER_TEMP/webdav-interop.json" npx vitest run tests/webdav-interop.test.ts
