@@ -10371,16 +10371,22 @@ export class Store {
     });
   }
 
-  /** Record a branch the Do agent added to this world (SPEC §11.1, multi-PR).
-   *  The durable handle is what every later activity re-opens the world from —
-   *  merge, PR, the terminal — so a checkout that exists on disk but not here
-   *  would simply not be merged or reviewed. */
-  async updateWorldCheckouts(handle: WorldHandleRef, repos: NonNullable<WorldHandleRef['repos']>): Promise<WorldHandleRef> {
+  /** Change this world's checkouts (SPEC §11.1, multi-PR): a branch the agent
+   *  added, a repository enrolled or retired. The durable handle is what every
+   *  later activity re-opens the world from — merge, PR, the terminal — so a
+   *  checkout that exists on disk but not here would simply not be merged or
+   *  reviewed. `change` gets the list as stored, under the world's lock: several
+   *  processes change one world (the gateway, workflow activities), and a list
+   *  someone read earlier, or through a narrowed view, would drop what another
+   *  added meanwhile (tavya-error 33504715b69cf63f: admin_docs, then admin_docs-2). */
+  async updateWorldCheckouts(handle: WorldHandleRef,
+    change: (repos: NonNullable<WorldHandleRef['repos']>) => NonNullable<WorldHandleRef['repos']>): Promise<WorldHandleRef> {
     return this.db.transaction(async () => {
     (await this.db.lock(`world:${handle.id}`));
 
     const current = (await this.currentWorld(handle.id));
     if (!current || (current.generation ?? 1) !== (handle.generation ?? 1)) throw new Error('cannot update a stale world generation');
+    const repos = change([...(current.repos ?? [])]);
     // A world that began without checkouts keeps its root as the working
     // directory: the agent's session, files and resources all live there.
     const next = { ...current, repos, ...(!current.repos?.length && repos.length ? { workdir: current.workdir ?? current.root } : {}) };

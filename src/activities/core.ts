@@ -121,7 +121,7 @@ import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../w
 import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
 import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
-import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
+import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
   isBranchContentRejection, isGithubWriteRefusal, isNonFastForwardPush, type GitBrokerAuth } from '../world/git-broker.js';
@@ -2032,7 +2032,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
    * Commits on it that were never published are named to the agent, since only
    * attaching the repository again would publish them. */
   async function retireDetachedCheckouts(world: World, taskId: string): Promise<string[]> {
-    const retired = await detachedCheckouts(world.handle, taskId);
+    // The stored list, not this opener's copy of it: another may have changed it since.
+    const durable = (await store.currentWorld(taskId)) as WorldHandle | undefined;
+    const retired = await detachedCheckouts(durable ?? world.handle, taskId);
     if (!retired.length) return [];
     const names = new Set(retired.map((repo) => repo.name));
     const commits = new Map<string, number>();
@@ -2040,9 +2042,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const ahead = await commitsAheadOfPrBase(world, repo, worldRepoTarget(repo, world.handle.target ?? repo.base)).catch(() => undefined);
       commits.set(repo.name, ahead?.code === 0 ? Number(ahead.stdout.trim()) || 0 : 0);
     }
-    const kept = worldRepos(world.handle).filter((repo) => !names.has(repo.name));
-    const durable = (await store.currentWorld(taskId));
-    world.handle = durable ? (await store.updateWorldCheckouts(durable, kept)) as WorldHandle : { ...world.handle, repos: kept };
+    world.handle = durable ? (await store.updateWorldCheckouts(durable, (repos) => repos.filter((repo) => !names.has(repo.name)))) as WorldHandle
+      : { ...world.handle, repos: worldRepos(world.handle).filter((repo) => !names.has(repo.name)) };
     for (const repo of retired) {
       (await record(taskId, 'world.repository-retired', {
         repo: repo.name, source: worldRepoSource(repo), commits: commits.get(repo.name) ?? 0 }));
@@ -2062,14 +2063,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const task = (await store.getTask(taskId));
     if (!task) throw new Error(`no task ${taskId}`);
     const linked = (await store.listProjectRepositories(task.projectId));
-    const added = await enrollWorldRepositories(world, linked, (await brokerAuthFor(world.handle, taskId)), async (enrolled) => {
-      const current = ((await store.currentWorld(taskId)) ?? world.handle) as WorldHandle;
-      const durable = (await store.updateWorldCheckouts(current, world.handle.repos!));
-      world.handle = durable as WorldHandle;
-      (await record(taskId, 'world.repository-enrolled', {
-        repo: enrolled.name, source: worldRepoSource(enrolled), branch: enrolled.branch,
-      }));
-    });
+    const added = await enrollWorldRepositories(world, linked, (await brokerAuthFor(world.handle, taskId)), { store,
+      onEnrolled: async (enrolled) => {
+        (await record(taskId, 'world.repository-enrolled', {
+          repo: enrolled.name, source: worldRepoSource(enrolled), branch: enrolled.branch,
+        }));
+      } });
     return added.map((repo) => repo.name);
   }
 
@@ -2308,7 +2307,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (world && isPullRequestView(handle)) return await restorePullRequest(pullRequestView(world, handle), world);
         // The task's own proposal, without checkouts that are pull requests of their own.
         const only = proposalCheckouts(handle);
-        if (world && only) return pullRequestView(world, { ...world.handle, repos: worldRepos(world.handle).filter((repo) => only.includes(repo.name)) });
+        if (world && only) return proposalView(world, only);
         if (world) return world;
         // A park already in flight may have released the lease while we waited
         // for its transition. Re-enter admission before opening the provider.
@@ -5916,7 +5915,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // never be live on disk yet invisible to the stages that must land it.
       if (result.worldHandle?.repos?.length) {
         try {
-          (await store.updateWorldCheckouts(args.worldHandle, result.worldHandle.repos));
+          // Only the checkouts this turn added: the rest of the list may have
+          // changed since the turn opened its world (a repository enrolled or
+          // retired by another process), and the stored list is the true one.
+          const had = new Set(worldRepos(args.worldHandle).map((repo) => repo.name));
+          const added = result.worldHandle.repos.filter((repo) => !had.has(repo.name));
+          (await store.updateWorldCheckouts(args.worldHandle, (repos) =>
+            [...repos, ...added.filter((repo) => !repos.some((kept) => kept.name === repo.name))]));
           (await record(args.taskId, 'world.checkout_added', {
             checkouts: result.worldHandle.repos.map((repo) => ({ name: repo.name, branch: repo.branch, base: repo.base })),
           }));
