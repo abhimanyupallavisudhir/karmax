@@ -140,7 +140,6 @@
       row.classList.add(ok ? 'done' : 'failed');
       row.querySelector('.shared-drop-state').textContent = text;
     };
-    const uploaded = (file, name) => name && name !== file.name ? `Uploaded as ${name}` : 'Uploaded';
     const until = (ms) => new Date(Date.now() + ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const STATES = { '': '', paused: 'Paused', retrying: 'Reconnecting…', offline: 'Offline · goes on when you’re back online' };
     const send = (file, row) => file.size >= R.MIN ? sendResumable(file, row) : sendOnce(file, row);
@@ -155,7 +154,7 @@
         xhr.onload = () => {
           let answer = {};
           try { answer = JSON.parse(xhr.responseText); } catch {}
-          if (xhr.status >= 200 && xhr.status < 300) finish(row, true, uploaded(file, answer.name));
+          if (xhr.status >= 200 && xhr.status < 300) finish(row, true, 'Uploaded');
           else finish(row, false, answer.error || 'Couldn’t upload this file.');
           resolve();
         };
@@ -178,7 +177,7 @@
         finish(row, false, 'Cancelled');
       };
       try {
-        const name = await R.send({ file, location, signal: controller.signal,
+        await R.send({ file, location, signal: controller.signal,
           onProgress: (at) => { bar.value = file.size ? at / file.size : 1; if (!special) state.textContent = `${Math.floor(bar.value * 100)}%`; },
           onState: (now, wait) => {
             row.classList.toggle('waiting', now === 'waiting');
@@ -195,10 +194,10 @@
             records.remember({ key, location, name: file.name, size: file.size, lastModified: file.lastModified, at: Date.now() });
             return { location, answer: made };
           },
-          // Done once the server saved it, under the name it got.
-          finished: (answer) => { const saved = answer.header('upload-saved-as'); return saved == null ? undefined : decodeURIComponent(saved); } });
+          // Done once the server saved it (it never says under what name: that would tell what else is there).
+          finished: (answer) => answer.header('upload-received') === '1' || undefined });
         records.forget(key);
-        finish(row, true, uploaded(file, name));
+        finish(row, true, 'Uploaded');
       } catch (error) {
         if (error.cancelled) return;
         if (error.once) return sendOnce(file, row);
@@ -227,8 +226,7 @@
         const head = await R.request('HEAD', record.location).catch(() => ({ status: 0, header: () => null }));
         if (head.status === 404 || head.status === 410) { records.forget(record.key); continue; }
         const row = rowFor(record.name, record.size);
-        const saved = head.status === 200 ? head.header('upload-saved-as') : null;
-        if (saved != null) { records.forget(record.key); finish(row, true, uploaded(record, decodeURIComponent(saved))); continue; }
+        if (head.status === 200 && head.header('upload-received') === '1') { records.forget(record.key); finish(row, true, 'Uploaded'); continue; }
         const bar = row.querySelector('progress');
         if (head.status === 200) bar.value = record.size ? Number(head.header('upload-offset')) / record.size : 0;
         row.classList.add('waiting');

@@ -117,10 +117,21 @@ export async function countOpenFileUploads(db: SqlDatabase, principal: string, n
   return Number(row?.n ?? 0);
 }
 
-/** Bytes an organization's open uploads declared and have not sent yet: spoken for in its quota. */
-export async function outstandingUploadBytes(db: SqlDatabase, organizationId: string, now: number): Promise<number> {
-  const row = await db.prepare('SELECT SUM(size - received) AS n FROM resumable_uploads WHERE organizationId = ? AND expiresAt > ?')
-    .get(organizationId, now) as Row | undefined;
+/** Who an upload-only link's uploads are made as (`link:<hash>`, src/gateway/link-uploads.ts `linkActor`): a guest, never a member. */
+export const LINK_PRINCIPAL_PREFIX = 'link:';
+export const linkPrincipal = (principal: string) => principal.startsWith(LINK_PRINCIPAL_PREFIX);
+
+/**
+ * Bytes an organization's members' open uploads declared and have not sent yet: spoken for in its quota.
+ * A guest's (an upload link's) declaration speaks for nothing — only what arrives counts — so nothing a guest
+ * declares can refuse a member's write. With `guestsBusy` (a guest's part about to arrive; not that upload's own),
+ * also what other guests' uploads receiving a part now may still add: parts sent at once never overrun members' room.
+ */
+export async function outstandingUploadBytes(db: SqlDatabase, organizationId: string, now: number, guestsBusy?: { except: string }): Promise<number> {
+  const members = `SELECT SUM(size - received) AS n FROM resumable_uploads WHERE organizationId = ? AND expiresAt > ?`;
+  const row = (guestsBusy
+    ? await db.prepare(`${members} AND (principal NOT LIKE '${LINK_PRINCIPAL_PREFIX}%' OR (busyUntil > ? AND id <> ?))`).get(organizationId, now, now, guestsBusy.except)
+    : await db.prepare(`${members} AND principal NOT LIKE '${LINK_PRINCIPAL_PREFIX}%'`).get(organizationId, now)) as Row | undefined;
   return Number(row?.n ?? 0);
 }
 

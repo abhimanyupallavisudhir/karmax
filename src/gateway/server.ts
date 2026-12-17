@@ -7462,13 +7462,15 @@ export class Gateway {
           .filter((item: any) => typeof item?.path === 'string').map((item: any) => ({ path: String(item.path), size: Number(item.size) || 0 }));
         if (shared && items.some((item: { path: string }) => { try { return !shareWrites(shared, splitPath(item.path), true); } catch { return true; } }))
           return this.json(res, 404, { error: OUTSIDE_SHARE });
+        // Never offers what files/changes would refuse: secrets on the one predicate its `maySecret` uses.
+        const secrets = view.kind !== 'task' && await this.mayKeepSecrets(session, projectId, !!shared);
         if (shared) {
-          try { return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items), canKeep: false }); }
+          try { return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items, { secrets }), canKeep: false, canKeepSecrets: secrets }); }
           catch (error) { return this.json(res, error instanceof FileNotFoundError ? 404 : 403, { error: OUTSIDE_SHARE }); }
         }
         try {
-          return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items),
-            canKeep: view.kind !== 'task' && (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+          return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items, { secrets }),
+            canKeep: view.kind !== 'task' && (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok, canKeepSecrets: secrets });
         } catch (error) {
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502,
             { error: error instanceof Error ? error.message : String(error) });
@@ -7518,9 +7520,11 @@ export class Gateway {
             const record = await this.deps.tokens.verify(session.apiToken);
             return !!record && allows(shareReach(record), capability) && !(await this.deps.tokens.scopeRefusal(record, capability, { projectId }));
           };
-          const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
+          // Secrets on the one predicate files/plan offers them by (mayKeepSecrets).
+          const maySecret = () => this.mayKeepSecrets(session, projectId, !!shared);
+          const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write'), maySecret } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
+            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok, maySecret };
           // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
           const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
@@ -15963,6 +15967,19 @@ export class Gateway {
     clearTimeout(upload.timer);
     this.fileUploads.delete(id);
     fs.rmSync(upload.file, { force: true });
+  }
+
+  /**
+   * Whether a caller may keep uploads as the project's secrets — what
+   * files/changes' `keep: secret` takes (ApplyOptions.maySecret) and what
+   * files/plan offers, one predicate so the two never drift: never through
+   * shares, never with a Files-only token (src/platform/files-only.ts: it
+   * changes files, not secrets), else whoever may change the project's
+   * settings (project:settings:write).
+   */
+  private async mayKeepSecrets(session: Session, projectId: string, shared: boolean): Promise<boolean> {
+    if (shared || session.appGrant?.ceiling?.files) return false;
+    return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
   }
 
   /** One change of a batch as the request gave it: `write` takes an `upload`

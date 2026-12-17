@@ -94,8 +94,9 @@ it('drops a big file through an upload link: interrupted, reloaded, resumed, don
   await page.locator('.shared-drop-zone input[type="file"]').setInputFiles(source);
   const done = page.locator('.shared-drop-file.done', { hasText: 'a.txt' });
   await done.waitFor({ timeout: 60_000 });
-  // a.txt is taken in that folder (the guest can't see it): never replaced.
-  expect(await done.locator('.shared-drop-state').innerText()).toBe('Uploaded as a (1).txt');
+  // a.txt is taken in that folder (the guest can't see it): never replaced, and the page never says what it was saved as.
+  expect(await done.locator('.shared-drop-state').innerText()).toBe('Uploaded');
+  expect(await page.locator('body').innerText()).not.toContain('(1)');
   await shoot('share-drop-done');
   expect(posts.length).toBe(before); // the same upload, not a new one
   expect(resumed[0]).toBeGreaterThanOrEqual(parts[2]!);
