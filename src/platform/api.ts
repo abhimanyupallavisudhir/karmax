@@ -1600,6 +1600,11 @@ export class KarmaxApi {
     });
     const sourceMissing = attachments.filter((attachment) => !worldRepos(sourceHandle)
       .some((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl)));
+    // Its branch is read with its own project's access to its repositories: the
+    // importing task's project may not attach them (a CEO's project, none at all).
+    // A repository this world has no checkout of goes into a copy
+    // (git-broker.ts IMPORTS_DIR), whose base history comes the same way.
+    const sourceAccess = await this.gitBrokerAuth(source.projectId);
     const access = await this.openCollaborationWorld(task.id, handle);
     try {
       await this.enrollProjectRepositories(task, access.world);
@@ -1608,10 +1613,10 @@ export class KarmaxApi {
         const live = await this.openCollaborationWorld(source.id, sourceHandle, { wake: false }).catch(() => undefined);
         if (live) {
           try {
-            const refs = await brokerImportLiveTaskBranch(access.world, live.world, source.id);
+            const refs = await brokerImportLiveTaskBranch(access.world, live.world, source.id, { copyMissing: sourceAccess });
             const uncommitted = await uncommittedFiles(live.world);
             return { sourceTaskId: source.id, refs, from: 'live', ...(uncommitted ? { uncommitted } : {}),
-              message: `Imported task ${name}'s branch from its running world (its commits as of now).`
+              message: `Imported task ${name}'s branch from its running world (its commits as of now).${copiesSaid(refs)}`
                 + (uncommitted ? ` It also has ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
           } finally { await live.release(); }
         }
@@ -1623,13 +1628,13 @@ export class KarmaxApi {
         return payload?.branch === sourceHandle.branch && requiredSourceRepos.every((repo) => payload.repos?.includes(repo));
       }).at(-1);
       if (publication) {
-        const refs = await brokerImportTaskBranch(access.world, sourceHandle, source.id, (await this.gitBrokerAuth(task.projectId)));
+        const refs = await brokerImportTaskBranch(access.world, sourceHandle, source.id, sourceAccess, { copyMissing: sourceAccess });
         const saved = (publication.payload as { reason?: string } | undefined)?.reason === 'checkpoint';
         const checkpoint = saved ? await this.deps.store.latestWorldCheckpoint(sourceHandle.id) : undefined;
         const uncommitted = checkpoint?.filesystemDelta?.files ?? 0;
         const when = new Date(publication.ts).toISOString().slice(0, 16).replace('T', ' ');
         return { sourceTaskId: source.id, refs, from: saved ? 'saved' : 'published', at: publication.ts, ...(uncommitted ? { uncommitted } : {}),
-          message: `Imported task ${name}'s branch as ${saved ? 'saved' : 'its agent published it'} at ${when} UTC.`
+          message: `Imported task ${name}'s branch as ${saved ? 'saved' : 'its agent published it'} at ${when} UTC.${copiesSaid(refs)}`
             + (uncommitted ? ` Its last save also holds ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
       }
     } finally { await access.release(); }
@@ -15246,3 +15251,10 @@ function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): str
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }
 
+
+/** What an import's answer adds about the copies it made (git-broker.ts IMPORTS_DIR): where each is, and how its files arrive. */
+function copiesSaid(refs: Array<{ repo: string; ref: string; path?: string; contents?: 'on-demand' | 'full' }>): string {
+  return refs.filter((ref) => ref.path).map((ref) => ` This world has no checkout of ${ref.repo}, so it went into a copy at ${ref.path}: `
+    + `cd there and use ${ref.ref} with Git${ref.contents === 'on-demand'
+      ? ' (file contents arrive through tavya as Git reads them, with this task\'s own access).' : '.'}`).join('');
+}
