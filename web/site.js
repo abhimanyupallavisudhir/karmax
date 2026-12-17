@@ -292,6 +292,7 @@
       ['files', 'Files', 'The project’s repositories, Memory and data as one folder tree, as a task’s computer has them.'],
       ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
+      ['app-password', 'App password', 'Lets one app or computer open your Files as you, and nothing else: a drive in Finder or Windows, rclone. Revoke it in Profile.', 'files-only personal token, files: true, WebDAV'],
     ]],
     ['Plan and billing', [
       ['credits', 'tavya credits', 'What pays for tavya’s computers, the AI models agents use through it and what agents buy. Your plan gives some each month; packs add more.', 'compute credit, managed compute'],

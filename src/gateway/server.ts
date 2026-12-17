@@ -58,6 +58,7 @@ import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
 import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
@@ -141,9 +142,9 @@ import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } fr
 import { connectionProvider } from '../domain/file-imports.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, listingPageOf, pageListing, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
@@ -153,6 +154,9 @@ import { FILE_LINKS_OFF, createFileLinkFor, fileLinkView, publicFileLink, public
 import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
+import { filesOnlyRoute } from '../platform/files-only.js';
+import { WebDav } from './webdav.js';
+import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
 import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
@@ -778,6 +782,17 @@ function linkExpiry(value: unknown): number {
 /** Files routes someone holding only shares in a project may use (each decides per path). */
 const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
 
+/** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
+export const BODY_IDLE_MS = 2 * 60_000;
+/** Routes whose body may take as long as it keeps arriving: a WebDAV PUT of a large file over a home connection, Files' uploads (a resumable part). */
+const LONG_BODY_ROUTE = /^(?:\/dav(?:\/|$)|\/api\/projects\/[^/]+\/files\/uploads(?:\/|$))/;
+/** How long a request's whole body may take (Node's own default, 5 minutes), or undefined on {@link LONG_BODY_ROUTE}s. */
+export function bodyDeadlineMs(pathname: string): number | undefined {
+  return LONG_BODY_ROUTE.test(pathname) ? undefined : 5 * 60_000;
+}
+const requestHasBody = (req: http.IncomingMessage): boolean =>
+  req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
+
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
   if (explicit) return explicit === 'none' ? undefined : explicit;
@@ -1363,7 +1378,8 @@ export class Gateway {
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
-      bearerValid: async (token) => isAppBearer(token) ? !!(await this.appGrantAuth(token)) : !!(await deps.tokens.verify(token)),
+      bearerValid: async (token) => isAppBearer(token) ? await this.appGrantAuth(token).then((session) => !!session && !session.appGrant?.ceiling?.files)
+        : !!(await deps.tokens.verify(token)),
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
@@ -2239,8 +2255,21 @@ export class Gateway {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
+      // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
+      if (requestHasBody(req)) {
+        req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+        const deadline = bodyDeadlineMs((req.url ?? '/').split('?')[0]!);
+        const whole = deadline === undefined ? undefined : setTimeout(() => { if (!req.complete) req.destroy(); }, deadline);
+        whole?.unref();
+        req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
+        req.once('close', () => { if (whole) clearTimeout(whole); });
+      }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
     }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
+    // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
+    // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
+    server.requestTimeout = 0;
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2772,6 +2801,8 @@ export class Gateway {
     // Public organizations and projects (wiki features/public-projects): their own
     // routes, which never read a session; the rest of /api/ is unchanged for them.
     if (await this.publicReads().handle(req, res, url)) return;
+    // WebDAV over Files (wiki features/project-files § WebDAV): mounts in Finder, Explorer, rclone and Linux file managers.
+    if (p === DAV_PREFIX || p.startsWith(`${DAV_PREFIX}/`)) return this.webdav().handle(req, res, url);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -6077,7 +6108,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
+        const inOrganization = url.searchParams.get('organization');
+        const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -7326,7 +7359,12 @@ export class Gateway {
         catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
       }
       const fileUpload = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads\/([^/]+)$/);
-      if (fileUpload && (method === 'HEAD' || method === 'PATCH' || method === 'DELETE')) {
+      // tus 1.0's X-HTTP-Method-Override: a part sent as POST by an HTTP stack that can't send PATCH
+      // (the phone apps' camera backup on HttpURLConnection, wiki features/project-files § Camera backup).
+      if (fileUpload && method === 'POST' && String(req.headers['x-http-method-override'] ?? '').toUpperCase() !== 'PATCH')
+        return this.json(res, 405, { error: 'A part is sent as PATCH (or POST with X-HTTP-Method-Override: PATCH).' });
+      const uploadMethod = fileUpload && method === 'POST' ? 'PATCH' : method;
+      if (fileUpload && (uploadMethod === 'HEAD' || uploadMethod === 'PATCH' || uploadMethod === 'DELETE')) {
         const projectId = fileUpload[1]!, id = decodeURIComponent(fileUpload[2]!);
         const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
         // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
@@ -7337,8 +7375,8 @@ export class Gateway {
           return void res.end();
         }
         // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
-        const writes = method === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
-        return this.resumableUploadRequest(req, res, method, projectId, id, writes ? principal : '');
+        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        return this.resumableUploadRequest(req, res, uploadMethod, projectId, id, writes ? principal : '');
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
@@ -7412,7 +7450,8 @@ export class Gateway {
           const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
             mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
-          const via = origin ? 'offline' as const : 'files' as const;
+          // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
+          const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
           // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
@@ -7424,12 +7463,14 @@ export class Gateway {
           try {
             result = origin
               ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-              : await changer.apply(projectId, view, changes, author, applyOptions);
+              : await changer.apply(projectId, view, changes, author, { ...applyOptions, via });
           } catch (error) {
             if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
             throw error;
           }
+          // A batch may have made a place (the top level's data): the places Files' log and shares locate paths in are read anew.
+          this.filesActivity().forgetLayout(projectId);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
           // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
           try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
@@ -7512,8 +7553,10 @@ export class Gateway {
         }
         try {
           if (!projectFiles[2]) {
+            const page = listingPageOf(url.searchParams);
+            if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = await this.projectFiles().stat(projectId, relative, { data, view });
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
@@ -15089,7 +15132,7 @@ export class Gateway {
   }
 
   /** The project's data and secrets as the Files page changes them (FileKeeping). */
-  private fileKeeping(principal: () => string, via: 'files' | 'offline' = 'files'): FileKeeping | undefined {
+  private fileKeeping(principal: () => string, via: FileChangeVia = 'files'): FileKeeping | undefined {
     const resources = this.deps.resources, store = this.deps.store;
     if (!resources || !this.deps.broker) return undefined;
     return {
@@ -15099,12 +15142,17 @@ export class Gateway {
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
         const actor = activityActor(principal());
-        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+        const { revisionId, changes } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
           : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
             : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
         { ...(actor ? { actor } : {}), via });
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId, via: 'files' } });
+        // What each written file is now (its content identity), for the caller to keep as the version it holds.
+        const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
+        const versions: Record<string, string> = {};
+        for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
+        return { versions };
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -15562,8 +15610,10 @@ export class Gateway {
     const data = shareReadsData(roots, segments);
     try {
       if (!kind) {
+        const page = listingPageOf(url.searchParams);
+        if ('error' in page) return this.json(res, 400, { error: page.error });
         res.setHeader('cache-control', 'private, no-cache');
-        const node = await this.projectFiles().stat(projectId, relative, { data, view });
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
@@ -15640,12 +15690,12 @@ export class Gateway {
 
   /** Commits the Files page pushed, into the activity log from each one's own diff. */
   private async recordFilesCommits(projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>,
-    actor: string | undefined, via: 'files' | 'offline'): Promise<void> {
+    actor: string | undefined, via: FileChangeVia): Promise<void> {
     if (!actor || !commits.length) return;
     await this.filesActivity().recordCommits(projectId, commits, actor, via);
   }
 
-  private fileChanges(principal = () => 'system', via: 'files' | 'offline' = 'files'): ProjectFileChanges {
+  private fileChanges(principal = () => 'system', via: FileChangeVia = 'files'): ProjectFileChanges {
     return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal, via),
       gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       // Writing wakes a parked world (a person is at work in it); the idle sweep parks it again.
@@ -16390,7 +16440,12 @@ export class Gateway {
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
       : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
     // An app grant's bearer (CLI login, MCP client, personal token) acts as its person.
-    if (h?.startsWith('Bearer ') && isAppBearer(sid)) return this.appGrantAuth(sid, projectId, organizationId);
+    if (h?.startsWith('Bearer ') && isAppBearer(sid)) {
+      const granted = await this.appGrantAuth(sid, projectId, organizationId);
+      // A Files-only token (an app password, a desktop app's) opens Files and WebDAV, and is no credential anywhere else.
+      if (granted?.appGrant?.ceiling?.files && !filesOnlyRoute(req.method ?? 'GET', new URL(req.url ?? '/', 'http://gateway.invalid').pathname)) return undefined;
+      return granted;
+    }
     if (sid) {
       const legacy = this.sessions.get(sid);
       if (legacy) {
@@ -17125,6 +17180,39 @@ export class Gateway {
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
   }
 
+  private webdavService?: WebDav;
+  /** WebDAV: a protocol adapter over Files' own routes, called as the caller through this gateway's front door (src/gateway/webdav.ts). */
+  private webdav(): WebDav {
+    return this.webdavService ??= new WebDav({ db: this.deps.store.db, clientAddress: (req) => this.clientAddress(req),
+      authenticate: async (token, req) => {
+        // Only the token: never a cookie, so no web page can make a mounted drive act.
+        const bare = { headers: { authorization: `Bearer ${token}`, 'user-agent': req.headers['user-agent'] }, url: req.url, method: req.method, socket: req.socket } as unknown as http.IncomingMessage;
+        const session = await this.auth(bare).catch(() => undefined);
+        const record = session && await this.deps.tokens.verify(session.apiToken);
+        return record ? { principal: session!.userId ? `user:${session!.userId}` : record.principal } : undefined;
+      },
+      call: async (token, method, target, init = {}) => {
+        if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
+        const headers = { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret };
+        if (init.body === undefined || typeof init.body === 'string')
+          return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', headers, ...(init.signal ? { signal: init.signal } : {}),
+            ...(init.body !== undefined ? { body: init.body } : {}) });
+        // A body streamed from the client (a PUT): piped, so it is read only as fast as Files takes it (fetch's web stream would buffer it).
+        const body = init.body;
+        return new Promise<Response>((resolve, reject) => {
+          const out = http.request(new URL(target, this.loopbackUrl), { method, headers, ...(init.signal ? { signal: init.signal } : {}) }, (answer) => {
+            const chunks: Buffer[] = [];
+            answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+            answer.on('end', () => resolve(new Response(answer.statusCode === 204 ? null : Buffer.concat(chunks), { status: answer.statusCode ?? 502,
+              headers: Object.entries(answer.headers).flatMap(([name, value]) => value === undefined ? [] : (Array.isArray(value) ? value : [value]).map((one) => [name, one] as [string, string])) })));
+            answer.on('error', reject);
+          });
+          out.on('error', reject);
+          pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
+        });
+      } });
+  }
+
   /** Make `method path` as the caller of `req` (its session cookie or bearer),
    * through this gateway's front door — every check a request of theirs gets —
    * and answer `res` with what it answered. */
@@ -17381,12 +17469,14 @@ function isWorldGone(error: unknown): boolean {
 const INERT_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|application\/pdf|video\/(?:mp4|webm|quicktime)|audio\/(?:mpeg|mp4|wav|ogg|flac)|text\/(?:plain|csv)|application\/json)(?:;|$)/i;
 const ACTIVE_DOCUMENT_MEDIA = /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:;|$)/i;
 export function untrustedContentHeaders(mediaType: string, filename: string): Record<string, string> {
-  const name = filename.replace(/["\\\r\n]/g, '_');
+  // An ASCII name for every client, and the real one (RFC 6266 `filename*`) where it is not ASCII: a header can't carry `€` or `日本`.
+  const name = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_');
+  const exact = name === filename ? '' : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
   const inert = INERT_MEDIA.test(mediaType);
   const active = ACTIVE_DOCUMENT_MEDIA.test(mediaType);
   return {
     'content-type': inert || active ? mediaType : 'application/octet-stream',
-    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"`,
+    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"${exact}`,
     'content-security-policy': active
       ? "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; form-action 'none'"
       : "sandbox; default-src 'none'",

@@ -391,3 +391,48 @@ repository on local disk (8 vCPU / 8 GB E2B). Run with `KARMAX_IMPORT_BENCH_OUT=
 - **One 5 GiB file** ([files-imports-big-file-2026-12-14.json](files-imports-big-file-2026-12-14.json)): 59.5 s (86 MiB/s),
   10 Range requests of 512 MiB streamed into a resumable upload; **the process's memory peaked 306 MiB above its start**
   (96 MiB: 313 MiB, 700 MiB: 327 MiB — flat in the file's size). Read back whole, SHA-256 equal.
+
+## WebDAV over Files (webdav-*)
+
+`scripts/bench-webdav.ts` (task #1458, Files F1): the gateway in its own process (`scripts/bench-files-resumable-server.ts`)
+over the pramana-shaped corpus (`bench-files-drive-writer.ts --build-only --bytes 0.001`: 1.6M files, the 100k-file
+folder, the 5 GiB file at full size), each WebDAV operation beside the same one through Files' own API; 8 vCPU / 8 GB E2B.
+[webdav-2026-12-17.json](webdav-2026-12-17.json):
+
+- **PROPFIND depth 1 of the 100,000-file folder**: first byte **0.10–0.12 s** warm (5.3 s cold: a new server loads the
+  1.7M-blob index), all 78 MB of XML in **1.6–1.9 s**, server memory +30–180 MB; Files' JSON listing of the same folder
+  0.25–0.30 s (7.6 MB). The first version read it in 20 pages of 5,000 and took ~4 s (Files lists the folder for each);
+  now the first page, then the rest in one read.
+- **After review (bounded pages)** ([webdav-propfind-paged-2026-12-17.json](webdav-propfind-paged-2026-12-17.json)): the rest
+  of the folder is read a page of 10,000 at a time (a read `after` a name is always a page now), so 11 reads of Files:
+  first byte unchanged (0.11–0.33 s warm), whole answer **2.7–2.9 s** in steady runs (each page costs about one Files
+  listing of the folder, ~0.14 s), server memory +0–340 MB. Some runs stalled for seconds, and Files' own whole listing
+  stalled with them (to 2–9 s): not GC (one pause over 300 ms), not the search indexer (throttled): Files' reader at this
+  size, reported separately.
+- **Locks and dead properties at size** ([webdav-store-2026-12-17.json](webdav-store-2026-12-17.json)): 100,000 property
+  rows; a 50-file folder's properties moved by index in 39 ms (SQLite) / 68 ms (PostgreSQL 16, `Index Scan using
+  idx_dav_properties_tree`), where the read it replaced (every row of the project) took 159 / 105 ms alone and grew with
+  the project.
+- **1 MiB at the end of the 5 GiB file**: 0.11–0.15 s warm (0.30–0.43 s the first) against 0.10–0.14 s through files/raw.
+- **PUT 2 GiB** (one request): 28.0 s (73 MiB/s), server memory **+252 MB**, no temporary disk; Files' resumable upload of
+  the same bytes 26.1 s (78.5 MiB/s). [4 GiB on a fresh repository](webdav-put4g-2026-12-17.json): 50.3 s (81 MiB/s),
+  **+303 MB** — flat in the file's size. (A first version piped the PUT through `fetch` and grew 2.4 GB: no backpressure.)
+- **PUT 10 KB**: median **243 ms** (p90 246) against 217 ms for Files' upload + change: WebDAV's own checks (the file,
+  its folder) add ~26 ms.
+
+Interoperability: [webdav-interop-2026-12-14.json](webdav-interop-2026-12-14.json) (litmus 0.13 all groups in data and
+Git; rclone v1.69.1 copy, sync, check, lsjson, mount). Wiki `features/project-files` § WebDAV.
+
+## Camera backup in the phone apps (camera-backup-*)
+
+[camera-backup-2026-12-14.json](camera-backup-2026-12-14.json), from `tsx benchmarks/camera-backup.ts --photos 1000` (wiki `features/project-files` § Camera backup): the apps' own engines — Android's Java (`mobile/android/app/src/main/java/io/tavya/app/backup`) and iOS's Swift (`mobile/ios/CameraBackupCore`) — as command-line programs against a tavya in the same process (SQLite, a real restic repository, loopback: the "fast link"), on an 8-vCPU / 8 GB E2B sandbox. 1,000 photos of 2–3 MiB (2.4 GiB of random bytes, as HEIC/JPEG are: incompressible), three resumable uploads at a time, written in batches of 20.
+
+| | Android engine (Java) | iOS engine (Swift) |
+|---|---|---|
+| 1,000 photos | 93.9 s: **10.7 photos/s, 26.6 MiB/s** | 99.2 s: **10.1 photos/s, 25.4 MiB/s** |
+| Client memory, peak | 77 MiB Java heap in use (-Xmx256m) | 53 MiB resident |
+| Server resident memory | +163 MiB while it ran | +64 MiB |
+| The same 1,000 again, nothing changed | 158 ms, no request | 27 ms, no request |
+| 200 MiB video killed at 100 MiB, then resumed | resumed sending 100 MiB: **0 bytes again** | 100 MiB: **0 bytes again** |
+
+What bounds it: each photo is one tus creation and one part (each part waits ~0.2 s on restic's shared lock and ends with an anchor snapshot: wiki `features/project-files` § Resumable uploads), so small photos are bound by the server's per-part cost, not the link. tests/camera-backup.test.ts's harder kill (the process halted mid-stream by the JVM, the dead connection's last bytes landing after the restart asked for the offset) re-sent one 8 MiB part, the bound.

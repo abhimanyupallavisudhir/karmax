@@ -17,7 +17,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
            let options = FirebaseOptions(contentsOfFile: path) {
             FirebaseApp.configure(options: options)
         }
+        // Camera backup's background task must be registered before launch ends (BGTaskScheduler's rule).
+        CameraBackupService.shared.register()
         return true
+    }
+
+    // Camera backup: a background session's parts finished while the app was not running.
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        CameraBackupService.shared.uploads.handleEvents(identifier, completion: completionHandler)
     }
 
     // MARK: Push notifications (@capacitor/push-notifications)

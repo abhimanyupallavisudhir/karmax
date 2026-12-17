@@ -342,6 +342,29 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.patch(location, 40, Buffer.alloc(60), demoted)).status).toBe(404);
     expect(await f.offset(location)).toBe(40);
   }, 60_000);
+
+  it('takes a part sent as POST with X-HTTP-Method-Override: PATCH (tus 1.0 core), for HTTP stacks that cannot send PATCH', async () => {
+    // The phone apps' camera backup engine runs on HttpURLConnection, which refuses PATCH on the JVM.
+    const f = await fixture();
+    const file = crypto.randomBytes(3_000);
+    const location = await f.created(file.length, { path: 'site/data/raw/override.bin' });
+    const post = (at: number, bytes: Buffer, override = 'PATCH') => fetch(`${f.server.url}${location}`, { method: 'POST',
+      headers: { authorization: `Bearer ${f.maintainer}`, 'tus-resumable': '1.0.0', 'x-http-method-override': override,
+        'content-type': 'application/offset+octet-stream', 'upload-offset': String(at) }, body: bytes });
+    const first = await post(0, file.subarray(0, 1_000));
+    expect(first.status).toBe(204);
+    expect(first.headers.get('upload-offset')).toBe('1000');
+    // A stale offset is answered as PATCH's is, with the server's.
+    const stale = await post(0, file.subarray(0, 10));
+    expect(stale.status).toBe(409);
+    expect(stale.headers.get('upload-offset')).toBe('1000');
+    // Only PATCH may be overridden: a POST naming anything else is not a tus request.
+    expect((await post(1_000, file.subarray(1_000), 'DELETE')).status).toBe(405);
+    expect(await f.offset(location)).toBe(1_000);
+    expect((await post(1_000, file.subarray(1_000))).status).toBe(204);
+    expect(await f.change([{ op: 'write', path: 'site/data/raw/override.bin', upload: f.idOf(location) }])).toMatchObject({ status: 200 });
+    expect(await f.read('site/data/raw/override.bin')).toEqual(file);
+  }, 60_000);
 });
 
 // The upload tables' SQL (the lease, the parts, expiry, the quota's

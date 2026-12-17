@@ -191,6 +191,17 @@
          instead of its recognizer's start tone at every pause). Capacitor's WebChromeClient asks
          for this with RECORD_AUDIO and denies the microphone unless both are granted. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Camera backup (wiki features/project-files § Camera backup), asked only when it is turned on:
+         photos and videos (Android 13+ by kind; Android 14 lets the person pick only some: partial access),
+         older phones' storage permission, and the photos' original bytes with their location
+         (without ACCESS_MEDIA_LOCATION Android strips GPS from what the app reads). -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <!-- WorkManager's network constraint (Wi-Fi only = unmetered). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Voice is optional: don't hide the app from devices without a microphone. -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 

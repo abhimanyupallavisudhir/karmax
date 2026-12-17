@@ -204,6 +204,8 @@ const ICON = {
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
   // A row's Delete: shown on the row you point at, like Archive.
+  // Camera backup (Files' view picker, This device).
+  camera: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
   trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>',
   // Sidebar tree vocabulary: a plain chevron folds a folder (rotated 90° when
   // open) and a box marks a project — the container of its tasks, repositories,
@@ -6735,6 +6737,7 @@ async function boot() {
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
+  startCameraBackup(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
   if (location.pathname === '/device') return renderDeviceApproval();
   if (location.pathname === '/link/chat') return renderChatLink();
@@ -27654,7 +27657,7 @@ function filesView(proj) {
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
-      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
@@ -27698,7 +27701,7 @@ const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${connectDriveButtonHtml()}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
     ${filesRecentShellHtml()}${filesSharedShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
@@ -27713,6 +27716,7 @@ function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', filesAddressClick);
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(currentOrg()));
   installFilesKeys();
   // A folder per project. Size is its stored data, from the storage meter's
   // write-time totals (once they answer); Modified stays empty: nothing
@@ -27858,6 +27862,7 @@ async function wireFilesView(proj) {
   }
   bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(organizationById(projectById(pid)?.organizationId) || currentOrg(), projectById(pid)));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
@@ -30897,6 +30902,210 @@ async function openOfflineExternally(file, filePath) {
   catch (error) { toast(plainError(error?.message || 'Couldn’t open it'), true); }
 }
 
+// ── Files: Camera backup (wiki features/project-files § Camera backup) ──
+// In the phone apps (a shell with the TavyaCameraBackup plugin): new photos and
+// videos go to a project chosen on this device, into Camera/<YYYY>/<MM>/ at its
+// top level. The apps do the work natively (WorkManager on Android; PhotoKit,
+// BGProcessingTask and a background URLSession on iOS), app open or not; this is
+// its setting and status line: a row in Files' view picker (This device), and a
+// small dialog. Settings stay on the device; another person signing in here
+// turns it off and forgets this device's record.
+const CAMERA_LINES = {
+  off: 'Off', done: 'Up to date', 'waiting:wifi': 'Waiting for Wi-Fi', 'waiting:offline': 'Waiting for a connection',
+  'stopped:storage-full': 'Storage full', 'stopped:signed-out': 'Signed out', 'stopped:no-permission': 'No permission',
+  'stopped:no-photos': 'No access to photos', 'stopped:phone-full': 'Phone storage full', 'stopped:other-account': 'Another account',
+};
+const CAMERA_TIPS = {
+  'storage-full': 'Your organization’s storage is full. Backup goes on by itself once there is room.',
+  'signed-out': 'Sign in to tavya on this phone to go on.',
+  'no-permission': 'You can no longer add files to this project. Choose another, or ask for access.',
+  'no-photos': 'Allow tavya to see your photos in your phone’s Settings.',
+  'phone-full': 'This phone needs some free space to read a photo out. Backup goes on when there is room.',
+  wifi: 'Turn off Wi-Fi only to use mobile data.',
+  'other-account': 'Someone else signed in on this phone since it was turned on. It goes on when its owner signs in again.',
+};
+function cameraBackup() { return nativePlugin('TavyaCameraBackup'); }
+// The status line and its tooltip, from the plugin's state.
+function cameraBackupLine(state) {
+  const status = state?.enabled ? state.status || {} : { state: 'off' };
+  const reason = status.reason || '';
+  let text = CAMERA_LINES[`${status.state}:${reason}`] || CAMERA_LINES[status.state];
+  if (status.state === 'uploading' || (status.state === 'idle' && status.total)) text = `Backing up ${Math.min(status.done || 0, status.total || 0).toLocaleString()} of ${(status.total || 0).toLocaleString()}`;
+  if (!text) text = status.state === 'stopped' ? 'Stopped' : 'Up to date';
+  const tip = [CAMERA_TIPS[reason], status.state === 'stopped' && status.next ? `Looks again at ${offlineClock(status.next)}.` : '',
+    status.detail && status.state === 'stopped' && reason !== 'signed-out' ? status.detail : '',
+    status.skipped ? `${status.skipped.toLocaleString()} couldn’t be backed up: tavya refused them three times.` : '',
+    status.unread ? `${status.unread.toLocaleString()} couldn’t be read on this phone (an original in iCloud that didn’t download?): tried again later.` : '',
+    state?.enabled && state.access === 'limited' ? 'Only the photos you chose.' : '',
+    state?.enabled && status.at && status.state === 'done' ? `Checked ${offlineClock(status.at)}.` : ''].filter(Boolean).join(' ');
+  const tone = status.state === 'stopped' ? 'stopped' : status.state === 'uploading' ? 'busy' : status.state === 'done' ? 'done' : '';
+  return { text, tip, tone };
+}
+async function cameraBackupState(options = {}) {
+  const plugin = cameraBackup();
+  if (!plugin) return null;
+  try { S.cameraBackup = await plugin.state(options); } catch { /* the last one known stays */ }
+  return S.cameraBackup || null;
+}
+// At sign-in: the plugin's events, and a backup another person set up here is turned off and forgotten.
+async function startCameraBackup(user) {
+  const plugin = cameraBackup();
+  if (!plugin || !user) return;
+  if (!startCameraBackup.wired) {
+    startCameraBackup.wired = true;
+    plugin.addListener?.('state', (state) => { S.cameraBackup = state; paintCameraBackup(); });
+  }
+  const state = await cameraBackupState();
+  const id = typeof user === 'object' ? user.id : user;
+  if (state?.owner && id && state.owner !== id) S.cameraBackup = await plugin.reset().catch(() => state);
+  // Its owner signed in (again): the app's runs go on under this sign-in (they stop under anyone else's).
+  else if (state?.enabled && state.owner && state.owner === id) S.cameraBackup = await plugin.configure({ owner: id }).catch(() => state);
+}
+// Projects this person can add top-level files to (their Files top level is data they may write), 4 at a time, each bounded.
+async function cameraBackupProjects() {
+  const projects = (S.projects || []).filter((p) => p.organizationId === S.organizationId && !p.coordinator && !p.archived);
+  const out = [];
+  let next = 0;
+  const one = async () => {
+    for (let i = next++; i < projects.length; i = next++) {
+      try {
+        const root = await api(`/api/projects/${encodeURIComponent(projects[i].id)}/files?path=`, { signal: AbortSignal.timeout(10_000) });
+        if (root?.writable && root.source?.kind !== 'repository') out.push(projects[i]);
+      } catch { /* not this one */ }
+    }
+  };
+  await Promise.all([one(), one(), one(), one()]);
+  return projects.filter((p) => out.includes(p));
+}
+function paintCameraBackup() {
+  const dialog = $('#camera-backup');
+  if (dialog) paintCameraBackupDialog(dialog);
+  const note = $('#files-view-menu [data-camera-note]');
+  if (note) note.textContent = cameraBackupLine(S.cameraBackup).text;
+}
+function paintCameraBackupDialog(dialog) {
+  const state = S.cameraBackup || {};
+  const line = cameraBackupLine(state);
+  dialog.querySelector('[data-camera="enabled"]').checked = !!state.enabled;
+  dialog.querySelector('[data-camera="wifiOnly"]').checked = state.wifiOnly !== false;
+  dialog.querySelector('[data-camera="videos"]').checked = state.videos !== false;
+  dialog.querySelector('[data-camera="cameraOnly"]').checked = state.cameraOnly !== false;
+  dialog.querySelector('[data-camera-folders]').hidden = !state.folders;
+  dialog.querySelector('.camera-options').hidden = !state.enabled;
+  const status = dialog.querySelector('.camera-status');
+  status.className = `camera-status ${line.tone}`;
+  status.querySelector('[data-camera-line]').textContent = line.text;
+  const tip = status.querySelector('.info-dot');
+  tip.hidden = !line.tip;
+  tip.title = line.tip;
+  tip.setAttribute('aria-label', line.tip || line.text);
+  const reason = state.enabled && state.status?.state === 'stopped' ? state.status.reason : '';
+  const action = dialog.querySelector('[data-camera-action]');
+  const actions = { 'no-photos': ['Open Settings', 'openSettings'], 'storage-full': ['Try now', 'runNow'], 'no-permission': ['Try now', 'runNow'],
+    'phone-full': ['Try now', 'runNow'] };
+  const [label, method] = actions[reason] || (state.enabled && state.access === 'limited' ? ['Choose photos…', 'chooseMore'] : []);
+  action.hidden = !label;
+  action.textContent = label || '';
+  action.dataset.method = method || '';
+}
+async function openCameraBackup() {
+  const plugin = cameraBackup();
+  if (!plugin || $('#camera-backup')) return;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'camera-backup';
+  dialog.className = 'modal-card camera-backup-dialog';
+  dialog.setAttribute('aria-labelledby', 'camera-backup-title');
+  dialog.innerHTML = `<div class="camera-head"><h2 id="camera-backup-title">Camera backup</h2>
+      <label class="switch" title="New photos and videos go to a project you choose">
+        <input type="checkbox" role="switch" data-camera="enabled" aria-label="Camera backup"></label></div>
+    <label class="camera-row"><span>Project ${policyTip('Into Camera/<year>/<month> at its top level. Remembered on this phone only.')}</span>
+      <select data-camera="project" aria-label="Project"><option value="">Loading…</option></select></label>
+    <div class="camera-options" hidden>
+      <label class="camera-row switch"><span>Wi-Fi only</span><input type="checkbox" role="switch" data-camera="wifiOnly"></label>
+      <label class="camera-row switch"><span>Videos</span><input type="checkbox" role="switch" data-camera="videos"></label>
+      <label class="camera-row switch" data-camera-folders hidden><span>Camera only ${policyTip('Photos and videos in the camera’s folder (DCIM). Off: every folder, screenshots, downloads and messaging apps too.')}</span>
+        <input type="checkbox" role="switch" data-camera="cameraOnly"></label>
+    </div>
+    <div class="camera-first" hidden></div>
+    <p class="camera-status" role="status"><span class="camera-dot" aria-hidden="true"></span><span data-camera-line></span>
+      <button type="button" class="info-dot" hidden>ⓘ</button><span class="label-row-fill"></span>
+      <button type="button" class="btn sm" data-camera-action hidden></button></p>
+    <div class="camera-actions"><button class="btn" type="button" data-close>Done</button></div>`;
+  document.body.appendChild(dialog);
+  const close = () => { dialog.close(); dialog.remove(); };
+  dialog.querySelector('[data-close]').addEventListener('click', close);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) close(); });
+  dialog.showModal();
+  await cameraBackupState();
+  if (!dialog.isConnected) return;
+  paintCameraBackupDialog(dialog);
+  const select = dialog.querySelector('[data-camera="project"]');
+  // The project already chosen on this phone, else the one Files shows (if it takes files), else an explicit choice:
+  // the first project in a list is never picked for the person.
+  const projects = cameraBackupProjects().then((list) => {
+    const current = filesProjectId() || S.projectId;
+    const chosen = S.cameraBackup?.projectId || (list.some((p) => p.id === current) ? current : '');
+    const options = list.map((p) => `<option value="${esc(p.id)}"${p.id === chosen ? ' selected' : ''}>${esc(p.name)}</option>`);
+    if (chosen && !list.some((p) => p.id === chosen)) options.unshift(`<option value="${esc(chosen)}" selected>${esc(S.cameraBackup?.projectName || chosen)}</option>`);
+    if (options.length && !chosen) options.unshift('<option value="" selected disabled>Choose a project</option>');
+    select.innerHTML = options.join('') || '<option value="">No project you can add files to</option>';
+    select.disabled = !list.length && !chosen;
+    return list;
+  }, () => { select.innerHTML = '<option value="">Couldn’t load projects</option>'; return []; });
+  const configure = async (changes) => {
+    try { S.cameraBackup = await plugin.configure(changes); } catch (error) { toast(plainError(error?.message || 'Couldn’t change it'), true); }
+    paintCameraBackup();
+  };
+  select.addEventListener('change', () => {
+    const project = projectById(select.value);
+    if (project && S.cameraBackup?.enabled) configure({ projectId: project.id, projectName: project.name, organizationId: project.organizationId });
+  });
+  for (const name of ['wifiOnly', 'videos', 'cameraOnly']) dialog.querySelector(`[data-camera="${name}"]`).addEventListener('change', (event) => configure({ [name]: event.target.checked }));
+  dialog.querySelector('[data-camera-action]').addEventListener('click', async (event) => {
+    const method = event.currentTarget.dataset.method;
+    if (method) S.cameraBackup = await plugin[method]().catch(() => S.cameraBackup) || S.cameraBackup;
+    paintCameraBackup();
+  });
+  const toggle = dialog.querySelector('[data-camera="enabled"]');
+  toggle.addEventListener('change', async () => {
+    if (!toggle.checked) return configure({ enabled: false });
+    toggle.checked = false;
+    const list = await projects;
+    const project = projectById(select.value);
+    if (!project) {
+      if (!list.length) return toast('There is no project here you can add files to.', true);
+      toast('Choose a project first.', true);
+      return select.focus();
+    }
+    let state = await plugin.requestAccess().catch(() => null);
+    if (!state || state.access === 'denied' || state.access === 'undetermined') {
+      S.cameraBackup = state || S.cameraBackup;
+      return toast('Allow tavya to see your photos to back them up.', true, { label: 'Settings', fn: () => plugin.openSettings() });
+    }
+    // First run: the photos already here, or only new ones from now.
+    const since = await cameraBackupFirstRun(dialog, state.photos);
+    if (since === null) return;
+    await configure({ enabled: true, projectId: project.id, projectName: project.name, organizationId: project.organizationId,
+      owner: S.user?.id ?? null, since });
+  });
+}
+// "Back up the 1,204 photos already here?" — All (since 0) or Only new (since now); null when closed.
+function cameraBackupFirstRun(dialog, count) {
+  const box = dialog.querySelector('.camera-first');
+  return new Promise((resolve) => {
+    box.hidden = false;
+    box.innerHTML = `<p>Back up the ${Number.isFinite(count) ? `${count.toLocaleString()} ` : ''}photos already here?</p>
+      <div class="camera-first-actions"><button class="btn primary sm" type="button" data-all>All</button>
+      <button class="btn sm" type="button" data-new title="Only photos and videos taken from now on">Only new</button></div>`;
+    const done = (value) => { box.hidden = true; box.innerHTML = ''; resolve(value); };
+    box.querySelector('[data-all]').addEventListener('click', () => done(0));
+    box.querySelector('[data-new]').addEventListener('click', () => done(Date.now()));
+    box.querySelector('[data-all]').focus();
+    dialog.addEventListener('close', () => done(null), { once: true });
+  });
+}
+
 // ── the device view: what this device keeps (online in Files' view picker; offline, the whole app) ──
 // Kept places first; inside one, its files as they were last downloaded, shown
 // from this device's copies. Then, folded, Recently opened: the cache, newest
@@ -31632,7 +31841,12 @@ async function openFilesViewPicker(pid) {
   const outside = (event) => { if (!menu.contains(event.target) && event.target !== button && !button.contains(event.target)) close(); };
   document.addEventListener('pointerdown', outside, true);
   // The Offline view starts at what the device keeps; other views keep the place.
-  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' || value === 'trash' || filesShownView() === 'trash' ? '' : S.filesPath, value)); };
+  const pick = (value) => {
+    close();
+    // Camera backup is a setting of this device, not a view: its dialog opens over the page.
+    if (value === 'camera') return openCameraBackup();
+    go(filesRoute(pid, value === 'offline' || value === 'trash' || filesShownView() === 'trash' ? '' : S.filesPath, value));
+  };
   const paint = () => {
     const query = input.value.trim().toLowerCase();
     const shown = options.filter((option) => !query || option.search.includes(query));
@@ -31641,7 +31855,7 @@ async function openFilesViewPicker(pid) {
     list.innerHTML = shown.map((option, i) => {
       const head = option.group !== group ? `<li class="files-view-group" role="presentation">${esc((group = option.group))}</li>` : '';
       return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === filesShownView() ? 'current' : ''}">
-        <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note">${esc(option.note)}</span>` : ''}</li>`;
+        <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note"${option.value === 'camera' ? ' data-camera-note' : ''}>${esc(option.note)}</span>` : ''}</li>`;
     }).join('') || '<li class="files-view-note">Nothing matches</li>';
     list.querySelectorAll('[role="option"]').forEach((row) => {
       row.addEventListener('click', () => pick(shown[Number(row.dataset.i)].value));
@@ -31682,6 +31896,10 @@ async function openFilesViewPicker(pid) {
     // What this device keeps (the apps).
     if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'kept keep on this device offline recently opened cache', html: 'Kept on this device',
       note: [`${offlineFiles().pins().length} kept`, offlineFiles().cached().length && `${offlineFiles().cached().length} recent`].filter(Boolean).join(' · ') });
+    // Camera backup (the phone apps): its status line as the note.
+    if (cameraBackup()) cameraBackupState().then(paintCameraBackup);
+    if (cameraBackup()) options.push({ group: 'This device', value: 'camera', search: 'camera backup photos videos upload phone', html: `${ICON.camera} Camera backup`,
+      note: cameraBackupLine(S.cameraBackup).text });
     active = Math.max(0, options.findIndex((option) => option.value === filesShownView()));
     paint();
     const label = $('#files-view');
@@ -31734,6 +31952,60 @@ function pickShareDate(row, apply) {
   date.showPicker?.();
 }
 function shareInitial(text) { return esc((String(text || '?').trim()[0] || '?').toUpperCase()); }
+
+// Connect a drive (wiki features/project-files § WebDAV): Files as a drive on this computer — Finder, Explorer,
+// rclone, a Linux file manager — over WebDAV at /dav/ (a project: /dav/<organization>/<project>/), signed in with an app password
+// (a personal token that opens Files only, revoked in Profile → Apps and tokens).
+const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.5 13 8 5h8l2.5 8"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>';
+const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
+  + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
+function connectDriveButtonHtml() {
+  return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
+}
+// A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
+function driveAddress(org, project) {
+  return project ? `${location.origin}/dav/${encodeURIComponent(orgSlug(org))}/${encodeURIComponent(projectSlug(project))}/` : `${location.origin}/dav/`;
+}
+function thisDeviceName() {
+  const agent = navigator.userAgent || '';
+  return /iPhone|iPad/.test(agent) ? 'iPhone' : /Mac/.test(agent) ? 'Mac' : /Windows/.test(agent) ? 'Windows' : /Android/.test(agent) ? 'Android' : /Linux/.test(agent) ? 'Linux' : 'Drive';
+}
+function openConnectDrive(org, project) {
+  const previousFocus = document.activeElement;
+  const address = driveAddress(org, project);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-share-dialog files-drive-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-drive-title');
+  const copyRow = (label, value, name) => `<label class="form-row"><span>${label}</span><span class="app-token-value"><input readonly value="${esc(value)}" aria-label="${esc(name)}" data-copy-source="${esc(name)}">
+    <button class="btn sm" type="button" data-copy="${esc(name)}">Copy</button></span></label>`;
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="files-drive-title">Connect a drive</h2>${policyTip(DRIVE_STEPS)}
+      <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+    ${copyRow('Address', address, 'Address')}
+    <div class="files-drive-password" id="files-drive-password"><span class="files-drive-label">Password ${conceptTip('app-password')}</span>
+      <button class="btn sm primary" type="button" data-create>Create app password</button></div>
+    <footer class="files-share-foot"><button type="button" class="btn sm" data-close>Done</button></footer>`;
+  const wireCopy = () => dialog.querySelectorAll('[data-copy]').forEach((button) => { button.onclick = async () => {
+    const value = dialog.querySelector(`[data-copy-source="${button.dataset.copy}"]`)?.value || '';
+    try { await copyToClipboard(value); toast(`${button.dataset.copy} copied`); } catch { toast('Copy failed: select it and copy.', true); }
+  }; });
+  wireCopy();
+  dialog.querySelector('[data-create]').onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const made = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Drive · ${thisDeviceName()}`, expiresInDays: 366, files: true }) });
+      const box = dialog.querySelector('#files-drive-password');
+      box.outerHTML = copyRow(`Password ${conceptTip('app-password', 'Shown only now; it lasts a year.')}`, made.token, 'Password');
+      wireCopy();
+      dialog.querySelector('[data-copy-source="Password"]')?.select();
+    } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
+  };
+  dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-copy="Address"]')?.focus();
+}
 
 async function openFilesShare(pid, filePath) {
   const project = projectById(pid);
@@ -46349,8 +46621,8 @@ async function grantLimitOptions() {
 function grantLimitSummary(levels, projects, limit) {
   const level = levels.find((item) => item.id === limit.level)?.name;
   const names = (limit.projectIds || []).map((id) => projects.find((project) => project.id === id)?.name || id);
-  if (!level && !names.length) return 'Your access';
-  return [level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
+  if (!level && !names.length) return limit.files ? 'Your Files' : 'Your access';
+  return [limit.files ? 'Files' : '', level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
 }
 
 function grantLimitMarkup(levels, projects, requested = {}) {
@@ -46542,7 +46814,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip"${grant.ceiling?.files ? ' title="Opens Files only (a connected drive, a desktop app)"' : ''}>${grant.ceiling?.files ? 'App password' : ((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

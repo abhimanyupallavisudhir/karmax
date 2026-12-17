@@ -227,7 +227,7 @@ describe('paid-launch policies', () => {
       + 'the provider’s charge as it reports it, plus the fees tavya pays to buy it (OpenRouter’s 5.5%) and to take payment for credit (10%): '
       + '1.17× what OpenRouter charged, 1.11× what other providers charged.');
     expect(billing).not.toContain('twice what the model’s provider charged');
-    expect(policyDocument('billing')!.version).toBe('2026-12-15.1');
+    expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
   });
 
   it('says Android dictation goes to tavya\'s transcription, in the browser and the app (2026-12-10.1)', () => {
@@ -238,7 +238,7 @@ describe('paid-launch policies', () => {
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!.bullets!.join(' ');
     expect(apps).toContain('On Android the app records and tavya transcribes');
     expect(apps).toContain('tavya keeps no audio');
-    expect(POLICY_VERSION).toBe('2026-12-15.1');
+    expect(privacy.version).toBe(POLICY_VERSION);
   });
 
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
@@ -263,6 +263,20 @@ describe('paid-launch policies', () => {
     expect(text).toContain('which also signs the task’s browser out of that site');
     expect(text).toContain('the task’s computer can read what its browser holds');
     expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says what camera backup reads and sends, only when it is turned on (2026-12-14.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Phone apps')!;
+    const phones = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(phones).toContain('Camera backup: only when you turn it on');
+    expect(phones).toContain('the originals of new photos and videos');
+    expect(phones).toContain('in the background');
+    expect(phones).toContain('Deleting a photo on the phone does not delete it from tavya');
+    expect(phones).not.toContain('do not read your contacts, location or photos');
+    expect(phones).toContain('read your photos only for Camera backup');
+    // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped: one new version.
+    expect(POLICY_VERSION).toBe('2026-12-17.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
