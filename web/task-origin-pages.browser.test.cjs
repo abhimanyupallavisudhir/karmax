@@ -30,9 +30,10 @@ run('task origin (pages) browser regression', async ({ page, onTask, backHref })
     }
     // A long page (settings) gets its scroll back.
     await page.goto(`${ORIGIN}${PROJECT}/settings`);
-    await page.waitForFunction(() => document.querySelector('#main')?.closest('.main')?.scrollHeight > 1000);
-    const settingsTop = await page.evaluate(() => { const m = document.querySelector('#main').closest('.main'); m.scrollTop = 500; return m.scrollTop; });
-    assert.ok(settingsTop >= 400, `settings scrolled (${settingsTop}px)`);
+    // How far it can scroll depends on the machine's fonts: ask for a distance every run has.
+    await page.waitForFunction(() => { const m = document.querySelector('#main')?.closest('.main'); return m && m.scrollHeight - m.clientHeight > 300; });
+    const settingsTop = await page.evaluate(() => { const m = document.querySelector('#main').closest('.main'); m.scrollTop = 250; return m.scrollTop; });
+    assert.equal(settingsTop, 250, `settings scrolled (${settingsTop}px)`);
     await followTaskLink(9);
     await onTask(9);
     await page.reload();
