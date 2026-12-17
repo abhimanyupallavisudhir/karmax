@@ -185,7 +185,10 @@ function start() {
       });
       if (bounds.maximized) win.maximize();
       const startHidden = launchAtLogin.openedAtLogin() && !initialPath;
-      win.once('ready-to-show', () => { if (!startHidden) win.show(); });
+      const T0=Date.now(); const P=(m)=>require('node:fs').appendFileSync('/tmp/probe/main.txt', `${Date.now()-T0} ${m}\n`);
+      win.once('ready-to-show', () => { P('ready-to-show'); if (!startHidden) win.show(); });
+      for (const e of ['did-start-loading','did-navigate','dom-ready','did-finish-load','did-stop-loading','unresponsive','responsive']) win.webContents.on(e, () => P(e));
+      win.webContents.on('console-message', (ev) => P('console '+(ev.message||''))); win.on('show', () => P('show')); win.webContents.on('render-process-gone', (_e, d) => P('gone '+d.reason));
       let saveTimer = null;
       const saveBounds = () => {
         clearTimeout(saveTimer);
