@@ -102,7 +102,8 @@ describe.skipIf(!runs)('tavya in File Explorer against a real server', () => {
     // Opened: downloaded (FETCH_DATA, by range), the bytes Files has.
     const big = f.corpus.find((c) => c.path === 'big.bin')!.data;
     expect((await fsp.readFile(at('site/data/raw/big.bin'))).equals(big)).toBe(true);
-    expect(await state(at('site/data/raw/big.bin'))).toMatchObject({ offline: false, inSync: true });
+    // Windows marks the file fully on disk once its transfers settle, a moment after the read returns.
+    await until('downloaded', async () => { const st = await state(at('site/data/raw/big.bin')); return st.offline === false && st.inSync === true; });
 
     stage('pin and unpin');
     // Always keep on this device / Free up space: Windows' pin states, which the provider follows.
