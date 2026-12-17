@@ -987,7 +987,7 @@ describe('files outside every checkout', () => {
       const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file://${dir}/.insteadOf`, GIT_CONFIG_VALUE_0: 'git@example:' };
       await brokerEnrollRepository(world, { source: 'git@example:explainers.git', name: 'explainers',
         branch: world.handle.branch, base: 'main', target: 'main' }, env);
-      const adopted = await store.updateWorldCheckouts(world.handle, world.handle.repos!) as typeof world.handle;
+      const adopted = await store.updateWorldCheckouts(world.handle, () => world.handle.repos!) as typeof world.handle;
       await world.writeFile('explainers/notes.md', 'moved one file\n');
       const after = await service.checkpoint(adopted);
       // Nothing it kept before is lost: the checkout's change is added beside it.
@@ -1033,7 +1033,7 @@ describe('files outside every checkout', () => {
       process.env.GIT_CONFIG_GLOBAL = globalConfig;
       await brokerEnrollRepository(world, { source: 'git@example:site.git', name: 'site', branch: world.handle.branch,
         base: 'main', target: 'main' }, env);
-      const durable = await store.updateWorldCheckouts(world.handle, world.handle.repos!);
+      const durable = await store.updateWorldCheckouts(world.handle, () => world.handle.repos!);
       // Adding a checkout never moves the agent: its working directory stays the root.
       expect(durable.workdir).toBe(world.handle.root);
       await world.writeFile('site/index.html', '<h1>moved</h1>\n');

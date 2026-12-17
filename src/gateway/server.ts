@@ -1162,6 +1162,8 @@ function offlineEditOrigin(raw: unknown): OfflineEditOrigin | undefined {
 
 export class Gateway {
   private sessions = new Map<string, Session>();
+  /** Each request's response, so a session renewed while authenticating it can send its cookie (identitySession). */
+  private readonly responses = new WeakMap<http.IncomingMessage, http.ServerResponse>();
   /** The time zone each person's pages last reported (quiet hours): written only when it changes. */
   private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
@@ -2280,6 +2282,7 @@ export class Gateway {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
+      this.responses.set(req, res);
       // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
       // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
       if (requestHasBody(req)) {
@@ -2790,7 +2793,7 @@ export class Gateway {
     }
     if (p.startsWith('/share/conversations/')) {
       const share = req.method === 'GET' ? (await publicShare(this.deps.store, p.slice('/share/conversations/'.length))) : undefined;
-      const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
+      const signedIn = !!(await this.identitySession(req).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
         'content-security-policy': `default-src 'none'; script-src 'self' ${MATHJAX_SCRIPT_SOURCE}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
@@ -2803,7 +2806,7 @@ export class Gateway {
       // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
       const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!)
         ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
-      const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
+      const signedIn = !!(await this.identitySession(req).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
         'content-security-policy': SHARED_FILES_CONTENT_SECURITY_POLICY });
@@ -2856,7 +2859,7 @@ export class Gateway {
     // ── unauthenticated endpoints ──
     if (p === '/api/session' && method === 'GET') {
       if (this.deps.identity) {
-        const current = await this.deps.identity.session(requestHeaders(req.headers));
+        const current = await this.identitySession(req);
         if (current) {
           (await this.consumeSignupPolicyAcceptance(req, current.user.id, current.user.email));
           if (((await this.deps.paidLaunchSettings?.publicLaunchInfo()) ?? publicLaunchInfo()).paidLaunch && !(await this.deps.store.policyAcceptances(current.user.id))
@@ -2948,7 +2951,7 @@ export class Gateway {
       }
     }
     if (p === '/api/legal/complete-signup' && method === 'POST' && this.deps.identity) {
-      const current = await this.deps.identity.session(requestHeaders(req.headers));
+      const current = await this.identitySession(req);
       if (!current) return this.json(res, 401, { error: 'sign in before completing policy acceptance' });
       try {
         const body = await this.body(req);
@@ -3159,7 +3162,7 @@ export class Gateway {
       // Query-form state remains accepted for setup links created by the prior
       // release; new manifests use the validator-safe path form.
       const state = githubManifestCallback[1] ? decodeURIComponent(githubManifestCallback[1]) : url.searchParams.get('state') ?? '';
-      const identity = await this.deps.identity.session(requestHeaders(req.headers));
+      const identity = await this.identitySession(req);
       if (!identity || !code || !state) return (await this.githubCallbackPage(res, 400, 'The GitHub App setup callback is incomplete.'));
       const pending = (await this.deps.store.consumeGithubInstallState(state, identity.user.id));
       // Only a state minted by the App-creation route (which requires
@@ -3184,7 +3187,7 @@ export class Gateway {
     if (p === '/api/github/oauth/callback' && method === 'GET' && this.deps.githubApp && this.deps.identity) {
       const code = url.searchParams.get('code') ?? '';
       const state = url.searchParams.get('state') ?? '';
-      const identity = await this.deps.identity.session(requestHeaders(req.headers));
+      const identity = await this.identitySession(req);
       if (!identity || !code || !state) return (await this.githubCallbackPage(res, 400, 'The GitHub authorization callback is incomplete.'));
       const pending = (await this.deps.store.consumeGithubInstallState(state, identity.user.id));
       if (!pending) return (await this.githubCallbackPage(res, 400, 'This GitHub authorization link is invalid, expired, or belongs to another user.'));
@@ -3251,7 +3254,7 @@ export class Gateway {
     if (p === '/api/github/callback' && method === 'GET' && this.deps.githubApp && this.deps.identity) {
       const installationId = url.searchParams.get('installation_id') ?? '';
       const state = url.searchParams.get('state') ?? '';
-      const identity = await this.deps.identity.session(requestHeaders(req.headers));
+      const identity = await this.identitySession(req);
       if (!identity || !installationId || !state) return (await this.githubCallbackPage(res, 400, 'The GitHub installation callback is incomplete.'));
       const pending = (await this.deps.store.consumeGithubInstallState(state, identity.user.id));
       if (!pending) return (await this.githubCallbackPage(res, 400, 'This GitHub installation link is invalid, expired, or belongs to another user.'));
@@ -16545,6 +16548,23 @@ export class Gateway {
     return false;
   }
 
+  /**
+   * The person the request's browser session names (IdentityService.session:
+   * undefined only when there is none; a lookup that could not answer throws,
+   * answered 503). When Better Auth rolls the session forward it renews the
+   * cookie too, and that renewal goes out on this request's response: without
+   * it the browser's cookie died 14 days after sign-in however active the
+   * person was, while the database row lived on (task #1551).
+   */
+  private async identitySession(req: http.IncomingMessage) {
+    if (!this.deps.identity) return undefined;
+    const current = await this.deps.identity.session(requestHeaders(req.headers));
+    // Absent on a gateway made without its constructor (tests reach auth that way): no response to renew on.
+    const res = this.responses?.get(req);
+    if (current?.setCookie && res && !res.headersSent) res.appendHeader('set-cookie', current.setCookie);
+    return current;
+  }
+
   private async auth(req: http.IncomingMessage, projectId?: string, organizationId?: string): Promise<Session | undefined> {
     const h = req.headers['authorization'];
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
@@ -16567,7 +16587,7 @@ export class Gateway {
       if (agent) return { user: agent.principal, apiToken: sid };
     }
     if (!this.deps.identity) return undefined;
-    const identity = await this.deps.identity.session(requestHeaders(req.headers));
+    const identity = await this.identitySession(req);
     if (!identity) return undefined;
     if (await this.deps.store.kvGet(`account-closed:${identity.user.id}`)) return undefined;
     if (((await this.deps.paidLaunchSettings?.publicLaunchInfo()) ?? publicLaunchInfo()).paidLaunch && !await this.deps.store.hasSignupAcceptanceAsync(identity.user.id)) return undefined;

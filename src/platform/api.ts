@@ -900,16 +900,13 @@ export class KarmaxApi {
    * before they can truthfully claim every checkout was published/imported. */
   private async enrollProjectRepositories(task: TaskRecord, world: import('../world/types.js').World): Promise<string[]> {
     const linked = (await this.deps.store.listProjectRepositories(task.projectId));
-    const added = await enrollWorldRepositories(world, linked, (await this.gitBrokerAuth(task.projectId)), async (enrolled) => {
-      const current = ((await this.deps.store.currentWorld(task.id)) ?? world.handle) as WorldHandle;
-      const durable = (await this.deps.store.updateWorldCheckouts(current, world.handle.repos!));
-      world.handle = durable as WorldHandle;
+    const added = await enrollWorldRepositories(world, linked, (await this.gitBrokerAuth(task.projectId)), { store: this.deps.store, onEnrolled: async (enrolled) => {
       const event = { taskId: task.id, type: 'world.repository-enrolled', ts: Date.now(), payload: {
         repo: enrolled.name, source: worldRepoSource(enrolled), branch: enrolled.branch,
       } };
       const seq = (await this.deps.store.appendEvent(event));
       this.deps.bus?.emit({ ...event, seq });
-    });
+    } });
     return added.map((repo) => repo.name);
   }
 
