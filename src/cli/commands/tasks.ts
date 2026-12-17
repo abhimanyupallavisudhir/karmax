@@ -311,6 +311,8 @@ interface TodoItem {
   /** What the task waits on from people, listed read-only (wiki features/task-status § Needs you). */
   kind?: string; path?: string; waitingOn?: string; dismissed?: { byLabel?: string };
   dismissRoute?: { method: string; path: string; body?: Record<string, unknown> };
+  /** What the agent attached as evidence (wiki features/task-status § Attachments). */
+  attachments?: Array<{ kind: 'open' | 'run'; label: string; target?: string; command?: string }>;
 }
 
 const SECTION_NAMES: Record<string, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
@@ -345,7 +347,7 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const shown = card.items.filter((item) => flags.all || !item.archived);
       const line = (item: TodoItem) => [SECTION_NAMES[sectionOf(item)]!, state(item) ?? '', item.id,
         item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}`
-          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}`];
+          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}${item.attachments?.length ? ` (${item.attachments.length} attached)` : ''}`];
       const text = [card.now?.text ? `Now: ${card.now.text}` : '', table(shown.map(line)) || 'Nothing on the Status card.'].filter(Boolean).join('\n');
       out.result(card.items, text);
       return 0;
@@ -355,7 +357,9 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const item = (await list()).find((candidate) => candidate.id === id);
       if (!item) throw new CliError(`no Status item ${id}`, EXIT.usage);
       const head = `${SECTION_NAMES[sectionOf(item)]} · ${state(item) ? `${state(item)} ` : ''}${item.title}${item.kind ? `  (${asked(item)})` : ''}${item.note ? `\n${item.note}` : ''}`;
-      out.result(item, [head, item.body, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      // Attachments open in the console (their saved copies); here, what each is.
+      const attached = (item.attachments ?? []).map((a) => `- ${a.label}: ${a.kind === 'run' ? `$ ${a.command ?? ''}` : a.target ?? ''}`).join('\n');
+      out.result(item, [head, item.body, attached && `Attached:\n${attached}`, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
       return 0;
     }
     case 'add': {
@@ -532,19 +536,22 @@ interface Forked { id: string; num?: number; fork?: { after?: string; skipped?: 
 
 /** A new task whose agent remembers another's conversation: whole, or as it
  * was at one message. Starting it needs something to say, so a bare
- * `tavya fork` does not set an agent to work. */
-export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean }): Promise<void> {
+ * `tavya fork` does not set an agent to work. `attempt`: a new attempt of
+ * that task instead of a new task. */
+export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean; attempt?: boolean }): Promise<void> {
   if (!options.draft && !options.at && !options.prompt?.trim())
     throw new CliError('say what the fork should do with --prompt, or save it with --draft', EXIT.usage);
-  const made = await api.post<Forked>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
+  const made = await api.post<Forked & { attemptNumber?: number }>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
     ...(options.role ? { role: options.role } : {}), ...(options.at ? { at: options.at } : {}),
-    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}) });
+    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}),
+    ...(options.attempt ? { attempt: true } : {}) });
   const { fork: point } = made;
   const notes = [
     ...(point?.skipped?.length ? [`It starts after ${point.after ? `message ${point.after}` : 'nothing'}: ${point.skipped.join(', ')} left out, read in the same turn.`] : []),
     ...(point?.files && !point.files.exact ? [`Files are from ${point.files.at ? new Date(point.files.at).toLocaleString() : 'when it starts'}, after this message.`] : []),
   ];
-  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${made.num != null ? `#${made.num} ` : ''}(${made.id})`, ...notes].join('\n'));
+  const what = `${made.num != null ? `#${made.num} ` : ''}${options.attempt && made.attemptNumber ? `attempt ${made.attemptNumber} ` : ''}(${made.id})`;
+  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${what}`, ...notes].join('\n'));
 }
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }

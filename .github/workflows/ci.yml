@@ -119,32 +119,26 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
-      # Nothing here installs from the runner image's Microsoft source, and some
-      # runners get a 403 for it, which fails every apt step below (CI #3132).
-      # The Ubuntu mirrors answer 503s and stall for minutes (CI #3246, #3324):
-      # every apt fetch below, Playwright's included, retries with apt's own
-      # exponential backoff instead of failing the job at the first one.
-      - name: Drop the runner's Microsoft apt source and retry apt fetches
-        run: |
-          mapfile -t sources < <(grep -lr packages.microsoft.com /etc/apt/sources.list.d || true)
-          if [ "${#sources[@]}" -gt 0 ]; then sudo rm -f "${sources[@]}"; fi
-          printf '%s\n' 'Acquire::Retries "8";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
-            | sudo tee /etc/apt/apt.conf.d/80-karmax-retries
+      # Before any apt step: an empty ubuntu.sources on some AWS-hosted runners
+      # (actions/runner-images#15501) and the Microsoft source's 403s (CI #3132)
+      # failed apt before it reached a mirror. Every apt install then goes
+      # through retry.sh (mirror 503s and stalls, CI #3246, #3324).
+      - uses: ./.github/actions/apt-sources
       - name: Install Chromium for browser regressions
         if: steps.browsers.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: .github/actions/apt-sources/retry.sh npx playwright install --with-deps chromium
       # The cached browser still needs the system libraries it links against.
       - name: Install Chromium's system libraries
         if: steps.browsers.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        run: .github/actions/apt-sources/retry.sh npx playwright install-deps chromium
 
       # xvfb and xdotool: the sign-in handover test presses keys in a real
       # Chrome window (its permission prompt; tests/sign-in-handover.browser.test.ts);
       # they come with this step so its name, which CI triage knows, stays.
       - name: Install password-store interoperability tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp xvfb xdotool
+          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -qq &&
+            sudo apt-get install -y --no-install-recommends age gnupg oathtool pass pass-extension-otp xvfb xdotool'
       - uses: ./.github/actions/pinned-download
         with:
           url: https://github.com/gopasspw/gopass/releases/download/v1.17.2/gopass-1.17.2-linux-amd64.tar.gz
@@ -244,6 +238,10 @@ jobs:
     env:
       # Owner of the read-only Docker Hub pull token; empty on fork pull requests.
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # The stack's Caddy binds only loopback here: some runners hold
+      # 127.0.0.2:443 themselves (`outbound-proxy`), which fails a bind of
+      # every address (deploy/Caddyfile, default_bind). Every probe uses 127.0.0.1.
+      KARMAX_EDGE_BIND: 127.0.0.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -391,6 +389,30 @@ jobs:
           grep -E 'karmax-postgresql-1 +[0-9.]+[KMG]i?B / 768MiB' "$RUNNER_TEMP/doctor-memory.log"
           grep -F 'PostgreSQL: shared_buffers 192MB, effective_cache_size 576MB, work_mem 4MB, maintenance_work_mem 64MB;' "$RUNNER_TEMP/doctor-memory.log"
 
+      # PostgreSQL reads its password only to initialise (a secret drawn from
+      # POSTGRES_PASSWORD), so rotating it must restart Temporal, which signs
+      # in with it, and leave PostgreSQL, and the app's database, running.
+      - name: Rotate the PostgreSQL password without restarting PostgreSQL
+        if: steps.scope.outputs.artifacts == 'true'
+        env:
+          COMPOSE_FILE: deploy/compose.turnkey.yml
+          COMPOSE_ENV_FILES: deploy/.turnkey.env
+        run: |
+          started() { docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q "$1")"; }
+          postgresql=$(started postgresql) temporal=$(started temporal)
+          old=$(sed -n 's/^POSTGRES_PASSWORD=//p' deploy/.turnkey.env)
+          ./deploy/karmax rotate-postgres-password
+          new=$(sed -n 's/^POSTGRES_PASSWORD=//p' deploy/.turnkey.env)
+          [ -n "$new" ] && [ "$new" != "$old" ]
+          [ "$(started postgresql)" = "$postgresql" ] || { echo 'the rotation restarted PostgreSQL' >&2; exit 1; }
+          [ "$(started temporal)" != "$temporal" ] || { echo 'Temporal kept the old password' >&2; exit 1; }
+          # PostgreSQL takes the new password, not the old, across the network as
+          # Temporal signs in (its loopback trusts everyone).
+          signs_in() { docker compose exec -T -e PGPASSWORD="$1" pg-backup psql -h postgresql -U temporal -d postgres -Atc 'SELECT 1'; }
+          signs_in "$new"
+          if signs_in "$old" 2>/dev/null; then echo 'PostgreSQL still accepts the old password' >&2; exit 1; fi
+          docker compose exec -T caddy wget -qO- http://127.0.0.1:4505/api/health/ready
+
       - name: Load native runtime modules in the image
         if: steps.scope.outputs.artifacts == 'true'
         run: docker run --rm karmax-app node -e "require('node:sqlite'); require('node-pty')"
@@ -472,4 +494,8 @@ jobs:
           COMPOSE_ENV_FILES: deploy/.turnkey.env
         run: |
           docker compose ps -a
+          # Caddy binds the runner's own ports (network_mode: host); name
+          # whatever else holds them when it cannot (2026-12-12: ":443:
+          # address already in use" on master and on PR #1240 alike).
+          sudo ss -ltnup '( sport = :80 or sport = :443 )' || true
           docker compose logs --no-color --tail=150

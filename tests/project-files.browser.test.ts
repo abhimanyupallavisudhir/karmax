@@ -46,38 +46,38 @@ it('browses repositories, the wiki and mounted data with an address bar, and sho
     await page.goto(`${f.server.url}/projects/site-builder/files`);
     await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     expect(await page.locator('.tab.active').innerText()).toBe('Files');
-    expect(await rows()).toEqual(['site', 'Wiki']);
+    expect(await rows()).toEqual(['site', 'Memory']);
     await shoot('root');
   });
 
-  await step('the wiki is "Wiki" wherever a person reads it; its storage name stays in the URL only', async () => {
+  await step('the wiki is "Memory" wherever a person reads it; its storage name stays in the URL only', async () => {
     const wiki = page.locator('.files-row[data-name="site-wiki"]');
     expect(await wiki.locator('.files-badge').count()).toBe(0);
     expect(await wiki.innerText()).not.toContain('site-wiki');
     // Typing and filtering go by what shows.
     await page.keyboard.press('ArrowDown');
-    await page.keyboard.type('wi');
+    await page.keyboard.type('me');
     expect(await page.evaluate(() => document.activeElement?.closest?.('.files-row')?.dataset.name)).toBe('site-wiki');
     await page.keyboard.press('/');
-    await page.locator('#files-filter-input').fill('wiki');
+    await page.locator('#files-filter-input').fill('memory');
     expect(await page.locator('#files-body .files-row:not([hidden])').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name))).toEqual(['site-wiki']);
     await page.keyboard.press('Escape');
-    // Inside: the crumb and the page title say Wiki.
+    // Inside: the crumb and the page title say Memory.
     await wiki.locator('.files-link').click();
     await page.waitForURL(/\/files\/site-wiki$/);
     await page.locator('.files-row', { hasText: 'SPEC.md' }).waitFor();
-    expect(await page.locator('#files-address').innerText()).toMatch(/\bWiki$/);
+    expect(await page.locator('#files-address').innerText()).toMatch(/\bMemory$/);
     expect(await page.locator('#files-address').innerText()).not.toContain('site-wiki');
-    expect(await page.title()).toMatch(/^Wiki · /);
+    expect(await page.title()).toMatch(/^Memory · /);
     // Straight into a page of it (no listing on the way): its source says where the wiki is.
     await page.goto(`${f.server.url}/personal/site-builder/files/site-wiki/SPEC.md`);
     await page.locator('.files-rendered h1', { hasText: 'Spec' }).waitFor();
-    await page.waitForFunction(() => /\bWiki\s*\/\s*SPEC\.md$/.test(document.querySelector('#files-address')?.textContent?.replace(/\s+/g, ' ').trim() || ''));
+    await page.waitForFunction(() => /\bMemory\s*\/\s*SPEC\.md$/.test(document.querySelector('#files-address')?.textContent?.replace(/\s+/g, ' ').trim() || ''));
     // In a grid, too.
     await page.goto(`${f.server.url}/projects/site-builder/files`);
     await wiki.waitFor();
     await page.locator('#files-layout [data-layout="grid"]').click();
-    await page.locator('.files-tile[data-name="site-wiki"] .files-name', { hasText: /^Wiki$/ }).waitFor();
+    await page.locator('.files-tile[data-name="site-wiki"] .files-name', { hasText: /^Memory$/ }).waitFor();
     await page.locator('#files-layout [data-layout="list"]').click();
     await page.locator('.files-row:not(.files-tile)[data-name="site-wiki"]').waitFor();
   });
@@ -390,9 +390,11 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
     expect(await source.locator('a', { hasText: 'Switch to main' }).count()).toBe(0);
   });
 
-  await step('a wiki page shows its own image', async () => {
+  await step('a Memory page shows its own image, opened by its old /wiki address', async () => {
     await page.goto(`${f.server.url}/personal/wiki#guides/brand`);
     await page.waitForFunction(() => document.querySelector('.wiki-md img')?.naturalWidth === 120);
+    // The address now says memory, its #entry kept.
+    expect(new URL(page.url()).pathname + new URL(page.url()).hash).toBe('/personal/memory#guides/brand');
     await shoot('wiki-image');
   });
   expect(errors).toEqual([]);

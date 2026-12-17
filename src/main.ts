@@ -49,14 +49,14 @@ import { BrowserDeliveryAdapter, DeliveryDispatcher, WebhookDeliveryAdapter } fr
 import { PushDeliveryAdapter, vaultVapidKeys } from './collaboration/push-delivery.js';
 import { DesktopPushSockets } from './collaboration/desktop-push.js';
 import { NativePush } from './collaboration/native-push.js';
-import { hydrateEnvFile, hydrateSecretFiles, validateDeployment } from './config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles, validateDeployment } from './config/deployment.js';
 import { WorldHandoffService } from './world/handoff.js';
 import { sweepOrphanedServiceContainers } from './world/services.js';
 import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-restart.js';
 import { EntitlementQueueReconciler } from './platform/entitlement-queue-reconciler.js';
 import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifecycle.js';
 import type { WorldHandle } from './world/types.js';
-import type { KarmaxEvent } from './domain/types.js';
+import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
 const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
@@ -96,7 +96,7 @@ async function main() {
   // Both before anything reads process.env, and in this order: the env file may
   // itself name a NAME_FILE secret.
   const envFile = hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-  hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
+  await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
   const deployment = validateDeployment();
   const workerMode = process.env.KARMAX_WORKER_MODE ?? 'combined';
   if (!['combined', 'process'].includes(workerMode)) throw new Error('invalid KARMAX_WORKER_MODE');
@@ -275,16 +275,47 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // The store authorized agent approves requests only (wiki features/avatars § The judge): routes that forked it for
+  // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {
     const judges = await (await import('./platform/judge-migration.js')).retireJudgeRoutes(store);
-    if (judges) console.log(`  • Authorized agent approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} authorized agent(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
-  } catch (error) { console.error(`  • Authorized agent route migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // "Avatār" became "authorized agent" (#1316): the titles tavya gave autonomy's judges, untouched, take the new word (once).
+    if (judges) console.log(`  • Authorizer approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Authorizer(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Authorizer route migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // A task's Authorizer field (wiki features/task-authorizer): where an approving judge is installed, new tasks
+  // keep going to it, not to their creator: its scope's Task defaults name it (once).
   try {
-    await (await import('./platform/authorized-agent-migration.js')).renameAvatarTitles(store);
-  } catch (error) { console.error(`  • Authorized agent titles migration failed (retried at the next boot): ${(error as Error).message}`); }
+    const moved = await (await import('./platform/task-authorizer-migration.js')).migrateJudgesToAuthorizerField(store);
+    if (moved) console.log(`  • Task Authorizer: ${moved.settings.length} Task default(s) name their Authorizer, ${moved.kept.length} kept${moved.failures.length ? `; ${moved.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Task Authorizer migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // Approval budgets (wiki features/approval-budgets): Authorizers with no budget start at $10; people stay unlimited (once).
+  try {
+    const budgets = await (await import('./platform/approval-budget-migration.js')).migrateApprovalBudgets(store);
+    if (budgets) console.log(`  • Approval budgets: ${budgets.raised.length} Authorizer(s) start at $10, ${budgets.kept.length} kept their budget${budgets.failures.length ? `; ${budgets.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Approval budget migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The github tool added GitHub capabilities to the built-in levels: grants stored before (Authorizers, running
+  // tasks) get what their level gained, or they can no longer grant that level (once; wiki features/github-tool).
+  try {
+    const github = await (await import('./platform/github-capability-migration.js')).upgradeStoredGithubGrants(store);
+    if (github) console.log(`  • GitHub capabilities: ${github.upgraded.length} stored grant(s) upgraded${github.failures.length ? `; ${github.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • GitHub capabilities migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // repository:create joined the Developer defaults: customized Developer/Maintainer levels and stored grants of those
+  // levels (Authorizers, running tasks) get it, once; an admin who removes it afterwards keeps it removed (wiki features/github-tool).
+  try {
+    const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
+    if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
+  // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
+  try {
+    const sponsors = await (await import('./platform/automation-sponsor.js')).sponsorAutomations(store);
+    if (sponsors.backfilled.length || sponsors.responsored.length || sponsors.unsponsored.length || sponsors.failures.length)
+      console.log(`  • Automation sponsors: ${sponsors.backfilled.length} series given one, ${sponsors.responsored.length} whose sponsor left given another${sponsors.unsponsored.length ? `, ${sponsors.unsponsored.length} with nobody to sponsor them` : ''}${sponsors.failures.length ? `; ${sponsors.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Automation sponsors failed (retried at the next boot): ${(error as Error).message}`); }
+  // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
+  // and open decide tasks, untouched, take the new word (once).
+  try {
+    await (await import('./platform/authorizer-migration.js')).renameAuthorizerTitles(store);
+  } catch (error) { console.error(`  • Authorizer titles migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).
@@ -363,14 +394,19 @@ async function main() {
   const nativePush = new NativePush({ broker, log: (line) => console.warn(`[push] ${line}`) });
   // The desktop apps' pushes ride their console's /ws connection (wiki features/desktop-apps).
   const desktopPush = new DesktopPushSockets();
-  const delivery = new DeliveryDispatcher(store, {
+  const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
+    siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+    log: (line) => console.warn(`[push] ${line}`) });
+  const deliveryAdapters = {
     browser: new BrowserDeliveryAdapter(),
-    push: new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
-      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
-      log: (line) => console.warn(`[push] ${line}`) }),
+    push: pushDelivery,
     ...(process.env.KARMAX_EMAIL_DELIVERY_URL ? { email: new WebhookDeliveryAdapter(process.env.KARMAX_EMAIL_DELIVERY_URL, 'email') } : {}),
     ...(process.env.KARMAX_SLACK_DELIVERY_URL ? { slack: new WebhookDeliveryAdapter(process.env.KARMAX_SLACK_DELIVERY_URL, 'slack') } : {}),
-  }, async (id) => {
+  };
+  // What can reach a person is what these deliver (Store.alertReach; nothing queued for a channel without one).
+  store.deliveryChannels = new Set(Object.keys(deliveryAdapters) as DeliveryChannel[]);
+  store.desktopOnline = (deviceId) => desktopPush.connected(deviceId) > 0;
+  const delivery = new DeliveryDispatcher(store, deliveryAdapters, async (id) => {
     const user = await identity.userById(id);
     return user ? { id: user.id, name: user.name, email: user.email } : undefined;
   });
@@ -515,6 +551,7 @@ async function main() {
     // Exactly the channels wired into the DeliveryDispatcher above, so the console
     // can disable a switch it cannot honour instead of reporting a false "saved".
     pushKeys,
+    pushTest: (userId: string, urgency: import('./domain/types.js').Urgency) => pushDelivery.test(userId, urgency),
     nativePush,
     desktopPush,
     deliveryChannels: [
@@ -695,6 +732,16 @@ async function main() {
     historyTimer.unref();
     startupJobs.push(() => historyTimer.run());
   }
+  // Everything but tavya's computers is charged at cost from this release's
+  // first boot on (task #1484): recorded once, said at every boot.
+  {
+    const { COMPUTE_PRICE_MULTIPLIER, passThroughMultiplier } = await import('./domain/entitlements.js');
+    const rates = { openrouter: passThroughMultiplier('openrouter'), other: passThroughMultiplier(''), computers: COMPUTE_PRICE_MULTIPLIER };
+    const { since, recorded } = await store.startPassThroughPricing(Date.now(), rates);
+    const x = (n: number) => `×${Math.round(n * 10_000) / 10_000}`;
+    console.log(`  • Pricing: models, generation, dictation and app tools at cost + fees since ${new Date(since).toISOString()}`
+      + `${recorded ? ' (from this boot)' : ''} (OpenRouter ${x(rates.openrouter)}, other ${x(rates.other)}); computers ${x(rates.computers)}`);
+  }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),
   // close settled months of top-up credit and prune old holds.
@@ -778,19 +825,25 @@ async function main() {
   const coordinatorRevival = new AsyncInterval(() => api.reviveFailedCoordinators().then(() => undefined), 5 * 60_000);
   coordinatorRevival.unref();
   startupJobs.push(() => coordinatorRevival.run());
-  // Every organization has a CEO project, and every project a CEO (src/platform/ceo.ts);
-  // those made before that get theirs here.
+  // Every organization has a CEO project and its CEO there (src/platform/ceo.ts);
+  // those made before that get theirs here. Projects' CEOs come from the Task store.
   startupJobs.push(async () => {
-    const { ensureEveryCeo, refreshCoordinatorPrompts } = await import('./platform/ceo.js');
+    const { ensureEveryCeo, refreshCoordinatorPrompts, removeUntouchedProjectCeoDrafts, CEO_DRAFTS_REMOVED_KEY } = await import('./platform/ceo.js');
     await ensureEveryCeo({ api, store, tokens });
+    // The CEO drafts projects used to get, nobody touched: counted, and removed once allowed (wiki features/coordinator § CEOs).
+    if (!(await store.kvGet(CEO_DRAFTS_REMOVED_KEY))) {
+      const report = await removeUntouchedProjectCeoDrafts(store);
+      if (report.removed.length || report.kept.length)
+        console.log(`[karmax] project CEO drafts: ${report.removed.length} untouched ${report.applied ? 'removed' : 'to remove (not allowed yet)'}, ${report.kept.length} kept`);
+    }
     // Role prompts nobody edited take the current role text (wiki features/coordinator § Role prompt).
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });
   });
-  // …and the `autonomy` wiki pages tavya wrote, untouched (#1316; once, after the gateway listens: a wiki may publish to GitHub).
+  // …and the `autonomy` wiki pages tavya wrote, untouched (#1364; once, after the gateway listens: a wiki may publish to GitHub).
   startupJobs.push(async () => {
-    const { renameAvatarWikiPages } = await import('./platform/authorized-agent-migration.js');
-    await renameAvatarWikiPages({ store, api, tokens });
+    const { renameAuthorizerWikiPages } = await import('./platform/authorizer-migration.js');
+    await renameAuthorizerWikiPages({ store, api, tokens });
   });
   // Every organization's wiki is a Git repository, published where tavya hosts repositories.
   startupJobs.push(async () => {
@@ -876,8 +929,10 @@ async function main() {
 
     const recon = await reconcileTasks(store, client).catch(() => ({ checked: 0, settled: 0 }));
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
-    // An authorized agent's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
-    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up authorized agent calls:', error));
+    // An Authorizer's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
+    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Authorizer calls:', error));
+    // Environment changes a restart caught mid-check or mid-build (src/platform/environment-change-checks.ts).
+    await api.followEnvironmentChanges().catch((error) => console.warn('  • Could not follow environment changes:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -892,11 +947,14 @@ async function main() {
         if (r.settled) console.log(`  • Reconciled ${r.settled} task(s) whose workflow ended without publishing`);
       })
       .catch(() => undefined)
-      // Then the authorized agent calls whose tasks ended undecided: a request must not
+      // Then the Authorizer calls whose tasks ended undecided: a request must not
       // stay pending with nobody asked (#1208). After reconciling, which
       // settles a decide task that failed without publishing.
       .then(() => api.settleAvatarCalls())
-      .then(() => undefined, (error) => console.warn('  • Could not follow up authorized agent calls:', error));
+      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error))
+      // A confirmed environment change whose checks passed, a build that ended (in the worker, or by Build now).
+      .then(() => api.followEnvironmentChanges())
+      .then(() => undefined, (error) => console.warn('  • Could not follow environment changes:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 

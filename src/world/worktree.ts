@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { World, WorldHandle, WorldProvider, WorldSpec, WorldRepo, WorldCheckoutSpec, ExecOptions, ExecResult, WorldProcess, WorldProcessSpec, WorldPty, WorldPtySpec, worldRelativePath, worldRepos, worldWorkingDirectory } from './types.js';
 import { git, gitOrThrow, isGitRepo, ensureIdentity, isolatedGitEnvironment } from './git.js';
@@ -17,6 +17,7 @@ import { materializeGitCredential } from './git-credential.js';
 import { readRegularFilePrefix, regularFileSize } from './file-prefix.js';
 import { taskBranch } from '../domain/brand.js';
 import { PLATFORM_DIR, withoutPlatformPaths } from '../domain/changed-files.js';
+import { writeLocalFileStream } from './stream-to-world.js';
 
 const pexec = promisify(execFile);
 const managedRepoClones = new Map<string, Promise<string>>();
@@ -507,6 +508,9 @@ class WorktreeWorld implements World {
     await fs.promises.mkdir(path.dirname(abs), { recursive: true });
     await fs.promises.writeFile(abs, content);
   }
+  writeFileStream(relPath: string, chunks: AsyncIterable<Uint8Array>, options?: { expectedBytes?: number }): Promise<number> {
+    return writeLocalFileStream(this.filePath(relPath), chunks, options);
+  }
 
   async startProcess(spec: WorldProcessSpec): Promise<WorldProcess> {
     return startLocalProcess(this.handle.root, {
@@ -594,7 +598,15 @@ class WorktreeWorld implements World {
         await git(r.repo, ['worktree', 'prune']);
       });
     }
-    if (fs.existsSync(this.handle.root)) fs.rmSync(this.handle.root, { recursive: true, force: true });
+    if (!fs.existsSync(this.handle.root)) return;
+    try { fs.rmSync(this.handle.root, { recursive: true, force: true }); }
+    catch (error) {
+      // Read-only project data (a read-only resource, a part fetched in part) keeps
+      // its folders from being emptied: give them back their write permission first.
+      if ((error as NodeJS.ErrnoException).code !== 'EACCES' && (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+      spawnSync('chmod', ['-R', 'u+w', '--', this.handle.root]);
+      fs.rmSync(this.handle.root, { recursive: true, force: true });
+    }
   }
 
   private filePath(relPath: string): string {

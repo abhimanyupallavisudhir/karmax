@@ -1,0 +1,12 @@
+name: Apt sources
+description: >-
+  Repair the runner's apt sources before anything installs from apt: write an
+  empty ubuntu.sources again (actions/runner-images#15501, some AWS-hosted
+  ubuntu-26.04 runners) and drop the Microsoft source (403s, CI #3132). Run
+  apt installs through retry.sh beside this file.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/repair.sh"'

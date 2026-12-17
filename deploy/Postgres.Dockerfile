@@ -22,8 +22,20 @@ RUN set -eu; \
     esac; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl jq; \
-    curl -fsSL --retry 3 -o /usr/local/bin/wal-g "https://github.com/wal-g/wal-g/releases/download/v3.0.9/$asset"; \
-    echo "$sum  /usr/local/bin/wal-g" | sha256sum -c -; \
+    # Backoff as .github/actions/pinned-download/fetch.sh (the Actions cache
+    # cannot reach a Docker build): eight tries over ~3 min, a fresh query string
+    # each, a wrong checksum never kept. curl's own --retry 3 gave up after four
+    # 504s in 7 s (CI #3437, 2026-12-01, task #1142).
+    url="https://github.com/wal-g/wal-g/releases/download/v3.0.9/$asset"; delay=2; \
+    for attempt in 1 2 3 4 5 6 7 8; do \
+      target=$url; if [ "$attempt" -gt 1 ]; then target="$url?attempt=$attempt"; fi; \
+      if curl -fsSL --connect-timeout 20 --max-time 300 -o /usr/local/bin/wal-g "$target" \
+        && echo "$sum  /usr/local/bin/wal-g" | sha256sum -c --quiet -; then break; fi; \
+      rm -f /usr/local/bin/wal-g; \
+      if [ "$attempt" = 8 ]; then echo "wal-g: $url: gave up after 8 attempts" >&2; exit 1; fi; \
+      echo "wal-g: $url: download failed (attempt $attempt/8)" >&2; \
+      sleep "$delay"; delay=$(( delay * 2 > 60 ? 60 : delay * 2 )); \
+    done; \
     chmod 755 /usr/local/bin/wal-g; \
     apt-get purge -y --auto-remove curl; \
     rm -rf /var/lib/apt/lists/*; \

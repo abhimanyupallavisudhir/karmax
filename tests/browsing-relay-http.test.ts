@@ -35,6 +35,9 @@ let authorization: AuthorizationService;
 let org: string;
 let shop: { id: string; name: string };
 let port = 51_380;
+/** Signals sent to task workflows (a follow-up wakes a task). */
+let signals: Array<{ id: string; name: string; args: unknown[] }> = [];
+let api: KarmaxApi;
 const cleanup: Array<() => unknown> = [];
 
 beforeEach(async () => {
@@ -49,10 +52,12 @@ beforeEach(async () => {
   for (const user of ['abhi', 'jane']) await store.setOrganizationMembership(org, user, 'member');
   store.connectUserNames(() => ([['abhi', 'Abhimanyu'], ['jane', 'Jane'], ['owner', 'Olga']] as const).map(([id, name]) => ({ id, name })));
   const worlds = new WorldRegistry();
-  const client = { workflow: { getHandle: () => ({ terminate: async () => undefined, signal: async () => undefined,
+  signals = [];
+  const client = { workflow: { getHandle: (id: string) => ({ terminate: async () => undefined,
+    signal: async (name: string, ...args: unknown[]) => { signals.push({ id, name, args }); },
     executeUpdate: async () => ({}), query: async () => [], describe: async () => ({ status: { name: 'TERMINATED' } }) }) } } as any;
   const bus = new KarmaxBus();
-  const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, bus });
+  api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: directory, authorization, bus });
   gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, taskQueue: 'test',
     staticDir: path.resolve('web'), bus, contributions: new ContributionRegistry(), overlays: new Overlays(),
     agentInfo: { provider: 'mock', reason: 'relays' } });
@@ -148,7 +153,7 @@ describe('browsing relays through the gateway', () => {
     // A task's own token cannot make a person's computer its relay.
     const impostor = relayOf('abhi', await agent(mine.id, 'abhi'), sitePort);
     await until(() => impostor.handle.status().status === 'refused');
-    expect(impostor.handle.status().detail).toBe('Your sign-in expired. Sign in to tavya again.');
+    expect(impostor.handle.status().detail).toBe('Stopped: tavya did not accept this computer’s sign-in.');
     impostor.handle.stop();
 
     const { handle } = relayOf('abhi', await person('abhi'), sitePort);
@@ -164,9 +169,94 @@ describe('browsing relays through the gateway', () => {
     for (const sid of (gateway as any).sessions.keys()) if (String(sid).startsWith('session-abhi')) (gateway as any).sessions.delete(sid);
     await gateway.relayHub!.recheckRelays();
     await until(() => handle.status().status === 'refused');
-    expect(handle.status().detail).toBe('Your sign-in ended. Sign in to tavya again.');
+    expect(handle.status().detail).toBe('Stopped: this sign-in to tavya was signed out, here or elsewhere.');
     await until(() => p.status().relay.state !== 'online');
   }, 30_000);
+
+  it('an offline relay: the agent’s ask is a step under Needs you that ticks itself and wakes the task when the relay comes online', async () => {
+    const sitePort = await site();
+    const own = await task('abhi', 'Book a table');
+    const token = await agent(own.id, 'abhi');
+    // Waiting in Do on the step (software-dev RELAY_ONLINE_WAIT).
+    await store.saveView(own.id, { taskId: own.id, title: own.title, workflow: own.workflow, stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'human', reason: 'request', detail: 'Turn on browsing through your computer' }, actions: [{ name: 'followUp' }] } as any);
+    const { p, proxyPort } = await proxyOf(own.id, token, 'blocked');
+    await until(() => p.status().relay.state === 'offline');
+    expect(p.status().relay.message).toMatch(/use_person_computer \{site, ask: "person"\}/);
+    // The browser tool's ask, as the launcher sends it: through the task computer's proxy.
+    const asked = await (await fetch(`http://127.0.0.1:${proxyPort}/ask`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ owner: 'person', why: 'The restaurant’s site blocks cloud servers.' }) })).json() as any;
+    expect(asked).toMatchObject({ status: 'pending', online: false, message: expect.stringContaining('resumes by itself the moment it is online') });
+    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body.requestId).toBe(asked.requestId);
+    await until(async () => (await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'approval-requested'));
+    const todos = async () => (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
+    const [item] = await todos();
+    expect(item).toMatchObject({ title: 'Turn on browsing through your computer', mayDecide: true, done: false, dismiss: 'ignore' });
+    expect(item.body).toContain('The restaurant’s site blocks cloud servers.');
+    expect(item.body).toContain('`tavya relay --install`');
+    expect(item.actions).toBeUndefined();
+    // Nothing to click but Ignore: "Allow" is refused, it ticks itself.
+    expect((await call(await person('abhi'), 'POST', `/api/relay/requests/${asked.requestId}/allow`, {})).status).toBe(400);
+    expect(signals.filter((s) => s.id === own.id)).toEqual([]);
+
+    // The person turns the relay on.
+    const { handle } = relayOf('abhi', await person('abhi'), sitePort);
+    await until(() => handle.status().status === 'online');
+    await until(async () => (await todos())[0]?.done === true);
+    expect((await todos())[0]).toMatchObject({ done: true, doneBy: 'user:abhi' });
+    await until(() => signals.some((s) => s.id === own.id && s.name === 'followUp'));
+    const wake = signals.find((s) => s.id === own.id && s.name === 'followUp')!;
+    expect((wake.args[0] as { text: string }).text).toBe('Abhimanyu’s computer (“abhi’s laptop”) is online again: browsing through it works now. Continue the work that needed it.');
+    await until(async () => !(await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'approval-requested'));
+    await until(() => p.status().relay.state === 'online');
+    // Online, a new ask needs no step.
+    expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body).toMatchObject({ status: 'allowed', online: true });
+  });
+
+  it('what the relay tells an agent: mid-turn at once, waiting on it now, otherwise on its next turn without waking it', async () => {
+    const view = (t: { id: string; title: string; workflow: string }, extra: object) => store.saveView(t.id, { taskId: t.id, title: t.title, workflow: t.workflow,
+      actions: [{ name: 'followUp' }], ...extra } as any);
+    const working = await task('abhi', 'Working');
+    await view(working, { stage: 'do', status: 'active', agentTurn: { turnId: 't', role: 'do', state: 'running' } });
+    const resting = await task('abhi', 'Resting');
+    await view(resting, { stage: 'review', status: 'waiting' });
+    const waiting = await task('abhi', 'Waiting');
+    await view(waiting, { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: 'x' } });
+    const done = await task('abhi', 'Done');
+    await view(done, { stage: 'done', status: 'done' });
+    for (const t of [working, resting, waiting, done]) await api.relayNotice(t.id, `note for ${t.title}`, { wake: false });
+    await api.relayNotice(waiting.id, 'back', { wake: true });
+    expect(signals.filter((s) => s.name === 'followUp').map((s) => [s.id, (s.args[0] as { text: string }).text]))
+      .toEqual([[working.id, 'note for Working'], [waiting.id, 'back']]);
+    expect(await store.kvGet(`todo-ask-notices:${resting.id}`)).toContain('note for Resting');
+    expect(await store.kvGet(`todo-ask-notices:${waiting.id}`)).toContain('note for Waiting');
+    expect(await store.kvGet(`todo-ask-notices:${working.id}`)).toBeUndefined();
+    expect(await store.kvGet(`todo-ask-notices:${done.id}`)).toBeUndefined();
+  });
+
+  it('a step put aside on a task not waiting on it tells the agent on its next turn', async () => {
+    const own = await task('abhi', 'Book a table');
+    const token = await agent(own.id, 'abhi');
+    const asked = await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' });
+    expect(asked.body).toMatchObject({ status: 'pending', online: false });
+    const [item] = (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
+    expect((await call(await person('abhi'), item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body)).status).toBe(200);
+    // The wait checks again (connectionsChanged), and the agent's next turn reads why.
+    expect(signals.some((s) => s.id === own.id && s.name === 'connectionsChanged')).toBe(true);
+    expect(await store.kvGet(`todo-ask-notices:${own.id}`)).toContain('put aside \\"Turn on browsing through your computer\\"');
+  });
+
+  it('a step put aside while the task waits on it resumes the agent at once, not Review', async () => {
+    const own = await task('abhi', 'Book a table');
+    const token = await agent(own.id, 'abhi');
+    await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { why: 'Blocked.' });
+    await store.saveView(own.id, { taskId: own.id, title: own.title, workflow: own.workflow, actions: [{ name: 'followUp' }],
+      stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail: 'x' } } as any);
+    const [item] = (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
+    expect((await call(await person('abhi'), item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body)).status).toBe(200);
+    expect(signals.filter((s) => s.id === own.id && s.name === 'followUp').map((s) => (s.args[0] as { text: string }).text))
+      .toEqual([expect.stringContaining('without turning it on')]);
+  });
 
   it('another person’s task asks the owner, who alone decides — on their inbox and the task’s To-do', async () => {
     const sitePort = await site();
@@ -200,7 +290,7 @@ describe('browsing relays through the gateway', () => {
     for (const token of [await person('owner'), janeAgent, await person('jane')]) {
       const refused = await call(token, 'POST', `/api/relay/requests/${id}/allow`, {});
       expect(refused.status).toBe(403);
-      expect(refused.body.error).toBe('Only Abhimanyu (or the authorized agent they chose) can decide browsing through their “computer”: it is Abhimanyu’s own.');
+      expect(refused.body.error).toBe('Only Abhimanyu (or the Authorizer they chose) can decide browsing through their “computer”: it is Abhimanyu’s own.');
     }
     // Abhimanyu allows it, from the item's own action.
     const allow = item.actions[0];

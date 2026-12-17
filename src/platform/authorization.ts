@@ -1,6 +1,6 @@
 import * as __asyncCollections from '../util/async-collections.js';
 import type { Store } from '../store/db.js';
-import { Capability, CAPABILITIES, DEVELOPER_WORKSPACE_CAPABILITIES, allows, attenuate } from './capabilities.js';
+import { Capability, CAPABILITIES, DEVELOPER_WORKSPACE_CAPABILITIES, allows, attenuate, withoutVaultRead } from './capabilities.js';
 import { SHIPPED_BUILTIN_PROFILES } from './builtin-profile-history.js';
 import { ConflictError, NotFoundError, ValidationError } from './errors.js';
 import type { AuthorizationSelection, ProjectMembership } from '../domain/types.js';
@@ -95,7 +95,7 @@ const PROJECT_GRANT_CEILING: Capability[] = [
   'use-card:*',
   'resolve-decision', 'confirm-decision', 'merge-into:*',
   'organization:read', 'organization:member:read', 'team:*', 'repository:*', 'inbox:*',
-  'github:actions:*', 'diagnostic:read', 'process:read', 'review:approve',
+  'github:*', 'diagnostic:read', 'process:read', 'review:approve',
 ];
 
 export const ORGANIZATION_GRANT_CEILING: Capability[] = [
@@ -107,7 +107,7 @@ export const ORGANIZATION_GRANT_CEILING: Capability[] = [
   'task:*', 'queue:*', 'workflow:read', 'workflow:edit', 'profile:*',
   'credential:*', 'credential:reveal', 'vault:store', 'connection:use', 'use-credential:*', 'skill:write', 'payment:*', 'use-card:*',
   'resolve-decision', 'confirm-decision', 'merge-into:*',
-  'github:actions:*', 'diagnostic:read', 'process:read', 'review:approve',
+  'github:*', 'diagnostic:read', 'process:read', 'review:approve',
 ];
 
 /** What only a Super-administrator (or God) may do inside an organization:
@@ -125,7 +125,7 @@ const administrator: Capability[] = [
   'credential:read', 'credential:write', 'vault:store', 'connection:use', 'use-credential:*', 'skill:write',
   'payment:read', 'use-card:*',
   'resolve-decision', 'confirm-decision', 'merge-into:*',
-  'github:actions:*', 'diagnostic:read', 'process:read', 'review:approve',
+  'github:*', 'diagnostic:read', 'process:read', 'review:approve',
 ];
 
 /** The six canonical levels are deliberately job-shaped, not permission checklists. */
@@ -161,7 +161,7 @@ export const DEFAULT_AUTHORIZATION_PROFILES: AuthorizationProfile[] = [
   },
   {
     id: 'god', name: 'God', builtin: true,
-    description: 'Unrestricted global operation across every organization and the installation.',
+    description: 'Unrestricted global operation across every organization and the installation, except reading the vault of an organization it is not a member of.',
     capabilities: ['*'],
   },
 ];
@@ -179,7 +179,13 @@ const PREVIOUS_BUILTIN_DESCRIPTIONS: Record<string, string> = {
 
 /** The organization ceiling before vault read access was its own capability:
  * Administrator was this whole set, which historical profiles still match. */
-const PREVIOUS_ORGANIZATION_GRANT_CEILING: Capability[] = ORGANIZATION_GRANT_CEILING.filter((capability) => capability !== 'credential:reveal' && capability !== 'project:secret:use' && capability !== 'project:files:share');
+const PREVIOUS_ORGANIZATION_GRANT_CEILING: Capability[] = ORGANIZATION_GRANT_CEILING
+  .filter((capability) => capability !== 'credential:reveal' && capability !== 'project:secret:use' && capability !== 'project:files:share')
+  // The github tool's capabilities came later; until then the family was Actions only.
+  .map((capability) => capability === 'github:*' ? 'github:actions:*' : capability);
+/** The GitHub capabilities the github tool added to the Developer workspace
+ * defaults: no historical profile had them. */
+const GITHUB_TOOL_CAPABILITIES: Capability[] = ['github:issues:write', 'github:pulls:write', 'github:releases:write'];
 
 const PREVIOUS_BUILTIN_CAPABILITIES = {
   developer: [
@@ -217,7 +223,8 @@ const LEGACY_BUILTIN_CAPABILITIES: Partial<Record<AuthorizationProfileId, Capabi
   ]],
   maintainer: [PREVIOUS_BUILTIN_CAPABILITIES.maintainer!,
     // workflow:install releases predate organization:wiki:write.
-    [...maintainer.filter((capability) => capability !== 'organization:wiki:write' && capability !== 'project:secret:use' && capability !== 'project:files:share'), 'workflow:install'],
+    [...maintainer.filter((capability) => capability !== 'organization:wiki:write' && capability !== 'project:secret:use' && capability !== 'project:files:share'
+      && capability !== 'repository:create' && !GITHUB_TOOL_CAPABILITIES.includes(capability)), 'workflow:install'],
     // With workflow:install (before it became global authority), with and without `review:approve`…
     [...PREVIOUS_BUILTIN_CAPABILITIES.maintainer!, 'workflow:install'],
     [...PREVIOUS_BUILTIN_CAPABILITIES.maintainer!.filter((capability) => capability !== 'review:approve'), 'workflow:install'],
@@ -278,6 +285,13 @@ export function* capabilityPolicy(principalId: string, projectId?: string, organ
     let caps = grant.capabilities ? attenuate(p.capabilities, grant.capabilities) : p.capabilities;
     if (grant.scopeKey.startsWith('project:')) caps = attenuate(caps, PROJECT_GRANT_CEILING);
     else if (grant.scopeKey.startsWith('organization:')) caps = attenuate(caps, ORGANIZATION_GRANT_CEILING);
+    // Installation authority is not authority over a tenant's secrets (OB-1,
+    // wiki planned/operator-blind-secrets): inside an organization, a person's
+    // global grant (God) reads its vault only if they are a member of it — a
+    // fact its members see. Everything else God may do there, it still may.
+    else if (resolvedOrganizationId && principalId.startsWith('user:') && allows(caps, 'credential:reveal')
+      && !(yield* capabilityRead<boolean>('orgMember', resolvedOrganizationId, principalId.slice(5))))
+      caps = withoutVaultRead(caps);
     for (const cap of caps) out.add(cap);
   }
   // Team and @all project access are durable principals, not UI aliases.
@@ -652,7 +666,10 @@ export class AuthorizationService {
     } else if (normalized.scope === 'organization') {
       principal = (await this.capabilities(principalId, undefined, organizationId));
     } else {
-      principal = (await this.capabilities(principalId));
+      // A global (God) task still works in its project's organization, and
+      // holds there only what its starter does (OB-1: no vault read outside
+      // the starter's own organizations).
+      principal = (await this.capabilities(principalId, undefined, organizationId));
     }
     const capabilities = attenuate(ceiling, principal);
     return {

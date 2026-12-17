@@ -62,6 +62,20 @@ it('reads files from Git and from data, as text, binary, ranges and 304s', async
   expect(ranged.status).toBe(206);
   expect(ranged.headers.get('content-range')).toBe(`bytes 100-199/${f.binary.length}`);
   expect(Buffer.from(await ranged.arrayBuffer()).equals(f.binary.subarray(100, 200))).toBe(true);
+  // A player's first request, `bytes=0-`, is a 206 like the artifact routes' (it was a 200:
+  // Safari and Chrome's media stack read that as a server that cannot seek).
+  const first = await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=0-' });
+  expect(first.status).toBe(206);
+  expect(first.headers.get('content-range')).toBe(`bytes 0-${f.binary.length - 1}/${f.binary.length}`);
+  expect(first.headers.get('content-length')).toBe(String(f.binary.length));
+  expect(first.headers.get('accept-ranges')).toBe('bytes');
+  expect(Buffer.from(await first.arrayBuffer()).equals(f.binary)).toBe(true);
+  const unsatisfiable = await f.get('site/logo.bin', f.viewer, true, { range: `bytes=${f.binary.length}-` });
+  expect(unsatisfiable.status).toBe(416);
+  expect(unsatisfiable.headers.get('content-range')).toBe(`bytes */${f.binary.length}`);
+  // Several ranges, or an end before the start, are ignored (RFC 9110): the whole file.
+  expect((await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=0-1,5-6' })).status).toBe(200);
+  expect((await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=9-3' })).status).toBe(200);
   const unchanged = await f.get('site/README.md', f.viewer, true, { 'if-none-match': `"${(await (await f.get('site/README.md', f.viewer)).json()).version}"` });
   expect(unchanged.status).toBe(304);
 
@@ -144,7 +158,9 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   // Off until the organization turns public links on (the conversations setting).
   expect(await (await shares('site/src', maintainer)).json()).toMatchObject({ enabled: false, canShare: true, url: null,
     settings: { scope: 'organization', canManage: false } });
-  expect((await shares('site/src', maintainer, 'POST')).status).toBe(403);
+  const off = await shares('site/src', maintainer, 'POST');
+  expect(off.status).toBe(409);
+  expect(await off.json()).toMatchObject({ code: 'feature_off' });
   await f.store.kvSet(`conversation-sharing:organization:${f.project.organizationId}`, 'enabled');
   // Sharing project files is its own capability: Project maintainers and up.
   expect((await shares('site/src', developer, 'POST')).status).toBe(403);
@@ -200,6 +216,32 @@ it('shares a fixed snapshot of a folder or file by public link, when the organiz
   expect((await pub(csvId)).status).toBe(404);
   await f.store.kvDelete(`conversation-sharing:project:${f.project.id}`);
   expect((await pub(csvId)).status).toBe(200);
+});
+
+it('serves a shared page that could run script or draw a form only as a download, never at tavya.io (wiki features/share-review-info)', async () => {
+  const f = await fixture();
+  fs.writeFileSync(path.join(f.site.work, 'src/login.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  sh(f.site.work, 'add', '-A');
+  sh(f.site.work, 'commit', '-qm', 'svg');
+  sh(f.site.work, 'push', '-q', f.site.bare, 'main');
+  const { capsOf } = await import('./helpers/project-files-fixture.js');
+  const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
+  await f.store.kvSet(`conversation-sharing:organization:${f.project.organizationId}`, 'enabled');
+  const share = async (target: string) => (await (await fetch(`${f.server.url}/api/projects/${f.project.id}/file-shares?path=${encodeURIComponent(target)}`,
+    { method: 'POST', headers: { authorization: `Bearer ${maintainer}` } })).json() as any).url.split('/').pop();
+  const raw = (id: string, query = '') => fetch(`${f.server.url}/api/shared-files/${id}/raw?path=${query}`);
+  const svg = await raw(await share('site/src/login.svg'));
+  expect(svg.status).toBe(200);
+  // Still an image (the page draws it with <img>), but opened it downloads, and runs nothing.
+  expect(svg.headers.get('content-type')).toBe('image/svg+xml');
+  expect(svg.headers.get('content-disposition')).toBe('attachment; filename="login.svg"');
+  expect(svg.headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
+  // Text stays inline, as before; so does a file of a shared folder that is not a page.
+  const text = await raw(await share('site/src/app.ts'));
+  expect(text.headers.get('content-disposition')).toMatch(/^inline/);
+  const folder = await share('site/src');
+  expect((await raw(folder, 'login.svg')).headers.get('content-disposition')).toMatch(/^attachment/);
+  expect((await raw(folder, 'app.ts')).headers.get('content-disposition')).toMatch(/^inline/);
 });
 
 it('shows another branch where a repository has it, a task by its branch, and where an agent’s cited file is', async () => {

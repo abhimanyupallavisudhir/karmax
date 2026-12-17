@@ -53,7 +53,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     setTimeout(() => send({ id: msg.id, result: {} }), 100);
   }
   else if (msg.method === 'turn/start') {
-    // Codes from the pinned Codex protocol (0.174.0 has no usageLimitReached; audit R-10).
+    // Codes from the pinned Codex protocol (0.177.3 has no usageLimitReached; audit R-10).
     if (process.env.STUB_MODE === 'rpc-spend-limit') { send({ id: msg.id, error: { code: -32000, message: 'Your API project has reached its spend limit.', data: { codexErrorInfo: 'projectSpendLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-limit')) { send({ id: msg.id, error: { code: -32000, message: 'try again in 20s', data: { codexErrorInfo: process.env.STUB_MODE === 'rpc-limit-rate' ? 'rateLimitExceeded' : 'usageLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-local-')) { send({ id: msg.id, error: { code: -32603, message: process.env.STUB_MODE === 'rpc-local-disk' ? 'Disk quota exceeded' : 'npm registry HTTP 401 unauthorized' } }); return; }
@@ -98,7 +98,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       } });
     }
     else if (mode === 'cyber-block' || mode === 'bio-block') {
-      // Codex's own wording for these blocks (0.174.0 binary): neither says "safety systems".
+      // Codex's own wording for these blocks (0.177.3 binary): neither says "safety systems".
       send({ method: 'error', params: {
         error: mode === 'cyber-block'
           ? { message: 'This request has been flagged for possible cybersecurity risk.', codexErrorInfo: 'cyberPolicy' }
@@ -231,7 +231,7 @@ describe('CodexAdapter app-server security policy', () => {
   });
 
   // A sub-agent's thread reports its turns on the main agent's connection
-  // (#1103): recorded from Codex 0.174.0 by scripts/record-codex-subagent-events.mjs.
+  // (#1103): recorded from Codex 0.177.3 by scripts/record-codex-subagent-events.mjs.
   const SUBAGENT_EVENTS = path.join(import.meta.dirname, 'fixtures', 'codex-subagent-events.json');
   const replay = (mode = 'replay', ctx: any = {}) => {
     process.env.STUB_REPLAY = SUBAGENT_EVENTS;

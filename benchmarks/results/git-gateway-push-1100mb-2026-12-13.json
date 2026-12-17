@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-13T03:54:42.067Z",
+  "node": "v22.16.0",
+  "cpus": 8,
+  "memoryMb": 8342,
+  "note": "RSS is of the process running the gateway; the fake GitHub runs in another process.",
+  "runs": [
+    {
+      "label": "one push of 1100 MB",
+      "pushes": 1,
+      "bytes": 1153786561,
+      "ms": 191469,
+      "mbPerSecond": 6,
+      "rssBeforeMb": 79,
+      "rssPeakMb": 99,
+      "rssGrowthMb": 20,
+      "heapPeakMb": 10
+    },
+    {
+      "label": "four concurrent pushes of 275 MB",
+      "pushes": 4,
+      "bytes": 1153787802,
+      "ms": 24318,
+      "mbPerSecond": 47,
+      "rssBeforeMb": 122,
+      "rssPeakMb": 131,
+      "rssGrowthMb": 9,
+      "heapPeakMb": 15
+    }
+  ]
+}

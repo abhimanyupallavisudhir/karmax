@@ -1,18 +1,22 @@
 import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { askReachNoticeKey } from '../domain/alert-reach.js';
+import { installGithubGateway } from '../world/github-gateway-config.js';
+import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
+import { ANY_PROVIDER, applyComputer, describeMachine, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
   MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
-import { forkCut, forkSourceRole } from '../domain/forks.js';
-import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
+import { MAIN_AGENT, conversationAgentKeys, conversationFor, participantLabel, participantLabels, withPlatformNotices, workDigest } from '../domain/participants.js';
+import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../domain/forks.js';
+import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { refreshedPrBody } from '../integrations/pr-description.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -23,7 +27,7 @@ import { notifyChildSettlement } from '../platform/child-settlement.js';
 import { coordinatorTurnPrompt } from '../domain/coordinator.js';
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { snapshotReplayHistories } from './replay-histories.js';
-import { turnPlatformRequest } from '../agent/platform-request.js';
+import { turnPlatformAccess, turnPlatformRequest } from '../agent/platform-request.js';
 import { acquireConfirmLock } from './confirm-lock.js';
 import { scriptOutput, reviewFiles } from './result-bounds.js';
 import { mapBatches } from '../util/async-batch.js';
@@ -52,10 +56,13 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
+import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
-import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
+import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
+import { attemptRestart, recordAttemptFailure } from './attempt-process.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -63,7 +70,7 @@ import { WorldBusy } from '../world/shared-coordination.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
-import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, syncIncludedModelUsage } from '../agent/included-model.js';
+import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
 import { creditRail, issueGatewayToken, openRouterTurnAuth, proxyRoot, proxyTurnAuth, revokeGatewayToken, type CreditRail } from '../agent/model-gateways.js';
 import {
   apiKeyEnv,
@@ -82,6 +89,7 @@ import {
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
+import { AgentMadeNoProgress, ProviderKeepsFailing, providerTraceOf, sameContext, type ProviderTrace } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
 import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
@@ -102,9 +110,10 @@ import { CredentialBroker } from '../autonomy/broker.js';
 import { VaultItems, removeTurnKeys, turnKeyDirectory } from '../autonomy/vault-items.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { engineFor } from '../platform/authz/index.js';
+import { judgeConfirmation } from '../platform/authz/rules/requests.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
-import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf, turnApprovals } from '../platform/task-authority.js';
 import { reportNarrowedAuthority, type NarrowedAuthority } from '../platform/narrowed-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
@@ -112,6 +121,9 @@ import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
 import { recordGitLandings, type GitLanding } from '../world/git-file-activity.js';
 import { projectRepositoryCredential } from '../world/project-files.js';
+import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
+import { turnIsolation } from '../world/turn-isolation.js';
+import { makeAgentCheckoutActivities } from './agent-checkouts.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
@@ -160,23 +172,23 @@ import {
 } from '../integrations/ci-triage.js';
 import { claimSharedFailureNotice, ensureSharedRepair, repairsWorkflow, type SharedFailure } from '../integrations/shared-ci-failures.js';
 import { isGithubWorkflowPermissionRejection, type GitHubRepositoryPermission } from '../integrations/github-app.js';
-import { mergeCapableUsers } from '../integrations/github-merge-rights.js';
+import { GitHubUnreachableError, githubRefused, mergeCapableUsers, mergePermission } from '../integrations/github-merge-rights.js';
 import { observeGithubRateLimits } from '../integrations/github-http.js';
 import { connectionHoldsTask } from '../integrations/connection-requests.js';
 import { openTaskRequests } from '../platform/settled-requests.js';
 import { cloudGitSource, type CloudGitSource } from '../world/cloud-source.js';
 import { PaymentProvider, PaymentRegistry, BudgetService, paymentPromptContext } from '../autonomy/payments.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
-import { fillViaCdp } from '../autonomy/fill.js';
-import { fillCardInWorld, BILLING_FIELDS } from '../autonomy/card-fill.js';
+import { fillCardInWorld, fillCardViaCdp } from '../autonomy/card-fill.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
+import { BROWSER_PORT_NOTE } from '../autonomy/cdp-endpoint.js';
 import { ConfigHomeManager, tokenToInject } from '../autonomy/config-homes.js';
 import { findProviderSession, materializeFork } from '../agent/fork.js';
 import { CodexHistoryError } from '../agent/codex-history.js';
 import { importWithPanagent, reuseNativeImport, stableImportSessionId, looksLikeConversationUrl, publicConversationShare, type PanagentSource } from '../agent/panagent.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { publicShare, publicConversationHtml } from '../gateway/conversation-sharing.js';
-import { carryClaudeSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
+import { carryClaudeSession, claudeHomeHoldsSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
@@ -195,14 +207,16 @@ import { conversationImportObjectKey } from '../store/conversation-imports.js';
 import { ensureProjectWikiRepositoryAsync, PROJECT_WIKI_BRANCH, setProjectWikiRemote } from '../wiki/repository.js';
 import { ensureProjectWikiRemote, projectWikiRemoteReady } from '../wiki/project-wiki-remote.js';
 import { ProjectGithubAccess } from '../integrations/project-github-access.js';
-import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
+import { RepositoryAccessRequests, withdrawRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
+import { inputParamValues } from '../platform/effective-params.js';
+import { startedLandingAuthority } from '../platform/task-start.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
-import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
+import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
 import { newId } from '../util/id.js';
 import { SIG_AGENT_TURN_STATE } from '../workflows/names.js';
@@ -232,7 +246,7 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
+import { SESSION_RENEWED_TITLES, keepsNotes, longRunningOn, notesAgent } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
@@ -289,6 +303,12 @@ function providerUnavailable(error: unknown): unknown {
  * frees it, so the workflow waits for room on its own schedule, for hours,
  * instead of the activity retrying at once and then a person being asked
  * after twenty minutes (failures.ts CAPACITY_WAIT_LIMIT_MS). */
+/** A refusal a task waits out (a full provider, every machine in use), not one a person must fix (credit spent). */
+function waitsForRoom(error: unknown): boolean {
+  const room = capacityCause(error);
+  return Boolean(room) && room!.name !== 'ComputeCreditExhausted';
+}
+
 function capacityFailure(error: unknown): ApplicationFailure | undefined {
   for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
     if (cause instanceof ProviderCapacityFull || (cause as { name?: string }).name === 'ProviderCapacityFull') {
@@ -316,6 +336,17 @@ function unfitFailure(error: unknown): ApplicationFailure | undefined {
   return undefined;
 }
 
+/** tavya's own database out of reach or overloaded while the turn recorded
+ * what it did: infrastructure the retry rides out (it resumes the session),
+ * never the model provider's outage, which its 503 looked like (2026-12-09:
+ * turns "provider unavailable" after a PostgreSQL restart). */
+function tavyaDatabaseOutage(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++)
+    if (cause instanceof DatabaseUnavailableError || cause instanceof DatabaseCapacityError || cause instanceof DatabaseQueueTimeoutError)
+      return true;
+  return false;
+}
+
 /**
  * Tag a thrown turn error for Temporal's retry policy (the `turns` proxy in the
  * workflows) — see src/workflows/failures.ts for the taxonomy. Original
@@ -332,9 +363,13 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // their retryable infrastructure classification through this outer boundary.
   if (err instanceof AdmissionBackpressureError || err instanceof AgentAdmissionInfrastructureError
     || err instanceof AgentResourcesUnavailableError || err instanceof AgentChannelLost || err instanceof RemoteAgentCliUnavailable
-    || err instanceof AgentToolsUnavailable) {
+    || err instanceof AgentToolsUnavailable || tavyaDatabaseOutage(err)) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
+  // The model kept answering without doing anything (no-progress.ts): a person
+  // decides, with Retry continuing the session; no Resolve turn, no blind retry.
+  if (err instanceof AgentMadeNoProgress) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause,
+    ...(err instanceof ProviderKeepsFailing ? { details: [{ stuck: err.trace }] } : {}) });
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
     const failure = err instanceof ProviderPolicyFailure ? err : new ProviderPolicyFailure(err, provider);
     return ApplicationFailure.create({
@@ -382,7 +417,7 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // once; the workflow waits it out and continues the session
   // (failures.ts PROVIDER_WAIT_MS), and asks a person only after that.
   const outage = modelProviderUnavailable(err);
-  if (outage !== undefined) return providerOutageFailure(msg, outage, cause);
+  if (outage !== undefined) return providerOutageFailure(msg, outage, cause, providerTraceOf(err));
   if (isTransportError(err)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   return ApplicationFailure.create({ message: msg, type: 'agent-error', nonRetryable: true, cause });
 }
@@ -399,16 +434,27 @@ interface StoppedTurn {
   /** How many of the conversation's messages the stopped turn had read. */
   seen: number;
   at: number;
-  reason?: 'compute' | 'provider';
+  /** `no-progress`: the no-progress guard stopped it (agent/no-progress.ts) and a person's Retry continues it. */
+  reason?: 'compute' | 'provider' | 'no-progress';
   detail?: string;
+  /** The config home of the login the stopped turn ran on, which holds its
+   * session ('(profile)' for none): the continuation may be leased another. */
+  home?: string;
+  /** The conversation's size (tokens) when its model provider failed it, the
+   * steps that finished in the stopped turn, and its model (so-arena#6): a
+   * continuation with none finished, on the same model, is at the size the
+   * provider fails (TurnInput.stuckContext). */
+  context?: number;
+  finished?: number;
+  model?: string;
 }
 const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
 
 /** A turn its model provider failed temporarily: infrastructure, waited out by
  * the workflow rather than retried at once (`providerOutage` in failures.ts). */
-function providerOutageFailure(message: string, reason: string, cause?: Error): ApplicationFailure {
+function providerOutageFailure(message: string, reason: string, cause?: Error, trace?: ProviderTrace): ApplicationFailure {
   return ApplicationFailure.create({ message, type: 'agent-infra', nonRetryable: true, cause,
-    details: [{ outage: 'provider', reason }] });
+    details: [{ outage: 'provider', reason, ...(trace ? { trace } : {}) }] });
 }
 
 /** A classified turn failure's provider outage (providerOutageFailure): its reason, else undefined. */
@@ -532,36 +578,53 @@ export interface CoreActivityDeps {
 /** What the PR stage puts on the pull request it opens for the task. */
 export interface OpenPrDetails {
   title?: string;
-  /** Human-facing summary of the work — normally the task's review info. */
+  /** The task's review summary: an agent's `signal_completion` summary, or
+   *  the count of changed files buildReview writes when there is none. */
   summary?: string;
+  /** The main agent's newest reply, written for the task's own conversation:
+   *  published only where the conversation's readers are (a private repository). */
+  report?: string;
+  /** What the agent wrote for the pull request itself (open_pr's `description`):
+   *  published wherever the pull request is. */
+  description?: string;
+  /** How many files the task changed, for the line a pull request says without any of these. */
+  changedFileCount?: number;
 }
 
-/** The PR description: the task's own summary, plus the provenance line that
- *  correlates the pull request back to the karmax task (also what the webhook
- *  dispatcher's branch matching relies on being true). */
-function prBody(handle: WorldHandle, details: OpenPrDetails, num?: number, repoName?: string, requestedBy?: string): string {
-  const summary = details.summary?.trim() || '_No review summary was recorded for this task._';
+/** Who can read a pull request: the people of a private repository, or anyone. */
+export type PullRequestReaders = 'private' | 'public';
+
+/**
+ * What a pull request says (wiki features/pr-descriptions). Text reaches a
+ * pull request only where its author wrote it for: the agent's `description`
+ * anywhere; its report, written for the task's private conversation, only in
+ * a private repository. Otherwise the count of changed files.
+ */
+export function pullRequestText(details: OpenPrDetails, readers: PullRequestReaders): string {
+  const description = details.description?.trim();
+  if (description) return description;
+  const summary = details.summary?.trim();
+  if (readers === 'private') {
+    const report = details.report?.trim();
+    if (report) return report;
+    if (summary && !isGitDerivedReviewSummary(summary)) return summary;
+  }
+  if (summary && isGitDerivedReviewSummary(summary)) return summary;
+  return details.changedFileCount !== undefined ? gitDerivedReviewSummary(details.changedFileCount)
+    : '_No description was written for this pull request._';
+}
+
+/** The provenance beneath the description that correlates the pull request
+ *  back to the karmax task (also what the webhook dispatcher's branch matching
+ *  relies on being true). */
+function prFooter(handle: WorldHandle, num?: number, repoName?: string, requestedBy?: string): string {
   const task = num != null ? `${BRAND} task #${num} (\`${handle.id}\`)` : `${BRAND} task \`${handle.id}\``;
   // Opened as the App for someone with no GitHub account: never silently.
   const requester = requestedBy
-    ? `\n\nRequested in ${BRAND} by ${requestedBy.replace(/\s+/g, ' ').slice(0, 200)}, who has no GitHub account linked; `
-      + `the ${BRAND} GitHub App opened this pull request for them.`
+    ? `Requested in ${BRAND} by ${requestedBy.replace(/\s+/g, ' ').slice(0, 200)}, who has no GitHub account linked; `
+      + `the ${BRAND} GitHub App opened this pull request for them.\n\n`
     : '';
-  const provenance = `${requester}\n\n---\n${task} · branch \`${handle.branch}\`${repoName ? ` · repo \`${repoName}\`` : ''}`;
-  const suffix = '\n… (summary truncated)';
-  const budget = Math.max(0, 65_536 - Buffer.byteLength(provenance + suffix));
-  let bounded = summary;
-  if (Buffer.byteLength(summary) > budget) {
-    let bytes = 0;
-    bounded = '';
-    for (const character of summary) {
-      bytes += Buffer.byteLength(character);
-      if (bytes > budget) break;
-      bounded += character;
-    }
-    bounded += suffix;
-  }
-  return bounded + provenance;
+  return `${requester}---\n${task} · branch \`${handle.branch}\`${repoName ? ` · repo \`${repoName}\`` : ''}`;
 }
 
 /** Why a fork of a private repository cannot be worked on yet, and the two ways
@@ -575,15 +638,14 @@ export function privateUpstreamGuidance(fork: Repository): string {
 }
 
 /** A proposal to someone else's repository carries only what its maintainers
- * need: the change's description, without this deployment's task references. */
-function upstreamPrBody(details: OpenPrDetails, title: string, commits: string[] = []): string {
-  const written = details.summary?.trim();
-  // The git-derived review summary ("1 file(s) changed.") tells a maintainer
-  // nothing; the commits describe the change, as GitHub's own fork PRs do.
+ * need: the change's description, without this deployment's task references.
+ * Its maintainers are not the task's conversation, so only what the agent wrote
+ * for the pull request reaches them; else the commits describe the change, as
+ * GitHub's own fork PRs do. */
+function upstreamPrText(details: OpenPrDetails, title: string, commits: string[] = []): string {
   const fromCommits = commits.length === 1 ? commits[0]
     : commits.length > 1 ? commits.map((message) => `- ${message.split('\n')[0]}`).join('\n') : '';
-  const summary = (written && !isGitDerivedReviewSummary(written) ? written : fromCommits || written) || title;
-  return summary.length > 60_000 ? `${summary.slice(0, 60_000)}\n… (summary truncated)` : summary;
+  return details.description?.trim() || fromCommits || title;
 }
 
 
@@ -773,6 +835,18 @@ export interface RunAgentTurnArgs {
   /** `session` was made under this other login (its config home): the turn
    *  carries it to the leased one, or starts afresh where it cannot. */
   sessionHome?: string;
+  /** Concurrent agents: the called-in agent's own checkout. Its turn runs
+   * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
+   * `worldHandle` stays the world's. */
+  agentCheckout?: import('../domain/types.js').AgentCheckout;
+  /** Concurrent agents: the other agents working in this world as the turn
+   * starts, and their trees (read-only to this agent): the task checkout
+   * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
+  peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
+  /** Concurrent agents (part C): its processes carry `TAVYA_AGENT` (the share
+   * guard tells agents apart by it) and, where the world gives root, it runs
+   * in its own mount namespace with the other agents' trees read only. */
+  concurrent?: boolean;
 }
 
 export interface PrepareChildArgs {
@@ -926,7 +1000,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one forking the project's authorized agent (made while
+   * the routes it was made with; one forking the project's Authorizer (made while
    * it still answered and reviewed, before 2026-12-02), or any task that is
    * gone, runs as the role's default agent — the plain agent its project's
    * routes now are (wiki features/avatars § The judge) — rather than a fork
@@ -948,7 +1022,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // An agent that forks an Avatar its task's creator may call acts for it
     // (src/platform/avatars.ts); its instructions are the forked conversation.
     const avatar = (await avatarForRole(store, task, role));
-    return { avatar, profile: applyAgentSpec(base, task.agents?.[role]) };
+    // A fork that names no model runs on its source's (stored ones made before
+    // #1423 named only the harness, and ran on the role's Task default).
+    const spec = task.agents?.[role];
+    const own = spec?.resumeFrom?.taskId && !spec.model ? inheritForkAgent(spec, await forkSourceRan(store, spec.resumeFrom, role)) : spec;
+    return { avatar, profile: applyAgentSpec(base, own) };
   };
 
   const organizationGitProfilesFor = async (projectId?: string) => new GitProfiles(
@@ -1030,6 +1108,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       typeof profileName === 'string' ? profileName : undefined));
   };
 
+  /** What a setup's steps are scrubbed with: every secret the task has received, read again before each write. */
+  async function setupScrubber(taskId: string) {
+    const secrets = new TaskSecrets({ store, broker: deps.broker, cardDetails: paymentCardDetails(store, deps.paymentRegistry) },
+      (await secretScope(store, taskId)));
+    return () => secrets.refresh();
+  }
   async function record(taskId: string, type: string, payload: Record<string, unknown>) {
     const ev = { type, taskId, ts: Date.now(), payload };
     const seq = (await store.appendEvent(ev));
@@ -1127,7 +1211,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const projectId = String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? '');
     const project = projectId ? await store.getProject(projectId) : undefined;
     if (!fromGb || !project) return { growth: { kind: 'ask', neededGb: fromGb, maxGb: fromGb }, fromGb };
-    const data = await setupDataNeed(store, projectId).catch(() => undefined);
+    const data = await setupDataNeed(store, projectId, {}, { taskId }).catch(() => undefined);
     const neededGb = outgrownDiskGb(measuredGb ?? fromGb, data?.bytes ?? 0);
     const config = await store.effectiveTaskConfig(project, taskId).catch(() => undefined);
     const any = isAnyProvider(config?.worldProvider);
@@ -1297,6 +1381,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
    *  the world's user-owned git profile (stamped on the handle at creation) →
    *  GIT_SSH_COMMAND / GH_TOKEN, per subprocess. Only legacy worlds without a
    *  human owner retain host fallback. */
+  /** A cloud world's Git reaches GitHub through tavya's gateway, for the accounts of the organization's repositories. */
+  async function configureGithubGateway(world: World, organizationId: string): Promise<void> {
+    const base = process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL;
+    if (!base) return;
+    const owners = new Set<string>();
+    for (const connection of await store.listGitConnections(organizationId)) if (connection.accountLogin) owners.add(connection.accountLogin);
+    for (const repository of await store.listRepositories(organizationId)) if (repository.provider === 'github' && repository.gitConnectionId) owners.add(repository.owner);
+    if (owners.size) await installGithubGateway(world, base, [...owners]);
+  }
+
   async function gitEnvFor(handle: WorldHandle, taskId?: string): Promise<Record<string, string>> {
     const binding = (await gitBindingFromHandle(handle, taskId));
     const fallback = binding.scope === 'org_personal' ? {} : isolatedGitEnvironment();
@@ -1454,10 +1548,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           coherent: false,
           target,
           checkout: authority,
-          detail: `GitHub merged the project-wiki pull request, but ${BRAND} could not reconcile concurrent canonical and task edits: ${error instanceof Error ? error.message : String(error)}`,
+          detail: `GitHub merged the project Memory pull request, but ${BRAND} could not reconcile concurrent canonical and task edits: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
-      return finish(result, 'the reconciled project wiki');
+      return finish(result, 'the reconciled project Memory');
     }
 
     const fetched = await hostGitWithRepositoryCredential(repository, authority, [
@@ -1531,18 +1625,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         requestId: request.id, action: 'withdraw', reason: `${actor.login} can see ${slug} now` }));
   }
 
-  /** Ask the repository's GitHub admins to let `actor` see it; who was asked. */
-  async function requestRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<string[]> {
+  /** Ask the repository's GitHub admins to let `actor` see it: the request (`granted` when its
+   * Authorizer's "Approve all I hold" approved it at once), or undefined when nobody was asked. */
+  async function requestRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<RepositoryAccessRequest | undefined> {
     const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handle.id))?.projectId;
     const repository = await enrolledGithubRepository(projectId, slug);
-    if (!repository?.gitConnectionId || typeof deps.githubApp?.repositoryCollaborators !== 'function') return [];
-    const request = await new RepositoryAccessRequests({ store, githubApp: deps.githubApp })
+    if (!repository?.gitConnectionId || typeof deps.githubApp?.repositoryCollaborators !== 'function') return undefined;
+    return new RepositoryAccessRequests({ store, githubApp: deps.githubApp })
       .request({ taskId: handle.id, repository, userId: actor.userId, ...(actor.accountId ? { accountId: actor.accountId } : {}), login: actor.login })
       .catch((error) => {
         console.warn(`[karmax] could not ask for ${actor.login}'s access to ${slug}:`, error instanceof Error ? error.message : error);
         return undefined;
       });
-    return request?.approvers.map((approver) => approver.login) ?? [];
   }
 
   let repositoryAccess: ProjectGithubAccess | undefined;
@@ -1658,7 +1752,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       || repositories[0]!.defaultBranch || 'main';
     const organizationId = (await store.getProject(task.projectId))?.organizationId;
     for (const userId of candidates) {
-      if ((await app.activeUserAccountId(userId).catch(() => undefined))
+      if ((await app.activeUserAccountId(userId))
         || (typeof app.hasLinkedUserAccount === 'function' && await app.hasLinkedUserAccount(userId))) continue;
       const caps = await deps.authorization.capabilitiesAsync(`user:${userId}`, task.projectId, organizationId);
       if (!allows(caps, `merge-into:${target}`)) continue;
@@ -1713,9 +1807,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   /** Each world repo that a pull request can be opened against. A repo without
    *  a GitHub origin is recorded and skipped — a project may legitimately mix a
    *  GitHub repo with a local-only one. A fork's pull request belongs to its
-   *  upstream, with the head in the fork (`headRepository`). */
-  async function githubPrTargets(world: World, handle: WorldHandle):
-  Promise<{ repo: ReturnType<typeof worldRepos>[number]; slug: string; api: GithubPrApi; headRepository?: string; canWrite?: boolean }[]> {
+   *  upstream, with the head in the fork (`headRepository`). Who acts on GitHub
+   *  is resolved later, by githubPrAccess, and only for a checkout that has a
+   *  proposal: a checkout with nothing to publish must never need an identity
+   *  (legibench3#27: an unchanged companion checkout tavya could not reach
+   *  blocked the landing of the task's real change). */
+  async function githubPrCheckouts(world: World, handle: WorldHandle):
+  Promise<{ repo: ReturnType<typeof worldRepos>[number]; slug: string; headRepository?: string }[]> {
     const targets = [];
     for (const repo of worldRepos(world.handle)) {
       // The *configured* origin URL, not `remote get-url`: that one applies the
@@ -1729,14 +1827,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       const fork = await enrolledRepositoryForCheckout(handle, repo);
       if (fork?.upstream) {
-        const upstream = `${fork.upstream.owner}/${fork.upstream.name}`;
-        targets.push({ repo, slug: upstream, headRepository: `${fork.owner}/${fork.name}`,
-          ...(await upstreamPrApi(handle, upstream)) });
+        targets.push({ repo, slug: `${fork.upstream.owner}/${fork.upstream.name}`, headRepository: `${fork.owner}/${fork.name}` });
         continue;
       }
-      targets.push({ repo, slug, api: await prApiFor(handle, slug, repo) });
+      targets.push({ repo, slug });
     }
     return targets;
+  }
+
+  /** The GitHub client that acts for one checkout's pull request (see githubPrCheckouts). */
+  async function githubPrAccess(handle: WorldHandle, checkout: { repo: ReturnType<typeof worldRepos>[number]; slug: string; headRepository?: string }):
+  Promise<{ api: GithubPrApi; canWrite?: boolean }> {
+    if (checkout.headRepository) return upstreamPrApi(handle, checkout.slug);
+    return { api: await prApiFor(handle, checkout.slug, checkout.repo) };
   }
 
   /** Record the transported commit before later PR metadata calls can fail. */
@@ -1912,9 +2015,72 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return view;
   }
 
+  /** The checkouts of `handle` whose repository was removed from the task's
+   * sources after the world took it: a repository of the organization's
+   * catalog that is neither attached to the project, nor among its configured
+   * sources, nor named by the task itself. Only the database is read, so a
+   * caller can ask without waking a parked world. Never every development
+   * checkout: a world needs one, and a task whose every repository was
+   * detached is its people's to resolve (the landing says why it cannot). */
+  async function detachedCheckouts(handle: WorldHandle, taskId: string): Promise<WorldRepo[]> {
+    if (isPullRequestView(handle) || proposalCheckouts(handle)) return [];
+    const task = (await store.getTask(taskId));
+    const project = task ? (await store.getProject(task.projectId)) : undefined;
+    if (!task || !project?.organizationId) return [];
+    const catalog = (await store.listRepositories(project.organizationId));
+    if (!catalog.length) return [];
+    const explicit = (await store.taskMetadata(taskId))?.params?.repos;
+    const wiki = (await store.projectWiki(task.projectId))?.repository;
+    const sources = [
+      ...(await store.listProjectRepositories(task.projectId)).map((attachment) => attachment.repository.sshUrl),
+      ...((await store.effectiveProjectConfig(task.projectId)).repos ?? []),
+      ...(Array.isArray(explicit) ? explicit : []),
+      ...(wiki ? [wiki.sshUrl] : []),
+    ].filter((source): source is string => typeof source === 'string' && source.length > 0);
+    const development = worldRepos(handle).filter((repo) => repo.role !== 'project-wiki');
+    const detached = development.filter((repo) => {
+      const source = worldRepoSource(repo);
+      return catalog.some((candidate) => sameRepository(candidate.sshUrl, source))
+        && !sources.some((candidate) => sameRepository(candidate, source));
+    });
+    return detached.length < development.length ? detached : [];
+  }
+
+  /** A repository removed from a task's sources stops being one of its
+   * repositories (legibench3#27: a companion repository attached for a moment
+   * and detached again stayed in the world, and its landing asked GitHub for an
+   * identity on a repository the project no longer had). Its folder stays in
+   * the world as plain files; it is no longer published, reviewed or landed.
+   * Commits on it that were never published are named to the agent, since only
+   * attaching the repository again would publish them. */
+  async function retireDetachedCheckouts(world: World, taskId: string): Promise<string[]> {
+    const retired = await detachedCheckouts(world.handle, taskId);
+    if (!retired.length) return [];
+    const names = new Set(retired.map((repo) => repo.name));
+    const commits = new Map<string, number>();
+    for (const repo of retired) {
+      const ahead = await commitsAheadOfPrBase(world, repo, worldRepoTarget(repo, world.handle.target ?? repo.base)).catch(() => undefined);
+      commits.set(repo.name, ahead?.code === 0 ? Number(ahead.stdout.trim()) || 0 : 0);
+    }
+    const kept = worldRepos(world.handle).filter((repo) => !names.has(repo.name));
+    const durable = (await store.currentWorld(taskId));
+    world.handle = durable ? (await store.updateWorldCheckouts(durable, kept)) as WorldHandle : { ...world.handle, repos: kept };
+    for (const repo of retired) {
+      (await record(taskId, 'world.repository-retired', {
+        repo: repo.name, source: worldRepoSource(repo), commits: commits.get(repo.name) ?? 0 }));
+      const unpublished = commits.get(repo.name) ?? 0;
+      if (unpublished) await deps.checkpoints?.addNotice(taskId, `${repo.name} is no longer one of this task's repositories: `
+        + `${worldRepoSource(repo)} was removed from the project's sources. Its folder stays in your world, but its `
+        + `${unpublished} unpublished commit${unpublished === 1 ? '' : 's'} will not be proposed or landed unless the repository is attached again.`)
+        .catch(() => undefined);
+    }
+    return [...names];
+  }
+
   async function enrollLiveProjectRepositories(world: World, taskId: string): Promise<string[]> {
     // A view lands only its checkouts; the world's own list is its task's.
     if (isPullRequestView(world.handle) || proposalCheckouts(world.handle)) return [];
+    await retireDetachedCheckouts(world, taskId);
     const task = (await store.getTask(taskId));
     if (!task) throw new Error(`no task ${taskId}`);
     const linked = (await store.listProjectRepositories(task.projectId));
@@ -2014,7 +2180,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       approvedProjectIds?: string[];
     } | undefined;
     // Projects approved for it by someone not acting for its person (an
-    // authorized agent, another person) widen where it acts, as its person's (task #1307).
+    // Authorizer, another person) widen where it acts, as its person's (task #1307).
     const approvedProjects = !agentAuthorization && !avatar ? storedAuthorization?.approvedProjectIds ?? [] : [];
     const ownReach = storedAuthorization?.scope === 'projects' && storedAuthorization.projectIds?.length
       ? storedAuthorization.projectIds : [args.task.projectId];
@@ -2078,7 +2244,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its having none) with it: every re-authorization re-makes or drops it
       // there, while the workflow input keeps the one the task started with.
       // That one only stands in for a task stored with no authorization at all
-      // (tavya-error 4d13b46f42765a30, task #1307: an authorized agent widened #1269 to
+      // (tavya-error 4d13b46f42765a30, task #1307: an Authorizer widened #1269 to
       // more projects and dropped its delegation; the frozen one, for the
       // first project only, refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
@@ -2107,7 +2273,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
     // credentials, what it holds that its person did not hold even now — is kept
-    // for the turn. An authorized agent's fork, or a task an authorized agent authorized, is bounded by the authorized agent instead.
+    // for the turn. An Authorizer's fork, or a task an Authorizer authorized, is bounded by the Authorizer instead.
     let beyondPerson: string[] | undefined;
     if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
       const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
@@ -2117,8 +2283,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
     }
     const beyondPersonProjects = beyondPerson && approvedProjects.length ? approvedProjects : undefined;
+    // What only an approval gives the turn holds while its approver could still give it: every check of it asks
+    // again (TokenAuthority.check, `approvedBy`; approvals.ts). What its own grant holds anyway needs no approver.
+    const approvals = await turnApprovals(store, organizationId, args.taskId, args.role, effective, principalGrant, { credentials: !avatar });
     return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, narrowed,
-      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}), ...(beyondPersonProjects ? { beyondPersonProjects } : {}) } };
+      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}), ...(beyondPersonProjects ? { beyondPersonProjects } : {}),
+        ...(approvals.length ? { approvals } : {}) } };
   }
 
   /** `recover: false` opens only a sandbox that is still there: a reader such
@@ -2344,7 +2514,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const repoRoot = repo.root.replace(/\\/g, '/').replace(/\/+$/, '');
     const prefix = path.posix.relative(worldRoot, repoRoot);
     if (prefix.startsWith('..') || path.posix.isAbsolute(prefix))
-      throw new Error('project wiki is outside the task world');
+      throw new Error('project Memory is outside the task world');
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-wiki-prompt-'));
     try {
@@ -2353,9 +2523,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         "set -o pipefail; find . -type d '(' -name .git -o -name node_modules ')' -prune -o -type f '(' -name SKILL.md -o -name MEMORY.md ')' -print0 | head -c 2097153"],
         { cwd: repo.root, timeoutMs: 30_000 });
       if (listed.code !== 0 || Buffer.byteLength(listed.stdout) > 2 * 1024 * 1024)
-        throw new Error('project wiki listing failed or exceeded its limit');
+        throw new Error('listing project Memory failed or exceeded its limit');
       const files = listed.stdout.split('\0').filter(Boolean);
-      if (files.length > 2000) throw new Error('project wiki contains too many pages');
+      if (files.length > 2000) throw new Error('project Memory has too many pages');
       for (const listedFile of files) {
         const file = path.posix.join(prefix, listedFile.replace(/^\.\//, ''));
         if (prefix && file !== prefix && !file.startsWith(`${prefix}/`)) continue;
@@ -2363,7 +2533,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!rel || rel === '.git' || rel.startsWith('.git/')) continue;
         const target = path.resolve(root, rel);
         if (target !== root && !target.startsWith(`${root}${path.sep}`))
-          throw new Error('invalid file path in project wiki checkout');
+          throw new Error('invalid file path in the project Memory checkout');
         snapshotFiles.set(file, target);
       }
       await mapBatches([...snapshotFiles], async ([file, target]) => {
@@ -2685,7 +2855,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? { _githubAccountId: humanDelegation.externalIdentities.githubAccountId } : {}),
     }));
     child = (await store.getTask(child.id))!;
-    return {
+    const input: TaskInput = {
       taskId: child.id,
       projectId: args.projectId,
       title: args.title,
@@ -2706,6 +2876,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       delegationId: humanDelegation?.id,
       authorizationProfile: DELEGATED_PROFILE,
     };
+    // What its later runs keep and its Parameters show, as for any task (buildStart).
+    const childManifest = manifest(child.workflow);
+    if (childManifest) (await store.claimTaskStart(child.id, inputParamValues(childManifest, input), 'start'));
+    return input;
   }
 
   const activities = {
@@ -2726,6 +2900,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // attempt). Its signal stands for the activity's everywhere below.
       const clock = new SetupClock({ parent: ctx?.cancellationSignal });
       activitySignal = clock.signal;
+      // Its phases, as they happen, in the task's conversation (wiki features/setup-steps).
+      // A run that stopped to wait for a machine goes on in the same group.
+      const setup = await openSetupLog(store, args.taskId, 'setup', {
+        record: (payload) => record(args.taskId, 'agent.activity', payload),
+        scrubber: await setupScrubber(args.taskId),
+        ended: (summary) => record(args.taskId, SETUP_ENDED_EVENT, { ...summary }),
+      });
       // Temporal delivers activity cancellation at heartbeat boundaries. Keep
       // that boundary live while a provider allocates and provisions the
       // sandbox (again for each provider "Any" tries).
@@ -2745,14 +2926,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       trace.signal = clock.signal;
       // Out of time, setup fails at once as infrastructure, whether or not
       // the step it is in notices: as Temporal's own timeout once abandoned it.
-      return await clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
+      const made = await withSetupLog(setup, () => clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
       const projectId = args.projectId ?? (await store.getTask(args.taskId))?.projectId;
       const project = projectId ? (await store.getProject(projectId)) : undefined;
       // The workflow passes the provider its task had when it started. A new
-      // world goes where the task's Computer (else its project's, else its
-      // organization's default) says now: someone may have picked another
-      // provider, or the default may have become "Any", since then.
-      const current = project ? (await store.effectiveTaskConfig(project, args.taskId)).worldProvider : undefined;
+      // world goes where the task's Computer says: its own, else the one it
+      // started on (effectiveTaskConfig) — someone may have picked another
+      // provider since. A task that never got a machine has none to keep: its
+      // first goes where its project's or organization's default says now,
+      // which may have become "Any" since (1d9fcff3: a task started while
+      // tavya.io defaulted to an E2B the organization never connected).
+      const current = project ? (await store.effectiveTaskConfig(project, args.taskId,
+        { asStarted: Boolean(await store.currentWorld(args.taskId)) })).worldProvider : undefined;
       const kind = (isCloudProvider(args.kind) && isCloudProvider(current) ? current : args.kind) as WorldKind;
       // A task without a computer (wiki features/computerless-tasks): nothing to
       // allocate, clone, restore or bill, so no lease, no compute wait and no
@@ -2773,6 +2958,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (store.hosted && !remote)
         throw new Error(`hosted deployments cannot run task code in the control plane (${kind}); select a remote runner`);
       (await record(args.taskId, 'world.provisioning', { provider: kind }));
+      await setup.begin();
+      await setup.phase('pick', 'Picking a computer');
       const forkPlan = (await store.getTask(args.taskId))?.params._forkWorld as ForkWorldSource | undefined;
       const forkSource = forkPlan && forkPlan.base === args.base ? forkPlan : undefined;
       let forkCheckpoint: import('../domain/types.js').WorldCheckpoint | undefined;
@@ -2811,7 +2998,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               if (view && ['done', 'cancelled', 'failed'].includes(view.status ?? '')) return false;
               return view?.status === 'active' || Boolean(view?.agentTurn);
             };
-            if ((await sourceBusy())) (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+            if ((await sourceBusy())) {
+              (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+              await setup.phase('fork-wait', 'Waiting for the forked task to pause');
+            }
             while ((await sourceBusy())) {
               let context: ReturnType<typeof activityContext.current> | undefined;
               try { context = activityContext.current(); } catch { /* direct activity test */ }
@@ -2926,7 +3116,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const ensured = await timed('world.wiki-remote', () => ensureProjectWikiRemote({ store, githubApp: deps.githubApp }, project, wikiRoot));
         wikiRepository = ensured.repository;
         if (!(await projectWikiRemoteReady(wikiRoot, wikiRepository)))
-          throw new Error(`the project wiki has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
+          throw new Error(`the project's Memory has no repository a cloud world can clone it from: ${ensured.reason ?? 'its repository is not private'}`);
       }
       // The wiki is checked out beside source work only (see above).
       const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
@@ -2947,7 +3137,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // accounts that can't, and the machine made is asked for a disk that
       // holds them. Restoring 31 GB onto E2B's 22 GB filled the disk three
       // times over before a person heard of it (tavya-error 3b4ed193f5ec0941).
-      const dataNeed = projectId && remote ? await setupDataNeed(store, projectId, setupRevisions) : undefined;
+      const dataNeed = projectId && remote ? await setupDataNeed(store, projectId, setupRevisions,
+        { taskId: args.taskId, ...(deps.resources ? { sizer: deps.resources.dataSizer() } : {}) }) : undefined;
       if (dataNeed && !routed && deps.providerConnections) {
         gaveWay = await servedHere({ holdsData: dataNeed });
         if (gaveWay) routed = true;
@@ -3099,10 +3290,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // trusted provisioning and are removed before the agent starts.
         if (Object.keys(httpsTokens).length) gitCredentials = { ...gitCredentials, httpsTokens, ...(hostedGitBase ? { hostedGitBase } : {}) };
       }
-      const provisionOn = async (kind: WorldKind, routedReason?: string): Promise<WorldHandle> => {
+      // Whatever setup alone holds is never shown, even if a command prints it.
+      setup.hide(gitCredentials?.sshKey, ...(gitCredentials?.sshKey?.split('\n') ?? []),
+        ...Object.values(gitCredentials?.repositories ?? {}), ...Object.values(gitCredentials?.httpsTokens ?? {}));
+      /** `kind`'s machine, made and prepared; `pick`: what "Any" chose and why
+       * (setup's first phase says it). A failure fails the phase it was in. */
+      const provisionOn = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
+        try { return await provisionOnce(kind, routedReason, pick); }
+        catch (error) {
+          // Waiting for a machine goes on in its phase; a machine refused for room fails its phase, uncounted.
+          const room = waitsForRoom(error);
+          if (!room || setup.phaseKey !== 'pick') await setup.failPhase(errorFailure(error), { counted: !room });
+          throw error;
+        }
+      };
+      const provisionOnce = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
         startCancellationHeartbeat(kind);
         const fitted = await fittedFor(kind);
         const sized = sizedFor(kind, fitted.config);
+        await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         const environmentSelection = projectId
           ? (await selectProjectEnvironment(store, projectId, kind, executionConfig?.environment, forkCheckpoint?.environment, sized?.resources))
           : { built: false, environment: executionConfig?.environment };
@@ -3118,6 +3324,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // Managed compute that is spent or fully in use waits like a full provider limit.
             throw capacityFailure(error) ?? error;
           }
+          // Admitted: what it picked, not the wait it had.
+          await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         }
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
@@ -3138,6 +3346,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const provision = async (image?: import('../store/ready-images.js').ReadyImage) => {
           let world: World;
           const generation = (((await store.currentWorld(args.taskId))?.generation ?? 0) + 1);
+          await setup.phase('start', 'Starting the computer', image ? "from the project's ready image" : undefined);
           try {
             world = await worlds.create(kind, {
               taskId: args.taskId,
@@ -3215,6 +3424,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
             if (forkCheckpoint) {
               activitySignal?.throwIfAborted();
+              await setup.phase('fork', "Restoring the source task's files");
               await timed('world.fork-restore', () => deps.checkpoints!.applyFork(forkCheckpoint.id, world, projectId!, { signal: activitySignal }));
               if (forkCheckpoint.ignored?.entries.length || forkCheckpoint.ignored?.truncated)
                 world.handle.warnings = [...(world.handle.warnings ?? []),
@@ -3305,6 +3515,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
             const reason = await deps.readyImages!.failed(image, error);
             (await record(args.taskId, 'world.ready-image', { used: false, imageId: image.id, reason }));
+            // Made again without it: the phase it failed in says why.
+            await setup.failPhase({ cause: `the ready image could not be used: ${failureLine(reason)}` });
             startCancellationHeartbeat(kind);
             return provision();
           }
@@ -3350,15 +3562,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? DISK_CANNOT_HOLD_DATA : `can't reach ${BRAND}`}` : undefined;
       try {
         return (await router.run(organizationId, route,
-          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason),
+          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason, candidatePick(candidate)),
           async (decision) => { await record(args.taskId, 'world.routed', { ...decision,
             ...(gaveWay ? { gaveWay: { provider: kind, reason: gaveWay } } : {}) }); })).value;
       } catch (error) {
         stopCancellationHeartbeat();
         throw unfitFailure(error) ?? capacityFailure(error) ?? error;
       }
-      })));
+      }))));
+      await finishSetupLog(store, args.taskId, setup);
+      return made;
       } catch (error) {
+        // Waiting for room (a full provider, every machine in use): the next
+        // attempt carries the same group on. Cancelled (the task was stopped),
+        // it stopped; anything else, running out of time too, failed.
+        await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error), room: capacityCause(error)?.message,
+          stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
@@ -3514,6 +3733,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let workflowRunId: string | undefined;
       let scheduleToStartWallEstimateMs: number | undefined;
       let computeHoldId: string | undefined;
+      let attemptCause: RestartCause | undefined;
+      let attemptFailure: RestartFailure | undefined;
       try {
         const activity = activityContext.current();
         timingAttempt = activity.info.attempt;
@@ -3523,6 +3744,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         hbSession = (activity.info.heartbeatDetails as { session?: string } | undefined)?.session
           ?? (activity.info.attempt > 1 ? (await store.kvGet(`turnsession:${timingTurnId}`)) : undefined);
         heartbeat = () => activity.heartbeat(hbSession ? { session: hbSession } : undefined);
+        // First, before anything can fail: which process runs this attempt, and so what ended the one before.
+        ({ cause: attemptCause, failure: attemptFailure } = await attemptRestart(store, timingTurnId, activity.info.attempt));
         // Cross-clock estimate only: Temporal schedule to worker receipt.
         if ((await timingEnabled(store))) scheduleToStartWallEstimateMs = Date.now() - activity.info.currentAttemptScheduledTimestampMs;
       } catch { /* direct fixture */ }
@@ -3659,7 +3882,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
       }
       const said = withPlatformNotices(args.messages);
-      const ownView = sharedConversation ? conversationFor(said, speaker, undefined, workOf) : said;
+      // Its peers by the names people see ("Agent 0" once an Agent 1 exists).
+      const speakerLabels = participantLabels([speaker, ...conversationAgentKeys(said)]);
+      const ownView = sharedConversation ? conversationFor(said, speaker, speakerLabels, workOf) : said;
       let messages = ownView;
       let deliveredMessages = args.deliveredMessages;
       let fork = false; // true → the adapter branches a NEW session id from `session`
@@ -3726,12 +3951,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ? `(This turn was interrupted mid-run: ${interruption.summary}.${interruption.memoryExhausted
                   ? ' Keep memory-hungry commands (type checks, test suites, builds) within the memory `free -m` reports as available.' : ''}`
                   + ` ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
-                // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
-                : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
+                : attemptCause === 'deploy'
+                  ? `(This turn was interrupted mid-run: ${BRAND} was updated to a new release. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+                  // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
+                  : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
               ts: Date.now(),
             },
           ];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt }));
+          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt, ...(attemptCause ? { cause: attemptCause } : {}) }));
         }
       } catch {
         /* not running inside a Temporal activity (e.g. a direct unit test) */
@@ -3743,6 +3970,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // reached the conversation meanwhile (a person's message ending the wait)
       // follows the notice, so it is read now, not after the continued work.
       let stoppedResumed: { seen: number } | undefined;
+      // The size at which the model provider already failed the continued
+      // session, with nothing finished since (so-arena#6): the turn stops at
+      // its first provider failure there (TurnInput.stuckContext).
+      let stuckFrom: { context: number; model?: string } | undefined;
+      // The config home of the login that made `session`, when it may be another
+      // than this turn's: the session is carried here (below), else dropped.
+      let sessionHome = args.sessionHome;
       if (!resumedActivityAttempt) {
         let stopped: StoppedTurn | undefined;
         for (const key of [stoppedTurnKey(args.taskId, speaker), `compute-stopped:${args.taskId}:${speaker}`]) {
@@ -3755,17 +3989,39 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           catch { restoredJournal = undefined; }
           session = stopped.session;
           hbSession = stopped.session;
+          // Its session is in the home of the login the stopped turn ran on; the
+          // wait may have ended on another (tavya-error e3bd1d135d18dce3). A
+          // record from before it names none: the workflow's, as before.
+          sessionHome = stopped.home ?? sessionHome;
           liveChannel = false;
           deliveredMessages = 0;
           const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
           stoppedResumed = { seen: messages.length };
-          const provider = stopped.reason === 'provider';
-          messages = [{ id: `${provider ? 'provider' : 'compute'}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
-            text: provider
-              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
-              : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
+          const reason = stopped.reason === 'provider' || stopped.reason === 'no-progress' ? stopped.reason : 'compute';
+          // A person chose to go on: the guard counts afresh.
+          if (reason === 'no-progress' && restoredJournal) delete restoredJournal.noProgress;
+          const failedAt = reason !== 'compute' && stopped.finished === 0 && Number(stopped.context) > 0 ? Number(stopped.context) : undefined;
+          if (failedAt) stuckFrom = { context: failedAt, ...(stopped.model ? { model: stopped.model } : {}) };
+          // Once per size: what to do differently where the provider fails.
+          const noteKey = `stuck-noted:${args.taskId}:${speaker}`;
+          const noted = failedAt ? Number(await store.kvGet(noteKey).catch(() => undefined)) || 0 : 0;
+          const sizeNote = failedAt && !sameContext(noted, failedAt)
+            ? ` Your last requests failed at this conversation's size (~${Math.round(failedAt / 1000)}K tokens): do the next step in smaller pieces (long text to a file in parts, short tool arguments).`
+            : '';
+          if (sizeNote) (await store.kvSet(noteKey, String(failedAt)));
+          const stuckStop = reason === 'no-progress' && failedAt !== undefined;
+          messages = [{ id: `${reason}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
+            text: stuckStop
+              ? `(${BRAND} stopped this turn: the model provider kept failing at this conversation's size. A person chose to continue it.${sizeNote} ${INTERRUPTED_REPLY})`
+              : reason === 'provider'
+              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it.${sizeNote} ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+              : reason === 'no-progress'
+                ? `(${BRAND} stopped this turn: ${stopped.detail?.replace(/\s*Retry continues[\s\S]*$/, '') ?? 'your responses did nothing for a long time.'} A person chose to continue it. `
+                  + 'Do not repeat what did not work: if a tool call kept failing, put any long text in a file first and make the call short. '
+                  + `${INTERRUPTED_REPLY})`
+                : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
           ...messages.slice(read)];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: provider ? 'provider' : 'compute' }));
+          (await record(args.taskId, 'turn.resumed', { role: args.role, reason }));
         }
       }
 
@@ -3932,7 +4188,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const login = !apiKey && runsLoginCli(profile, resolvedAuth) && (!!resolvedAuth?.configHome || ambientLogin);
         const compute = !login ? undefined : !store.hosted ? true as const
           : (await loginSandboxes.unavailable(organizationId)) ?? true as const;
-        const need = computerlessModelNeed(profile, { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) });
+        const rail = { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) };
+        let need = computerlessModelNeed(profile, rail);
+        // The refusal names the included model where it is an alternative.
+        const included = need ? await offeredIncludedModelName(store, deps.broker) : undefined;
+        if (included) need = computerlessModelNeed(profile, { ...rail, included }) ?? need;
         if (need) throw ApplicationFailure.create({ message: need.message, type: 'agent-error', nonRetryable: true });
         if (apiKey) resolvedAuth = { ...resolvedAuth, apiKey };
         else if (login) loginCli = store.hosted ? 'sandbox' : 'host';
@@ -3988,7 +4248,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               nonRetryable: true,
             });
           }
-          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole)}: `
+          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole, source.lastView?.participants?.map((p) => p.key))}: `
             + 'the conversation before this message happened there. Work here, in this task\'s own world and branch'
             + `${args.worldHandle.branch ? ` ${args.worldHandle.branch}` : ''}, and do what is asked yourself rather than creating a new task for it.`;
           // The fork carries the source's conversation, so what the source
@@ -4298,23 +4558,43 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // login (Claude Code's are plain files on this host, nothing in them the
       // login's own), else it is started afresh as before. A Codex thread is
       // not carried: its reasoning items are encrypted for the account.
-      if (session && !fork && args.sessionHome) {
-        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
-          && !!resolvedAuth?.configHome && args.sessionHome !== '(profile)'
-          && carryClaudeSession(args.sessionHome, resolvedAuth.configHome, session);
-        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
-          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
-        if (!carried) {
-          session = undefined;
-          messages = ownView;
-          deliveredMessages = 0;
-        }
-      }
-      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
-        || (apiRail && !messagesSessionExists(session)))) {
+      // A session this turn cannot resume: the agent starts a fresh one with the
+      // whole conversation (or, long-running, a briefing: planned below), never
+      // the continuation notice of a turn it no longer holds.
+      const dropSession = () => {
         session = undefined;
+        hbSession = undefined;
         messages = ownView;
         deliveredMessages = 0;
+        resumedActivityAttempt = false;
+        stoppedResumed = undefined;
+        liveChannel = true;
+      };
+      if (session && !fork && sessionHome && sessionHome !== (resolvedAuth?.configHome ?? '(profile)')) {
+        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+          && !!resolvedAuth?.configHome && sessionHome !== '(profile)'
+          && carryClaudeSession(sessionHome, resolvedAuth.configHome, session);
+        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        if (!carried) dropSession();
+      }
+      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
+        || (apiRail && !messagesSessionExists(session)))) dropSession();
+      // Whatever led here, Claude Code resumes a session only from its login's
+      // home (the host's copy, or the sandbox's for that login): one neither
+      // holds fails at once with "No conversation found with session ID", and
+      // the task would stop for a person who can do nothing but the same again.
+      // Start afresh instead, and say so (tavya-error e3bd1d135d18dce3).
+      if (session && !fork && profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+        && resolvedAuth?.configHome && loginCli !== 'sandbox'
+        && !(await claudeHomeHoldsSession(world, resolvedAuth.configHome, session))) {
+        (await record(args.taskId, 'session.missing', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        (await record(args.taskId, 'agent.activity', { id: 'session-missing', kind: 'status', phase: 'completed',
+          title: "Started a new session: the agent's last one was not on this login",
+          role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+          ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+        dropSession();
       }
 
       // A login of a task without a computer: its sandbox (the task's own,
@@ -4393,14 +4673,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // on. At this turn boundary — never mid-turn; a retried or resumed attempt
       // keeps the session it had — resume the session, or start a fresh one
       // from a briefing (after one upkeep step in the old one).
+      // Every agent that works on the task — the main one and those called in
+      // with @ — keeps its own Notes page and sessions under the same rules
+      // (wiki features/long-running § Agents called in); the Responder and Reviewers do not.
       const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
-      const longRunning = args.role === 'do' && longRunningOn(turnParams);
+      const notesOwner = args.role === 'agent' ? notesAgent(speaker) : args.role === 'do' ? MAIN_AGENT : undefined;
+      const calledIn = !!notesOwner && notesOwner !== MAIN_AGENT;
+      const longRunning = keepsNotes(args.role) && !!notesOwner && longRunningOn(turnParams);
       const turnStartedAt = Date.now();
-      const previousMeter = args.role === 'do' ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
+      const previousMeter = keepsNotes(args.role) ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
       // Its Notes ride in the project's inlined wiki pages, as they stood when
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
-      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId, notesOwner).catch(() => undefined) : undefined;
       const notesNow = notesPin ? await notesPin.read().catch(() => undefined) : undefined;
       const notesEmpty = !!notesPin && !notesNow?.body;
       // A fork's first turn holds its source's whole conversation, whatever
@@ -4410,7 +4695,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}) })
+          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}), ...(calledIn ? { agent: notesOwner } : {}) })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4467,10 +4752,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkSource = agentFork?.taskId ? (await store.getTask(agentFork.taskId)) : undefined;
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
-          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role), agentForkSource?.lastView?.participants?.map((p) => p.key))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
             // A fork reviewing in place of that agent keeps its habits (#1121):
             // say plainly whose Review it is and how it is decided.
             + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
+            + (args.role === 'responder' ? ` Here you are not that agent: you are the RESPONDER of task #${preparationTask?.num ?? args.taskId}. Answer the question you are asked by your reply; it goes straight back to the agent that asked.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
@@ -4568,15 +4854,37 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const attachedFiles = (() => { try { return parseProjectFileRefs(preparationTask?.params?.projectFiles); } catch { return undefined; } })();
       const attachedNames = attachedFiles ? Object.fromEntries(await Promise.all([...new Set(attachedFiles.map((ref) => ref.projectId))]
         .map(async (id) => [id, (await store.getProject(id).catch(() => undefined))?.name ?? '']))) : undefined;
+      // Whose pull requests people outside the task read: the agent writes
+      // open_pr's description for them (wiki features/pr-descriptions).
+      const outsideReaders = (args.role === 'do' || args.role === 'agent') && !isComputerless(promptWorld.kind)
+        && remotePolicyOf(promptTask.project) === 'pr'
+        ? await (async () => {
+          try {
+            const readers: Array<{ checkout: string; to?: string }> = [];
+            for (const repo of worldRepos(promptWorld as WorldHandle)) {
+              if (repo.role === 'project-wiki') continue;
+              const enrolled = await enrolledRepositoryForCheckout(promptWorld as WorldHandle, repo);
+              if (enrolled?.upstream) readers.push({ checkout: repo.name, to: `${enrolled.upstream.owner}/${enrolled.upstream.name}` });
+              else if (enrolled?.provider === 'github' && !enrolled.private) readers.push({ checkout: repo.name });
+            }
+            return readers;
+          } catch { return []; }
+        })()
+        : [];
       const systemPrompt = assemblePrompt({
         ...reach,
         ...(attachedFiles ? { projectFiles: attachedFiles, projectFileNames: attachedNames } : {}),
+        ...(outsideReaders.length ? { outsideReaders } : {}),
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
+        ...(longRunning && notesPin ? { ownNotes: notesPin.own } : {}),
         profile,
         role: args.role,
         task: promptTask,
         world: promptWorld,
+        ...(args.agentCheckout ? { agentCheckout: args.agentCheckout } : {}),
+        // The other live trees at this turn's start (#1357 part A passes them).
+        ...(args.peers?.length ? { peers: args.peers } : {}),
         ...(requestedComputer ? { computer: requestedComputer } : {}),
         ...(turnDisk?.check ? { disk: turnDisk.check.disk } : {}),
         ...(otherProviders.length ? { providers: otherProviders } : {}),
@@ -4586,7 +4894,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(siblings.length ? { siblings } : {}),
         globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
         projectInstructions,
-        bindings,
+        // In a shared conversation it is told its own name and the main
+        // agent's, as people see them ("Agent 1", "Agent 0").
+        bindings: sharedConversation ? { participant: speakerLabels(speaker), mainAgent: speakerLabels(MAIN_AGENT), ...bindings } : bindings,
       });
       // Snapshot the journaled turn input (SPEC §5.4).
       (await record(args.taskId, 'turn.prompt', { role: args.role, profile: profile.id, provider: profile.provider }));
@@ -4605,7 +4915,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 try {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
                   const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
-                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker) : out;
+                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
                 } catch {
                   return []; // query not registered / workflow gone / transient — no injection
@@ -4649,7 +4959,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // Long-running mode (planned above, before the wiki context).
       // What the agent should hear about its context and its Notes, on the newest message it has not read.
-      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+      if (keepsNotes(args.role) && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
         // Notes past half their cap: what to drop (a harness's own meter never says).
@@ -4659,17 +4969,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // instructions it started with — unless the agent switched it on in
         // this session and read it in long_running's answer. With empty Notes,
         // also to write them from what this session holds: nothing else keeps it.
+        // A turn handed the whole conversation in a new session (an agent
+        // called in whose session could not be resumed, with nothing yet to
+        // brief from) holds the work as a fork's does: empty Notes are written now.
+        const replays = !session && messages.some((message) => message.role === 'agent');
         if (longRunning && !longRunningPlan?.reason) {
-          const note = sessionModeNote({ session, notesEmpty, inheritsConversation, meter: previousMeter,
+          const note = sessionModeNote({ session, notesEmpty, inheritsConversation: inheritsConversation || replays, meter: previousMeter,
             pinned: !!session && (await pinnedNotes(store, conversationTaskId, speaker, session)) !== undefined,
-            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId)).catch(() => undefined)) || 0 });
+            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId, notesOwner)).catch(() => undefined)) || 0,
+            ...(notesPin ? { own: notesPin.own } : {}) });
           if (note) notes.push(note);
         }
-        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
-        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
+        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId, notesOwner)).catch(() => undefined) : undefined;
+        if (edited) { notes.push(`${edited} edited your working memory since you last read it (read_working_memory shows it).`); await store.kvDelete(notesNoticeKey(args.taskId, notesOwner)); }
         // A session compacted outside long-running mode: suggest it, once.
-        if (!longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
-          notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, notes: your plan, open threads, decisions, how-tos).');
+        if (args.role === 'do' && !longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
+          notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, working_memory: your plan, open threads, decisions, how-tos).');
           await store.kvSet(`long-running-suggested:${args.taskId}`, String(Date.now()));
         }
         if (notes.length) {
@@ -4692,6 +5007,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const notice = freshSessionNotice(args.freshSessionCause);
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
       }
+      // A Responder or Reviewer forked from another task's agent carries that
+      // agent's conversation and habits, so it is told plainly, at the start of
+      // every turn, whose agent it is now — in words a model reads first. One
+      // that took its own tool errors (another task's Notes and Status card
+      // are not its own) as proof it was someone else retracted a right answer
+      // and asked a person instead (#1391).
+      const roleNotice = forkedRoleNotice(args.role, preparationTask?.num ?? args.taskId, agentFork, agentForkSource, args.taskId);
+      if (roleNotice) forkNotice = undefined;
+      if (roleNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        // On the message it acts on, ahead of it: read before it answers.
+        const last = messages.length - 1;
+        messages = messages.map((message, index) => index === last ? { ...message, text: `(${roleNotice})\n\n${message.text}` } : message);
+      }
       if (forkNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const last = messages.length - 1;
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${forkNotice})` } : message);
@@ -4707,6 +5035,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const last = messages.length - 1;
           messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
           await store.kvDelete(formNoticeKey);
+        }
+      }
+      // Who its last escalate_to_human reached, and through what: that call stopped
+      // its turn before it could read the result (src/domain/alert-reach.ts askReachNotice).
+      const reachNoticeKey = askReachNoticeKey(args.taskId, speaker);
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(reachNoticeKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+          await store.kvDelete(reachNoticeKey);
         }
       }
       // What people changed on the task's to-do list since the agent was last
@@ -4892,7 +5231,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.admitAgentUsage({ id: admissionId, organizationId, projectId: args.task.projectId,
             taskId: args.taskId, provider: modelProvider, model: profile.model, fundingSource,
             ...(activityAttempt > 1 ? { retryOf: Array.from({ length: activityAttempt - 1 },
-              (_, index) => admissionIdFor(turnId, index + 1)) } : {}),
+              (_, index) => admissionIdFor(turnId, index + 1)), ...(attemptCause ? { restartCause: attemptCause } : {}),
+              ...(attemptFailure ? { restartFailure: attemptFailure } : {}) } : {}),
           }));
           // A rejected admission does not own the existing reservation and must
           // not release it in finally (it may belong to a different live turn).
@@ -4949,9 +5289,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // restored cloud sandbox or a repeatedly-forked session can still read them.
         const turnMessages = await materializeFileAttachments(world, messages);
         const unreadyTools: string[] = [];
+        const unreadyReasons: Record<string, string> = {};
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
-          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name) => unreadyTools.push(name),
+          (values) => secrets.add(...values), { toolsOptional: activityAttempt > 1, onUnavailable: (name, reason) => { unreadyTools.push(name); if (reason) unreadyReasons[name] = reason; },
             // A server's question goes to whoever keeps the connection, as a card in this task (wiki features/mcp-elicitation).
             ...(deps.broker ? { elicit: (() => {
               const elicitations = new McpElicitations({ store, broker: deps.broker, authorization: deps.authorization,
@@ -4965,7 +5306,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               });
             })() } : {}) }));
         // A retry goes on without a tool that still would not start; the agent and the conversation are told.
-        if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools),
+        if (unreadyTools.length) (await record(args.taskId, 'agent.activity', { ...toolsUnavailableActivity(unreadyTools, unreadyReasons),
           role: args.role, attempt: activityAttempt, workflowRunId,
           ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
         (await store.appendAudit({ principalId: `task:${args.taskId}`, action: 'mcp.selected', scopeKey: `project:${args.task.projectId}`, detail: { connections: profile.mcpConnections ?? [], role: args.role } }));
@@ -5030,6 +5371,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}),
         }));
         (await taskSecrets.refresh());
+        // Plain `git` reaches the organization's GitHub repositories through tavya (wiki features/github-gateway).
+        if (remoteWorld && !computerless && deps.githubApp) await configureGithubGateway(world, organizationId)
+          .catch((error) => console.warn(`[github-gateway] ${args.taskId}: Git not configured:`, error instanceof Error ? error.message : error));
         if (remoteWorld && args.role === 'do' && deps.client) stopDiskWatch = watchTurnDisk(world, args.taskId, organizationId);
         if (computeHold && Number.isFinite(computeHoldEndsAt)) stopComputeWatch = watchComputeHold(computeHold, computeHoldEndsAt, { taskId: args.taskId,
           tell: args.role === 'do' && !!deps.client, stop: (reason) => computeStop.abort(reason) });
@@ -5053,18 +5397,34 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             relayNote = relayPromptNote(session.mode);
           } catch (error) { warn(error); }
         }
+        // A cloud world's browser tools own their port and profile (#1456: an agent's own Chrome on the port left every turn without them).
+        if (!computerless && relayBrowser(profile.mcpConnections) && isRemoteAgentWorld(world)) relayNote += BROWSER_PORT_NOTE;
+        // Concurrent agents (part C): who this turn is to the share guard, the
+        // other agents' trees read only where the world allows, and what its
+        // prompt says about both. Never holds the turn back.
+        const agentKey = args.agentCheckout?.agent ?? args.participant ?? (args.role === 'do' ? 'do' : args.role);
+        const agentEnv: Record<string, string> = args.concurrent || args.agentCheckout ? { TAVYA_AGENT: agentKey } : {};
+        const isolation = !computerless && (args.agentCheckout || args.peers?.length)
+          ? await turnIsolation(world, { agent: agentKey, ...(args.agentCheckout ? { checkout: args.agentCheckout } : {}), ...(args.peers ? { peers: args.peers } : {}) })
+            .catch((error: unknown) => { console.warn(`[isolation] ${args.taskId}: ${error instanceof Error ? error.message : String(error)}`); return undefined; })
+          : undefined;
         let priorUsage: AdapterTurn['usage'];
         const turnInput: TurnInput = {
           profile,
-          world,
+          // A called-in agent of a concurrent task works in its own checkout
+          // (its worktrees, PORT, TAVYA_AGENT); everything else of this turn
+          // (changed files, checkpoint, branch adoption) keeps the world's.
+          world: args.agentCheckout ? agentCheckoutWorld(world, args.agentCheckout) : Object.keys(agentEnv).length ? agentEnvWorld(world, agentEnv) : world,
           ...(harnessWorld ? { harnessWorld } : {}),
           messages: turnMessages,
           session,
           deliveredMessages,
+          // Only on the model the provider failed it on: another model may take it.
+          ...(stuckFrom && (!stuckFrom.model || stuckFrom.model === profile.model) ? { stuckContext: stuckFrom.context } : {}),
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + (isolation?.notice ? `\n\n${isolation.notice}` : '') + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools, unreadyReasons)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           // An agent of a shared conversation is resumed after its pause
           // (software-dev-participant-waits-v1).
@@ -5072,6 +5432,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
           ...turnEnv,
+          ...(args.agentCheckout || Object.keys(agentEnv).length ? { extraEnv: { ...(turnEnv as { extraEnv?: Record<string, string> }).extraEnv,
+            ...agentEnv, ...(args.agentCheckout ? agentCheckoutEnv(args.agentCheckout) : {}) } } : {}),
+          ...(isolation?.wrapper ? { launchWrapper: isolation.wrapper } : {}),
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
@@ -5100,13 +5463,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           signal: computeHold ? AbortSignal.any([...(signal ? [signal] : []), computeStop.signal]) : signal,
           heartbeat,
           pullFollowUps,
+          ...(sharedConversation ? { participant: speaker } : {}),
           // `open_pr` with `branch` (SPEC §11.1): the workflow ships it while this
           // turn goes on, and answers once the sub-task owning it exists.
           ...(deps.client && (args.role === 'do' || args.role === 'agent') ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {
             const turnId = args.agentTurnId ?? legacyAgentTurnId ?? 'turn';
             try {
               return await deps.client!.workflow.getHandle(args.taskId).executeUpdate('shipBranch', {
-                args: [{ ...request, ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
+                // A description is published: nothing the task received goes with it.
+                args: [{ ...request, ...(request.description ? { description: (await taskSecrets.refresh()).scrub(request.description) } : {}),
+                  ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
                   requestId: `${turnId}:${request.name}:${request.head}` }],
               }) as import('../agent/runtime.js').ShipBranchOutcome;
             } catch (error) {
@@ -5201,10 +5567,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 onSpend: async (req: any, outcome: any) => {
                   await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
                     ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
-                  // A person's card asks its owner (or their authorized agent): the gateway routes it (wiki features/personal-items § Cards).
-                  if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
-                    await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
-                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
+                  // A person's card asks its owner (or their Authorizer); an organization's or project's
+                  // card, the task's Authorizers who may approve it: the gateway routes it (wiki
+                  // features/personal-items § Cards, features/task-authorizer).
+                  if (outcome.status === 'needs_approval' && outcome.requestId && token) {
+                    const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { approvedAutomatically?: boolean; result?: Partial<typeof outcome> & { status?: string } } | undefined;
+                    // Approved at once under its person's "Approve all I hold", within their approval budget.
+                    if (routed?.approvedAutomatically && routed.result?.status === 'granted')
+                      return { ...outcome, ...routed.result, reason: 'approved automatically, within its person’s approval budget' };
+                  }
+                  return undefined;
                 },
                 fillPaymentCard: async (fill: {
                   requestId: string;
@@ -5235,48 +5608,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // The page now holds the card; keep its number out of what is archived.
                   secrets.add(details.number);
                   (await recordSecretRefs(store, args.taskId, [cardRef(card.id)]));
-                  const expected = [domain];
-                  let origin: string;
-                  if (isRemoteAgentWorld(world)) {
-                    origin = (await fillCardInWorld(world, {
-                      cdpUrl, domain, selectors: fill.selectors, details,
-                    })).origin;
-                  } else {
-                    origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.number,
-                      text: details.number, expectDomains: expected })).origin;
-                    const month = String(details.expMonth).padStart(2, '0');
-                    if (fill.selectors.expiry) {
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expiry,
-                        text: `${month}/${String(details.expYear).slice(-2)}`, expectDomains: expected })).origin;
-                    } else {
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expMonth!,
-                        text: month, expectDomains: expected })).origin;
-                      origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.expYear!,
-                        text: String(details.expYear), expectDomains: expected })).origin;
-                    }
-                    origin = (await fillViaCdp({ cdpUrl, selector: fill.selectors.cvc,
-                      text: details.cvc, expectDomains: expected })).origin;
-                    // Billing fields, where the card carries one and the form asks.
-                    for (const field of BILLING_FIELDS) {
-                      const selector = fill.selectors[field];
-                      const value = details.billing?.[field];
-                      if (selector && value) origin = (await fillViaCdp({ cdpUrl,
-                        selector, text: value, expectDomains: expected })).origin;
-                    }
-                  }
+                  // In the world's own browser when the agent runs there, else in the host browser it launched.
+                  const { origin, masked } = isRemoteAgentWorld(world)
+                    ? await fillCardInWorld(world, { cdpUrl, domain, selectors: fill.selectors, details })
+                    : await fillCardViaCdp({ cdpUrl, domain, selectors: fill.selectors, details });
                   (await store.appendAudit({ principalId: `task:${args.taskId}`, action: 'payment.card.filled',
                     detail: { taskId: args.taskId, requestId: request.id, cardId: card.id, origin } }));
-                  return { filled: true as const, origin };
+                  return { filled: true as const, origin, masked };
                 },
               }
             : {}),
           ...(token
             ? {
-                platformRequest: (method: string, requestPath: string, body?: unknown) =>
-                  turnPlatformRequest({ token, method, path: requestPath, body, signal }),
+                ...turnPlatformAccess({ token, signal }),
                 createSubTaskDraft: async (t: SubTaskRequest) => (await turnPlatformRequest({ token, method: 'POST',
                   path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params },
-                  signal }) as { id: string }).id,
+                  signal }) as { id: string; dataChoices?: string[] }),
               }
             : {}),
         };
@@ -5311,6 +5658,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The Notes as the upkeep step left them: pinned, and their size in the briefing.
           const notesFresh = notesPin ? await notesPin.read() : undefined;
           turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
+            ...(calledIn ? { agent: notesOwner } : {}),
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
             ...(notesFresh ? { notesChars: notesFresh.body.length } : {}) });
           pinnedText = notesPin?.section(notesFresh);
@@ -5319,7 +5667,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (renewalKey) await store.kvSet(renewalKey, String(turnStartedAt)).catch(() => undefined);
             (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
               title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
+              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's working memory, the Status card, the last exchanges word for word and the new messages${
                 previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
               role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
               ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
@@ -5396,13 +5744,27 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // continues it rather than starting this one over.
         // The same when its model provider was unavailable: the workflow's wait
         // ends in a turn that continues this session (stoppedTurnKey).
-        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string) => {
+        // A turn its model provider failed, or that a guard stopped: one event,
+        // which the metrics count at write time (turn.model-failure, so-arena#6).
+        const recordModelFailure = async (failure: unknown, trace: ProviderTrace | undefined) => {
+          if (!(failure instanceof ApplicationFailure)) return;
+          const kind = failure.type === 'agent-stalled'
+            ? ((failure.details?.[0] as { stuck?: unknown } | undefined)?.stuck ? 'provider-stuck' : 'no-progress')
+            : providerOutageReason(failure) !== undefined ? 'provider-drop' : undefined;
+          if (!kind) return;
+          (await record(args.taskId, 'turn.model-failure', { role: args.role, ...(args.participant ? { participant: args.participant } : {}),
+            harness: profile.provider, ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
+            kind, ...(trace ? { drops: trace.drops, context: trace.context, ...(trace.error ? { error: trace.error } : {}) } : {}) })
+            .catch(() => undefined));
+        };
+        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string, trace?: ProviderTrace) => {
           const session_ = hbSession ?? session;
           if (!session_) return;
           const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
             seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
-            reason, ...(detail ? { detail } : {}) };
+            reason, ...(detail ? { detail } : {}), home: resolvedAuth?.configHome ?? '(profile)',
+            ...(trace?.context ? { context: trace.context, finished: trace.finished, model: profile.model } : {}) };
           (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
         };
         if (computeStop.signal.aborted && !signal?.aborted) {
@@ -5491,7 +5853,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         if (!diagnosing) {
           const outage = providerOutageReason(failure);
-          if (outage !== undefined) await rememberStopped('provider', outage);
+          const trace = providerTraceOf(turnError);
+          await recordModelFailure(failure, trace);
+          if (outage !== undefined) await rememberStopped('provider', outage, trace);
+          // A person's Retry continues this session, told why it stopped.
+          if (failure instanceof ApplicationFailure && failure.type === 'agent-stalled') await rememberStopped('no-progress', failure.message, trace);
           throw failure;
         }
         const diagnosis = await diagnosing;
@@ -5504,7 +5870,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
         const diagnosed = classifyTurnError(turnError, profile.provider, { diagnosis });
         const outage = providerOutageReason(diagnosed);
-        if (outage !== undefined) await rememberStopped('provider', outage);
+        await recordModelFailure(diagnosed, providerTraceOf(turnError));
+        if (outage !== undefined) await rememberStopped('provider', outage, providerTraceOf(turnError));
         throw diagnosed;
       } finally {
         stopDiskWatch?.();
@@ -5549,7 +5916,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // What this Do session is now, for the next turn's long-running choice
       // (kept for every task, so one switched on later already knows), and
       // the task's running model spend for the context meter.
-      if (args.role === 'do') {
+      if (keepsNotes(args.role)) {
         (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
           ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
           ...(schedulingAccount ? { login: schedulingAccount } : {}),
@@ -5629,10 +5996,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }, undefined, timingSignal));
       } catch (error) {
         if (timingSignal?.aborted) throw timingSignal.reason instanceof Error ? timingSignal.reason : error;
-        if (resultCheckpointed) throw ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false,
-          message: error instanceof Error ? error.message : String(error), cause: error instanceof Error ? error : undefined });
-        if (error instanceof ApplicationFailure) throw error;
-        throw classifyTurnError(error);
+        const failure = resultCheckpointed ? ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false,
+          message: error instanceof Error ? error.message : String(error), cause: error instanceof Error ? error : undefined })
+          : error instanceof ApplicationFailure ? error : classifyTurnError(error);
+        // What kind of failure this was, for the attempt that resumes it (wiki features/metrics § Restarts).
+        await recordAttemptFailure(store, timingTurnId, failure);
+        throw failure;
       } finally {
         if (keepAlive) clearInterval(keepAlive);
         if (computeHoldId) (await store.closeComputeHold(computeHoldId).catch(() => undefined));
@@ -6095,6 +6464,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const development = (handle: WorldHandle) => worldRepos(handle).filter((repo) => repo.role !== 'project-wiki');
       const linked = projectId ? (await store.listProjectRepositories(projectId)) : [];
       let current = ((await store.currentWorld(taskId)) ?? handleInput) as WorldHandle;
+      if ((await detachedCheckouts(current, taskId)).length) {
+        try {
+          await retireDetachedCheckouts(await openWorld(current, taskId), taskId);
+        } catch (error) {
+          (await record(taskId, 'world.warning', { warning: `could not retire a repository removed from this project: ${error instanceof Error ? error.message : String(error)}` }));
+        }
+        current = ((await store.currentWorld(taskId)) ?? current) as WorldHandle;
+      }
       if (linked.some((attachment) => !development(current)
         .some((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl)))) {
         try {
@@ -6485,6 +6862,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (started) return { jobId: (JSON.parse(started) as { jobId: string }).jobId };
       const world = await openWorld(args.worldHandle, args.taskId);
       const organizationId = (await store.getProject(args.task.projectId))?.organizationId ?? 'org_personal';
+      if (isRemote(args.worldHandle.kind) && deps.githubApp) await configureGithubGateway(world, organizationId)
+        .catch((error) => console.warn(`[github-gateway] ${args.taskId}: Git not configured:`, error instanceof Error ? error.message : error));
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
         taskId: args.taskId, task: args.task, role: 'do', organizationId });
       const minted = deps.tokens ? (await deps.tokens.mint({ ...mintScope, taskId: args.taskId, profileId: 'command', role: 'do',
@@ -6550,6 +6929,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return (await store.todoRows(taskId))
         .filter((row) => row.section === 'work' && !todoClosed(row))
         .map((row) => row.title);
+    },
+
+    /** A step the task's person (or another relay's owner) must take to turn
+     * their browsing relay on (wiki features/browsing-relay § Asking for it):
+     * the wait's words, or null when none holds the task. */
+    async pendingRelayAsk(taskId: string): Promise<{ detail: string } | null> {
+      const { pendingOnlineAsks } = await import('../platform/relays.js');
+      const [ask] = await pendingOnlineAsks(store, taskId);
+      if (!ask) return null;
+      const { relayOnlineTitle } = await import('../domain/browsing-relay.js');
+      const name = ask.owner === ask.requester ? undefined : (await store.userDisplayName(ask.owner)) ?? undefined;
+      return { detail: `${relayOnlineTitle(name)}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {
@@ -6619,6 +7010,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(error.guide ? { details: [{ guide: error.guide }] } : {}) });
         throw providerUnavailable(error);
       } finally { clearInterval(pulse); }
+      // The environment change that rode with this Review, unless excluded (wiki features/project-environment).
+      // Applying is recorded once: a retried attempt finds it applied.
+      const { settleReviewedEnvironmentChanges } = await import('../platform/environment-changes.js');
+      await settleReviewedEnvironmentChanges(store, taskId, deps.providerConnections as import('../world/environment-build-start.js').BuildConnections | undefined);
     },
 
     /** Bring into a parent's world what its sub-tasks handed it: their
@@ -6721,8 +7116,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      */
     async openPr(handle: WorldHandle, target: string, details: OpenPrDetails = {}): Promise<TaskPullRequest[]> {
       const world = await openWorld(handle);
+      await retireDetachedCheckouts(world, handle.id);
       const repos = worldRepos(world.handle);
-      const targets = await githubPrTargets(world, handle);
+      const targets = await githubPrCheckouts(world, handle);
       if (!targets.length) {
         throw new Error('This project\'s tasks open GitHub pull requests, but none of this task\'s repositories is on GitHub.'
           + ' In Project settings → Task defaults, set Remote policy to "Push after merging", or move the repositories to GitHub; then press Retry.');
@@ -6751,7 +7147,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             + 'Configure GitHub origins for every changed checkout, or use a non-PR workflow for an explicitly local landing.');
         }
       }
-      const changed: Array<(typeof targets)[number] & { base: string }> = [];
+      const proposals: Array<(typeof targets)[number] & { base: string }> = [];
       for (const candidate of targets) {
         const { repo } = candidate;
         // A checkout whose base is a SIBLING's branch is a stacked pull request:
@@ -6772,8 +7168,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: `no commits ahead of ${base}` }));
           continue;
         }
-        changed.push({ ...candidate, base });
+        proposals.push({ ...candidate, base });
       }
+      // Only now, for the checkouts that have a proposal, ask who acts on GitHub.
+      const changed: Array<(typeof proposals)[number] & Awaited<ReturnType<typeof githubPrAccess>>> = [];
+      for (const candidate of proposals) changed.push({ ...candidate, ...(await githubPrAccess(handle, candidate)) });
       // No committed proposal is a successful PR no-op, even when EVERY checkout
       // is unchanged. Historical workflow pins (notably softwareDev@1.10.0) can
       // legitimately reach this activity with a dirty-but-uncommitted branch and
@@ -6849,14 +7248,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base }));
             continue;
           }
+          // Someone's own words in it stand (pr-description.ts).
+          const body = canWrite && existing.state === 'open'
+            ? refreshedPrBody(existing.body, { text: upstreamPrText(details, title, await branchCommitMessages(world, repo, base)) })
+            : undefined;
           const live = canWrite && existing.state === 'open'
-            ? await api.update(slug, existing.number, { title, body: upstreamPrBody(details, title) }).catch(() => existing)
+            ? await api.update(slug, existing.number, { title, ...(body !== undefined ? { body } : {}) }).catch(() => existing)
             : existing;
           const ref = upstreamRef(repo.name, slug, headRepository, live);
           (await record(handle.id, 'pr.updated', { ...ref, base, branch: repo.branch }));
           opened.push(ref);
           continue;
         }
+        // The agent's report reaches only a private repository's readers.
+        const description = {
+          text: pullRequestText(details, await api.isPrivate(slug) ? 'private' : 'public'),
+          footer: prFooter(handle, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
+            openedByApp.get(api)?.requestedBy),
+        };
         const propose = async () => api.openOrUpdate(slug, {
           head: repo.branch, base,
           // With several branches in flight the task title alone names none of
@@ -6864,22 +7273,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           title: changed.length > 1
             ? `${details.title?.trim() || BRAND} (${repo.name})`
             : details.title?.trim() || `${BRAND}: ${repo.branch}`,
-          body: prBody(handle, details, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
-            openedByApp.get(api)?.requestedBy),
+          description,
+        });
+        const hidden = (error: unknown) => error instanceof GithubApiError && error.status === 404 && !!api.actor;
+        // Invited, but never clicked GitHub's e-mail: accept as them, then once more.
+        const proposeAsActor = () => propose().catch(async (error) => {
+          if (hidden(error) && await acceptPendingInvitation(handle, api.actor!, slug)) return propose();
+          throw error;
         });
         let opening: Awaited<ReturnType<typeof api.openOrUpdate>>;
         try {
-          opening = await propose().catch(async (error) => {
-            // Invited, but never clicked GitHub's e-mail: accept as them, then once more.
-            if (error instanceof GithubApiError && error.status === 404 && api.actor
-              && await acceptPendingInvitation(handle, api.actor, slug)) return propose();
-            throw error;
+          opening = await proposeAsActor().catch(async (error) => {
+            // GitHub answers a person who cannot see a private repository with 404.
+            if (!hidden(error)) throw error;
+            const actor = api.actor!;
+            const request = actor.invitationUrl ? undefined : await requestRepositoryAccess(handle, actor, slug);
+            if (request?.status !== 'granted')
+              throw repositoryAccessFailure(actor, slug, request?.approvers.map((approver) => approver.login) ?? []);
+            // Approved at once under its Authorizer's "Approve all I hold": once more, now that they can see it.
+            return proposeAsActor().catch((again) => {
+              if (!hidden(again)) throw again;
+              throw ApplicationFailure.create({ type: 'github-repository-access', nonRetryable: true,
+                message: `${actor.login} was given access to ${slug}, but GitHub doesn't show it to them yet. Retry in a minute.` });
+            });
           });
         } catch (error) {
-          // GitHub answers a person who cannot see a private repository with 404.
-          if (error instanceof GithubApiError && error.status === 404 && api.actor)
-            throw repositoryAccessFailure(api.actor, slug,
-              api.actor.invitationUrl ? [] : await requestRepositoryAccess(handle, api.actor, slug));
+          if (error instanceof ApplicationFailure) throw error;
           if (!refusedAsEmpty(error)) throw error;
           (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: `GitHub has no commits between ${base} and ${repo.branch}` }));
           continue;
@@ -6893,7 +7312,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(pr.headSha ? { headSha: pr.headSha } : {}),
           ...(pr.nodeId ? { nodeId: pr.nodeId } : {}),
         };
-        (await record(handle.id, created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch }));
+        (await record(handle.id, created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch,
+          ...(opening.bodyKept ? { descriptionKept: true } : {}) }));
         const byApp = openedByApp.get(api);
         if (byApp) (await record(handle.id, 'pr.opened-by-app', { repo: repo.name, slug, number: pr.number, url: pr.url,
           created, userId: byApp.userId, requestedBy: byApp.requestedBy, reason: byApp.reason }));
@@ -6915,7 +7335,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // there is nothing to propose: opening the world would wake a parked
       // computer for nothing, and every Confirm waited 1–2½ minutes for it
       // (longer when compute was short or the restore hung; task #826).
-      // The same checkouts githubPrTargets reads from the opened world.
+      // The same checkouts githubPrCheckouts reads from the opened world.
       const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
       let fork = false;
       for (const repo of worldRepos(current)) {
@@ -6923,8 +7343,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       if (!fork) return { prs: [], pending: [] };
       const world = await openWorld(handle);
-      const targets = (await githubPrTargets(world, handle)).filter((candidate) => candidate.headRepository);
-      const changed: Array<(typeof targets)[number] & { base: string }> = [];
+      const targets = (await githubPrCheckouts(world, handle)).filter((candidate) => candidate.headRepository);
+      const changed: Array<(typeof targets)[number] & { base: string } & Awaited<ReturnType<typeof githubPrAccess>>> = [];
       for (const candidate of targets) {
         const base = worldRepoTarget(candidate.repo, target);
         const ahead = await commitsAheadOfPrBase(world, candidate.repo, base);
@@ -6932,7 +7352,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           throw new Error(`could not compare branch "${candidate.repo.branch}" of repo "${candidate.repo.name}" with "${base}":`
             + ` ${ahead.stderr || ahead.stdout || 'git rev-list failed'}`);
         }
-        if (ahead.stdout.trim() !== '0') changed.push({ ...candidate, base });
+        if (ahead.stdout.trim() !== '0') changed.push({ ...candidate, base, ...(await githubPrAccess(handle, candidate)) });
       }
       if (!changed.length) return { prs: [], pending: [] };
       const pushed = await pushTaskBranches(world, handle, (await gitEnvFor(handle, handle.id)), changed.map(({ repo }) => repo));
@@ -6945,14 +7365,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const title = changed.length > 1
           ? `${details.title?.trim() || BRAND} (${repo.name})`
           : details.title?.trim() || `${BRAND}: ${repo.branch}`;
-        const body = upstreamPrBody(details, title, await branchCommitMessages(world, repo, base));
+        const description = { text: upstreamPrText(details, title, await branchCommitMessages(world, repo, base)) };
         const headOwner = headRepository!.split('/')[0]!;
         let pr = await api.findByHead(slug, repo.branch, headOwner);
         if (pr?.merged) pr = undefined;
         if (!pr && canWrite) {
           // The fork's copy of the base is synced only at Setup, so the
           // upstream may already have these commits.
-          const opening = await api.openOrUpdate(slug, { head: repo.branch, base, title, body, headOwner })
+          const opening = await api.openOrUpdate(slug, { head: repo.branch, base, title, description, headOwner })
             .catch((error) => { if (refusedAsEmpty(error)) return undefined; throw error; });
           if (!opening) {
             (await record(handle.id, 'pr.skipped', { repo: repo.name, slug,
@@ -6967,7 +7387,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           result.prs.push(upstreamRef(repo.name, slug, headRepository!, pr));
           continue;
         }
-        const url = upstreamPullRequestUrl(slug, { base, headRepository: headRepository!, head: repo.branch, title, body });
+        const url = upstreamPullRequestUrl(slug, { base, headRepository: headRepository!, head: repo.branch, title, description });
         (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base, url }));
         result.pending.push({ repo: repo.name, slug, url });
       }
@@ -7024,15 +7444,24 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const workflowMinor = Number(String(task.workflowVersion ?? '').split('.')[1] ?? 0);
       const intentAuthorizedLanding = workflowMinor >= 16;
       const fairLanding = workflowMinor >= 20;
-      const landingAuthority = options?.authority
-        ?? landingAuthorityOf((await store.effectiveProjectConfig(task.projectId)));
+      // Its own landing authority, as it started (domain/task-start.ts): never
+      // the Task defaults of now, which the run's own checks before landing do
+      // not see either.
+      const landingAuthority = options?.authority ?? (await startedLandingAuthority(store, deps.client, task));
       const observeOnly = intentAuthorizedLanding && options?.mode === 'observe';
       const participantPreflight = workflowMinor >= 21 && options?.mode === 'preflight';
       const claimProviderOnly = workflowMinor >= 21 && options?.mode === 'claim-provider';
       const inspectExact = workflowMinor >= 17 && options?.mode === 'inspect-exact';
       const submitExact = workflowMinor >= 17 && options?.mode === 'submit-exact';
       const frontHeldExact = inspectExact || submitExact;
-      const creator = (await store.taskCreatorUserId(handle.id));
+      // Whom the task is for: the person who made it or, for an automation tavya
+      // installed, its sponsor (wiki features/events-and-automations § Who an
+      // automation is for). Never someone who has left the organization: their
+      // GitHub account no longer merges for it.
+      const taskFor = (await store.taskCreatorUserId(handle.id));
+      const forLeft = !!taskFor && !(await store.organizationMembership(
+        (await store.getProject(task.projectId))?.organizationId ?? 'org_personal', taskFor));
+      const creator = forLeft ? undefined : taskFor;
       const events = await store.eventsOfTypes(handle.id, [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
@@ -7087,6 +7516,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
+      // GitHub could not say who may merge: this landing step is retried (the
+      // workflow's GitHub backoff), and nobody is asked as if they could not
+      // (#1006: one dropped call put the creator's own task in front of them).
+      const couldNotCheck = (error: unknown): GitHubMergeAuthorization => ({
+        status: 'retryable-error', prs, detail: GitHubUnreachableError.from(error).message,
+      });
       let actorUserId: string | undefined;
       let actorPermissions = new Map<string, GitHubRepositoryPermission>();
       for (const userId of candidates) {
@@ -7105,7 +7540,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let eligible = true;
         const permissions = new Map<string, GitHubRepositoryPermission>();
         for (const ref of prs.filter((candidate) => !candidate.merged && !candidate.headRepository)) {
-          const permission = await deps.githubApp.repositoryPermission(userId, ref.slug, accountId).catch(() => undefined);
+          let permission: GitHubRepositoryPermission | undefined;
+          try { permission = await mergePermission(deps.githubApp, userId, ref.slug, accountId); }
+          catch (error) { return couldNotCheck(error); }
           if (!permission?.canMerge) { eligible = false; break; }
           permissions.set(ref.slug, permission);
         }
@@ -7118,10 +7555,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // person has; anyone who linked GitHub is judged by GitHub's instead.
       let landedByApp: Awaited<ReturnType<typeof appLanding>>;
       if (!actorUserId) {
-        landedByApp = await appLanding(task, candidates, prs).catch((error) => {
+        try { landedByApp = await appLanding(task, candidates, prs); }
+        catch (error) {
+          if (!githubRefused(error)) return couldNotCheck(error);
           console.warn(`[karmax] could not prepare an App merge for ${handle.id}:`, error instanceof Error ? error.message : error);
-          return undefined;
-        });
+        }
         if (landedByApp) { actorUserId = landedByApp.userId; actorPermissions = landedByApp.permissions; }
       }
 
@@ -7129,14 +7567,26 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // This scan is advisory only (for the reviewer picker); it is the same
         // answer GET /api/tasks/:id/merge-eligibility gives. Revalidation above
         // always happens again immediately before a real merge request.
-        const eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
-          [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
-        (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug) }));
+        let eligibleUserIds: string[];
+        try {
+          eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
+            [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
+        } catch (error) {
+          if (!(error instanceof GitHubUnreachableError)) throw error;
+          return couldNotCheck(error);
+        }
+        (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
+          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
+        // Why nobody it acts for lands it, naming only someone who exists.
+        const why = !taskFor ? 'This task is for nobody who can merge these pull requests.'
+          : forLeft ? `${await requesterName(taskFor, task.projectId)}, who this task is for, has left the organization.`
+            : sponsor ? `${await requesterName(taskFor, task.projectId)}, who this task is for, cannot merge these pull requests on GitHub.`
+              : 'The reviewed pull request changed since it was confirmed.';
         return {
           status: 'needs-authorizer', prs,
           detail: eligibleUserIds.length
-            ? 'The task creator cannot merge these pull requests. Ask a listed project member with GitHub merge access to confirm the merge.'
-            : 'No connected project member currently has GitHub merge access for every pull request.',
+            ? `${why} Ask a listed project member with GitHub merge access to confirm the merge.`
+            : `${why} No connected project member currently has GitHub merge access for every pull request.`,
           eligibleUserIds,
         };
       }
@@ -7250,12 +7700,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
        * installation. When GitHub refuses, `why` names the permission it
        * lacks, and where (the App's registration or its installation). */
       const markDraftReady = async (ref: TaskPullRequest, nodeId: string,
-        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string }> => {
+        inspection: Awaited<ReturnType<typeof inspectionFor>>): Promise<{ ready: true } | { ready: false; why: string } | { ready: false; unreachable: unknown }> => {
         if (!inspection.connectionId)
           return { ready: false, why: `its GitHub App is not installed on ${ref.slug}, and ${BRAND} never uses a person's GitHub account for this` };
         let result: Awaited<ReturnType<GithubPrApi['markReadyForReview']>>;
         try { result = await inspection.api.markReadyForReview(nodeId); }
         catch (error) {
+          // GitHub not answering is retried, never put to a person.
+          if (!githubRefused(error)) return { ready: false, unreachable: error };
           result = { ready: false, message: error instanceof Error ? error.message : String(error),
             forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
         }
@@ -8039,6 +8491,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               status: 'waiting', prs: current, actorUserId,
               detail: `${BRAND} marked pull request ${ref.slug}#${ref.number} ready for review; waiting for its checks.`,
             };
+            if (marked && 'unreachable' in marked) return errorDecision(marked.unreachable, current);
             return {
               status: 'needs-human', prs: current, actorUserId,
               detail: `Pull request ${ref.slug}#${ref.number} is a draft${marked ? ` and ${BRAND} could not mark it ready: ${marked.why}` : ''}. Mark it ready for review on GitHub and retry, send it back to Do, or cancel it.`,
@@ -8974,12 +9427,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
     async confirmManualPr(taskId: string, userId: string): Promise<boolean> {
       const task = (await store.getTask(taskId));
-      if (deps.authorization && !allows((await deps.authorization.capabilities(
-        `user:${userId}`, task?.projectId)), 'task:signal')) return false;
+      const signals = !deps.authorization || allows((await deps.authorization.capabilities(`user:${userId}`, task?.projectId)), 'task:signal');
+      if (!signals) return false;
       const view = task?.lastView;
-      if (view?.stage !== 'review' || view.waitingFor?.kind !== 'human'
-        || !view.actions.some((action) => action.name === 'confirm' && action.enabled)
-        || !(await store.humanMayAct(taskId, userId))) return false;
+      if (!task || view?.stage !== 'review' || view.waitingFor?.kind !== 'human'
+        || !view.actions.some((action) => action.name === 'confirm' && action.enabled)) return false;
+      // Whether they may Confirm it is the engine's `confirmation` rule, judged from facts (they are not here to hold a token).
+      const engine = deps.tokens && engineFor({ store, tokens: deps.tokens, authorization: deps.authorization });
+      const decision = await judgeConfirmation(store, task, { signals, person: userId }, 'confirm', async () => undefined);
+      // The code it replaced, as the shadow comparator (wiki features/permission-engine § Migration).
+      await engine?.shadow('confirmation.manual-pr', { kind: 'person' }, decision, async () => (await store.humanAudience(taskId)).includes(userId), { taskId });
+      if (!decision.allow) return false;
       (await recordHumanConfirmation(store, taskId, userId));
       return true;
     },
@@ -9237,6 +9695,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return newId('task');
     },
   };
+  // Concurrent agents' own checkouts open the world as the task's turns do.
+  Object.assign(activities, makeAgentCheckoutActivities({ openWorld: (handle, taskId) => openWorld(handle, taskId) }));
   const agentTurn = activities.runAgentTurn;
   activities.runAgentTurn = async (args) => {
     const holds: Array<(failure?: unknown) => void> = [];
@@ -9245,7 +9705,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     catch (error) { failure = error ?? new Error('agent turn failed'); throw error; }
     finally { for (const release of holds) release(failure); }
   };
-  return activities;
+  return activities as typeof activities & import('./agent-checkouts.js').AgentCheckoutActivities;
 }
 
 /** The host's own Claude or Codex sign-in or key: what a self-hosted

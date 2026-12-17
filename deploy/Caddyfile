@@ -2,6 +2,12 @@
 	# Caddy runs on the host network, where its admin API would let any local
 	# process rewrite the edge. Restart the container to apply a change.
 	admin off
+	# Every address unless KARMAX_EDGE_BIND names some. CI's deploy-artifacts
+	# job sets 127.0.0.1: some GitHub runners hold 127.0.0.2:443 themselves
+	# (`outbound-proxy`), and a listener on one address of a port makes
+	# binding all of them fail ("listen tcp :443: bind: address already in
+	# use", 14 failed jobs 2026-12-09 → 12-15, task #1142).
+	default_bind {$KARMAX_EDGE_BIND}
 	on_demand_tls {
 		ask http://127.0.0.1:4505/api/tls/preview-allow
 	}
@@ -34,7 +40,7 @@
 (karmax_static) {
 	method GET HEAD
 	not path //*
-	path /app.js /task-title.js /markdown.js /file-view.js /shared-files.js /resumable-upload.js /offline-files.js /site.js /totp-qr.js /release-check.js /register-service-worker.js /service-worker.js /shared-conversation.js /styles.css /shared-conversation.css /app.webmanifest /social-card.png /brand/* /fonts/* /vendor/* /media/*.jpg /media/badges/* /media/download/* /media/landing/* /api/attachments/*
+	path /app.js /task-title.js /recipients.js /markdown.js /file-view.js /selection-share.js /shared-files.js /resumable-upload.js /offline-files.js /site.js /totp-qr.js /release-check.js /register-service-worker.js /service-worker.js /shared-conversation.js /styles.css /shared-conversation.css /app.webmanifest /social-card.png /brand/* /fonts/* /vendor/* /media/*.jpg /media/badges/* /media/download/* /media/landing/* /api/attachments/*
 }
 
 # Registration is open to the internet, so the edge — not the app — is what

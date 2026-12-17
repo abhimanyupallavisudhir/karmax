@@ -158,6 +158,10 @@ it('walks the console under its policy without a violation, and agent HTML still
   expect(await frame.getAttribute('sandbox')).toContain('allow-scripts');
   await expect.poll(() => page.frameLocator('dialog.artifact-reader iframe').locator('#state').textContent()).toBe('ran');
   await page.locator('dialog.artifact-reader [data-close]').click();
+  // Closing takes the viewer's own history entry back with history.back(), which
+  // the browser lands a moment later. A pushState before then is undone by that
+  // Back (CI run 48393379453 on a slow runner), so move on once it has landed.
+  await page.waitForFunction(() => !history.state?.viewer);
   await go('/org/settings');
   await page.locator('#org-members').waitFor({ state: 'attached' });
   await go('/org/workspace/queue');

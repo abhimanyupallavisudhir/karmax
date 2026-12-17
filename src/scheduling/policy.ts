@@ -134,6 +134,8 @@ export interface QueueEntry {
   loginId?: string;
   /** When it should start, at the latest (minutes): a price falling, or a reset. */
   until?: number;
+  /** A held turn's `until` is when a login out of quota now resets (sooner than any price falls). */
+  untilReset?: true;
   /** Its rank was moved by a person's order. */
   placed?: boolean;
 }
@@ -184,6 +186,15 @@ export function hasQuota(login: LoginState, now: number): boolean {
   return login.windows.every((w) => left(w) > w.capacity * 1e-3);
 }
 
+/** When a login out of quota has some again: its exhausted windows' resets, or
+ *  its reported block's end. Undefined if it never comes back by itself (it
+ *  needs a person: signed out, switched off). */
+function quotaBackAt(login: LoginState, now: number): number | undefined {
+  if (login.blockedUntil !== undefined && login.blockedUntil >= Number.MAX_SAFE_INTEGER) return undefined;
+  return Math.max(login.blockedUntil ?? 0,
+    ...login.windows.filter((w) => left(w) <= w.capacity * 1e-3).map((w) => expiry(w, now)));
+}
+
 /**
  * Adds a tree's demand before `horizon` to a scenario: its further size drawn
  * given what it has spent, cut into pieces at the lowest rank on the way, each
@@ -216,12 +227,14 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
 
   // Sampled demand before each login's resets (the same for logins resetting together).
   const local = new Map<string, SampledDemand>();
-  const demandFor = (login: LoginState, kind: QuotaWindow['kind']): SampledDemand | undefined => {
+  const demandFor = (login: LoginState, kind: QuotaWindow['kind'], until?: number): SampledDemand | undefined => {
     const w = windowOf(login, kind);
     if (!w) return undefined;
-    const horizon = expiry(w, now) - now;
+    // `until`: demand up to then instead (a window that opens later, priced over its own length).
+    const horizon = (until ?? expiry(w, now)) - now;
     // A window not started yet always has its full length ahead: one key for all of them.
-    const key = `${login.provider}:${kind}:${w.resetAt === undefined ? 'fresh' : Math.round(w.resetAt)}`;
+    const key = until !== undefined ? `${login.provider}:${kind}:to:${Math.round(until)}`
+      : `${login.provider}:${kind}:${w.resetAt === undefined ? 'fresh' : Math.round(w.resetAt)}`;
     const memo = local.get(key);
     if (memo) return memo;
     const ttl = kind === 'session' ? cache?.sessionTtl : cache?.weekTtl;
@@ -258,15 +271,20 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
    * counts: before a 5-hour reset, the quota there is now; within a week, also
    * the 5-hour windows that open meanwhile, but not another login's next week.
    */
-  const ahead = (login: LoginState, kind: QuotaWindow['kind']): number => {
+  const ahead = (login: LoginState, kind: QuotaWindow['kind'], returning?: { id: string; at: number }): number => {
     const horizon = expiry(windowOf(login, kind)!, now);
     let total = 0;
     for (const other of logins) {
       if (other.provider !== login.provider) continue;
       const session = windowOf(other, 'session'), week = windowOf(other, 'week');
-      const open = hasQuota(other, now);
-      const sessionTotal = session ? (open ? left(session) : 0)
-        + (kind === 'week' ? Math.max(0, Math.ceil((horizon - expiry(session, now)) / session.length)) * session.capacity : 0) : Infinity;
+      // `returning`: a login out of quota now, as it will be once back at `at`: open,
+      // with fresh 5-hour windows from then (what the planner will see then).
+      const back = returning?.id === other.id ? returning.at : undefined;
+      const open = back !== undefined || hasQuota(other, now);
+      const sessionTotal = !session ? Infinity : back !== undefined
+        ? (kind === 'week' ? Math.max(1, Math.ceil((horizon - back) / session.length)) : 1) * session.capacity
+        : (open ? left(session) : 0)
+          + (kind === 'week' ? Math.max(0, Math.ceil((horizon - expiry(session, now)) / session.length)) * session.capacity : 0);
       const usable = Math.min(sessionTotal, week ? (open ? left(week) : 0) : Infinity);
       if (Number.isFinite(usable)) total += usable - other.committed;
     }
@@ -286,6 +304,39 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const price = { session, week };
     memo.set(key, price);
     return price;
+  };
+
+  /**
+   * When a login out of quota now could take a turn of `rank`: once it is back
+   * (`back`), its week's price has fallen to the rank, and the 5-hour window it
+   * opens then is not kept for better work expected in that window. That window
+   * is priced over the demand of the hours after `back` (sampled from now), on
+   * its own fresh quota and what the provider's other logins have now, floored
+   * by the week. Infinity if it never comes to that within that window.
+   */
+  const startsOnReturn = (login: LoginState, back: number, rank: number): number => {
+    if (params.holdBack === false) return back;
+    const week = windowOf(login, 'week'), session = windowOf(login, 'session');
+    const weekLeft = week ? left(week) > week.capacity * 1e-3 || expiry(week, now) <= back : true;
+    if (!weekLeft) return Infinity;
+    // Its week, priced as it will be once it is back: its own week counts in the supply then.
+    let weekPrice = 0, weekAt = now;
+    if (week && expiry(week, now) > back) {
+      const demand = demandFor(login, 'week')!;
+      const c = ahead(login, 'week', { id: login.id, at: back });
+      const from = Math.min(demand.slices - 1, Math.floor((back - now) / demand.horizon * demand.slices));
+      weekPrice = demand.price(c, 0, from, rank);
+      if (weekPrice > rank) weekAt = now + demand.releaseIn(rank, c, 0, from);
+    }
+    if (!session) return Math.max(back, weekAt);
+    const end = back + session.length;
+    const demand = demandFor(login, 'session', end)!;
+    const fresh = Math.min(session.capacity, week && expiry(week, now) > back ? left(week) : Infinity);
+    const c = fresh + ahead(login, 'session');
+    const from = Math.min(demand.slices - 1, Math.floor((back - now) / (end - now) * demand.slices));
+    const release = demand.releaseIn(rank, c, weekPrice, from);
+    if (release >= demand.horizon) return Infinity;
+    return Math.max(back, weekAt, now + release);
   };
 
   // Within a tree, people's orders between its tasks, else first asked first.
@@ -310,9 +361,12 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const withQuota = allowed.filter((l) => hasQuota(l, now));
     const entry: QueueEntry = { requestId: request.id, treeId: tree.id, rank, status: 'quota',
       ...(placed.has(tree.id) || placed.has(request.taskId ?? '') ? { placed: true } : {}) };
+    // Out of quota now: when each login it may use comes back by itself.
+    const outOfQuota = allowed.filter((l) => !withQuota.includes(l))
+      .map((login) => ({ login, back: quotaBackAt(login, now) }))
+      .filter((x): x is { login: LoginState; back: number } => x.back !== undefined);
+    const resets = outOfQuota.map((x) => x.back);
     if (!withQuota.length) {
-      const resets = allowed.map((l) => Math.max(l.blockedUntil ?? 0,
-        ...l.windows.filter((w) => left(w) <= w.capacity * 1e-3).map((w) => expiry(w, now))));
       if (resets.length) entry.until = Math.min(...resets);
       queue.push(entry);
       continue;
@@ -344,7 +398,12 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
       continue;
     }
     if (affordable.length) { queue.push({ ...entry, status: 'next' }); continue; }
-    // Held: when will some login's price have fallen to its rank?
+    // Held: when could some login it may use take it? One with quota, when its
+    // price has fallen to its rank; one out of quota now, once it resets and its
+    // week's price is no more than the rank (a fresh 5-hour window is still
+    // floored by its week's price). Only the first kind used to count, so a turn
+    // a login took an hour later read "Held … until" another login's weekly
+    // reset, days away (#1378).
     let until = Infinity;
     for (const login of withQuota) {
       const { week } = priceOf(login, rank);
@@ -354,7 +413,12 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
         : demandFor(login, 'session')?.releaseIn(rank, ahead(login, 'session'), week) ?? 0;
       until = Math.min(until, now + release);
     }
-    queue.push({ ...entry, status: 'held', ...(Number.isFinite(until) ? { until } : {}) });
+    let untilReset = false;
+    for (const { login, back } of outOfQuota) {
+      const at = startsOnReturn(login, back, rank);
+      if (at < until) { until = at; untilReset = at === back; }
+    }
+    queue.push({ ...entry, status: 'held', ...(Number.isFinite(until) ? { until, ...(untilReset ? { untilReset: true as const } : {}) } : {}) });
   }
   // For people: what each login's next unit is worth to the lowest-ranked work.
   const prices: ScheduleResult['prices'] = Object.fromEntries(logins.map((l) => [l.id, priceOf(l, 0)]));

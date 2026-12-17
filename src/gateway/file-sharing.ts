@@ -2,7 +2,8 @@ import type { Store } from '../store/db.js';
 import { createFileLink, fileLinkAt, fileLinkById, type FileLink, type FileLinkKind } from '../store/file-shares.js';
 import type { FilePins, FileKind } from '../world/project-files.js';
 import { sharingPolicy } from './conversation-sharing.js';
-import { DEFAULT_SITE_NAME } from '../domain/brand.js';
+import { DEFAULT_SITE_NAME, wordmarkHtml } from '../domain/brand.js';
+import { FeatureOffError } from '../platform/errors.js';
 
 /**
  * Public links to a file or folder of a project's Files (wiki
@@ -27,10 +28,13 @@ export function fileLinkView(link: FileLink, now = Date.now()) {
     ...(link.expiresAt !== undefined ? { expiresAt: link.expiresAt } : {}), ...(link.expiresAt !== undefined && link.expiresAt <= now ? { expired: true as const } : {}) };
 }
 
+/** A file link refused because its organization or project switched public links off. */
+export const FILE_LINKS_OFF = 'Public links are turned off in organization or project settings';
+
 /** The path's link of `kind`, made now unless one exists (a snapshot pins what is there first). */
 export async function createFileLinkFor(store: Store, input: { projectId: string; path: string; kind: FileLinkKind; createdBy?: string; expiresAt?: number;
   data: boolean; read: () => Promise<{ pins?: FilePins; kind: FileKind }> }): Promise<{ link: FileLink; created: boolean }> {
-  if (!(await sharingPolicy(store, input.projectId)).effective) throw new Error('Public links are turned off for this project');
+  if (!(await sharingPolicy(store, input.projectId)).effective) throw new FeatureOffError(FILE_LINKS_OFF);
   const existing = await fileLinkAt(store.db, input.projectId, input.path, input.kind);
   if (existing) return { link: existing, created: false };
   // Read the versions outside the transaction: it may fetch from GitHub.
@@ -52,7 +56,8 @@ export async function publicFileLink(store: Store, id: string, now = Date.now())
 const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 /** The public page's shell; web/shared-files.js draws the snapshot into it. */
-export function publicFilesHtml(share: FileLink | undefined, options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
+export function publicFilesHtml(share: Pick<FileLink, 'id' | 'path' | 'kind' | 'nodeKind' | 'createdAt'> | undefined,
+  options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
   const name = escape(options.siteName ?? DEFAULT_SITE_NAME);
   const name0 = share ? share.path.split('/').filter(Boolean).pop() || 'Files' : '';
   const title = share ? escape(share.kind === 'upload' ? `Upload to ${name0}` : name0) : 'Link unavailable';
@@ -65,14 +70,14 @@ export function publicFilesHtml(share: FileLink | undefined, options: { siteName
   <script defer src="/markdown.js"></script><script defer src="/file-view.js"></script><script defer src="/resumable-upload.js"></script><script defer src="/shared-files.js"></script>
 </head><body class="shared-page shared-files-page">
   <header class="topbar shared-topbar">
-    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${name}</span></a>
+    <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${wordmarkHtml(options.siteName ?? DEFAULT_SITE_NAME)}</span></a>
     <span class="spacer"></span>
     <nav aria-label="Main navigation">${options.signedIn
       ? '<a class="btn sm" href="/">Open workspace</a>'
       : `<a class="shared-home" href="/">Home</a><a class="btn sm" href="/login">Sign in</a><a class="btn sm primary" href="/signup">Join ${name}</a>`}</nav>
   </header>
   <main class="shared-main shared-files-main">${share ? `
-    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.kind)}" data-root="${escape(name0)}"
+    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.kind)}" data-node="${escape(share.nodeKind)}" data-root="${escape(name0)}"
       data-created="${new Date(share.createdAt).toISOString()}"></div>` : `
     <section class="shared-unavailable"><div class="shared-eyebrow">Shared files</div>
       <h1>Link unavailable</h1><p>This link may have expired, been revoked, or sharing turned off.</p>

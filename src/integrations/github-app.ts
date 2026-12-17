@@ -51,11 +51,13 @@ export type GitHubAppPermissionLevel = 'write' | 'read';
 /** The webhook events a new App subscribes to. An existing App's owner adds new
  *  ones in its settings (GitHub has no API for an App's event subscriptions). */
 /**
- * The release workflows (.github/workflows/{deploy,promote,production-check}.yml;
- * wiki ops/release-and-deploy): a failure of one on the default branch opens a
- * recovery task like a failed push run, whatever started it.
+ * The release workflows (.github/workflows/{deploy,promote,production-check,
+ * cli-release-check}.yml; wiki ops/release-and-deploy): a failure of one on the
+ * default branch opens a recovery task like a failed push run, whatever started
+ * it. The two checks run on a schedule and watch something running (tavya.io,
+ * the CLI users install), so their red run is the operator's alert.
  */
-export const RELEASE_WORKFLOWS = new Set(['Deploy', 'Promote', 'Production check']);
+export const RELEASE_WORKFLOWS = new Set(['Deploy', 'Promote', 'Production check', 'CLI release check']);
 const RELEASE_WORKFLOW_EVENTS = new Set(['workflow_run', 'schedule', 'workflow_dispatch']);
 /** Of those, the ones that change a running instance: never rerun automatically. */
 const DEPLOYING_WORKFLOWS = new Set(['Deploy', 'Promote']);
@@ -1069,12 +1071,44 @@ export class GitHubAppService {
 
   async reconcile(connection: GitConnection): Promise<Repository[]> {
     const token = await this.installationToken(connection);
+    const remote = await this.installationRepositories(token);
+    const active = new Set<string>();
+    const repositories: Repository[] = [];
+    const existing = await this.store.listRepositories(connection.organizationId);
+    for (const item of remote) {
+      const prior = existing.find((repo) => repo.providerId === String(item.id));
+      if (item.archived && !prior) continue;
+      const repository = await this.importRepository(connection, item, token, prior);
+      active.add(repository.id);
+      repositories.push(repository);
+    }
+    const gone = (await this.store.listRepositories(connection.organizationId))
+      .filter((repository) => repository.gitConnectionId === connection.id && !active.has(repository.id));
+    if (!gone.length) return repositories;
+    // A repository transferred between two installations this organization
+    // connected (a personal account to its GitHub organization) leaves the old
+    // installation's list before, or after, the new one's webhook arrives: the
+    // order is GitHub's. Deleting it here would detach it from every project, so
+    // each other active installation of the organization is listed once (never
+    // once per repository) and a repository found there moves to it in place.
+    // One that cannot be checked stays until a later pass can.
+    const elsewhere = await this.siblingRepositories(connection);
+    for (const repository of gone) {
+      const found = repository.providerId ? elsewhere.found.get(repository.providerId) : undefined;
+      if (found) await this.importRepository(found.connection, found.item, found.token, repository);
+      else if (!elsewhere.complete) continue;
+      else await this.removeRepository(repository, token);
+    }
+    return repositories;
+  }
+
+  /** Every repository an installation token can see. A page ceiling, and a
+   * shape check: an unbounded loop over a paginated endpoint is a
+   * remote-controlled loop, and a response missing `repositories` would throw a
+   * bare `TypeError: not iterable` that tells the operator nothing. 100 pages =
+   * 10,000 repositories, far beyond any real installation. */
+  private async installationRepositories(token: string): Promise<GitHubRepositoryPayload[]> {
     const remote: GitHubRepositoryPayload[] = [];
-    // A page ceiling, and a shape check. The loop had neither: a `for (;;)` over
-    // a paginated endpoint is an unbounded remote-controlled loop, and a response
-    // missing `repositories` threw a bare `TypeError: not iterable` that told the
-    // operator nothing. 100 pages = 10,000 repositories, far beyond any real
-    // installation.
     for (let page = 1; page <= MAX_REPOSITORY_PAGES; page++) {
       const response = await this.request<{ repositories: GitHubRepositoryPayload[] }>(
         `/installation/repositories?per_page=100&page=${page}`, token,
@@ -1084,25 +1118,48 @@ export class GitHubAppService {
       remote.push(...response.repositories);
       if (response.repositories.length < 100) break;
     }
-    const active = new Set<string>();
-    const repositories: Repository[] = [];
-    const existing = await this.store.listRepositories(connection.organizationId);
-    for (const item of remote) {
-      const prior = existing.find((repo) => repo.providerId === String(item.id));
-      if (item.archived && !prior) continue;
-      const upstream = item.fork ? prior?.upstream ?? await this.forkUpstream(item, token) : undefined;
-      const repository = (await this.store.upsertRepository({ organizationId: connection.organizationId, provider: 'github',
-        providerId: String(item.id), owner: item.owner.login, name: item.name, sshUrl: item.ssh_url,
-        defaultBranch: item.default_branch, private: item.private, gitConnectionId: connection.id,
-        ...(upstream ? { upstream } : {}) }));
-      active.add(repository.id);
-      await this.removeLegacyDeployKeys(repository, token);
-      repositories.push(repository);
+    return remote;
+  }
+
+  /** The repositories the organization's OTHER active installations hold, by
+   * GitHub id; `complete` is false when one of them could not be read. Only the
+   * same organization's connections are asked: a repository moved to another
+   * tenant's installation is that tenant's, never claimed here. */
+  private async siblingRepositories(connection: GitConnection): Promise<{
+    complete: boolean;
+    found: Map<string, { connection: GitConnection; item: GitHubRepositoryPayload; token: string }>;
+  }> {
+    const found = new Map<string, { connection: GitConnection; item: GitHubRepositoryPayload; token: string }>();
+    let complete = true;
+    const siblings = (await this.store.listGitConnections(connection.organizationId))
+      .filter((sibling) => sibling.provider === 'github' && sibling.id !== connection.id && !sibling.suspendedAt);
+    for (const sibling of siblings) {
+      try {
+        const token = await this.installationToken(sibling);
+        for (const item of await this.installationRepositories(token))
+          if (!found.has(String(item.id))) found.set(String(item.id), { connection: sibling, item, token });
+      } catch (error) {
+        complete = false;
+        console.warn(`[github] could not list ${sibling.accountLogin}'s repositories; repositories that left ${connection.accountLogin} stay until it can be read:`,
+          error instanceof Error ? error.message : error);
+      }
     }
-    for (const repository of (await this.store.listRepositories(connection.organizationId))) {
-      if (repository.gitConnectionId === connection.id && !active.has(repository.id)) await this.removeRepository(repository, token);
-    }
-    return repositories;
+    return { complete, found };
+  }
+
+  /** Records a repository the installation holds, matched by its immutable
+   * GitHub id so a rename or a transfer keeps its id and its projects, and
+   * removes deploy keys an older version left on it, with this installation's
+   * token (the keys moved with the repository). */
+  private async importRepository(connection: GitConnection, item: GitHubRepositoryPayload, token: string,
+    prior: Repository | undefined): Promise<Repository> {
+    const upstream = item.fork ? prior?.upstream ?? await this.forkUpstream(item, token) : undefined;
+    const repository = (await this.store.upsertRepository({ organizationId: connection.organizationId, provider: 'github',
+      providerId: String(item.id), owner: item.owner.login, name: item.name, sshUrl: item.ssh_url,
+      defaultBranch: item.default_branch, private: item.private, gitConnectionId: connection.id,
+      ...(upstream ? { upstream } : {}) }));
+    await this.removeLegacyDeployKeys(repository, token);
+    return repository;
   }
 
   async deliverWebhook(event: string, deliveryId: string, raw: Buffer, signature: string | undefined,
@@ -1330,7 +1387,7 @@ export class GitHubAppService {
     const repositoryId = payload.repository?.id;
     const name = String(workflowRun?.name ?? '');
     // The release workflows never run on a push: Deploy follows CI, Promote and
-    // Production check follow a schedule or a dispatch. On the default branch
+    // the checks follow a schedule or a dispatch. On the default branch
     // those run the default branch's own workflow file, so they are as trusted.
     const trustedEvent = workflowRun?.event === 'push'
       || (RELEASE_WORKFLOWS.has(name) && RELEASE_WORKFLOW_EVENTS.has(String(workflowRun?.event ?? '')));
@@ -1381,11 +1438,13 @@ export class GitHubAppService {
    * run of the same workflow on a later commit decides instead (its own
    * failure arrives here in turn). A first attempt that failed in its jobs gets
    * one rerun of the failed jobs; a flaky test passes it, and a real failure
-   * comes back as attempt 2. A request that fails may still have a rerun behind
-   * it (GitHub took it and the answer was lost, or another organization on the
-   * same installation asked first, and GitHub refuses a second), so the run
-   * itself decides. Unknowns (no Actions access, an API error, no rerun) answer
-   * false, so an unclassifiable failure still gets a task.
+   * comes back as attempt 2. The rerun belongs to GitHub's run, not to an
+   * organization: every organization on the installation hears the same
+   * delivery at once, so one claim per run asks GitHub once and the others take
+   * its verdict. A request that fails may still have a rerun behind it (GitHub
+   * took it and the answer was lost), so the run itself decides. Unknowns (no
+   * Actions access, an API error, no rerun) answer false, so an unclassifiable
+   * failure still gets a task.
    */
   private async workflowFailureSettlesItself(repository: Repository, run: {
     runId: number; attempt: number; conclusion: string; headSha: string; branch: string;
@@ -1403,13 +1462,22 @@ export class GitHubAppService {
       } catch { /* cannot tell; judge this run on its own */ }
     }
     if (run.attempt !== 1 || !['failure', 'timed_out'].includes(run.conclusion)) return false;
-    // One rerun per run, however many deliveries describe it.
-    const key = `github:workflow-rerun:${repository.id}:${run.runId}`;
+    // One rerun per GitHub run, however many deliveries and organizations
+    // describe it. Keyed by organization, each asked at once; GitHub took one,
+    // refused the rest, and still showed attempt 1 to the refused, which opened
+    // a repair task beside a rerun that passed (Production check 48370363385).
+    const key = `github:workflow-rerun:${repository.provider}:${repository.providerId ?? repository.id}:${run.runId}`;
     if (!(await this.store.kvClaim(key, `pending:${Date.now()}`))) {
-      const state = (await this.store.kvGet(key)) ?? '';
-      if (state === 'requested') return true;
-      // A claim abandoned by a crash before the request stops holding the run.
-      return state.startsWith('pending:') && Date.now() - Number(state.slice('pending:'.length)) < 10 * 60_000;
+      // Another delivery or organization is asking: take its answer when it has one.
+      for (let wait = 0; ; wait++) {
+        const state = (await this.store.kvGet(key)) ?? '';
+        if (state === 'requested') return true;
+        if (!state.startsWith('pending:')) return false;
+        // A claim abandoned by a crash before the request stops holding the run.
+        if (Date.now() - Number(state.slice('pending:'.length)) >= 10 * 60_000) return false;
+        if (wait >= 30) return true;
+        await this.sleep(500);
+      }
     }
     const rerunning = await actions.rerun(slug, run.runId, true).then(() => true,
       () => actions.getRun(slug, run.runId).then((current) => current.attempt > run.attempt, () => false));
@@ -1520,6 +1588,86 @@ export class GitHubAppService {
     const value = { token: created.token, expiresAt: Number.isFinite(parsed) ? parsed : Date.now() + 3600_000 };
     this.tokenCache.set(cacheKey, value);
     return value;
+  }
+
+  /** The token tavya's Git gateway sends GitHub for one repository
+   * (src/gateway/github-git-gateway.ts): `contents` read or write, and for a
+   * write `workflows` too, so a push may change `.github/workflows` as any
+   * push may. It stays on this server; worlds never see it. An installation
+   * that has not granted `workflows` gets a token without it. */
+  async gatewayToken(repository: Repository, access: 'read' | 'write'): Promise<{ token: string; expiresAt: number }> {
+    if (!repository.gitConnectionId) throw new Error('repository has no GitHub App connection');
+    const connection = (await this.store.getGitConnection(repository.gitConnectionId));
+    if (!connection || connection.organizationId !== repository.organizationId) throw new Error('repository GitHub App connection is missing');
+    if (connection.suspendedAt) throw new Error('GitHub App installation is suspended');
+    if (!/^\d+$/.test(repository.providerId ?? '')) throw new Error('invalid GitHub repository scope');
+    const cacheKey = `${connection.id}:${repository.providerId}:gateway-${access}`;
+    const cached = this.tokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() + 5 * 60_000) return cached;
+    const mint = (permissions: Record<string, string>) => this.appRequest<{ token: string; expires_at: string }>(
+      `/app/installations/${encodeURIComponent(connection.installationId)}/access_tokens`,
+      { method: 'POST', body: JSON.stringify({ repository_ids: [Number(repository.providerId)], permissions }) });
+    const basic = { contents: access, metadata: 'read' };
+    const created = access === 'write'
+      ? await mint({ ...basic, workflows: 'write' }).catch((error) => /GitHub API 422/.test(String(error)) ? mint(basic) : Promise.reject(error))
+      : await mint(basic);
+    const parsed = Date.parse(created.expires_at ?? '');
+    const value = { token: created.token, expiresAt: Number.isFinite(parsed) ? parsed : Date.now() + 3600_000 };
+    labelGithubToken(created.token, `${repository.owner}/${repository.name}`);
+    this.tokenCache.set(cacheKey, value);
+    return value;
+  }
+
+  /** One REST call for the `github` tool (src/platform/github-rest.ts), as the
+   * installation with a token for this repository only. GitHub's status and
+   * body come back as they are: the caller decided the call was allowed. */
+  async repositoryCall(repository: Repository, method: string, pathname: string, body?: unknown): Promise<{ status: number; body: unknown }> {
+    const connection = await this.repositoryConnection(repository);
+    const token = await this.installationToken(connection, [repository.providerId ?? '']);
+    const response = await this.fetcher(`${this.apiBase}${pathname}`, { method, signal: AbortSignal.timeout(60_000), headers: {
+      accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28',
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined || method === 'GET' ? {} : { body: JSON.stringify(body) }) });
+    const text = await response.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch {}
+    return { status: response.status, body: parsed };
+  }
+
+  /** Stream a release asset to uploads.github.com: nothing is held in memory. */
+  async uploadReleaseAsset(repository: Repository, releaseId: number, name: string, label: string | undefined,
+    body: NodeJS.ReadableStream, size: number, contentType: string): Promise<{ status: number; body: unknown }> {
+    const connection = await this.repositoryConnection(repository);
+    const token = await this.installationToken(connection, [repository.providerId ?? '']);
+    const base = (process.env.KARMAX_GITHUB_UPLOADS_URL ?? 'https://uploads.github.com').replace(/\/$/, '');
+    const url = new URL(`${base}/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}/releases/${releaseId}/assets`);
+    url.searchParams.set('name', name);
+    if (label) url.searchParams.set('label', label);
+    const transport = url.protocol === 'https:' ? await import('node:https') : await import('node:http');
+    return new Promise((resolve, reject) => {
+      const request = transport.request(url, { method: 'POST', headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}`,
+        'x-github-api-version': '2022-11-28', 'content-type': contentType, 'content-length': String(size) } }, (response) => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => { if (chunks.reduce((sum, each) => sum + each.length, 0) < 1 << 20) chunks.push(chunk); });
+        response.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed: unknown = text;
+          try { parsed = text ? JSON.parse(text) : null; } catch {}
+          resolve({ status: response.statusCode ?? 502, body: parsed });
+        });
+        response.on('error', reject);
+      });
+      request.on('error', reject);
+      (body as NodeJS.ReadableStream & { on(event: 'error', listener: (error: Error) => void): unknown }).on('error', (error: Error) => request.destroy(error));
+      body.pipe(request);
+    });
+  }
+
+  private async repositoryConnection(repository: Repository): Promise<GitConnection> {
+    if (!repository.gitConnectionId) throw new Error('repository has no GitHub App connection');
+    const connection = await this.store.getGitConnection(repository.gitConnectionId);
+    if (!connection || connection.organizationId !== repository.organizationId) throw new Error('repository GitHub App connection is missing');
+    return connection;
   }
 
   /** Repository-bound Actions client. Tokens remain inside this service and a
@@ -1713,16 +1861,18 @@ export class GitHubAppService {
    * GitHub could put it in the wrong account.
    */
   async createRepository(connectionId: string, userId: string, input: {
-    name: string; description?: string; private?: boolean; defaultBranch?: string; autoInit?: boolean;
+    name: string; description?: string; private?: boolean; visibility?: 'private' | 'public' | 'internal'; defaultBranch?: string; autoInit?: boolean;
   }, options: { accountId?: string } = {}): Promise<Repository> {
     const connection = (await this.store.getGitConnection(connectionId));
     if (!connection) throw new Error('GitHub connection not found');
     const name = this.repositoryName(input.name);
+    // Private unless asked otherwise; `visibility` (internal: an enterprise's organizations) wins over `private`, as on GitHub.
+    const visibility = input.visibility ?? (input.private === false ? 'public' : 'private');
     const body = JSON.stringify({ name, description: input.description?.trim().slice(0, 350) || undefined,
-      private: input.private !== false, auto_init: input.autoInit !== false });
+      private: visibility === 'private', ...(visibility === 'internal' ? { visibility } : {}), auto_init: input.autoInit !== false });
     if (options.accountId) await this.assertUserAccount(userId, options.accountId);
     const created = await this.makeRepository(connection, userId, name, body, options.accountId);
-    return this.enrollRepository(connection, userId, created, input.defaultBranch, options.accountId);
+    return this.enrollRepository(connection, userId, created, emptyDefaultBranch(input), options.accountId);
   }
 
   /** Whether `userId` may have a repository made in `connection`'s account:
@@ -1803,7 +1953,7 @@ export class GitHubAppService {
         description: input.description?.trim().slice(0, 350) || undefined,
         private: input.private !== false, auto_init: input.autoInit !== false }));
     }
-    return this.enrollRepository(connection, userId, repository, input.defaultBranch);
+    return this.enrollRepository(connection, userId, repository, emptyDefaultBranch(input));
   }
 
   private repositoryName(input: string): string {
@@ -1813,6 +1963,8 @@ export class GitHubAppService {
     return name;
   }
 
+  /** `defaultBranch`: what an empty repository's first branch will be (see
+   * emptyDefaultBranch); otherwise GitHub's own default branch is recorded. */
   private async enrollRepository(connection: GitConnection, userId: string | undefined,
     created: GitHubRepositoryPayload, defaultBranch?: string, accountId?: string): Promise<Repository> {
     // Installation may have been limited to selected repositories. User
@@ -2283,4 +2435,15 @@ function repositoryCreationFailure(connection: GitConnection, name: string, erro
   if (/GitHub API 40[34]/.test(text))
     return new GitHubRepositoryCreationError(`GitHub didn't let ${BRAND} create ${login}/${name}. Reconnect GitHub on your profile and try again.`, 403);
   return error instanceof Error ? error : new Error(text);
+}
+
+/** The default branch tavya records for a repository it asks GitHub to make
+ * with `defaultBranch`, when that name will come true: GitHub's create API
+ * takes no branch name, but an empty repository's first pushed branch becomes
+ * its default, and tavya's first push is to the recorded one (publishInitialBase).
+ * A repository GitHub initialized already has its branch, so GitHub's
+ * `default_branch` is recorded instead: a recorded branch origin lacks made
+ * every read fail with "Remote branch … not found". */
+function emptyDefaultBranch(input: { defaultBranch?: string; autoInit?: boolean }): string | undefined {
+  return input.autoInit === false ? input.defaultBranch : undefined;
 }

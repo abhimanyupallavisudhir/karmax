@@ -22,6 +22,7 @@
 
 import { verifyArtifactEdgeToken, type ArtifactEdgeClaims } from './artifact-edge-token.js';
 import { requestedRange, type ByteRange } from './byte-range.js';
+import { ARTIFACT_EDGE_MARKER } from './markers.js';
 
 /** The parts of an R2 binding the Worker uses. */
 export interface ArtifactBucket {
@@ -35,15 +36,15 @@ export interface ArtifactEdgeEnv {
   URL_KEY: string;
   /** tavya's public URL: the console may read text artifacts from here. */
   ORIGIN: string;
+  /** The deployed build (src/ops/repository-edge-deploy.ts edgeBuild), which `/` shows. */
+  BUILD?: string;
 }
 
-/** What `/` answers: tells a deploy this Worker is live, not Cloudflare's 404 for a route still propagating. */
-export const ARTIFACT_EDGE_MARKER = 'tavya review artifact edge';
 
 export default {
   async fetch(request: Request, env: ArtifactEdgeEnv): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/') return new Response(`${ARTIFACT_EDGE_MARKER}\n`);
+    if (url.pathname === '/') return new Response(`${ARTIFACT_EDGE_MARKER}\n${env.BUILD ? `build ${env.BUILD}\n` : ''}`);
     const cors = { 'access-control-allow-origin': env.ORIGIN.replace(/\/+$/, '') };
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...cors,
       'access-control-allow-methods': 'GET, HEAD', 'access-control-allow-headers': 'range', 'access-control-max-age': '86400' } });

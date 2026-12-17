@@ -18,7 +18,9 @@
  *   forwards each request with the real key, reads the tokens the gateway
  *   reports, and books them as managed `agent.cost` at the gateway's price —
  *   `priceMultiplier` × the model's API list price (src/agent/model-prices.ts)
- *   — which the credit charges at the organization's compute multiplier.
+ *   — which the credit charges at cost: × passThroughMultiplier (Paddle's
+ *   share; a gateway pays no OpenRouter fee), or the organization's own
+ *   compute multiplier when lower.
  * - **OpenRouter** serves Claude Code at its Anthropic-compatible endpoint and
  *   Codex at its Responses endpoint with the organization's own OpenRouter key
  *   (the included model's: its limit follows the credit, what it spends is read

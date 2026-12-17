@@ -26,6 +26,21 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
   `sut-setup.log`, `world-prepare.log`, `world-setup.log`, `driver.log`, `containers-at-end.txt`,
   `sandboxes-at-end.txt` and `kernel-oom.txt`.
 
+## Share guard (tests/share-guard.test.ts)
+
+[share-guard-2026-12-10.json](share-guard-2026-12-10.json): what an open in a guarded data folder costs
+(wiki `planned/concurrent-agents` § Decided 4, part C) — 37.3 µs against 1.1 µs unguarded on an E2B
+sandbox, of which ~33 µs is the kernel's permission round trip itself.
+
+## Dictation latency (tests/server-dictation.browser.test.ts § latency)
+
+`dictation-latency-<date>.json`: from the end of a spoken phrase to its words in the field, on an emulated Pixel 7
+throttled as Lighthouse's mobile profile (CPU 4×, 150 ms RTT, 1.6/0.75 Mb/s), the provider stubbed to answer in
+250 ms; split into the pause and encoding, the request and drawing, at a 700 ms and a 500 ms phrase-ending pause
+(`KARMAX_DICTATION_LATENCY=1`). Wiki `features/push-and-voice` § Which recognizer.
+
+- [dictation-latency-2026-12-10.json](dictation-latency-2026-12-10.json) — median 1.13 s at 700 ms, 0.97 s at 500 ms (task #1384).
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install
@@ -54,6 +69,17 @@ renewal and the cost. Wiki `features/long-running` § What agents are told: live
 - [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
 - [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
 
+## Long-running mode for agents called in (tests/called-in-long-running-live.test.ts)
+
+`called-in-long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through
+OpenRouter, as Agent 1 called in with @. A rule given only in conversation, 87.5k characters of pasted background, a
+mid-session switch, then a size renewal; the fresh session's answer and its cost against a replay of the whole
+conversation (what a lost called-in session, or a Codex one on another login, got before). Wiki `features/long-running`
+§ Agents called in (task #1392).
+
+- [called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json](called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json) — passed; fresh $0.049 vs replay $0.104.
+- [called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json](called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json) — passed; fresh $0.049 vs replay $0.093.
+
 ## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
 
 `long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
@@ -62,6 +88,17 @@ briefed afresh every turn, with every request's usage (cache writes by TTL) and 
 `features/long-running` § Claude on an API key.
 
 - [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
+
+## A Responder forked from another task's agent (tests/forked-responder-live.test.ts)
+
+`forked-responder-live-<date>[-baseline].json`: a co-ordinator ("CEO") that keeps a decision in its Notes and on its
+Status card creates a task whose Responder is a fork of it; the task's main agent asks, and each run records what
+the Responder said, the tools it called (and their refusals), human waits and asks, and whether the main agent got
+the decision. Task #1422 (#1391: a forked Responder took its tool refusals as proof it was someone else, retracted
+its answer and asked a person). Wiki `features/collaboration-model` § Questions to the agent above.
+
+- [forked-responder-live-2026-12-13.json](forked-responder-live-2026-12-13.json) — `claude-opus-5-5`, with the turn-start notice: 3/3 answered "Both" by reply, none asked a person or retracted, none touched the CEO's Notes or card.
+- [forked-responder-live-2026-12-13-baseline.json](forked-responder-live-2026-12-13-baseline.json) — the same on the code before #1422: 3/3 answered, but each edited the CEO's Notes and was refused by its Status card.
 
 ## Generated reports
 

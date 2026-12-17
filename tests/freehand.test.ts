@@ -13,6 +13,7 @@ import { freehandModelCatalog } from '../src/agent/models.js';
 import { materializeForkAt } from '../src/agent/fork-at.js';
 import { ProviderStreamError } from '../src/agent/limits.js';
 import { sessionFiles } from '../src/agent/acp-harnesses.js';
+import { storedSession } from '../src/agent/session-store.js';
 
 // Freehand (src/agent/freehand.ts, wiki features/freehand-harness): the
 // pieces that make it a tavya agent, and one whole local turn against a
@@ -208,7 +209,7 @@ exit 0
     expect(read('env')).toContain('FREEHAND_MCP_TIMEOUT_S=420');
     expect(activities.find((a) => a.kind === 'tool' && a.phase === 'completed')?.title).toBe('karmax_control · open_pr');
     // The host keeps the session, as OpenCode's exports are kept.
-    expect(fs.existsSync(path.join(process.env.KARMAX_HOME!, 'agent-sessions', 'freehand', '20261204-000000-abcdef.json'))).toBe(true);
+    expect(storedSession('freehand', '20261204-000000-abcdef')).toMatchObject({ gzip: true, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
   });
 
   it('resumes and forks natively, counting only this turn', async () => {

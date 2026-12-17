@@ -1,5 +1,11 @@
 import { ReadyImageUnusable } from '../src/world/types.js';
 import { describe, expect, it, vi } from 'vitest';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { writeWorldStream } from '../src/world/stream-to-world.js';
 import { E2BWorldProvider, DEFAULT_E2B_TEMPLATE, type E2BFactory, type E2BSandboxLike } from '../src/world/e2b.js';
 import { serviceHomeLabel } from '../src/world/services.js';
 import { E2B_USED_DISK_MB, e2bDiskLimitGb, sizedBuildOptions, sizedTemplateName } from '../src/world/e2b-template.js';
@@ -7,6 +13,24 @@ import { isMissingSandbox } from '../src/world/provider-errors.js';
 import { ProviderCapacityFull } from '../src/agent/limits.js';
 
 describe('E2B cloud world provider', () => {
+  // #1396: generate streams a clip into the world in pieces, and reads references from it.
+  it('saves a stream larger than one piece into the sandbox byte-exact, and reads a 5 MB file back', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-directory-'));
+    try {
+      const sandbox = directorySandbox(home);
+      const provider = new E2BWorldProvider({ create: async () => sandbox, connect: async () => sandbox } as any);
+      const world = await provider.create({ taskId: 'stream', base: 'main' });
+      const clip = crypto.randomBytes(3 * 1024 * 1024 + 5);
+      async function* chunks() { for (let offset = 0; offset < clip.length; offset += 65_536) yield clip.subarray(offset, offset + 65_536); }
+      expect(await writeWorldStream(world, 'clips/one.mp4', chunks(), { pieceBytes: 1024 * 1024, expectedBytes: clip.length })).toBe(clip.length);
+      expect(fs.readFileSync(path.join(home, 'karmax/clips/one.mp4')).equals(clip)).toBe(true);
+      expect(fs.readdirSync(path.join(home, 'karmax/clips'))).toEqual(['one.mp4']);
+      const reference = crypto.randomBytes(5_000_000);
+      fs.writeFileSync(path.join(home, 'karmax/board.png'), reference);
+      expect((await world.readFileBuffer('board.png')).equals(reference)).toBe(true);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
   it('rejects an unauthenticated legacy sandbox ID before any provider operation (WD-30)', async () => {
     const sandbox = fakeSandbox(() => undefined);
     const connect = vi.fn(async () => sandbox);
@@ -856,6 +880,83 @@ describe('E2B cloud world provider', () => {
     expect(closed).toMatchObject({ ending: { code: null, termination: { lost: dropped } }, resumed: [] });
   });
 
+  // task_mxgl882eca118ac33e (tavya-error 7ab650018a999ce7): the sandbox ran out
+  // of memory, E2B paused it on its timeout while envd was not responding, and
+  // then refused every resume that restores that memory. Only a cold boot from
+  // the disk brings it back; without one the task stopped for a person and its
+  // world could never park or hibernate.
+  const memoryRefusal = (id: string) => Object.assign(new Error(`409: Sandbox '${id}' cannot be resumed with its memory: its snapshot `
+    + 'was taken while the sandbox guest agent was not responding, and resuming the memory would bring that back. Resume it without '
+    + 'memory (memory: false) to cold-boot it from its disk'), { name: 'SandboxError', statusCode: 409 });
+  const edgeRefusal = () => Object.assign(new Error('2: [unknown] HTTP 409'), { name: 'SandboxError' });
+
+  it('cold-boots a sandbox from its disk when E2B refuses to restore its memory, and replays the boot commands', async () => {
+    const commands: string[] = [];
+    const sandbox = fakeSandbox(() => undefined);
+    sandbox.commands.run = async (command) => { commands.push(command); return { stdout: '', stderr: '', exitCode: 0 }; };
+    const connects: Array<string | undefined> = [];
+    const factory: E2BFactory = {
+      async create() { return sandbox; },
+      async connect(id, options) {
+        connects.push(options.onResume);
+        if (!options.onResume) throw memoryRefusal(id);
+        return sandbox;
+      },
+    };
+    const made = await new E2BWorldProvider(factory).create({ taskId: 'frozen', base: 'main' });
+    const handle = { ...made.handle, meta: { ...made.handle.meta, machineHooks: { setup: ['apt-get install -y redis'], boot: ['service redis-server start'] } } };
+    commands.length = 0;
+    // Another process (a restarted worker) opens the paused world.
+    const world = await new E2BWorldProvider(factory).open(handle);
+    expect(connects).toEqual([undefined, 'reboot']);
+    expect(commands.join('\n')).toContain('service redis-server start');
+    expect(commands.join('\n')).not.toContain('apt-get install'); // setup's work is on the disk
+    expect((await world.exec('true', [])).code).toBe(0);
+
+    // Any other conflict is not this one: it never costs a sandbox its processes.
+    const busy = Object.assign(new Error('409: sandbox is already being resumed'), { name: 'SandboxError', statusCode: 409 });
+    connects.length = 0;
+    const other = new E2BWorldProvider({ ...factory, async connect(_id, options) { connects.push(options.onResume); throw busy; } });
+    await expect(other.open(handle)).rejects.toBe(busy);
+    expect(connects).toEqual([undefined]);
+  });
+
+  it('resumes a sandbox explicitly when its edge refuses to auto-resume it, cold-booting it if need be, and sends the request again', async () => {
+    const sandbox = fakeSandbox(() => undefined);
+    const provider = new E2BWorldProvider({ create: async () => sandbox, connect: async () => sandbox });
+    const created = await provider.create({ taskId: 'stale', base: 'main' });
+    created.handle.meta = { ...created.handle.meta, machineHooks: { boot: ['start-db'] } };
+    // E2B paused it behind this process's back; this process still holds it as running.
+    let paused = true;
+    const ran: string[] = [];
+    sandbox.commands.run = async (command) => {
+      if (paused) throw edgeRefusal();
+      ran.push(command);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    };
+    sandbox.files.read = async () => { if (paused) throw Object.assign(new Error('409: '), { name: 'SandboxError' }); return 'content'; };
+    const resumes: Array<string | undefined> = [];
+    sandbox.connect = async (options) => {
+      resumes.push(options.onResume);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (!options.onResume) throw memoryRefusal(sandbox.sandboxId);
+      paused = false;
+      return sandbox;
+    };
+    const world = await provider.open(created.handle);
+    // Several requests meet the refusal at once: one resume serves them all.
+    const [pushed, listed, file] = await Promise.all([world.exec('git', ['push']), world.exec('ls', []), world.readFile('notes.txt')]);
+    expect([pushed.code, pushed.stdout, listed.code, file]).toEqual([0, 'ok', 0, 'content']);
+    expect(resumes).toEqual([undefined, 'reboot']);
+    expect(ran.filter((command) => command.includes('start-db'))).toHaveLength(1);
+    expect(ran).toEqual(expect.arrayContaining(["'git' 'push'", "'ls'"]));
+
+    // A sandbox E2B cannot bring back at all says so, with the refusal that led there.
+    paused = true;
+    sandbox.connect = async () => { throw Object.assign(new Error('404: sandbox not found'), { statusCode: 404 }); };
+    await expect(world.exec('true', [])).rejects.toThrow(/could not resume sandbox .*HTTP 409.*404: sandbox not found/);
+  });
+
   it('diagnoses a sandbox that ran out of memory from provider metrics', async () => {
     const sandbox = fakeSandbox(() => undefined);
     const at = (time: string) => new Date(`2026-09-24T${time}Z`);
@@ -887,6 +988,29 @@ function lifecycleEvent(execution: string) {
   return { type: 'sandbox.lifecycle.paused', timestamp: '2026-07-31T10:05:00Z', sandbox_id: 'sandbox', sandbox_execution_id: execution,
     event_data: { sandbox_metadata: { karmaxHome: serviceHomeLabel() },
       execution: { started_at: '2026-07-31T10:00:00Z', execution_time: 1000, vcpu_count: 1, memory_mb: 512 } } };
+}
+
+/** A sandbox whose /home/user is a local directory: its files and commands are real. */
+function directorySandbox(home: string): E2BSandboxLike {
+  const local = (remote: string) => remote.replace(/^\/home\/user(?=\/|$)/, home);
+  return {
+    ...fakeSandbox(() => undefined),
+    commands: { run: async (command: string, options: Record<string, unknown> = {}) => {
+      const cwd = local(String(options.cwd ?? '/home/user'));
+      fs.mkdirSync(cwd, { recursive: true });
+      // Never the host's own /home/user: every path in it is the directory's.
+      const result = spawnSync('bash', ['-c', command.replaceAll('/home/user', home)], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status ?? 1 };
+    } },
+    files: {
+      read: async (remote: string) => new Uint8Array(fs.readFileSync(local(remote))),
+      // envd makes the directories a file goes in.
+      write: async (remote: string, data: string | Uint8Array) => {
+        fs.mkdirSync(path.dirname(local(remote)), { recursive: true });
+        fs.writeFileSync(local(remote), data);
+      },
+    },
+  };
 }
 
 function fakeSandbox(onKill: () => void): E2BSandboxLike {

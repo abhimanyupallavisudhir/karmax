@@ -91,6 +91,38 @@ describe.skipIf(!runnable)('the desktop app', () => {
       'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 
+  it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
+    // The main window shows on ready-to-show, which a slow runner reaches after the first test.
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+    const opener = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getNormalBounds());
+    const [child] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => { (globalThis as any).open('/profile', '_blank', 'noopener'); })]);
+    await child.waitForLoadState('domcontentloaded');
+    expect(child.url()).toBe(`${g.url}/profile`);
+    expect(await child.evaluate(() => (globalThis as any).Capacitor?.isNativePlatform())).toBe(true);
+    const shown = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => ({ bounds: w.getNormalBounds(), menu: w.isMenuBarAutoHide() })));
+    expect(shown).toHaveLength(2);
+    const opened = shown.find((w: any) => w.bounds.x !== opener.x || w.bounds.y !== opener.y)!;
+    expect(opened.bounds).toMatchObject({ width: opener.width, height: opener.height });
+    expect(opened.menu).toBe(true);
+    // Close Window picked from the second window's own menu bar closes that window, whichever has the focus:
+    // Electron hands the item the window it was used from, as here. Focus is pinned to the main window
+    // (a bare Xvfb gives none, a desktop may give it to either), so acting on the focus instead fails.
+    await app.evaluate(({ BrowserWindow, Menu }) => {
+      const other = BrowserWindow.getAllWindows().find((w: any) => w.webContents.getURL().endsWith('/profile'))!;
+      const main = BrowserWindow.getAllWindows().find((w: any) => w !== other)!;
+      const focused = BrowserWindow.getFocusedWindow;
+      BrowserWindow.getFocusedWindow = () => main;
+      try {
+        const items = Menu.getApplicationMenu()!.items.flatMap((item: any) => item.submenu?.items || []);
+        const close = items.find((item: any) => item.label === 'Close Window'); // Linux's File menu; a Mac's Window menu closes natively
+        if (close) close.click(undefined, other, other.webContents); else other.close();
+      } finally { BrowserWindow.getFocusedWindow = focused; }
+    });
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w: any) => w.webContents.getURL())))
+      .toEqual([`${g.url}/`]);
+    await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
+  });
+
   it('shows the For-me count the console reports in the tray', async () => {
     await page.evaluate(() => (globalThis as any).Capacitor.Plugins.TavyaDesktop.setBadge({ count: 3 }));
     expect(await app.evaluate(() => (globalThis as any).tavyaDesktop.tray())).toMatchObject({ tooltip: 'tavya · 3 for you', forMe: 3,
@@ -278,12 +310,16 @@ describe.skipIf(!runnable)('the desktop app', () => {
     const project = await g.store.createProject('Website', undefined, organization.id);
     const task = await g.store.createTask({ projectId: project.id, title: 'Fix the login', workflow: 'just-do', workflowVersion: '1.0.0',
       params: {} as any, createdBy: { kind: 'user', userId: user.id } });
-    await page.goto(`${g.url}/profile#notifications`);
-    await page.locator('#push-this-device').click();
+    // Registered at sign-in, asking nothing (#1473): Profile shows it on, and it can be turned off there.
     await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((device) => [device.kind, device.label]))
       .toEqual([['desktop', 'tavya on Linux']]);
+    await page.goto(`${g.url}/profile#notifications`);
+    await expect.poll(() => page.locator('#push-this-device').isChecked()).toBe(true);
+    await page.locator('#push-devices').scrollIntoViewIfNeeded();
+    await shot('push-on-at-sign-in');
     const [device] = await g.store.listPushSubscriptions(user.id);
     await expect.poll(() => sockets.connected(device!.id)).toBe(1);
+    expect(await g.store.alertReach(user.id, organization.id, 'high')).toMatchObject({ devices: 1, pushDevices: 1 });
     // Electron shows the page's Notification natively; record what the page shows.
     await page.evaluate(() => {
       const w = globalThis as any;
@@ -295,14 +331,38 @@ describe.skipIf(!runnable)('the desktop app', () => {
         return shown;
       }, { permission: Real.permission, requestPermission: Real.requestPermission.bind(Real) });
     });
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.hide());
+    // The window closed (to the tray): the app and its connection keep running.
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.close());
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
+    expect(sockets.connected(device!.id)).toBe(1);
     const adapter = new PushDeliveryAdapter({ store: g.store, keys: async () => { throw new Error('no web devices'); }, siteName: async () => 'tavya', desktop: sockets });
     await adapter.deliver({ inbox: { id: 'inbox_e1', organizationId: organization.id, userId: user.id, eventSeq: 1, taskId: task.id, kind: 'review-requested',
       urgency: 'high', unread: true, actionable: true, createdAt: Date.now() }, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
     await expect.poll(() => page.evaluate(() => (globalThis as any).__shown.map((n: any) => [n.title, n.tag]))).toEqual([['Fix the login', 'inbox_e1']]);
+    // The whole screen, window closed: the system's notification (a notification daemon must run, e.g. dunst under dbus-run-session).
+    if (SHOTS && spawnSync('import', ['-version']).status === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      spawnSync('import', ['-window', 'root', path.join(SHOTS, 'push-window-closed.png')]);
+    }
+    // What the click opens: the task's own page (recorded as the console navigates to it).
+    await page.evaluate(() => { const w = globalThis as any; w.__opened = []; const real = w.history.pushState.bind(w.history);
+      w.history.pushState = (...args: any[]) => { w.__opened.push(String(args[2])); return real(...args); }; });
     await page.evaluate(() => (globalThis as any).__shown[0].onclick?.(new Event('click')));
     await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
-    await expect.poll(() => new URL(page.url()).pathname).toBe(`/acme/website/tasks/${task.num}`);
+    await expect.poll(() => page.evaluate(() => (globalThis as any).__opened as string[])).toContain(`/acme/website/tasks/${task.num}`);
+    // Turned off in Profile: gone, and starting the console again does not turn it back on.
+    await page.goto(`${g.url}/profile#notifications`);
+    await expect.poll(() => page.locator('#push-this-device').isChecked()).toBe(true);
+    await page.locator('#push-this-device').click();
+    await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(0);
+    await page.reload();
+    await page.locator('#push-this-device').waitFor();
+    await page.waitForTimeout(500);
+    expect(await g.store.listPushSubscriptions(user.id)).toEqual([]);
+    expect(await page.locator('#push-this-device').isChecked()).toBe(false);
+    // Back on, for the tests after this one.
+    await page.locator('#push-this-device').click();
+    await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
   });
 
   it('takes dropped files on the new-task form, like the browser', async () => {

@@ -16,7 +16,7 @@
  * agent cannot read it from /proc or disk. It is never echoed. Non-secret args:
  *   argv[2] selector        CSS selector, or "@focused" / "@tab"
  *   argv[3] expectDomains   comma-separated domains the page origin must match
- *   argv[4] cdpUrl          loopback DevTools endpoint (default 127.0.0.1:9222)
+ *   argv[4] cdpUrl          loopback DevTools endpoint (default 127.0.0.1:19222, src/autonomy/cdp-endpoint.ts)
  * On success prints {"origin":"https://..."} to stdout; on failure prints
  * {"error":"..."} and exits 1.
  *
@@ -32,7 +32,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 
 const [, , selector = '', expectCsv = '', cdpUrlArg = ''] = process.argv;
-const cdpUrl = cdpUrlArg || `http://127.0.0.1:${process.env.KARMAX_CDP_PORT || 9222}`;
+const cdpUrl = cdpUrlArg || `http://127.0.0.1:${process.env.KARMAX_CDP_PORT || 19222}`;
 const expectDomains = expectCsv ? expectCsv.split(',').map((s) => s.trim()).filter(Boolean) : [];
 const TIMEOUT = 15_000;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);

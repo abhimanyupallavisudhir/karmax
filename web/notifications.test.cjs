@@ -49,6 +49,8 @@ global.pushSupported = () => pushHere;
 // A browser, not the phone app (wiki features/phone-apps).
 global.nativeApp = () => false;
 global.storeApp = () => false;
+// Not an iPhone Safari tab (push-and-voice.browser.test.ts covers that line).
+global.homeScreenForPush = () => false;
 for (const name of ['urgencyRank', 'notifyPrefs', 'setNotifyPref', 'inboxArrivals', 'announceInbox',
   'notificationSoundPrefs', 'siteName', 'showSystemNotification', 'unlockNotificationAudio', 'inboxEventChanges', 'playNotificationSound', 'inboxRowLabel', 'inboxTitle', 'policyTip', 'notificationsCard']) eval(extractFn(name));
 Object.assign(global, require('../tests/helpers/console-glossary.cjs')(policyTip));
@@ -88,6 +90,11 @@ ok(inboxArrivals(new Set(), [item('c', 'high', false)]).length === 0, 'an alread
 const priorities = new Map([['a', urgencyRank('normal')]]);
 ok(inboxArrivals(priorities, [item('a', 'high')]).length === 1, 'priority promotion announces an existing ask');
 ok(inboxArrivals(priorities, [item('a', 'normal')]).length === 0, 'unchanged asks stay quiet');
+// #1494: asked anew (a newer createdAt) at the same level announces again; the same row unchanged does not.
+const seenAt = new Map([['a', { rank: urgencyRank('critical'), at: 1 }]]);
+ok(inboxArrivals(seenAt, [item('a', 'critical')]).length === 0, 'the same ask, unchanged, stays quiet');
+ok(inboxArrivals(seenAt, [{ ...item('a', 'critical'), createdAt: 2 }]).length === 1, 'a new ask on the same row announces again');
+ok(inboxArrivals(seenAt, [{ ...item('a', 'critical', false), createdAt: 2 }]).length === 0, 'unless it is already read');
 for (const type of ['task.escalated', 'credential.approval-resolved', 'review.requested', 'task.assigned'])
   ok(inboxEventChanges({ type }), `${type} refreshes delivery`);
 ok(!inboxEventChanges({ type: 'agent.output' }), 'streaming tokens do not reload the inbox');

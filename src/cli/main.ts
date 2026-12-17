@@ -18,7 +18,7 @@ import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { glossary } from './commands/glossary.js';
 import { relay, RELAY_HELP } from './commands/relay.js';
-import { updateCheck, updateCheckWanted } from './update.js';
+import { longRunning, UPDATE_CHECK_EVERY_MS, updateCheck, updateCheckWanted } from './update.js';
 import { VERSION } from './version.js';
 
 export { VERSION } from './version.js';
@@ -89,7 +89,8 @@ Tasks
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
   fork [<task>] [--at <message id>]      A new task whose agent remembers this one's conversation, whole or
                                          up to a message (its ids: api GET /api/tasks/<id>/conversation);
-                                         at your own message, sends it again. --prompt <text> | --draft, --role
+                                         at your own message, sends it again. --prompt <text> | --draft, --role,
+                                         --attempt: a new attempt of that task instead of a new task
   resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
 
 Account
@@ -114,7 +115,7 @@ const OPTIONS = {
   overwrite: { type: 'boolean' }, name: { type: 'string' }, browser: { type: 'boolean' }, format: { type: 'string' },
   file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
   organization: { type: 'string' }, expires: { type: 'string' }, prompt: { type: 'string' }, 'prompt-file': { type: 'string' },
-  workflow: { type: 'string' }, draft: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
+  workflow: { type: 'string' }, draft: { type: 'boolean' }, attempt: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
   role: { type: 'string' }, ticket: { type: 'string' }, token: { type: 'string' }, fork: { type: 'boolean' }, print: { type: 'boolean' },
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
@@ -124,7 +125,7 @@ const OPTIONS = {
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
   info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
-  'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
+  'allow-lan': { type: 'string', multiple: true }, install: { type: 'boolean' }, uninstall: { type: 'boolean' }, service: { type: 'boolean' }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -173,7 +174,8 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'whoami': await whoami(await api(), out); return 0;
     case 'token': case 'tokens': await token(await api(), args, out, flags); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
-    case 'relay': return relay(await api(), args, out, flags);
+    // Installing signs the service in on its own: the person's sign-in is not needed for it.
+    case 'relay': return relay(flags.install || flags.uninstall ? plainApi() : await api(), args, out, flags);
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,
@@ -235,7 +237,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'fork': {
       const client = await api();
       await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: flags.role, at: flags.at,
-        draft: Boolean(flags.draft), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
+        draft: Boolean(flags.draft), attempt: Boolean(flags.attempt), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
       return 0;
     }
     case 'diagnose': {
@@ -293,7 +295,17 @@ async function apiCommand(api: Api, args: string[], flags: Record<string, any>, 
 }
 
 export async function cli(argv = process.argv.slice(2)): Promise<never> {
-  const update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
+  let update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
+  if (update && longRunning(argv)) {
+    // `tavya relay` runs for days: say so when it starts, and again if a newer one comes out while it runs.
+    let told = '';
+    const tell = (check: NonNullable<typeof update>) => void check.notice().then((notice) => {
+      if (notice && notice !== told) { told = notice; process.stderr.write(`${notice}\n`); }
+    }, () => undefined);
+    tell(update);
+    setInterval(() => tell(updateCheck(VERSION)), UPDATE_CHECK_EVERY_MS).unref();
+    update = undefined;
+  }
   let code: number;
   try { code = await main(argv); }
   catch (error) {

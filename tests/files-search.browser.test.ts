@@ -53,7 +53,7 @@ it('searches from the address bar: this folder, the project, every project; open
     await page.keyboard.press('Shift+S');
     await input.waitFor();
     expect(await page.evaluate(() => document.activeElement?.id)).toBe('files-search-input');
-    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Wiki', 'Settings']);
+    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Memory', 'Settings']);
     // At the project's root: the project, or every project.
     expect(await page.locator('.files-search-scope').allInnerTexts()).toEqual(['Project', 'All projects']);
     expect(await page.locator('.files-search-scope[aria-checked="true"]').innerText()).toBe('Project');

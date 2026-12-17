@@ -84,13 +84,15 @@ it('ticks, marks seen, adds and confirms from the Status card through the real A
     await card.locator('[data-status-fold="seen:answers"]', { hasText: '1 seen' }).waitFor();
     expect(await card.locator('.status-new').count()).toBe(0);
 
-    // …and adds one of their own, for the agent, from the overlay.
+    // …and adds one of their own, for the agent, from the Status tab (its address says so).
     await card.locator('#todo-plus').click();
-    const overlay = page.locator('#status-overlay');
-    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Announce it on the blog');
-    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
+    const pane = page.locator('#status-tab');
+    await pane.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Announce it on the blog');
+    expect(new URL(page.url()).pathname).toBe(`/personal/release/tasks/${task.num}/status`);
+    await pane.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
     await expect.poll(async () => (await api.listTodos(agent, task.id)).items.map((entry) => entry.title)).toContain('Announce it on the blog');
-    await page.keyboard.press('Escape');
+    await page.locator('[data-tasktab="checkin"]').click();
+    await card.waitFor();
     await other.locator('#task-status .todo-text', { hasText: 'Announce it on the blog' }).waitFor();
     // Ticking the last step that waited on them told the agent at once (its "I did it"); the rest is a quiet note on its next turn.
     expect(signals.map((signal) => [signal.name, signal.payload?.text])).toEqual([['followUp', expect.stringMatching(/^Ticked off "Add the DNS record": nothing else on the Status card waits on me/)]]);

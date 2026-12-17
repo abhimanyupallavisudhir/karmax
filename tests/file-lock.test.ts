@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { acquireFileLock, FileLockHelperFailed } from '../src/util/file-lock.js';
 import { lockContended } from './helpers/lock-waiters.js';
 
@@ -12,6 +12,7 @@ const directories: string[] = [];
 const children: ChildProcess[] = [];
 const releases: Array<() => void> = [];
 const originalPath = process.env.PATH;
+const realFlock = process.platform === 'linux' ? execFileSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).trim() : 'flock';
 
 function directory() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-lock-'));
@@ -71,6 +72,63 @@ linux('keeps waiting through a signal sent to the app\'s process group', async (
   releases.pop()!();
   holder!();
   expect(await outcome).toBe('acquired');
+});
+
+/** The `flock` helpers this process runs, by pid. */
+function lockHelpers(): number[] {
+  return fs.readdirSync('/proc').filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      return stat.includes('(flock)') && Number(fields[1]) === process.pid;
+    } catch { return false; }
+  });
+}
+
+// tavya.error 25977dfa67436ffe (2026-12-12 10:03:45, a deploy's `docker stop`):
+// a lifecycle sweep step waiting for a world's operation lock failed "file lock
+// helper failed (killed by SIGTERM)". The helper was already in its own session,
+// out of reach of dumb-init's group forwarding (checked on production's image),
+// so the signal came from elsewhere, and whoever sends it next must not fail a
+// lock wait: a helper that dies holds nothing the parent cannot take again.
+linux('keeps waiting when its helper is signalled mid-wait', async () => {
+  const file = path.join(directory(), 'world.lock');
+  const holder = await acquireFileLock(file);
+  releases.push(holder!);
+  const waiting = acquireFileLock(file, { waitMs: 20_000 });
+  await lockContended(file);
+  const [helper] = lockHelpers();
+  expect(helper).toBeTypeOf('number');
+  process.kill(helper!, 'SIGTERM');
+  await vi.waitFor(() => expect(lockHelpers().filter((pid) => pid !== helper)).toHaveLength(1), { timeout: 10_000 });
+  releases.pop()!();
+  const release = await waiting;
+  expect(release).toBeTypeOf('function');
+  release!();
+});
+
+linux('takes the lock a signalled helper had already taken', async () => {
+  const file = path.join(directory(), 'lock');
+  const marker = path.join(directory(), 'signalled');
+  // The first helper takes the lock on the shared descriptor, then is killed
+  // before it can report: the parent's descriptor holds the lock regardless.
+  fakeFlock(`if [ ! -e ${marker} ]; then : > ${marker}; ${realFlock} --exclusive --nonblock 3 && kill -TERM $$; fi\nexec ${realFlock} "$@"`);
+  const release = await acquireFileLock(file, { waitMs: 1000 });
+  expect(release).toBeTypeOf('function');
+  process.env.PATH = originalPath;
+  expect(await acquireFileLock(file, { waitMs: 0 })).toBeUndefined();
+  release!();
+  const again = await acquireFileLock(file, { waitMs: 0 });
+  expect(again).toBeTypeOf('function');
+  again!();
+});
+
+linux('fails, naming the signal, when every helper is signalled', async () => {
+  const file = path.join(directory(), 'lock');
+  const count = path.join(directory(), 'count');
+  fakeFlock(`echo x >> ${count}; kill -TERM $$`);
+  await expect(acquireFileLock(file, { waitMs: 1000 })).rejects.toThrow('file lock helper failed (killed by SIGTERM)');
+  expect(fs.readFileSync(count, 'utf8').trim().split('\n')).toHaveLength(3);
 });
 
 linux('says how the helper failed: its exit status and what it printed', async () => {

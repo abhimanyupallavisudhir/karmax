@@ -27,7 +27,7 @@ import { setupDataNeed } from './data-disk.js';
 /** The disk a task needs, measured from the disk that filled: only while that
  * fill is the last thing known of its disk (`disk-full:<task>`, cleared at the
  * next turn's start), from the reading taken then (`world-usage:<task>`). */
-export async function measuredDiskNeed(store: Pick<Store, 'kvGet' | 'listResourceAttachments' | 'getResourceRevision'>,
+export async function measuredDiskNeed(store: Pick<Store, 'kvGet' | 'listResourceAttachments' | 'getResourceRevision' | 'getTask'>,
   taskId: string, projectId: string): Promise<{ neededGb: number; filledGb: number } | undefined> {
   if (!(await store.kvGet(`disk-full:${taskId}`))) return undefined;
   let totalMb: number | undefined;
@@ -35,7 +35,7 @@ export async function measuredDiskNeed(store: Pick<Store, 'kvGet' | 'listResourc
   catch { totalMb = undefined; }
   if (!totalMb || !Number.isFinite(totalMb) || totalMb <= 0) return undefined;
   const filledGb = Math.round(totalMb / 1024);
-  const data = await setupDataNeed(store, projectId).catch(() => undefined);
+  const data = await setupDataNeed(store, projectId, {}, { taskId }).catch(() => undefined);
   return { neededGb: outgrownDiskGb(filledGb, data?.bytes ?? 0), filledGb };
 }
 

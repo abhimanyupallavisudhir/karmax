@@ -52,6 +52,7 @@ function constant(name) {
       window.organizationById = id => S.organizations.find(o => o.id === id);
       window.projectById = id => S.projects.find(p => p.id === id);
       window.formatBytes = n => `${n} B`;
+      window.conceptText = () => 'How loudly a notification alerts you.';
       window.opened = [];
       window.openInboxItem = item => opened.push(item.id);
       window.inboxItemRoute = item => (item.subject?.kind === 'credential' ? '/fixture/settings#settings-agents' : `/fixture/karmax/avatars/${item.id}`);
@@ -69,10 +70,10 @@ function constant(name) {
       };
     });
     await page.addScriptTag({ content: [
-      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'function syncDocumentTitle() {}',
+      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function syncDocumentTitle() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
-        'inboxNotices', 'inboxNoticesHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
-        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'statusTone', 'statusHtml', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
+        'isInboxNotice', 'inboxNotices', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'rowUrgencyHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
+        'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowStatusSteps', 'statusUnseenChip', 'accountWaitReason', 'stoppedHold', 'taskStatus', 'statusTone', 'statusHtml', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),
       ...['ARCHIVE_ICON', 'UNARCHIVE_ICON'].map((name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0]),
       src.match(/const PARKED_WAITS = [^\n]*/)[0],
       'renderMain();',
@@ -152,7 +153,7 @@ function constant(name) {
     await page.setViewportSize({ width: 320, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no overflow on small phones');
     // The real loader: one badge over every organization, whichever page is open.
-    await page.addScriptTag({ content: ['loadInbox', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} function refreshListQuietly() {}' });
+    await page.addScriptTag({ content: ['loadInbox', 'inboxState', 'inboxArrivals', 'spaceOut', 'scheduleHomeRefresh'].map(fn).join('\n') + '\nconst automatic = (_name, run) => run(); let homeRefreshTimer = null; const HOME_REFRESH_MS = 10; function refreshForMeCounts() {} function readAsksOnScreen() {} async function checkMissedAlert() {} function refreshListQuietly() {}' });
     await page.evaluate(() => {
       document.body.insertAdjacentHTML('afterbegin', '<a id="bell"><span id="bell-badge"></span></a>');
       S.organizations = [{ id: 'personal' }, { id: 'team' }];

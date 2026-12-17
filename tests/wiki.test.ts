@@ -344,7 +344,7 @@ describe('renderWikiToc', () => {
       seedWiki(root);
       const toc = renderWikiToc(listWiki(root), { scope: 'project', id: 'p1' });
       expect(toc).toContain('- [Deploy checklist](deploy-checklist) — Steps before shipping');
-      expect(toc).toContain('- [flaky-ci](flaky-ci) (memory) — The e2e suite is flaky on Fridays');
+      expect(toc).toContain('- [flaky-ci](flaky-ci) (fact) — The e2e suite is flaky on Fridays');
       expect(toc).toContain('- guides/');
       expect(toc).toContain('  - [E2E runbook](guides/e2e-runbook) — How to run e2e');
       expect(toc).not.toContain('[more…]');
@@ -366,7 +366,7 @@ describe('renderWikiToc', () => {
       expect(folded.indexOf('vital')).toBeLessThan(folded.indexOf('skill-00'));
       expect(folded).toContain('skill-07');
       expect(folded).not.toContain('skill-08'); // 9 kept: vital + skill-00…07
-      expect(folded).toContain('[more…] 4 more entries — read_wiki(scope: "organization", id: "org1", path: "big")');
+      expect(folded).toContain('[more…] 4 more entries — read_memory(scope: "organization", id: "org1", path: "big")');
       expect(folded).toContain('skill-2'); // small section fully listed
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
@@ -546,7 +546,7 @@ describe('buildWikiPromptContext', () => {
       expect(ctx).toContain('[proj-skill](proj-skill) — proj one');
       // A `default` entry is inlined in full, so it is NOT also listed in the TOC.
       expect(ctx).not.toContain('org-rules]');
-      expect(ctx).toContain('read_wiki(scope, id, path?)');
+      expect(ctx).toContain('read_memory(scope, id, path?)');
       expect(ctx).toContain('project id "p1"');
     } finally { fs.rmSync(contentDir, { recursive: true, force: true }); }
   });
@@ -557,11 +557,11 @@ describe('buildWikiPromptContext', () => {
       writeWikiPage(wikiRoot(contentDir, 'project', 'p1'), 'proj-skill', '---\ndescription: proj one\n---\nx');
       const withCheckout = buildWikiPromptContext({ contentDir, projectId: 'p1', projectWikiCheckout: '/home/user/w/wiki' });
       expect(withCheckout).toContain('/home/user/w/wiki');
-      expect(withCheckout).toMatch(/project wiki is Git-tracked/);
+      expect(withCheckout).toMatch(/project Memory is Git-tracked/);
       expect(withCheckout).toMatch(/open_pr/);
       // Without a checkout (a person's canonical view), a PUT publishes at once: no PR to tell about.
       const without = buildWikiPromptContext({ contentDir, projectId: 'p1' });
-      expect(without).not.toMatch(/project wiki is Git-tracked/);
+      expect(without).not.toMatch(/project Memory is Git-tracked/);
     } finally { fs.rmSync(contentDir, { recursive: true, force: true }); }
   });
 
@@ -1138,7 +1138,7 @@ describe('wiki symlink confinement', () => {
     withRoot((root, outside) => {
       fs.symlinkSync(outside, path.join(root, 'linked'));
       expect(() => writeWikiPage(root, 'linked/planted', '---\nname: x\n---\nbody', 'skill'))
-        .toThrow(/outside the wiki/);
+        .toThrow(/outside Memory/);
       expect(fs.existsSync(path.join(outside, 'planted'))).toBe(false);
     });
   });

@@ -9,6 +9,11 @@ vi.mock('@temporalio/workflow', async (original) => ({
   proxyActivities: () => ({ isTaskAlive: async () => true, planAccountGrants: (...args: any[]) => state.plan(...args) }),
   getExternalWorkflowHandle: (taskId: string) => ({ signal: (...args: any[]) => state.signal(taskId, ...args) }),
   continueAsNew: (...args: any[]) => state.rotate(...args),
+  makeContinueAsNewFunc: (options: { workflowTaskTimeout?: string }) => (...args: any[]) => {
+    // Every rotation gives the next run the workflow-task timeout (tavya-error 96e3847f19e1b000).
+    if (options.workflowTaskTimeout !== '60s') throw new Error('continued without the workflow-task timeout');
+    return state.rotate(...args);
+  },
   sleep: () => new Promise(() => {}),
   condition: (...args: any[]) => state.condition(...args),
   patched: (id: string) => state.patches.has(id),
@@ -26,7 +31,7 @@ import { accountCoordinator } from '../src/coordinators/account.js';
  */
 const stop = new Error('stop');
 const MARKERS = ['account-coordinator-return-identity-v1', 'account-coordinator-credential-wait-v1', 'account-coordinator-lease-sweep-v1',
-  'account-quota-scheduler-v1'];
+  'account-quota-scheduler-v1', 'account-coordinator-passthrough-apart-v1'];
 const login = (id: string) => ({ id, provider: 'claude', kind: 'login', configHome: `/home/${id}`, status: 'available', inUse: 0, maxConcurrent: 10 });
 const run = (queue: any[], accounts = [login('a'), login('b')]) =>
   accountCoordinator({ state: { accounts, queue, processed: 0, historyPolicyVersion: 2 } } as any);
@@ -133,6 +138,37 @@ it('grants a passthrough (no login to spend) without planning', async () => {
   expect(grants()).toEqual([['key', '(passthrough)']]);
 });
 
+// tavya.io, 2026-12-10 01:03:43 (#1378): pramana#231's credit-paid OpenCode turn
+// (an empty allow-list) arrived while the planner held ten Claude turns. Planning
+// ran only when every queued request needed a login, so the loop fell back to
+// arrival order and gave all ten to redwood, out of its 5-hour window, in 0.6 s.
+// Over the 7 days before, 275 held turns were let through this way.
+const heldWhileAPassthroughArrives = async () => {
+  state.plan.mockResolvedValue({ grants: [], holds: [{ taskId: 'low', turnId: '1', status: 'held', until: 9 }], recheckMs: 600_000 });
+  let parks = 0;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    if (++parks > 1) throw stop;
+    state.handlers.get('leaseAccount')!({ taskId: 'credit', turnId: '2', provider: 'opencode', allowed: [] });
+    return true;
+  });
+  await expect(run([{ taskId: 'low', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+};
+
+it('grants a passthrough that arrives while a turn is held, and keeps holding the held turn', async () => {
+  await heldWhileAPassthroughArrives();
+  expect(grants()).toEqual([['credit', '(passthrough)']]);
+  expect(state.plan).toHaveBeenCalledTimes(2);
+  expect(state.handlers.get('accountLease')!({ taskId: 'low', turnId: '1' }))
+    .toEqual({ waiting: true, reason: 'held', detail: 'Held for higher-priority work', heldUntil: 9 });
+});
+
+it('replays a history from before that change the way it ran (arrival order)', async () => {
+  state.patches.delete('account-coordinator-passthrough-apart-v1');
+  await heldWhileAPassthroughArrives();
+  expect(grants()).toEqual([['low', 'a'], ['credit', '(passthrough)']]);
+});
+
 it('keeps the arrival-order path for a coordinator whose history predates the scheduler', async () => {
   state.patches.delete('account-quota-scheduler-v1');
   state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
@@ -174,4 +210,73 @@ it('tells a lease request a decision is coming while a credential has room, so a
   await expect(run([{ taskId: 't', turnId: 'x', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
   expect(answer).toEqual({ waiting: true, planning: true, reason: 'planning' });
   expect(state.handlers.get('accountLease')!({ taskId: 't', turnId: 'x' })).toEqual({ waiting: false });
+});
+
+// pramana#231: a turn whose model the credit pays for asks with an empty
+// allow-list (nothing to spend, a passthrough). Asked while the coordinator was
+// still sending grants to other tasks, the query read it as "No opencode
+// credential": the task showed "Needs an OpenCode account" and parked its
+// computer, then got its grant a moment later and ran.
+it('answers a passthrough queued behind other grants as not waiting, never as a missing credential', async () => {
+  state.plan.mockResolvedValue({ grants: [{ taskId: 'other', turnId: '1', accountId: 'a' }], holds: [], recheckMs: 60_000 });
+  let answer: unknown;
+  state.signal.mockImplementationOnce(async () => {
+    // The grant to `other` is on its way when the credit-paid turn asks.
+    state.handlers.get('leaseAccount')!({ taskId: 'credit', turnId: '2', provider: 'opencode', allowed: [] });
+    answer = state.handlers.get('accountLease')!({ taskId: 'credit', turnId: '2' });
+  });
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout !== undefined || !predicate()) throw stop;
+    return true;
+  });
+  await expect(run([{ taskId: 'other', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: false });
+  expect(grants()).toEqual([['other', 'a'], ['credit', '(passthrough)']]);
+});
+
+// #1378: held where a login has quota, but a login out of quota resets sooner.
+it('says a held turn waits for a login to reset when the plan says that comes first', async () => {
+  state.plan.mockResolvedValue({ grants: [], holds: [{ taskId: 'repair', turnId: '1', status: 'held', until: 77, untilReset: true }], recheckMs: 60_000 });
+  let answer: unknown;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    answer = state.handlers.get('accountLease')!({ taskId: 'repair', turnId: '1' });
+    throw stop;
+  });
+  await expect(run([{ taskId: 'repair', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, reason: 'held', detail: 'Held until a login resets', heldUntil: 77, untilReset: true });
+});
+
+// Without the scheduler (a coordinator whose history predates it) a request a
+// login has room for is served at the loop's next pass: a moment away, not
+// "every login is running all it may".
+it('answers a servable request the loop has not reached yet as a decision coming', async () => {
+  state.patches.delete('account-quota-scheduler-v1');
+  let answer: unknown;
+  state.signal.mockImplementationOnce(async () => {
+    state.handlers.get('leaseAccount')!({ taskId: 'next', turnId: '2', provider: 'claude', allowed: ['b'] });
+    answer = state.handlers.get('accountLease')!({ taskId: 'next', turnId: '2' });
+  });
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout !== undefined || !predicate()) throw stop;
+    return true;
+  });
+  await expect(run([{ taskId: 'first', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, planning: true, reason: 'planning' });
+  expect(grants()).toEqual([['first', 'a'], ['next', 'b']]);
+});
+
+// A credential that really is missing still says so, once the loop has parked it.
+it('still names a missing vendor once the loop has parked the request', async () => {
+  let answer: unknown;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    answer = state.handlers.get('accountLease')!({ taskId: 'vendorless', turnId: '1' });
+    throw stop;
+  });
+  await expect(run([{ taskId: 'vendorless', turnId: '1', provider: 'opencode', allowed: ['missing:org_1:openrouter'] }]))
+    .rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, reason: 'login', need: { provider: 'openrouter' },
+    detail: 'No openrouter credential — add one, or stop this agent' });
+  expect(grants()).toEqual([]);
 });

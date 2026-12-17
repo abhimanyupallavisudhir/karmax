@@ -43,7 +43,7 @@ export function messageAnchor(role: string, messageId: string): string {
  * opens by default, is never spelled out. Only what has no number (a draft, a
  * task's pull request) is named by its id.
  */
-export function taskPath(task: LinkTask, project: LinkProject, organization?: LinkOrganization, tab?: 'parameters' | 'timing'): string {
+export function taskPath(task: LinkTask, project: LinkProject, organization?: LinkOrganization, tab?: 'status' | 'parameters' | 'timing'): string {
   return `${projectPath(project, organization)}/tasks/${task.num ?? encodeURIComponent(task.id)}${tab ? `/${tab}` : ''}${
     task.num != null && task.attempt ? `?attempt=${task.attempt}` : ''}`;
 }

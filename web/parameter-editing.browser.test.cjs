@@ -20,7 +20,8 @@ const root = __dirname;
       const p = new URL(route.request().url()).pathname;
       if (p.startsWith('/api/')) {
         let data = [];
-        if (p === '/api/tasks/fixture/params') {
+        if (p === '/api/tasks/fixture/params' && route.request().method() === 'GET') data = {};
+        else if (p === '/api/tasks/fixture/params') {
           if (failSave) return route.fulfill({ status: 500, json: { error: 'Save failed' } });
           const patch = route.request().postDataJSON().params;
           patches.push(patch); Object.assign(record.params, patch); data = { view };

@@ -7,10 +7,11 @@ afterAll(closeConsoleBrowser);
 // controls fold under it. It used to list each account twice (chips, then an
 // "Availability" block naming it by its internal id with five controls apiece).
 const H = 3_600_000;
-const login = (provider: string, account: string) =>
-  ({ key: `login:org_x:${provider}:${account}`, label: `${provider}:${account}`, provider, kind: 'login', account });
-const credentials = [login('claude', 'work'), login('codex', 'home'),
-  { key: 'key:handle:kimi-k', label: 'kimi:k', provider: 'kimi', kind: 'key', account: 'k' }];
+// `canManage`: the server says who may rename and delete each (codex's is not this reader's to change).
+const login = (provider: string, account: string, canManage = true) =>
+  ({ key: `login:org_x:${provider}:${account}`, label: `${provider}:${account}`, provider, kind: 'login', account, canManage });
+const credentials = [login('claude', 'work'), login('codex', 'home', false),
+  { key: 'key:handle:kimi-k', label: 'kimi:k', provider: 'kimi', kind: 'key', account: 'k', canManage: true }];
 const [claude, codex, kimi] = credentials.map((c) => c.key) as [string, string, string];
 
 async function agentsCard(claudeUsage?: Record<string, unknown>) {
@@ -133,6 +134,10 @@ describe('Settings → Agents accounts list', () => {
     await row(claude).locator('.acct-expand').click();
     expect(await row(claude).getByRole('button', { name: 'Rename' }).isVisible()).toBe(true);
     expect(await row(claude).getByRole('button', { name: 'Sign in again' }).isVisible()).toBe(true);
+    // Only where the server says the reader may: no Rename or Delete on codex's.
+    await row(codex).locator('.acct-expand').click();
+    expect(await row(codex).getByRole('button', { name: 'Rename' }).count()).toBe(0);
+    expect(await row(codex).getByRole('button', { name: 'Delete' }).count()).toBe(0);
     await ui.close();
   });
 });

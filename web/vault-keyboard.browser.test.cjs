@@ -17,7 +17,7 @@ async function open(browser) {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('http://vkeys.test/**', (route) => {
     const { pathname } = new URL(route.request().url());
-    if (pathname === '/api/vault/items') return route.fulfill({ json: items });
+    if (pathname === '/api/vault/items') return route.fulfill({ json: items.map((item) => ({ canManage: true, canReveal: true, ...item })) });
     if (pathname.startsWith('/api/')) return route.fulfill({ json: [] });
     const file = path.join(__dirname, pathname === '/' ? 'index.html' : pathname);
     if (!fs.existsSync(file)) return route.abort();

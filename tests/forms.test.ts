@@ -398,19 +398,54 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
     await post(`/api/tasks/${forked.id}/signal`, { signal: 'confirm' });
     await poll(forked.id, 'done');
 
-    // Omitting destination overrides must still preserve resumeFrom while the
-    // unified-agent defaults are materialized.
+    // Naming no agent, the fork runs on the one it forks, never the default (#1339).
     const inherited = await post(`/api/tasks/${a.id}/fork-agent`, {
       role: 'do', title: 'Tool fork defaults', message: '@write tool-fork-defaults.txt :: done\n@review tool fork defaults',
     });
     await poll(inherited.id, 'review');
     expect((await h.store.getTask(inherited.id))?.params['agent:do']).toMatchObject({
-      resumeFrom: { taskId: a.id, role: 'do' },
+      provider: 'mock', model: 'source-model', effort: 'high', resumeFrom: { taskId: a.id, role: 'do' },
     });
     await post(`/api/tasks/${inherited.id}/signal`, { signal: 'confirm' });
     await poll(inherited.id, 'done');
     // Two forks through Review and Done: twice the single-fork tests above,
     // which take 21-27 s on a loaded CI shard (CI #2794, #2828, #3122 timed out at 30 s).
+  }, 90_000);
+
+  it('a fork naming only its harness runs on its source’s model, stored and at run time (#1423)', async () => {
+    const { a } = await runSource('Model source', { provider: 'mock', model: 'source-model', effort: 'high' });
+    const fork = { resumeFrom: { taskId: a.id, role: 'do' } };
+    // Stored as it will run: the Responder, a Reviewer and the main agent name
+    // the source's model and effort; a fork's own effort is kept, and one on
+    // another harness keeps only what it names (a model is its harness's).
+    const shapes = await post(`/api/projects/${projectId}/tasks`, {
+      title: 'Harness-only forks', workflow: 'software-dev', draft: true,
+      params: { prompt: 'forks', 'agent:do': { provider: 'mock', ...fork },
+        responder: { kind: 'agent', provider: 'mock', effort: 'low', ...fork },
+        confirm: { layers: [{ kind: 'agent', provider: 'codex', ...fork }] } },
+    });
+    const stored = (await h.store.getTask(shapes.id))!.params as Record<string, any>;
+    expect(stored['agent:do']).toMatchObject({ provider: 'mock', model: 'source-model', effort: 'high', ...fork });
+    expect(stored.responder).toMatchObject({ kind: 'agent', provider: 'mock', model: 'source-model', effort: 'low', ...fork });
+    expect(stored.confirm.layers[0]).toEqual({ kind: 'agent', provider: 'codex', ...fork });
+    await fetch(`${base}/api/tasks/${shapes.id}`, { method: 'DELETE', headers: auth() });
+
+    // A task stored before that (its fork naming only the harness) runs on the
+    // source's model too: before #1423 it ran on the role's Task default.
+    const draft = await post(`/api/projects/${projectId}/tasks`, {
+      title: 'Harness-only fork', workflow: 'software-dev', draft: true,
+      params: { prompt: '@write harness-fork.txt :: done\n@review harness fork', 'agent:do': { provider: 'mock', ...fork } },
+    });
+    const params = (await h.store.getTask(draft.id))!.params as Record<string, any>;
+    await h.store.updateTaskParams(draft.id, { ...params, 'agent:do': { provider: 'mock', ...fork } } as any);
+    await post(`/api/tasks/${draft.id}/queue`, {});
+    await poll(draft.id, 'review');
+    expect(JSON.parse((await h.store.kvGet(`sessionmeta:${draft.id}:do`))!)).toMatchObject({ provider: 'mock', model: 'source-model', effort: 'high' });
+    // Its Parameters say so (the run's agent snapshot).
+    const effective = (await get(`/api/tasks/${draft.id}/params`)).effective.fields['agent:do'].value;
+    expect(effective).toMatchObject({ provider: 'mock', model: 'source-model', effort: 'high' });
+    await post(`/api/tasks/${draft.id}/signal`, { signal: 'confirm' });
+    await poll(draft.id, 'done');
   }, 90_000);
 
   it("forks an API-key Claude agent at its own reply, its setup warning not taken for the agent's last words", async () => {

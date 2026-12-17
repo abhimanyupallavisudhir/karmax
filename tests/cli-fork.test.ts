@@ -26,6 +26,22 @@ it('forks a task at a message into a draft, and says what it leaves out', async 
   const json = JSON.parse((await f.tavya(f.laptop, ['fork', ref, '--at', 'a1', '--draft', '--prompt', 'Go on.', '--json'])).stdout);
   expect(json).toMatchObject({ params: { prompt: 'Go on.' }, fork: { after: 'a1' } });
 
+  // --attempt: another attempt of the task instead, starting from that message.
+  const attempt = await f.tavya(f.laptop, ['fork', ref, '--at', 'a1', '--attempt', '--draft']);
+  expect(attempt.code, attempt.stderr).toBe(0);
+  expect(attempt.stdout).toMatch(/^Saved draft #\d+ attempt 2 \(task_\S+\)/);
+  const second = (await f.store.getTask(attempt.stdout.match(/\((task_\S+)\)/)![1]!))!;
+  expect(second).toMatchObject({ intentId: task.intentId, attemptNumber: 2, title: 'Source',
+    params: { draft: true, prompt: '', 'agent:do': { resumeFrom: { taskId: task.id, role: 'do', at: 'a1' } } } });
+
+  // A whole fork names no agent: it runs on the one it forks (#1339).
+  await f.store.kvSet(`session:${task.id}:do`, 'ses_source');
+  await f.store.kvSet(`sessionmeta:${task.id}:do`, JSON.stringify({ provider: 'opencode', model: 'openrouter/google/gemini-4-neon', effort: 'xhigh' }));
+  const whole = await f.tavya(f.laptop, ['fork', ref, '--draft']);
+  expect(whole.code, whole.stderr).toBe(0);
+  expect((await f.store.getTask(whole.stdout.match(/\((task_\S+)\)/)![1]!))!.params['agent:do']).toEqual({
+    provider: 'opencode', model: 'openrouter/google/gemini-4-neon', effort: 'xhigh', resumeFrom: { taskId: task.id, role: 'do' } });
+
   // Nothing to say and not a draft: it starts no agent.
   const bare = await f.tavya(f.laptop, ['fork', ref]);
   expect(bare.code).not.toBe(0);

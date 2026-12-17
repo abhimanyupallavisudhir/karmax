@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { GitBrokerCredential } from './git-broker.js';
 import type { World, WorldHandle } from './types.js';
-import { forgetMirroredTip, mirroredClone } from './git-mirror.js';
+import { EMPTY_TREE, forgetMirroredTip, mirroredClone, UnbornBranch } from './git-mirror.js';
 import { git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
@@ -699,12 +699,20 @@ export class ProjectFileChanges {
       const dir = `${scratch}-${attempt}`;
       fs.mkdirSync(dir, { recursive: true });
       const { env } = materializeGitCredential(dir, credential);
-      let cloned;
+      let cloned: { clone: string; release: () => Promise<void> };
       try {
         cloned = await mirroredClone(place.sshUrl, path.join(dir, 'clone'), env, { branch: place.branch, scratch: dir, scope: credential.mirrorScope });
       } catch (error) {
-        if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
-        throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
+        if (error instanceof UnbornBranch) {
+          // An empty repository: this change is its first commit.
+          const clone = path.join(dir, 'clone');
+          for (const [cwd, args] of [[dir, ['init', '-q', clone]], [clone, ['remote', 'add', 'origin', place.sshUrl]]] as const) {
+            const made = await git(cwd, [...args]);
+            if (made.code !== 0) throw new Error(`Couldn’t read ${place.name}: ${firstLine(made.stderr || made.stdout)}`);
+          }
+          cloned = { clone, release: async () => {} };
+        } else if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
+        else throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
       }
       try {
         const clone = cloned.clone;
@@ -714,8 +722,8 @@ export class ProjectFileChanges {
           if (result.code !== 0) throw new Error(firstLine(result.stderr || result.stdout || `git ${args[0]} failed`));
           return result.stdout;
         };
-        const tip = (await run(['rev-parse', 'HEAD'])).trim();
-        await run(['read-tree', tip]);
+        const tip = (await git(clone, ['rev-parse', '--verify', '--quiet', 'HEAD'])).stdout.trim();
+        if (tip) await run(['read-tree', tip]);
         // The branch's tree, read once and changed in memory: a batch of
         // thousands of files costs a few git processes, not several per file.
         const tree = new IndexModel(parseIndex(await run(['ls-files', '-s', '-z'])));
@@ -790,14 +798,14 @@ export class ProjectFileChanges {
           sources.forEach((write, at) => tree.set({ mode: write.mode, object: objects[at]!, path: write.path }));
         }
         // The index becomes the tree in memory: removals first, then what changed.
-        const zero = '0'.repeat(tip.length);
+        const zero = '0'.repeat(tip.length || EMPTY_TREE.length);
         const lines = [...tree.removed().map((rel) => `0 ${zero}\t${rel}\0`), ...tree.changed().map((entry) => `${entry.mode} ${entry.object}\t${entry.path}\0`)];
         if (lines.length) await run(['update-index', '--add', '-z', '--index-info'], lines.join(''));
         const written = (await run(['write-tree'])).trim();
-        if (written === (await run(['rev-parse', `${tip}^{tree}`])).trim()) return undefined;
+        if (written === (tip ? (await run(['rev-parse', `${tip}^{tree}`])).trim() : EMPTY_TREE)) return undefined;
         const identity = { ...indexEnv, GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email,
           GIT_COMMITTER_NAME: author.name, GIT_COMMITTER_EMAIL: author.email };
-        const made = await git(clone, ['commit-tree', written, '-p', tip, '-m', commitMessage(ops)], { env: identity });
+        const made = await git(clone, ['commit-tree', written, ...(tip ? ['-p', tip] : []), '-m', commitMessage(ops)], { env: identity });
         if (made.code !== 0) throw new Error(firstLine(made.stderr || made.stdout));
         const commit = made.stdout.trim();
         const pushed = await git(clone, ['push', '--porcelain', 'origin', `${commit}:refs/heads/${place.branch}`], { env, timeoutMs: 10 * 60_000 });

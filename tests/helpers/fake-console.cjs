@@ -9,7 +9,10 @@ const path = require('node:path');
 const { chromium } = require('playwright');
 
 const WEB = path.join(__dirname, '..', '..', 'web');
-const ASSETS = new Set(['/app.js', '/release-check.js', '/styles.css', '/markdown.js', '/file-view.js', '/offline-files.js', '/resumable-upload.js', '/site.js', '/task-title.js', '/totp-qr.js', '/register-service-worker.js', '/vendor/highlight.min.js']);
+const ASSETS = new Set(['/app.js', '/release-check.js', '/styles.css', '/markdown.js', '/file-view.js', '/offline-files.js', '/resumable-upload.js', '/site.js', '/task-title.js', '/recipients.js', '/totp-qr.js', '/register-service-worker.js', '/vendor/highlight.min.js', '/selection-share.js', '/vendor/modern-screenshot.min.js']);
+// Binary files the gateway serves beside the console (the brand mark is the default look's).
+const BINARY = { '/brand/icon-192.png': ['brand/diamond/icon-192.png', 'image/png'], '/fonts/inter/InterVariable.woff2': ['fonts/inter/InterVariable.woff2', 'font/woff2'],
+  '/fonts/inter/InterVariable-Italic.woff2': ['fonts/inter/InterVariable-Italic.woff2', 'font/woff2'] };
 const REPLY = Symbol('reply');
 
 const launch = () => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined, args: ['--no-sandbox'] });
@@ -79,7 +82,12 @@ async function fakeConsole(context, { origin = 'http://console.test', project, t
   });
   await context.route(`${origin}/**`, async (route) => {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
+    if (BINARY[p]) return route.fulfill({ contentType: BINARY[p][1], body: fs.readFileSync(path.join(WEB, BINARY[p][0])) });
     if (!p.startsWith('/api/')) {
+      // The shipped font and the default mark (the gateway serves /brand/ from the chosen icon's directory),
+      // so a screenshot or a measured width is the real one.
+      const binary = p.startsWith('/fonts/') ? path.join(WEB, p) : p.startsWith('/brand/') ? path.join(WEB, 'brand', 'diamond', path.basename(p)) : null;
+      if (binary) return fs.existsSync(binary) ? route.fulfill({ path: binary }) : route.fulfill({ status: 404, body: 'not found' });
       // The public pages fetch their Markdown from files beside the console (docs, comparisons, About, the changelog).
       const doc = /^\/(?:(?:docs|compare)\/)?[a-z-]+\.md$/.test(p) && fs.existsSync(path.join(WEB, p)) ? p.slice(1) : null;
       const file = doc || (ASSETS.has(p) ? p.slice(1) : 'index.html');

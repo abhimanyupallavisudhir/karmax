@@ -368,7 +368,7 @@ exec /bin/cat "$@"
       expect(await t.pause!({ minutes: 5, needs_input: true, audience: ['user:nobody'] }))
         .toBe('error: no such route: user:nobody. Valid routes: user:ana, @team:ops, @creator');
       expect(await t.pause!({ minutes: 5, needs_input: true, audience: ['avatar:a1'] }))
-        .toBe('error: avatar:a1: ask an authorized agent with escalate_to_human');
+        .toBe('error: avatar:a1: ask an Authorizer with escalate_to_human');
       expect(await t.pause!({ minutes: 5, needs_input: true, message: '  ' })).toBe('error: message must not be empty');
       // A form nobody would be shown is refused, saying why (wiki features/message-forms).
       expect(await t.pause!({ minutes: 5, needs_input: true, message: 'Your key?\n\n```form\n{"fields":[{"name":"k","type":"secret"}],"save":{"method":"PATCH","path":"/api/projects/p","body":{"name":"{{k}}"}}}\n```' }))

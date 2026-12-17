@@ -20,7 +20,7 @@ export interface PlatformToolContext {
   /** The main agent's finish: declare that the completed, committed proposal
    *  is ready to publish and enter Review. This is deliberately distinct from
    *  merely ending a model turn or asking a human for input. */
-  openPr(): void | Promise<void>;
+  openPr(description?: string): void | Promise<void>;
   /** Optional structured completion summary; provider terminal success is authoritative. */
   signalCompletion(summary?: string): void | Promise<void>;
   /** Optionally attach terse, click-to-verify actions/outputs for the Review stage. */
@@ -29,7 +29,8 @@ export interface PlatformToolContext {
   /** Spawn a child task the parent manages (branches off + merges back into the
    *  parent's world branch; the parent is its confirmer, SPEC §5.2/§5.3). A
    *  `draft` is saved at once, not started, and its task id returned. */
-  createSubTask(t: SubTaskRequest): void | string | Promise<void | string>;
+  /** A draft returns its task `id`; either says what the child gets of each data resource (`dataChoices`). */
+  createSubTask(t: SubTaskRequest): void | SubTaskCreated | Promise<void | SubTaskCreated>;
   /** Parent-agent ONLY: answer a child that raised to you (open_pr/comment/retry/
    *  cancel; `confirm` is a replay-compatible alias). */
   respondToSubTask(r: SubTaskResponse): void | Promise<void>;
@@ -57,7 +58,7 @@ export interface PlatformToolContext {
    *  keep working. It is a sub-task that reviews and lands a snapshot of the
    *  branch; changes it needs come back to this agent. Refusals throw, with
    *  what to do instead. */
-  shipBranch?(args: { name: string; title?: string; data?: boolean }): Promise<{ childTaskId: string; branch: string; updated?: boolean }>;
+  shipBranch?(args: { name: string; title?: string; data?: boolean; description?: string }): Promise<{ childTaskId: string; branch: string; updated?: boolean }>;
   /** Resolve agent's structured verdict (RESOLVE-PLAN §3.2): a bounded recovery
    *  transition the workflow executes (resume/retryStage/gotoStage/parkUntil/escalate)
    *  instead of guessing. Also marks the resolve turn complete. */
@@ -75,7 +76,7 @@ export interface PlatformToolContext {
     shortfall?: number;
     requestId?: string;
     cardId?: string;
-    /** The card is this person's own: they (or their authorized agent) decide what it asks. */
+    /** The card is this person's own: they (or their Authorizer) decide what it asks. */
     ownerUserId?: string;
     fundingUrl?: string;
   }>;
@@ -84,9 +85,13 @@ export interface PlatformToolContext {
   fillPaymentCard?(args: {
     requestId: string;
     selectors: import('../autonomy/card-fill.js').CardFillSelectors;
-  }): Promise<{ filled: true; origin: string }>;
+  }): Promise<{ filled: true; origin: string; masked: boolean }>;
   /** Call the capability-checked karmax gateway under this turn's scoped token. */
   platformRequest?(method: string, path: string, body?: unknown): Promise<unknown>;
+  /** GET a file the gateway serves as bytes (a generated video), as a stream: no JSON answer limit applies. */
+  platformDownload?(path: string): Promise<import('./platform-request.js').PlatformDownload>;
+  /** POST a stream of bytes to the gateway (a release asset): no JSON body limit applies. */
+  platformUpload?(path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string): Promise<unknown>;
   /** Stream live output to the task's event log. For `assistant`, `text` is the
    *  whole text so far of the block being generated (never a bare delta), so an
    *  adapter may call this per token; the runtime coalesces publication. */
@@ -115,6 +120,10 @@ export interface PlatformToolContext {
    *  Undefined when there is no live channel (a resumed retry, or a unit test with no
    *  workflow) — the adapter then just runs the snapshot it was given. */
   pullFollowUps?: (fromIndex: number) => Promise<Message[]>;
+  /** This agent's key in a conversation of several agents (`do`, `agent-1`…):
+   *  an adapter that must end its turn to hand over a follow-up does so only
+   *  for one that calls it (`callsAgent`). Absent: a conversation of one agent. */
+  participant?: string;
   /** Report the absolute `msgs` index delivered after injecting follow-ups, so the
    *  turn journal survives an interrupted attempt without re-sending them. */
   followUpsDelivered?(delivered: number): void;
@@ -140,6 +149,10 @@ export interface TurnInput {
    *  folds the agent's own past replies back in as user input. Ignored on a fresh
    *  session / fork (the full transcript is sent). See `messagesToDeliver`. */
   deliveredMessages?: number;
+  /** The conversation's size (tokens) at which its model provider already
+   * failed it, with nothing finished since (so-arena#6): an OpenCode turn
+   * stops at its first provider failure at this size instead of retrying it. */
+  stuckContext?: number;
   /** A fresh session's memory (long-running mode, wiki features/long-running):
    *  sent first, then only the messages after `deliveredMessages` — the old
    *  session held the rest. Set only with no `session`. */
@@ -194,6 +207,10 @@ export interface TurnInput {
    *  git profile's GIT_SSH_COMMAND / GH_TOKEN (wiki plans/PLAN-git-config §4B), so an agent
    *  that pushes or runs `gh` does so as the project's git account. */
   extraEnv?: Record<string, string>;
+  /** Concurrent agents, remote worlds: the harness starts through this
+   * (`[agent-ns, spec]`, src/world/agent-namespace.ts), in a mount namespace
+   * where the other agents' trees are read only. */
+  launchWrapper?: string[];
   /** Environment-shaped project secrets and per-world service endpoints, resolved
    *  JIT from resource leases/credential handles. Available only to work commands,
    *  never to the harness runtime or model authentication. Values are never
@@ -346,3 +363,5 @@ export interface TurnResult {
 }
 
 export type { AgentProfile, AgentRole, Provider, Message, ReviewInfo };
+
+export interface SubTaskCreated { id?: string; dataChoices?: string[] }

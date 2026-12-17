@@ -98,6 +98,8 @@ export class CapturingMailer {
 
 export interface HostedGateway {
   url: string;
+  /** The gateway itself, for what a test drives directly (a relay hub's re-check). */
+  gateway: Gateway;
   store: Store;
   identity: IdentityService;
   tokens: TokenAuthority;
@@ -136,7 +138,7 @@ export async function hostedGateway(extra: (fixture: { store: Store; broker: Cre
     contributions: new ContributionRegistry(), overlays: new Overlays(),
     agentInfo: { provider: 'mock', reason: 'hosted browser journey' }, ...(await extra({ store, broker, directory, url })) });
   const server = await gateway.listen(port);
-  return { url: server.url, store, identity, tokens, authorization, broker, mailer, directory, async owner(input) {
+  return { url: server.url, gateway, store, identity, tokens, authorization, broker, mailer, directory, async owner(input) {
     const user = await identity.createUser({ name: input.name, email: input.email, password: input.password });
     const organization = await store.createOrganization({ name: input.organization, ownerUserId: user.id });
     await authorization.bootstrapOrganizationOwner('system:test', user.id, organization.id);

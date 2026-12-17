@@ -323,7 +323,7 @@ describe('finalizeMerge (work must actually land)', () => {
       const result = await finalizeMerge(world, 'main');
 
       expect(result.merged).toBe(false);
-      expect(result.note).toMatch(/^project wiki ".+": target "main" worktree has uncommitted changes/);
+      expect(result.note).toMatch(/^project Memory ".+": target "main" worktree has uncommitted changes/);
       expect((await git(wiki, ['show', 'main:task-memory.md'])).code).not.toBe(0);
     } finally {
       await world.destroy();

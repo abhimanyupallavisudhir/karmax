@@ -5,7 +5,7 @@ import type { ResourceChangeSummary } from '../domain/types.js';
 import type { OtherPlaces } from '../domain/other-places.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type ConflictGroup, type FileMerge } from './resource-file-merge.js';
 import { ROOT_PART, partOf, partsTotals, validPartName, type ChangeSet, type Parts, type PartsCapture, type Repository,
-  type ResticResources, type ResticRunOptions } from './restic-engine.js';
+  type ResticResources, type ResticRunOptions, type SnapshotNode } from './restic-engine.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind, worldRepos } from './types.js';
 
@@ -49,20 +49,61 @@ export interface DataGrant { env: Record<string, string>; expiresAt: number }
 
 export function dataDir(attachmentId: string): string { return `${DATA_ROOT}/${attachmentId}`; }
 
-/** The parts the world holds, as `tavya-data` last recorded them. A world
- * without a record holds none: nothing on its disk is then taken for a part,
- * and nothing it lacks for a deletion. */
+/** The parts the world holds whole, as `tavya-data` last recorded them. A
+ * world without a record holds none: nothing on its disk is then taken for a
+ * part, and nothing it lacks for a deletion. */
 export async function readFetched(world: World, attachmentId: string): Promise<Set<string> | undefined> {
+  const entries = await readFetchedEntries(world, attachmentId);
+  return entries && new Set(entries.filter((entry) => validPartName(entry)));
+}
+
+/** Everything `tavya-data` recorded as here: whole parts by name, and paths
+ * fetched inside a part (`ocr/2024`; `./README.md` for a top-level file). */
+export async function readFetchedEntries(world: World, attachmentId: string): Promise<string[] | undefined> {
   const text = await readOptional(world, `${dataDir(attachmentId)}/fetched.json`);
   if (text === undefined) return undefined;
   try {
     const value = JSON.parse(text);
-    return new Set(Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string' && validPartName(name)) : []);
-  } catch { return new Set(); }
+    return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && fetchedEntry(entry)) : [];
+  } catch { return []; }
 }
 
-export async function writeFetched(world: World, attachmentId: string, fetched: Iterable<string>): Promise<void> {
-  await writeAtomically(world, `${dataDir(attachmentId)}/fetched.json`, JSON.stringify([...new Set(fetched)].sort()));
+/** A recorded entry: a part's name, or a path inside one. */
+export function fetchedEntry(entry: string): boolean {
+  if (validPartName(entry)) return true;
+  const [part, ...rest] = entry.split('/');
+  return validPartName(part!) && rest.length > 0 && rest.every((segment) => segment && segment !== '.' && segment !== '..' && !/[\0\n\r]/.test(segment));
+}
+
+/** The parts held only in part, each with the resource-relative paths of it
+ * that are here (a top-level file's own name for `.`). A part held whole is not one. */
+export function partialParts(entries: Iterable<string>): Map<string, string[]> {
+  const list = [...entries];
+  const whole = new Set(list.filter((entry) => validPartName(entry)));
+  const partial = new Map<string, string[]>();
+  for (const entry of list) {
+    if (validPartName(entry)) continue;
+    const part = entry.slice(0, entry.indexOf('/'));
+    if (whole.has(part)) continue;
+    const relative = part === ROOT_PART ? entry.slice(2) : entry;
+    partial.set(part, [...(partial.get(part) ?? []), relative].sort());
+  }
+  return partial;
+}
+
+/** The entry recording `relative` (a resource-relative path inside `part`). */
+export function partialEntry(part: string, relative: string): string {
+  return part === ROOT_PART ? `./${relative}` : relative;
+}
+
+/** Record the parts held whole and, for other parts, the paths held of them:
+ * `partial`, else those recorded already (a part now whole drops its paths). */
+export async function writeFetched(world: World, attachmentId: string, fetched: Iterable<string>, partial?: Map<string, string[]>): Promise<void> {
+  const whole = new Set([...fetched].filter((entry) => validPartName(entry)));
+  const paths = partial ?? partialParts(await readFetchedEntries(world, attachmentId) ?? []);
+  const entries = [...whole];
+  for (const [part, relatives] of paths) if (!whole.has(part)) for (const relative of relatives) entries.push(partialEntry(part, relative));
+  await writeAtomically(world, `${dataDir(attachmentId)}/fetched.json`, JSON.stringify([...new Set(entries)].sort()));
 }
 
 export async function writeManifest(world: World, manifest: DataManifest): Promise<void> {
@@ -153,7 +194,11 @@ function insidePart(others: OtherPlaces | undefined, name: string): string[] {
   return name === ROOT_PART ? [] : (others?.inside ?? []).filter((relative) => relative.startsWith(`${name}/`));
 }
 
-export interface PartsSave { capture: PartsCapture; fetched: Set<string> }
+export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
+  /** The parts still held only in part, with what is held of each. */
+  partial: Map<string, string[]>;
+  /** Parts held in part that the world wrote into anyway: completed and saved whole. */
+  completed: Array<{ part: string; changed: string[] }> }
 
 /**
  * Save a world's copy of an on-demand resource whose version was `base`:
@@ -164,15 +209,31 @@ export interface PartsSave { capture: PartsCapture; fetched: Set<string> }
  * first, around them, so they are not taken for the whole part.
  */
 export async function saveParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
-  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces }): Promise<PartsSave> {
+  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces; partial?: Map<string, string[]> }): Promise<PartsSave> {
   // Another place in its folder is never one of its parts: a part saved under such a name before keeps its snapshot.
   const held = new Set([...fetched].filter((name) => !options.others?.names.includes(name)));
+  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !options.others?.names.includes(name)));
+  const completed: PartsSave['completed'] = [];
   const before = ownEntries(await topLevel(place.world, place.path), options.others);
   const present = new Set([...before.folders, ...(before.loose.length ? [ROOT_PART] : [])]);
   let strays = false;
+  // A part held in part keeps its snapshot, unless the world changed it anyway.
+  for (const [name, paths] of partial) { // deleting the entry being visited is safe in a Map
+    if (!base[name]) { partial.delete(name); continue; }
+    await options.checkContinue?.();
+    const found = await partialChanges(restic, place, repository, base[name]!.snapshot, name, paths);
+    if (!found.changed.length) continue;
+    await completePartial(restic, place, repository, base[name]!.snapshot, name, paths, found.nodes, found.changed,
+      { key: `${options.key}:complete:${name}`, ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
+    partial.delete(name);
+    held.add(name);
+    present.add(name);
+    strays = true;
+    completed.push({ part: name, changed: found.changed });
+  }
   for (const name of present) {
     if (!validPartName(name)) throw new Error(`cannot save a top-level entry named ${JSON.stringify(name)}`);
-    if (held.has(name)) continue;
+    if (held.has(name) || partial.has(name)) continue;
     if (base[name]) {
       await options.checkContinue?.();
       await restic.restore(place, repository, base[name]!.snapshot, { key: `${options.key}:fetch:${name}`, keep: true,
@@ -204,7 +265,7 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     fresh.push(capture.snapshot);
     added += capture.added;
   }
-  return { capture: { parts, ...partsTotals(parts), added, fresh }, fetched: held };
+  return { capture: { parts, ...partsTotals(parts), added, fresh }, fetched: held, partial, completed };
 }
 
 /** What `to` changes relative to `from` (none: everything is new), part by
@@ -234,6 +295,8 @@ export interface PartsMerge {
   merged?: PartsCapture;
   /** The parts the world holds after the merge. */
   fetched: Set<string>;
+  /** The parts it holds in part after the merge. */
+  partial: Map<string, string[]>;
 }
 
 /**
@@ -248,9 +311,11 @@ export interface PartsMerge {
 export async function mergeParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
   base: Parts, theirs: Parts, mine: Parts, fetched: Set<string>,
   options: ResticRunOptions & { quota: boolean; applied?: { added: number; modified: number; deleted: number }; source?: string;
-    keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; label: string; theirsId?: string; others?: OtherPlaces }): Promise<PartsMerge> {
+    keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; label: string; theirsId?: string; others?: OtherPlaces;
+    partial?: Map<string, string[]> }): Promise<PartsMerge> {
   const others = new Set(options.others?.names ?? []);
   const held = new Set([...fetched].filter((name) => !others.has(name)));
+  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !others.has(name)));
   const result: Parts = {};
   const fresh: string[] = [];
   let changed = false;
@@ -298,6 +363,13 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     count(change);
     if (theirs[name]) result[name] = theirs[name]!;
     changed = true;
+    // What the world holds of a part held in part comes from the new snapshot.
+    if (partial.has(name)) {
+      await refreshPartial(restic, place, repository, t, name, partial.get(name)!, { key: `${options.key}:${name}:refresh`,
+        ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
+      if (!t) partial.delete(name);
+      continue;
+    }
     if (!held.has(name)) continue;
     if (!t) {
       await removeEntries(place, name === ROOT_PART ? [...change.files.keys()] : [name]);
@@ -318,6 +390,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     if (options.applied) for (const file of paths) options.applied[plan.theirs.files.get(file) === '+' ? 'added' : 'modified']++;
     if (options.applied) options.applied.deleted += deletions.length;
     // Merged in the world: it needs this copy's version of the part on its disk.
+    if (partial.has(name)) { await unmarkPartial(place.world, place.path, name, partial.get(name)!); partial.delete(name); }
     if (!held.has(name) && o) {
       await restic.restore(place, repository, o, { key: `${options.key}:${name}:fetch`, keep: true,
         ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
@@ -344,7 +417,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     changed = true;
   }
   await clearMerge(place.world, repository.attachment.id);
-  return { ...(changed ? { merged: { parts: result, ...partsTotals(result), added: 0, fresh } } : {}), fetched: held };
+  return { ...(changed ? { merged: { parts: result, ...partsTotals(result), added: 0, fresh } } : {}), fetched: held, partial };
 }
 
 /** What changed from one part's snapshot to another's; none: the part is not there. */
@@ -384,4 +457,127 @@ async function writeAtomically(world: World, relative: string, content: string, 
   const moved = await world.exec('bash', ['-c', `${mode ? `chmod ${mode} -- "$1" && ` : ''}mv -f -- "$1" "$2"`, 'write', temporary, relative],
     { cwd: world.handle.root });
   if (moved.code !== 0) throw new Error(`could not write ${relative}: ${moved.stderr.trim()}`);
+}
+
+// ── Parts held in part (`tavya-data get <path inside a part>`) ──
+// A part fetched only in part is read-only in the world: its fetched files
+// and the folders leading to them are not writable, and a save keeps the
+// part's snapshot as it was, so the files the world never fetched cannot be
+// lost. If the world wrote into it anyway (it made it writable), the save
+// first restores the rest of the part around what is there, keeping every
+// file the world has and every deletion of a fetched file, then saves the
+// part whole: nothing is lost either way.
+
+/** Whether `file` is `under` or inside it. */
+function within(file: string, under: string): boolean { return file === under || file.startsWith(`${under}/`); }
+
+/** The folders inside a part that lead to `paths` (not the resource's own folder). */
+function leadingFolders(part: string, paths: string[]): string[] {
+  if (part === ROOT_PART) return [];
+  const out = new Set<string>();
+  for (const relative of paths) {
+    const segments = relative.split('/');
+    for (let i = 1; i < segments.length; i++) out.add(segments.slice(0, i).join('/'));
+  }
+  return [...out].sort();
+}
+
+/** A part's files on a world's disk: type (f, l, d…), size and modification time (ns). */
+async function diskNodes(world: World, directory: string, part: string): Promise<Map<string, { type: string; size: number; mtimeNs: string }>> {
+  const find = part === ROOT_PART
+    ? 'cd -- "$1" 2>/dev/null || exit 0; find . -mindepth 1 -maxdepth 1 ! -type d -printf "%y %s %T@ %P\\0"'
+    : 'cd -- "$1" 2>/dev/null || exit 0; [ -e "$2" ] || exit 0; find "$2" -printf "%y %s %T@ %p\\0"';
+  const listed = await world.exec('bash', ['-c', find, 'nodes', directory, part], { cwd: world.handle.root, timeoutMs: 10 * 60_000 });
+  if (listed.code !== 0) throw new Error(`could not list ${part} of the resource: ${listed.stderr.trim().slice(0, 300)}`);
+  const out = new Map<string, { type: string; size: number; mtimeNs: string }>();
+  for (const record of listed.stdout.split('\0')) {
+    const match = /^(\S+) (\d+) (\d+)(?:\.(\d+))? ([\s\S]+)$/.exec(record);
+    if (!match) continue;
+    const ns = BigInt(match[3]!) * 1_000_000_000n + BigInt((match[4] ?? '').padEnd(9, '0').slice(0, 9));
+    out.set(match[5]!, { type: match[1]!, size: Number(match[2]), mtimeNs: ns.toString() });
+  }
+  return out;
+}
+
+const DISK_TYPE: Record<string, string> = { f: 'file', l: 'symlink', d: 'dir' };
+
+/** What differs, in a part a world holds in part, from the part's snapshot:
+ * a file it has that is not one of the snapshot's (a new file anywhere in the
+ * part), a fetched file whose size or modification time differs (as restic
+ * judges a change), or a fetched file it lacks. Only the fetched subtrees of
+ * the snapshot are read. */
+export async function partialChanges(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
+  snapshot: string, part: string, paths: string[]): Promise<{ changed: string[]; nodes: SnapshotNode[] }> {
+  const [nodes, disk] = await Promise.all([restic.nodes(repository, snapshot, paths), diskNodes(place.world, place.path, part)]);
+  const saved = new Map(nodes.map((node) => [node.path, node]));
+  const changed: string[] = [];
+  for (const [file, here] of disk) {
+    if (here.type === 'd') continue;
+    const before = saved.get(file);
+    const fetched = paths.some((entry) => within(file, entry));
+    if (!before || !fetched) { changed.push(`${file} (new)`); continue; }
+    if (DISK_TYPE[here.type] !== before.type || (before.type === 'file' && (before.size !== here.size || before.mtimeNs !== here.mtimeNs)))
+      changed.push(`${file} (changed)`);
+  }
+  for (const node of nodes) if (node.type !== 'dir' && !disk.has(node.path)) changed.push(`${node.path} (deleted)`);
+  return { changed: changed.sort(), nodes };
+}
+
+async function runList(world: World, script: string, items: string[], directory: string, what: string): Promise<void> {
+  if (!items.length) return;
+  const list = `${DATA_ROOT}/list-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  await world.writeFile(list, items.map((item) => `${item}\0`).join(''));
+  const run = await world.exec('bash', ['-c', `l="$(pwd)/$2"; cd -- "$1" || exit 1; ${script}; s=$?; rm -f -- "$l"; exit $s`, what, directory, list],
+    { cwd: world.handle.root, timeoutMs: 10 * 60_000 });
+  if (run.code !== 0) throw new Error(`could not ${what}: ${run.stderr.trim().slice(0, 300)}`);
+}
+
+/** Make what a world holds of a part read-only: the fetched paths and the folders leading to them. */
+export async function markPartial(world: World, directory: string, part: string, paths: string[]): Promise<void> {
+  await runList(world, 'xargs -0 -r chmod -R a-w -- < "$l"', paths, directory, 'make the fetched files read-only');
+  await runList(world, 'xargs -0 -r chmod a-w -- < "$l"', leadingFolders(part, paths), directory, 'make the fetched files read-only');
+}
+
+/** Give a part held in part its write permission back (to change what is held of it). */
+export async function unmarkPartial(world: World, directory: string, part: string, paths: string[]): Promise<void> {
+  const targets = part === ROOT_PART ? paths : [part];
+  await runList(world, 'xargs -0 -r sh -c \'for p; do [ -e "$p" ] || [ -L "$p" ] || continue; chmod -R u+w -- "$p"; done\' sh < "$l"',
+    targets, directory, 'make the fetched files writable');
+}
+
+/** Restore `paths` of a part (resource-relative) from its snapshot, read-only;
+ * `held` are the part's paths already here, which stay read-only too. */
+export async function restorePartial(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
+  snapshot: string, part: string, paths: string[], held: string[], options: ResticRunOptions): Promise<void> {
+  await unmarkPartial(place.world, place.path, part, held);
+  await restic.restoreFiles(place.world, repository, snapshot, paths, place.path, options);
+  await markPartial(place.world, place.path, part, [...new Set([...held, ...paths])]);
+}
+
+/** A part held in part that the world changed anyway: restore the rest of it
+ * around what is there (`changes` found the change), give the fetched files
+ * the snapshot's permissions back, and leave the part whole for its save. */
+export async function completePartial(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
+  snapshot: string, part: string, paths: string[], nodes: SnapshotNode[], changed: string[], options: ResticRunOptions): Promise<void> {
+  await unmarkPartial(place.world, place.path, part, paths);
+  await runList(place.world, 'xargs -0 -r sh -c \'for p; do [ -d "$p" ] && chmod u+w -- "$p"; done; true\' sh < "$l"',
+    leadingFolders(part, paths), place.path, 'make the part writable');
+  await restic.restoreAround(place, repository, snapshot, paths, options);
+  // What the world did not change gets back the permissions it was saved with.
+  const touched = new Set(changed.map((entry) => entry.replace(/ \((new|changed|deleted)\)$/, '')));
+  const modes = nodes.filter((node) => !touched.has(node.path)).flatMap((node) => [node.mode.toString(8), node.path]);
+  await runList(place.world, 'while IFS= read -r -d "" m && IFS= read -r -d "" p; do [ -e "$p" ] && [ ! -L "$p" ] && chmod "$m" -- "$p"; done < "$l"; true',
+    modes, place.path, 'restore the permissions of the fetched files');
+}
+
+/** A part held in part whose snapshot a merge replaced: what is held of it is
+ * restored from the new snapshot (or removed, when the part is gone). */
+export async function refreshPartial(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
+  snapshot: string | undefined, part: string, paths: string[], options: ResticRunOptions): Promise<void> {
+  await unmarkPartial(place.world, place.path, part, paths);
+  await removeEntries(place, part === ROOT_PART ? paths : [part]);
+  if (snapshot) {
+    await restic.restoreFiles(place.world, repository, snapshot, paths, place.path, options);
+    await markPartial(place.world, place.path, part, paths);
+  }
 }

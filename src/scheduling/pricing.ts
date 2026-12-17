@@ -63,9 +63,9 @@ export class SampledDemand {
     return sum / this.scenarios.length;
   }
 
-  /** Minutes from now until a tree of `rank` clears the price (the horizon if it doesn't). */
-  releaseIn(rank: number, c: number, floor = 0): number {
-    for (let s = 0; s < this.slices; s++) if (this.price(c, floor, s, rank) <= rank) return s * this.horizon / this.slices;
+  /** Minutes from now until a tree of `rank` clears the price (the horizon if it doesn't), looking from slice `from` on. */
+  releaseIn(rank: number, c: number, floor = 0, from = 0): number {
+    for (let s = from; s < this.slices; s++) if (this.price(c, floor, s, rank) <= rank) return s * this.horizon / this.slices;
     return this.horizon;
   }
 }

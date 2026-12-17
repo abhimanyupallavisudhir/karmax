@@ -12,7 +12,7 @@ import { openPage } from './cdp.js';
  */
 
 export interface CdpFillArgs {
-  /** DevTools endpoint, e.g. http://127.0.0.1:9222 — loopback only. */
+  /** DevTools endpoint, e.g. http://127.0.0.1:19222 — loopback only. */
   cdpUrl: string;
   /** CSS selector of the input to fill. */
   selector: string;
@@ -23,11 +23,63 @@ export interface CdpFillArgs {
    * origin and selector have been verified, so a rejected phishing target
    * does not even resolve/audit the vault value.
    */
-  resolveText?: () => string | Promise<string>;
+  resolveText?: (field: FillField) => string | Promise<string>;
   /** The page origin must suffix-match one of these (from the vault item). */
   expectDomains?: string[];
   timeoutMs?: number;
+  /**
+   * For `@tab`: the field the previous fill wrote (its result's `field`). Many
+   * checkouts move focus to the next box by themselves once one is complete, so
+   * Tab is pressed only while that field still holds focus; pressing it anyway
+   * skipped a box and every later value landed one field late (#1456).
+   */
+  previous?: number;
+  /**
+   * Read the field before resolving the value: what it declares is passed to
+   * `resolveText`, and its identity is returned as `field` (for the next
+   * `@tab`'s `previous`). Card fills need both; a credential fill does not.
+   */
+  describe?: boolean;
+  /** Mask the field once written, so a screenshot or accessibility snapshot does not show it. */
+  mask?: boolean;
+  /** How long `@tab` waits for a checkout to move focus by itself. */
+  advanceWaitMs?: number;
 }
+
+/** The field a fill writes, as the page declares it: what it accepts (maxlength, placeholder, autocomplete…). */
+export interface FillField { attributes: Record<string, string> }
+
+/**
+ * The element holding keyboard focus, through open shadow roots; a frame's
+ * element when focus is inside that frame; null when nothing (the page) has it.
+ * Shared with the in-world card helper (card-fill.ts).
+ */
+export const FOCUSED_ELEMENT = `(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  return el && el !== document.body && el !== document.documentElement ? el : null;
+})()`;
+
+/**
+ * Hides a filled card field's value from screenshots and accessibility
+ * snapshots while leaving the value, its type and its events to the checkout's
+ * own scripts (type=password would also hide it, but invites the browser's
+ * password manager to save the card and changes what the page sees).
+ */
+export const MASK_FIELD = `function () {
+  this.style.setProperty('-webkit-text-security', 'disc', 'important');
+  this.setAttribute('aria-hidden', 'true');
+}`;
+
+/** How long `@tab` waits, after a field was written, for the page to move focus on by itself. */
+export const ADVANCE_WAIT_MS = 400;
+
+const attributeMap = (flat: unknown): Record<string, string> => {
+  const list = Array.isArray(flat) ? flat as string[] : [];
+  const out: Record<string, string> = {};
+  for (let i = 0; i + 1 < list.length; i += 2) out[String(list[i]).toLowerCase()] = String(list[i + 1]);
+  return out;
+};
 
 /**
  * The in-page half of a fill, as source for `Runtime.evaluate`: in one task it
@@ -70,7 +122,7 @@ export const WRITE_IN_PAGE = `(selector, domains, value) => {
 
 type InPage = { origin: string } | { error: string };
 
-export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string }> {
+export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; field?: number; masked?: boolean }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
   const domains = args.expectDomains;
   const { session } = await openPage(args.cdpUrl, { expectDomains: domains, timeoutMs: args.timeoutMs });
@@ -87,7 +139,15 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string }>
       if (!outcome || typeof outcome !== 'object' || 'error' in outcome) throw new Error(outcome && typeof outcome === 'object' && 'error' in outcome ? outcome.error : 'the page did not answer the fill');
       return outcome;
     };
-    if (args.selector === '@tab') {
+    // The element a selector names (the one WRITE_IN_PAGE writes), and what the page declares about it.
+    const element = async (selector: string) => {
+      const objectId = (await session.call('Runtime.evaluate', { contextId,
+        expression: selector === '@focused' ? FOCUSED_ELEMENT : `document.querySelector(${JSON.stringify(selector)})` }))?.result?.objectId as string | undefined;
+      if (!objectId) return undefined;
+      const node = (await session.call('DOM.describeNode', { objectId }))?.node;
+      return { objectId, id: node?.backendNodeId as number | undefined, attributes: attributeMap(node?.attributes) };
+    };
+    if (args.selector === '@tab' && !(await focusMovedOn(element, args.previous, args.advanceWaitMs ?? ADVANCE_WAIT_MS))) {
       await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab' });
       await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab' });
     }
@@ -95,10 +155,32 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string }>
     // Verify the field before resolving the secret, so a refused target never
     // even reads (or audits) the vault value; the write checks again.
     await inPage(selector, null);
-    const text = (await args.resolveText?.()) ?? args.text;
+    const field = args.describe || args.mask ? await element(selector) : undefined;
+    const text = (await args.resolveText?.({ attributes: field?.attributes ?? {} })) ?? args.text;
     if (text === undefined) throw new Error('credential fill has no value resolver');
-    return await inPage(selector, text);
+    const { origin } = await inPage(selector, text);
+    let masked: boolean | undefined;
+    if (args.mask) {
+      masked = !!field && await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: MASK_FIELD })
+        .then(() => true, () => false);
+    }
+    return { origin, ...(field?.id !== undefined ? { field: field.id } : {}), ...(masked !== undefined ? { masked } : {}) };
   } finally {
     (await session.close());
+  }
+}
+
+/**
+ * Whether focus has left `previous` (the field written last) by the page's own
+ * doing, waiting up to `waitMs` for it: checkouts move focus once a field is
+ * complete, synchronously or after their next render.
+ */
+async function focusMovedOn(element: (selector: string) => Promise<{ id?: number } | undefined>, previous: number | undefined, waitMs: number): Promise<boolean> {
+  if (previous === undefined) return false;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    if ((await element('@focused'))?.id !== previous) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }

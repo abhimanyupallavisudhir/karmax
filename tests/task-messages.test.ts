@@ -56,6 +56,31 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     await expect.poll(() => inbox('a', task.id), { timeout: 10_000 }).toEqual([{ kind: 'review-requested', actionable: true }]);
   });
 
+  // so-arena#6: the message box's recipient chip and the text's own mention
+  // must not disagree. A person's words that start with an agent's mention are
+  // for the agents they mention — the console reads them by the same rules
+  // (web/recipients.js) — whatever else `to` says; otherwise `to` decides.
+  it("a person's message that starts with an agent's mention goes to the agents it mentions", async () => {
+    const p = await project('messages-leading-mention');
+    const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Do.\n@write a.txt :: x' });
+    const handle = h.client.workflow.getHandle(task.id);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
+    await h.api.postTaskMessage(human, task.id, { text: 'Look.', to: ['agent:agent-1'], agents: { 'agent-1': { provider: 'mock' } } });
+    // The server names the task's agents as its saved view lists them.
+    await expect.poll(async () => (await h.store.getTask(task.id))?.lastView?.participants?.some((x: any) => x.key === 'agent-1'), { timeout: 20_000 }).toBe(true);
+
+    const to = async (text: string, sent: string[]) => (await h.api.postTaskMessage(human, task.id, { text, to: sent })).message?.to;
+    expect(await to('@Agent 1 take over the rewrite', ['agent:do'])).toEqual(['agent:agent-1']);
+    expect(await to('@agent 0 and @Agent 1, compare notes', ['agent:agent-1'])).toEqual(['agent:do', 'agent:agent-1']);
+    expect(await to('@Agent 1 look, Bea too', ['agent:do', 'user:b'])).toEqual(['agent:agent-1', 'user:b']);
+    // Not at the start: whom `to` names (the chip), mentions in the text as sent.
+    expect(await to('Ask @Agent 1 about it', ['agent:do', 'agent:agent-1'])).toEqual(['agent:do', 'agent:agent-1']);
+    expect(await to('Plain words', ['agent:agent-1'])).toEqual(['agent:agent-1']);
+    // An agent this task does not have is no mention ("@Agent 7" is not the main agent).
+    expect(await to('@Agent 7 hello', ['agent:agent-1'])).toEqual(['agent:agent-1']);
+    await h.client.workflow.getHandle(task.id).signal('cancel').catch(() => undefined);
+  });
+
   it('mentions people without waking the agent, and answering a mention discharges it', async () => {
     const p = await project('messages-mention');
     const task = await h.api.createTask(human, { projectId: p.id, workflow: 'software-dev', prompt: 'Do.\n@write a.txt :: x' });
@@ -83,8 +108,15 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
     const agent = (await h.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', participant: 'do', principal: 'user:a',
       projectId: p.id, ceiling: ['*'], grantorCaps: ['*'] })).token;
-    await h.api.notify(agent, { to: ['user:b'], message: 'Deploy window starts at 3.' });
+    // The agent is told who it reached and through what, not just the selectors it named (#1456).
+    const told = await h.api.notify(agent, { to: ['user:b'], message: 'Deploy window starts at 3.', urgency: 'critical' });
+    expect(told).toMatchObject({ notified: ['user:b'], reached: [expect.stringMatching(/: nothing can alert them \(no device of theirs has push on; email off\)/)],
+      note: expect.stringMatching(/No device can alert them now/) });
     await expect.poll(() => inbox('b', task.id), { timeout: 10_000 }).toContainEqual({ kind: 'mentioned', actionable: true });
+    await h.store.savePushSubscription('b', { endpoint: 'https://fcm.googleapis.com/fcm/send/bea', keys: { p256dh: 'k', auth: 'a' } });
+    const pushed = await h.api.notify(agent, { to: ['user:b'], message: 'Starting now.', urgency: 'critical' });
+    expect(pushed.reached).toEqual([expect.stringMatching(/: push to 1 device$/)]);
+    expect(pushed.note).toBeUndefined();
     await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.text === 'Deploy window starts at 3.'), { timeout: 10_000 })
       .toMatchObject({ role: 'agent', author: 'do', to: ['user:b'] });
   });
@@ -111,7 +143,7 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     const reply = (await view(handle)).messages.find((m: any) => m.author === 'agent-1');
     // Its own past (the source agent's conversation) first, then this task's
     // conversation as it happened, the other speakers labelled.
-    expect(reply.text).toMatch(/heard: user: The codeword is heron\..* \| agent: .*\| user: .*Do\..*\| user: Agent: What was the codeword\?/);
+    expect(reply.text).toMatch(/heard: user: The codeword is heron\..* \| agent: .*\| user: .*Do\..*\| user: Agent 0: What was the codeword\?/);
     expect(reply.text).toContain(`instructed: forked from task #${sourceNum}'s Agent`);
     await expect.poll(async () => (await h.store.eventsOfType(task.id, ['session.forked'])).map((e: any) => e.payload.from), { timeout: 10_000 })
       .toContainEqual({ taskId: source.id });

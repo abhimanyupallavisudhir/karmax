@@ -90,3 +90,14 @@ export function previewCookieHeader(leaseId: string, token: string, expiresAt: n
   const scope = ownHost ? '/' : `/preview/${encodeURIComponent(leaseId)}/`;
   return `${previewCookieName(leaseId)}=${encodeURIComponent(token)}; Path=${scope}; Max-Age=${maxAge}; HttpOnly${secure}; SameSite=Lax`;
 }
+
+/** The host preview links' pages are served on: share.<current preview base>,
+ * one name under the previews' wildcard (DNS and certificate), so a shared
+ * app and the page framing it stay off the console's domain. */
+export function previewShareOrigin(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const configured = configuredPreviewOrigin(env);
+  if (!configured) return undefined;
+  const url = new URL(configured);
+  url.hostname = `share.${url.hostname}`;
+  return url.origin;
+}

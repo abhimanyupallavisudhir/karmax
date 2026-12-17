@@ -58,15 +58,15 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
 .panel[open] summary::after { transform: rotate(-90deg); }
 .count { color: var(--ink-3); font-weight: 400; }
 .row { display: grid; grid-template-columns: 1fr auto auto auto auto; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
-.row:first-of-type { grid-template-columns: 1fr auto; }
+.row.other-row { grid-template-columns: 1fr auto; }
 .row:last-child { border-bottom: 0; }
 .toggle { width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; padding: 0; font-size: 12px; color: var(--ink-3); }
 .toggle[aria-pressed="true"] { background: var(--gold-weak); border-color: var(--gold); color: var(--ink); }
 .empty { color: var(--ink-3); padding: 6px 0; }
 
-.log { list-style: none; margin: 6px 0 0; padding: 0; max-height: 180px; overflow: auto; }
-.log li { display: grid; grid-template-columns: 38px 40px 1fr; gap: 6px; padding: 3px 0; color: var(--ink-2); font-size: 12px; }
-.log time { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.log { list-style: none; margin: 6px 0 0; padding: 0; max-height: 180px; overflow: auto; display: grid; grid-template-columns: max-content max-content 1fr; column-gap: 6px; }
+.log li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; padding: 3px 0; color: var(--ink-2); font-size: 12px; }
+.log time { color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .log .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Giving this site's sign-in to a task: a ticket that hands one key over.
@@ -84,6 +84,10 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
   background: var(--ink); color: var(--paper); border-radius: 8px; font-size: 12px; line-height: 1.35; white-space: normal; text-align: left; }
 .risk { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--stop); font-size: 12px; }
 .risk::before { content: "!"; display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 3px; background: var(--stop); color: var(--stop-ink); font-weight: 700; font-size: 10px; }
+.give-refused { display: grid; gap: 8px; justify-items: start; }
+.give-refused[hidden], #give-fields[hidden] { display: none; }
+.give-refused p { margin: 0; color: var(--stop); font-size: 12px; }
+#give-fields { display: grid; gap: 8px; }
 .give-actions { display: flex; align-items: center; gap: 12px; }
 .give-go { padding: 7px 14px; border-radius: 8px; border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }
 .give-go:disabled { opacity: .5; cursor: default; }

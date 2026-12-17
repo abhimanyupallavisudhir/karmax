@@ -28,7 +28,7 @@ it('shows what Reviews attached under the project’s files, and opens each in t
   await step('the project tabs say Settings; its page says Project settings', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
     await page.locator('.files-row[data-name="site-wiki"]').waitFor();
-    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Wiki', 'Settings']);
+    expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Memory', 'Settings']);
     await page.locator('.tab', { hasText: 'Settings' }).click();
     await page.locator('.settings-header', { hasText: 'Project settings' }).waitFor();
     await page.locator('.tab', { hasText: 'Files' }).click();
@@ -165,7 +165,7 @@ it('gives the organization one Files page: a folder per project, and every proje
     await page.locator('.files-link', { hasText: 'site-builder' }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder`);
     await page.locator('.files-row[data-name="site-wiki"]').waitFor();
-    expect(await rows()).toEqual(['site', 'Wiki']);
+    expect(await rows()).toEqual(['site', 'Memory']);
     expect(await page.locator('.files-crumb').allInnerTexts()).toEqual([root.split('/')[1], 'site-builder']);
     await page.locator('.files-link', { hasText: /^site$/ }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder/site`);

@@ -30,7 +30,7 @@ export interface NarrowedAuthority {
  *
  * A task's stored grant and the human delegation it carries are re-made
  * together (KarmaxApi.setTaskAuthorization), so they only disagree when
- * something went wrong (task #1307: an authorized agent's approval was read with the
+ * something went wrong (task #1307: an Authorizer's approval was read with the
  * delegation the workflow was started with). Such a turn used to fail with
  * the raw "delegation is scoped to …" before its agent ran. Now it runs where
  * both hold, and:

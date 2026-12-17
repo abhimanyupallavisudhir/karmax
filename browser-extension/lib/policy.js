@@ -49,14 +49,18 @@ export function sensitive(sites, host, siteOf = approxSite) {
 
 /**
  * Whether agents may use this URL now:
- * - `allowed`, `blocked` (never, the person blocked it, or a sensitive site
- *   not allowed yet) or `ask` (the person has not decided; the agent may ask);
+ * - `allowed`; `blocked` (tavya itself, not a web page, or the person blocked
+ *   it: `rule` names their rule); or `ask` (the person has not decided: the
+ *   agent's call raises a card for them). A sensitive site (email, banking,
+ *   sign-in…, `category`) is `ask` until the person allows that very site,
+ *   whatever they chose for other sites.
  * - `rule`: the person's own rule that decided it (its site key), if any.
  *
  * `policy`: {sites: {<site>: {access: 'allowed'|'blocked', …}}, otherSites: 'ask'|'allow'}.
  * `consoleHosts`: tavya's own hosts, never usable (an agent in the console would act as the person).
- * A rule covers its site and subdomains; the longest covering rule wins, and a
- * sensitive entry longer than it (mail.google.com under an allowed google.com) blocks.
+ * A rule covers its site and subdomains; the longest covering rule wins. An
+ * allow does not reach a sensitive entry longer than it (mail.google.com under
+ * an allowed google.com asks); a block does.
  */
 export function siteAccess(sites, policy, url, { consoleHosts = [], siteOf } = {}) {
   if (url === 'about:blank') return { access: 'allowed', site: '' };
@@ -74,10 +78,10 @@ export function siteAccess(sites, policy, url, { consoleHosts = [], siteOf } = {
     if (matches && (!rule || key.length > rule.key.length)) rule = { key, value };
   }
   const risky = sensitive(sites, host, siteOf);
-  if (risky && (!rule || rule.key.length < risky.entry.length))
-    return { access: 'blocked', site: risky.entry, category: risky.category, label: risky.label, why: `${risky.label} sites stay blocked until you allow each one` };
-  if (rule) return { access: rule.value.access === 'allowed' ? 'allowed' : 'blocked', site: rule.key, rule: rule.key,
-    ...(risky ? { category: risky.category, label: risky.label } : {}) };
+  const kind = risky ? { category: risky.category, label: risky.label } : {};
+  if (rule && (rule.value.access !== 'allowed' || !risky || rule.key.length >= risky.entry.length))
+    return { access: rule.value.access === 'allowed' ? 'allowed' : 'blocked', site: rule.key, rule: rule.key, ...kind };
+  if (risky) return { access: 'ask', site: risky.entry, ...kind };
   return { access: policy?.otherSites === 'allow' ? 'allowed' : 'ask', site };
 }
 
@@ -85,4 +89,19 @@ export function siteAccess(sites, policy, url, { consoleHosts = [], siteOf } = {
 export function siteRule(policy, key) {
   const rule = policy?.sites?.[key];
   return { access: rule?.access ?? 'ask', approvals: rule?.approvals === 'avatar' ? 'avatar' : 'me', downloads: rule?.downloads === true, uploads: rule?.uploads === true };
+}
+
+/**
+ * Is a sign-in to this host never given to an agent (sites.json
+ * `movedSessions.refused`: Google)? Its one-line reason, else undefined. The
+ * extension checks before it copies anything and the server refuses it
+ * anyway (older extensions), with the same words.
+ */
+export function refusedSignIn(sites, host) {
+  const refused = sites?.movedSessions?.refused;
+  const name = String(host ?? '').toLowerCase().replace(/\.$/, '');
+  if (!refused || !name) return undefined;
+  const hit = (refused.domains ?? []).some((domain) => covers(domain, name))
+    || (refused.patterns ?? []).some((pattern) => new RegExp(pattern).test(name));
+  return hit ? String(refused.reason) : undefined;
 }

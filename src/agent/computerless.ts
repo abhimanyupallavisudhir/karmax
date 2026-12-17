@@ -8,7 +8,8 @@ import { claudeToolActivity } from './activity.js';
 import { chatUserContent } from './images.js';
 import { apiThrottle, providerErrorFromMessage } from './limits.js';
 import { apiKeyEnv, credentialProvider, modelProviderFromModel } from './provider-registry.js';
-import { COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, type ToolSchema } from './tools.js';
+import { BRAND } from '../domain/brand.js';
+import { COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, isFormerToolName, type ToolSchema } from './tools.js';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, RUNAWAY_BACKSTOP, TurnInput } from './types.js';
 
 /**
@@ -60,8 +61,13 @@ export function chatCompletionsEndpoint(model: string | undefined): { vendor: st
   return { vendor, baseUrl: baseUrl.replace(/\/$/, ''), model: model!.slice(vendor.length + 1) };
 }
 
-const NEEDS_API = 'A task without a computer runs its agent on tavya itself, which takes an API key or tavya\'s included model. '
-  + 'Pick one of those as its Model in Parameters, or give the task a computer.';
+/** What a task without a computer runs on: an API key, or the included model
+ * by its name (`included`: includedModelName) where this installation offers one. */
+const needsApi = (included?: string) => included
+  ? `A task without a computer runs its agent on ${BRAND} itself, which takes an API key or ${included}. `
+    + 'Pick one of those as its Model in Parameters, or give the task a computer.'
+  : `A task without a computer runs its agent on ${BRAND} itself, which takes an API key. `
+    + 'Pick a model you have a key for in Parameters, or give the task a computer.';
 
 const loginName = (provider: string) => provider === 'claude' ? 'A Claude Code login' : provider === 'codex' ? 'A Codex login' : 'A login';
 
@@ -82,12 +88,14 @@ export function runsLoginCli(profile: Pick<AgentProfile, 'provider'>, auth: { ap
  * model's) — it runs host-side. `login`: a Claude Code or Codex login serves
  * it — its CLI runs in a small sandbox of its own (src/agent/login-sandbox.ts),
  * if `compute` says there is somewhere to run one (`true`), else why not.
+ * `included`: the included model's name, where this installation offers it.
  * Shared by the turn, which refuses before it starts, and by readiness,
  * which says so on the task form.
  */
 export function computerlessModelNeed(profile: Pick<AgentProfile, 'provider' | 'model' | 'modelProvider'>,
-  rail: { apiKey: boolean; login?: boolean; compute?: true | string }): { message: string; fix: ComputerlessFix } | undefined {
+  rail: { apiKey: boolean; login?: boolean; compute?: true | string; included?: string }): { message: string; fix: ComputerlessFix } | undefined {
   if (profile.provider === 'mock') return undefined;
+  const NEEDS_API = needsApi(rail.included);
   if (profile.provider === 'opencode') {
     const vendor = credentialProvider(profile);
     if (vendor !== 'anthropic' && !chatCompletionsEndpoint(profile.model))
@@ -105,7 +113,7 @@ export function computerlessModelNeed(profile: Pick<AgentProfile, 'provider' | '
 
 /** {@link computerlessModelNeed}'s sentence alone. */
 export function computerlessModelGap(profile: Pick<AgentProfile, 'provider' | 'model' | 'modelProvider'>,
-  rail: { apiKey: boolean; login?: boolean; compute?: true | string }): string | undefined {
+  rail: { apiKey: boolean; login?: boolean; compute?: true | string; included?: string }): string | undefined {
   return computerlessModelNeed(profile, rail)?.message;
 }
 
@@ -138,7 +146,7 @@ export function computerlessApiKey(profile: Pick<AgentProfile, 'provider' | 'mod
  * the activity gave it (`harnessWorld`), else `adapter`'s host-side rail. */
 export async function runComputerlessTurn(adapter: AgentAdapter, input: TurnInput, ctx: PlatformToolContext): Promise<AdapterTurn> {
   if (input.harnessWorld) return adapter.runTurn(input, ctx);
-  if (!adapter.runComputerlessTurn) throw new ComputerlessModelUnsupported(`The ${adapter.provider} agent can't run without a computer. ${NEEDS_API}`);
+  if (!adapter.runComputerlessTurn) throw new ComputerlessModelUnsupported(`The ${adapter.provider} agent can't run without a computer. ${needsApi()}`);
   return adapter.runComputerlessTurn(input, ctx);
 }
 
@@ -146,7 +154,7 @@ export async function runComputerlessTurn(adapter: AgentAdapter, input: TurnInpu
  * only in a machine (`harnessWorld`), which this turn was not given. */
 export function loginNeedsComputer(provider: string): ComputerlessModelUnsupported {
   return new ComputerlessModelUnsupported(computerlessModelGap({ provider: provider as AgentProfile['provider'] }, { apiKey: false, login: true })
-    ?? NEEDS_API);
+    ?? needsApi());
 }
 
 /** Whether `world` is a task without a computer whose login's CLI runs in a machine of its own this turn. */
@@ -165,7 +173,7 @@ export const ASK_TOOL_NAMES = [
   'platform_request', 'describe_platform', 'get_task', 'search_tasks', 'find_task', 'get_conversation',
   'create_task', 'queue_task', 'signal_task', 'message_agent', 'set_task_priority',
   'add_follow_up_trigger', 'remove_follow_up_trigger', 'my_authorization', 'request_permission',
-  'read_wiki', 'search_wiki', 'read_project_files', 'list_events', 'pause', 'escalate_to_human',
+  'read_memory', 'search_memory', 'read_project_files', 'list_events', 'pause', 'escalate_to_human',
   'list_credentials', 'list_connections', 'search_connection_tools', 'execute_connection_tool',
 ];
 
@@ -205,7 +213,7 @@ export class AskToolset {
     if (name === 'more_tools') {
       const names: string[] = Array.isArray(args?.names) ? args.names.map(String) : [];
       if (!names.length) {
-        return COMPUTERLESS_TOOL_SCHEMAS.filter((tool) => !this.on.has(tool.name))
+        return COMPUTERLESS_TOOL_SCHEMAS.filter((tool) => !this.on.has(tool.name) && !isFormerToolName(tool.name))
           .map((tool) => `${tool.name}: ${firstSentence(tool.description)}`).join('\n');
       }
       const known = new Set(COMPUTERLESS_TOOL_SCHEMAS.map((tool) => tool.name));
@@ -251,7 +259,7 @@ function reasoningBody(vendor: string, effort: string | undefined): Record<strin
 export async function runChatCompletionsTurn(input: TurnInput, ctx: PlatformToolContext): Promise<AdapterTurn> {
   ctx.emitActivity ??= () => {};
   const endpoint = chatCompletionsEndpoint(input.profile.model);
-  if (!endpoint) throw new ComputerlessModelUnsupported(computerlessModelGap(input.profile, { apiKey: true }) ?? NEEDS_API);
+  if (!endpoint) throw new ComputerlessModelUnsupported(computerlessModelGap(input.profile, { apiKey: true }) ?? needsApi());
   // Only the key the activity resolved for this organization (computerlessApiKey).
   const apiKey = input.resolvedAuth?.apiKey;
   if (!apiKey) throw loginNeedsComputer('opencode');

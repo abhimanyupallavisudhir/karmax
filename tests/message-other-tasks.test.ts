@@ -105,3 +105,14 @@ it("an agent acting for a person speaks as its task, never as the person", async
     .toMatchObject({ author: 'user:owner' });
   expect(discharge).toHaveBeenCalledWith(child.id, 'owner');
 });
+
+// #1494: #1456 messaged "task 2" (the CEO, #2 of another project) and was told only "no task 2".
+it('a task number with no project to read it in says how to name one (tests/task-ref.test.ts: across projects)', async () => {
+  const store = await Store.create(':memory:');
+  onTestFinished(async () => store.close());
+  const api = new KarmaxApi({ store, client: { workflow: { getHandle: () => ({ signal: vi.fn() }) } } as any, taskQueue: 'test', tokens: new TokenAuthority(store) });
+  for (const id of ['2', '#2']) {
+    await expect(api.messageAgent('token', id, 'hi')).rejects.toThrow('Task #2: which project? Name it as <project>#2 (or <organization>/<project>#2), or by its id.');
+  }
+  await expect(api.messageAgent('token', 'task_gone', 'hi')).rejects.toThrow(/^There is no task task_gone\.$/);
+});

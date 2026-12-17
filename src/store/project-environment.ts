@@ -15,6 +15,7 @@ export const environmentBuildRevision = (build: EnvironmentBuildRecord): string 
 
 export interface ProjectEnvironmentStore {
   transaction<T>(operation: () => Promise<T>): Promise<T>;
+  lock?(...keys: string[]): Promise<void>;
   kvGet(key: string): (string | undefined) | Promise<string | undefined>;
   kvSet(key: string, value: string): (void) | Promise<void>;
   getProject?: Store['getProject'];
@@ -30,6 +31,17 @@ export class ProjectEnvironment {
       const parsed = JSON.parse(raw) as ProjectEnvironmentSpec;
       return Object.keys(parsed).length ? parsed : undefined;
     } catch { return undefined; }
+  }
+
+  /** Changes only the fields `patch` names, under the recipe's lock: `install`
+   * per repository (an empty list removes one), an empty value clears a field. */
+  async patchSpec(projectId: string, patch: ProjectEnvironmentSpec): Promise<ProjectEnvironmentSpec> {
+    return this.store.transaction(async () => {
+      (await this.store.lock?.(KV_SPEC + projectId));
+      const current = (await this.spec(projectId)) ?? {};
+      return this.setSpec(projectId, { ...current, ...patch,
+        ...(patch.install ? { install: { ...current.install, ...patch.install } } : {}) });
+    });
   }
 
   async setSpec(projectId: string, spec: ProjectEnvironmentSpec): Promise<ProjectEnvironmentSpec> {

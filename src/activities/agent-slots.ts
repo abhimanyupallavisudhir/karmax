@@ -104,10 +104,16 @@ export function cgroupFreeMb(root = '/sys/fs/cgroup', hostTotalBytes = os.totalm
   const dir = v2 ? root : path.join(root, 'memory');
   const limit = readCgroupInt(path.join(dir, v2 ? 'memory.max' : 'memory.limit_in_bytes'));
   const usage = readCgroupInt(path.join(dir, v2 ? 'memory.current' : 'memory.usage_in_bytes'));
-  if (limit === undefined || usage === undefined || limit >= hostTotalBytes) return undefined;
+  if (limit === undefined || usage === undefined) return undefined;
   // v1's hierarchical total includes child cgroups, like its usage does.
   const inactiveFile = readCgroupStat(path.join(dir, 'memory.stat'), v2 ? 'inactive_file' : 'total_inactive_file');
-  const workingSet = Math.max(0, usage - inactiveFile);
+  return cgroupHeadroomMb(limit, usage, inactiveFile, hostTotalBytes);
+}
+/** The pure part of {@link cgroupFreeMb}, from the cgroup's own numbers (also
+ * what a world's free memory is read from, src/world/agent-checkout.ts). */
+export function cgroupHeadroomMb(limit: number, usage: number, inactiveFile: number, hostTotalBytes?: number): number | undefined {
+  if (!Number.isFinite(limit) || !Number.isFinite(usage) || (hostTotalBytes !== undefined && limit >= hostTotalBytes)) return undefined;
+  const workingSet = Math.max(0, usage - (Number.isFinite(inactiveFile) ? inactiveFile : 0));
   return Math.max(0, limit - workingSet) / (1024 * 1024);
 }
 /** The tighter of host and cgroup free memory. Pure part, factored for testing. */

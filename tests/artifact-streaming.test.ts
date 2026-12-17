@@ -145,6 +145,41 @@ describe('review artifact streaming', () => {
     await expectRanges(f, `/api/artifacts/${saved.id}`, f.authorized);
   });
 
+  it('saves an MP4 whose index is at its end with the index first, and serves that copy', async () => {
+    // 43 of tavya.io's 209 saved MP4s had it at the end (2026-12-11): a player
+    // learnt the duration and could seek only after asking for the file's end.
+    const fixtureVideo = (name: string) => fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'video', name));
+    const late = fixtureVideo('portrait-4x5-index-at-end.mp4'), fast = fixtureVideo('portrait-4x5.mp4');
+    const f = await fixture();
+    await f.world.writeFileBuffer!('out/explainer.mp4', late);
+    await f.save();
+    const saved = (await savedReviewArtifact(f.store, f.task.id, 'out/explainer.mp4'))!;
+    expect(saved).toMatchObject({ bytes: fast.length, mediaType: 'video/mp4',
+      sha256: crypto.createHash('sha256').update(fast).digest('hex') });
+    // The id still names what the agent wrote, so saving again keeps the one copy.
+    const agents = crypto.createHash('sha256').update(late).digest('hex');
+    expect(saved.id).toBe(`review-${crypto.createHash('sha256').update(`${f.task.id}\0out/explainer.mp4\0${agents}`).digest('hex')}`);
+    expect((await f.local.get(saved.objectKey)).equals(fast)).toBe(true);
+    await f.save();
+    expect((await f.store.listPromotedArtifacts(f.task.id)).filter((a) => a.name === 'explainer.mp4')).toHaveLength(1);
+    // Served whole (hash-checked against the stored copy) and in ranges.
+    const whole = await f.authorized(`/api/artifacts/${saved.id}`);
+    expect(whole.status).toBe(200);
+    expect(Buffer.from(await whole.arrayBuffer()).equals(fast)).toBe(true);
+    const first = await f.authorized(`/api/artifacts/${saved.id}`, { headers: { range: 'bytes=0-' } });
+    expect(first.status).toBe(206);
+    expect(first.headers.get('content-range')).toBe(`bytes 0-${fast.length - 1}/${fast.length}`);
+    expect(Buffer.from(await first.arrayBuffer()).subarray(0, 64).toString('latin1')).toContain('moov');
+    // The agent's own file is untouched.
+    expect((await f.world.readFileBuffer('out/explainer.mp4')).equals(late)).toBe(true);
+    // An artifact promoted through the API is kept the same way.
+    const promote = await f.authorized(`/api/tasks/${f.task.id}/artifacts/promote`, { method: 'POST', body: JSON.stringify({ path: 'out/explainer.mp4' }) });
+    expect(promote.status).toBe(200);
+    const promoted = await promote.json() as { bytes: number; sha256: string; objectKey: string };
+    expect(promoted).toMatchObject({ bytes: fast.length, sha256: crypto.createHash('sha256').update(fast).digest('hex') });
+    expect((await f.local.get(promoted.objectKey)).equals(fast)).toBe(true);
+  });
+
   it('serves an unsaved artifact from the world in byte ranges', async () => {
     const f = await fixture();
     await expectRanges(f, `/api/tasks/${f.task.id}/artifact?path=out/explainer.mp4`, f.authorized);

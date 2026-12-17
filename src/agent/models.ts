@@ -271,6 +271,45 @@ let modelsDev: { at: number; catalog: Record<string, any>; fetcher: typeof fetch
 export const KIMI_CODE_MODELS: AvailableModel[] = (['kimi-for-coding', 'k3'] as const)
   .map((id) => ({ id: `kimi/${id}`, effort: [...KIMI_CODE_EFFORT[id]!] }));
 
+let modelsDevLoad: { fetcher: typeof fetch; promise: Promise<Record<string, any> | undefined> } | undefined;
+/** models.dev's catalog, read at most every six hours; one read at a time,
+ * whose result is kept even when a caller stopped waiting for it after
+ * `timeoutMs` (a page that names a model must not wait on models.dev). */
+async function modelsDevCatalog(options: { fetch?: typeof fetch; timeoutMs?: number; now?: number } = {}): Promise<Record<string, any> | undefined> {
+  const fetcher = options.fetch ?? fetch;
+  const now = options.now ?? Date.now();
+  if (modelsDev?.fetcher === fetcher && now - modelsDev.at < MODELS_DEV_TTL_MS) return modelsDev.catalog;
+  if (modelsDevLoad?.fetcher !== fetcher) {
+    const promise = withTimeout(fetcher(process.env.KARMAX_MODELS_DEV_URL ?? MODELS_DEV_URL), 10_000)
+      .then(async (response) => {
+        if (!response.ok) return undefined;
+        const catalog = await response.json() as Record<string, any>;
+        modelsDev = { at: now, catalog, fetcher };
+        return catalog;
+      })
+      .catch(() => undefined) // offline: the vendors' models are simply not listed
+      .finally(() => { if (modelsDevLoad?.promise === promise) modelsDevLoad = undefined; });
+    modelsDevLoad = { fetcher, promise };
+  }
+  return withTimeout(modelsDevLoad.promise, options.timeoutMs ?? 10_000).catch(() => undefined);
+}
+
+/** Tests: forget the models.dev catalog. */
+export function resetModelsDevCatalog(): void { modelsDev = undefined; modelsDevLoad = undefined; }
+
+/** One OpenCode model (`<vendor>/<model>`, e.g.
+ * `openrouter/deepseek/deepseek-v4.1-flash-1017`) as the catalog lists it, with
+ * its name: whether or not {@link openCodeKeyModels}' cut keeps it. */
+export async function openCodeKeyModel(model: string, options: { fetch?: typeof fetch; timeoutMs?: number } = {}): Promise<AvailableModel | undefined> {
+  const slash = model.indexOf('/');
+  if (slash <= 0) return undefined;
+  const vendor = model.slice(0, slash), id = model.slice(slash + 1);
+  const entry = (await modelsDevCatalog(options))?.[vendor]?.models?.[id];
+  if (!entry || typeof entry !== 'object') return undefined;
+  const effort = openCodeEffortLevels(entry, vendor);
+  return { id: model, ...(typeof entry.name === 'string' && entry.name ? { displayName: entry.name } : {}), ...(effort ? { effort } : {}) };
+}
+
 /**
  * The OpenCode models an organization's API keys can run, by vendor (task
  * #515: the picker offered `google/gemini-3.6-pro` to an organization with
@@ -287,16 +326,7 @@ export async function openCodeKeyModels(vendors: readonly string[], options: {
   if (!vendors.length) return [];
   const now = options.now ?? Date.now();
   const fetcher = options.fetch ?? fetch;
-  let catalog = modelsDev?.fetcher === fetcher && now - modelsDev.at < MODELS_DEV_TTL_MS ? modelsDev.catalog : undefined;
-  if (!catalog && vendors.some((vendor) => vendor !== 'kimi')) {
-    try {
-      const response = await withTimeout(fetcher(process.env.KARMAX_MODELS_DEV_URL ?? MODELS_DEV_URL), options.timeoutMs ?? 10_000);
-      if (response.ok) {
-        catalog = await response.json() as Record<string, any>;
-        modelsDev = { at: now, catalog, fetcher };
-      }
-    } catch { /* offline: the vendors' models are simply not listed */ }
-  }
+  const catalog = vendors.some((vendor) => vendor !== 'kimi') ? await modelsDevCatalog({ fetch: fetcher, now, ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) }) : undefined;
   const out: AvailableModel[] = [];
   for (const vendor of vendors) {
     if (vendor === 'kimi') { out.push(...KIMI_CODE_MODELS); continue; }

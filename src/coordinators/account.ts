@@ -4,7 +4,6 @@ import {
   defineQuery,
   setHandler,
   condition,
-  continueAsNew,
   getExternalWorkflowHandle,
   proxyActivities,
   sleep,
@@ -12,6 +11,7 @@ import {
   workflowInfo,
   patched,
 } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from '../workflows/continue-as-new.js';
 import {
   SIG_LEASE_ACCOUNT,
   SIG_CANCEL_ACCOUNT,
@@ -194,6 +194,8 @@ export const setAccountAvailabilityUpdate = defineUpdate<void, [{ accountId: str
 export const accountsQuery = defineQuery<AccountsView>(QRY_ACCOUNTS);
 export interface AccountLeaseAnswer {
   waiting: boolean; earliestResetAt?: number; detail?: string; continuingAsNew?: true; heldUntil?: number; planning?: true;
+  /** Held, and `heldUntil` is when a login out of quota now resets: the turn can start there then. */
+  untilReset?: true;
   reason?: AccountWaitReason;
   /** `login`: whose account the turn lacks (the harness, or an OpenCode
    * model's vendor), and whether one is only switched off — by the
@@ -535,9 +537,21 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     const compatible = accounts.filter((a) => req.allowed !== undefined
       ? req.allowed.includes(a.id) : a.provider === req.provider);
     const hold = holds.get(`${req.taskId}:${req.turnId}`);
-    // A credential has room and the scheduler is about to decide: the answer is a moment away.
-    if (scheduling && !hold && serveable(req) && !(req.allowed?.length === 0)) return { waiting: true, planning: true as const, reason: 'planning' };
-    if (hold?.status === 'held') return { waiting: true, reason: 'held', detail: 'Held for higher-priority work', ...(hold.until ? { heldUntil: hold.until } : {}) };
+    // No login to spend (an empty allow-list: a model the credit pays for, or
+    // a provider with no accounts): the loop grants it at its next pass, with
+    // nothing to decide. It is still queued only because the loop is busy
+    // serving others, so it waits for nothing. Read as "no credential" it
+    // showed "Needs an … account" and parked the task's computer before every
+    // such turn (pramana#231, 2026-12-09).
+    if (serveable(req) && !pickFor(req)) return { waiting: false };
+    // A credential has room: the scheduler is about to decide, or the loop to
+    // serve it in arrival order. The answer is a moment away.
+    if (!hold && serveable(req)) return { waiting: true, planning: true as const, reason: 'planning' };
+    // Held where a login has quota; if a login out of quota resets before that
+    // quota is released, it waits for that login (#1378).
+    if (hold?.status === 'held') return { waiting: true, reason: 'held',
+      detail: hold.untilReset ? 'Held until a login resets' : 'Held for higher-priority work',
+      ...(hold.until ? { heldUntil: hold.until } : {}), ...(hold.untilReset ? { untilReset: true as const } : {}) };
     // The scheduler reads every allowed login's windows as used up (its readings
     // and what was spent since), although none has been refused yet: that is a
     // wait for quota, not for a credential.
@@ -582,7 +596,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       continuingAsNew = true;
       // A credential change still owed to parked requests must survive the
       // rotation, or they would keep waiting on their stale allow-lists.
-      await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0, historyPolicyVersion: 2,
+      await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0, historyPolicyVersion: 2,
         ...(relistRequested && queue.length ? { relistRequested: true as const } : {}) } });
     }
   }
@@ -604,7 +618,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       await condition(() => queue.length > 0 || processed >= CONTINUE_AFTER);
       if (processed >= CONTINUE_AFTER && queue.length === 0 && !accounts.some((a) => a.status === 'exhausted')) {
         continuingAsNew = true;
-        await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, processed: 0 } });
+        await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, processed: 0 } });
       }
     } else {
       // Account reset instants are carried into the new run as ordinary state, so
@@ -618,7 +632,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
         // `granted` must survive rotation: dropping it would resurrect the leak it
         // exists to close (`inUse` would stay charged with no record of who owes it).
         continuingAsNew = true;
-        await continueAsNew<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0 } });
+        await continueAsNewWithTaskTimeout<typeof accountCoordinator>({ state: { accounts, queue, granted, processed: 0 } });
       }
     }
 
@@ -627,7 +641,16 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       refreshDue();
       // The quota scheduler decides which turns a credential with room goes to,
       // and keeps quota back for higher-priority work. A passthrough (no login to
-      // spend) needs no decision; a failed plan falls back to arrival order.
+      // spend) needs no decision: it is granted on its own, and the others are
+      // still planned. Before, one queued passthrough sent the whole queue down
+      // the arrival-order path, which gave every held turn the first login in its
+      // list whatever its quota (#1378: 275 held turns in a week, ten at once onto
+      // a login out of its 5-hour window). A failed plan falls back to arrival order.
+      const passthrough = scheduling ? queue.findIndex((q) => serveable(q) && !pickFor(q)) : -1;
+      if (passthrough >= 0 && patched('account-coordinator-passthrough-apart-v1')) {
+        await grant_(queue.splice(passthrough, 1)[0]!, undefined);
+        continue;
+      }
       if (scheduling && !queue.some((q) => serveable(q) && !pickFor(q)) && queue.some((q) => serveable(q))) {
         const plan = await planGrants();
         if (plan) {

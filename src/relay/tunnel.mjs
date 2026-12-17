@@ -27,6 +27,7 @@ import { Duplex, Transform } from 'node:stream';
 import { BlockList, isIP } from 'node:net';
 import net from 'node:net';
 import dnsPromises from 'node:dns/promises';
+import { randomUUID } from 'node:crypto';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -426,6 +427,25 @@ export function normalizeCaps(raw = {}) {
 
 // ── the relay: the person's computer ──
 
+/** A connected relay pings tavya this often (WebSocket pings are invisible to it, so it sends its own). */
+export const HEARTBEAT_MS = 10_000;
+/** Hearing nothing from tavya for this long means the connection is dead (a VPN switched, Wi-Fi changed,
+ * the laptop woke on another network): it is given up and made again, rather than waiting out TCP's minutes. */
+export const DEAD_AFTER_MS = 20_000;
+/** A connection tavya has not welcomed by then (a network that swallows the handshake) is given up and tried again. */
+export const CONNECT_TIMEOUT_MS = 15_000;
+/** After tavya restarts (1001) or asks to try again (1013), the first try comes within 4 s (the ceiling of the third try). */
+export const BUSY_RETRY = 2;
+
+/** How long before reconnect try `n` (0-based): full jitter between 0.5 s and min(30 s, 2^n s). */
+export function retryDelay(n, random = Math.random) {
+  const ceiling = Math.min(30_000, 1000 * 2 ** Math.min(n, 5));
+  return 500 + random() * (ceiling - 500);
+}
+
+/** What a relay says when tavya refuses its sign-in without saying why (an older tavya, or a sign-in it does not know). */
+const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
+
 /**
  * The relay. Holds one WebSocket to tavya (`url` …/ws/relay), opens the TCP
  * connections tavya passes on for tasks it serves, and forwards their bytes.
@@ -433,9 +453,17 @@ export function normalizeCaps(raw = {}) {
  * offline, replaced, refused, stopped), `open` and `close` of each connection
  * (task, host — never paths or contents).
  *
+ * Staying on: it pings tavya every HEARTBEAT_MS and gives a connection up after
+ * DEAD_AFTER_MS of silence (only with a tavya that answers: `heartbeat` in its
+ * welcome), then reconnects at once. Other drops reconnect after a fully
+ * jittered backoff (retryDelay), started higher when tavya restarts (1001) or
+ * asks to try again (1013), which never spends the renewal. A refused sign-in is renewed once —
+ * `headers({ renew: true })` — and tried again before the relay gives up; a
+ * `headers` that throws an error marked `refused` ends it (the sign-in is gone).
+ *
  * @param {{
  *   url: string,
- *   headers: () => Promise<Record<string, string>>,
+ *   headers: (opts?: { renew?: boolean }) => Promise<Record<string, string>>,
  *   label: string,
  *   version?: string,
  *   caps?: Partial<typeof DEFAULT_CAPS>,
@@ -445,15 +473,27 @@ export function normalizeCaps(raw = {}) {
  *   connect?: (address: string, port: number) => import('node:net').Socket,
  *   WebSocket?: typeof globalThis.WebSocket,
  *   now?: () => number,
+ *   instance?: string,
+ *   service?: boolean,
+ *   heartbeatMs?: number,
+ *   deadAfterMs?: number,
+ *   connectTimeoutMs?: number,
+ *   random?: () => number,
  * }} options
  */
 export function startRelay(options) {
-  const { url, headers, label, version = '', onEvent = () => {}, lookup = defaultLookup, now = Date.now } = options;
+  const { url, headers, label, version = '', onEvent = () => {}, lookup = defaultLookup, now = Date.now, service = false } = options;
+  // This process's own id: tavya keeps a task's browsing on the same computer across its reconnects.
+  const instance = options.instance ?? randomUUID();
   const WS = options.WebSocket ?? globalThis.WebSocket;
   const caps = normalizeCaps(options.caps);
   const allow = parseLanAllow(options.lan);
   const connect = options.connect ?? ((address, port) => net.connect({ host: address, port }));
   const throttle = new Throttle((caps.mbps * 1_000_000) / 8, now);
+  const random = options.random ?? Math.random;
+  const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
+  const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
+  const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
   const state = { status: 'connecting', detail: '', since: now(), owner: undefined, day: dayOf(now()), bytesToday: 0, active: new Map(), recent: [] };
   let ws;
   let mux;
@@ -461,12 +501,18 @@ export function startRelay(options) {
   let retry = 0;
   let timer;
   let nextConnection = 1;
+  /** A refused sign-in is renewed once (until tavya welcomes the relay again): `renewing` while that renewal is still to be made. */
+  let renewed = false;
+  let renewing = false;
+  /** Why tavya refused the sign-in being renewed: shown if the renewal is refused too. */
+  let refusal;
 
   const emit = (event) => { try { onEvent(event); } catch { /* the listener's own problem */ } };
-  const setStatus = (status, detail = '') => {
+  /** `reason`: why a refused relay stopped, when known (revoked, signed-out, account-closed). */
+  const setStatus = (status, detail = '', reason) => {
     if (state.status === status && state.detail === detail) return;
     Object.assign(state, { status, detail, since: now() });
-    emit({ type: 'status', status, detail });
+    emit({ type: 'status', status, detail, ...(reason ? { reason } : {}) });
   };
   const countBytes = (n) => {
     const today = dayOf(now());
@@ -536,17 +582,30 @@ export function startRelay(options) {
 
   async function connectOnce() {
     if (stopped) return;
-    setStatus('connecting');
+    setStatus('connecting', renewing ? 'renewing the sign-in' : '');
     let auth;
-    try { auth = await headers(); }
-    catch (error) { setStatus('offline', error?.message ?? String(error)); return schedule(); }
+    try { auth = await headers(renewing ? { renew: true } : {}); }
+    catch (error) {
+      if (stopped) return;
+      // The sign-in itself is gone (its renewal was refused): say why tavya refused it, if it said.
+      if (error?.refused) { renewing = false; return setStatus('refused', refusal?.reason ? refusal.message : error.message ?? String(error), refusal?.reason ?? error.reason); }
+      setStatus('offline', error?.message ?? String(error));
+      return schedule();
+    }
     if (stopped) return;
+    renewing = false;
     if (!auth) { setStatus('refused', 'Sign in to tavya first.'); return; }
     const socket = new WS(url, { headers: { ...auth, 'x-tavya-relay': String(PROTOCOL_VERSION) } });
     ws = socket;
     socket.binaryType = 'arraybuffer';
     let opened = false;
+    let welcomed = false;
+    let heartbeat = false;
+    let ended = false;
     let finalStatus;
+    /** When tavya was last heard from (any frame), and when this relay last asked. */
+    let heard = Date.now();
+    let pinged = Date.now();
     const channel = new Mux({
       odd: false,
       send: (frame) => { if (socket.readyState === 1) socket.send(frame); },
@@ -554,34 +613,79 @@ export function startRelay(options) {
       onControl: (message) => {
         if (message.type === 'welcome') {
           retry = 0;
+          welcomed = true;
+          renewed = false;
+          refusal = undefined;
+          heartbeat = message.heartbeat === true;
           state.owner = message.owner;
           setStatus('online', message.owner ? `for ${message.owner}` : '');
         } else if (message.type === 'replaced') {
           finalStatus = ['replaced', `${message.by ? `“${message.by}”` : 'Another computer'} now carries your agents’ browsing.`];
         } else if (message.type === 'refused') {
-          finalStatus = ['refused', String(message.message ?? 'tavya refused this relay.')];
+          finalStatus = ['refused', String(message.message ?? REFUSED_TEXT), typeof message.reason === 'string' ? message.reason : undefined];
         }
       },
     });
     mux = channel;
-    socket.onopen = () => { opened = true; channel.control({ type: 'hello', label, version, protocol: PROTOCOL_VERSION, caps, lan: allow.length }); };
-    socket.onmessage = (event) => { if (typeof event.data !== 'string') channel.receive(event.data); };
-    socket.onerror = () => { /* onclose follows */ };
-    socket.onclose = (event) => {
+    // Silence: before the welcome, a handshake that never completes; after it, a connection that died without a word.
+    const watch = setInterval(() => {
+      const quiet = Date.now() - heard;
+      if (!welcomed) { if (quiet > connectTimeoutMs) end(undefined, '', 'Can’t reach tavya; retrying.'); return; }
+      if (!heartbeat) return;
+      if (quiet > deadAfterMs) return end(undefined, '', `Lost the connection to tavya (no answer for ${Math.round(quiet / 1000)} s); reconnecting.`);
+      if (Date.now() - pinged >= heartbeatMs) { pinged = Date.now(); channel.control({ type: 'ping' }); }
+    }, Math.max(50, Math.min(heartbeatMs, 5000) / 2));
+    watch.unref?.();
+
+    /** The connection is over: `code` as it closed, or undefined when this relay gave it up (`lost` says why). */
+    function end(code, reason, lost) {
+      if (ended) return;
+      ended = true;
+      clearInterval(watch);
+      if (code === undefined) {
+        // Given up: nothing more from it counts, and it is dropped without waiting for a close that may never come.
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        try { if (typeof socket.terminate === 'function') socket.terminate(); else socket.close(); } catch { /* gone */ }
+      }
       channel.destroy('relay-offline', 'the relay disconnected');
       if (ws === socket) ws = undefined;
       if (stopped) return setStatus('stopped');
+      if (finalStatus?.[0] === 'replaced') return setStatus(...finalStatus);
+      // The sign-in was refused (4401; or told so, then cut off): renewed and tried once more before giving up.
+      if (code === 4401 || (finalStatus?.[0] === 'refused' && code !== 4403)) {
+        const [, message = REFUSED_TEXT, why] = finalStatus ?? [];
+        if (renewed) return setStatus('refused', refusal?.reason ? refusal.message : message, refusal?.reason ?? why);
+        renewed = true;
+        renewing = true;
+        refusal = { message, reason: why };
+        setStatus('offline', 'tavya refused the sign-in; renewing it and reconnecting.');
+        clearTimeout(timer);
+        timer = setTimeout(() => { void connectOnce(); }, 0);
+        timer.unref?.();
+        return;
+      }
       if (finalStatus) return setStatus(...finalStatus);
-      if (event.code === 4401) return setStatus('refused', 'Your sign-in expired. Sign in to tavya again.');
-      if (event.code === 4403) return setStatus('refused', event.reason || 'tavya refused this relay.');
-      setStatus('offline', opened ? 'Lost the connection to tavya; reconnecting.' : 'Can’t reach tavya; retrying.');
-      schedule();
-    };
+      if (code === 4403) return setStatus('refused', reason || 'tavya refused this relay.');
+      // tavya restarting (1001) or asking to try again (1013: it could not check the sign-in just now): every relay
+      // hears it at once, so they come back spread over a few seconds rather than together; the renewal is not spent.
+      const busy = code === 1001 || code === 1013;
+      setStatus('offline', lost ?? (code === 1001 ? 'tavya is restarting; reconnecting.' : code === 1013 ? 'tavya asked to try again shortly; reconnecting.'
+        : opened ? 'Lost the connection to tavya; reconnecting.' : 'Can’t reach tavya; retrying.'));
+      schedule(busy ? BUSY_RETRY : 0);
+    }
+
+    socket.onopen = () => { opened = true; heard = Date.now(); channel.control({ type: 'hello', label, version, protocol: PROTOCOL_VERSION, caps, lan: allow.length, instance, service }); };
+    socket.onmessage = (event) => { heard = Date.now(); if (typeof event.data !== 'string') channel.receive(event.data); };
+    socket.onerror = () => { /* onclose follows */ };
+    socket.onclose = (event) => end(event.code, event.reason);
   }
 
-  function schedule() {
+  /** The next try, with full jitter: anywhere from 0.5 s up to a ceiling that doubles per failed try (1 s … 30 s),
+   * so relays dropped together (a deploy) do not reconnect together. `atLeast` starts the ceiling higher. */
+  function schedule(atLeast = 0) {
     if (stopped) return;
-    const wait = Math.min(30_000, 1000 * 2 ** Math.min(retry++, 5)) * (0.75 + Math.random() / 2);
+    retry = Math.max(retry, atLeast);
+    const wait = retryDelay(retry++, random);
     timer = setTimeout(() => { void connectOnce(); }, wait);
     timer.unref?.();
   }
@@ -598,7 +702,7 @@ export function startRelay(options) {
       setStatus('stopped');
     },
     /** Reconnect now (after a sign-in, or when the network is back). */
-    reconnect() { if (stopped) return; clearTimeout(timer); retry = 0; try { ws?.close(1000, 'reconnect'); } catch { /* closing */ } if (!ws) void connectOnce(); },
+    reconnect() { if (stopped) return; clearTimeout(timer); retry = 0; renewed = false; try { ws?.close(1000, 'reconnect'); } catch { /* closing */ } if (!ws) void connectOnce(); },
     status() {
       return { status: state.status, detail: state.detail, since: state.since, owner: state.owner, caps, lan: allow.map((r) => r.entry),
         active: state.active.size, tasks: tasksOf(), bytesToday: state.bytesToday, recent: state.recent.slice(0, 50) };

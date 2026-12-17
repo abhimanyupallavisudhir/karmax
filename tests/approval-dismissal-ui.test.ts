@@ -7,7 +7,7 @@ const context = vm.createContext({
   S: { user: { id: 'approver' }, projects: [] }, esc: String,
   credentialRequestTaskLink: () => 'Task', authorizationSummary: () => 'Developer',
   credentialRequestBindings: new Map(), globalRoute: () => '/settings', siteNameMarkup: () => 'tavya', policyTip: () => '',
-  connectionAccountNames: () => [],
+  connectionAccountNames: () => [], approvalPillSlot: () => '',
 });
 const slice = (from: string, to: string) => {
   const start = app.indexOf(from);

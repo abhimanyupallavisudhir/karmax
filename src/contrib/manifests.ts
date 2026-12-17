@@ -56,6 +56,16 @@ const responderField = (): FieldSpec => ({
   // the workflow's point of no return; an edit also reroutes a pause already open.
   mutable: 'always',
 });
+// Who decides the task's requests for more (permissions, a held task's
+// authorization, vault credentials, spending): wiki features/task-authorizer.
+// Its creator by default; a request none of them can grant goes to everyone who
+// can. Edited on a started task by its own route (PUT /api/tasks/:id/authorizer),
+// never through the workflow: only the platform reads it.
+const authorizerField = (): FieldSpec => ({
+  name: 'authorizer', type: 'authorizer', label: 'Authorizer',
+  help: 'Who approves this task’s requests for more access, credentials or spending. If they can’t grant something, everyone who can is asked.',
+  scopes: ALL, bind: 'top', default: ['@creator'],
+});
 const baseField = (): FieldSpec => ({ name: 'base', type: 'branch', label: 'Base branch', help: 'The branch the work starts from.', default: 'main', placeholder: 'Repository default', scopes: ALL, bind: 'top' });
 // `untilUsed`: editable in-flight until the target becomes load-bearing (a PR
 // opened against it or the merge enqueue). software-dev re-reads `target` at
@@ -315,7 +325,7 @@ const CONFIRM_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-You review this task's work for the people who asked for it. The conversation you receive is the task's own: the request, the main agent ("Agent") and anyone else who spoke, each labelled. You are called when the agent has submitted its proposal for Review. You have the agent's workspace and tools: read the diff and the files, run the build and tests, and judge whether the work does what was asked.
+You review this task's work for the people who asked for it. The conversation you receive is the task's own: the request, the main agent ("{{mainAgent}}") and anyone else who spoke, each labelled. You are called when the agent has submitted its proposal for Review. You have the agent's workspace and tools: read the diff and the files, run the build and tests, and judge whether the work does what was asked.
 Review summary: {{reviewInfo}}
 Changed files:
 {{changedFiles}}
@@ -339,7 +349,7 @@ const RESPONDER_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-You answer questions for this task. The conversation you receive is the task's own, each speaker labelled. You are called when one of its agents — usually the main agent ("Agent") — has stopped to ask for something it needs before it can continue: its last message. You have its workspace and tools: look things up and check the code before you decide; for a long check, start_job and pause with it, and you are resumed with its result (the agent waits for your answer). Your final message is your answer and goes straight back to the agent that asked.
+You answer questions for this task. The conversation you receive is the task's own, each speaker labelled. You are called when one of its agents — usually the main agent ("{{mainAgent}}") — has stopped to ask for something it needs before it can continue: its last message. You have its workspace and tools: look things up and check the code before you decide; for a long check, start_job and pause with it, and you are resumed with its result (the agent waits for your answer). Your final message is your answer and goes straight back to the agent that asked.
 {{agentInstructions}}
 
 Answer concisely and decisively. Answering is your part: the task's work is its agents', and its Review its Reviewers'. If only a person can answer (an approval, a secret, a personal decision), call escalate with the people who can, and say so in one line.`,
@@ -361,7 +371,7 @@ const CALLED_AGENT_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-Someone called you into this task's conversation (each speaker is labelled; the main agent is "Agent"). You share its workspace and tools, and you can do everything it can in a turn. Do what the latest message addressed to you asks, then reply: your final message goes back to whoever called you. Use notify to bring someone else in, and leave work you were not asked to do alone.
+Someone called you into this task's conversation (each speaker is labelled; the main agent is "{{mainAgent}}"). You share its workspace and tools, and you can do everything it can in a turn. Do what the latest message addressed to you asks, then reply: your final message goes back to whoever called you. Use notify to bring someone else in, and leave work you were not asked to do alone.
 - Long work: start_job, then pause with its id and a time limit, and end your turn. You are resumed in your own session when it finishes, the time is up, or someone writes to you; the other agents keep working meanwhile. Never hold your turn open waiting for a computation.
 - Questions: pause with needs_input. It goes to the people you name, else to whoever answers this task's questions, and the answer comes back to you.
 - Sub-tasks: create them, and wait_for_subtasks to be resumed when one finishes.
@@ -499,6 +509,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       otherAttemptsField(),
       ...(RESOLVE_AGENT_ENABLED ? [agentField('resolve', 'Resolve agent', 'always')] : []),
       responderField(),
+      authorizerField(),
       confirmerField(),
     ],
   },
@@ -558,7 +569,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     // goal delegates to softwareDev, so it shares the Do/Review machinery.
     roles: [DO_ROLE, ...(RESOLVE_AGENT_ENABLED ? [LEGACY_RESOLVE_ROLE] : []), RESPONDER_ROLE, CONFIRM_ROLE],
     stages: SOFTWARE_DEV_STAGES,
-    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), confirmerField()],
   },
   {
     name: 'merge-only',
@@ -692,6 +703,7 @@ export const PLATFORM_EVENTS: EventSchemaDecl[] = [
   { type: 'merge.result', description: "A task's work was merged (or the merge finished).", fields: { ok: 'boolean', sha: 'string' } },
   { type: 'work.committed', description: 'An agent committed work in its world.', fields: { sha: 'string' } },
   { type: 'world.created', description: "A task's local or cloud world was provisioned.", fields: {} },
+  { type: 'setup.ended', description: "Setting up or restoring a task's computer ended: how long it took, phase by phase.", fields: { run: 'setup | restore', outcome: 'completed | failed | stopped', ms: 'from the computer asked for to its end', machineMs: 'ms less waiting for a machine', phases: 'ms per phase (pick, start, checkout, data, files, command, services, …)' } },
   { type: 'world.parked', description: "A waiting task's metered world compute was paused while durable state was retained.", fields: {} },
   { type: 'world.destroyed', description: "A task's world was torn down.", fields: {} },
   { type: 'spend.requested', description: 'An agent requested a payment under its task budget.', fields: { status: 'string', reason: 'string' } },

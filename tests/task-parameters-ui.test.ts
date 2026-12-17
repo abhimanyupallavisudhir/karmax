@@ -32,10 +32,21 @@ const paramsSection = new Function(
   'agentAuthorityHtml',
   'mainAuthorityParams',
   'conceptTip',
+  'coordinatorSelectable',
+  'conceptText',
+  'wikiRefMatches',
+  'wikiRefChipLabel',
+  'projectRoute',
+  'globalRoute',
+  'organizationById',
+  'projectById',
+  'currentOrg',
+  'api',
+  'renderTaskPage',
   `${source}; return paramsSection;`,
 )(
   () => ({ params: { prompt: 'Ship the retained configuration' } }),
-  () => [{ name: 'prompt', label: 'Prompt', type: 'text', bind: 'prompt', scopes: ['task'] }],
+  () => state.schema ?? [{ name: 'prompt', label: 'Prompt', type: 'text', bind: 'prompt', scopes: ['task'] }],
   (_field: unknown, _view: unknown, record: { params: { prompt: string } }) => record.params.prompt,
   (_field: unknown, value: unknown) => String(value),
   () => '<input>',
@@ -55,6 +66,18 @@ const paramsSection = new Function(
   () => '',
   () => ({ html: '', summary: '' }),
   () => '',
+  () => false,
+  () => '',
+  (token: string) => [{ kind: 'label', raw: token }],
+  () => '',
+  () => '/project/settings',
+  () => '/organization/settings',
+  () => undefined,
+  () => undefined,
+  () => undefined,
+  // The run's effective values load when the section is drawn (loadParamEffective).
+  async () => ({ effective: { basis: 'start', fields: {} } }),
+  () => {},
 ) as (view: Record<string, unknown>) => string;
 
 describe('completed task parameters', () => {
@@ -115,5 +138,30 @@ describe('in-flight parameter dirty comparison', () => {
 
     expect(dirtyNames(saved, { ...saved, target: 'release' }, fields)).toEqual(['target']);
     expect(dirtyNames(saved, { ...saved }, fields)).toEqual([]);
+  });
+});
+
+// "Allow several branches" does nothing in a run started without repositories
+// (software-dev's multiPrEnabled needs one): its Parameters leave it out.
+describe('several branches without repositories', () => {
+  it('shows the switch only when the run started with repositories', () => {
+    const view = { taskId: 'task-1', workflow: 'software-dev', stage: 'do', editableParams: [] };
+    state.schema = [
+      { name: 'prompt', label: 'Prompt', type: 'text', bind: 'prompt', scopes: ['task'] },
+      { name: 'multiPr', label: 'Allow several branches per task', type: 'boolean', bind: 'project', scopes: ['task', 'project', 'global'] },
+    ];
+    // The section as drawn once the run's values say which repositories it started with.
+    function withRepos(repos?: string[]) {
+      state.paramEffective = { taskId: 'task-1', basis: 'start',
+        fields: { multiPr: { value: true, source: 'default' }, repos: repos ? { value: repos, source: 'project' } : { source: 'default' } } };
+      return paramsSection(view);
+    }
+    expect(withRepos(['git@github.com:acme/app.git'])).toContain('data-row="multiPr"');
+    expect(withRepos()).not.toContain('data-row="multiPr"');
+    // Before the run's values load, it is shown.
+    state.paramEffective = null;
+    expect(paramsSection(view)).toContain('data-row="multiPr"');
+    delete state.schema;
+    state.paramEffective = undefined;
   });
 });

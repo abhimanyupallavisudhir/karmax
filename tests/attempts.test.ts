@@ -308,4 +308,32 @@ describe('multiple task attempts', () => {
     expect(JSON.parse((await store.kvGet('confirm-transcript:intent-1'))!)).toHaveLength(6); // request/output/verdict × 2
     await world.destroy();
   });
+  // pramana #231 (2026-12-13): attempt 3, made from attempt 1 and run at Any,
+  // waited for Hetzner under attempt 1's $0.357/h, a price nobody chose (the
+  // re-quote of a disk resize before #1302). A new attempt keeps a max price
+  // someone is recorded as setting, with who; never one nobody is.
+  it('carries a max price someone set into a new attempt, never one nobody is recorded as setting', async () => {
+    const store = (await Store.create(':memory:'));
+    (await store.claimPersonalOrganization('test'));
+    const project = (await store.createProject('Acme'));
+    const tokens = new TokenAuthority();
+    const token = (await tokens.mintPrincipal('user:test', ['*'], project.id)).token;
+    const api = new KarmaxApi({ store, client: {} as any, taskQueue: 'test', tokens });
+    const create = (params: Record<string, unknown>) => store.createTask({ projectId: project.id, title: 'X',
+      workflow: 'script-exec', workflowVersion: '1.0.0', params: { prompt: 'test', ...params } });
+
+    const unattributed = await create({ computer: { provider: 'any', cpu: 8, memoryMb: 8192, diskGb: 250, maxPriceMicrosPerHour: 357_000 } });
+    const fresh = await api.addAttempt(token, unattributed.id);
+    expect(fresh.params.computer).toEqual({ provider: 'any', cpu: 8, memoryMb: 8192, diskGb: 250 });
+    expect(fresh.params._maxPriceBy).toBeUndefined();
+
+    const onlyPrice = await create({ computer: { maxPriceMicrosPerHour: 357_000 } });
+    expect((await api.addAttempt(token, onlyPrice.id)).params.computer).toBeUndefined();
+
+    const setter = { by: 'user:test', label: 'Ann', at: 1 };
+    const chosen = await create({ computer: { diskGb: 250, maxPriceMicrosPerHour: 547_000 }, _maxPriceBy: setter });
+    const kept = await api.addAttempt(token, chosen.id);
+    expect(kept.params.computer).toEqual({ diskGb: 250, maxPriceMicrosPerHour: 547_000 });
+    expect(kept.params._maxPriceBy).toEqual(setter);
+  });
 });

@@ -125,6 +125,55 @@ describe('post-push deployment to the public instance', () => {
     expect(Object.keys(deploy.concurrency).sort()).toEqual(['cancel-in-progress', 'group']);
   });
 
+  // The edge Workers ride with the release (wiki features/edge-worker-deploy):
+  // #1315's Worker change waited 4 h, #1319's fix 9 h, for a deploy by hand.
+  it('brings the edge Workers to the release on production, right after the app, with the token only on stdin', () => {
+    type Step = { id?: string; name?: string; if?: string; uses?: string; run?: string; shell?: string; env?: Record<string, string> };
+    const steps = deploy.steps as Step[];
+    const at = (id: string) => steps.findIndex((step) => step.id === id);
+    const edge = steps[at('edge')]!;
+    expect(at('deploy')).toBeLessThan(at('edge'));
+    expect(at('edge')).toBeLessThan(at('smoke'));
+    // Staging runs no Workers of its own; a failed app deploy skips it.
+    expect(edge.if).toBe("${{ env.DEPLOY_ENVIRONMENT == 'production' }}");
+    // A production-environment secret, never a repository one, reaching the host on stdin: never argv, never a file there.
+    expect(edge.env?.CLOUDFLARE_API_TOKEN).toBe('${{ secrets.CLOUDFLARE_WORKERS_DEPLOY_TOKEN }}');
+    expect(edge.run).toMatch(/printf '%s\\n' "\$CLOUDFLARE_API_TOKEN" \| ssh -o StrictHostKeyChecking=yes/);
+    expect(edge.run).toContain('read -r CLOUDFLARE_API_TOKEN');
+    expect(edge.run).toContain('./deploy/karmax deploy-edge');
+    expect(edge.run!.match(/\$CLOUDFLARE_API_TOKEN/g)).toHaveLength(2); // the check and the printf
+    // Its failure fails the run (pipefail: ssh's status, not tee's), and says so.
+    expect(edge.shell).toBe('bash');
+    expect(edge.run).toContain('|| status=$?');
+    expect(edge.run).toContain('::error title=Edge Workers::');
+    // A deployed commit from before deploy-edge is skipped, not failed (the step is master's, the commit may be older).
+    expect(edge.run).toContain('grep -q "^  deploy-edge)" ./deploy/karmax');
+    expect(operator).toContain('\n  deploy-edge) cmd_deploy_edge "$@" ;;');
+  });
+
+  it('still smoke-checks an app whose edge Worker failed, and records that the release is not a success', () => {
+    type Step = { id?: string; if?: string; uses?: string; run?: string; env?: Record<string, string> };
+    const steps = deploy.steps as Step[];
+    const afterEdge = steps.slice(steps.findIndex((step) => step.id === 'edge') + 1, steps.findIndex((step) => step.id === 'smoke') + 1);
+    for (const step of afterEdge) expect(step.if, step.uses ?? step.id).toBe("${{ !cancelled() && steps.deploy.outcome == 'success' }}");
+    const verdict = steps.find((step) => step.run?.includes('context="deploy/$DEPLOY_ENVIRONMENT"'))!;
+    expect(verdict.env?.EDGE).toBe('${{ steps.edge.outcome }}');
+    const decide = (deployed: string, smoked: string, edge: string) => execFileSync('bash', ['-c',
+      `${verdict.run!.split('gh api')[0]} echo "$state|$description"`], { env: { ...process.env, DEPLOYED: deployed, SMOKED: smoked, EDGE: edge, IMAGE: 'img@sha256:1' } })
+      .toString().trim();
+    expect(decide('success', 'success', 'success')).toBe('success|img@sha256:1');
+    expect(decide('success', 'success', 'skipped')).toBe('success|img@sha256:1'); // staging, or nothing to do
+    expect(decide('success', 'success', 'failure')).toBe('failure|Deployed and smoke-checked; an edge Worker failed');
+    expect(decide('success', 'failure', 'failure')).toBe('failure|Deployed; the smoke check failed');
+    expect(decide('failure', 'skipped', 'skipped')).toBe('failure|The deploy failed');
+  });
+
+  it('syncs the Workers without touching the installation\'s settings or restarting the app', () => {
+    const command = operator.split('cmd_deploy_edge() {')[1]?.split('\n}')[0] ?? '';
+    expect(command).toContain('dc run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID app npm run --silent deploy-edge < /dev/null');
+    expect(command).not.toMatch(/>\s*"?\$ENV_FILE|\bmv\b|\bsed\b|\bup -d\b|restart/);
+  });
+
   // Trust-on-first-use here would let anyone who can answer on port 22 collect
   // the deploy key, so the host key is pinned as a secret instead.
   it('pins the VPS host key rather than accepting an unknown one', () => {

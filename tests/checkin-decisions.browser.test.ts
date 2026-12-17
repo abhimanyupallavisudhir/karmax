@@ -26,6 +26,8 @@ it.each([true, false])('resolves approvals and resource decisions inside the rea
       // A decision refreshes the lists, and with them the sidebar's For me counts.
       if (url.searchParams.get('countBy') === 'project') return route.fulfill({ json: { total: 0, counts: {} } });
       if (url.pathname.endsWith('/resources')) return route.fulfill({ json: resources });
+      // A Review also reads the environment change riding with it (wiki features/project-environment): none here.
+      if (url.pathname.endsWith('/environment-changes')) return route.fulfill({ json: [] });
       if (url.pathname.endsWith('/selection')) {
         expect(route.request().method()).toBe('PUT');
         resources[0].excluded = route.request().postDataJSON().excluded;
@@ -64,6 +66,7 @@ it.each([true, false])('resolves approvals and resource decisions inside the rea
     const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: app });
     await page.evaluate(async () => {
       const w = globalThis as any;

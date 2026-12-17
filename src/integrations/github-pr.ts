@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import type { TaskPullRequest, TaskView } from '../domain/types.js';
 import { taskIdOfBranch, BRAND } from '../domain/brand.js';
 import { githubFetch } from './github-http.js';
+import { newPrBody, refreshedPrBody, tavyaOwnsPrBody, type PrDescription } from './pr-description.js';
 
 export interface GithubPullRequest {
   number: number;
@@ -24,6 +25,8 @@ export interface GithubPullRequest {
   state: 'open' | 'closed';
   merged: boolean;
   title?: string;
+  /** Its description as GitHub has it now (read on a refresh, never stored). */
+  body?: string;
   head?: string;
   headSha?: string;
   base?: string;
@@ -275,13 +278,13 @@ export function githubSlug(remote: string): string | undefined {
 
 /** GitHub's prefilled "Open a pull request" page for a branch of a fork. A
  * person can always open a pull request there, whatever tavya may do with the
- * upstream repository. The body is cut to keep the address a usable length. */
-export function upstreamPullRequestUrl(slug: string, input: { base: string; headRepository: string; head: string; title: string; body: string }): string {
+ * upstream repository. The description is cut to keep the address a usable
+ * length, still marked as tavya's so a later refresh may update it. */
+export function upstreamPullRequestUrl(slug: string, input: { base: string; headRepository: string; head: string; title: string; description: PrDescription }): string {
   const [owner, name] = repositorySlug(input.headRepository).split('/');
   const ref = (value: string) => encodeURIComponent(value).replace(/%2F/g, '/');
   const range = `${ref(input.base)}...${owner}:${name}:${ref(input.head)}`;
-  const body = input.body.length > 3000 ? `${input.body.slice(0, 3000)}…` : input.body;
-  const query = new URLSearchParams({ quick_pull: '1', title: input.title, body });
+  const query = new URLSearchParams({ quick_pull: '1', title: input.title, body: newPrBody(input.description, 3000) });
   return `https://github.com/${repositorySlug(slug)}/compare/${range}?${query}`;
 }
 
@@ -296,6 +299,7 @@ function normalize(raw: any): GithubPullRequest {
     state: raw.state === 'closed' ? 'closed' : 'open',
     merged: Boolean(raw.merged ?? raw.merged_at),
     ...(raw.title ? { title: String(raw.title) } : {}),
+    ...(typeof raw.body === 'string' ? { body: raw.body } : {}),
     ...(raw.head?.ref ? { head: String(raw.head.ref) } : {}),
     ...(raw.head?.sha ? { headSha: String(raw.head.sha) } : {}),
     ...(raw.base?.ref ? { base: String(raw.base.ref) } : {}),
@@ -322,6 +326,14 @@ export class GithubPrApi {
     return value?.allow_merge_commit !== false ? 'merge' : value?.allow_squash_merge !== false ? 'squash' : 'rebase';
   }
 
+  /** Whether GitHub says the repository is private. Anything else — public,
+   * internal, or no answer — is treated as readable by people the task's
+   * conversation is not for. */
+  async isPrivate(slug: string): Promise<boolean> {
+    try { return (await this.request<any>(`/repos/${repositorySlug(slug)}`))?.private === true; }
+    catch { return false; }
+  }
+
   async get(slug: string, number: number): Promise<GithubPullRequest> {
     return normalize(await this.request(`/repos/${repositorySlug(slug)}/pulls/${number}`));
   }
@@ -337,12 +349,13 @@ export class GithubPrApi {
 
   /**
    * The idempotent primitive the PR stage needs: one PR per task branch, whose
-   * title/body track the task. A retried stage (or a follow-up that reopened
-   * Do) must update that PR, never fail on GitHub's "already exists" 422 and
-   * never open a second one.
+   * title and description track the task. A retried stage (or a follow-up that
+   * reopened Do) must update that PR, never fail on GitHub's "already exists"
+   * 422 and never open a second one. The description is tavya's own section of
+   * the body (pr-description.ts): `bodyKept` says someone else's text stood.
    */
-  async openOrUpdate(slug: string, input: { head: string; base: string; title: string; body: string; headOwner?: string }):
-  Promise<{ pr: GithubPullRequest; created: boolean }> {
+  async openOrUpdate(slug: string, input: { head: string; base: string; title: string; description: PrDescription; headOwner?: string }):
+  Promise<{ pr: GithubPullRequest; created: boolean; bodyKept?: true }> {
     const existing = await this.findByHead(slug, input.head, input.headOwner);
     const head = input.headOwner ? `${input.headOwner}:${input.head}` : input.head;
     let reopenRefused = false;
@@ -365,16 +378,17 @@ export class GithubPrApi {
         }
       }
       if (!reopenRefused) {
+        const body = refreshedPrBody(current.body ?? existing.body, input.description);
         const pr = await this.update(slug, existing.number, {
-          title: input.title, body: input.body, ...(current.state === 'open' ? { base: input.base } : {}),
+          title: input.title, ...(body !== undefined ? { body } : {}), ...(current.state === 'open' ? { base: input.base } : {}),
         });
-        return { pr, created: false };
+        return { pr, created: false, ...(body === undefined && !tavyaOwnsPrBody(current.body ?? existing.body) ? { bodyKept: true as const } : {}) };
       }
     }
     try {
       return { pr: normalize(await this.request(`/repos/${repositorySlug(slug)}/pulls`, {
         method: 'POST',
-        body: JSON.stringify({ title: input.title, body: input.body, head, base: input.base }),
+        body: JSON.stringify({ title: input.title, body: newPrBody(input.description), head, base: input.base }),
       })), created: true };
     } catch (error) {
       // Lost a race (or GitHub indexed the head late) — adopt the existing PR.

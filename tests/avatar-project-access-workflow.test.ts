@@ -10,14 +10,14 @@ import { newId } from '../src/util/id.js';
  * Task #1307 (2026-12-07), end to end — real Temporal, activities and gateway,
  * the mock agent calling request_permission as #1269's did. #1269 (the
  * owner's, Developer in tavya) asked to work in lvpm and thesis too; the
- * organization's authorized agent (Super-administrator, organization-wide) approved;
+ * organization's Authorizer (Super-administrator, organization-wide) approved;
  * the next turn failed before its agent ran: "delegation is scoped to
  * selected projects <tavya>". The approval re-made the task's authorization
- * from the authorized agent's bearer, which carries no person's delegation, so none was
+ * from the Authorizer's bearer, which carries no person's delegation, so none was
  * stored; the turn then minted with the delegation the workflow started with,
  * which reached tavya alone.
  */
-describe('project access an authorized agent approves for a task under way (#1269)', () => {
+describe('project access an Authorizer approves for a task under way (#1269)', () => {
   let h: Harness;
   let gateway: Awaited<ReturnType<Harness['startGateway']>>;
   const previous = { floor: process.env.KARMAX_AGENT_MIN_FREE_MB, load: process.env.KARMAX_AGENT_MAX_LOAD_FACTOR };
@@ -60,7 +60,7 @@ describe('project access an authorized agent approves for a task under way (#126
     return (await minted(taskId)).slice(count);
   };
 
-  /** tavya, lvpm and thesis; the organization's authorized agent in the CEO project; the owner's Developer task in tavya. */
+  /** tavya, lvpm and thesis; the organization's Authorizer in the CEO project; the owner's Developer task in tavya. */
   async function setUp(prompt: string | ((ids: { lvpm: string; thesis: string }) => string)) {
     const repo = await h.makeRepo(newId('tavya'));
     const tavya = await h.store.createProject(newId('tavya'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
@@ -76,11 +76,11 @@ describe('project access an authorized agent approves for a task under way (#126
     return { tavya, lvpm, thesis, ceo, judge, task };
   }
 
-  it('keeps the task the owner\'s and lets its next turn work in every project the authorized agent approved', async () => {
+  it('keeps the task the owner\'s and lets its next turn work in every project the Authorizer approved', async () => {
     const { tavya, lvpm, thesis, ceo, judge, task } = await setUp(({ lvpm, thesis }) => `Check the papers.\n@incomplete\n@tool request_permission ${
       JSON.stringify({ projectIds: [lvpm, thesis], reason: 'Inspect the papers for the showcase.' })}`);
 
-    // The agent asks; the request goes to the organization's authorized agent, which is called in.
+    // The agent asks; the request goes to the organization's Authorizer, which is called in.
     await expect.poll(async () => (await new PermissionRequests(h.store, 'org_personal').requests({ taskId: task.id, status: 'pending' })).length,
       { timeout: 90_000, interval: 250 }).toBe(1);
     const [request] = await new PermissionRequests(h.store, 'org_personal').requests({ taskId: task.id, status: 'pending' });
@@ -88,7 +88,7 @@ describe('project access an authorized agent approves for a task under way (#126
     const first = await minted(task.id);
     expect(first[0]).toMatchObject({ projectIds: [tavya.id], humanSubject: { userId: 'owner' } });
 
-    // Its decide fork approves, with the authorized agent's authority, as its turn's token does.
+    // Its decide fork approves, with the Authorizer's authority, as its turn's token does.
     await expect.poll(async () => (await h.store.listTasks(ceo.id)).some((candidate) => candidate.params._avatarRole === 'decide'),
       { timeout: 30_000 }).toBe(true);
     const decider = (await h.store.listTasks(ceo.id)).find((candidate) => candidate.params._avatarRole === 'decide')!;
@@ -97,8 +97,8 @@ describe('project access an authorized agent approves for a task under way (#126
       organizationId: 'org_personal', ceiling: authority.capabilities, grantorCaps: authority.capabilities })).token;
     expect(await h.api.resolvePermissionRequest(avatarToken, { organizationId: 'org_personal', requestId: request!.id, action: 'approve' }))
       .toMatchObject({ status: 'granted' });
-    // Approved by the authorized agent, it is still the owner's task: its grant reaches the projects the
-    // authorized agent gave it, and its permission to act for the owner was widened to them.
+    // Approved by the Authorizer, it is still the owner's task: its grant reaches the projects the
+    // Authorizer gave it, and its permission to act for the owner was widened to them.
     const stored = (await h.store.getTask(task.id))!.params._authorization as Record<string, any>;
     expect(stored).toMatchObject({ principal: 'user:owner', projectIds: [tavya.id], approvedProjectIds: [lvpm.id, thesis.id] });
     expect(stored.calledFor).toBeUndefined();

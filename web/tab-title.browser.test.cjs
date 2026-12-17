@@ -68,7 +68,7 @@ const root = __dirname;
     // Each page names itself, most specific part first, the site last.
     assert.equal(await titleOf({ tab: 'tasks' }), 'karmax · tavya', 'a project list');
     assert.equal(await titleOf({ tab: 'queue' }), 'Queues · karmax · tavya');
-    assert.equal(await titleOf({ tab: 'wiki' }), 'Wiki · karmax · tavya');
+    assert.equal(await titleOf({ tab: 'wiki' }), 'Memory · karmax · tavya');
     assert.equal(await titleOf({ tab: 'settings' }), 'Settings · karmax · tavya', 'project settings');
     // Files names the open file, as an editor tab would.
     assert.equal(await titleOnly({ tab: 'files', filesPath: 'src/gateway/app.ts' }), 'app.ts · karmax · tavya', 'a file');

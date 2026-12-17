@@ -6,6 +6,7 @@ import { ProjectEnvironment } from '../store/project-environment.js';
 import type { Project } from '../domain/types.js';
 import { PermissionRequests } from './permission-requests.js';
 import { projectSettingsFor } from './params.js';
+import { jsonText } from '../store/sql.js';
 
 export class ProjectTransferError extends Error {
   constructor(message: string, public status = 409) { super(message); }
@@ -145,7 +146,7 @@ export class ProjectTransfers {
     return { id: preview.id, projectId, destinationOrganizationId, blockers: plan.blockers, taskCount: plan.taskCount,
       ownerUserIds: plan.owners, expiresAt: preview.expiresAt,
       changes: [
-        'Project identity, tasks, conversations, wiki, and files are preserved.',
+        'Project identity, tasks, conversations, Memory, and files are preserved.',
         'Existing project access is replaced by destination organization owners. Add other members after moving.',
         'The project moves to the destination’s top level. Its branch settings stay; other Task defaults and compute settings inherit from the destination.',
         'Credentials, connections, payment authority, and public conversation links do not carry over.',
@@ -229,7 +230,7 @@ export class ProjectTransfers {
         (await s.kvSet(transferredTaskKey(taskId), plan.project.organizationId!));
       if (task.lastView) {
         const { world, worldPath, worldAvailable, worldDesktop, worldProvider, ...history } = task.lastView;
-        (await s.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(JSON.stringify({ ...history, actions: [], stageTransitions: [] }), taskId));
+        (await s.db.prepare('UPDATE tasks SET lastView=? WHERE id=?').run(jsonText({ ...history, actions: [], stageTransitions: [] }), taskId));
       }
       const { _authorization, _githubAccountId, profiles, ...params } = task.params;
       if (task.params.draft) {
@@ -251,6 +252,10 @@ export class ProjectTransfers {
       for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:delivered:${taskId}`, `vault:task-policy:${taskId}`, `credpolicy:task:${taskId}`, `permission:grant:${taskId}`]) (await s.kvDelete(key));
       for (const share of (await s.kvEntries(`conversation-share-index:${taskId}:`)).filter(e => e.key.startsWith(`conversation-share-index:${taskId}:`))) {
         (await s.kvDelete(`conversation-share:${share.value}`)); (await s.kvDelete(share.key));
+      }
+      // Its Review's public links name the old organization: a move ends them.
+      for (const share of (await s.kvEntries(`review-share-index:${taskId}:`)).filter(e => e.key.startsWith(`review-share-index:${taskId}:`))) {
+        (await s.kvDelete(`review-share:${share.value}`)); (await s.kvDelete(share.key));
       }
     }
     // Cancel outstanding grants and remove app sharing; keeping these keyed by

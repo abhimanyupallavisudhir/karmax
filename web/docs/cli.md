@@ -1,6 +1,6 @@
 # tavya CLI
 
-`tavya` puts a project or a task on your own machine, set up as its cloud world is: repositories, wiki, data and secrets. It also starts and steers tasks from the terminal.
+`tavya` puts a project or a task on your own machine, set up as its cloud world is: repositories, Memory, data and secrets. It also starts and steers tasks from the terminal.
 
 ## Install
 

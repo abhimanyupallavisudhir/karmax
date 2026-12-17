@@ -277,6 +277,37 @@ it.each([['just-do', justDoV1_7], ['software-dev', softwareDevV1_26]] as const)(
     expect(waited).toBe(true);
   });
 
+it.each([['just-do', justDoV1_7], ['software-dev', softwareDevV1_26]] as const)(
+  '#1481: %s waits on a step to turn on a person\'s browsing relay, never asking its Responder, and goes on when it is answered', async (_name, workflow) => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    let open = true;
+    wf.activities.pendingRelayAsk = vi.fn(async () => open ? { detail: 'Turn on browsing through your computer: the tavya app\'s switch, or `tavya relay`.' } : null);
+    let turns = 0;
+    wf.activities.runAgentTurn.mockImplementation(async ({ role }: any) => {
+      // A Responder asked would be the bug: it cannot turn on someone's computer.
+      expect(role).not.toBe('responder');
+      turns++;
+      return {};
+    });
+    let waited = 0;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (waited++ === 0) {
+        expect(view.waitingFor).toEqual({ kind: 'human', reason: 'request', detail: expect.stringContaining('Turn on browsing through your computer') });
+        expect(wf.timeout).toBeUndefined();
+        // Put aside (or withdrawn): the wait checks again (connectionsChanged).
+        open = false;
+        wf.handlers.get('connectionsChanged')!();
+        return;
+      }
+      wf.handlers.get('cancel')!();
+    };
+    await workflow({ ...input, responder: { kind: 'agent' } });
+    expect(waited).toBeGreaterThanOrEqual(1);
+    expect(wf.activities.pendingRelayAsk).toHaveBeenCalledTimes(2);
+    expect(turns).toBe(1);
+  });
+
 it('WF-4: recovered conversations are not copied into every agent task input', async () => {
   wf.activities.accountPoolSize.mockResolvedValue(0);
   let taskInput: any;
@@ -1526,6 +1557,59 @@ describe('a stalled model request', () => {
     expect(wf.activities.autoResolve).not.toHaveBeenCalled();
     expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
     expect(result.stage).toBe('done');
+  });
+});
+
+// Task #1337: a turn stopped because its model kept answering without doing
+// anything (agent/no-progress.ts) is the same `agent-stalled` failure. A task
+// of a person's own waits for that person, saying why (it shows in their For
+// me), and their Retry continues it; just-do waits too instead of failing.
+describe('a turn stopped for making no progress', () => {
+  const noProgress = async () => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    return new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+      ApplicationFailure.nonRetryable('The agent made no progress for 34 minutes: 23 model responses in a row finished no tool call '
+        + 'and said nothing, so tavya stopped its turn. Retry continues where it left off; if it happens again, choose another model.', 'agent-stalled'));
+  };
+
+  it('waits for its person, saying why, without a Resolve turn, and Retry continues it', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await noProgress())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.stage === 'review') { wf.handlers.get('cancel')!(); return; }
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('retry')!();
+    };
+    await softwareDevV1_27(input);
+    expect(stopped).toMatchObject({ status: 'blocked', waitingFor: { kind: 'human' } });
+    expect(stopped.error).toMatch(/The agent made no progress for 34 minutes/);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for the creator in a just-do task, and Retry continues it', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await noProgress())
+      .mockResolvedValue({ output: 'done', providerCompleted: true, completed: true });
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.waitingFor?.kind !== 'human' || stopped) return;
+      stopped = view;
+      wf.handlers.get('retry')!();
+    };
+    await justDoV1_7(input);
+    expect(stopped).toMatchObject({ status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } });
+    expect(stopped.waitingFor.detail).toMatch(/^The agent made no progress for 34 minutes/);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
   });
 });
 

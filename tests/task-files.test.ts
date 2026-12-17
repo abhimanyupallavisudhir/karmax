@@ -211,15 +211,16 @@ describe("another task's files", () => {
       .rejects.toThrow(new CapabilityError(`Reading task #${f.prover.num}'s files needs the right to read its conversation (task:conversation:read) in its project.`));
     // Cannot see the task at all: as if there were none (#1102).
     const blind = await f.mint(['repository:read']);
-    const none = `There is no task #${f.prover.num} in this project`;
-    await expect(f.api.listTaskFiles(blind, String(f.prover.num))).rejects.toThrow(new NotFoundError(none));
-    await expect(f.api.listTaskFiles(f.reader, '9999')).rejects.toThrow(new NotFoundError('There is no task #9999 in this project'));
+    // The same words as a number no task has (src/platform/task-ref.ts), saying where it looked.
+    const none = (num: number) => new NotFoundError(`There is no task #${num} in project nonvf. A task of another project: <project>#${num}, or its id.`);
+    await expect(f.api.listTaskFiles(blind, String(f.prover.num))).rejects.toThrow(none(f.prover.num!));
+    await expect(f.api.listTaskFiles(f.reader, '9999')).rejects.toThrow(none(9999));
     // Another organization's task, by its id: the same answer as an id that never existed.
     const other = await f.store.createOrganization({ name: 'other' });
     const elsewhere = await f.store.createProject('elsewhere', {}, other.id);
     const foreign = await f.store.createTask({ projectId: elsewhere.id, title: 'Private', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } });
-    await expect(f.api.listTaskFiles(f.reader, foreign.id)).rejects.toThrow(new NotFoundError(`There is no task ${foreign.id}`));
-    await expect(f.api.listTaskFiles(f.reader, 'task_never')).rejects.toThrow(new NotFoundError('There is no task task_never'));
+    await expect(f.api.listTaskFiles(f.reader, foreign.id)).rejects.toThrow(new NotFoundError(`There is no task ${foreign.id}.`));
+    await expect(f.api.listTaskFiles(f.reader, 'task_never')).rejects.toThrow(new NotFoundError('There is no task task_never.'));
     // No such attempt.
     await expect(f.api.listTaskFiles(f.reader, String(f.prover.num), { attempt: 3 })).rejects.toThrow(`Task #${f.prover.num} has no attempt 3`);
   });
@@ -308,6 +309,6 @@ describe("importing another task's branch", () => {
     const destination = await f.worlds.create('worktree', { taskId: f.reviewer.id, repos: [f.repo], base: 'main' });
     await f.store.registerWorld(destination.handle, f.project.id);
     const importer = await f.mint(['task:git:import']);
-    await expect(f.api.importTaskBranch(importer, String(f.prover.num))).rejects.toThrow(new NotFoundError(`There is no task #${f.prover.num} in this project`));
+    await expect(f.api.importTaskBranch(importer, String(f.prover.num))).rejects.toThrow(new NotFoundError(`There is no task #${f.prover.num} in project nonvf. A task of another project: <project>#${f.prover.num}, or its id.`));
   });
 });

@@ -8,8 +8,8 @@
  * longest duration, the highest resolution). Where nothing in a model's price
  * list can be read it falls back to a fixed ceiling per kind.
  *
- * Prices are USD at OpenRouter's prices; the credit is charged that × the
- * organization's compute multiplier.
+ * Prices are USD at OpenRouter's prices; the credit is charged that ×
+ * passThroughMultiplier (at cost plus fees).
  */
 import { openRouterApiBase } from './included-model.js';
 

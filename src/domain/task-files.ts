@@ -7,7 +7,9 @@
  * gateway share it.
  */
 
-export const TASK_FILES_TASK = 'The task: its number in your project ("5" or "#5") or its id (another project\'s task by id).';
+/** How every tool names a task (src/platform/task-ref.ts reads it). */
+export const TASK_REF = 'The task: its id, its number in your project ("5" or "#5"), or another project\'s as "<project>#5" (its name as links spell it).';
+export const TASK_FILES_TASK = TASK_REF;
 export const TASK_FILES_ATTEMPT = 'Which of its attempts (1, 2, …); default its principal attempt.';
 export const TASK_FILES_PATH = 'A path relative to the task\'s world root, as its Files view shows it (e.g. "proofs/Main.lean", or "<repo>/src" in a world with several repositories).';
 

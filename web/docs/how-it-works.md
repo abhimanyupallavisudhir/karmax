@@ -1,10 +1,10 @@
 # How it works
 
-The few ideas behind tavya — organizations, projects, tasks, agents, computers, the wiki and authorization — each in a paragraph. The [glossary](/docs/glossary) says every other word in a sentence.
+The few ideas behind tavya — organizations, projects, tasks, agents, computers, Memory and authorization — each in a paragraph. The [glossary](/docs/glossary) says every other word in a sentence.
 
 ## Organizations and projects
 
-An **organization** is a team: its people, billing, agent accounts, passwords and payment cards. A **project** belongs to one organization and is one task list, with its repositories, data, secrets and wiki. Its **Files** tab shows the repositories, wiki and data as one folder tree, laid out as a task's world has them; a file or folder can be shared by public link when the organization allows it. Under the tree, **Artifacts** gathers the files tasks attached for review: what running tasks attach now, and the latest of what finished ones left. **Files** in the sidebar does the same for the whole organization, with a folder per project.
+An **organization** is a team: its people, billing, agent accounts, passwords and payment cards. A **project** belongs to one organization and is one task list, with its repositories, data, secrets and Memory. Its **Files** tab shows the repositories, Memory and data as one folder tree, laid out as a task's world has them; a file or folder can be shared by public link when the organization allows it. Under the tree, **Artifacts** gathers the files tasks attached for review: what running tasks attach now, and the latest of what finished ones left. **Files** in the sidebar does the same for the whole organization, with a folder per project.
 
 ## Tasks
 
@@ -16,15 +16,17 @@ A task's main agent does the work. Its questions go to the **Responder**, which 
 
 ## Computers
 
-Each task runs on its own cloud **computer** (its *world*, in the API) with the project's repositories, wiki, data and secrets, including the files Git ignores. Choose its size per task, or grow it while the task runs. An idle computer is saved and stopped, then restored where it left off. Open a world's web server in your browser with **Live preview**.
+Each task runs on its own cloud **computer** (its *world*, in the API) with the project's repositories, Memory, data and secrets, including the files Git ignores. Choose its size per task, or grow it while the task runs. An idle computer is saved and stopped, then restored where it left off. Open a world's web server in your browser with **Live preview**.
 
 ## Data
 
 **Data** is a project's files that do not belong in Git: datasets, databases, model weights. It is versioned. A task works on its own copy, and its changes become the next version when the task lands.
 
-## Wiki
+## Memory
 
-Each project and organization has a **wiki** of skills, memories and prompts that agents read before working and update as they learn. Type **[[** in a task to point an agent at a page.
+Each project and organization has a **Memory** of skills, facts and prompts that agents read before working and update as they learn, kept in Git. Type **[[** in a task to point an agent at a page.
+
+An agent that works for days (a **long-running** task) also keeps its own **working memory**: its plan, open threads and decisions, one page of the project's Memory. Each fresh session starts from it, and you can read and edit it on the task's page.
 
 ## Access
 

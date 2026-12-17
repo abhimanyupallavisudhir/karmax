@@ -24,7 +24,7 @@
   try { math = localStorage.getItem('karmax-mathjax') !== '0'; } catch {}
   const created = new Date(root.dataset.created);
   const latest = root.dataset.kind === 'latest';
-  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">Shared files</div>
+  root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">${root.dataset.node === 'directory' ? 'Shared files' : 'Shared file'}</div>
       <div class="shared-toolbar">${latest ? '<p title="Always what is there now.">Latest</p>'
         : `<p title="A fixed snapshot: later changes aren’t included.">Snapshot · <time datetime="${esc(root.dataset.created)}">${esc(created.toISOString().slice(0, 10))}</time></p>`}</div></header>
     <div class="files-page shared-files-view">
@@ -65,6 +65,8 @@
         FV.render(body, shown, { ...ctx, sort, from: null });
         body.querySelector(`[data-sort="${key}"]`)?.focus();
       },
+      // A page that could run script or draw a form is a download here, never a tab at this address.
+      opensRaw: (name) => !/\.(?:html?|xhtml|svg)$/i.test(name),
       shows: () => current === revision, fetch: (url) => fetch(url),
       markdown: async (el, text, after) => {
         el.innerHTML = KarmaxMarkdown.renderMarkdown(text, { math });

@@ -143,6 +143,8 @@ services:
       KARMAX_LEGACY_WWW_DOMAIN: ${KARMAX_LEGACY_WWW_DOMAIN:-http://127.0.0.1:65534}
       KARMAX_LEGACY_PREVIEW_DOMAIN: ${KARMAX_LEGACY_PREVIEW_DOMAIN:-invalid}
       KARMAX_PREVIEW_TLS: ${KARMAX_PREVIEW_TLS:-on-demand}
+      # Addresses Caddy binds; empty is every one (deploy/Caddyfile, default_bind).
+      KARMAX_EDGE_BIND: ${KARMAX_EDGE_BIND:-}
     # Host ingress preserves IPv6 peers instead of Docker userland-proxy NAT.
     network_mode: host
     # Its admin API is off, so a changed Caddyfile applies when Caddy is

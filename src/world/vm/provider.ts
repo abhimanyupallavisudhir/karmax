@@ -16,7 +16,7 @@ import { timed } from '../../timing/index.js';
 import { ProviderOutage } from '../../agent/limits.js';
 import { generateSshKeyPair, quote, SshTransport, VmTransportError, type SshEndpoint, type SshRecovery } from './ssh.js';
 import { VmWorld } from './world.js';
-import { VM_HOME, VM_USER, vmProvisionFailure, vmProvisionScript, vmProvisionStamp, volumeTmpScript } from './provision.js';
+import { VM_BOOT_MARKER, VM_HOME, VM_USER, bootedProbe, vmProvisionFailure, vmProvisionScript, vmProvisionStamp, volumeTmpScript } from './provision.js';
 import type { FinalUsage } from './runs.js';
 
 /** What a VM world's machine is: CPU, memory, and the size of its volume. */
@@ -168,6 +168,9 @@ export class VmWorldProvider implements WorldProvider {
       user?: string;
       home?: string;
       provision?: { stamp: string; script: string; sudo: boolean };
+      /** Test seam: where the machine's boot script records the boot it finished
+       * (`bootedProbe`); null for a fake machine that runs none. */
+      bootMarker?: string | null;
       /** Test seams: SSH's handshake timeout and reconnect waits (ssh.ts). */
       connectTimeoutMs?: number;
       reconnectDelaysMs?: number[];
@@ -227,7 +230,7 @@ export class VmWorldProvider implements WorldProvider {
       hostPrivateKey: host.privateKey, ...(spec.organizationId ? { organizationId: spec.organizationId } : {}), ...fundingRef(connection) };
     try {
       const transport = this.transportFor(spec.taskId, connection, sealed);
-      await timed(`${this.kind}.reachable`, () => waitReachable(transport, this.options.reachableMs ?? REACHABLE_MS, spec.signal));
+      await timed(`${this.kind}.reachable`, () => waitReachable(transport, this.readiness(), spec.signal));
       // On a ready image, provisioning ran when it was built, unless tavya's own changed since.
       const provisioned = await this.ensureProvisioned(transport, spec.signal);
       // The platform runs the project's setup and boot hooks on this boot, right after.
@@ -303,7 +306,7 @@ export class VmWorldProvider implements WorldProvider {
    */
   private async bringUp(handle: WorldHandle, connection: ResolvedWorldProviderConnection, sealed: Record<string, string>,
     transport: SshTransport, state: WorldLifecycleState | undefined): Promise<void> {
-    const reachable = () => timed(`${this.kind}.reachable`, () => waitReachable(transport, this.options.reachableMs ?? REACHABLE_MS));
+    const reachable = () => timed(`${this.kind}.reachable`, () => waitReachable(transport, this.readiness()));
     let started = state !== 'ready';
     try {
       if (started) {
@@ -567,6 +570,12 @@ export class VmWorldProvider implements WorldProvider {
     return true;
   }
 
+  /** When a machine is ready: it answers SSH and its boot script has finished this boot. */
+  private readiness(): Readiness {
+    const marker = this.options.bootMarker === undefined ? VM_BOOT_MARKER : this.options.bootMarker;
+    return { ms: this.options.reachableMs ?? REACHABLE_MS, probe: marker === null ? 'true' : `sh -c ${quote(bootedProbe(marker))}` };
+  }
+
   /** /tmp on the world's volume (`volumeTmpScript`) on a machine whose boot
    * script predates it: each keeps the one it was made with. Right after a
    * start, before anything runs in it; idempotent. The first one may delete
@@ -717,19 +726,30 @@ export class MachineUnreachable extends ProviderOutage {
 }
 
 /** Wait for sshd: a booting machine refuses or resets connections for a while. */
-async function waitReachable(transport: SshTransport, ms: number, signal?: AbortSignal): Promise<void> {
+interface Readiness { ms: number; probe: string }
+
+/**
+ * Wait until the machine is ready for a world: it answers SSH and the probe
+ * passes (its boot has finished). A machine that never gets there is broken,
+ * not busy (`MachineUnreachable`): its boot script failed before the end (its
+ * volume never appeared), and nothing may run on it.
+ */
+async function waitReachable(transport: SshTransport, { ms, probe }: Readiness, signal?: AbortSignal): Promise<void> {
   const until = Date.now() + ms;
   let last: unknown;
+  let booting = false;
   for (let attempt = 0; Date.now() < until; attempt++) {
     signal?.throwIfAborted();
     try {
-      const probe = await transport.exec('true', { timeoutMs: 20_000, retry: false });
-      if (probe.code === 0) return;
-    } catch (error) { last = error; transport.reset(); }
+      const result = await transport.exec(probe, { timeoutMs: 20_000, retry: false });
+      if (result.code === 0) return;
+      booting = true;
+    } catch (error) { last = error; booting = false; transport.reset(); }
     await new Promise((resolve) => setTimeout(resolve, Math.min(5_000, 500 * (attempt + 1))));
   }
-  throw new MachineUnreachable(`the machine did not answer SSH within ${Math.max(1, Math.round(ms / 60_000))} minute${ms > 90_000 ? 's' : ''}: `
-    + `${last instanceof Error ? last.message : String(last)}`);
+  const within = `within ${Math.max(1, Math.round(ms / 60_000))} minute${ms > 90_000 ? 's' : ''}`;
+  throw new MachineUnreachable(booting ? `the machine answered SSH but did not finish booting ${within}`
+    : `the machine did not answer SSH ${within}: ${last instanceof Error ? last.message : String(last)}`);
 }
 
 /** Trusted provisioning over the world's own SSH connection. */

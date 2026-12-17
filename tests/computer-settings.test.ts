@@ -83,14 +83,14 @@ describe('Computer defaults', () => {
 
     // Organization: a bigger machine with more disk, on E2B. The row keeps the
     // other Task defaults and never a copy of the Computer.
-    expect((await json('PUT', `/api/organizations/${organizationId}/settings/__common__`, { values: {
+    expect((await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: {
       target: 'main', computer: { provider: 'e2b', cpu: 4, memoryMb: 8192, diskGb: 40 } } })).status).toBe(200);
     expect(await store.getOrganizationExecutionPolicy(organizationId)).toMatchObject({ worldProvider: 'e2b',
       resources: { cpu: 4, memoryMb: 8192, diskGb: 40 } });
     expect(await store.getSettings(`organization:${organizationId}`, '__common__')).toEqual({ target: 'main' });
 
     // Project: only more disk and a shorter hibernation; the rest is inherited.
-    expect((await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: {
+    expect((await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: {
       computer: { diskGb: 50, hibernateAfterDays: 1 } } })).status).toBe(200);
     shown = await defaults();
     expect(shown.project.own.computer).toEqual({ diskGb: 50, hibernateAfterDays: 1 });
@@ -98,23 +98,23 @@ describe('Computer defaults', () => {
       hibernateAfterDays: 1, network: { unrestricted: true } });
 
     // The organization drops its disk: the project's own disk still applies.
-    await json('PUT', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { provider: 'e2b', cpu: 4, memoryMb: 8192 } } });
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { provider: 'e2b', cpu: 4, memoryMb: 8192 } } });
     expect((await store.getOrganizationExecutionPolicy(organizationId)).resources).not.toHaveProperty('diskGb');
     expect((await store.effectiveProjectConfig((await store.getProject(project.id))!)).resources).toMatchObject({ cpu: 4, diskGb: 50 });
 
     // A form that does not own the Computer leaves it alone; null resets the project.
-    await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { target: 'main' } });
+    await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { target: 'main' } });
     expect((await store.getProject(project.id))!.config.resources).toEqual({ diskGb: 50 });
-    await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: null } });
+    await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: null } });
     expect((await store.getProject(project.id))!.config).not.toHaveProperty('resources');
     expect((await store.getProject(project.id))!.config).not.toHaveProperty('hibernateAfterMs');
   });
 
   it('refuses a computer that is out of range or not connected', async () => {
     const project = await store.createProject('Refusals');
-    const refused = await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { provider: 'daytona' } } });
+    const refused = await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { provider: 'daytona' } } });
     expect(refused).toMatchObject({ status: 400, body: { error: expect.stringMatching(/daytona is not connected/) } });
-    expect((await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { cpu: 0 } } })).status).toBe(400);
+    expect((await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { cpu: 0 } } })).status).toBe(400);
     // Nothing was half-saved.
     expect(await store.getSettings(project.id, '__common__')).toBeUndefined();
   });
@@ -131,9 +131,9 @@ describe('Computer defaults', () => {
       expect(await create({ memoryMb: 16_384 })).toMatchObject({ status: 400, body: { error: 'Memory can be at most 8 GB on this E2B account' } });
       expect((await create({ diskGb: 29, cpu: 8 })).status).toBe(200);
       // Task defaults: the project's and the organization's Computer.
-      expect(await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { diskGb: 40 } } }))
+      expect(await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { diskGb: 40 } } }))
         .toMatchObject({ status: 400, body: { error: 'Disk can be at most 29 GB on this E2B account' } });
-      expect(await json('PUT', `/api/organizations/${project.organizationId}/settings/__common__`, { values: {
+      expect(await json('PATCH', `/api/organizations/${project.organizationId}/settings/__common__`, { values: {
         computer: { provider: 'e2b', cpu: 16 } } })).toMatchObject({ status: 400, body: { error: 'CPU can be at most 8 on this E2B account' } });
       // The execution policy API judges the same sizes.
       expect((await json('PUT', `/api/projects/${project.id}/execution-policy`, { override: { resources: { diskGb: 64 } } })).status).toBe(400);

@@ -13,10 +13,10 @@
  * it usable from the deterministic-ish gateway path AND unit-testable with a fixed clock
  * (tests/search.test.ts) without booting Temporal.
  */
-import { TaskRecord, TaskQuery, FilterClause, Tag, SortClause, PRIORITIES, AttentionAsk } from './types.js';
+import { TaskRecord, TaskQuery, FilterClause, Tag, SortClause, PRIORITIES, AttentionAsk, URGENCY_LEVELS, type Urgency } from './types.js';
 import { normalizeTriggers, isRecurring, isSeries, nextCronFire, TaskTrigger } from './triggers.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
-import { AUTHORIZED_AGENT_FACET, AVATAR_FACET } from './authorized-agent.js';
+import { AUTHORIZER_FACET, OLD_AUTHORIZER_FACETS } from './authorizer.js';
 
 /** A task as seen by search: the stored record, whose `lastView`/`tags` are hydrated. */
 export type SearchTask = TaskRecord;
@@ -39,7 +39,7 @@ export interface EvalContext {
    * (`review-requested`, `escalated`, `approval-requested`, `assigned`,
    * `mentioned`) and when the newest arrived. The API precomputes it from the
    * inbox for the caller and the people a query's `for:` clauses name, so this
-   * module stays pure. Absent ⇒ nobody has an ask (drafts still count).
+   * module stays pure. Absent ⇒ nobody has an ask.
    */
   attention?: Map<string, Map<string, AttentionAsk>>;
   /** Lower-cased person name or email → userId, for `for:<name|email>` (the
@@ -114,9 +114,12 @@ export interface FieldDef {
  * A task gated behind an as-yet-unfired trigger (scheduled/dependency/event) is
  * *armed*: stored-not-started, so it has no `lastView` and would otherwise read as
  * `active`. Surface it as its own `armed` state so search/organization sees it.
+ * Its `triggerState` says so too: a public row (src/platform/public-view.ts)
+ * keeps only its schedule triggers, and one armed on other tasks or events
+ * keeps none.
  */
 const isArmed = (t: SearchTask): boolean =>
-  normalizeTriggers(t.params).length > 0 && t.params?.triggerState !== 'fired' && !t.lastView;
+  (normalizeTriggers(t.params).length > 0 || t.params?.triggerState === 'armed') && t.params?.triggerState !== 'fired' && !t.lastView;
 /** Asked to run, held until someone approves the authorization its creator could not grant. */
 export const awaitingApproval = (t: { params?: Record<string, unknown> }): boolean =>
   !!t.params?.draft && !!t.params?._awaitingApproval;
@@ -131,9 +134,6 @@ const status = (t: SearchTask) => t.lastView?.status
  * them. One cancelled or finished is not. */
 export const isCeo = (t: SearchTask, ctx?: { ceos?: Set<string> }): boolean =>
   !!ctx?.ceos?.has(t.id) && !!t.params?.coordinator && !['cancelled', 'done'].includes(status(t));
-/** A CEO draft the platform made is its project's, not anyone's own draft. */
-const projectsCeoDraft = (t: SearchTask): boolean =>
-  !!t.params?.coordinator && (t.params?._authorization as { principal?: string } | undefined)?.principal === 'system:ceo';
 /** The armed-aware status of a task (exported so compact projections agree with search). */
 export function taskStatus(t: SearchTask): string {
   return status(t);
@@ -150,7 +150,7 @@ const STATUS_OPTIONS: FieldOption[] = [
   { value: 'failed', label: 'Failed' },
   { value: 'cancelled', label: 'Cancelled' },
 ];
-const STAGE_OPTIONS: FieldOption[] = ['setup', 'do', 'review', 'pr', 'merge', 'done', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'escalated', 'cancelled', 'failed', 'avatar'].map((s) => ({ value: s, label: s === 'avatar' ? 'Authorized agent' : s[0]!.toUpperCase() + s.slice(1) }));
+const STAGE_OPTIONS: FieldOption[] = ['setup', 'do', 'review', 'pr', 'merge', 'done', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'escalated', 'cancelled', 'failed', 'avatar'].map((s) => ({ value: s, label: s === 'avatar' ? 'Authorizer' : s[0]!.toUpperCase() + s.slice(1) }));
 const PRIORITY_OPTIONS: FieldOption[] = PRIORITIES.map((p, i) => ({ value: String(i), label: p[0]!.toUpperCase() + p.slice(1) }));
 
 /**
@@ -159,7 +159,7 @@ const PRIORITY_OPTIONS: FieldOption[] = PRIORITIES.map((p, i) => ({ value: Strin
  */
 export const FACET_OPTIONS: FieldOption[] = [
   { value: 'draft', label: 'Draft' },
-  { value: AUTHORIZED_AGENT_FACET, label: 'Authorized agent (forks act with its authorization)' },
+  { value: AUTHORIZER_FACET, label: 'Authorizer (forks act with its authorization)' },
   { value: 'awaiting-approval', label: 'Waiting for approval' },
   { value: 'archived', label: 'Archived' },
   { value: 'active', label: 'Running' },
@@ -177,6 +177,7 @@ export const FACET_OPTIONS: FieldOption[] = [
   { value: 'mine', label: 'Assigned to me' },
   { value: 'unassigned', label: 'Unassigned' },
   { value: 'my-review', label: 'Needs my review' },
+  { value: 'my-draft', label: 'My draft' },
   // ── trigger / schedule / series facets (dependencies, cron, repeatable) ──
   { value: 'triggered', label: 'Has a trigger' },
   { value: 'armed', label: 'Waiting for trigger' },
@@ -193,8 +194,8 @@ function facetsOf(t: SearchTask, ctx?: FieldContext): string[] {
   const st = status(t);
   if (awaitingApproval(t)) f.push('awaiting-approval');
   else if (t.params?.draft && !restingAvatar(t)) f.push('draft');
-  // `is:avatar` is the word's old form, kept working (src/domain/authorized-agent.ts).
-  if (t.params?.avatar) f.push(AUTHORIZED_AGENT_FACET, AVATAR_FACET);
+  // `is:authorized-agent` and `is:avatar` are the word's old forms, kept working (src/domain/authorizer.ts).
+  if (t.params?.avatar) f.push(AUTHORIZER_FACET, ...OLD_AUTHORIZER_FACETS);
   if (t.params?.archived) f.push('archived');
   f.push(st);
   if (!['done', 'failed', 'cancelled'].includes(st)) f.push('open');
@@ -208,6 +209,7 @@ function facetsOf(t: SearchTask, ctx?: FieldContext): string[] {
   if (ctx?.userId && t.assignee?.kind === 'user' && t.assignee.userId === ctx.userId) f.push('mine');
   if (ctx?.userId && t.reviewers?.includes(ctx.userId)
     && stage(t) === 'review' && status(t) === 'waiting') f.push('my-review');
+  if (ctx?.userId && myDraft(t, ctx.userId)) f.push('my-draft');
   // Trigger/series facets — read straight off params (already loaded on the record).
   const triggers = normalizeTriggers(t.params);
   if (triggers.length) f.push('triggered');
@@ -303,23 +305,34 @@ function personFor(value: string, ctx?: EvalContext): string | undefined {
   if (/^user:/i.test(v)) return v.slice(5) || undefined;
   return ctx?.people?.get(v.toLowerCase());
 }
-const ownDraft = (t: SearchTask, userId: string): boolean =>
-  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !projectsCeoDraft(t)
-  && (t.createdBy?.kind === 'user' && t.createdBy.userId === userId || stoppedAutomationOf(t) === userId);
+/** A draft of `userId`'s own (`is:my-draft`): one they saved and have not run.
+ *  Not one held for approval (that asks someone), a resting Authorizer, or one
+ *  the platform made for them (an organization's CEO draft, which its lists
+ *  lead with instead: `isCeo`). It is theirs to finish, so it is `for:` them,
+ *  after everything that asks them something (wiki features/collaboration-model § for:me). */
+export const myDraft = (t: SearchTask, userId: string): boolean =>
+  !!t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !platformMade(t)
+  && t.createdBy?.kind === 'user' && t.createdBy.userId === userId;
+/** Made by the platform (`system:*`), on someone's behalf but not saved by them. */
+const platformMade = (t: SearchTask): boolean =>
+  String((t.params?._authorization as { principal?: string } | undefined)?.principal ?? '').startsWith('system:');
 /** The person whose "Sign out everywhere" disarmed this series or trigger
  * (`_authorization.revokedBy.signedOut`): theirs to authorize again, whoever
- * created it, so it is in their For me like a draft of their own — once. */
+ * created it, so it waits on them (`for:`, reason `stopped`) — once. */
 const stoppedAutomationOf = (t: SearchTask): string | undefined => {
   const signedOut = (t.params?._authorization as { revokedBy?: { signedOut?: unknown } } | undefined)?.revokedBy?.signedOut;
   return typeof signedOut === 'string' && signedOut.startsWith('user:') && (t.params?.repeatable || normalizeTriggers(t.params).length)
     ? signedOut.slice(5) : undefined;
 };
 /** Why `t` needs `userId`: the kinds of the live asks routed to them (matched on
- *  the attempt or its logical task), plus `draft` for their own draft. */
+ *  the attempt or its logical task), plus `stopped` for an automation their
+ *  sign-out stopped, which they must authorize again, and `draft` for a draft
+ *  of their own. */
 function attentionReasons(t: SearchTask, userId: string, ctx?: EvalContext): string[] {
   const asks = ctx?.attention?.get(userId);
   const out = [...(asks?.get(t.id)?.kinds ?? []), ...(t.intentId && t.intentId !== t.id ? asks?.get(t.intentId)?.kinds ?? [] : [])];
-  if (ownDraft(t, userId)) out.push('draft');
+  if (t.params?.draft && !awaitingApproval(t) && stoppedAutomationOf(t) === userId) out.push('stopped');
+  else if (myDraft(t, userId)) out.push('draft');
   if (isCeo(t, ctx)) out.push('ceo');
   return [...new Set(out)];
 }
@@ -331,6 +344,18 @@ const statusChangedAt = (t: SearchTask) => t.statusChangedAt ?? t.createdAt;
  *  an ask reaching them — so a task that has just come to them leads the list. */
 const updatedFor = (t: SearchTask, ctx?: FieldContext) => Math.max(statusChangedAt(t) ?? 0,
   ...(ctx?.askedOf ?? []).map((asks) => Math.max(asks.get(t.id)?.at ?? 0, (t.intentId && asks.get(t.intentId)?.at) || 0)));
+/** How loudly `t` asks the people the query is for (0 low … 3 critical): its
+ *  loudest live ask. A row with none (a Needs-you step, a CEO) is normal; a
+ *  draft, which asks nothing, comes after all of them. */
+const NORMAL_URGENCY = URGENCY_LEVELS.indexOf('normal');
+const DRAFT_URGENCY = -1;
+const urgencyFor = (t: SearchTask, ctx?: FieldContext): number => {
+  const ranks = (ctx?.askedOf ?? []).flatMap((asks) => [asks.get(t.id)?.urgency, t.intentId ? asks.get(t.intentId)?.urgency : undefined])
+    .filter((rank): rank is number => typeof rank === 'number');
+  if (ranks.length) return Math.max(...ranks);
+  return t.params?.draft && !awaitingApproval(t) && !restingAvatar(t) && !stoppedAutomationOf(t) && !(ctx?.askedOf ?? []).some((asks) => asks.has(t.id))
+    ? DRAFT_URGENCY : NORMAL_URGENCY;
+};
 
 // ─── the searchable-field registry ───────────────────────────────────────────
 export const FIELDS: FieldDef[] = [
@@ -347,6 +372,9 @@ export const FIELDS: FieldDef[] = [
   { key: 'tag-topic', label: 'Tag (topic)', type: 'tag', tagKind: 'topic', get: (t) => t.tags ?? [], groupable: true, groupOnly: true },
   { key: 'created', label: 'Created', type: 'date', get: (t) => t.createdAt, sortable: true, sortKey: (t) => t.createdAt ?? 0 },
   { key: 'updated', label: 'Updated', type: 'date', get: statusChangedAt, sortable: true, sortKey: updatedFor },
+  // How loudly a row asks the people a `for:` query names: what For me and the Inbox sort by first.
+  { key: 'urgency', label: 'Urgency', type: 'number', options: URGENCY_LEVELS.map((level, i) => ({ value: String(i), label: level[0]!.toUpperCase() + level.slice(1) })),
+    get: (t, ctx) => urgencyFor(t, ctx as FieldContext), sortable: true, sortKey: (t, ctx) => urgencyFor(t, ctx as FieldContext) },
   { key: 'notes', label: 'Notes', type: 'text', get: (t) => t.notes },
   { key: 'prompt', label: 'Prompt', type: 'text', get: (t) => (t.params?.prompt == null ? undefined : String(t.params.prompt)) },
   // The Task store entry a task was taken from (`store:build-planned-issues is:series`).
@@ -361,7 +389,8 @@ export const FIELDS: FieldDef[] = [
   { key: 'subscriber', label: 'Subscriber', type: 'text', aliases: ['subscribed'], get: (t) => (t.subscribers ?? []).map((p) => principalValue(p)!).filter(Boolean), groupable: true },
   { key: 'reviewer', label: 'Reviewer', type: 'text', aliases: ['reviewers'], get: (t) => (t.reviewers ?? []).map((id) => `user:${id}`), groupable: true },
   // `for:me` / `for:<name|email|user:id>` — tasks waiting on that person (a live
-  // inbox ask: review, input, approval, assignment, mention) and their drafts.
+  // inbox ask: review, input, approval, assignment, mention, or a Needs-you step),
+  // then their own drafts.
   {
     key: 'for', label: 'For', type: 'text',
     get: (t, ctx) => {
@@ -671,7 +700,7 @@ export interface EvalResult {
   /** Tells clients that `groups` is a tag forest with nested `children`. */
   hierarchical?: boolean;
   /** For a query with a positive `for:` clause: task id → why it needs the people
-   *  named (inbox kinds, or `draft`), so a list can say why each row is there. */
+   *  named (inbox kinds, `needs-you`, `stopped`, `ceo`), so a list can say why each row is there. */
   reasons?: Record<string, string[]>;
   /** Of those, the ones only a task's pull requests make (task id → which and
    *  what), so a list says it is a pull request asking, not the task. */
@@ -683,6 +712,9 @@ export interface EvalResult {
   /** For the same queries: task id → when it last changed for those people
    *  (`updated`'s sort key), which a task's own `statusChangedAt` cannot say. */
   updated?: Record<string, number>;
+  /** For the same queries: task id → how loudly it asks them (its loudest live
+   *  ask; normal when it has none, a draft of theirs after every one), the list's first sort key. */
+  urgency?: Record<string, Urgency>;
   /** Series id → how many runs it has spawned, archived ones included, for every
    *  live series listed: a list hides finished (archived) runs, so it cannot count them. */
   runCounts?: Record<string, number>;
@@ -696,6 +728,9 @@ export interface EvalResult {
 }
 
 const DEFAULT_SORT: SortClause[] = [{ field: 'updated', dir: 'desc' }];
+/** What waits on someone (a `for:` list: For me, the Inbox): the loudest ask
+ *  first — critical, high, normal, low — then the newest. */
+const FOR_SORT: SortClause[] = [{ field: 'urgency', dir: 'desc' }, { field: 'updated', dir: 'desc' }];
 
 /** The most rows one list read returns (a console list's Show more stops here:
  *  past it, a narrower search finds a task sooner than scrolling would). */
@@ -722,6 +757,7 @@ export function pageOfResult(result: EvalResult, page: { limit?: number; offset?
     ...(result.pullRequestAsks ? { pullRequestAsks: only(result.pullRequestAsks) } : {}),
     ...(result.mine ? { mine: only(result.mine) } : {}),
     ...(result.updated ? { updated: only(result.updated) } : {}),
+    ...(result.urgency ? { urgency: only(result.urgency) } : {}),
     ...(result.runCounts ? { runCounts: only(result.runCounts) } : {}),
     ...(result.statusUnseen ? { statusUnseen: only(result.statusUnseen) } : {}),
     ...(result.statusSteps ? { statusSteps: only(result.statusSteps) } : {}),
@@ -777,24 +813,29 @@ export function evaluateQuery(tasks: SearchTask[], query: TaskQuery, ctx: EvalCo
     return true;
   });
 
-  const sort = query.sort?.length ? query.sort : DEFAULT_SORT;
+  const asked = positiveForUsers(query, ctx);
+  const sort = query.sort?.length ? query.sort : asked.length ? FOR_SORT : DEFAULT_SORT;
   out = sortTasks(out, sort, ectx);
 
   let groups: TaskGroup[] | undefined;
   const groupField = query.group ? fieldByKey(query.group) : undefined;
   if (query.group) groups = groupTasks(out, query.group, ectx);
 
-  const asked = positiveForUsers(query, ctx);
   let reasons: Record<string, string[]> | undefined;
   let pullRequestAsks: Record<string, Array<{ checkout: string; kind: string }>> | undefined;
   let updated: Record<string, number> | undefined;
+  let urgency: Record<string, Urgency> | undefined;
   if (asked.length) {
     reasons = {};
     updated = {};
+    urgency = {};
     for (const t of out) {
       const why = [...new Set(asked.flatMap((u) => attentionReasons(t, u, ctx)))];
       if (why.length) reasons[t.id] = why;
       updated[t.id] = updatedFor(t, ectx);
+      const rank = urgencyFor(t, ectx);
+      // A draft asks nothing: it has no urgency, and lists after every ask.
+      if (rank >= 0) urgency[t.id] = URGENCY_LEVELS[rank] ?? 'normal';
       const byPullRequest = asked.flatMap((u) => ctx.attention?.get(u)?.get(t.id)?.pullRequests ?? []);
       if (byPullRequest.length) (pullRequestAsks ??= {})[t.id] = byPullRequest
         .filter((ask, i) => byPullRequest.findIndex((other) => other.checkout === ask.checkout && other.kind === ask.kind) === i);
@@ -811,7 +852,7 @@ export function evaluateQuery(tasks: SearchTask[], query: TaskQuery, ctx: EvalCo
       if (kinds.length) mine[t.id] = kinds;
     }
   }
-  return { tasks: out, groups, ...(groupField?.type === 'tag' ? { hierarchical: true } : {}), ...(reasons ? { reasons, updated } : {}),
+  return { tasks: out, groups, ...(groupField?.type === 'tag' ? { hierarchical: true } : {}), ...(reasons ? { reasons, updated, urgency } : {}),
     ...(pullRequestAsks ? { pullRequestAsks } : {}), ...(mine ? { mine } : {}), total: out.length };
 }
 
@@ -830,8 +871,8 @@ function positiveForUsers(query: TaskQuery, ctx: EvalContext): string[] {
 /**
  * The task ids a store may narrow its read to for this query, or undefined when
  * every task is needed. A positive `for:` clause ANDs with the rest, so only
- * tasks with an ask for one of its people — plus drafts, which the caller must
- * always include — can match. Relational fields need the full project index.
+ * tasks with an ask for one of its people can match; the store also reads every
+ * draft (a person's own drafts, and stopped automations, are `for:` them). Relational fields need the full project index.
  */
 export function attentionCandidates(query: TaskQuery, ctx: EvalContext): Set<string> | undefined {
   const keys = [...(query.filters ?? []).map((c) => c.field), ...(query.sort ?? []).map((c) => c.field), query.group]

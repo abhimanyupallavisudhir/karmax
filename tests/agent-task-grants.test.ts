@@ -293,6 +293,7 @@ describe('an agent creating a task', () => {
     expect(ids('is:awaiting-approval')).toEqual(['t']);
     expect(ids('is:draft')).toEqual(['d']);
     expect(evaluateQuery([waiting, draft], parseQuery('for:me'), { now: 0, userId: 'dev' }).tasks.map((t) => t.id)).toEqual(['d']);
+    expect(evaluateQuery([waiting, draft], parseQuery('is:my-draft'), { now: 0, userId: 'dev' }).tasks.map((t) => t.id)).toEqual(['d']);
     expect(taskStatus(waiting)).toBe('waiting');
   });
 
