@@ -305,6 +305,12 @@ async function main() {
     const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
     if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // “Other sites” is Allow by default now: people who already used their browser with tavya stay on “Ask me first”
+  // (stored explicitly, once), and an account that asked for Allow gets it (wiki features/browser-extension § Sites).
+  try {
+    const browsers = await (await import('./platform/person-browser-migration.js')).pinOtherSitesForExistingPeople(store);
+    if (browsers) console.log(`  • Browser “Other sites”: ${browsers.pinned} person(s) kept on Ask me first; stored choices kept (${browsers.kept.ask} ask, ${browsers.kept.allow} allow); ${browsers.allowed} set to Allow on request`);
+  } catch (error) { console.error(`  • Browser “Other sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {

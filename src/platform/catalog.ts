@@ -433,9 +433,9 @@ export const PLATFORM_API_CATALOG = {
   // A person's own browser through the tavya extension (wiki features/browser-extension).
   personBrowser: [
     'POST /api/person-browser {action, page_id?, url?, uid?, value?, elements?, text?, key?, consequence?, …} (a task agent only: the person_browser tool; status done | refused {code, reason} | waiting {card, reason})',
-    'GET|PATCH /api/user/browser (your browsers, sharing, otherSites ask|allow, sites, stopped, recent log; widening sharing or allowing other sites: you, not an agent acting for you)',
+    'GET|PATCH /api/user/browser (your browsers, sharing, otherSites ask|allow, answeredBy me|authorizer-except-sensitive|authorizer (who answers its requests; payments always you), sites, stopped, recent log, authorizerDecisions; widening sharing, allowing other sites or answeredBy: you, not an agent acting for you)',
     'POST /api/user/browser/stop {stopped} (stop every agent in all your browsers; letting them back in: you)',
-    'PUT|DELETE /api/user/browser/sites/:site {access: allowed|blocked|ask, approvals?: me|avatar, downloads?, uploads?} (allowing: you; an agent acting for you may block)',
+    'PUT|DELETE /api/user/browser/sites/:site {access: allowed|blocked|ask, approvals?: me|avatar (avatar: your Authorizer approves its actions, never payments), downloads?, uploads?} (allowing: you; an agent acting for you may block)',
     'DELETE /api/user/browser/devices/:id (sign a browser out)', 'GET /api/user/browser/log?limit=',
     'GET|PUT /api/organizations/:organizationId/browser-settings {enabled} (admins turn agents in people\'s browsers off for the organization)',
   ],

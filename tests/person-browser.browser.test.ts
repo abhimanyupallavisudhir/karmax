@@ -154,6 +154,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `http://shop.test:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  // Ada chose “Ask me first” for sites she has not decided on (Allow is the default since 2026-12-17): this journey is about the cards.
+  await api('PATCH', '/api/user/browser', { otherSites: 'ask' });
   // The person's For you list, open in a tab of its own.
   const home = await context.newPage();
   await home.goto(`${url}/`);
