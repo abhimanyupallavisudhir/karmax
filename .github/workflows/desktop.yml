@@ -514,6 +514,7 @@ jobs:
         shell: bash
         env:
           TAVYA_FILES_EXE: ${{ github.workspace }}/desktop/sync/target/release/tavya-files.exe
+        timeout-minutes: 40
         run: npx tsx benchmarks/files-explorer.ts --files 100000 --rows 10000 --big-gib 5 --out "$RUNNER_TEMP/files-explorer.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
