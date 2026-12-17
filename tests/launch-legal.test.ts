@@ -220,14 +220,14 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
-  it('charges computers at twice list and everything else at what tavya pays plus fees, as a new policy version (2026-12-15.1)', () => {
+  it('charges computers at twice list and everything else at what tavya pays plus fees, (2026-12-15.1)', () => {
     const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
     expect(billing).toContain('Managed computers are charged against the month’s amount at twice the provider’s list price');
     expect(billing).toContain('the images, video, speech, dictation and paid app tools they buy through tavya. These are charged at what tavya pays for them: '
       + 'the provider’s charge as it reports it, plus the fees tavya pays to buy it (OpenRouter’s 5.5%) and to take payment for credit (10%): '
       + '1.17× what OpenRouter charged, 1.11× what other providers charged.');
     expect(billing).not.toContain('twice what the model’s provider charged');
-    expect(policyDocument('billing')!.version).toBe('2026-12-15.1');
+    expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
   });
 
   it('says Android dictation goes to tavya\'s transcription, in the browser and the app (2026-12-10.1)', () => {
@@ -238,7 +238,19 @@ describe('paid-launch policies', () => {
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!.bullets!.join(' ');
     expect(apps).toContain('On Android the app records and tavya transcribes');
     expect(apps).toContain('tavya keeps no audio');
-    expect(POLICY_VERSION).toBe('2026-12-15.1');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says sites are open unless you ask first, and that your Authorizer may answer for you except purchases, as a new policy version (2026-12-17.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('sites you have not decided on are open to them unless you choose “Ask me first”');
+    expect(text).toContain('government, sign-in, tax and health sites each ask you first');
+    expect(text).toContain('your Authorizer (an agent you set up to decide for you) answers these requests and the sites’ instead, except buying and paying, which always ask you');
+    expect(text).toContain('tavya keeps a list of what it decided for you');
+    expect(text).not.toContain('only sites you allow');
+    expect(POLICY_VERSION).toBe('2026-12-17.1');
   });
 
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
