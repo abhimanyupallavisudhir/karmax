@@ -114,7 +114,7 @@ describe('Status rules', () => {
   it('tells the agent what the card is for, to update in place, keep work user-facing, ask with forms, and still reply in full', () => {
     for (const line of ['everything the people you work for need to know right now', 'what matters keeps getting buried', 'update items in place', 'never a second item',
       'never your implementation steps', 'Never use it to ask for input', 'still write a complete reply every turn', 'never "see Status"',
-      'blocked (waits_on', 'dropped (note: why)', 'When another task does an item, name it in task ("#12" or its id): the item closes when that task ends.'])
+      'blocked (waits_on', 'dropped (note: why)', 'When another task does an item, name it in task ("#12", another project\'s "<project>#12", or its id): the item closes when that task ends.'])
       expect(STATUS_GUIDE.toLowerCase()).toContain(line.toLowerCase());
     const task = { taskId: 't', projectId: 'p', title: 'T', prompt: 'p', project: {} } as any;
     const world = { kind: 'worktree', path: '/w', root: '/w', branch: 'b', base: 'main', handle: { id: 'w' } } as any;

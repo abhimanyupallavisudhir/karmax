@@ -7,7 +7,8 @@
 //
 // End to end, from the agent's escalate_to_human through the real gateway and
 // console to: the row in the person's Inbox API, a push to a (fake) push
-// service carrying the ask's first line, and the alert on the task's page; then
+// service saying what is wanted (#1546: the agent's headline, never the ask's
+// words), and the alert on the task's page; then
 // a wake, a turn restart, a system note and the CEO's message each leave all
 // three in place, and a second ask rings a minute after the first, not never.
 import crypto from 'node:crypto';
@@ -131,8 +132,11 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
     });
 
     let reached: string[] = [];
-    await step('the agent asks critically: an Inbox row, a push with its first line, and the alert on his page', async () => {
-      const held = await api.escalateToHuman(agent, { audience: ['@creator'], message: FIRST, urgency: 'critical' }) as any;
+    await step('the agent asks critically: an Inbox row, a push saying what is wanted, and the alert on his page', async () => {
+      // The page is open behind another window: the ask stays unread, so it rings. (Read at the task, nothing rings: #1546.)
+      await page.evaluate(() => { (globalThis as unknown as { document: { hasFocus(): boolean } }).document.hasFocus = () => false; });
+      const held = await api.escalateToHuman(agent, { audience: ['@creator'], message: FIRST, urgency: 'critical',
+        headline: 'Send the Google SMS code' }) as any;
       reached = held.reached;
       expect(reached).toEqual(['Abhi: push to 1 device']);
       // Its turn stopped inside the call: its next one is told.
@@ -144,10 +148,11 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
       expect(pushed[0]!.url).toBe('https://fcm.googleapis.com/fcm/send/abhi-phone');
       expect(pushed[0]!.headers).toMatchObject({ urgency: 'high' });
       const message = decrypt(pushed[0]!.body, phone);
-      expect(message).toMatchObject({ title: 'Verify the Google account', urgency: 'critical' });
-      expect(message.body).toBe(`#${num} · Google has just texted a 6-digit code to your phone. Please reply with it now; it expires in a few minutes.`);
-      // Never the form: no field, placeholder or fence.
-      expect(JSON.stringify(message)).not.toMatch(/123456|form|6-digit code"/);
+      // What is wanted, then the task; one notification per task (#1546).
+      expect(message).toMatchObject({ title: 'Send the Google SMS code', body: `#${num} · Verify the Google account`, urgency: 'critical',
+        tag: `tavya:${task.id}`, url: `/acme/website/tasks/${num}/status` });
+      // Never the ask's own words, nor the form: no code, field, placeholder or fence.
+      expect(JSON.stringify(message)).not.toMatch(/123456|form|6-digit|texted/);
       expect(await g.store.listPushSends(user.id)).toEqual([expect.objectContaining({ service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })]);
       await expect.poll(() => alert.count(), { timeout: 10_000 }).toBe(1);
       expect(await alert.innerText()).toContain('Google has just texted a 6-digit code');
@@ -193,7 +198,8 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
       await g.store.db.prepare("UPDATE delivery_outbox SET nextAt=? WHERE inboxId=? AND channel='push' AND state='pending'").run(Date.now() - 1, row.id);
       await dispatcher.drain();
       expect(pushed).toHaveLength(2);
-      expect(decrypt(pushed[1]!.body, phone).body).toContain('Google has just sent a new 6-digit code');
+      // The same task's notification, replaced; critical alerts again. No headline this time: a fixed line.
+      expect(decrypt(pushed[1]!.body, phone)).toMatchObject({ title: `Reply to #${num}`, tag: `tavya:${task.id}`, renotify: true });
     });
 
     await step('a reworded copy replacing it is the same ask: closed before the turn stops, its ring 5 minutes after the last', async () => {
@@ -215,6 +221,10 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
       await expect.poll(inboxRow, { timeout: 10_000 }).toBeUndefined();
       await expect.poll(() => alert.count(), { timeout: 10_000 }).toBe(0);
       expect((await g.store.db.prepare("SELECT COUNT(*) n FROM delivery_outbox WHERE channel='push' AND state='pending'").get()) as any).toMatchObject({ n: 0 });
+      // …and the notification on his phone (#1546): a close for its tag, under the ring's own Topic.
+      expect(await push.sweepClears()).toBe(1);
+      expect(decrypt(pushed.at(-1)!.body, phone)).toMatchObject({ close: `tavya:${task.id}` });
+      expect(pushed.at(-1)!.headers.topic).toBe(pushed[0]!.headers.topic);
     });
     expect(errors).toEqual([]);
   } finally {

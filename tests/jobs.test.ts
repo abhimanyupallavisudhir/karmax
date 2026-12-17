@@ -358,11 +358,11 @@ exec /bin/cat "$@"
       expect(TOOL_SCHEMAS.find((tool) => tool.name === 'notify')!.description)
         .toContain('Notify a person only when you need them to do something; never for updates on your work.');
       const schema = pause.parameters as any;
-      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'replaces']);
+      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'headline', 'replaces']);
       expect(schema.properties.urgency.enum).toEqual(['low', 'normal', 'high', 'critical']);
 
       // The ask's fields only mean something on an ask.
-      expect(await t.pause!({ minutes: 5, urgency: 'high' })).toBe('error: message, audience and urgency apply only with needs_input: true');
+      expect(await t.pause!({ minutes: 5, urgency: 'high' })).toBe('error: message, audience, urgency and headline apply only with needs_input: true');
       expect(await t.pause!({ minutes: 5, replaces: 'form:ask-3:0' })).toBe('error: replaces applies only with needs_input: true');
       // A route nobody receives would park the task on an ask nobody sees.
       expect(await t.pause!({ minutes: 5, needs_input: true, audience: ['user:nobody'] }))
@@ -382,7 +382,7 @@ exec /bin/cat "$@"
       // With no question, the reply is the question.
       expect(await t.pause!({ minutes: 30, needs_input: true })).toContain('End your turn now: your reply is the question;');
       // Without minutes, an ask waits until it is answered (#1119); anything else still needs them.
-      const untimed = await t.pause!({ needs_input: true, message: 'Which region?' });
+      const untimed = await t.pause!({ needs_input: true, message: 'Which region?', headline: '  Choose the bucket region ' });
       expect(untimed).toContain('you will be resumed with their answer.');
       expect(untimed).toContain(REPLY_ONCE);
       expect(untimed).not.toContain('carry on without it');
@@ -391,7 +391,8 @@ exec /bin/cat "$@"
       expect(ctx.waits).toEqual([
         { minutes: 120, needsInput: { message: 'Which region should the bucket live in?', audience: ['user:ana', '@team:ops'], urgency: 'high' } },
         { minutes: 30, needsInput: {} },
-        { needsInput: { message: 'Which region?' } },
+        // What their phone says (#1546): scrubbed when shown.
+        { needsInput: { message: 'Which region?', headline: 'Choose the bucket region' } },
       ]);
       expect(requests).toEqual(['GET /api/agent/escalation-targets', 'GET /api/agent/escalation-targets']);
     });

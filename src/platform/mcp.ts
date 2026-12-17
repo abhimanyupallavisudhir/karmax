@@ -20,7 +20,7 @@ import { LIST_PAYMENTS_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, MEMORY_PATH_DESCRIPTION, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, formerNameDescription } from '../domain/memory-tools.js';
-import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
+import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { READ_PROJECT_FILES, readProjectFilesRoute } from '../domain/project-file-ref.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
@@ -106,9 +106,9 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
-  notify(a: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<unknown>;
+  notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
   withdrawPermissionRequest(a: { requestId: string; reason?: string }): Promise<unknown>;
@@ -667,6 +667,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
       },
     },
@@ -688,6 +689,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         to: z.array(z.string()).max(32).optional(),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         agents: z.array(z.object({
           provider: z.string().min(1),
           model: z.string().optional(),
@@ -818,7 +820,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_status', {
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     inputSchema: {
       taskId: z.string().describe(`Usually your own task. ${TASK_REF}`),
       now: z.string().optional().describe('The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.'),
@@ -829,8 +831,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         body: z.string().optional().describe('Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.'),
         status: z.enum(['todo', 'working', 'blocked', 'done', 'dropped']).optional().describe('work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).'),
         note: z.string().optional().describe('Blocked: on what; Dropped: why. One line.'),
-        waits_on: z.string().optional().describe('Blocked: the Needs-you item (its id) or the task ("#12") it waits on.'),
-        task: z.string().optional().describe('work: the task doing it (#12 or its id); its end closes the item.'),
+        waits_on: z.string().optional().describe(STATUS_WAITS_ON),
+        task: z.string().optional().describe(STATUS_ITEM_TASK),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
         attachments: z.array(z.object({

@@ -41,6 +41,14 @@ throttled as Lighthouse's mobile profile (CPU 4×, 150 ms RTT, 1.6/0.75 Mb/s), t
 
 - [dictation-latency-2026-12-10.json](dictation-latency-2026-12-10.json) — median 1.13 s at 700 ms, 0.97 s at 500 ms (task #1384).
 
+## Push close budget (tests/push-close-budget-live.browser.test.ts)
+
+`push-close-budget-<date>.json`: whether closing a notification from a silent push (no notification shown) makes
+real Google Chrome show its own "This site has been updated in the background" notification, over Google's push
+service (`KARMAX_RUN_LIVE=1`). Wiki `features/push-and-voice` § What rings, and how.
+
+- [push-close-budget-2026-12-17.json](push-close-budget-2026-12-17.json) — Chrome 159: 30 closes in a row of the only notification and 5 with another showing forced none (task #1546).
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install

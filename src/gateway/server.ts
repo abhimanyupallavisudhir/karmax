@@ -67,6 +67,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { validTimeZone } from '../domain/ring-policy.js';
+import { pushTag } from '../domain/alert-text.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
@@ -337,6 +339,8 @@ export interface GatewayDeps {
   nativePush?: import('../collaboration/native-push.js').NativePush;
   /** The desktop apps' push over their `/ws` connections (src/collaboration/desktop-push.ts), shared with the push adapter. */
   desktopPush?: import('../collaboration/desktop-push.js').DesktopPushSockets;
+  /** Who is at a console page now (src/collaboration/presence.ts): their devices' rings wait. */
+  presence?: import('../collaboration/presence.js').PresenceBoard;
   /** A test alert to each of a person's devices, and each push service's answer (PushDeliveryAdapter.test). */
   pushTest?: (userId: string, urgency: import('../domain/types.js').Urgency) => Promise<import('../domain/types.js').PushSend[]>;
   remoteAccess?: RemoteAccessController;
@@ -443,7 +447,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // takes the human subject; linking needs the person themself.
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
-  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test') return 'none';
+  if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test'
+    || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   if (p === '/api/invitations/accept') return 'none';
@@ -1157,6 +1162,8 @@ function offlineEditOrigin(raw: unknown): OfflineEditOrigin | undefined {
 
 export class Gateway {
   private sessions = new Map<string, Session>();
+  /** The time zone each person's pages last reported (quiet hours): written only when it changes. */
+  private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
   /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
@@ -1538,6 +1545,8 @@ export class Gateway {
     let answered = true;
     let forgetPushDevice: (() => void) | undefined;
     lifetime.add(() => forgetPushDevice?.());
+    const pageId = crypto.randomUUID();
+    lifetime.add(() => this.deps.presence?.leave(pageId));
     ws.on('pong', () => { answered = true; });
     const pinger = setInterval(() => {
       try {
@@ -1569,6 +1578,17 @@ export class Gateway {
             ws.send(JSON.stringify(push));
             return true;
           });
+          return;
+        }
+        // A person's page says whether it is shown and was just used (presence.ts), and its time zone (quiet hours).
+        if (message?.type === 'presence') {
+          if (!person || lifetime.closed) return;
+          this.deps.presence?.report(pageId, auth.userId!, { visible: message.visible === true, active: message.active === true });
+          const timeZone = validTimeZone(message.timeZone);
+          if (timeZone && this.knownTimeZones.get(auth.userId!) !== timeZone) {
+            this.knownTimeZones.set(auth.userId!, timeZone);
+            if (await this.deps.store.userTimeZone(auth.userId!) !== timeZone) await this.deps.store.setUserTimeZone(auth.userId!, timeZone);
+          }
           return;
         }
         if (message?.type === 'watch') {
@@ -5714,8 +5734,11 @@ export class Gateway {
           { unreadOnly: url.searchParams.get('unread') === '1', limit: Number(url.searchParams.get('limit') ?? 200) }));
         const headers = await store.taskHeaders(items.map((item) => item.taskId));
         const asks = await store.inboxAsks(items);
+        // What its notification says (the console's own popup: the same words and tag as a push).
+        const alerts = await store.inboxAlerts(items.filter((item) => item.unread), await this.siteName);
         return this.json(res, 200, (await __asyncCollections.map(items, async (item) => {
-          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}) };
+          return { ...item, task: headers.get(item.taskId), ...(asks.has(item.id) ? { ask: asks.get(item.id) } : {}),
+            ...(alerts.has(item.id) ? { alert: { ...alerts.get(item.id)!, tag: pushTag(item.taskId) } } : {}) };
         })));
       }
       if (p === '/api/inbox' && method === 'PATCH') {
@@ -5754,10 +5777,12 @@ export class Gateway {
             && Object.entries(value as object).every(([key, on]) => ['low', 'normal', 'high', 'critical'].includes(key) && typeof on === 'boolean');
           for (const field of ['emailUrgencies', 'pushUrgencies'])
             if (!byUrgency(b[field])) return this.json(res, 400, { error: `${field} must map urgency levels to booleans` });
+          if (b.quietHours !== undefined && typeof b.quietHours !== 'boolean') return this.json(res, 400, { error: 'quietHours must be true or false' });
           const previous = (await store.getDeliveryPreferences(subject.userId, requestedScope.organizationId));
           return this.json(res, 200, (await store.setDeliveryPreferences({ userId: subject.userId, organizationId: requestedScope.organizationId,
             emailUrgencies: b.emailUrgencies ?? previous.emailUrgencies,
             pushUrgencies: { ...previous.pushUrgencies, ...b.pushUrgencies },
+            quietHours: b.quietHours === undefined ? previous.quietHours !== false : b.quietHours,
             // A field the body leaves out keeps its value: a save changes what it names.
             browser: b.browser === undefined ? previous.browser : b.browser !== false,
             email: b.email === undefined ? previous.email : Boolean(b.email),
@@ -5771,6 +5796,19 @@ export class Gateway {
       if (p === '/api/push/key' && method === 'GET') {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
+      }
+      // What the person's devices should still show (#1546): the service worker and every page close the rest.
+      if (p === '/api/push/open-tags' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, { tags: await store.openPushTags(subject.userId) });
+      }
+      // A notification was tapped or swiped away (the service worker, the desktop app): kept on its push log row.
+      if (p === '/api/push/events' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        if (typeof b.id !== 'string' || b.id.length > 64 || !['opened', 'dismissed'].includes(String(b.event)))
+          return this.json(res, 400, { error: 'Pass {id, event: opened|dismissed}' });
+        return this.json(res, 200, { recorded: await store.recordPushInteraction(subject.userId, b.id, b.event as 'opened' | 'dismissed') });
       }
       // The push log (7 days): each push to each of the person's devices and what its push service answered.
       if (p === '/api/user/push-sends' && method === 'GET') {
@@ -9225,6 +9263,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             message: String(b.message ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
             ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
           }));
         } catch (error) {
@@ -9237,6 +9276,7 @@ export class Gateway {
           to: Array.isArray(b.to) ? b.to.map(String) : [],
           message: String(b.message ?? ''),
           ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+          ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
           ...(Array.isArray(b.agents) ? { agents: b.agents } : {}),
         }));
       }

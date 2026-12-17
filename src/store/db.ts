@@ -95,6 +95,7 @@ import {
   PushSubscriptionRecord,
   PushSend,
   PushSendRecord,
+  PushSendKind,
   Urgency,
   OrganizationIdentityPolicy,
   WorldCheckpoint,
@@ -120,6 +121,7 @@ import {
   urgencyRank,
 } from '../domain/types.js';
 import { resourceDriver } from '../domain/resource-drivers.js';
+import { alertText, pushTag, tagTaskId, type AlertText } from '../domain/alert-text.js';
 import {
   COMPUTE_MARKUP_MAX_PERCENT,
   COMPUTE_PACK,
@@ -1418,7 +1420,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS push_sends (
         id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
         inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
-        service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT
+        service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT,
+        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
       CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
@@ -1931,6 +1934,12 @@ export class Store {
     // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
     const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
     if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
+    // What each push was (#1546): its notification's tag and level, a ring or the close of one, and whether it was tapped or swiped away.
+    const sendCols = await this.db.prepare('PRAGMA table_info(push_sends)').all() as { name: string }[];
+    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER']] as const)
+      if (!sendCols.some(column => column.name === name)) await this.db.exec(`ALTER TABLE push_sends ADD COLUMN ${name} ${type}`);
+    // The person's time zone, as their browser says (#1546: quiet hours are theirs).
+    if (!preferenceCols.some(column => column.name === 'timeZone')) await this.db.exec('ALTER TABLE user_preferences ADD COLUMN timeZone TEXT');
     // To-do items got a title and a markdown body (wiki features/task-status):
     // an item from before keeps its text as its title, a long one is split.
     const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
@@ -6655,6 +6664,28 @@ export class Store {
   }
 
   /**
+   * What a notification about each row says (src/domain/alert-text.ts, #1546):
+   * a title saying what to do and the task it is about, from templates, never
+   * an agent's own words. The push, the console's own popup and the replay use it.
+   */
+  async inboxAlerts(items: readonly InboxItem[], siteName?: string): Promise<Map<string, AlertText>> {
+    const out = new Map<string, AlertText>();
+    const headers = await this.taskHeaders(items.filter((item) => !item.subject).map((item) => item.taskId));
+    const organizations = new Map<string, string | undefined>();
+    for (const item of items) {
+      if (!organizations.has(item.organizationId)) organizations.set(item.organizationId, (await this.getOrganization(item.organizationId))?.name);
+      const event = item.subject ? undefined : (await this.eventBySeq(item.taskId, item.eventSeq));
+      const header = headers.get(item.taskId);
+      out.set(item.id, alertText({ kind: item.kind, subject: item.subject as Record<string, unknown> | undefined,
+        ...(header ? { task: { ...(header.num != null ? { num: header.num } : {}), title: header.title, ...(header.status ? { status: header.status } : {}) } } : {}),
+        ...(event ? { event: { type: event.type, payload: event.payload as Record<string, unknown> } } : {}),
+        ...(organizations.get(item.organizationId) ? { organizationName: organizations.get(item.organizationId) } : {}),
+        ...(siteName ? { siteName } : {}) }));
+    }
+    return out;
+  }
+
+  /**
    * What needs this person in this organization now: task id → the kinds of the
    * live asks routed to them, and when the newest arrived. A hold on the person
    * (review, input, approval, assignment) is a live ask by construction: its
@@ -6929,7 +6960,7 @@ export class Store {
   async getDeliveryPreferences(userId: string, organizationId: string): Promise<DeliveryPreferences> {
     const r = (await this.db.prepare('SELECT json FROM delivery_preferences WHERE userId=? AND organizationId=?').get(userId, organizationId)) as any;
     const stored: DeliveryPreferences = r ? JSON.parse(r.json) : { userId, organizationId, browser: true, email: false, slack: false, routine: true };
-    return { ...stored, pushUrgencies: { ...PUSH_DEFAULT_URGENCIES, ...stored.pushUrgencies } };
+    return { ...stored, pushUrgencies: { ...PUSH_DEFAULT_URGENCIES, ...stored.pushUrgencies }, quietHours: stored.quietHours !== false };
   }
 
   /**
@@ -7119,25 +7150,100 @@ export class Store {
   static readonly PUSH_LOG_MS = 7 * 86_400_000;
 
   /** Keep what each push service answered (the push log, wiki features/push-and-voice § Push log); older than 7 days goes. */
-  async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean }): Promise<void> {
+  async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean;
+    tag?: string; urgency?: Urgency; kind?: PushSendKind }): Promise<void> {
     if (!sends.length) return;
     return this.db.transaction(async () => {
       (await this.db.prepare('DELETE FROM push_sends WHERE at<?').run(about.at - Store.PUSH_LOG_MS));
-      for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('pushsend'), userId, send.deviceId, about.at, about.inboxId ?? null, about.taskId ?? null,
-          about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null));
+      for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail,
+        tag, urgency, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(send.id ?? newId('pushsend'), userId, send.deviceId, about.at,
+          about.inboxId ?? null, about.taskId ?? null, about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null,
+          about.tag ?? null, about.urgency ?? null, about.kind ?? (about.test ? 'test' : 'ring')));
     });
+  }
+
+  /**
+   * A notification was tapped or swiped away on a device (the service worker
+   * reports it with the send's id, #1546): what Chrome weighs a site by, kept
+   * so we see it too. Only the person's own sends; the first of each counts.
+   */
+  async recordPushInteraction(userId: string, sendId: string, event: 'opened' | 'dismissed', at = Date.now()): Promise<boolean> {
+    const column = event === 'opened' ? 'openedAt' : 'dismissedAt';
+    return Number((await this.db.prepare(`UPDATE push_sends SET ${column}=? WHERE id=? AND userId=? AND ${column} IS NULL`)
+      .run(at, sendId, userId)).changes) > 0;
+  }
+
+  /** Non-critical rings a person got since `since` (one per notification, however many devices took it): the daily cap. */
+  async pushRingsSince(userId: string, since: number): Promise<number> {
+    const row = (await this.db.prepare(`SELECT COUNT(*) n FROM (SELECT DISTINCT at, tag FROM push_sends WHERE userId=? AND at>=?
+      AND kind='ring' AND outcome='accepted' AND (urgency IS NULL OR urgency<>'critical')) rings`).get(userId, since)) as { n: number | string } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** The last notification a tag showed on a person's devices (a ring, not a close; a day at most), for whether a new one alerts again. */
+  async lastPushRing(userId: string, tag: string, since = Date.now() - 86_400_000): Promise<{ at: number; urgency: Urgency } | undefined> {
+    const row = (await this.db.prepare(`SELECT at, urgency, kind FROM push_sends WHERE userId=? AND tag=? AND at>=? AND outcome='accepted'
+      AND kind IN ('ring', 'clear') ORDER BY at DESC LIMIT 1`).get(userId, tag, since)) as { at: number | string; urgency?: string | null; kind: string } | undefined;
+    return row && row.kind === 'ring' ? { at: Number(row.at), urgency: normalizeUrgency(row.urgency) } : undefined;
+  }
+
+  /** What a person's devices should still show: the tag of each task or notice with an unread Inbox row. */
+  async openPushTags(userId: string): Promise<string[]> {
+    return ((await this.db.prepare('SELECT DISTINCT taskId FROM inbox WHERE userId=? AND unread=1').all(userId)) as Array<{ taskId: string }>)
+      .map((row) => pushTag(String(row.taskId)));
+  }
+
+  /**
+   * Notifications to close (#1546): each tag whose last send in the past day
+   * rang a person's devices, while nothing about it is unread any more —
+   * answered, withdrawn, read on another device, or the task ended. The devices
+   * the ring reached get a close; once it is recorded the tag is settled.
+   */
+  async pushClearsDue(now = Date.now()): Promise<Array<{ userId: string; tag: string; taskId: string; deviceIds: string[]; urgency: Urgency }>> {
+    const rows = (await this.db.prepare(`SELECT userId, tag, at, kind, deviceId, urgency FROM push_sends
+      WHERE at>=? AND tag IS NOT NULL AND kind IN ('ring', 'clear') AND outcome='accepted' ORDER BY at DESC`)
+      .all(now - 86_400_000)) as Array<{ userId: string; tag: string; at: number | string; kind: string; deviceId: string; urgency?: string | null }>;
+    const latest = new Map<string, { userId: string; tag: string; at: number; kind: string; deviceIds: string[]; urgency: Urgency }>();
+    for (const row of rows) {
+      const key = `${row.userId}\0${row.tag}`;
+      const seen = latest.get(key);
+      if (!seen) latest.set(key, { userId: String(row.userId), tag: String(row.tag), at: Number(row.at), kind: String(row.kind),
+        deviceIds: [String(row.deviceId)], urgency: normalizeUrgency(row.urgency) });
+      else if (seen.at === Number(row.at) && seen.kind === row.kind) seen.deviceIds.push(String(row.deviceId));
+    }
+    const due: Array<{ userId: string; tag: string; taskId: string; deviceIds: string[]; urgency: Urgency }> = [];
+    for (const send of latest.values()) {
+      const taskId = tagTaskId(send.tag);
+      if (send.kind !== 'ring' || !taskId) continue;
+      const open = (await this.db.prepare('SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND unread=1 LIMIT 1').get(send.userId, taskId));
+      if (!open) due.push({ userId: send.userId, tag: send.tag, taskId, deviceIds: [...new Set(send.deviceIds)], urgency: send.urgency });
+    }
+    return due;
+  }
+
+  /** The person's time zone, as their browser last said (quiet hours). */
+  async userTimeZone(userId: string): Promise<string | undefined> {
+    const row = (await this.db.prepare('SELECT timeZone FROM user_preferences WHERE userId=?').get(userId)) as { timeZone?: string | null } | undefined;
+    return row?.timeZone ? String(row.timeZone) : undefined;
+  }
+
+  async setUserTimeZone(userId: string, timeZone: string): Promise<void> {
+    (await this.db.prepare(`INSERT INTO user_preferences (userId, timeZone) VALUES (?, ?)
+      ON CONFLICT(userId) DO UPDATE SET timeZone=excluded.timeZone`).run(userId, timeZone));
   }
 
   /** A person's push log, newest first (7 days). */
   async listPushSends(userId: string, opts: { limit?: number; deviceId?: string } = {}): Promise<PushSendRecord[]> {
     const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
       .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
-      Array<Record<'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test', string | number | null>>;
-    return rows.map((row) => ({ deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
+      Array<Record<'id' | 'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test'
+        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'dismissedAt', string | number | null>>;
+    return rows.map((row) => ({ id: String(row.id), deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
       ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
       ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
-      ...(Number(row.test) ? { test: true } : {}) }));
+      ...(Number(row.test) ? { test: true } : {}), ...(row.tag ? { tag: String(row.tag) } : {}),
+      ...(row.urgency ? { urgency: normalizeUrgency(row.urgency) } : {}), ...(row.kind ? { kind: String(row.kind) as PushSendKind } : {}),
+      ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
   }
 
   /** Each of a person's devices with its last send (the push log). */
@@ -7771,7 +7877,7 @@ export class Store {
     }
   }
 
-  async claimDelivery(now = Date.now()): Promise<{ id: string; inbox: InboxItem; channel: DeliveryChannel; attempts: number } | undefined> {
+  async claimDelivery(now = Date.now()): Promise<{ id: string; inbox: InboxItem; channel: DeliveryChannel; attempts: number; queuedAt: number } | undefined> {
     return this.db.transaction(async () => {
 
     (await this.db.exec('BEGIN IMMEDIATE'));
@@ -7790,7 +7896,7 @@ export class Store {
         return undefined;
       }
       (await this.db.exec('COMMIT'));
-      return { id: row.id, channel: row.channel, attempts: Number(row.attempts), inbox: rowToInbox({
+      return { id: row.id, channel: row.channel, attempts: Number(row.attempts), queuedAt: Number(row.createdAt), inbox: rowToInbox({
         id: row.inboxId, organizationId: row.organizationId, userId: row.userId, eventSeq: row.eventSeq,
         taskId: row.taskId, kind: row.kind, urgency: row.urgency, unread: row.unread, actionable: row.actionable,
         subject: row.subject,
@@ -7811,6 +7917,13 @@ export class Store {
       .run(Date.now(), id));
   
     });
+  }
+
+  /** Not yet (a ring held for its grace minute, a person at a page, quiet hours): due again at `until`, no attempt counted. */
+  async deferDelivery(id: string, until: number): Promise<void> {
+    // Not an error: deliveryFailures lists the rows that have one.
+    (await this.db.prepare("UPDATE delivery_outbox SET state='pending', nextAt=?, claimedAt=NULL, lastError=NULL WHERE id=? AND state='sending'")
+      .run(until, id));
   }
 
   async failDelivery(id: string, message: string, attempts: number): Promise<void> {
