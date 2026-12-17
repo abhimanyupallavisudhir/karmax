@@ -33,7 +33,7 @@ for (const [signal, entry] of cancellationCases) {
         reflectAcceptedTaskAction: (...args) => reflected.push(args),
         taskActionLabel: () => 'Cancel', taskRecord: () => ({ title: 'Scheduled task' }),
         toast() {}, setTimeout() {}, refreshTask() {}, refreshTasks() {},
-        wireOrgControls() {}, wireTaskStore() {}, scrollToHashedTagSection() {}, wirePromptAttachments() {}, wireAttachmentPicker() {},
+        wireOrgControls() {}, wireTaskStore() {}, scrollToHashedTagSection() {}, restoreBackTop() {}, wirePromptAttachments() {}, wireAttachmentPicker() {},
         renderAttachmentChips() {}, requestTaskFormDefaults() {}, applyCursor() {}, wireNewTaskComposer() {}, wireInboxNotices() {},
         esc: text => text,
       });

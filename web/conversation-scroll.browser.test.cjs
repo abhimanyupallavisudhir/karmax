@@ -21,6 +21,7 @@ function fn(name) {
     await page.setContent('<div id="main"></div><div id="overlay-root"></div><div id="modal-root"></div>');
     await page.addStyleTag({ path: path.join(__dirname, 'styles.css') });
     await page.addStyleTag({ content: '#main { height: 600px; } .entry { min-height:100px; } pre { height:300px; }' });
+    await page.addScriptTag({ path: path.join(__dirname, 'markdown.js') });
     await page.evaluate(() => {
       window.$ = (s) => document.querySelector(s);
       window.S = { view: { taskId: 'a', title: 'Conversation', actions: [] }, taskTab: 'checkin' };

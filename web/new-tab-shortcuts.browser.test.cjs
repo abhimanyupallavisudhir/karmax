@@ -119,7 +119,7 @@ runNewTabShortcuts('new-tab shortcuts', async ({ page, shots, chip, tap, doubleT
   await page.keyboard.press('Enter');
   const row = await opened();
   assert.equal(row.length, 1, 'tap, Enter on a row: one new tab');
-  assert.match(row[0][0], /^http:\/\/console\.test\/org\/workspace\/tasks\/1$/, 'the row’s task');
+  assert.match(row[0][0], /^http:\/\/console\.test\/org\/workspace\/tasks\/1\?back=%2Forg%3Fq%3D$/, 'the row’s task, told the list it came from');
   assert.equal(await path(), home, 'the list stays');
 
   // ── two taps lock it ──
