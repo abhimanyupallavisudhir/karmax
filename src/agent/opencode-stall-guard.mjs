@@ -25,6 +25,16 @@
  * (lostResponseNote), and the earlier lost ones are left out; when
  * LOST_RESPONSES_LIMIT came in a row anyway, the session's request is stopped.
  *
+ * 3. A provider that fails requests (its stream dropped, a 5xx or a 429) is
+ * told apart from a model that answers with nothing (so-arena#6: OpenRouter
+ * dropped every request of a ~600K-token Gemini conversation after ~2.5
+ * minutes of thinking, and each try read as an empty response). Each such
+ * retry is counted in KARMAX_OPENCODE_PROVIDER_FILE (providerTrace), with the
+ * conversation's size and the steps finished since, for the adapter to read.
+ * When the turn continues a conversation the provider already failed at this
+ * size (KARMAX_OPENCODE_STUCK_CONTEXT) and nothing has finished since, the
+ * first new failure stops the session (record `stuck`) instead of retrying.
+ *
  * Dependency-free: it runs from the world's injection directory in a sandbox,
  * as the attachments plugin does. Its only export is the plugin (OpenCode may
  * load every export of a plugin module as one); the rules it applies hang off
@@ -144,6 +154,101 @@ function noteLostResponses(messages, now = Date.now()) {
     outputTokens: (Number(info.tokens?.output) || 0) + (Number(info.tokens?.reasoning) || 0), at: now };
 }
 
+/** A retry OpenCode makes because its provider failed the request: the
+ * stream dropped, a 5xx, a 429, or a request left silent (SILENT). Not a
+ * response the model finished with nothing in it (those are `lost`, above). */
+const PROVIDER_FAILURE = /\b(?:5\d\d|429)\b|network connection lost|connection (?:reset|closed|lost|terminated)|provider_unavailable|overloaded|too many requests|rate.?limit|stream (?:error|ended|closed|terminated)|ECONNRESET|socket hang up|other side closed|\bterminated\b|SSE read timed out|headers timed out|ProviderResponseStreamError/i;
+
+/** Two conversation sizes are the same when within this share of the larger. */
+const SAME_CONTEXT = 0.1;
+function sameContext(a, b) {
+  return Number(a) > 0 && Number(b) > 0 && Math.abs(a - b) <= SAME_CONTEXT * Math.max(a, b);
+}
+
+/** A provider's error as people may read it: no keys, tokens or long opaque strings, at most 200 characters. */
+function scrub(text) {
+  return String(text ?? '')
+    .replace(/\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{8,}/g, '[redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]')
+    .replace(/(\b(?:(?:api[_-]?)?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',}&]+/gi, '$1[redacted]')
+    .replace(/[A-Za-z0-9+/_=-]{40,}/g, '[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+/** The tokens a finished step sent: the conversation's size when it was asked. */
+function stepContext(tokens) {
+  const size = (Number(tokens?.input) || 0) + (Number(tokens?.cache?.read) || 0);
+  return size > 0 ? size : 0;
+}
+
+/** The conversation's size from the messages OpenCode is about to send: its newest finished step's. */
+function messagesContext(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const info = messages[i]?.info;
+    if (info?.role === 'assistant' && info.finish && stepContext(info.tokens)) return stepContext(info.tokens);
+  }
+  return 0;
+}
+
+function newTrace(sessionID) {
+  return { sessionID, drops: 0, dropsSinceStep: 0, finished: 0, context: 0, error: '', at: 0 };
+}
+
+/** What the provider did to a session's requests in this process: updated by
+ * one of OpenCode's bus events, returned when it changed, else undefined.
+ * A finished step (`step-finish`) resets the drops since one and sets the
+ * conversation's size; a provider failure's retry (`session.status`
+ * `retry`) counts one drop, with its error. `traces` holds each session's. */
+function providerTrace(traces, event, now = Date.now()) {
+  const props = event?.properties ?? {};
+  if (event?.type === 'message.part.updated' && props.part?.type === 'step-finish') {
+    const part = props.part;
+    const trace = traces.get(part.sessionID) ?? newTrace(part.sessionID);
+    trace.steps ??= new Set();
+    if (trace.steps.has(part.id)) return undefined;
+    trace.steps.add(part.id);
+    trace.finished++;
+    trace.dropsSinceStep = 0;
+    trace.context = stepContext(part.tokens) || trace.context;
+    traces.set(part.sessionID, trace);
+    return trace;
+  }
+  if (event?.type !== 'session.status' || !props.sessionID || props.status?.type !== 'retry') return undefined;
+  const message = String(props.status.message ?? '');
+  if (!PROVIDER_FAILURE.test(message)) return undefined;
+  const trace = traces.get(props.sessionID) ?? newTrace(props.sessionID);
+  trace.drops++;
+  trace.dropsSinceStep++;
+  trace.error = scrub(message);
+  trace.at = now;
+  traces.set(props.sessionID, trace);
+  return trace;
+}
+
+/** The record that stops a session at its first provider failure since it
+ * continued, at the size the provider already failed it, with nothing
+ * finished since; else undefined. `stuck`: that size (KARMAX_OPENCODE_STUCK_CONTEXT). */
+function stuckRecord(trace, stuck, now = Date.now()) {
+  if (!trace?.dropsSinceStep || trace.finished || !sameContext(trace.context, Number(stuck))) return undefined;
+  return { sessionID: trace.sessionID, kind: 'stuck', drops: trace.drops, context: trace.context, error: trace.error, at: now };
+}
+
+/** The trace as the adapter reads it (no step ids). */
+function traceRecord(trace) {
+  const { steps: _steps, ...record } = trace;
+  return record;
+}
+
+/** Leave the adapter what it reads (a missing file only says less). */
+function writeFile(file, record) {
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(record));
+    fs.renameSync(`${file}.tmp`, file);
+  } catch { /* the turn still ends; the adapter then says less */ }
+}
+
 /** Leave the adapter the record of why the turn stopped (a missing file only says less). */
 function writeRecord(record) {
   const file = process.env.KARMAX_OPENCODE_STALL_FILE;
@@ -157,15 +262,36 @@ function writeRecord(record) {
 const plugin = async (input) => {
   const client = input?.client;
   const seen = new Map();
+  const traces = new Map();
+  const stuck = Number(process.env.KARMAX_OPENCODE_STUCK_CONTEXT) || 0;
+  let stopped = false;
   return {
     event: async ({ event }) => {
+      const trace = providerTrace(traces, event);
+      if (trace) {
+        writeFile(process.env.KARMAX_OPENCODE_PROVIDER_FILE, traceRecord(trace));
+        const record = stopped ? undefined : stuckRecord(trace, stuck);
+        if (record) {
+          stopped = true;
+          writeRecord(record);
+          await client?.session?.abort({ path: { id: record.sessionID } }).catch(() => undefined);
+          return;
+        }
+      }
       const record = stallRecord(seen, event);
-      if (!record) return;
+      if (!record || stopped) return;
       writeRecord(record);
       await client?.session?.abort({ path: { id: record.sessionID } }).catch(() => undefined);
     },
     'experimental.chat.messages.transform': async (_input, output) => {
       if (!Array.isArray(output?.messages)) return;
+      // The size of the conversation about to be sent, before any step of this process finished.
+      const sessionID = output.messages.at(-1)?.info?.sessionID;
+      if (sessionID) {
+        const trace = traces.get(sessionID) ?? newTrace(sessionID);
+        if (!trace.finished) trace.context = messagesContext(output.messages) || trace.context;
+        traces.set(sessionID, trace);
+      }
       const record = noteLostResponses(output.messages);
       if (!record) return;
       writeRecord(record);
@@ -180,4 +306,9 @@ plugin.STALLED_ATTEMPTS = STALLED_ATTEMPTS;
 plugin.noteLostResponses = noteLostResponses;
 plugin.lostResponseNote = lostResponseNote;
 plugin.LOST_RESPONSES_LIMIT = LOST_RESPONSES_LIMIT;
+plugin.providerTrace = providerTrace;
+plugin.stuckRecord = stuckRecord;
+plugin.scrub = scrub;
+plugin.sameContext = sameContext;
+plugin.messagesContext = messagesContext;
 export default plugin;

@@ -147,6 +147,52 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await finish(handle);
   }, 60_000);
 
+  // so-arena#6: Agent 1 ran on OpenCode, which cannot read a message mid-turn and
+  // ends its turn to hand one over. The quiet notices "Agent 0 started/stopped
+  // working" ended its turns with nothing said, and no turn followed.
+  it('an agent that ends its turn to hand over a message (ACP) works on through the main agent starting and stopping', async () => {
+    const repo = await h.makeRepo('acp-peer');
+    const taskId = newId('task');
+    const handle = await start(taskId, input({ taskId, repo, title: 'ACP peer', prompt: 'Work.\n@sleep 2500\n@write a.txt :: x' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    await callAgent1(handle, 'Rewrite it.\n@acpsleep 12000\n@say agent 1 finished the rewrite');
+    await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
+    // The main agent stops while Agent 1 works; then Ann gives it more, so it starts and stops again.
+    const notices = async () => (await view(handle)).messages.filter((m: any) => m.id.startsWith('prn-peer') && m.to?.includes('agent:agent-1'))
+      .map((m: any) => m.text.split(' ').slice(0, 3).join(' '));
+    await expect.poll(notices, { timeout: 15_000 }).toContain('Agent 0 stopped');
+    await say(handle, { id: 'ann-main', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text: 'And b.\n@sleep 300', to: ['agent:do'] });
+    await expect.poll(async () => (await notices()).filter((n: string) => n === 'Agent 0 stopped').length, { timeout: 15_000 }).toBe(2);
+    expect(await notices()).toContain('Agent 0 started');
+    // Agent 1 was still at work through all of it, and answers Ann.
+    expect(agent1(await view(handle))?.state).toBe('running');
+    await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.author === 'agent-1' && m.role === 'agent')?.text,
+      { timeout: 30_000 }).toContain('agent 1 finished the rewrite');
+    // One turn: never ended early, never restarted.
+    const v = await view(handle);
+    expect(v.messages.filter((m: any) => m.author === 'agent-1' && m.role === 'agent')).toHaveLength(1);
+    await finish(handle);
+  }, 90_000);
+
+  // The same agent still hands a message that calls it over at once: it ends its
+  // turn, and its next turn starts with that message.
+  it('an agent that ends its turn to hand over a message (ACP) gets a next turn for a message that calls it', async () => {
+    const repo = await h.makeRepo('acp-call');
+    const taskId = newId('task');
+    const handle = await start(taskId, input({ taskId, repo, title: 'ACP call', prompt: 'Work.\n@sleep 20000' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    await callAgent1(handle, 'Rewrite it.\n@acpsleep 20000\n@say agent 1 never got here');
+    await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
+    await say(handle, { id: 'ann-a1', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(),
+      text: 'Use the new brief instead.\n@say agent 1 took the new brief', to: ['agent:agent-1'] });
+    await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.author === 'agent-1' && m.role === 'agent')?.text,
+      { timeout: 30_000 }).toContain('agent 1 took the new brief');
+    // Its first turn ended with nothing said, before its work was done.
+    expect((await view(handle)).messages.filter((m: any) => m.author === 'agent-1' && m.role === 'agent').map((m: any) => m.text))
+      .toEqual([expect.stringContaining('agent 1 took the new brief')]);
+    await finish(handle);
+  }, 90_000);
+
   it('two agents may exchange 20 messages until a person speaks; the 21st calls no one and its sender is told', async () => {
     const repo = await h.makeRepo('cap');
     const taskId = newId('task');

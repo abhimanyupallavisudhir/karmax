@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 const src = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+require('./recipients.js'); // globalThis.TavyaRecipients, as the shell loads it
 
 function extractFn(name) {
   const start = src.indexOf(`function ${name}(`);
@@ -42,7 +43,7 @@ global.S = {
   ],
 };
 global.ICON = { stop: '<svg></svg>' };
-for (const fn of ['defaultRecipientFor', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
+for (const fn of ['defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
   'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry',
   'activeAgentsHtml', 'waitingText', 'needsYou', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
   'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
@@ -103,13 +104,18 @@ assert.strictEqual(participantLabelOf('agent-3', view), 'Agent 3');
 const legacy = { taskId: 't', messages: [], transcripts: [{ role: 'do', label: 'Do agent', messages: [] }, { role: 'confirm', label: 'Confirm agent', messages: [] }] };
 assert.deepStrictEqual(taskTranscripts(legacy).map((t) => t.role), ['do', 'confirm']);
 
-// Unaddressed text replies to the helper that asked you, until you have spoken.
+// Unaddressed text replies to the helper that asked you, until you speak to another agent.
 const asked = { participants: view.participants, messages: [
   { id: 'q', role: 'agent', author: 'agent-3', to: ['user:user-1'], text: 'Which region?', ts: 1 }] };
 assert.strictEqual(defaultRecipientFor(asked), 'agent:agent-3');
 asked.messages.push({ id: 'r', role: 'user', author: 'user:user-1', text: 'EU', ts: 2 });
 assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
 assert.deepStrictEqual(composeRecipients('EU', [], 'agent:agent-3'), ['agent:agent-3']);
+// Words you addressed to it keep you talking to it: your next ones go there too (so-arena#6).
+assert.strictEqual(defaultRecipientFor({ messages: [...asked.messages, { id: 'r1', role: 'user', author: 'user:user-1', to: ['agent:agent-3'], text: 'EU', ts: 2 }] }), 'agent:agent-3');
+// Another person speaking changes nothing for you.
+assert.strictEqual(defaultRecipientFor({ messages: [...asked.messages, { id: 'r1', role: 'user', author: 'user:user-1', to: ['agent:agent-3'], text: 'EU', ts: 2 },
+  { id: 'r2', role: 'user', author: 'user:user-2', to: ['agent:do'], text: 'Bea here', ts: 3 }] }), 'agent:agent-3');
 // A helper asking whoever created the task (escalate_to_human's default) or a
 // group asks you too.
 asked.messages.push({ id: 'q2', role: 'agent', author: 'agent-3', to: ['@creator'], text: 'Which zone?', ts: 3 });
@@ -140,11 +146,11 @@ assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
   // An agent called in but not yet spoken (queued, working) is in the conversation too.
   assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'queued' }], []), 'Message Agent 0');
   assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'running' }], []), 'Message Agent 0');
-  // A helper asked you: reply to it, until you answer.
+  // A helper asked you: reply to it; once you answer, you are still talking to it (so-arena#6).
   const msgs = [{ id: 'q', role: 'agent', author: 'agent-1', to: ['user:user-1'], text: 'Which region?', ts: 1 }];
   assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');
   msgs.push({ id: 'r', role: 'user', author: 'user:user-1', to: ['agent:agent-1'], text: 'EU', ts: 2 });
-  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 1');
   // Asked through a group (@creator) too; the main agent speaking takes it back.
   msgs.push({ id: 'q2', role: 'agent', author: 'agent-1', to: ['@creator'], text: 'Which zone?', ts: 3 });
   assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');

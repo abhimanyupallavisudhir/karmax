@@ -50,7 +50,7 @@ const COMMAND_MS = 75_000;
 
 export interface BrowserSettings {
   sharing: PersonalSharing;
-  /** Sites nobody decided on: ask first, or allow (sensitive sites stay blocked either way). */
+  /** Sites nobody decided on: ask first, or allow (sensitive sites ask either way, until allowed per site). */
   otherSites: 'ask' | 'allow';
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */
@@ -245,20 +245,38 @@ export class PersonBrowser {
         settings = await this.siteAllowed(context, String(args.url), settings);
       }
       let approved: Record<string, unknown> | undefined;
-      for (let round = 0; round < 3; round++) {
+      // What is sent: the agent's command, or, once a page it led to is allowed, that page (`went`).
+      let command: { name: string; args: Record<string, unknown> } = { name: action, args };
+      let went: string | undefined;
+      for (let round = 0; round < 4; round++) {
         const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: action, args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
           await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined,
             approved ? String(approved.label) : undefined);
-          return answer(result.data, ownerName);
+          return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
         }
-        const code = String(result.code ?? 'failed');
+        let code = String(result.code ?? 'failed');
+        // The extension decides from the same policy (browser-extension/lib/policy.js), but one
+        // published before sensitive sites were asked about refuses them as blocked: tavya's own
+        // verdict decides, so only a site the person blocked (or tavya itself) is refused.
+        if (code === 'blocked' && typeof result.url === 'string' && access(settings, result.url, this.deps.consoleHosts()).access !== 'blocked') code = 'needs_site';
         if (code === 'needs_site') {
-          settings = await this.siteAllowed(context, String(result.url ?? ''), settings);
-          // Opening the page was refused before it happened: open it now. An action that led there is the agent's to repeat.
-          if (action === 'new_page' || action === 'navigate_page') continue;
-          throw new Refused('site_allowed', `${String(result.site)} is allowed now; the page did not go there. Repeat what took it there.`);
+          const url = String(result.url ?? '');
+          settings = await this.siteAllowed(context, url, settings);
+          // Refused before anything happened (opening a page, or acting on one that was on its way
+          // there): sent again, it happens now.
+          if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
+          // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
+          if (result.acted === true && result.method === 'GET') {
+            went = `Done; the page then went to ${siteFromUrl(url) || url}, which ${ownerName} allowed when asked.`;
+            command = { name: 'navigate_page', args: { type: 'url', url, ...(typeof args.page_id === 'number' ? { page_id: args.page_id } : {}) } };
+            continue;
+          }
+          // A form sent there (POST) is not sent twice; and an extension too old to say whether it acted is not second-guessed.
+          throw new Refused('site_allowed', result.acted === true
+            ? `${String(result.site)} is allowed now, but the page did not go there (a form is not sent twice). Repeat what took it there.`
+            : `${String(result.site)} is allowed now. Repeat your last call if it did not happen.`, { site: String(result.site) });
         }
         if (code === 'needs_approval') {
           const kind = String(result.kind) as Consequence;
@@ -268,7 +286,8 @@ export class PersonBrowser {
           continue;
         }
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
-        throw new Refused(code, refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
+        const blocked = code === 'blocked' && typeof result.url === 'string' ? access(settings, result.url, this.deps.consoleHosts()) : undefined;
+        throw new Refused(code, blocked ? blockedText(blocked, ownerName) : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
       }
       throw new Refused('failed', 'The browser kept asking; try again.');
     } catch (error) {
@@ -298,12 +317,11 @@ export class PersonBrowser {
   private async siteAllowed(context: Context, url: string, settings: BrowserSettings): Promise<BrowserSettings> {
     const verdict = access(settings, url, this.deps.consoleHosts());
     if (verdict.access === 'allowed') return settings;
-    if (verdict.access === 'blocked' && (verdict.rule || verdict.category === 'tavya' || !verdict.site)) {
+    if (verdict.access === 'blocked') {
       await this.record(context, verdict.site, 'refused');
-      throw new Refused('blocked', verdict.category === 'tavya' ? 'tavya itself is never open to agents.'
-        : !verdict.site ? `Not a web page: ${verdict.why ?? url}.` : `${context.ownerName} blocked ${verdict.site} for agents.`, { site: verdict.site });
+      throw new Refused('blocked', verdict.site ? blockedText(verdict, context.ownerName) : `Not a web page: ${verdict.why ?? url}.`, { site: verdict.site });
     }
-    // Not decided yet, or a sensitive site that waits for the person: they decide on a card.
+    // Not decided yet, a sensitive site (sign-in, email, banking…) included: they decide on a card.
     const warning = verdict.category ? ` It is ${article(verdict.label!)} ${verdict.label!.toLowerCase()} site: agents could act as you there.` : '';
     await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site }, 'person', verdict.site);
     // Only the person answers a site's card: allowed from now on, for every agent in their browser.
@@ -338,7 +356,8 @@ export class PersonBrowser {
     if ('waiting' in outcome) throw new Waiting(outcome.waiting.id, outcome.waiting.text);
     if (outcome.answer.action === 'accept') return;
     await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined, target);
-    throw new Refused('declined', `${context.ownerName} said no${kind === 'site' ? ` to ${site}` : ''}. Don’t ask again unless they tell you to; continue without it.`);
+    throw new Refused('declined', `${context.ownerName} said no${kind === 'site' ? ` to ${site}` : ''}. Continue without it, and don’t ask again unless they tell you to: `
+      + 'if they change their mind, make the same call and they get the card again.');
   }
 
   /** What an answer grants, once it is recorded (McpElicitations' `decided`). */
@@ -411,6 +430,13 @@ function answer(data: Record<string, unknown>, ownerName: string): BrowserAnswer
     (data.messages as Array<{ type: string; text: string }>).map((m) => `[${m.type}] ${m.text}`).join('\n') || '(none)');
   if (typeof data.title === 'string' && data.title) out.title = data.title.slice(0, 200);
   return out as BrowserAnswer;
+}
+
+/** Why a site is refused, and who can change that: only the person's own block (or tavya itself) refuses. */
+function blockedText(verdict: SiteAccess, ownerName: string): string {
+  if (verdict.category === 'tavya') return 'tavya itself is never open to agents in a person’s browser: use tavya’s own tools for it.';
+  return `${ownerName} blocked ${verdict.rule ?? verdict.site} for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); `
+    + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.';
 }
 
 function refusalText(code: string, result: BrowserResult & { ok: false }, ownerName: string): string {

@@ -13,7 +13,7 @@ Or [download it](/download/browser-extension.zip), unzip it, open `chrome://exte
 ## What agents can do
 
 - **Their own tab group.** Each task's agent works in tabs it opens, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
-- **Only sites you allow.** A new site asks you on the task first. Email, banking, payments, password managers, government and sign-in sites stay blocked until you allow each one.
+- **Only sites you allow.** A new site asks you on the task first. Email, banking, payments, password managers, government and sign-in sites ask you each, even under a site you allowed.
 - **They ask before it matters.** Sending, buying, deleting, changing an account, posting publicly and uploading wait for your **Allow once**.
 - **One click stops them.** **Stop agents** in the extension, or in **Profile → Personal → Browser**, stops every agent in all your browsers. Chrome shows “started debugging this browser” while an agent works.
 - **A log of what happened**: which task used which site and what it did there — never what the pages said — in the extension and in Profile.

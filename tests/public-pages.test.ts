@@ -184,6 +184,17 @@ describe('public pages for search engines and link previews (hosted)', () => {
       expect(file.body.startsWith(`# ${doc.title}\n`), doc.path).toBe(true);
       expect(llms, doc.path).toContain(`(Markdown: ${base}${doc.path}.md)`);
     }
+    // The landing and Pricing have their Markdown too, listed with the rest.
+    for (const [source, of, heading] of [['/index.md', '/', /^# tavya: the best agent workspace/], ['/pricing.md', '/pricing', /^# Pricing\n/]] as const) {
+      const file = await get(source);
+      expect([file.status, file.headers['content-type'], file.headers.link], source).toEqual([200, 'text/markdown; charset=utf-8', `<${base}${of}>; rel="canonical"`]);
+      expect(file.body, source).toMatch(heading);
+      expect(file.body, source).not.toMatch(/\{\{\w+\}\}/);
+      expect(llms, source).toContain(`(Markdown: ${base}${source})`);
+    }
+    expect((await get('/index.md')).body).toContain('## Built with tavya.io');
+    expect((await get('/index.md')).body).toContain(`](${base}/compare/devin)`);
+    expect((await get('/pricing.md')).body).toContain('- Team: $19 a month + $5 per extra person.');
     // Only listed pages: an unknown .md is still not a page.
     expect((await get('/compare/no-such-product.md')).headers['content-type']).not.toBe('text/markdown; charset=utf-8');
   });
@@ -225,10 +236,12 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(title(privacy.body)).toMatch(/ · tavya$/);
     expect(canonical(privacy.body)).toBe(`${base}/legal/privacy`);
     expect(title((await get('/legal')).body)).toBe('Policies · tavya');
+    // The security policy points at how it is built (the policy's own text is versioned; the link is not part of it).
+    expect((await get('/legal/security')).body).toContain('<a href="/docs/security-architecture">Security architecture</a>');
   });
 
   it('answers a public URL that names nothing with a 404 the console still renders', async () => {
-    for (const pathname of ['/docs/no-such-page', '/legal/no-such-policy', '/legal/%E0%A4%A']) {
+    for (const pathname of ['/docs/no-such-page', '/use-cases/no-such-project', '/legal/no-such-policy', '/legal/%E0%A4%A']) {
       const page = await get(pathname);
       expect(page.status).toBe(404);
       expect(page.headers['x-robots-tag']).toBe('noindex');
@@ -270,7 +283,10 @@ describe('public pages for search engines and link previews (hosted)', () => {
     // A page says when it last changed, where that is known: a Markdown page from the site's list, a policy from its version.
     expect(sitemap.body).toMatch(new RegExp(`<loc>${base}/docs/cli</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
     expect(sitemap.body).toMatch(new RegExp(`<loc>${base}/legal/privacy</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
-    expect(sitemap.body).toContain(`<url><loc>${base}/</loc></url>`);
+    // The landing and Pricing are composed, not files: each is dated by the day its words last changed.
+    for (const composed of ['/', '/pricing'])
+      expect(sitemap.body, composed).toMatch(new RegExp(`<loc>${base}${composed}</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
+    expect(urls).toEqual(expect.arrayContaining(['/docs/security-architecture', '/use-cases', '/use-cases/pramana', '/use-cases/oversight-arena', '/use-cases/launch-film']));
     // Every listed page is a real one.
     for (const url of urls) expect((await get(url)).status, url).toBe(200);
   });
@@ -299,7 +315,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
       expect(source.replace(/^# .+$/m, '').trim().split(/\n\s*\n/)[0]!.length, entry.file).toBeGreaterThan(60);
     }
     const listed = site.pages.map((entry) => entry.file).sort();
-    const files = ['docs', 'compare'].flatMap((dir) => fs.readdirSync(path.join(web, dir)).filter((name) => name.endsWith('.md')).map((name) => `${dir}/${name}`));
+    const files = ['docs', 'compare', 'use-cases'].flatMap((dir) => fs.readdirSync(path.join(web, dir)).filter((name) => name.endsWith('.md')).map((name) => `${dir}/${name}`));
     expect(listed).toEqual([...files, 'about.md', 'changelog.md', 'download.md'].sort());
     expect(new Set(site.pages.map((entry) => entry.path)).size).toBe(site.pages.length);
   });

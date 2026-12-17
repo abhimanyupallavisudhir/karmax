@@ -31,6 +31,7 @@ it('discovers and saves install commands per repository in Project Settings → 
     await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     // The panel renders only for the project that is open, so a late answer
     // for another project cannot fill in this one's form.
@@ -87,6 +88,7 @@ it('shows each provider\'s ready image in one row, with Rebuild through its API 
     await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     await evaluate(page, `toast = () => {}; S.projectId = 'project'; hydrateProjectEnvironment({ id: 'project', organizationId: 'org' })`);
 

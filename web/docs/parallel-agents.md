@@ -20,6 +20,8 @@ tavya task list
 
 **Sub-tasks.** An agent can split its own task into sub-tasks, each with its own agent. Ask for it in the prompt, for example "Split this into sub-tasks, one per package." A sub-task uses its parent's model and computer size unless the agent chooses others. Its work lands on the parent's branch, the parent's agent reviews it, and you review the parent once. The task's page lists them under **Sub-tasks**.
 
+![A task split into five sub-tasks, each with its own agent, one already done and one in Review]({{origin}}/media/guides/parallel-agents-light.webp)
+
 ## What limits how many run at once
 
 - **Your plan.** "Agents at once" is how many can work at the same time; more wait in line. See [Pricing](/pricing).

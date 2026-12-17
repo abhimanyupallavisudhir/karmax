@@ -54,6 +54,7 @@ it('ignores each kind of approval request without deciding it', async () => {
     const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: app });
     await page.evaluate(async () => {
       await (globalThis as any).eval(`

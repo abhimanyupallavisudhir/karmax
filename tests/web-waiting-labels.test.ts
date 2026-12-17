@@ -76,6 +76,8 @@ vm.runInContext(
     extractFunction('conversationTextKey'),
     extractFunction('conversationInputRequest'),
     extractConst('PARKED_WAITS'),
+    extractFunction('stoppedHold'),
+    extractFunction('taskStatus'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),

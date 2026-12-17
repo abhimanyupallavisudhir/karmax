@@ -22,7 +22,7 @@ const ctx = vm.createContext({ esc: (v) => String(v ?? '').replace(/&/g, '&amp;'
   // The fixes a wait links (tests/setup-fix-ui.test.ts); none here.
   setupFixHtml: () => '', fixesHtml: () => '', addLoginFix: () => ({}) });
 vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
-  ...['accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'viewStatusHtml', 'stageIndicator', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
+  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'viewStatusHtml', 'stageIndicator', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 
 test('the colour says who has the ball', () => {

@@ -310,6 +310,73 @@ describe.each(storeBackends)('repeated rings are spaced per person per task, nev
   });
 });
 
+/**
+ * personal-website #9 (16 Dec 2026): an agent working in the person's browser raised three cards in under
+ * three minutes (allow a site, approve a click, allow another site) while its task was Working. Each was
+ * listed at once, but only the first rang a device: an approval carried no ring key, so every later card
+ * was "the same ask", held five minutes, and answered before its ring went.
+ */
+describe.each(storeBackends)('a card raised mid-turn is an ask of its own (personal-website #9, $name)', ({ open }) => {
+  const card = (f: Awaited<ReturnType<typeof fixture>>, requestId: string, message: string) => f.store.appendEvent({ taskId: f.task.id,
+    type: 'mcp.elicitation-requested', ts: f.at(), payload: { requestId, recipients: ['owner'], urgency: 'high', mode: 'form',
+      connectionId: 'browser-site:owner', ask: `Owner’s browser asks: ${message}` } });
+  const answered = (f: Awaited<ReturnType<typeof fixture>>, requestId: string) => f.store.appendEvent({ taskId: f.task.id,
+    type: 'mcp.elicitation-resolved', ts: f.at(), payload: { requestId, action: 'accept' } });
+  const working = (f: Awaited<ReturnType<typeof fixture>>) => f.store.appendEvent({ taskId: f.task.id, type: 'view.updated', ts: f.at(),
+    payload: { stage: 'do', status: 'active', waitingFor: null } });
+
+  it('lists the Working task for its person at the card’s urgency, keeps it through the turn, and drops it once answered', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await working(f);
+    await card(f, 'el_1', 'Let agents use **google.com** in your browser?');
+    const [row] = await f.inbox();
+    expect(row).toMatchObject({ kind: 'approval-requested', urgency: 'high', actionable: true, unread: true });
+    expect(await f.rings(row!.id)).toEqual({ push: 0 });
+    // What a device shows: plain words, no markdown.
+    expect((await f.store.inboxAsks([row!])).get(row!.id)).toBe('Owner’s browser asks: Let agents use google.com in your browser?');
+    expect([...(await f.store.attentionAsks('owner', f.organization.id)).entries()]).toEqual([[f.task.id, expect.objectContaining({ kinds: ['approval-requested'], urgency: 2 })]]);
+    // The agent works on (its turn's own ticks), and the person reads it on the task's page: still theirs to answer.
+    await working(f);
+    await f.store.markInbox('owner', row!.id, false);
+    expect((await f.store.attentionAsks('owner', f.organization.id)).has(f.task.id)).toBe(true);
+    await answered(f, 'el_1');
+    expect(await f.inbox()).toEqual([]);
+    expect((await f.store.attentionAsks('owner', f.organization.id)).has(f.task.id)).toBe(false);
+  });
+
+  it('rings each new card, a minute after the last ring at the latest, even with another still open', async () => {
+    const f = await fixture(open);
+    await f.addDevice();
+    await working(f);
+    await card(f, 'el_1', 'Let agents use **google.com** in your browser?');
+    const [first] = await f.inbox();
+    await f.deliverAll();
+    await f.advance(6_000);
+    await answered(f, 'el_1');
+    // 16 s after the first: a new card, a new row, its ring a minute after the first one's.
+    f.advance(10_000);
+    await card(f, 'el_2', 'Click **“Authorize APIs”** on **google.com** in your browser? It changes an account’s security.');
+    const [second] = await f.inbox();
+    expect(second).toMatchObject({ kind: 'approval-requested', urgency: 'high', unread: true });
+    expect(second!.id).not.toBe(first!.id);
+    expect(await f.rings(second!.id)).toEqual({ push: RING_FLOOR_MS - 16_000 });
+    await f.deliverAll();
+    // Another card while that one is still open (read on screen): new and unread again, and it rings.
+    f.advance(2 * 60_000);
+    await f.store.markInbox('owner', second!.id, false);
+    await card(f, 'el_3', 'Let agents use **accounts.google.com** in your browser? It is a sign-in and account security site.');
+    const [third] = await f.inbox();
+    expect(third).toMatchObject({ id: second!.id, unread: true, createdAt: f.at() });
+    expect(await f.rings(second!.id)).toEqual({ push: 0 });
+    // Answering one leaves the task listed while the other is open.
+    await answered(f, 'el_3');
+    expect(await f.inbox()).toHaveLength(1);
+    await answered(f, 'el_2');
+    expect(await f.inbox()).toEqual([]);
+  });
+});
+
 describe.each(storeBackends)('what a ring says: the ask, never its form or secrets (#1494, $name)', ({ open }) => {
   it("lists and pushes an escalation's first line, scrubbed, at most 120 characters", async () => {
     const f = await fixture(open);

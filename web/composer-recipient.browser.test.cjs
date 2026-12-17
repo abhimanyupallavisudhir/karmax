@@ -1,11 +1,15 @@
 // Real browser regression: with more than one agent in a task's conversation,
 // the message box starts with whom it messages as a mention chip,
-// [@Agent 0 ▾] — the default recipient (the agent you owe an answer, else the
-// main agent), following it live until the person changes it. Clicking the
+// [@Agent 0 ▾] — the default recipient: the agent you are in conversation
+// with (the last you addressed, or one that spoke to you since), else the main
+// agent, following it live until the person changes it. Addressing Agent 1
+// keeps the box on Agent 1 — after sending, a reload, other agents talking —
+// so a follow-up never slips back to Agent 0 (so-arena#6). An agent's name
+// typed at the start takes the chip's place. Clicking the
 // chip (or Enter/↓ on it) opens the @ menu's agents and New agent; picking one
 // changes who receives the message, which is sent exactly as if the mention had
 // been typed in front of it. Backspace removes it, and the placeholder then
-// names who gets the text by default; sending resets it. The main agent is
+// names who gets the text by default; sending resets it to the default. The main agent is
 // "Agent 0" once an Agent 1 exists — in every earlier message too — and
 // "Agent" otherwise; with one agent there is no chip. A computer and a phone,
 // light and dark.
@@ -123,6 +127,18 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       await send(page, 'Yes, briefly.');
       assert.deepEqual(sent.at(-1), { text: '@Agent 1 Yes, briefly.', to: ['agent:agent-1'] });
       update({ messages: [...view.messages] });
+      // You spoke to Agent 1: the box stays on Agent 1 (it no longer goes back to Agent 0).
+      await chipIs(page, '@Agent 1▾');
+      await placeholderIs(page, 'Message');
+      // So it does after a reload, and while other agents talk among themselves.
+      await page.reload();
+      await page.locator('#ck-thread').getByText('Yes, briefly.').waitFor();
+      await chipIs(page, '@Agent 1▾');
+      update({ messages: [...view.messages, { id: 'n1', role: 'agent', author: 'agent-2', to: ['agent:do'], text: 'Numbers are in.', ts: Date.now() }] });
+      await page.locator('#ck-thread').getByText('Numbers are in.').waitFor();
+      await chipIs(page, '@Agent 1▾');
+      // The main agent speaking to everyone (its own words) takes over, as an answer to you would.
+      update({ messages: [...view.messages, { id: 'n2', role: 'agent', text: 'Merged both.', ts: Date.now() }] });
       await chipIs(page, '@Agent 0▾');
 
       // Clicking it opens the @ menu's agents and New agent; picking one replaces it.
@@ -147,7 +163,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       // A mention picked at the very start of the text takes the chip's place, so
       // "@Agent 1 …" typed into an empty box still goes to Agent 1 alone.
       update({ messages: [...view.messages] });
-      await chipIs(page, '@Agent 0▾');
+      await chipIs(page, '@Agent 2▾');
       await field(page).focus();
       await page.keyboard.type('@1');
       await chipIs(page, '@Agent 1▾');
@@ -158,25 +174,45 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       assert.deepEqual(sent.at(-1), { text: '@Agent 1 One more thing.', to: ['agent:agent-1'] });
       // Further in, it is one more recipient, as typed.
       update({ messages: [...view.messages] });
-      await chipIs(page, '@Agent 0▾');
+      await chipIs(page, '@Agent 1▾');
       await field(page).focus();
       await page.keyboard.type('Docs too, @2');
       await page.waitForFunction(() => document.querySelector('.followup-input')?.value === 'Docs too, @Agent 2 ');
       await page.locator('.followup-send').click();
       await page.waitForFunction(() => document.querySelector('.followup-input')?.value === '');
-      assert.deepEqual(sent.at(-1), { text: '@Agent 0 Docs too, @Agent 2', to: ['agent:do', 'agent:agent-2'] });
+      assert.deepEqual(sent.at(-1), { text: '@Agent 1 Docs too, @Agent 2', to: ['agent:agent-1', 'agent:agent-2'] });
+
+      // An agent's name typed (or pasted) at the start wins over the chip: the chip steps aside,
+      // and comes back when the name is deleted. The server reads the text the same way.
+      update({ messages: [...view.messages] });
+      await chipIs(page, '@Agent 1▾');
+      await field(page).fill('@Agent 0 Merge it.');
+      await page.waitForFunction(() => !document.querySelector('.recipient-chip'));
+      await field(page).fill('Merge it.');
+      await chipIs(page, '@Agent 1▾');
+      await field(page).fill('@agent 0 Merge it.');
+      await page.waitForFunction(() => !document.querySelector('.recipient-chip'));
+      await page.locator('.followup-send').click();
+      await page.waitForFunction(() => document.querySelector('.followup-input')?.value === '');
+      assert.deepEqual(sent.at(-1), { text: '@agent 0 Merge it.', to: ['agent:do'] });
+      update({ messages: [...view.messages] });
+      await chipIs(page, '@Agent 0▾');
+      // Back to Agent 1 for the keyboard below.
+      await send(page, '@Agent 1 And the docs.');
+      assert.deepEqual(sent.at(-1), { text: '@Agent 1 And the docs.', to: ['agent:agent-1'] });
 
       // The keyboard: Shift+Tab from the text reaches the chip, ↓ opens the menu, ↓ Enter picks.
       update({ messages: [...view.messages] });
+      await chipIs(page, '@Agent 1▾');
       await field(page).focus();
       await page.keyboard.press('Shift+Tab');
       assert.equal(await page.evaluate(() => document.activeElement?.className), 'recipient-chip');
       await page.keyboard.press('ArrowDown');
       await menu(page).getByText('New agent…').waitFor();
-      assert.equal(await menu(page).locator('.am-opt.active .wm-ref').innerText(), 'Agent 0', 'it opens on whom the chip names');
+      assert.equal(await menu(page).locator('.am-opt.active .wm-ref').innerText(), 'Agent 1', 'it opens on whom the chip names');
       await page.keyboard.press('ArrowDown');
       await page.keyboard.press('Enter');
-      await chipIs(page, '@Agent 1▾');
+      await chipIs(page, '@Agent 2▾');
       assert.equal(await menu(page).count(), 0);
 
       // Backspace at the start removes it, like a typed mention: the placeholder then
@@ -184,13 +220,13 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       await field(page).focus();
       await page.keyboard.press('Backspace');
       await page.waitForFunction(() => !document.querySelector('.recipient-chip'));
-      await placeholderIs(page, 'Message Agent 0');
+      await placeholderIs(page, 'Message Agent 1');
       assert.equal(await field(page).evaluate((el) => el.style.textIndent), '');
       await send(page, 'No chip.');
-      assert.deepEqual(sent.at(-1), { text: 'No chip.', to: ['agent:do'] });
+      assert.deepEqual(sent.at(-1), { text: 'No chip.', to: ['agent:agent-1'] });
       update({ messages: [...view.messages] });
       // Sent: the chip is back, naming the new default.
-      await chipIs(page, '@Agent 0▾');
+      await chipIs(page, '@Agent 1▾');
       assert.deepEqual(errors, []);
       await context.close();
     }
@@ -213,7 +249,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       const pending = page.locator('#ck-thread .msg.pending');
       await pending.waitFor();
       assert.equal((await pending.locator('.msg-to').innerText()).trim(), '→ Agent 3');
-      await chipIs(page, '@Agent 0▾');
+      // Your message waiting for Agent 3 is the last thing you said: the box stays on it.
+      await chipIs(page, '@Agent 3▾');
       // Picked from the chip while queued: the queued message names Agent 1.
       await chip(page).click();
       await menu(page).locator('.am-opt').filter({ hasText: 'Agent 1' }).dispatchEvent('mousedown');
@@ -267,7 +304,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       await chipIs(page, '@Agent▾');
       assert.ok((await speakers(page)).some((s) => /^Agent\b(?! 0)/.test(s)), 'the main agent is "Agent" beside a Responder');
       // Agent 1 is called in: every message of the main agent now reads "Agent 0".
-      update({ participants: [main, responder, agent1], messages: [...view.messages, base[2], base[3]] });
+      update({ participants: [main, responder, agent1], messages: [...view.messages, base[2], base[3], base[5]] });
       await chipIs(page, '@Agent 0▾');
       await page.waitForFunction(() => [...document.querySelectorAll('#ck-thread .msg .role')].some((el) => el.textContent.startsWith('Agent 0')));
       const after = await speakers(page);

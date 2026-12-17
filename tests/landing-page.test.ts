@@ -157,7 +157,9 @@ describe('public landing page', () => {
     const built = page.locator('.lp-built-card');
     expect(await built.locator('h3').evaluateAll((titles) => titles.map((title: any) => title.textContent.replace(/\s+/g, ' ').trim()))).toEqual(['tavya.io itself ↗', 'Pramāṇa ↗', 'This video', 'Drive & Photos']);
     expect(await built.locator('> a').evaluateAll((links) => links.map((link: any) => link.getAttribute('href')))).toEqual([
-      'https://github.com/abhimanyupallavisudhir/karmax', 'https://indike.org/pramana']);
+      'https://github.com/abhimanyupallavisudhir/karmax', 'https://indike.org/pramana', '/use-cases/launch-film']);
+    // How each was made: the use-case pages.
+    expect(await page.locator('.lp-built-foot a').getAttribute('href')).toBe('/use-cases');
     // The same four, in the same order, as the launch film's closing gallery.
     expect(await built.locator('img').evaluateAll((images) => images.map((img: any) => img.getAttribute('src')))).toEqual(
       ['tavya', 'pramana', 'video', 'photos'].map((name) => `/media/landing/built-${name}.webp`));
@@ -215,7 +217,7 @@ describe('public landing page', () => {
     const ui = await landing();
     const trust = ui.page.locator('.lp-trust');
     expect(await trust.locator('h3').allInnerTexts()).toEqual(['Zero-exposure fill', 'Live-bound permissions', 'Open source & auditable']);
-    expect(await trust.locator('.lp-trust-foot a').getAttribute('href')).toBe('/legal/security');
+    expect(await trust.locator('.lp-trust-foot a').getAttribute('href')).toBe('/docs/security-architecture');
     await ui.close();
   });
 

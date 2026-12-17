@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 const src = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+require('./recipients.js'); // globalThis.TavyaRecipients, as the shell loads it
 
 function extractFn(name) {
   const start = src.indexOf(`function ${name}(`);
@@ -26,10 +27,11 @@ global.ICON = { stop: '<svg class="stop"></svg>' };
 global.taskUrl = (id, _ref, tab) => `/t/${id}/${tab}`;
 global.waitingText = (w) => `Waiting for ${w.kind}`;
 global.startingText = () => 'Starting agent';
+global.humanAudienceOptions = () => []; // nobody to mention by hand here
 global.S = { user: { id: 'user-1' }, liveOutput: {}, taskEvents: [] };
 for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml',
   'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
-  'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor',
+  'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor', 'conversationPartnerOf', 'mentionableAgents', 'typedAgentMentions', 'leadsWithAgentMention', 'boxMentions', 'followupNewAgents', 'typedMentions', 'mentionPeople',
   'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
 
 // ── Before the flag: one bubble, exactly as it always was ────────────────────
@@ -152,7 +154,11 @@ wireStopAgents(both);
   S.followupMentions = {};
   assert.strictEqual(composerStopTarget(both, 'go on', key).key, 'do', 'unaddressed: the main agent');
   followupMentions(key).push({ token: '@Agent 1', selector: 'agent:agent-1' });
-  assert.strictEqual(addressedAgent(both, '@Agent 1 stop there', followupMentions(key)), 'agent-1');
+  assert.strictEqual(addressedAgent(both, { text: '@Agent 1 stop there', mentions: followupMentions(key) }, key), 'agent-1');
+  S.followupMentions = {};
+  // Typed by hand (not picked from the menu), the name addresses it all the same.
+  assert.strictEqual(addressedAgent(both, { text: '@Agent 1 stop there', mentions: [] }, key), 'agent-1');
+  assert.strictEqual(composerStopTarget(both, '@Agent 1 stop there', key).key, 'agent-1');
   // The recipient chip is the box's leading mention: it says whom the box addresses.
   S.followupMentions = {};
   S.recipientChips = { [key]: { selector: 'agent:agent-1' } };

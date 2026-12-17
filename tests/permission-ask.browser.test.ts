@@ -39,6 +39,7 @@ async function openConsole(page: Page, requests: unknown[]) {
   const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
   await page.addScriptTag({ content: app });
 }
 
