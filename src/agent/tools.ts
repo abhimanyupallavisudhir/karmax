@@ -28,7 +28,7 @@ import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
-import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
+import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
@@ -119,6 +119,12 @@ const URGENCY_PARAMETER = {
   description: 'How loudly to ask: low | normal | high | critical. It orders the human\'s inbox and decides '
     + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
     + 'goes wrong if it waits.',
+} as const;
+
+/** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
+const HEADLINE_PARAMETER = {
+  type: 'string',
+  description: 'Notification title, ≤60 chars, no numbers or links.',
 } as const;
 
 /**
@@ -278,6 +284,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
       },
     },
@@ -815,7 +822,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
@@ -828,8 +835,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           body: { type: 'string', description: 'Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.' },
           status: { type: 'string', enum: ['todo', 'working', 'blocked', 'done', 'dropped'], description: 'work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).' },
           note: { type: 'string', description: 'Blocked: on what; Dropped: why. One line.' },
-          waits_on: { type: 'string', description: 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task ("#12") it waits on.' },
-          task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
+          waits_on: { type: 'string', description: STATUS_WAITS_ON },
+          task: { type: 'string', description: STATUS_ITEM_TASK },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
           attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: {
@@ -1131,6 +1138,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'The concrete question or decision the human needs to answer.',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
       },
       required: ['message'],
     },
@@ -1152,6 +1160,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         to: { type: 'array', items: { type: 'string' }, maxItems: 32 },
         message: { type: 'string', minLength: 1, maxLength: 4_000 },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         agents: NEW_AGENTS_PARAMETER,
       },
       required: ['message'],
@@ -1545,9 +1554,9 @@ export function platformToolHandlers(
    * checked against the ones escalate_to_human offers, so a typo cannot park the
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
-    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined;
+    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience and urgency apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency and headline apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1573,7 +1582,8 @@ export function platformToolHandlers(
       }
     }
     const urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
-    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}) };
+    const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
+    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
   const handlers: Record<string, (args: any) => Promise<string>> = {
     async bash(args) {
@@ -2332,6 +2342,7 @@ export function platformToolHandlers(
         audience: Array.isArray(args?.audience) ? args.audience.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
       }));
     },
@@ -2350,6 +2361,7 @@ export function platformToolHandlers(
         to: Array.isArray(args?.to) ? args.to.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(Array.isArray(args?.agents) && args.agents.length ? { agents: args.agents } : {}),
       }));
     },

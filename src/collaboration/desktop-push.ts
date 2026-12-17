@@ -1,4 +1,4 @@
-import type { PushMessage } from './push-delivery.js';
+import type { PushClose, PushMessage } from './push-delivery.js';
 
 /**
  * Push to the desktop apps (wiki features/desktop-apps): Web Push needs a
@@ -14,7 +14,7 @@ import type { PushMessage } from './push-delivery.js';
  * In-process, like change notices: a deployment with several gateways would
  * need to carry these between them (the delivery runs where the gateway does).
  */
-export interface DesktopPushMessage extends PushMessage { type: 'push'; deviceId: string }
+export type DesktopPushMessage = (PushMessage | PushClose) & { type: 'push'; deviceId: string };
 
 interface Sink { userId: string; send: (message: DesktopPushMessage) => boolean }
 
@@ -34,7 +34,7 @@ export class DesktopPushSockets {
   }
 
   /** How many sockets took the message (0: the app is not running). */
-  send(userId: string, deviceId: string, message: PushMessage): number {
+  send(userId: string, deviceId: string, message: PushMessage | PushClose): number {
     let taken = 0;
     for (const sink of this.byDevice.get(deviceId) ?? []) {
       if (sink.userId !== userId) continue;

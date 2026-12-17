@@ -21,6 +21,9 @@ global.esc = (value) => String(value ?? '').replace(/[&<>"]/g, (char) => ({ '&':
 eval(src.match(/^const usd = .*$/m)[0].replace('const usd', 'global.usd'));
 eval(src.match(/^const SPEND_DECIDER_WHY = .*$/m)[0].replace('const SPEND_DECIDER_WHY', 'global.SPEND_DECIDER_WHY'));
 eval(src.match(/^const PAYMENT_STATUS_LABELS = [\s\S]*?};$/m)[0].replace('const PAYMENT_STATUS_LABELS', 'global.PAYMENT_STATUS_LABELS'));
+global.APPROVAL_PRINCIPAL = new RegExp(src.match(/^const APPROVAL_PRINCIPAL = \/(.*)\/;$/m)[1]);
+// The approver's budget pill beside "Decided by", as on the page.
+for (const name of ['approvalPrincipal', 'approvalPillSlot']) eval(`global.${name} = ${extractFn(name)}`);
 for (const name of ['currencyDigits', 'money', 'toMinorUnits', 'fromMinorUnits', 'paymentStatusLabel', 'spendRequestRow', 'readTaskPayments', 'mayApproveRequest', 'waitingOnHtml', 'deciderLineHtml', 'policyTip']) eval(`global.${name} = ${extractFn(name)}`);
 
 let pass = 0;

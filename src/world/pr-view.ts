@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { taskBranch } from '../domain/brand.js';
-import { type World, type WorldHandle, type WorldRepo, worldRepoTarget } from './types.js';
+import { type World, type WorldHandle, type WorldRepo, worldRepos, worldRepoTarget } from './types.js';
 
 /**
  * One pull request of a task with several branches (SPEC §11.1), seen as a
@@ -42,8 +42,11 @@ export function isPullRequestView(handle: Pick<WorldHandle, 'meta'> | undefined)
 /** `world` seen through a pull request's view: its handle is the view's, and
  * nothing else changes. The world object itself is shared and left untouched. */
 export function pullRequestView(world: World, view: WorldHandle): World {
+  // What makes it a view travels with it: whatever is handed the world can tell
+  // its checkouts are not all of the world's.
+  const covers = proposalCheckouts(view);
   let handle: WorldHandle = { ...world.handle, branch: view.branch, base: view.base, target: view.target, workdir: view.workdir,
-    repos: view.repos, meta: { ...world.handle.meta, pullRequest: view.meta?.pullRequest } };
+    repos: view.repos, meta: { ...world.handle.meta, pullRequest: view.meta?.pullRequest, ...(covers ? { proposalCheckouts: covers } : {}) } };
   return new Proxy(world, {
     get(target, property, receiver) {
       if (property === 'handle') return handle;
@@ -64,4 +67,13 @@ export function pullRequestView(world: World, view: WorldHandle): World {
 export function proposalCheckouts(handle: Pick<WorldHandle, 'meta'> | undefined): string[] | undefined {
   const names = handle?.meta?.proposalCheckouts;
   return Array.isArray(names) ? names.map(String) : undefined;
+}
+
+/** `world` seen as the task's own proposal covering only the checkouts named
+ * `names`. Its handle says so (`proposalCheckouts`): without it, a narrowed
+ * view passes for the whole world, and enrolling the project's repositories
+ * into it cloned the checkouts it hides again (karmax-2, panagent-2 in #1295). */
+export function proposalView(world: World, names: string[]): World {
+  return pullRequestView(world, { ...world.handle, repos: worldRepos(world.handle).filter((repo) => names.includes(repo.name)),
+    meta: { ...world.handle.meta, proposalCheckouts: names } });
 }

@@ -80,6 +80,7 @@ test('a slower superseded reload never overwrites a newer one', async () => {
 test('a GitHub access request offers its decision only to the admins it was routed to', () => {
   const ctx = vm.createContext({ S: { user: 'owner' }, esc: (value) => String(value),
     principalLabel: (principal) => ({ owner: 'Ann Owner' })[principal.userId] ?? principal.userId, authorizerLabel: (principal) => principal });
+  vm.runInContext(src.slice(src.indexOf('const APPROVAL_PRINCIPAL ='), src.indexOf('function approvalOrg(', src.indexOf('const APPROVAL_PRINCIPAL ='))), ctx); // the approver's budget pill beside "Decided by"
   vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest', 'authorizerRouteHtml', 'deciderLineHtml', 'policyTip'].map(fn).join('\n'), ctx);
   // The server says who may decide (the permission engine's mayApprove); the page shows what it says.
   const request = { id: 'r1', status: 'pending', login: 'dharmaarthamaxxer-damx', slug: 'srajma/dam-videos',

@@ -139,6 +139,35 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${device.id}`)).status).toBe(200);
   });
 
+  // #1546: what a device should still show, and the taps and swipes its service worker reports.
+  it('tells a person\'s devices which notifications still stand, and keeps their taps and dismissals', async () => {
+    for (const [method, route] of [['GET', '/api/push/open-tags'], ['POST', '/api/push/events']])
+      expect(routeCapability(method!, route!), `${method} ${route}`).toBe('none');
+    const org = (await store.listOrganizations('alice'))[0]!;
+    const project = await store.createProject('Tags', {}, org.id);
+    const task = await store.createTask({ projectId: project.id, title: 'Tagged', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'alice' } });
+    await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now(), payload: { urgency: 'high' } });
+    expect((await call('alice', 'GET', '/api/push/open-tags')).body).toEqual({ tags: [`tavya:${task.id}`] });
+    expect((await call('bob', 'GET', '/api/push/open-tags')).body.tags).not.toContain(`tavya:${task.id}`);
+    expect((await call('robot', 'GET', '/api/push/open-tags')).status).toBe(403);
+    // The console's popup says the same as the push, under the same tag.
+    const listed = (await call('alice', 'GET', `/api/inbox?organizationId=${org.id}`)).body;
+    const row = (listed.items ?? listed).find((item: any) => item.taskId === task.id);
+    expect(row.alert).toMatchObject({ title: expect.stringMatching(/^Approve .+ for #\d+$/), body: 'Tagged', tag: `tavya:${task.id}` });
+
+    const device = (await call('alice', 'POST', '/api/user/push-subscriptions',
+      { endpoint: 'https://fcm.googleapis.com/fcm/send/alice-tags', keys, label: 'Chrome on Android' })).body;
+    await store.recordPushSends('alice', [{ id: 'pushsend_tap', deviceId: device.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+      { at: Date.now(), taskId: task.id, tag: `tavya:${task.id}`, urgency: 'high', kind: 'ring' });
+    expect((await call('alice', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'clicked' })).status).toBe(400);
+    expect((await call('bob', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'opened' })).body).toEqual({ recorded: false });
+    expect((await call('alice', 'POST', '/api/push/events', { id: 'pushsend_tap', event: 'opened' })).body).toEqual({ recorded: true });
+    const log = (await call('alice', 'GET', `/api/user/push-sends?device=${device.id}`)).body;
+    expect(log[0]).toMatchObject({ id: 'pushsend_tap', kind: 'ring', tag: `tavya:${task.id}`, openedAt: expect.any(Number) });
+    expect((await call('alice', 'DELETE', `/api/user/push-subscriptions/${device.id}`)).status).toBe(200);
+  });
+
   it('needs a person, and a real push service endpoint with well-formed keys', async () => {
     expect((await call('robot', 'GET', '/api/user/push-subscriptions')).status).toBe(403);
     expect((await call('robot', 'POST', '/api/user/push-subscriptions',
@@ -158,6 +187,12 @@ describe('push subscriptions through the gateway', () => {
     expect(saved.status).toBe(200);
     expect(saved.body.pushUrgencies).toEqual({ low: false, normal: true, high: true, critical: true });
     expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { pushUrgencies: { urgent: true } })).status).toBe(400);
+    // Quiet hours: on unless turned off (#1546).
+    expect(saved.body.quietHours).toBe(true);
+    const quiet = await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: false });
+    expect(quiet.body).toMatchObject({ quietHours: false, pushUrgencies: { normal: true } });
+    expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: 'yes' })).status).toBe(400);
+    expect((await call('alice', 'PUT', `/api/inbox/preferences?organizationId=${org.id}`, { quietHours: true })).body.quietHours).toBe(true);
   });
 
   // #1456: a critical ask that could ring nothing is told to the person once,

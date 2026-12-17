@@ -211,3 +211,23 @@ describe('retiring a permanent co-ordinator', () => {
     expect(await f.store.getTask(next.id)).toBeUndefined();
   });
 });
+
+// pramana#276 (2026-12-16): a Cancel while the task published its data
+// answered ok, and the workflow dropped it. It now waits for the step to end,
+// and the answer says so.
+describe('a Cancel while a landing step runs', () => {
+  it('is accepted as pending (202), and says when it takes effect; otherwise as before', async () => {
+    const f = await fixture();
+    const landing = await f.running(f.ordinary, { stage: 'review', status: 'active', waitingFor: undefined,
+      state: { lifecycleTransitionBlocked: true } });
+    const pending = await f.call('ana', 'POST', `/api/tasks/${landing.id}/signal`, { signal: 'cancel' });
+    expect(pending.status, JSON.stringify(pending.json)).toBe(202);
+    expect(pending.json).toEqual({ ok: true, cancelPending: true,
+      note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
+    expect(f.signals).toEqual([{ taskId: landing.id, name: 'cancel' }]);
+    await f.running(f.ordinary);
+    const now = await f.call('ana', 'POST', `/api/tasks/${landing.id}/signal`, { signal: 'cancel' });
+    expect(now).toEqual({ status: 200, json: { ok: true } });
+  });
+});
+

@@ -210,3 +210,28 @@ describe('tools naming a task in another project', () => {
     }
   });
 });
+
+describe('what the tools tell an agent about naming another project\'s task', () => {
+  it('update_status\'s work-item task and waits_on name the <project>#12 form, in the MCP server and the tool list', async () => {
+    const { createPlatformMcpServer } = await import('../src/platform/mcp.js');
+    const { TOOL_SCHEMAS } = await import('../src/agent/tools.js');
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const server = createPlatformMcpServer({} as any);
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverT);
+    const client = new Client({ name: 'test', version: '1' });
+    await client.connect(clientT);
+    onTestFinished(async () => client.close());
+    const tool = (await client.listTools()).tools.find((each) => each.name === 'update_status')!;
+    const mcpItem = (tool.inputSchema.properties as any).items.items.properties;
+    const listedItem = (TOOL_SCHEMAS.find((each) => each.name === 'update_status')!.parameters as any).properties.items.items.properties;
+    for (const item of [mcpItem, listedItem])
+      for (const field of ['task', 'waits_on']) expect(item[field].description, field).toMatch(/<project>#12/);
+  });
+
+  it('import_task_branch says where a repository the world has no checkout of goes', async () => {
+    const { IMPORT_TASK_BRANCH } = await import('../src/domain/task-files.js');
+    expect(IMPORT_TASK_BRANCH).toContain('.karmax-injection/imports/<repo>');
+  });
+});

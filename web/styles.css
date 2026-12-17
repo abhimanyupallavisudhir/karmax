@@ -3418,6 +3418,12 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .auth-form + .auth-form { padding-right: 0; border-left: 1px solid var(--line); }
 .auth-form h2 { margin: 0 0 12px; font-size: var(--fs-15); font-weight: 650; letter-spacing: -.01em; }
 .auth-form > .btn { width: 100%; }
+.auth-form[hidden] { display: none; }
+/* Someone who signed in here before: the sign-in form alone (task #1551). */
+.auth-card.returning { width: min(400px, 100%); }
+.auth-card.returning .auth-forms { grid-template-columns: 1fr; }
+.auth-card.returning .auth-form { padding: 0; }
+.auth-switch { margin: 14px 0 0; text-align: center; color: var(--ink-3); font-size: var(--fs-12); }
 .auth-form .policy-acceptance { margin: 4px 0 14px; }
 .auth-label-row { display: flex; align-items: baseline; justify-content: space-between; }
 .auth-label-row a { color: var(--ink-3); font-size: var(--fs-12); }

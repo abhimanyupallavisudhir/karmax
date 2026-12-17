@@ -6,6 +6,7 @@ import { Gateway } from '../src/gateway/server.js';
 import { PushDeliveryAdapter } from '../src/collaboration/push-delivery.js';
 import { generateVapidKeys } from '../src/collaboration/web-push.js';
 import type { InboxItem } from '../src/domain/types.js';
+import { PresenceBoard } from '../src/collaboration/presence.js';
 
 /**
  * Push to the desktop apps (wiki features/desktop-apps, planned/native-apps-round-2
@@ -15,9 +16,10 @@ import type { InboxItem } from '../src/domain/types.js';
  * app's console — and is dropped when none is connected (the inbox keeps it).
  */
 const sockets = new DesktopPushSockets();
+const presence = new PresenceBoard();
 let f: AppGrantFixture;
 const vapid = generateVapidKeys();
-beforeAll(async () => { f = await appGrantFixture({ desktopPush: sockets, pushKeys: async () => vapid, deliveryChannels: ['browser', 'push'] } as any); });
+beforeAll(async () => { f = await appGrantFixture({ desktopPush: sockets, presence, pushKeys: async () => vapid, deliveryChannels: ['browser', 'push'] } as any); });
 afterAll(async () => { await f.g.close(); });
 
 /** The console's live connection, as the desktop app opens it. */
@@ -59,19 +61,43 @@ describe('desktop push devices', () => {
     const app = await connect(f.cookie);
     const tab = await connect(f.cookie);
     await app.announce(device.id);
-    await adapter().deliver({ inbox: inbox('inbox_reach'), task: { id: 'task_x', num: 7, title: 'Fix the login' } });
+    // Queued past its grace (ring-policy.ts), so a high ask rings now.
+    await adapter().deliver({ inbox: inbox('inbox_reach'), task: { id: 'task_x', num: 7, title: 'Fix the login' }, queuedAt: Date.now() - 10 * 60_000 });
     await waitFor(() => app.received.some((m) => m.type === 'push'));
-    expect(app.received.find((m) => m.type === 'push')).toEqual({ type: 'push', deviceId: device.id, title: 'Fix the login',
-      body: '#7 · review requested', url: '/inbox', tag: 'inbox_reach', urgency: 'high' });
+    expect(app.received.find((m) => m.type === 'push')).toEqual({ type: 'push', deviceId: device.id, title: 'Review #7',
+      body: 'Fix the login', url: '/inbox', tag: 'tavya:task_x', urgency: 'high', id: expect.any(String) });
     expect(tab.received.some((m) => m.type === 'push')).toBe(false);
     const listed = (await f.call('GET', '/api/user/push-subscriptions', { cookie: f.cookie })).body as any[];
     expect(listed.find((entry) => entry.id === device.id).lastPushedAt).toBeGreaterThan(0);
     app.ws.close(); tab.ws.close();
   });
 
+  // #1546: a person at a visible, used page is not rung for what is in front of them; the page also says their time zone.
+  it('counts a person as present while a page of theirs is shown and used, and keeps their time zone', async () => {
+    const page = await connect(f.cookie);
+    expect(presence.activeUntil(f.user.id)).toBeUndefined();
+    page.ws.send(JSON.stringify({ type: 'presence', visible: true, active: true, timeZone: 'Asia/Kolkata' }));
+    await waitFor(() => !!presence.activeUntil(f.user.id));
+    expect(presence.activeUntil(f.user.id)).toBeGreaterThan(Date.now());
+    await waitFor(() => false, 300);
+    expect(await f.g.store.userTimeZone(f.user.id)).toBe('Asia/Kolkata');
+    // Not a zone: ignored.
+    page.ws.send(JSON.stringify({ type: 'presence', visible: true, active: true, timeZone: '../etc/passwd' }));
+    page.ws.send(JSON.stringify({ type: 'presence', visible: false }));
+    await waitFor(() => !presence.activeUntil(f.user.id));
+    expect(presence.activeUntil(f.user.id)).toBeUndefined();
+    expect(await f.g.store.userTimeZone(f.user.id)).toBe('Asia/Kolkata');
+    // A page that closes stops counting.
+    page.ws.send(JSON.stringify({ type: 'presence', visible: true, active: true }));
+    await waitFor(() => !!presence.activeUntil(f.user.id));
+    page.ws.close();
+    await waitFor(() => !presence.activeUntil(f.user.id));
+    expect(presence.activeUntil(f.user.id)).toBeUndefined();
+  });
+
   it('is skipped, not retried, while no connection announced it', async () => {
     await f.call('POST', '/api/user/push-subscriptions', { cookie: f.cookie }, { kind: 'desktop', key: 'desk-key-absent-00000000' });
-    await expect(adapter().deliver({ inbox: inbox('inbox_absent') })).resolves.toBeUndefined();
+    await expect(adapter().deliver({ inbox: inbox('inbox_absent'), queuedAt: Date.now() - 10 * 60_000 })).resolves.toBeUndefined();
   });
 
   // The console announces its device in the socket's onopen, before the gateway

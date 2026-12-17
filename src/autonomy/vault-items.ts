@@ -1783,12 +1783,13 @@ export class VaultItems {
     // A task of another tenant never hears of this organization's requests.
     if (this.store.appendEvent && (await this.store.taskAttribution?.(req.taskId))?.organizationId === this.organizationId) {
       // A project's own item is also its maintainers' to decide: they are asked too.
-      const ownerProjectId = req.itemId ? (await this.index()).find((item) => item.id === req.itemId)?.ownerProjectId : undefined;
+      const item = req.itemId ? (await this.index()).find((entry) => entry.id === req.itemId) : undefined;
+      const ownerProjectId = item?.ownerProjectId;
       (await this.store.appendEvent({ taskId: req.taskId, type: 'credential.approval-requested', ts, payload: {
         ...(ownerProjectId ? { ownerProjectId } : {}),
         ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
-        ...(req.itemId ? { itemId: req.itemId } : {}), ...(req.domain ? { domain: req.domain } : {}),
+        ...(req.itemId ? { itemId: req.itemId } : {}), ...(item?.type ? { itemType: item.type } : {}), ...(req.domain ? { domain: req.domain } : {}),
         ...(req.name ? { name: req.name } : {}),
         ...(req.why ? { why: req.why } : {}), ...(req.asksAgain ? { asksAgain: req.asksAgain } : {}), ...(urgency ? { urgency } : {}),
         ...(req.audience ? { audience: req.audience } : {}), ...(req.via ? { via: req.via } : {}),

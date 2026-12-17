@@ -12,6 +12,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
 import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
 import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { pushTag } from '../src/domain/alert-text.js';
 import { hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway;
@@ -149,6 +150,7 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
   const desktop = 'window.__app.TavyaDesktop';
   const toggle = page.locator('#push-this-device');
   const adapter = new PushDeliveryAdapter({ store: g.store, keys: async () => { throw new Error('no web devices'); }, siteName: async () => 'tavya', desktop: sockets });
+  const tag = pushTag(task.id);
   try {
     await signIn(context, g.url, 'bea@example.test', PASSWORD);
 
@@ -176,13 +178,17 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
       await page.goto(`${g.url}/profile`);
       const [device] = await g.store.listPushSubscriptions(user.id);
       await expect.poll(() => sockets.connected(device!.id), { timeout: SOCKET_UP }).toBe(1);
+      // Queued past the two-minute grace, quiet hours off: it rings now (#1546).
+      await g.store.setDeliveryPreferences({ userId: user.id, organizationId: organization.id, browser: true, email: false, slack: false,
+        routine: false, quietHours: false });
       const inbox = { id: 'inbox_d1', organizationId: organization.id, userId: user.id, eventSeq: 1, taskId: task.id, kind: 'review-requested' as const,
         urgency: 'high' as const, unread: true, actionable: true, createdAt: Date.now() };
-      await adapter.deliver({ inbox, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
-      await expect.poll(() => page.evaluate(`window.__app.notifications.filter((n) => n.options.tag === 'inbox_d1').length`)).toBeGreaterThan(0);
-      expect(await page.evaluate(`window.__app.notifications.find((n) => n.options.tag === 'inbox_d1').title`)).toBe('Fix the login');
-      await page.evaluate(`window.__app.notifications.find((n) => n.options.tag === 'inbox_d1').onclick()`);
-      await expect.poll(() => new URL(page.url()).pathname).toBe(`/bureau/website/tasks/${task.num}`);
+      await adapter.deliver({ inbox, queuedAt: Date.now() - 3 * 60_000, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
+      await expect.poll(() => page.evaluate(`window.__app.notifications.filter((n) => n.options.tag === ${JSON.stringify(tag)}).length`)).toBeGreaterThan(0);
+      expect(await page.evaluate(`(({ title, options }) => ({ title, body: options.body }))(window.__app.notifications.find((n) => n.options.tag === ${JSON.stringify(tag)}))`))
+        .toEqual({ title: `Review #${task.num}`, body: 'Fix the login' });
+      await page.evaluate(`window.__app.notifications.find((n) => n.options.tag === ${JSON.stringify(tag)}).onclick()`);
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/bureau/website/tasks/${task.num}/status`);
       expect(await page.evaluate(`${desktop}.calls.some(([m]) => m === 'show')`)).toBe(true);
     });
 
@@ -192,9 +198,9 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
         urgency: 'high' as const, unread: true, actionable: true, createdAt: Date.now() };
       await page.evaluate(`window.focus()`);
       await page.bringToFront();
-      await adapter.deliver({ inbox, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
+      await adapter.deliver({ inbox, queuedAt: Date.now() - 3 * 60_000, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
       await page.waitForTimeout(400);
-      expect(await page.evaluate(`window.__app.notifications.slice(${before}).filter((n) => n.options.tag === 'inbox_d2').length`)).toBe(0);
+      expect(await page.evaluate(`window.__app.notifications.slice(${before}).filter((n) => n.options.tag === ${JSON.stringify(tag)}).length`)).toBe(0);
     });
 
     await step('the For-me count goes to the badge', async () => {

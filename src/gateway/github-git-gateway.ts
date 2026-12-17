@@ -28,9 +28,15 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import zlib from 'node:zlib';
+import { IMPORT_HEADER } from '../world/github-gateway-config.js';
 import type { Readable } from 'node:stream';
 
 export const GITHUB_GIT_ROUTE = '/git/github/';
+
+/** Said after a refusal to a copy import_task_branch made (it sends IMPORT_HEADER):
+ * its file contents are read here, so the refusal is why one cannot be read. */
+export const IMPORT_REFUSAL = 'This is a copy import_task_branch made, whose file contents are read through tavya with this task\'s own access. '
+  + 'Run import_task_branch again: it rebuilds the copy with every file, through the source task\'s project.';
 
 export type GitService = 'git-upload-pack' | 'git-receive-pack';
 /** `ref` is the name's bytes as latin1 (see `displayRef`). */
@@ -175,7 +181,8 @@ export class GithubGitGateway {
       if (!(error instanceof GatewayError)) console.error('[github-git]', error instanceof Error ? error.message : error);
       // Git shows a text/plain body line by line as `remote: …`.
       res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(`${error instanceof GatewayError ? error.message : 'GitHub could not be reached; try again'}\n`);
+      const message = error instanceof GatewayError ? error.message : 'GitHub could not be reached; try again';
+      res.end(`${message}\n${error instanceof GatewayError && status < 500 && req.headers[IMPORT_HEADER.toLowerCase()] ? `${IMPORT_REFUSAL}\n` : ''}`);
       req.resume();
     }
   }

@@ -5334,7 +5334,65 @@ function failedResponse(res, body) {
   return error;
 }
 
-async function fetchApi(path, { timeoutMs, ...opts } = {}) {
+// ── Signed out, or only out of reach? (task #1551) ──────────────────────────
+// A refused request alone is not a sign-out: the server restarting, a network
+// that dropped while the laptop slept, or a refusal for another reason must
+// keep the page. Only /api/session saying there is no session signs it out;
+// anything else shows the quiet Reconnecting pill and asks again until the
+// session answers either way.
+/** What /api/session says when there is definitely no session. */
+function sessionSignedOut(session) {
+  return !!session?.authRequired && !session.authenticated && !session.token;
+}
+let sessionCheck = null;
+/** 'out' only when the session read answers "no session"; 'in' when it names
+ * the person; 'unknown' when it cannot answer (network, 5xx). */
+function sessionState() {
+  return sessionCheck ??= feedbackFetch('/api/session', { cache: 'no-store' })
+    .then(async (response) => {
+      if (!response.ok) return 'unknown';
+      const session = await response.json();
+      return sessionSignedOut(session) ? 'out' : session.authenticated || session.token || session.authRequired === false ? 'in' : 'unknown';
+    })
+    .catch(() => 'unknown')
+    .finally(() => { sessionCheck = null; });
+}
+/** Really signed out: open the page anew, which asks to sign in at this address. */
+function signedOut() {
+  if (S.signedOut) return;
+  S.signedOut = true;
+  S.token = null;
+  location.reload();
+}
+/** A request lost to an unsure session: the pill says so, so no toast repeats it. */
+function reconnecting() { return Object.assign(new Error('Reconnecting…'), { status: 503, quiet: true }); }
+const SESSION_RECHECK_MS = [2_000, 5_000, 10_000, 30_000];
+let sessionRecheck = null;
+/** Not known to be signed in or out: keep the page, say Reconnecting, ask again. */
+function sessionUnsure() {
+  if (sessionRecheck || S.signedOut) return;
+  S.sessionUnsure = true;
+  paintReconnecting();
+  let attempt = 0;
+  const check = async () => {
+    const state = await sessionState();
+    if (state === 'out') return signedOut();
+    if (state === 'in') {
+      sessionRecheck = null;
+      S.sessionUnsure = false;
+      paintReconnecting();
+      return reloadShown();
+    }
+    sessionRecheck = setTimeout(check, SESSION_RECHECK_MS[Math.min(attempt++, SESSION_RECHECK_MS.length - 1)]);
+  };
+  sessionRecheck = setTimeout(check, SESSION_RECHECK_MS[attempt++]);
+  // Back online, or back at the tab: ask now rather than at the next tick.
+  const now = () => { if (sessionRecheck) { clearTimeout(sessionRecheck); check(); } };
+  window.addEventListener('online', now, { once: true });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) now(); }, { once: true });
+}
+
+async function fetchApi(path, { timeoutMs, retried, ...opts } = {}) {
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -5342,13 +5400,24 @@ async function fetchApi(path, { timeoutMs, ...opts } = {}) {
       ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...(opts.headers || {}) },
   });
   if (res.status === 401) {
-    S.token = null;
-    renderLogin();
-    throw new Error('unauthorized');
+    // Signed out only if the session read agrees; unsure: keep the page and check again.
+    const state = await sessionState();
+    if (state === 'unknown') { sessionUnsure(); throw reconnecting(); }
+    // Signed in, yet refused: once more (a token renewed meanwhile), then sign in
+    // again (an organization that requires its company sign-in refuses so).
+    if (state === 'in' && !retried) return fetchApi(path, { timeoutMs, retried: true, ...opts });
+    if (state === 'out') signedOut();
+    else { S.token = null; renderLogin(); }
+    throw Object.assign(new Error('unauthorized'), { status: 401 });
   }
   const ct = res.headers.get('content-type') || '';
   const body = ct.includes('json') ? await res.json() : await res.text();
   if (res.status === 429) throw failedResponse(res, body);
+  // The server could not check the session (its database away): not signed out.
+  if (res.status === 503 && body?.code === 'session_unavailable') {
+    sessionUnsure();
+    throw reconnecting();
+  }
   if (!res.ok) {
     const error = failedResponse(res, body);
     if (body && typeof body === 'object') Object.assign(error, body);
@@ -6364,9 +6433,10 @@ function reportErrorHtml(taskId) {
 async function reportShownError(body, control) {
   if (control) control.disabled = true;
   try {
-    const { reported } = await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
-    if (control) control.textContent = reported ? 'Reported ✓' : 'Report';
-    else toast(reported ? 'Reported' : 'Reports are off here');
+    // A refusal (reports off: 409; nothing to report: 400) throws, and its words are the toast.
+    await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
+    if (control) control.textContent = 'Reported ✓';
+    else toast('Reported');
   } catch (error) { if (control) control.disabled = false; toast(error.message || String(error), true); }
 }
 document.addEventListener('click', (event) => {
@@ -6438,7 +6508,7 @@ function toast(msg, err = false, action) {
 function unhandledRequestFailure(reason) {
   const message = String(reason?.message ?? '');
   const request = typeof reason?.status === 'number' || /^(?:Failed to fetch|Load failed|NetworkError)/i.test(message);
-  return request && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
+  return request && !reason?.quiet && reason?.status !== 401 && message !== 'unauthorized' ? message || plainError(`HTTP ${reason.status}`) : '';
 }
 window.addEventListener('unhandledrejection', (event) => {
   const message = unhandledRequestFailure(event.reason);
@@ -6736,7 +6806,11 @@ async function boot() {
     : { '/legal': renderLegalIndex, '/pricing': renderPricing,
       '/reset-password': () => renderResetPassword(new URLSearchParams(location.search).get('token') || '') }[location.pathname];
   // Independent first reads go together; each used to wait for the one before (RQ-9).
-  const sessionRead = publicPage ? null : feedbackFetch('/api/session').then((response) => response.json());
+  // Only an answer is a session: a 502/503 while the server restarts is "try again" (bootFailed), never "signed out".
+  const sessionRead = publicPage ? null : feedbackFetch('/api/session', { cache: 'no-store' }).then(async (response) => {
+    if (!response.ok) throw Object.assign(new Error(plainError(`HTTP ${response.status}`)), { status: response.status });
+    return response.json();
+  });
   sessionRead?.catch(() => {}); // awaited below
   [S.meta, S.launch] = await Promise.all([
     S.meta || api('/api/meta'),
@@ -6781,7 +6855,7 @@ async function boot() {
   // card that a pending invitation is waiting, so a brand-new invitee knows to
   // create an account — with the address the invite was sent to.
   S.pendingInvite = location.pathname === '/invite' && !!new URLSearchParams(location.search).get('token');
-  if (session.authRequired && !session.authenticated && !session.token) {
+  if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
     if (nativeApp()) { offlineFiles()?.wipe().catch(() => {}); return renderAppSignIn(); }
@@ -6796,9 +6870,11 @@ async function boot() {
     // The public root explains the product before asking for an account. Auth
     // callbacks, invitations and explicit auth routes still land directly on
     // the form they need, so a person following a link never has to hunt.
+    // Someone who has signed in on this browser before is asked to sign in, not shown the product.
     return siteView(S.pendingInvite || S.justVerified || S.signInError || (authPage && location.pathname !== '/signup')
-      ? renderLogin : location.pathname === '/signup' ? renderSignup : organizationPage ? renderLogin : renderLanding);
+      ? renderLogin : location.pathname === '/signup' ? renderSignup : organizationPage || signedInBefore() ? renderLogin : renderLanding);
   }
+  rememberSignedIn();
   // Successful password/social auth returns to the public auth URL it started
   // from. Those URLs are not organizations; canonicalise before app routing.
   if (location.pathname === '/login' || location.pathname === '/signup')
@@ -7999,6 +8075,7 @@ function connectWs() {
     setWsOnline(true);
     syncLiveWatch();
     announceDesktopPush();
+    reportPresence({ connected: true });
     // A drop is most often a deploy: perhaps a new console.
     if (wsHadDropped) automatic('revision', checkConsoleRevision);
     wsHadDropped = false;
@@ -8081,12 +8158,17 @@ function watchWsLiveness() {
 // re-reads what it missed. Only one that lasts says live updates are paused.
 const WS_OFFLINE_NOTICE_MS = 4_000;
 let wsOfflineNotice;
+let wsOfflineShown = false;
 function setWsOnline(online) {
   if (online === S.wsOnline) return;
   S.wsOnline = online;
   clearTimeout(wsOfflineNotice);
-  if (online) document.getElementById('ws-offline')?.classList.add('hidden');
-  else wsOfflineNotice = setTimeout(() => document.getElementById('ws-offline')?.classList.remove('hidden'), WS_OFFLINE_NOTICE_MS);
+  if (online) { wsOfflineShown = false; paintReconnecting(); }
+  else wsOfflineNotice = setTimeout(() => { wsOfflineShown = true; paintReconnecting(); }, WS_OFFLINE_NOTICE_MS);
+}
+/** The Reconnecting pill: a socket gap that lasted, or a session not yet confirmed. */
+function paintReconnecting() {
+  document.getElementById('ws-offline')?.classList.toggle('hidden', !(wsOfflineShown || S.sessionUnsure));
 }
 
 let taskRefreshPromise = null;
@@ -22624,13 +22706,7 @@ function openStatusTab(v, itemId, options) {
   if (!v) return;
   const opts = options || {};
   const state = statusTabState(v);
-  if (itemId) {
-    state.expanded.add(itemId);
-    state.focus = itemId;
-    const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
-    if (item?.archived) state.folds.add('archive');
-    else if (item && (todoClosed(item) && itemSection(item) === 'you' || statusSeen(item))) state.folds.add(`seen:${itemSection(item)}`);
-  }
+  if (itemId) focusStatusItem(v, state, itemId);
   if (opts.add) { state.add = state.add || { section: 'work', title: '', body: '' }; state.focusField = 'add'; }
   state.scrollTo = itemId || (opts.add ? 'add' : null);
   if (S.taskTab === 'status') paintStatusTab();
@@ -22640,6 +22716,27 @@ function openStatusTab(v, itemId, options) {
 
 // The tab's frame; paintStatusTab fills it. Its live key never changes, so a
 // repaint of the page keeps it, and with it every row, open editor and caret.
+function focusStatusItem(v, state, itemId) {
+  state.expanded.add(itemId);
+  state.focus = itemId;
+  const item = (v.todos?.items || []).find((candidate) => candidate.id === itemId);
+  if (item?.archived) state.folds.add('archive');
+  else if (item && (todoClosed(item) && itemSection(item) === 'you' || statusSeen(item))) state.folds.add(`seen:${itemSection(item)}`);
+}
+// A tapped notification opens its ask (src/collaboration/push-delivery.ts pushUrl):
+// /tasks/<n>/status?item=<an item's id, or its request's>, once the card has loaded.
+function focusStatusItemFromAddress(v, state) {
+  const params = new URLSearchParams(location.search);
+  const wanted = params.get('item');
+  if (!wanted || !v.todos) return;
+  const item = (v.todos.items || []).find((candidate) => candidate.id === wanted || candidate.requestId === wanted || candidate.id.endsWith(`:${wanted}`));
+  params.delete('item');
+  history.replaceState(history.state, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
+  if (!item) return;
+  focusStatusItem(v, state, item.id);
+  state.scrollTo = item.id;
+}
+
 function statusTabHtml(v) {
   return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
     <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
@@ -22834,6 +22931,7 @@ function paintStatusTab() {
   const host = document.getElementById('status-tab');
   if (!v || !host || S.taskTab !== 'status' || host.dataset.taskId !== v.taskId) return;
   const state = statusTabState(v);
+  focusStatusItemFromAddress(v, state);
   if (!host.statusWired) { host.statusWired = true; wireStatusTab(host); }
   const nowSlot = host.querySelector('#status-tab-now-slot');
   const nowHtml = statusNowHtml(v, 'tab');
@@ -23843,6 +23941,8 @@ function taskActions(v) {
   if (!acts.length && !refreshing && !accepted && !biggerDiskButton(v)) html = ''; // nothing to act on: the bar folds away
   return html;
 }
+/** A cancel during a landing step (publishing data, merging) waits for the step to end. */
+const CANCEL_PENDING_TOAST = 'Cancels when this step ends';
 const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
 
 /**
@@ -23974,10 +24074,10 @@ async function runTaskAction(v, act, btn) {
     const choice = await otherAttemptsConfirmation(act, v.taskId);
     if (choice === null) return;
     if (act === 'confirm' || act === 'openPr') await waitResourceChoices(v.taskId);
-    await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
+    const sent = await api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: act, ...choice }) });
     succeeded = true;
     reflectAcceptedTaskAction(v.taskId, act);
-    toast(actionToast(act, btn.dataset.label));
+    toast(sent?.cancelPending ? CANCEL_PENDING_TOAST : actionToast(act, btn.dataset.label));
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
   } catch (e) {
@@ -37028,24 +37128,66 @@ function announceDesktopPush() {
   if (!desktopShell() || S.ws?.readyState !== WebSocket.OPEN) return;
   S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
 }
-// A push for this app: the system's notification, its tag replacing an earlier
-// one for the same ask (the console's own popup has the same tag). Not when it
-// is about the page already in front of the person.
+// A push for this app: the system's notification, one per task (its tag; the
+// console's own popup has the same one), replaced by the next and alerting
+// again only when the server says (`renotify`). {close: tag} takes it away once
+// it was answered anywhere. Not shown for the page already in front of the person.
+const desktopNotifications = new Map();
 function showDesktopPush(push) {
+  if (typeof push.close === 'string') {
+    const shown = desktopNotifications.get(push.close);
+    desktopNotifications.delete(push.close);
+    if (shown) { shown.closedHere = true; shown.close(); }
+    return;
+  }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   let path = '';
   try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
   if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
   try {
+    const replacing = push.tag && desktopNotifications.get(push.tag);
+    if (replacing) replacing.closedHere = true;
     const notification = new Notification(push.title || siteName(), { body: push.body || '', tag: push.tag,
-      silent: !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+      silent: replacing ? push.renotify !== true : !['high', 'critical'].includes(push.urgency), requireInteraction: push.urgency === 'critical' });
+    if (push.tag) desktopNotifications.set(push.tag, notification);
     notification.onclick = () => {
+      notification.closedHere = true;
+      reportPushEvent(push.id, 'opened');
       desktopShell()?.show?.().catch?.(() => {});
       window.focus();
       notification.close();
       openPushedUrl(push.url);
     };
+    notification.onclose = () => {
+      if (desktopNotifications.get(push.tag) === notification) desktopNotifications.delete(push.tag);
+      if (!notification.closedHere) reportPushEvent(push.id, 'dismissed');
+    };
   } catch {}
+}
+// Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
+function reportPushEvent(id, event) {
+  if (typeof id === 'string' && id) api('/api/push/events', { method: 'POST', body: JSON.stringify({ id, event }) }).catch(() => {});
+}
+
+// Presence (src/collaboration/presence.ts): whether this page is shown and
+// being used, so the person's devices do not ring for an ask already in front
+// of them, and their time zone, for quiet hours. Sent when the socket opens,
+// when the page is shown or hidden, and on use at most every 30 s.
+const PRESENCE_EVERY_MS = 30_000;
+let presenceSent = { at: 0, visible: null };
+function reportPresence({ used = false, connected = false } = {}) {
+  if (!S.user || typeof document === 'undefined' || S.ws?.readyState !== WebSocket.OPEN) return;
+  const visible = document.visibilityState === 'visible';
+  const active = visible && (used || document.hasFocus?.() === true);
+  if (!connected && visible === presenceSent.visible && (!active || Date.now() - presenceSent.at < PRESENCE_EVERY_MS)) return;
+  presenceSent = { at: active ? Date.now() : presenceSent.at, visible };
+  let timeZone;
+  try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch {}
+  S.ws.send(JSON.stringify({ type: 'presence', visible, active, ...(timeZone ? { timeZone } : {}) }));
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => reportPresence());
+  for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) document.addEventListener(type, () => reportPresence({ used: true }), { passive: true, capture: true });
 }
 
 // Signing out: the shell forgets its device token (it dies with the session
@@ -37463,6 +37605,18 @@ function syncNotificationAlerts() {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
   for (const [id, notification] of systemNotifications) if (!live.has(id)) { systemNotifications.delete(id); notification.close(); }
+  resyncPushNotifications();
+}
+// This device's pushed notifications leave once their task has nothing unread
+// (read or answered here, or anywhere): the service worker checks them against
+// the server on the first inbox read and whenever a task's last unread row goes.
+let pushTagsUnread = null;
+function resyncPushNotifications() {
+  const unread = new Set(S.inbox.filter((item) => item.unread && item.taskId).map((item) => item.taskId));
+  const gone = !pushTagsUnread || [...pushTagsUnread].some((taskId) => !unread.has(taskId));
+  pushTagsUnread = unread;
+  if (gone && typeof navigator !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted')
+    navigator.serviceWorker?.getRegistration?.().then((registration) => registration?.active?.postMessage({ type: 'push-resync' })).catch(() => {});
 }
 // The row may have been replaced by a refresh since the alert was shown.
 const liveInboxItem = (item) => S.inbox.find((candidate) => candidate.id === item.id) || item;
@@ -37506,11 +37660,12 @@ function notificationSoundPrefs() {
 function showSystemNotification(item) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
   try {
+    // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
     const number = item.task?.num != null ? `#${item.task.num} · ` : '';
-    const notification = new Notification(inboxTitle(item, '') || siteName(), {
-      body: `${URGENCY_LEVELS[urgencyRank(item.urgency)].toUpperCase()} · ${number}${inboxRowLabel(item)}`,
+    const notification = new Notification(item.alert?.title || inboxTitle(item, '') || siteName(), {
+      body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
       silent: true, // Sound is controlled separately by this browser’s per-level preference.
-      tag: item.id,                                    // a restated ask replaces its own popup
+      tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
       requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
     });
     notification.onclick = () => { window.focus(); notification.close(); openInboxItem(liveInboxItem(item)); };
@@ -38175,6 +38330,11 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
+      ${behaviours.some((behaviour) => behaviour.key === 'push') ? `<div class="setting-row">
+        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Push waits from 22:00 to 08:00 your time. Critical still rings.')}</span>
+        <span class="setting-value"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="notify-quiet-hours" aria-label="Quiet at night" ${S.deliveryPreferences?.quietHours === false ? '' : 'checked'} ${S.deliveryPreferences?.organizationId !== S.organizationId ? 'disabled' : ''}/></span>
+      </div>` : ''}
       ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
         : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
     </div>
@@ -38195,7 +38355,18 @@ function wireNotificationsCard() {
       box.checked = !!prefs.pushUrgencies?.[box.dataset.notify.split(':')[0]];
       box.disabled = false;
     });
+    const quiet = $('#notify-quiet-hours');
+    if (quiet) { quiet.checked = prefs.quietHours !== false; quiet.disabled = false; }
   }).catch((error) => toast(error.message, true));
+  $('#notify-quiet-hours')?.addEventListener('change', async (event) => {
+    const box = event.target;
+    box.disabled = true;
+    try {
+      const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ quietHours: box.checked }) });
+      if (S.organizationId === organizationId) S.deliveryPreferences = saved;
+    } catch (error) { box.checked = !box.checked; toast(error.message, true); }
+    finally { box.disabled = false; }
+  });
   wirePushDevices();
   for (const id of ['notify-tone', 'notify-duration']) $('#' + id)?.addEventListener('change', () => {
     try { localStorage.setItem('karmax-notify-sound', JSON.stringify({ tone: $('#notify-tone').value, duration: Number($('#notify-duration').value) })); } catch {}
@@ -41778,9 +41949,9 @@ async function runDeclaredAction(a) {
     const choice = await otherAttemptsConfirmation(a.name, taskId);
     if (choice === null) return;
     if (a.name === 'confirm' || a.name === 'openPr') await waitResourceChoices(taskId);
-    await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: a.name, ...choice }) });
+    const sent = await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: a.name, ...choice }) });
     reflectAcceptedTaskAction(taskId, a.name);
-    toast(actionToast(a.name, taskActionLabel(S.view, a)));
+    toast(sent?.cancelPending ? CANCEL_PENDING_TOAST : actionToast(a.name, taskActionLabel(S.view, a)));
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
   } catch (e) { toast(e.message, true); }
@@ -43054,6 +43225,12 @@ function wireLandingFilm() {
 // Sign in and create account are one page, at /login and /signup alike: the
 // social buttons (which do either), then the two forms — side by side on a
 // wide screen, stacked on a phone.
+// Whether a person has signed in on this browser before: then a signed-out
+// page asks them to sign in, with no account form beside it (task #1551).
+// Only a flag: no name or address is kept.
+const SIGNED_IN_BEFORE = 'tavya.signedInBefore';
+function signedInBefore() { try { return localStorage.getItem(SIGNED_IN_BEFORE) === '1'; } catch { return false; } }
+function rememberSignedIn() { try { localStorage.setItem(SIGNED_IN_BEFORE, '1'); } catch {} }
 function renderLogin() { renderAuth('signin'); }
 function renderSignup() { renderAuth('signup'); }
 
@@ -43063,7 +43240,9 @@ function renderAuth(intent) {
   window.onpopstate = () => boot();
   const social = googleBtn('google-btn') + githubBtn('github-btn')
     + (S.sso ? `<button class="btn" id="sso-btn" type="button"${S.sso.unavailable ? ' disabled title="Company sign-in is temporarily unavailable. Try again in a few minutes."' : ''}>Continue with company SSO</button>` : '');
-  $('#app').innerHTML = `<div class="login-wrap"><div class="login-card auth-card">
+  // A person who signed in here before and is not following an invitation: sign in only.
+  const returning = intent === 'signin' && signedInBefore() && !S.pendingInvite;
+  $('#app').innerHTML = `<div class="login-wrap"><div class="login-card auth-card${returning ? ' returning' : ''}">
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
     <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
@@ -43076,8 +43255,9 @@ function renderAuth(intent) {
         <div class="form-row"><span class="auth-label-row"><label for="pw">Password</label>${S.emailDelivery ? '<a href="#" id="forgot-open">Forgot?</a>' : ''}</span><input type="password" id="pw" autocomplete="current-password" /></div>
         <button class="btn primary" id="login-btn" type="submit">Sign in</button>
         <div class="auth-err" id="login-err" role="alert">${!social && S.signInError ? esc(S.signInError) : ''}</div>
+        ${returning ? '<p class="auth-switch">New here? <a href="/signup" id="auth-new">Create account</a></p>' : ''}
       </form>
-      <form class="auth-form" id="auth-signup" novalidate aria-labelledby="auth-signup-title">
+      <form class="auth-form" id="auth-signup" novalidate aria-labelledby="auth-signup-title"${returning ? ' hidden' : ''}>
         <h2 id="auth-signup-title">Create account</h2>
         <div class="form-row"><label for="signup-name">Name</label><input id="signup-name" autocomplete="name" /></div>
         <div class="form-row"><label for="signup-email">Email</label><input type="email" id="signup-email" autocomplete="email" /></div>
@@ -43143,6 +43323,7 @@ function renderAuth(intent) {
   $('#auth-signin').addEventListener('submit', (e) => { e.preventDefault(); signIn(); });
   $('#auth-signup').addEventListener('submit', (e) => { e.preventDefault(); signUp(); });
   $('#login-home')?.addEventListener('click', plainClick(() => openPublicAuth('/', renderLanding)));
+  $('#auth-new')?.addEventListener('click', plainClick(() => openPublicAuth('/signup', renderSignup)));
   // One pair of social buttons serves both forms: a new account made with them
   // records the policies when the sign-up box is ticked, and is asked for them
   // on arrival otherwise (renderPolicyCompletion).
@@ -43342,13 +43523,31 @@ function fitToVisualViewport() {
 fitToVisualViewport();
 // The console could not start (the server restarting, the network down): say
 // so plainly, keep the exact error one hover away, and offer to try again.
+// A failure that passes by itself (no network, the server restarting: 5xx)
+// is tried again by itself too, sooner when the network or the tab comes back.
+const BOOT_RETRY_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
+let bootRetries = 0, bootRetryTimer = null;
 function bootFailed(e) {
   // No network in an app that keeps files offline: open into them (wiki features/offline-files).
   if (offlineFiles() && KarmaxOffline.unreachable(e)) return renderOfflineShell().catch(() => {});
   console.error(e);
-  document.getElementById('app').innerHTML = `<div class="empty boot-failed" role="alert"><div class="big">Couldn’t load</div>
+  const passing = KarmaxOffline.unreachable(e) || (e?.status >= 500 && e?.status < 600);
+  document.getElementById('app').innerHTML = `<div class="empty boot-failed" role="alert"><div class="big">${passing ? 'Reconnecting…' : 'Couldn’t load'}</div>
     <p title="${esc(String(e?.message ?? e))}">${esc(plainError(e))}</p><button class="btn primary" id="boot-retry" type="button">Try again</button></div>`;
-  document.getElementById('boot-retry')?.addEventListener('click', () => boot().catch(bootFailed));
+  clearTimeout(bootRetryTimer);
+  const retry = () => {
+    clearTimeout(bootRetryTimer);
+    bootRetryTimer = null;
+    window.removeEventListener('online', retry);
+    document.removeEventListener('visibilitychange', shown);
+    boot().then(() => { bootRetries = 0; }, bootFailed);
+  };
+  const shown = () => { if (!document.hidden) retry(); };
+  document.getElementById('boot-retry')?.addEventListener('click', retry);
+  if (!passing) return;
+  bootRetryTimer = setTimeout(retry, BOOT_RETRY_MS[Math.min(bootRetries++, BOOT_RETRY_MS.length - 1)]);
+  window.addEventListener('online', retry);
+  document.addEventListener('visibilitychange', shown);
 }
 // Every text box on the page fits its text (KarmaxMarkdown.watchTextBoxes).
 KarmaxMarkdown.watchTextBoxes();

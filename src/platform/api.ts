@@ -211,6 +211,7 @@ import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
+import { headlineOf } from '../domain/alert-text.js';
 
 export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
@@ -897,16 +898,13 @@ export class KarmaxApi {
    * before they can truthfully claim every checkout was published/imported. */
   private async enrollProjectRepositories(task: TaskRecord, world: import('../world/types.js').World): Promise<string[]> {
     const linked = (await this.deps.store.listProjectRepositories(task.projectId));
-    const added = await enrollWorldRepositories(world, linked, (await this.gitBrokerAuth(task.projectId)), async (enrolled) => {
-      const current = ((await this.deps.store.currentWorld(task.id)) ?? world.handle) as WorldHandle;
-      const durable = (await this.deps.store.updateWorldCheckouts(current, world.handle.repos!));
-      world.handle = durable as WorldHandle;
+    const added = await enrollWorldRepositories(world, linked, (await this.gitBrokerAuth(task.projectId)), { store: this.deps.store, onEnrolled: async (enrolled) => {
       const event = { taskId: task.id, type: 'world.repository-enrolled', ts: Date.now(), payload: {
         repo: enrolled.name, source: worldRepoSource(enrolled), branch: enrolled.branch,
       } };
       const seq = (await this.deps.store.appendEvent(event));
       this.deps.bus?.emit({ ...event, seq });
-    });
+    } });
     return added.map((repo) => repo.name);
   }
 
@@ -1601,6 +1599,11 @@ export class KarmaxApi {
     });
     const sourceMissing = attachments.filter((attachment) => !worldRepos(sourceHandle)
       .some((repo) => sameRepository(worldRepoSource(repo), attachment.repository.sshUrl)));
+    // Its branch is read with its own project's access to its repositories: the
+    // importing task's project may not attach them (a CEO's project, none at all).
+    // A repository this world has no checkout of goes into a copy
+    // (git-broker.ts IMPORTS_DIR), whose base history comes the same way.
+    const sourceAccess = await this.gitBrokerAuth(source.projectId);
     const access = await this.openCollaborationWorld(task.id, handle);
     try {
       await this.enrollProjectRepositories(task, access.world);
@@ -1609,10 +1612,10 @@ export class KarmaxApi {
         const live = await this.openCollaborationWorld(source.id, sourceHandle, { wake: false }).catch(() => undefined);
         if (live) {
           try {
-            const refs = await brokerImportLiveTaskBranch(access.world, live.world, source.id);
+            const refs = await brokerImportLiveTaskBranch(access.world, live.world, source.id, { copyMissing: sourceAccess });
             const uncommitted = await uncommittedFiles(live.world);
             return { sourceTaskId: source.id, refs, from: 'live', ...(uncommitted ? { uncommitted } : {}),
-              message: `Imported task ${name}'s branch from its running world (its commits as of now).`
+              message: `Imported task ${name}'s branch from its running world (its commits as of now).${copiesSaid(refs)}`
                 + (uncommitted ? ` It also has ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
           } finally { await live.release(); }
         }
@@ -1624,13 +1627,13 @@ export class KarmaxApi {
         return payload?.branch === sourceHandle.branch && requiredSourceRepos.every((repo) => payload.repos?.includes(repo));
       }).at(-1);
       if (publication) {
-        const refs = await brokerImportTaskBranch(access.world, sourceHandle, source.id, (await this.gitBrokerAuth(task.projectId)));
+        const refs = await brokerImportTaskBranch(access.world, sourceHandle, source.id, sourceAccess, { copyMissing: sourceAccess });
         const saved = (publication.payload as { reason?: string } | undefined)?.reason === 'checkpoint';
         const checkpoint = saved ? await this.deps.store.latestWorldCheckpoint(sourceHandle.id) : undefined;
         const uncommitted = checkpoint?.filesystemDelta?.files ?? 0;
         const when = new Date(publication.ts).toISOString().slice(0, 16).replace('T', ' ');
         return { sourceTaskId: source.id, refs, from: saved ? 'saved' : 'published', at: publication.ts, ...(uncommitted ? { uncommitted } : {}),
-          message: `Imported task ${name}'s branch as ${saved ? 'saved' : 'its agent published it'} at ${when} UTC.`
+          message: `Imported task ${name}'s branch as ${saved ? 'saved' : 'its agent published it'} at ${when} UTC.${copiesSaid(refs)}`
             + (uncommitted ? ` Its last save also holds ${uncommitted} uncommitted file${uncommitted === 1 ? '' : 's'}, not in its branch: read them with read_task_file.` : '') };
       }
     } finally { await access.release(); }
@@ -8015,7 +8018,7 @@ export class KarmaxApi {
    */
   async escalateToHuman(
     token: string,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string },
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
@@ -8049,7 +8052,7 @@ export class KarmaxApi {
   private async escalateToHumanAsked(
     token: string,
     caller: ScopedToken,
-    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; ringAsk?: string;
+    args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -8064,7 +8067,7 @@ export class KarmaxApi {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
-        ...(args.urgency ? { urgency: args.urgency } : {}) });
+        ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}) });
       return { ...(task.lastView as TaskView), asked: posted.notified, ...(posted.reached ? { reached: posted.reached } : {}),
         note: `Asked ${posted.notified.join(', ')} in the conversation. End your turn; their reply calls you back.${posted.note ? ` ${posted.note}` : ''}` } as TaskView;
     }
@@ -8147,7 +8150,8 @@ export class KarmaxApi {
       type: 'task.escalated',
       ts: Date.now(),
       payload: { audience, detail, requestedBy, originStage: view.stage,
-        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}) },
+        urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY.escalated), ...(args.ringAsk ? { ask: args.ringAsk } : {}),
+        ...(headlineOf(args.headline) ? { headline: headlineOf(args.headline) } : {}) },
     };
     const seq = (await this.deps.store.appendEvent(event));
     this.deps.bus?.emit({ ...event, seq });
@@ -12078,6 +12082,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   async postTaskMessage(token: string, taskId: string, input: {
     text: string; to?: string[]; agents?: Record<string, AgentSpec>;
     images?: ImageRef[]; files?: FileRef[]; urgency?: Urgency;
+    /** What a ringing notification says instead of its fixed line (scrubbed when shown). */
+    headline?: string;
     /** The platform delivering a person's words (a linked chat sender's reply,
      *  wiki planned/assistant §3): the message is attributed to them. Honoured
      *  only for a system caller; never read from a request. */
@@ -12185,6 +12191,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         recipients: humans, by: authorFields.author ?? caller.principal, text: text.slice(0, 500),
         ...(message ? { messageId: message.id } : {}),
         urgency: normalizeUrgency(input.urgency, DEFAULT_URGENCY.mentioned),
+        ...(headlineOf(input.headline) ? { headline: headlineOf(input.headline) } : {}),
       } };
       const seq = (await this.deps.store.appendEvent(event));
       this.deps.bus?.emit({ ...event, seq });
@@ -12213,7 +12220,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * its turn — people are notified now, agents are called when it ends.
    * `agents` calls new agents in (each the next `agent-N`, called after `to`);
    * the returned message's `to` names the keys they were given. */
-  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
+  async notify(token: string, args: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<{ message?: Message; notified: string[]; reached?: string[]; note?: string }> {
     const caller = (await this.require(token, 'notify'));
     if (!caller.taskId || caller.taskId === '*') throw new ValidationError('notify is for a task agent; use POST /api/tasks/:id/messages');
     assertMessageForms(String(args.message ?? ''));
@@ -12230,7 +12237,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     }
     const to = [...(args.to ?? []), ...Object.keys(agents).map(agentSelector)];
     return this.postTaskMessage(token, caller.taskId, { text: args.message, to,
-      ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}) });
+      ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}),
+      ...(args.headline ? { headline: args.headline } : {}) });
   }
 
   /** The agents a task lists, its main agent first. */
@@ -15280,4 +15288,11 @@ function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): str
 /** Who `caller` is among a request's deciders (`request-decider.ts`): its recorded principal, and a person's own `user:`. */
 function readerIds(caller: ScopedToken): string[] {
   return [decidingPrincipal(caller), ...(caller.kind === 'human' && caller.humanSubject?.userId ? [`user:${caller.humanSubject.userId}`] : [])];
+}
+
+/** What an import's answer adds about the copies it made (git-broker.ts IMPORTS_DIR): where each is, and how its files arrive. */
+function copiesSaid(refs: Array<{ repo: string; ref: string; path?: string; contents?: 'on-demand' | 'full' }>): string {
+  return refs.filter((ref) => ref.path).map((ref) => ` This world has no checkout of ${ref.repo}, so it went into a copy at ${ref.path}: `
+    + `cd there and use ${ref.ref} with Git${ref.contents === 'on-demand'
+      ? ' (file contents arrive through tavya as Git reads them, with this task\'s own access).' : '.'}`).join('');
 }

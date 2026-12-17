@@ -8,7 +8,7 @@ import type { TaskView } from '../src/domain/types.js';
 import { projectEventMatchesTrigger, validateTriggers } from '../src/domain/triggers.js';
 import { applyTriggerContext, triggerContext, type ProjectEvent } from '../src/domain/project-events.js';
 import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, ErrorReporter, configureErrorReports, errorFingerprint,
-  normalizeErrorMessage, ownFrame, ownFrames, recordDeploy, rememberTaskFailure, reportError, reportFromPerson, scrubSecrets } from '../src/platform/error-reports.js';
+  normalizeErrorMessage, ownFrame, ownFrames, recordDeploy, rememberTaskFailure, reportError, reportFromPerson, ReportsOffError, scrubSecrets } from '../src/platform/error-reports.js';
 import { buildHistory, buildRevision } from '../src/util/build-revision.js';
 import { outOfDiskMessage } from '../src/world/disk.js';
 import { ERROR_FIXER_NAME, ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, saveErrorReportSettings,
@@ -185,19 +185,19 @@ describe('the error reporter', () => {
     // The worker reported it with the failing activity's stack, which the gateway does not have.
     const thrown = Object.assign(new Error(text), { name: 'WorldUnreachable', stack: `WorldUnreachable: x\n    at SshTransport.exec (/app/src/world/vm/ssh.ts:342:18)` });
     const first = (await reporter.report({ kind: 'escalation', error: thrown, taskId: 'task_1', projectId: customer.id }))!;
-    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_1', projectId: customer.id, error: text, stage: 'do' }, note: 'Retry did nothing' })).toBe(true);
+    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_1', projectId: customer.id, error: text, stage: 'do' }, note: 'Retry did nothing' })).toMatchObject({ id: expect.stringMatching(/^rep_/) });
     const [bug, ...others] = await events(store, ops.id);
     expect(others).toEqual([]);
     expect(bug).toMatchObject({ id: first.id, count: 2 });
     expect(bug!.recent!.at(-1)!.payload).toMatchObject({ kind: 'reported', detail: { reportedBy: 'user:usr_1', note: 'Retry did nothing' } });
     // An error in their own words is a report of its own, marked as theirs.
-    expect(await reportFromPerson(store, { by: 'user:usr_1', message: 'HTTP 502', where: '/org/project/tasks/:n' })).toBe(true);
+    expect(await reportFromPerson(store, { by: 'user:usr_1', message: 'HTTP 502', where: '/org/project/tasks/:n' })).toMatchObject({ id: expect.stringMatching(/^rep_/) });
     const reported = (await events(store, ops.id)).find((event) => event.id !== first.id)!;
     expect(reported.payload).toMatchObject({ kind: 'reported', name: 'Reported', message: 'HTTP 502', detail: { inTheirWords: true } });
     // Off: nothing to report to.
     await store.kvDelete(ERROR_REPORTS_KEY);
     reporter.invalidate();
-    expect(await reportFromPerson(store, { by: 'user:usr_1', message: 'boom' })).toBe(false);
+    await expect(reportFromPerson(store, { by: 'user:usr_1', message: 'boom' })).rejects.toBeInstanceOf(ReportsOffError);
   });
 });
 
@@ -212,7 +212,7 @@ describe('a person\'s report of what a task shows', () => {
     // A task stopped in September, long before reports were on, and still shows it.
     const failedAt = Date.parse('2026-09-26T21:40:00Z');
     const old = 'Activity task failed → GitHub API 422: {"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"No commits between a and b"}]}';
-    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_old', projectId: customer.id, error: old, stage: 'done', failedAt } })).toBe(true);
+    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_old', projectId: customer.id, error: old, stage: 'done', failedAt } })).toMatchObject({ id: expect.stringMatching(/^rep_/) });
     const [bug] = await events(store, ops.id);
     expect(bug).toMatchObject({ occurredAt: failedAt, receivedAt: now });
     expect(bug!.payload).toMatchObject({ kind: 'reported', occurredAt: new Date(failedAt).toISOString(), taskId: 'task_old' });
@@ -225,13 +225,13 @@ describe('a person\'s report of what a task shows', () => {
     const first = (await worker.report({ kind: 'escalation', error: Object.assign(new Error(text), { name: 'Escalation', stack: undefined }), taskId: 'task_new', projectId: customer.id }))!;
     const escalatedAt = now;
     now += 3 * 3_600_000;
-    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_new', projectId: customer.id, error: text, stage: 'do', failedAt: now - 60_000 } })).toBe(true);
+    expect(await reportFromPerson(store, { by: 'user:usr_1', task: { id: 'task_new', projectId: customer.id, error: text, stage: 'do', failedAt: now - 60_000 } })).toMatchObject({ id: expect.stringMatching(/^rep_/) });
     const counted = (await events(store, ops.id)).find((event) => event.id === first.id)!;
     expect(counted).toMatchObject({ count: 2 });
     expect(counted.recent!.at(-1)).toMatchObject({ at: escalatedAt, payload: { kind: 'reported', revision: 'rev-then' } });
     expect(counted.distinct?.revision).toEqual(['rev-then']);
     // In their own words it is of now and of what runs now.
-    expect(await reportFromPerson(store, { by: 'user:usr_1', message: 'HTTP 502', where: '/org/project' })).toBe(true);
+    expect(await reportFromPerson(store, { by: 'user:usr_1', message: 'HTTP 502', where: '/org/project' })).toMatchObject({ id: expect.stringMatching(/^rep_/) });
     const own = (await events(store, ops.id)).find((event) => event.payload.message === 'HTTP 502')!;
     expect(own).toMatchObject({ lastSeenAt: now, payload: { revision: 'e387a8a8' } });
   });
