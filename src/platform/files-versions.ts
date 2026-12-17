@@ -108,8 +108,9 @@ const validToken = (token: any) => token && (token.k === 'd' || token.k === 'g')
   && token.r.length >= 1 && token.r.length <= 3 && token.r.every((value: unknown) => typeof value === 'string')
   && typeof token.p === 'string' && typeof token.c === 'string';
 
-/** Where a data file's Versions go on: the path the chain is at, below which moment, and the version the newer row replaced. */
-interface DataCursor { p: string; b: number; i?: string; h?: string }
+/** Where a data file's Versions go on: the path the chain is at, below which moment, the version the newer row replaced, and
+ * whether that row replaced content of the file (`o`: so if the log ends there, `h` holds the file's original). */
+interface DataCursor { p: string; b: number; i?: string; h?: string; o?: 1 }
 
 const basename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
@@ -117,7 +118,7 @@ const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.last
 export interface FilesVersionsDeps {
   store: Store;
   activity: FilesActivity;
-  files: Pick<ProjectFiles, 'open' | 'gitHistory'>;
+  files: Pick<ProjectFiles, 'open' | 'stat' | 'gitHistory'>;
   resources?: Pick<ProjectResourceService, 'restoreFiles'>;
   changes: () => Pick<ProjectFileChanges, 'restoreInBranches'>;
   /** Commits a restore pushed, into the activity log (as Files' own commits). */
@@ -126,6 +127,9 @@ export interface FilesVersionsDeps {
   seal: (purpose: string, message: string) => Promise<string>;
   now?: () => number;
 }
+
+/** A Versions cursor this server did not give for that file (400). */
+export class VersionsCursorError extends Error {}
 
 export class FilesVersions {
   constructor(private readonly deps: FilesVersionsDeps) {}
@@ -146,7 +150,7 @@ export class FilesVersions {
   private async dataVersions(caller: FilesCaller, projectId: string, info: PlaceInfo, inside: string, filesPath: string, cursor: string | undefined, limit: number)
     : Promise<{ versions: VersionView[]; next?: string }> {
     const db = this.deps.store.db;
-    const at = decode<DataCursor>(cursor, (value) => value && typeof value.p === 'string' && typeof value.b === 'number');
+    const at = cursor === undefined ? undefined : await this.openCursor(projectId, info.place, filesPath, cursor);
     let path = at?.p ?? inside, before = at?.b ?? Number.MAX_SAFE_INTEGER, beforeId = at?.i;
     // The version the newer row of the chain replaced: it holds the next row's content longest.
     let holder: string | undefined = at?.h;
@@ -154,6 +158,8 @@ export class FilesVersions {
     let currentPending = !at;
     let head = !at;
     const current = !at ? (await this.deps.store.getResourceAttachment(info.place))?.currentRevisionId ?? undefined : undefined;
+    // The oldest row so far replaced content of the file (it is not an add): if the log ends there, `holder` keeps what it replaced.
+    let replaced = at?.o === 1;
     const found: Array<{ row: FileActivityRow; holders: string[]; path: string; current?: true }> = [];
     const PAGE = 100;
     let done = false;
@@ -169,14 +175,33 @@ export class FilesVersions {
           currentPending = false;
         }
         holder = row.previousVersion;
+        replaced = row.kind === 'file' && row.op !== 'add';
         // A rename: older versions are under its old name.
         if (row.op === 'move' && row.fromPath !== undefined) { path = row.fromPath; beforeId = undefined; continue chain; }
         if (found.length >= limit) break chain;
       }
       if (rows.length < PAGE) { done = true; break; }
     }
+    // The file's original, from before the log (imported or saved before it, or in a publication logged folded into its folders):
+    // what the oldest row replaced, or, with no row at all, what it holds now. One tree read (wiki features/project-files § Versions and Trash).
+    const original = !done ? undefined : currentPending && current ? { holder: current, path: inside, current: true as const }
+      : replaced && holder ? { holder, path } : undefined;
     // Which still exist: their revision rows (retention deletes a version's row with it), in one look-up.
-    const existing = await existingRevisions(db, found.flatMap((entry) => entry.holders));
+    const existing = await existingRevisions(db, [...found.flatMap((entry) => entry.holders), ...(original ? [original.holder] : [])]);
+    if (original && existing.has(original.holder)) {
+      const access = await caller.access(projectId);
+      const node = await this.deps.files.stat(projectId, this.deps.activity.filesPath(info, original.path),
+        { data: access.data, pins: { repositories: {}, data: { [info.place]: original.holder } } }).catch((error) => {
+        if (error instanceof FileNotFoundError) return undefined;
+        throw error;
+      });
+      if (node?.kind === 'file' && node.version) {
+        const made = node.modified ?? (await this.deps.store.getResourceRevision(original.holder))?.createdAt ?? 0;
+        found.push({ row: { id: '', projectId, place: info.place, path: original.path, op: 'add', kind: 'file', version: original.holder, contentId: node.version,
+          ...(node.size !== undefined ? { size: node.size } : {}), at: made, actor: '', via: 'import' }, holders: [original.holder], path: original.path,
+        ...(original.current ? { current: original.current } : {}) });
+      }
+    }
     const labels = new Labels(this.deps.store);
     const actor = activityActor(caller.principal);
     const versions: VersionView[] = [];
@@ -184,12 +209,16 @@ export class FilesVersions {
       const holders = entry.holders.filter((id) => existing.has(id));
       if (!holders.length || !entry.row.contentId) continue;
       const token: VersionToken = { k: 'd', pl: info.place, r: holders.slice(0, 3), p: entry.path, c: entry.row.contentId };
-      versions.push({ id: await this.mintId(projectId, info.place, filesPath, token), at: entry.row.at, by: entry.row.actor, ...await labels.of(entry.row.actor).then((label) => label.actorLabel ? { byLabel: label.actorLabel } : {}),
+      // The original (no row of its own) says only what the tree knows: who wrote it and how are not kept.
+      const own = entry.row.id !== '';
+      versions.push({ id: await this.mintId(projectId, info.place, filesPath, token), at: entry.row.at, ...own ? { by: entry.row.actor, via: entry.row.via } : {},
+        ...own ? await labels.of(entry.row.actor).then((label) => label.actorLabel ? { byLabel: label.actorLabel } : {}) : {},
         ...(actor && entry.row.actor === actor ? { mine: true as const } : {}), ...(entry.row.size !== undefined ? { size: entry.row.size } : {}),
-        ...(entry.current ? { current: true as const } : {}), via: entry.row.via, version: entry.row.version,
+        ...(entry.current ? { current: true as const } : {}), version: entry.row.version,
         path: this.deps.activity.filesPath(info, entry.path) });
     }
-    return { versions, ...(!done ? { next: encode({ p: path, b: before, ...(beforeId !== undefined ? { i: beforeId } : {}), ...(holder ? { h: holder } : {}) } satisfies DataCursor) } : {}) };
+    return { versions, ...(!done ? { next: await this.sealCursor(projectId, info.place, filesPath, { p: path, b: before, ...(beforeId !== undefined ? { i: beforeId } : {}),
+      ...(holder ? { h: holder } : {}), ...(replaced ? { o: 1 as const } : {}) }) } : {}) };
   }
 
   private async gitVersions(caller: FilesCaller, projectId: string, info: Extract<PlaceInfo, { kind: 'repository' }>, filesPath: string,
@@ -258,6 +287,25 @@ export class FilesVersions {
       if (!(last instanceof EditRefused) || last.kind !== 'missing') break;
     }
     throw restoreError(last);
+  }
+
+  /** A data cursor, signed for this file's Versions as ids are: it names a path and a version to read, so one the
+   * caller made or edited, or one given for another file, could read what the caller may not (a version of
+   * another resource, a path outside a share). */
+  private async sealCursor(projectId: string, place: string, filesPath: string, cursor: DataCursor): Promise<string> {
+    const body = encode(cursor);
+    return `${body}.${await this.deps.seal('files-versions-cursor', idMessage(projectId, place, filesPath, body))}`;
+  }
+
+  private async openCursor(projectId: string, place: string, filesPath: string, cursor: string): Promise<DataCursor> {
+    const [body, mac, extra] = cursor.split('.');
+    const refused = () => new VersionsCursorError('This cursor was not given for this file\'s Versions: list them again without it.');
+    if (!body || !mac || extra !== undefined) throw refused();
+    const expected = await this.deps.seal('files-versions-cursor', idMessage(projectId, place, filesPath, body));
+    if (mac.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) throw refused();
+    const at = decode<DataCursor>(body, (value) => value && typeof value.p === 'string' && typeof value.b === 'number');
+    if (!at) throw refused();
+    return at;
   }
 
   /**

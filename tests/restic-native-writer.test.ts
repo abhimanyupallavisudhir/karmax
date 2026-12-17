@@ -9,7 +9,7 @@ import { hostResticBinary } from '../src/world/restic.js';
 import { unpackedFile } from '../src/world/restic-native/writer.js';
 import { BlobWorkers } from '../src/world/restic-native/blob-workers.js';
 import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, RepositoryLockLost, contentIdentity, lockRepository, parseTree,
-  treeJson, writeVersion, type FileEdit } from '../src/world/restic-native/index.js';
+  treeJson, writeVersion, WriteBudget, writeBudget, type FileEdit } from '../src/world/restic-native/index.js';
 import { ABORT_MS, REFRESH_MS } from '../src/world/restic-native/lock.js';
 
 // The native restic writer (wiki planned/files-drive D1, B1) against real
@@ -354,6 +354,85 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(most).toBe(5);
     f.check();
   }, 120_000);
+
+  it('holds every writer of the process to one write budget: ten large writes at once never upload more than it, and a small edit is not queued behind them', async () => {
+    // Five connections of 16 MiB packs per write is ~80 MiB each: ten uploads at once held ~800 MiB, nothing capped it.
+    const saved = process.env.KARMAX_RESTIC_NATIVE_WRITE_MB;
+    process.env.KARMAX_RESTIC_NATIVE_WRITE_MB = '48';
+    const cap = 48 * 1024 * 1024;
+    try {
+      let inFlight = 0, most = 0;
+      class SlowStore extends DirectoryBackend {
+        override async write(kind: Parameters<DirectoryBackend['write']>[0], name: string, data: Buffer): Promise<void> {
+          if (kind !== 'data') return super.write(kind, name, data);
+          inFlight += data.length; most = Math.max(most, inFlight);
+          try { await new Promise((resolve) => setTimeout(resolve, 400)); await super.write(kind, name, data); }
+          finally { inFlight -= data.length; }
+        }
+      }
+      const size = 40 * 1024 * 1024;
+      const writers = Array.from({ length: 11 }, () => { const f = fixture(); write(f.source, 'seed.txt', 'seed\n'); return { f, base: f.backup() }; });
+      const peakBefore = writeBudget.peak;
+      const finished: string[] = [];
+      const large = writers.slice(0, 10).map(async ({ f, base }, n) => {
+        const big = seeded(`large ${n}`, size);
+        async function* stream() { for (let at = 0; at < size; at += 1 << 20) yield big.subarray(at, at + (1 << 20)); }
+        const repository = await NativeRepository.open(new SlowStore(f.repo), PASSWORD);
+        const written = await writeVersion(repository, { snapshot: base.id }, [[{ op: 'write', path: 'big.bin', source: stream }]], { quota: false });
+        finished.push(`large ${n}`);
+        return { f, written, big };
+      });
+      // Once large writes wait for room, a small edit elsewhere still goes ahead of them.
+      for (let waited = 0; writeBudget.queued === 0 && waited < 20_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+      const queued = writeBudget.queued;
+      const small = writers[10]!;
+      const repository = await NativeRepository.open(new SlowStore(small.f.repo), PASSWORD);
+      await writeVersion(repository, { snapshot: small.base.id }, [[{ op: 'write', path: 'note.txt', source: fromBytes(Buffer.from('a small edit\n')) }]], { quota: false });
+      finished.push('small');
+      const done = await Promise.all(large);
+      // What the store held at once, and what the budget counted, never passed the cap.
+      expect(most, `${(most / 1024 / 1024).toFixed(0)} MiB uploading at once`).toBeLessThanOrEqual(cap);
+      expect(queued).toBeGreaterThan(0);
+      expect(finished.indexOf('small')).toBeLessThan(5);
+      expect(Math.max(writeBudget.peak, peakBefore)).toBeLessThanOrEqual(Math.max(cap, peakBefore));
+      expect(writeBudget.held).toBe(0);
+      for (const { f, written, big } of done) {
+        expect(written.stats.packs).toBeGreaterThanOrEqual(3);
+        expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'big.bin')))).toBe(sha(big));
+      }
+      small.f.check();
+    } finally {
+      if (saved === undefined) delete process.env.KARMAX_RESTIC_NATIVE_WRITE_MB; else process.env.KARMAX_RESTIC_NATIVE_WRITE_MB = saved;
+    }
+  }, 300_000);
+
+  it('grants the write budget first-fit, and keeps two packs of room that sealing cannot take', async () => {
+    const budget = new WriteBudget(() => 64 * 1024 * 1024);
+    expect(budget.cap()).toBe(64 * 1024 * 1024);
+    const sealed: Array<() => void> = [];
+    // Sealing stops two packs short of the cap.
+    sealed.push(await budget.sealing(32 * 1024 * 1024));
+    let more = false;
+    const blocked = budget.sealing(1024).then((release) => { more = true; return release; });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(more).toBe(false);
+    // Closed packs still fit, up to the cap; then a large one waits and a small one goes ahead of it.
+    const first = await budget.pack(PACK_BYTES);
+    const second = await budget.pack(PACK_BYTES - 1024 * 1024);
+    let largeGranted = false;
+    const large = budget.pack(PACK_BYTES).then((release) => { largeGranted = true; return release; });
+    const tiny = await budget.pack(4096);
+    expect(largeGranted).toBe(false);
+    expect(budget.held).toBe(63 * 1024 * 1024 + 4096);
+    tiny(); first(); second();
+    (await large)();
+    expect(largeGranted).toBe(true);
+    sealed[0]!();
+    (await blocked)();
+    expect([budget.held, budget.queued, budget.peak <= budget.cap()]).toEqual([0, 0, true]);
+    // A cap smaller than three packs is raised to three.
+    expect(new WriteBudget(() => 1).cap()).toBe(3 * PACK_BYTES);
+  });
 
   it('chunks, hashes, compresses and encrypts a large file off the main thread', async () => {
     const f = fixture();

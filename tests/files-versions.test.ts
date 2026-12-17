@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture, sh } from './helpers/project-files-fixture.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import { RepositoryQuotaExceeded } from '../src/world/restic-native/index.js';
+import { FILE_ACTIVITY_ROWS_MAX } from '../src/domain/file-activity.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 /**
  * Versions and Trash through the API (wiki planned/files-drive D3, D4;
@@ -12,6 +16,8 @@ import { RepositoryQuotaExceeded } from '../src/world/restic-native/index.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const sizes = (versions: any[]) => versions.map((version: any) => [version.size, version.current ?? false]);
 
 const databases = [{ name: 'SQLite', url: undefined as string | undefined },
   ...(process.env.KARMAX_TEST_POSTGRES_URL ? [{ name: 'PostgreSQL', url: process.env.KARMAX_TEST_POSTGRES_URL }] : [])];
@@ -139,6 +145,83 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect((await f.store.auditRecentByActionPrefix('files.versions.restore')).map((entry: any) => entry.detail?.path ?? JSON.parse(entry.detail ?? '{}').path))
       .toContain(file);
   }, 180_000);
+
+  it('(a) lists the original of a file older than the log: listed, read and restored byte for byte after an edit in Files', async () => {
+    const f = await fixture(url);
+    // The fixture's corpus was imported with no log rows: a file never changed since lists what it holds now.
+    const b = 'site/data/raw/pages/b.csv';
+    const untouched = (await f.versions(f.maintainer, b)).body.versions;
+    expect(sizes(untouched)).toEqual([[8, true]]);
+    expect((await f.raw(f.maintainer, b, untouched[0].id)).body).toBe('x,y\n1,2\n');
+
+    // (a) Older than the log, then edited in Files: its oldest row is a change, and what it replaced is listed, read and restored byte for byte.
+    const a = 'site/data/raw/pages/a.txt';
+    await f.write(f.maintainer, a, 'edited\n');
+    const listed = (await f.versions(f.maintainer, a)).body.versions;
+    expect(sizes(listed)).toEqual([[7, true], [6, false]]);
+    expect(listed[1].path).toBe(a);
+    expect((await f.raw(f.maintainer, a, listed[1].id)).body).toBe('alpha\n');
+    // Paged: the original comes last, on the page the log ends on.
+    const page = await f.versions(f.maintainer, a, '&limit=1');
+    expect(sizes(page.body.versions)).toEqual([[7, true]]);
+    const rest = await f.versions(f.maintainer, a, `&limit=1&cursor=${page.body.next}`);
+    expect(sizes(rest.body.versions)).toEqual([[6, false]]);
+    expect(rest.body.next).toBeUndefined();
+    const restored = await f.call('POST', '/files/versions/restore', f.maintainer, { path: a, id: listed[1].id });
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(await f.text(a)).toBe('alpha\n');
+    expect(sizes((await f.versions(f.maintainer, a)).body.versions)).toEqual([[6, true], [7, false], [6, false]]);
+
+  }, 180_000);
+
+  it('follows only a cursor it gave: one edited to name another file\'s version is refused (400) and lists nothing of it', async () => {
+    const f = await fixture(url);
+    const a = 'site/data/raw/pages/a.txt', b = 'site/data/raw/pages/b.csv';
+    await f.write(f.maintainer, a, 'edited\n');
+    const listed = (await f.versions(f.maintainer, a)).body.versions;
+    expect(sizes(listed)).toEqual([[7, true], [6, false]]);
+    // The version a.txt's edit replaced, taken from its version id (whose body is plain JSON).
+    const replaced = JSON.parse(Buffer.from(listed[1].id.split('.')[0], 'base64url').toString()).r[0] as string;
+    // A cursor for b.csv's Versions, made by the caller: "go on at pages/a.txt, in that version, whose row replaced content".
+    const forged = Buffer.from(JSON.stringify({ p: 'pages/a.txt', b: 0, h: replaced, o: 1 })).toString('base64url');
+    const answer = await f.versions(f.maintainer, b, `&cursor=${forged}`);
+    expect(answer.status, JSON.stringify(answer.body)).toBe(400);
+    expect(JSON.stringify(answer.body)).not.toContain('a.txt');
+    // A cursor it gave still pages.
+    const page = await f.versions(f.maintainer, a, '&limit=1');
+    expect(page.body.next).toBeTruthy();
+    expect(sizes((await f.versions(f.maintainer, a, `&limit=1&cursor=${encodeURIComponent(page.body.next)}`)).body.versions)).toEqual([[6, false]]);
+    // One given for another file is refused too.
+    expect((await f.versions(f.maintainer, b, `&limit=1&cursor=${encodeURIComponent(page.body.next)}`)).status).toBe(400);
+  }, 180_000);
+
+  it('(c) lists nothing before a file\'s first row when it is an add', async () => {
+    const f = await fixture(url);
+    const added = 'site/data/raw/new.txt';
+    await f.write(f.maintainer, added, 'one\n');
+    await f.write(f.maintainer, added, 'two two\n');
+    expect(sizes((await f.versions(f.maintainer, added)).body.versions)).toEqual([[8, true], [4, false]]);
+
+  }, 180_000);
+
+  it('(b) lists the original of a file saved in a publication of more than 20,000 changes (logged folded into its folder), after an edit in Files', async () => {
+    const f = await fixture(url);
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'karmax-folded-'));
+    cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true }));
+    await fs.promises.mkdir(path.join(dir, 'bulk'));
+    for (let n = 0; n <= FILE_ACTIVITY_ROWS_MAX; n++) await fs.promises.writeFile(path.join(dir, 'bulk', `f${String(n).padStart(5, '0')}.txt`), `file ${n}\n`);
+    await f.resources.importDirectory(f.data.id, dir, { actor: 'user:alice', via: 'import' });
+    const logged = await f.store.db.prepare('SELECT path, kind, op FROM file_activity WHERE projectId = ? AND place = ? AND path LIKE ?').all(f.project.id, f.data.id, 'bulk%') as any[];
+    expect(logged.map((row) => [row.path, row.kind, row.op])).toEqual([['bulk', 'folder', 'add']]);
+    const folded = 'site/data/raw/bulk/f00007.txt';
+    expect(sizes((await f.versions(f.maintainer, folded)).body.versions)).toEqual([[7, true]]);
+    await f.write(f.maintainer, folded, 'changed\n');
+    const foldedVersions = (await f.versions(f.maintainer, folded)).body.versions;
+    expect(sizes(foldedVersions)).toEqual([[8, true], [7, false]]);
+    expect((await f.raw(f.maintainer, folded, foldedVersions[1].id)).body).toBe('file 7\n');
+    expect((await f.call('POST', '/files/versions/restore', f.maintainer, { path: folded, id: foldedVersions[1].id })).status).toBe(200);
+    expect(await f.text(folded)).toBe('file 7\n');
+  }, 300_000);
 
   it('keeps a deleted folder as one Trash item and restores it whole; a taken name gets "(restored)"; Delete forever and Empty are undone by their records', async () => {
     const f = await fixture(url);

@@ -280,6 +280,17 @@ medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' f
 40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
 Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
 
+## Versions: a file's original (files-versions-original-*)
+
+`benchmarks/files-versions-original.ts` (task #1555): a folder of 20,001 files saved in one publication (logged folded
+into the folder), one file then edited in Files; through the real API (restic repository on local disk), Versions of the
+edited file (its original read from the version its edit replaced) and of 200 untouched files (no row: read from the
+current version). Cold drops every cached tree before each call (40 calls); warm keeps them (200 calls).
+[files-versions-original-2026-12-17.json](files-versions-original-2026-12-17.json) (E2B, 8 vCPU): the extra tree read,
+edited file, p50 / p95 ms: **cold 110 / 130 (SQLite), 114 / 157 (PostgreSQL 15); warm 0.84 / 1.1 (SQLite), 3.3 / 4.7
+(PostgreSQL)**; the whole Versions call warm 3.4 / 7.3 and 9.9 / 12.8. Cold is decoding the 20,001-entry folder's tree;
+on R2 add one store round trip per tree not cached. Wiki `features/project-files` § Versions and Trash.
+
 ## Search in Files (files-search-*)
 
 `benchmarks/files-search.ts` (task #1445, C5: Files search): the name index of a pramana-shaped project (1,600,004
@@ -496,3 +507,16 @@ resumable upload, edits, deletes, Versions, Trash, writers beside a world save),
 against master. Each run's logs are in `files-roundtrip-<date>/<mode>-<sha12>/`. Wiki `planned/files-drive` § Staging round trip.
 
 - [files-roundtrip-2026-12-17.md](files-roundtrip-2026-12-17.md) — every step passed at 985c2eb0d; three `restic check --read-data` exit 0; 22,969 files restored byte-identical (task #1555).
+
+## Native writer memory (restic-native-write-memory-*)
+
+`benchmarks/restic-native-write-memory.ts`: N large native writes at once, each into its own restic repository, through
+a store that uploads like R2 did on the round trip (~13 MiB/s per connection, ~60 MiB/s for the host's link), sampling
+the process's RSS and Node's ArrayBuffer bytes every 25 ms; once with the process-wide write budget
+(`KARMAX_RESTIC_NATIVE_WRITE_MB`, default 256) and once with it out of the way (`=1000000`). Wiki `planned/files-drive`
+§ Native writer memory. In `restic-native-write-memory-2026-12-17/` (task #1555; E2B, 8 vCPU, Node 22):
+
+- [10x256mib-budget.json](restic-native-write-memory-2026-12-17/10x256mib-budget.json) — 10 × 256 MiB with the budget: peak RSS 945 MiB, ArrayBuffers 363 MiB, budget peak 256 MiB, 56 MiB/s.
+- [10x256mib-no-budget.json](restic-native-write-memory-2026-12-17/10x256mib-no-budget.json) — the same without it: peak RSS 2,163 MiB, ArrayBuffers 894 MiB, 1,374 MiB counted, 56 MiB/s.
+- [20x128mib-budget.json](restic-native-write-memory-2026-12-17/20x128mib-budget.json) — 20 × 128 MiB with the budget: peak RSS 1,231 MiB, ArrayBuffers 400 MiB, 54 MiB/s.
+- [20x128mib-no-budget.json](restic-native-write-memory-2026-12-17/20x128mib-no-budget.json) — the same without it: peak RSS 2,393 MiB, ArrayBuffers 1,565 MiB, 54 MiB/s.

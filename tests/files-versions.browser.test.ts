@@ -40,8 +40,11 @@ it('shows a file\'s versions from its menu and ⇧V, restores one with an undo, 
     await page.locator('.files-row', { hasText: 'a.txt' }).click({ button: 'right' });
     await page.locator('.files-menu button', { hasText: 'Versions…' }).click();
     await rows.nth(1).waitFor();
-    // The first save (the fixture's import) names no person: only the two saves made in Files are in the log.
-    expect(await rows.count()).toBe(2);
+    // The two saves made in Files, then the original (the fixture's import, from before the log): it names no person.
+    await rows.nth(2).waitFor();
+    expect(await rows.count()).toBe(3);
+    expect(await rows.nth(2).locator('.files-version-meta').innerText()).toBe('6 B');
+    expect(await rows.nth(2).innerText()).not.toMatch(/· /);
     expect(await rows.first().locator('.files-version-current').innerText()).toBe('Current');
     expect(await rows.first().innerText()).toMatch(/· you/);
     expect(await rows.nth(1).locator('.files-version-meta').innerText()).toBe('10 B');
@@ -63,8 +66,8 @@ it('shows a file\'s versions from its menu and ⇧V, restores one with an undo, 
     expect(await content('site/data/raw/pages/a.txt')).toBe('alpha two\n');
     await page.locator('.files-row', { hasText: 'a.txt' }).click({ button: 'right' });
     await page.locator('.files-menu button', { hasText: 'Versions…' }).click();
-    await rows.nth(2).waitFor();
-    expect(await rows.count()).toBe(3);
+    await rows.nth(3).waitFor();
+    expect(await rows.count()).toBe(4);
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'detached' });
     await page.locator('.toast .toast-action', { hasText: 'Undo' }).click();

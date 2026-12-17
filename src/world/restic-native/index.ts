@@ -12,6 +12,7 @@ export { DirectoryBackend, RepositoryFileMissing, RepositoryQuotaExceeded, Store
 export { NativeRepository, RepositoryKeyError, unlock, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
 export { RepositoryPool } from './pool.js';
 export { ReadBudget, readBudget } from './read-budget.js';
+export { WriteBudget, writeBudget } from './write-budget.js';
 export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } from './tree-diff.js';
 export { contentIdentity, contentIdentityOf } from './identity.js';
 export { Chunker, MAX_CHUNK, MIN_CHUNK } from './chunker.js';
