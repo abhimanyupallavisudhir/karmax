@@ -15095,7 +15095,8 @@ export class Gateway {
   private async identitySession(req: http.IncomingMessage) {
     if (!this.deps.identity) return undefined;
     const current = await this.deps.identity.session(requestHeaders(req.headers));
-    const res = this.responses.get(req);
+    // Absent on a gateway made without its constructor (tests reach auth that way): no response to renew on.
+    const res = this.responses?.get(req);
     if (current?.setCookie && res && !res.headersSent) res.appendHeader('set-cookie', current.setCookie);
     return current;
   }
