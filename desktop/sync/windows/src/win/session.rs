@@ -195,6 +195,7 @@ impl Session {
             if let Err(e) = cf::transfer_placeholders(&request, cf::ok(), &[], 0, true) { super::service::log(&format!("list {full}: transfer: {}", e.message())); }
             return;
         }
+        let mut indexing = std::time::Duration::ZERO;
         for (n, chunk) in shown.chunks(BATCH).enumerate() {
             let batch: Vec<NewPlaceholder> = chunk.iter().map(|item| placeholder(item)).collect();
             let last = (n + 1) * BATCH >= total;
@@ -202,9 +203,12 @@ impl Session {
                 super::service::log(&format!("list {full}: transfer: {}", e.message()));
                 return;
             }
+            let t = Instant::now();
             let _ = self.index.put_many(&chunk.iter().map(|item| placed(item)).collect::<Vec<_>>());
+            indexing += t.elapsed();
         }
-        super::service::log(&format!("list {full}: {total} placeholders made in {} ms", placing.elapsed().as_millis()));
+        super::service::log(&format!("list {full}: {total} placeholders made in {} ms ({} ms of it the index)",
+            placing.elapsed().as_millis(), indexing.as_millis()));
     }
 
     fn list_all(&self, id: &str) -> Result<Vec<Item>, SyncError> {
@@ -228,9 +232,11 @@ impl Session {
         let (offset, length) = window::fetch_window(required.0, required.1, optional.0, optional.1, size);
         let cancel = Arc::new(Cancel::default());
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).entry(request.transfer).or_default().push(cancel.clone());
-        let mut out = Handover { request, at: offset, buffer: Vec::with_capacity(window::TRANSFER as usize) };
+        let mut out = Handover { request, at: offset, buffer: Vec::with_capacity(window::TRANSFER as usize), handing: Default::default() };
+        let started = Instant::now();
         let result = self.engine.read_range(&identity.id, identity.base_version().as_deref(), offset, length, &mut out, Some(&cancel))
             .and_then(|item| { out.flush().map_err(|e| SyncError::Failed { message: e.to_string() })?; Ok(item) });
+        super::service::log(&format!("fetch {}: {offset}+{length} in {} ms ({} ms handing over)", identity.id, started.elapsed().as_millis(), out.handing.as_millis()));
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&request.transfer);
         match result {
             Ok(_) => self.set_problem(None),
@@ -748,12 +754,14 @@ fn spawn_hydrate(full: String) { std::thread::spawn(move || { let _ = cf::hydrat
 
 
 /// Bytes streamed from the engine to Cloud Files: 1 MiB, 4 KiB-aligned transfers (the last one may end the file).
-struct Handover { request: Request, at: u64, buffer: Vec<u8> }
+struct Handover { request: Request, at: u64, buffer: Vec<u8>, handing: std::time::Duration }
 
 impl Handover {
     fn send(&mut self, length: usize) -> std::io::Result<()> {
         if length == 0 { return Ok(()); }
+        let t = Instant::now();
         cf::transfer_data(&self.request, cf::ok(), self.at as i64, &self.buffer[..length]).map_err(|e| std::io::Error::other(e.message()))?;
+        self.handing += t.elapsed();
         self.buffer.drain(..length);
         self.at += length as u64;
         Ok(())

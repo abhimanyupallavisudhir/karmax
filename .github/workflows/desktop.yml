@@ -521,11 +521,17 @@ jobs:
         run: |
           desktop/sync/target/release/tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder "$USERPROFILE/tavya-bench" | tee "$RUNNER_TEMP/files-explorer.json"
           node -e "const r = require(process.argv[1]); if (r.error) { console.error(r.error); process.exit(1) }" "$RUNNER_TEMP/files-explorer.json"
+          # Again with Defender's real-time scanning off (this runner only): what antivirus adds to making placeholders
+          # and writing downloads, apart from Windows' own cost. People's PCs scan, so the first run is the one quoted.
+          powershell -NoProfile -Command "Set-MpPreference -DisableRealtimeMonitoring \$true; (Get-MpComputerStatus).RealTimeProtectionEnabled" || true
+          desktop/sync/target/release/tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder "$USERPROFILE/tavya-bench" | tee "$RUNNER_TEMP/files-explorer-no-realtime-scan.json" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
         with:
           name: files-explorer-benchmark
-          path: ${{ runner.temp }}/files-explorer.json
+          path: |
+            ${{ runner.temp }}/files-explorer.json
+            ${{ runner.temp }}/files-explorer-no-realtime-scan.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
