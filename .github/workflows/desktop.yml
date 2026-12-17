@@ -496,7 +496,7 @@ jobs:
           sha="$(sha256sum < "$RUNNER_TEMP/restic.zip" | cut -d' ' -f1)"
           expected="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
           [ "$sha" = "$expected" ] || { echo "::error::restic for Windows does not match its pinned digest"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/restic" && unzip -q -o "$RUNNER_TEMP/restic.zip" -d "$RUNNER_TEMP/restic"
+          powershell -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$RUNNER_TEMP/restic.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP/restic")'"
           echo "KARMAX_RESTIC=$(cygpath -w "$(ls "$RUNNER_TEMP"/restic/restic*.exe)")" >> "$GITHUB_ENV"
       - name: tavya in File Explorer against a real server (vitest)
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
