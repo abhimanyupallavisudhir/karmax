@@ -38,7 +38,7 @@ export const ERROR_REPORTS_KEY = 'installation:error-reports';
 /** kv: the fingerprint a task's current error was reported under, so a person's report of it counts on the same bug. */
 export const taskErrorKey = (taskId: string) => `error-reports:task:${taskId}`;
 
-export type ErrorReportKind = 'escalation' | 'request' | 'rejection' | 'sweep' | 'reported' | 'console';
+export type ErrorReportKind = 'escalation' | 'request' | 'rejection' | 'sweep' | 'reported' | 'console' | 'feedback';
 
 export interface ErrorReportInput {
   kind: ErrorReportKind;
@@ -330,7 +330,8 @@ export class ErrorReporter {
     };
     // `at` is when it happened, which a person's report of a task's error puts in the past.
     const { event, created } = await this.store.recordProjectEvent({
-      organizationId: project.organizationId ?? 'org_personal', projectId, source: ERROR_EVENT_SOURCE, type: ERROR_EVENT_TYPE,
+      organizationId: project.organizationId ?? 'org_personal', projectId, source: ERROR_EVENT_SOURCE,
+      type: input.kind === 'feedback' ? FEEDBACK_EVENT_TYPE : ERROR_EVENT_TYPE,
       key: fingerprint, subject: `tavya-error:${fingerprint}`, occurredAt: at, receivedAt: this.now(), payload, origin: 'external', hops: 0,
       occurrences, distinct: TALLIED, ...(tally ? { tally } : {}),
     });
@@ -363,25 +364,79 @@ export function reportError(input: ErrorReportInput): void {
 
 // ─── A person's report ───────────────────────────────────────────────────────
 
+/** Event type of feedback (a wish, not a bug): counted like an error, heard by no fixer. */
+export const FEEDBACK_EVENT_TYPE = 'tavya.feedback';
+/** What a person or agent sends: a bug of tavya's, or feedback. */
+export type ReportKind = 'bug' | 'feedback';
+/** kv: a report's receipt, owned by whoever sent it. */
+export const reportReceiptKey = (id: string) => `error-report:${id}`;
+
+/** What a sender gets back, and keeps the right to look up: their own words,
+ *  never the bug's (a report of a task's error may count on a bug another
+ *  organization's tasks reported first). */
+export interface ReportReceipt {
+  id: string;
+  kind: ReportKind;
+  at: number;
+  /** Who sent it (an actor principal). */
+  by: string;
+  /** What was reported: the sender's words, or the task's error they could read. */
+  text: string;
+  where?: string;
+  taskId?: string;
+  /** Where it went, and under which key it is counted (its fixer's key too). */
+  projectId: string;
+  fingerprint: string;
+}
+
+/** Thrown when reports go nowhere: no project was chosen for them. */
+export class ReportsOffError extends Error {
+  readonly status = 409;
+  readonly code = 'feature_off';
+  constructor() { super('This installation sends error reports nowhere: its operator chooses a project for them under Installation → Error reports.'); }
+}
+
+/** Thrown when a report says nothing. */
+export class EmptyReportError extends Error {
+  readonly status = 400;
+  constructor(taskId?: string) {
+    super(taskId ? `Task ${taskId} shows no error to report: say what went wrong in \`message\` (or \`title\` and \`description\`).`
+      : 'Nothing to report: say what went wrong in `message` (or `title` and `description`).');
+  }
+}
+
 /**
- * An error a person saw and reported from the console. A task's error is
- * read from the task (never from the caller) and counts on the bug the
- * platform reported it under, if it did; anything else is the caller's own
- * words, marked as such. A task's error is an occurrence of when the task
- * failed (`failedAt`: it may have shown it for weeks), under the revision
- * running then if that is known, so that reporting it late never reads as the
- * bug coming back after its fix. False when reports are off.
+ * A bug or feedback a person or agent reported (the console's Report button,
+ * or `POST /api/error-reports`). A task's error is read from the task (never
+ * from the caller) and counts on the bug the platform reported it under, if
+ * it did; the sender's own words about it are its note. A task that shows no
+ * error (stuck, not failed) is linked to the sender's words instead. Anything
+ * else is the sender's own words, marked as such. A task's error is an
+ * occurrence of when the task failed (`failedAt`: it may have shown it for
+ * weeks), under the revision running then if that is known, so that reporting
+ * it late never reads as the bug coming back after its fix.
+ *
+ * Feedback is counted the same way under its own event type, which no fixer
+ * listens to. Every report gets a receipt its sender can look up
+ * (`reportStatus`). Throws ReportsOffError when reports go nowhere and
+ * EmptyReportError when there is nothing to report.
  */
-export async function reportFromPerson(store: ReportsStore, input: { by: string;
+export async function reportFromPerson(store: ReportsStore & { kvSet(key: string, value: string): Promise<void> | void }, input: { by: string;
+  kind?: ReportKind;
   task?: { id: string; projectId: string; error?: string; stage?: string; failedAt?: number };
-  message?: string; where?: string; note?: string; organizationId?: string }): Promise<boolean> {
+  message?: string; where?: string; note?: string; organizationId?: string }): Promise<ReportReceipt> {
   const current = reporter;
-  if (!current || !(await current.destination())) return false;
-  const text = (input.task?.error ?? input.message ?? '').trim().slice(0, 4_000);
-  if (!text) return false;
+  const projectId = current ? await current.destination() : undefined;
+  if (!current || !projectId) throw new ReportsOffError();
+  const kind: ReportKind = input.kind ?? 'bug';
+  const own = (input.message ?? '').trim();
+  const taskError = kind === 'bug' ? input.task?.error?.trim() || undefined : undefined;
+  const text = (taskError ?? own).slice(0, 4_000);
+  if (!text) throw new EmptyReportError(kind === 'bug' ? input.task?.id : undefined);
+  const note = [input.note?.trim(), taskError ? own : ''].filter(Boolean).join('\n\n');
   let fingerprint: string | undefined;
   let when: { occurredAt: number; revision: string | null } | undefined;
-  if (input.task?.error) {
+  if (taskError && input.task) {
     try {
       const known = JSON.parse((await store.kvGet(taskErrorKey(input.task.id))) ?? '{}') as { fingerprint?: string; error?: string; at?: number; revision?: string };
       if (known.fingerprint && known.error && scrubSecrets(text).startsWith(known.error.slice(0, 200))) {
@@ -392,14 +447,27 @@ export async function reportFromPerson(store: ReportsStore, input: { by: string;
     if (!when && input.task.failedAt !== undefined && Number.isFinite(input.task.failedAt))
       when = { occurredAt: input.task.failedAt, revision: current.revisionAt(input.task.failedAt) };
   }
-  await current.report({ kind: 'reported', error: Object.assign(new Error(text), { name: input.task?.error ? 'Escalation' : 'Reported', stack: undefined }),
-    where: (input.task?.stage ? `stage ${input.task.stage}` : input.where?.slice(0, 200)) || undefined,
+  const eventKind: ErrorReportKind = kind === 'feedback' ? 'feedback' : 'reported';
+  const name = kind === 'feedback' ? 'Feedback' : taskError ? 'Escalation' : 'Reported';
+  // The key report() would derive, made here so the receipt can name it.
+  fingerprint ??= errorFingerprint(eventKind, name, text);
+  const where = (input.task?.stage ? `stage ${input.task.stage}` : input.where?.trim().slice(0, 200)) || undefined;
+  await current.report({ kind: eventKind, error: Object.assign(new Error(text), { name, stack: undefined }), where,
     ...(input.task ? { taskId: input.task.id, projectId: input.task.projectId } : {}),
     ...(input.organizationId ? { organizationId: input.organizationId } : {}),
-    detail: { reportedBy: input.by, ...(input.note?.trim() ? { note: input.note.trim().slice(0, 1_000) } : {}), ...(input.task?.error ? {} : { inTheirWords: true }) },
-    ...(fingerprint ? { fingerprint } : {}), ...when });
+    detail: { reportedBy: input.by, ...(note ? { note: note.slice(0, 1_000) } : {}), ...(taskError ? {} : { inTheirWords: true }) },
+    fingerprint, ...when });
   await current.flush();
-  return true;
+  const receipt: ReportReceipt = { id: `rep_${crypto.randomBytes(8).toString('hex')}`, kind, at: Date.now(), by: input.by,
+    text: scrubSecrets(text), ...(where ? { where } : {}), ...(input.task ? { taskId: input.task.id } : {}), projectId, fingerprint };
+  await store.kvSet(reportReceiptKey(receipt.id), JSON.stringify(receipt));
+  return receipt;
+}
+
+/** A report's receipt, if there is one by that id. */
+export async function reportReceipt(store: Pick<ReportsStore, 'kvGet'>, id: string): Promise<ReportReceipt | undefined> {
+  if (!/^rep_[0-9a-f]{16}$/.test(id)) return undefined;
+  try { return JSON.parse((await store.kvGet(reportReceiptKey(id))) ?? 'null') ?? undefined; } catch { return undefined; }
 }
 
 // ─── Deploys ─────────────────────────────────────────────────────────────────

@@ -6262,9 +6262,10 @@ function reportErrorHtml(taskId) {
 async function reportShownError(body, control) {
   if (control) control.disabled = true;
   try {
-    const { reported } = await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
-    if (control) control.textContent = reported ? 'Reported ✓' : 'Report';
-    else toast(reported ? 'Reported' : 'Reports are off here');
+    // A refusal (reports off: 409; nothing to report: 400) throws, and its words are the toast.
+    await api('/api/error-reports', { method: 'POST', body: JSON.stringify(body) });
+    if (control) control.textContent = 'Reported ✓';
+    else toast('Reported');
   } catch (error) { if (control) control.disabled = false; toast(error.message || String(error), true); }
 }
 document.addEventListener('click', (event) => {
