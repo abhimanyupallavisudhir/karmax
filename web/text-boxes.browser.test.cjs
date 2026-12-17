@@ -15,6 +15,29 @@ const FORM = { title: 'Release notes', fields: [
   { name: 'version', label: 'Version' }] };
 const ELICIT = { fields: [{ name: 'reason', type: 'paragraph', label: 'Why archive these?', optional: false }], submit: 'Accept' };
 
+// Drags `box` to ~80% of the window (past the growth limit, half the window),
+// then checks that the height outlives `repaint` and that a longer text scrolls inside it.
+async function expectTallGrip(page, box, repaint) {
+  const height = () => box.evaluate((el) => el.getBoundingClientRect().height);
+  const window = await page.evaluate(() => innerHeight);
+  await box.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  const rect = await box.boundingBox();
+  const target = Math.round(window * 0.8);
+  await page.mouse.move(rect.x + rect.width - 3, rect.y + rect.height - 3);
+  await page.mouse.down();
+  await page.mouse.move(rect.x + rect.width - 3, rect.y + target - 3, { steps: 12 });
+  await page.mouse.up();
+  const tall = await height();
+  assert.ok(Math.abs(tall - target) <= 12 && tall > window / 2 + 100, `dragged past the growth limit (${tall} of ${target})`);
+  await repaint(5);
+  assert.ok(Math.abs(await height() - tall) <= 1, `the dragged height outlives 5 repaints (${await height()} vs ${tall})`);
+  await box.focus();
+  await box.fill(Array.from({ length: 80 }, (_, i) => `Line ${i + 1}`).join('\n'));
+  assert.ok(Math.abs(await height() - tall) <= 1, 'a longer text keeps the dragged height');
+  const inside = await box.evaluate((el) => ({ overflows: el.scrollHeight > el.clientHeight + 1, atCaret: el.scrollTop + el.clientHeight >= el.scrollHeight - parseFloat(getComputedStyle(el).paddingBottom) - 2 }));
+  assert.deepEqual(inside, { overflows: true, atCaret: true }, 'and scrolls inside, showing the caret');
+}
+
 (async () => {
   const browser = await launch();
   try {
@@ -131,6 +154,10 @@ const ELICIT = { fields: [{ name: 'reason', type: 'paragraph', label: 'Why archi
       assert.equal(await card.inputValue(), 'They are newsletters\nfrom 2019\nand 2020\nthat nobody\nreads');
       assert.ok(await card.evaluate((el) => document.activeElement === el), 'and focus');
 
+      // The limit holds back only the growth, never the grip: dragged to ~80% of the window, the
+      // box stays that tall across the agent's repaints, and text past it scrolls inside.
+      await expectTallGrip(page, box, agentWorks);
+
       // Any other multi-line box on the page fits its text as well.
       const other = await page.evaluate(() => {
         const ta = Object.assign(document.createElement('textarea'), { rows: 2 });
@@ -151,6 +178,27 @@ const ELICIT = { fields: [{ name: 'reason', type: 'paragraph', label: 'Why archi
         await box.evaluate((el) => el.closest('form').scrollIntoView({ block: 'start' }));
         await page.screenshot({ path: `${shots}/text-boxes-dragged.png` });
       }
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── The Memory editor: dragged past the limit, it stays as tall while the page's events come ──
+    {
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
+      const { sockets } = await fakeConsole(context, { project: { id: 'p', organizationId: 'o', name: 'Workspace', config: {} } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.goto('http://console.test/org/workspace/memory');
+      await page.locator('#wiki-new').click();
+      const editor = page.locator('#wiki-body');
+      await editor.waitFor();
+      let seq = 10;
+      const events = async (count) => {
+        for (let i = 0; i < count; i++) sockets.at(-1).send(JSON.stringify({ seq: seq++, type: 'view.updated', taskId: 'x', projectId: 'p', ts: Date.now(), payload: { stage: 'do', status: 'active' } }));
+        await page.waitForTimeout(300);
+      };
+      await expectTallGrip(page, editor, events);
       assert.deepEqual(errors, []);
       await context.close();
     }

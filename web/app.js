@@ -19768,7 +19768,7 @@ function fillMessageForm(formEl, form, values) {
     const chosen = new Set((Array.isArray(value) ? value : [value]).map(String));
     for (const el of formEl.elements) {
       if (el.name !== field.name || el.tagName === 'BUTTON') continue;
-      if (field.type === 'toggle') el.checked = value === true;
+      if (field.type === 'toggle') el.checked = value === true || value === 'true';
       else if (el.type === 'radio' || el.type === 'checkbox') el.checked = chosen.has(el.value);
       else el.value = String(value);
     }

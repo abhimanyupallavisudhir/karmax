@@ -563,13 +563,14 @@
 
   // ── Text boxes that fit their text ─────────────────────────────────────────
   // Every multi-line box (a form's paragraph, the message box, a Status reply,
-  // settings) grows as it is written in and shrinks as text goes, up to its
-  // max-height (styles.css --text-box-max), then scrolls inside. A height its
-  // grip gave it is its least from then on, also for the box drawn again in its
-  // place (the same key: data-fit-key, else its live form's field, else its id)
-  // until forgetTextBoxes, for the page's life. One observer fits a box as it
-  // is drawn or shown and as its width changes; a height change that fitting did
-  // not make is its grip's. Opt out with data-fit="off".
+  // settings) grows as it is written in and shrinks as text goes, up to
+  // --text-box-max (styles.css), then scrolls inside. That caps only the growth:
+  // its grip may make it as tall as the person likes, and that height is its
+  // least from then on, also for the box drawn again in its place (the same key:
+  // data-fit-key, else its live form's field, else its id) until
+  // forgetTextBoxes, for the page's life. One observer fits a box as it is drawn
+  // or shown and as its width changes; a height change that fitting did not make
+  // is its grip's. Opt out with data-fit="off".
   const FIT_SKIP = '[data-fit="off"], [wrap="off"], .title-input';
   const gripHeights = new Map();
   const boxKey = (ta) => ta.dataset.fitKey
@@ -581,6 +582,15 @@
     ta.fitHeight = height;
     const key = boxKey(ta);
     if (key) gripHeights.set(key, parseFloat(height) || 0); else ta.gripHeight = parseFloat(height) || 0;
+  }
+  // How tall the box grows by itself: --text-box-max, a registered length (so
+  // read in px), 'none' for no limit; else half the window, at least 8em.
+  function growthLimit(ta) {
+    const style = getComputedStyle(ta);
+    const max = style.getPropertyValue('--text-box-max').trim();
+    if (max === 'none') return Infinity;
+    if (/^[\d.]+px$/.test(max)) return parseFloat(max);
+    return Math.max(8 * (parseFloat(style.fontSize) || 16), (globalThis.innerHeight || 0) / 2);
   }
   function fitTextBox(ta) {
     if (!ta?.fitWatched || !ta.isConnected) return;
@@ -597,7 +607,7 @@
     const inner = ta.scrollTop;
     ta.style.height = 'auto';
     const edges = ta.offsetHeight - ta.clientHeight;
-    ta.style.height = `${Math.max(least, ta.scrollHeight + edges)}px`;
+    ta.style.height = `${Math.max(least, Math.min(ta.scrollHeight + edges, growthLimit(ta)))}px`;
     ta.fitHeight = ta.style.height;
     if (ta.scrollTop !== inner) ta.scrollTop = inner;
     for (const [el, top] of scrolled) if (el.scrollTop !== top) el.scrollTop = top;
