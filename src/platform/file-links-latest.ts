@@ -1,7 +1,7 @@
 import type { Store } from '../store/db.js';
 import type { SqlDatabase } from '../store/sql.js';
 import { runAudienceAsync, taskPerson } from '../store/task-audience.js';
-import { convertLinkToLatest, fileLinkAt, fileLinksTableExists, legacyFileLinks, LINKS_TO_LATEST_MARKER } from '../store/file-shares.js';
+import { convertLinkToLatest, fileLinkAt, fileLinksTableExists, legacyFileLinks, LINKS_TO_LATEST_FIRST_RUN, LINKS_TO_LATEST_MARKER } from '../store/file-shares.js';
 import { FileNotFoundError, type ProjectFiles } from '../world/project-files.js';
 
 /**
@@ -21,8 +21,11 @@ import { FileNotFoundError, type ProjectFiles } from '../world/project-files.js'
  *
  * It needs the project's Files to tell whether a path is there, so it runs at
  * boot beside them (src/main.ts), not inside the SQL migration; a kv marker
- * makes it run to the end once. A path it could not read (GitHub not
- * answering) is left for the next boot, and the marker with it. Each change is
+ * makes it run to the end once. It converts only the links there at its first
+ * run (their ids, recorded then: `LINKS_TO_LATEST_FIRST_RUN`). A path it could
+ * not read (GitHub not answering) is left for the next boot, and the marker
+ * with it; that boot retries only links of the recorded set, so a snapshot
+ * someone shares after the first run (Share this version) stays one. Each change is
  * audited (`files.share.convert-latest`), and undone by `revertLinksToLatest`,
  * which `revertFileShares` runs first.
  */
@@ -126,8 +129,14 @@ export async function convertOwnerLinksToLatest(deps: {
   const { store, check, log } = deps;
   const now = deps.now ?? Date.now;
   if (await store.kvGet(LINKS_TO_LATEST_MARKER)) return undefined;
-  const links = await store.db.prepare("SELECT id, projectId, path, nodeKind, createdBy FROM file_links WHERE kind = 'snapshot' AND endedAt IS NULL ORDER BY createdAt, id")
+  const live = await store.db.prepare("SELECT id, projectId, path, nodeKind, createdBy FROM file_links WHERE kind = 'snapshot' AND endedAt IS NULL ORDER BY createdAt, id")
     .all() as Row[];
+  // Only the links there at the first run: recorded once, kept for ever (a rollback's undo leaves it), so a later boot that
+  // retries what it could not read never touches a version someone shared since (Share this version).
+  const recorded = await store.kvGet(LINKS_TO_LATEST_FIRST_RUN);
+  const first = new Set<string>(recorded ? JSON.parse(recorded) as string[] : live.map((link) => link.id));
+  if (!recorded) await store.kvSet(LINKS_TO_LATEST_FIRST_RUN, JSON.stringify([...first]));
+  const links = live.filter((link) => first.has(link.id));
   const counts: LinksToLatestCounts = { converted: 0, convertedViaAgents: 0, missing: 0, latestThere: 0, unresolved: 0, unreadable: 0, others: 0 };
   for (const link of links) {
     const createdBy = link.createdBy ?? undefined;

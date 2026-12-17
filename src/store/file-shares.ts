@@ -563,6 +563,13 @@ export async function legacyFileLinks(kv: Pick<Kv, 'kvEntries' | 'kvGet'>): Prom
 
 /** The one-time conversion of the owner's links (src/platform/file-links-latest.ts): set once it has run to the end. */
 export const LINKS_TO_LATEST_MARKER = 'migration:file-links-owner-latest';
+/**
+ * The ids of the live snapshot links at its first run, recorded once (a JSON
+ * array): every later run converts only those. Never removed, also not by the
+ * undo, so going up again after a rollback converts the same links and never
+ * one made since. Outside the marker's prefix on purpose.
+ */
+export const LINKS_TO_LATEST_FIRST_RUN = 'migration:file-links-owner-set';
 /** Its undo records, one per link it changed: `<prefix><link id>` → the row as it was (`LinkBeforeLatest`). */
 const LINKS_TO_LATEST_UNDO = 'migration:file-links-owner-latest:undo:';
 
