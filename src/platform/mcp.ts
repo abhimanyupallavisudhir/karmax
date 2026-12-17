@@ -104,9 +104,9 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
-  notify(a: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<unknown>;
+  notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
   withdrawPermissionRequest(a: { requestId: string; reason?: string }): Promise<unknown>;
@@ -662,6 +662,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
       },
     },
@@ -683,6 +684,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         to: z.array(z.string()).max(32).optional(),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         agents: z.array(z.object({
           provider: z.string().min(1),
           model: z.string().optional(),

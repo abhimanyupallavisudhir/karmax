@@ -28,10 +28,10 @@ function statement(prefix) {
   return src.slice(start, src.indexOf(';\n', start) + 1);
 }
 const code = [
-  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const alertsHere = '), statement('const liveInboxItem = '),
+  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const systemNotifications = '), statement('const alertsHere = '), statement('const liveInboxItem = '), statement('let pushTagsUnread = '),
   ...['urgencyRank', 'isInboxNotice', 'inboxUnreadCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals',
     'announceInbox', 'inboxTitle', 'showVisualNotification', 'showSystemNotification', 'syncNotificationAlerts', 'updateBell',
-    'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'inboxState'].map(fn),
+    'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'inboxState', 'resyncPushNotifications'].map(fn),
   'function refreshForMeCounts() {}', 'function syncDocumentTitle() {}', 'function readAsksOnScreen() {}', 'async function checkMissedAlert() {}', 'function refreshListQuietly() {}',
 ].join('\n');
 

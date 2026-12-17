@@ -121,6 +121,12 @@ const URGENCY_PARAMETER = {
     + 'goes wrong if it waits.',
 } as const;
 
+/** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
+const HEADLINE_PARAMETER = {
+  type: 'string',
+  description: 'Notification title, ≤60 chars, no numbers or links.',
+} as const;
+
 /**
  * The tools every real agent gets: do real work in the world (bash/read/write)
  * plus the platform tools (SPEC §5.2). `open_pr` is the Do agent's explicit
@@ -278,6 +284,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
       },
     },
@@ -1131,6 +1138,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'The concrete question or decision the human needs to answer.',
         },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
       },
       required: ['message'],
     },
@@ -1152,6 +1160,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         to: { type: 'array', items: { type: 'string' }, maxItems: 32 },
         message: { type: 'string', minLength: 1, maxLength: 4_000 },
         urgency: URGENCY_PARAMETER,
+        headline: HEADLINE_PARAMETER,
         agents: NEW_AGENTS_PARAMETER,
       },
       required: ['message'],
@@ -1545,9 +1554,9 @@ export function platformToolHandlers(
    * checked against the ones escalate_to_human offers, so a typo cannot park the
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
-    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined;
+    const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined || args?.headline !== undefined;
     if (args?.needs_input !== true) {
-      if (asked) throw new Error('message, audience and urgency apply only with needs_input: true');
+      if (asked) throw new Error('message, audience, urgency and headline apply only with needs_input: true');
       return undefined;
     }
     const message = args?.message === undefined ? undefined : String(args.message).trim();
@@ -1573,7 +1582,8 @@ export function platformToolHandlers(
       }
     }
     const urgency = URGENCY_LEVELS.includes(args?.urgency) ? args.urgency as Urgency : undefined;
-    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}) };
+    const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
+    return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
   const handlers: Record<string, (args: any) => Promise<string>> = {
     async bash(args) {
@@ -2332,6 +2342,7 @@ export function platformToolHandlers(
         audience: Array.isArray(args?.audience) ? args.audience.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(args?.replaces ? { replaces: String(args.replaces) } : {}),
       }));
     },
@@ -2350,6 +2361,7 @@ export function platformToolHandlers(
         to: Array.isArray(args?.to) ? args.to.map(String) : [],
         message: String(args?.message ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.headline ? { headline: String(args.headline) } : {}),
         ...(Array.isArray(args?.agents) && args.agents.length ? { agents: args.agents } : {}),
       }));
     },

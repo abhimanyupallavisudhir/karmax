@@ -40,7 +40,7 @@ export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: 
     notification: { title: message.title, body: message.body },
     data: { url: message.url, tag: message.tag, urgency: message.urgency },
     android: { priority: loud ? 'HIGH' : 'NORMAL', ttl: `${ttlSeconds}s`, collapse_key: collapseId(message.tag),
-      // The tag replaces an earlier notification for the same inbox item instead of stacking.
+      // The tag (one per task) replaces its earlier notification instead of stacking.
       notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}) } },
     apns: {
       headers: { 'apns-priority': loud ? '10' : '5', 'apns-push-type': 'alert',

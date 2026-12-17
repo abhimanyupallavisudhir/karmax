@@ -1407,9 +1407,10 @@ describe('task stage transitions', () => {
     expect(event!.payload.ask).toBe('Let its agent work in admin_docs too (as Developer)?');
     const [item] = (await f.store.listInbox('test', 'org_personal')).filter((row) => row.kind === 'approval-requested');
     expect((await f.store.inboxAsks([item!])).get(item!.id)).toBe('Let its agent work in admin_docs too (as Developer)?');
+    // A phone notification says what to do and which task, never the request's own words (#1546).
     expect(pushMessage({ inbox: item!, ask: 'Let its agent work in admin_docs too (as Developer)?',
-      task: { id: f.task.id, num: f.task.num, title: f.task.title } }, { siteName: 'tavya' }).body)
-      .toBe(`#${f.task.num} · Let its agent work in admin_docs too (as Developer)?`);
+      task: { id: f.task.id, num: f.task.num, title: f.task.title } }, { siteName: 'tavya' }))
+      .toMatchObject({ title: `Approve a request for #${f.task.num}`, body: f.task.title });
     await f.api.withdrawPermissionRequest(agent, { requestId: projectOnly.requestId! });
 
     // Both at once: both named.

@@ -13,6 +13,7 @@ import { _electron, type ElectronApplication, type Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
 import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { pushTag } from '../src/domain/alert-text.js';
 import { DesktopReleases } from '../src/gateway/desktop-downloads.js';
 import { consoleRequest, hostedGateway, signIn, type HostedGateway } from './helpers/browser.js';
 
@@ -336,9 +337,14 @@ describe.skipIf(!runnable)('the desktop app', () => {
     expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((shown: any) => shown.isVisible()))).toEqual([false]);
     expect(sockets.connected(device!.id)).toBe(1);
     const adapter = new PushDeliveryAdapter({ store: g.store, keys: async () => { throw new Error('no web devices'); }, siteName: async () => 'tavya', desktop: sockets });
+    // Queued past the two-minute grace, quiet hours off: it rings now (#1546). One per task: its tag is the task's.
+    await g.store.setDeliveryPreferences({ userId: user.id, organizationId: organization.id, browser: true, email: false, slack: false,
+      routine: false, quietHours: false });
     await adapter.deliver({ inbox: { id: 'inbox_e1', organizationId: organization.id, userId: user.id, eventSeq: 1, taskId: task.id, kind: 'review-requested',
-      urgency: 'high', unread: true, actionable: true, createdAt: Date.now() }, task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
-    await expect.poll(() => page.evaluate(() => (globalThis as any).__shown.map((n: any) => [n.title, n.tag]))).toEqual([['Fix the login', 'inbox_e1']]);
+      urgency: 'high', unread: true, actionable: true, createdAt: Date.now() }, queuedAt: Date.now() - 3 * 60_000,
+      task: { id: task.id, num: task.num, title: task.title, projectId: project.id } });
+    await expect.poll(() => page.evaluate(() => (globalThis as any).__shown.map((n: any) => [n.title, n.body, n.tag])))
+      .toEqual([[`Review #${task.num}`, 'Fix the login', pushTag(task.id)]]);
     // The whole screen, window closed: the system's notification (a notification daemon must run, e.g. dunst under dbus-run-session).
     if (SHOTS && spawnSync('import', ['-version']).status === 0) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -349,7 +355,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
       w.history.pushState = (...args: any[]) => { w.__opened.push(String(args[2])); return real(...args); }; });
     await page.evaluate(() => (globalThis as any).__shown[0].onclick?.(new Event('click')));
     await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isVisible())).toBe(true);
-    await expect.poll(() => page.evaluate(() => (globalThis as any).__opened as string[])).toContain(`/acme/website/tasks/${task.num}`);
+    await expect.poll(() => page.evaluate(() => (globalThis as any).__opened as string[])).toContain(`/acme/website/tasks/${task.num}/status`);
     // Turned off in Profile: gone, and starting the console again does not turn it back on.
     await page.goto(`${g.url}/profile#notifications`);
     await expect.poll(() => page.locator('#push-this-device').isChecked()).toBe(true);

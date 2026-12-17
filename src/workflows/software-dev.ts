@@ -5715,7 +5715,7 @@ async function softwareDevImpl(
     question.asks = true;
     const items = messageAskIds(question);
     const detail = question.text;
-    const urgency = needsInput.urgency ? { urgency: needsInput.urgency } : {};
+    const urgency = { ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}), ...(needsInput.headline ? { headline: needsInput.headline } : {}) };
     if (needsInput.audience?.length) {
       await deliverReply(question, needsInput.audience, true);
       return { kind: 'human', audience: [...needsInput.audience], detail, ...urgency, items };
@@ -7256,6 +7256,7 @@ Inspect the complete current diff and specifically compare its delta from the re
                 : asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']),
               detail: question,
               ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+              ...(needsInput.headline ? { headline: needsInput.headline } : {}),
               // By the Responder route, not to people the agent or the Responder named (wiki features/automation-tips).
               ...(routed && !rerouted ? { route: 'responder' as const } : {}),
             } } : {}),
