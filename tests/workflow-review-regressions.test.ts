@@ -16,10 +16,15 @@ const wf = vi.hoisted(() => ({
   // Signals and updates that reach a run before it registers their handlers,
   // dispatched at registration as the SDK does.
   buffered: [] as [string, unknown[]][],
+  // The options of the proxy each activity was last called through.
+  activityOptions: new Map<string, any>(),
 }));
 vi.mock('@temporalio/workflow', async (importOriginal) => ({
   ...await importOriginal<typeof import('@temporalio/workflow')>(),
-  proxyActivities: () => new Proxy({}, { get: (_target, name: string) => wf.activities[name] ?? vi.fn(async () => undefined) }),
+  proxyActivities: (options: unknown) => new Proxy({}, { get: (_target, name: string) => {
+    const activity = wf.activities[name] ?? vi.fn(async () => undefined);
+    return (...args: unknown[]) => { wf.activityOptions.set(name, options); return activity(...args); };
+  } }),
   defineSignal: (name: string) => name,
   defineQuery: (name: string) => name,
   defineUpdate: (name: string) => name,
@@ -73,6 +78,7 @@ const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work'
 beforeEach(() => {
   wf.childSignal.mockClear(); wf.handlers.clear(); wf.wait = undefined; wf.patches = true; wf.startChild = undefined;
   wf.buffered = [];
+  wf.activityOptions = new Map();
   wf.woke = [];
   wf.absentPatches = new Set();
   wf.info = { runId: 'run', historyLength: 1, historySize: 0 };
@@ -969,6 +975,22 @@ describe('resource publication by sub-tasks', () => {
     expect(wf.activities.settleResourceReview).toHaveBeenCalledTimes(2);
     expect(result.stage).toBe('done');
     expect(views.at(-1).error).toBeUndefined();
+  });
+
+  // pramana#276 (2026-12-16): publishing a Confirm's data ran under 45 minutes;
+  // a large save was cut short there and began again, three times, then again
+  // at every Retry, for days. It now has as long as staging does.
+  it('publishes the data under staging\'s limits, with older histories as they were', async () => {
+    reviewAndConfirm();
+    wf.activities.settleResourceReview = vi.fn(async () => undefined);
+    expect((await softwareDevV1_27(child)).stage).toBe('done');
+    expect(wf.activityOptions.get('settleResourceReview')).toMatchObject({ startToCloseTimeout: '12 hours', heartbeatTimeout: '30 seconds',
+      retry: { maximumAttempts: 5 } });
+    wf.handlers.clear(); wf.activityOptions.clear();
+    wf.absentPatches = new Set(['resource-settle-as-staging-v1']);
+    reviewAndConfirm();
+    expect((await softwareDevV1_27(child)).stage).toBe('done');
+    expect(wf.activityOptions.get('settleResourceReview')).toMatchObject({ startToCloseTimeout: '45 minutes', heartbeatTimeout: '2 minutes' });
   });
 
   // pramana#79 (2026-10-17): publishing woke the parked Hetzner world, the

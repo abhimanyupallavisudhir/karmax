@@ -48,13 +48,14 @@ import { ResourceEdge } from './resource-edge.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
 import { checkpointStale } from './checkpoint-staleness.js';
-import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
+import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, partStampKey, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
 import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './resource-merge-undo.js';
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
 import { fetchedEntry, installTool, mergeParts, partChanges, partialParts, readFetched, readFetchedEntries, readGrant, readManifest,
-  removeGrants, restorePartial, saveParts, topLevel, writeFetched, writeGrant, writeManifest } from './resource-on-demand.js';
+  parsePartStamps, readPartStamps, removeGrants, restorePartial, saveParts, topLevel, writeFetched, writeGrant, writeManifest,
+  type PartStamps } from './resource-on-demand.js';
 
 const COPY_GLOB_SECRET_BYTES = 64 * 1024;
 const PACK_BYTES = CHUNK_BYTES;
@@ -2606,7 +2607,20 @@ export class ProjectResourceService {
     const entries = await readFetchedEntries(world, attachment.id);
     const held = entries ? new Set(entries.filter((entry) => !entry.includes('/'))) : projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base));
     const partial = partialParts(entries ?? []);
-    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options, partial,
+    // A part the world fetched and only read is not saved again (pramana#276).
+    const vouched = await readPartStamps(world, attachment.id);
+    const stampsKey = lease.taskId ? partStampKey(lease.taskId, lease.id) : undefined;
+    const kept = stampsKey ? parsePartStamps(await this.store.kvGet(stampsKey)) : {};
+    const stamps: PartStamps = {
+      take: (name) => stampCopy(world, path.posix.join(target, name), false),
+      shows: (name, snapshot, digest) => [kept[name], vouched[name]].some((stamp) => stamp?.snapshot === snapshot && stamp.digest === digest),
+      keep: async (name, snapshot, digest) => {
+        if (!stampsKey) return;
+        kept[name] = { snapshot, digest };
+        await this.store.kvSet(stampsKey, JSON.stringify(kept));
+      },
+    };
+    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options, partial, stamps,
       ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
     if (!sameSet(held, saved.fetched) || saved.completed.length) await writeFetched(world, attachment.id, saved.fetched, saved.partial);
     // A part held in part that was written into anyway: nothing of it is lost, and the agent is told why it is whole now.

@@ -109,6 +109,8 @@ const resourceStaging = proxyActivities<coreActivities>({
   // A cancel must not move on to suspend or destroy the world mid-upload.
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
+/** Publishing a Confirm's data runs under {@link resourceStaging}'s limits. */
+const RESOURCE_SETTLE_AS_STAGING = 'resource-settle-as-staging-v1';
 const core = proxyActivities<coreActivities>({
   startToCloseTimeout: '5 minutes',
   retry: { maximumAttempts: 3 },
@@ -2190,9 +2192,13 @@ async function softwareDevImpl(
       let failure: string;
       let guide: string | undefined;
       try {
+        // Publishing saves what changed since Review, as long as staging may
+        // take: under 45 minutes it was cut short and began again for days
+        // (pramana#276). It heartbeats, so only a dead worker times it out.
+        const settling = patched(RESOURCE_SETTLE_AS_STAGING) ? resourceStaging : resourceActivities;
         await waitingForWorld(() => runLandingActivity(() => keepOwnRequested
-          ? resourceActivities.settleResourceReview(taskId, { keepOwn: true })
-          : resourceActivities.settleResourceReview(taskId)));
+          ? settling.settleResourceReview(taskId, { keepOwn: true })
+          : settling.settleResourceReview(taskId)));
         resourcesApplied = true;
         return 'applied';
       } catch (err) {
