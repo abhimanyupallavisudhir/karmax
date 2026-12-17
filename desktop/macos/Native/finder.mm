@@ -49,23 +49,23 @@ static std::vector<napi_value> Args(napi_env env, napi_callback_info info, size_
 struct Call {
   napi_async_work work;
   napi_deferred deferred;
-  std::string op, id, name;
+  std::string op, key, name;
   NSError *error = nil;
   NSArray<NSDictionary *> *domains = nil;
   NSString *path = nil;
 };
 
-static NSFileProviderDomain *Domain(const std::string &id, const std::string &name) {
-  return [[NSFileProviderDomain alloc] initWithIdentifier:NS(id) displayName:NS(name.empty() ? id : name)];
+static NSFileProviderDomain *Domain(const std::string &key, const std::string &name) {
+  return [[NSFileProviderDomain alloc] initWithIdentifier:NS(key) displayName:NS(name.empty() ? key : name)];
 }
 
-/// The domain the system has for `id`, if any.
-static NSFileProviderDomain *Existing(const std::string &id) {
+/// The domain the system has for `key`, if any.
+static NSFileProviderDomain *Existing(const std::string &key) {
   __block NSFileProviderDomain *found = nil;
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
   [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *) {
     for (NSFileProviderDomain *domain in domains)
-      if ([domain.identifier isEqualToString:NS(id)]) found = domain;
+      if ([domain.identifier isEqualToString:NS(key)]) found = domain;
     dispatch_semaphore_signal(done);
   }];
   dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -87,10 +87,10 @@ static void Execute(napi_env, void *data) {
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
       call->domains = list;
     } else if (call->op == "add") {
-      [NSFileProviderManager addDomain:Domain(call->id, call->name) completionHandler:finish];
+      [NSFileProviderManager addDomain:Domain(call->key, call->name) completionHandler:finish];
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     } else if (call->op == "remove") {
-      NSFileProviderDomain *domain = Existing(call->id);
+      NSFileProviderDomain *domain = Existing(call->key);
       if (domain) {
         [NSFileProviderManager removeDomain:domain completionHandler:finish];
         dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -99,7 +99,7 @@ static void Execute(napi_env, void *data) {
       [NSFileProviderManager removeAllDomainsWithCompletionHandler:finish];
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     } else if (call->op == "signal" || call->op == "folder") {
-      NSFileProviderDomain *domain = Existing(call->id);
+      NSFileProviderDomain *domain = Existing(call->key);
       NSFileProviderManager *manager = domain ? [NSFileProviderManager managerForDomain:domain] : nil;
       if (!manager) {
         failure = [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorNoSuchItem
@@ -152,9 +152,9 @@ static void Complete(napi_env env, napi_status, void *data) {
   delete call;
 }
 
-static napi_value Start(napi_env env, const std::string &op, const std::string &id = "", const std::string &name = "") {
+static napi_value Start(napi_env env, const std::string &op, const std::string &key = "", const std::string &name = "") {
   Call *call = new Call();
-  call->op = op; call->id = id; call->name = name;
+  call->op = op; call->key = key; call->name = name;
   napi_value promise, label;
   napi_create_promise(env, &call->deferred, &promise);
   napi_create_string_utf8(env, ("tavya-finder:" + op).c_str(), NAPI_AUTO_LENGTH, &label);
@@ -172,8 +172,8 @@ static napi_value Folder(napi_env env, napi_callback_info info) { auto a = Args(
 
 // ── the shared keychain ──────────────────────────────────────────────────
 
-static NSMutableDictionary *Query(const std::string &id) {
-  return [@{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: kService, (id)kSecAttrAccount: NS(id),
+static NSMutableDictionary *Query(const std::string &key) {
+  return [@{(id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: kService, (id)kSecAttrAccount: NS(key),
             (id)kSecAttrAccessGroup: kGroup, (id)kSecUseDataProtectionKeychain: @YES} mutableCopy];
 }
 
@@ -185,9 +185,9 @@ static napi_value Throw(napi_env env, OSStatus status) {
 
 static napi_value KeychainSet(napi_env env, napi_callback_info info) {
   auto a = Args(env, info, 2);
-  std::string id = ArgString(env, a[0]), json = ArgString(env, a[1]);
+  std::string key = ArgString(env, a[0]), json = ArgString(env, a[1]);
   NSData *data = [NS(json) dataUsingEncoding:NSUTF8StringEncoding];
-  NSMutableDictionary *query = Query(id);
+  NSMutableDictionary *query = Query(key);
   OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)@{(id)kSecValueData: data});
   if (status == errSecItemNotFound) {
     query[(id)kSecValueData] = data;
@@ -231,10 +231,10 @@ static napi_value StateDirectory(napi_env env, napi_callback_info info) {
   NSURL *base = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kGroup];
   napi_value out;
   if (!base) { napi_get_null(env, &out); return out; }
-  NSString *id = NS(ArgString(env, a[0]));
+  NSString *key = NS(ArgString(env, a[0]));
   NSMutableString *safe = [NSMutableString string];
-  for (NSUInteger i = 0; i < id.length; i++) {
-    unichar c = [id characterAtIndex:i];
+  for (NSUInteger i = 0; i < key.length; i++) {
+    unichar c = [key characterAtIndex:i];
     BOOL ok = [[NSCharacterSet alphanumericCharacterSet] characterIsMember:c] || c == '_' || c == '-';
     [safe appendFormat:@"%C", ok ? c : (unichar)'_'];
   }
