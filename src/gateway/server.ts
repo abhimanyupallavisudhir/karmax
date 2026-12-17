@@ -138,7 +138,7 @@ import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from 
 import { CONTENT_INDEXING } from '../domain/file-search.js';
 import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
-import { FilesVersions } from '../platform/files-versions.js';
+import { FilesVersions, VersionsCursorError } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
 import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } from '../platform/file-imports.js';
 import { connectionProvider } from '../domain/file-imports.js';
@@ -7916,7 +7916,7 @@ export class Gateway {
           if (res.headersSent) return void res.destroy();
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof StorageQuotaError ? 507 : error instanceof FileAccessError ? 403
-            : error instanceof FileConflictError ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
+            : error instanceof FileConflictError ? 409 : error instanceof VersionsCursorError ? 400 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
