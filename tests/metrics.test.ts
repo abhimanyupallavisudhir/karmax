@@ -198,6 +198,22 @@ describe('metrics vocabulary', () => {
     expect(setupSummaryFromSteps({ turnId: 's/1', title: 'Setting up computer', outcome: 'started', startedAt: 0, endedAt: 1, phases: [] })).toBeUndefined();
   });
 
+  it('lists a phase that took no measurable time, as the summary from its steps does', async () => {
+    // A fast provider starts the computer within the millisecond: 'start' still ran (CI flake, 2026-12-16).
+    const clock = NOW;
+    const summaries: SetupSummary[] = [];
+    const log = new SetupLog({ now: () => clock, record: async () => undefined, ended: async (summary: SetupSummary) => { summaries.push(summary); } }, 'setup');
+    await log.begin();
+    await log.phase('pick', 'Picking a computer');
+    await log.phase('start', 'Starting the computer');
+    await log.wait('start', 'Starting the computer', 'Waiting for a machine: queued');
+    await log.phase('checkout', 'Checking out repositories');
+    await log.end();
+    expect(summaries).toEqual([expect.objectContaining({ ms: 0, machineMs: 0, phases: { pick: 0, start: 0, checkout: 0 } })]);
+    expect(setupSummaryFromSteps({ turnId: 's/1', title: 'Setting up computer', outcome: 'completed', startedAt: 0, endedAt: 0,
+      phases: [{ step: '1-pick', startedAt: 0, endedAt: 0 }, { step: '2-start', startedAt: 0, endedAt: 0 }] })?.phases).toEqual({ pick: 0, start: 0 });
+  });
+
   it('fires on setup machine time per task started up ×1.5 and 5 minutes, with 20 tasks started in each week', () => {
     const rule = DEFAULT_THRESHOLDS.setupTime;
     const week = (minutesPerTask: number, started: number, recorded = true) => ({ machineMs: minutesPerTask * started * MIN, started, runs: started, recorded });

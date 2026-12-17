@@ -304,6 +304,13 @@ async function main() {
     const created = await (await import('./platform/repository-create-migration.js')).addRepositoryCreate(store);
     if (created) console.log(`  • repository:create: ${created.profiles.length} customized level(s), ${created.grants.length} stored grant(s)${created.failures.length ? `; ${created.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • repository:create migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
+  // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
+  try {
+    const sponsors = await (await import('./platform/automation-sponsor.js')).sponsorAutomations(store);
+    if (sponsors.backfilled.length || sponsors.responsored.length || sponsors.unsponsored.length || sponsors.failures.length)
+      console.log(`  • Automation sponsors: ${sponsors.backfilled.length} series given one, ${sponsors.responsored.length} whose sponsor left given another${sponsors.unsponsored.length ? `, ${sponsors.unsponsored.length} with nobody to sponsor them` : ''}${sponsors.failures.length ? `; ${sponsors.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Automation sponsors failed (retried at the next boot): ${(error as Error).message}`); }
   // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
   // and open decide tasks, untouched, take the new word (once).
   try {

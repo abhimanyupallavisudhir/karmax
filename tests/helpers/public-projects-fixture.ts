@@ -17,8 +17,10 @@ import { Vault } from '../../src/autonomy/vault.js';
 import { CredentialBroker } from '../../src/autonomy/broker.js';
 import { IdentityService } from '../../src/auth/identity.js';
 import { WorldRegistry } from '../../src/world/registry.js';
+import { WorktreeProvider } from '../../src/world/worktree.js';
 import { ProjectFiles } from '../../src/world/project-files.js';
 import { WorkspaceService } from '../../src/world/workspace.js';
+import { ObjectSnapshotEngine, ProjectResourceService } from '../../src/world/resources.js';
 import { wikiRoot } from '../../src/wiki/wiki.js';
 import { ensureProjectWikiRepository } from '../../src/wiki/repository.js';
 import { policyVersions } from '../../src/launch/legal.js';
@@ -49,6 +51,10 @@ export const MARK = {
   needsYou: 'NEEDS-YOU-STEP-77c',
   prompt: 'Make the landing page faster',
   projectSecret: 'PROJECT-SECRET-VALUE-a90',
+  dataSecret: 'DATA-SECRET-VALUE-c4e',
+  seriesPrompt: 'SERIES-PROMPT-PRIVATE-6d0',
+  eventType: 'PRIVATE-EVENT-TYPE-b17',
+  approvalTitle: 'AWAITING-APPROVAL-TASK-3f8',
 } as const;
 
 export async function publicProjectsFixture(cleanups: Array<() => Promise<void> | void>) {
@@ -97,8 +103,10 @@ export async function publicProjectsFixture(cleanups: Array<() => Promise<void> 
   const broker = new CredentialBroker(new Vault(path.join(dir, 'vault')));
   const objects = new LocalObjectStore(path.join(dir, 'objects'));
   const authorization = await AuthorizationService.create(store);
+  worlds.register(new WorktreeProvider(path.join(dir, 'worlds')));
+  const resources = new ProjectResourceService(store, worlds, new ObjectSnapshotEngine(objects, broker), broker);
   const client = { workflow: { getHandle: () => ({ query: async () => undefined, signal: async () => undefined }) } } as any;
-  const api = new KarmaxApi({ store, tokens, worlds, objects, client, taskQueue: 'test', contentDir: dir, authorization, hosted: true });
+  const api = new KarmaxApi({ store, tokens, worlds, objects, client, taskQueue: 'test', contentDir: dir, authorization, hosted: true, resources });
 
   const person = async (name: string, email: string, organizationName: string) => {
     const user = await identity.createUser({ name, email, password: MARK.password });
@@ -165,17 +173,46 @@ export async function publicProjectsFixture(cleanups: Array<() => Promise<void> 
 
   const draft = await store.createTask({ projectId: website.id, title: MARK.draftTitle, workflow: 'software-dev', workflowVersion: '1.30.0',
     params: { prompt: 'not yet', draft: true } as any });
+  // Asked to run, held for an approval: a draft, never public.
+  const awaiting = await store.createTask({ projectId: website.id, title: MARK.approvalTitle, workflow: 'software-dev', workflowVersion: '1.30.0',
+    params: { prompt: 'held', draft: true, _awaitingApproval: true } as any });
+  // A weekly repeatable series (armed, never started itself) and one run of it.
+  const series = await store.createTask({ projectId: website.id, title: 'Weekly dependency update', workflow: 'software-dev', workflowVersion: '1.30.0',
+    params: { prompt: MARK.seriesPrompt, repeatable: true, triggerState: 'armed', priority: 2, notes: MARK.notes,
+      'agent:do': { provider: 'mock', model: 'PRIVATE-MODEL-NAME' },
+      triggers: [{ kind: 'schedule', cron: '0 9 * * 1', recurring: true }, { kind: 'event', type: MARK.eventType, where: { secret: MARK.dataSecret } }] } as any,
+    createdBy: { kind: 'user', userId: ada.user.id } } as any);
+  const run = await store.createTask({ projectId: website.id, title: 'Weekly dependency update', workflow: 'software-dev', workflowVersion: '1.30.0',
+    params: { prompt: MARK.seriesPrompt, runOf: series.id } as any, createdBy: { kind: 'user', userId: ada.user.id } } as any);
+  await store.saveView(run.id, { taskId: run.id, title: run.title, workflow: 'software-dev', stage: 'done', status: 'done', state: {},
+    messages: [{ id: 'm0', role: 'agent', text: 'Updated 3 dependencies.', ts: 1 }], actions: [], updatedAt: Date.now() } as any);
+  // A one-off task armed on another task and on an event: listed, its triggers not.
+  const armed = await store.createTask({ projectId: website.id, title: 'Publish the changelog', workflow: 'software-dev', workflowVersion: '1.30.0',
+    params: { prompt: MARK.seriesPrompt, triggerState: 'armed',
+      triggers: [{ kind: 'dependency', tasks: [task.id] }, { kind: 'event', type: MARK.eventType }] } as any });
   const secret = await store.createTask({ projectId: vaultRoom.id, title: MARK.privateTitle, workflow: 'software-dev', workflowVersion: '1.30.0',
     params: { prompt: 'private' } as any, createdBy: { kind: 'user', userId: ada.user.id } } as any);
   await store.saveView(secret.id, { taskId: secret.id, title: secret.title, workflow: 'software-dev', stage: 'do', status: 'active', state: {},
     messages: [{ id: 'm0', role: 'user', text: 'private', ts: 1 }], actions: [], updatedAt: Date.now() } as any);
 
   // Hosted reads GitHub through the organization's GitHub App; these "GitHub" remotes are on disk.
-  const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store), gitCredential: async () => ({}) });
-  const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, identity, hosted: true, broker, objects, projectFiles,
+  const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources), resources, gitCredential: async () => ({}) });
+  // Data mounted at the project root, beside the repository: a folder of a
+  // public table, an image, and files hidden from anyone reading publicly.
+  const data = await store.createResourceAttachment({ organizationId: acme.id, projectId: website.id,
+    name: 'site_stats', driver: 'volume@1', target: { kind: 'path', path: 'stats' }, access: 'write', isolation: 'fork',
+    source: {}, credentialHandles: [], publish: 'review' });
+  await resources.importFiles(data.id, [
+    { path: 'weekly/visits.csv', data: Buffer.from('week,visits\n1,120\n2,180\n') },
+    { path: 'README.md', data: Buffer.from('# Site stats\n\nVisits per week.\n') },
+    { path: '.env', data: Buffer.from(`STATS_TOKEN=${MARK.dataSecret}\n`) },
+    { path: 'keys/server.pem', data: Buffer.from(`${MARK.dataSecret}\n`) },
+  ]);
+  const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, identity, hosted: true, broker, objects, projectFiles, resources,
     email: mailer as any, taskQueue: 'test', staticDir: path.resolve('web'), bus: new KarmaxBus(),
     contributions: new ContributionRegistry(), overlays: new Overlays(), agentInfo: { provider: 'mock', reason: 'public projects test' } });
   const server = await gateway.listen(port);
   cleanups.push(() => server.close());
-  return { url: server.url, dir, store, identity, tokens, authorization, api, broker, objects, ada, bob, acme, website, vaultRoom, task, draft, secret, world };
+  return { url: server.url, dir, store, identity, tokens, authorization, api, broker, objects, ada, bob, acme, website, vaultRoom, task, draft, secret, world,
+    resources, data, series, run, armed, awaiting };
 }
