@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +12,7 @@ import { Derivations } from '../src/platform/derivations.js';
 import type { FilesActivity } from '../src/platform/files-activity.js';
 import { Converters } from '../src/world/derive/converters.js';
 import type { ProjectFiles } from '../src/world/project-files.js';
-import { DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, deriveBackoffMs, parseDerivedObjectKey } from '../src/domain/derivatives.js';
+import { DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, MEDIA_DERIVER, deriveBackoffMs, parseDerivedObjectKey } from '../src/domain/derivatives.js';
 import { deriveQueueStats } from '../src/store/derivatives.js';
 
 /**
@@ -64,7 +66,7 @@ case "$out" in *.webp) cat "${bin}/webp" > "$out" ;; *) printf '\\377\\330\\377s
 `, { mode: 0o755 });
 }
 
-async function fixture(postgres: boolean, options: { converters?: 'host' | 'none' | 'down' } = {}) {
+async function fixture(postgres: boolean, options: { converters?: 'host' | 'real' | 'none' | 'down'; socket?: string; extract?: boolean } = {}) {
   const f = await projectFilesFixture(cleanups, postgres ? { store: await postgresStore() } : {});
   const organizationId = f.project.organizationId!;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derivations-'));
@@ -72,14 +74,17 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'none
   standIns(path.join(dir, 'bin'));
   // The worker's clock: now, moved on by `advance` (backoffs).
   let ahead = 0;
-  const converters = options.converters === 'none' ? undefined
+  const converters = options.socket ? new Converters({ socket: options.socket, requestTimeoutMs: 5_000 }) : options.converters === 'none' ? undefined
     : options.converters === 'down' ? new Converters({ socket: path.join(dir, 'nobody.sock') })
-      : new Converters({ home: path.join(dir, 'home'), hostEnv: { KARMAX_DERIVE_BIN: path.join(dir, 'bin'), KARMAX_DERIVE_JOB_TIMEOUT_MS: '1500' } });
+      // The real tools (text for search: pdftotext, tesseract, LibreOffice), as the deriver container has them.
+      : options.converters === 'real' ? new Converters({ home: path.join(dir, 'home') })
+        : new Converters({ home: path.join(dir, 'home'), hostEnv: { KARMAX_DERIVE_BIN: path.join(dir, 'bin'), KARMAX_DERIVE_JOB_TIMEOUT_MS: '1500' } });
   if (converters) cleanups.push(() => converters.close());
   const gateway = f.gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
   const logs: string[] = [];
+  // Thumbnails alone unless the test is about text for search (C5b): a picture is OCR's too.
   const derivations = new Derivations({ store: f.store, objects: f.objects, files: gateway.projectFiles(), activity: gateway.filesActivity(), converters,
-    now: () => Date.now() + ahead, log: (line) => logs.push(line) });
+    now: () => Date.now() + ahead, log: (line) => logs.push(line), ...(options.extract ? {} : { registry: [MEDIA_DERIVER] }) });
   gateway.derivationsService = derivations;
   f.resources.derivedFiles = derivations;
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
@@ -108,7 +113,8 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'none
     call('GET', route(`/files/raw?path=${encodeURIComponent(filePath)}&derived=${variant}`), token);
   /** Run the queue until nothing is due. */
   const drain = async () => { let ran = 0; while (await derivations.runOnce()) ran++; return ran; };
-  const jobs = async () => (await f.store.db.prepare('SELECT source, deriver, priority, state, attempts, refusals FROM derive_jobs ORDER BY source').all()) as Array<Record<string, unknown>>;
+  const jobs = async (deriver = 'media') => (await f.store.db.prepare('SELECT source, deriver, priority, state, attempts, refusals FROM derive_jobs WHERE deriver = ? ORDER BY source')
+    .all(deriver)) as Array<Record<string, unknown>>;
   return { ...f, organizationId, maintainer, derivations, converters, call, route, write, listing, derived, drain, jobs, logs,
     advance: (ms: number) => { ahead += ms; } };
 }
@@ -264,7 +270,7 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect(down.logs.join('\n')).toMatch(/converter host is not reachable/);
     expect(down.derivations.runnable()).toEqual([]);
     expect((await down.listing('site/data/raw/photos')).body.entries[0].derived).toEqual({ pending: true });
-    expect(await deriveQueueStats(down.store.db)).toMatchObject({ queued: 2, running: 0, failed: 0 });
+    expect(await deriveQueueStats(down.store.db, undefined, 'media')).toMatchObject({ queued: 2, running: 0, failed: 0 });
   }, 60_000);
 
   it('a resource deleted takes its derived objects with it; the same bytes in another place keep theirs', async () => {
@@ -279,4 +285,216 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect((await f.store.db.prepare('SELECT source FROM derived_files').all() as Array<{ source: string }>).map((row) => row.source[0])).toEqual(['g']);
     expect((await f.derived('site/docs/a.jpg', 'thumb')).status).toBe(200);
   }, 60_000);
+});
+
+const tool = (name: string) => ['/usr/local/bin', '/usr/bin', '/bin'].some((dir) => fs.existsSync(path.join(dir, name)));
+const extractTools = ['pdftotext', 'pdftoppm', 'tesseract', 'soffice', 'vips'].every(tool);
+
+/** Documents for search, made by the real tools: a typed PDF, a Word file, and a scan (a PDF of one grayscale JPEG, no text layer). */
+function documents(dir: string): { pdf: Buffer; docx: Buffer; scan: Buffer } {
+  const make = (name: string) => path.join(dir, name);
+  const env = { ...process.env, HOME: dir };
+  fs.writeFileSync(make('report.txt'), 'Quarterly zebra report\n\nRevenue grew in every region.\n');
+  execFileSync('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', dir, make('report.txt')], { env, stdio: 'ignore' });
+  fs.writeFileSync(make('letter.txt'), 'Dear zebra keeper,\n\nThe flux capacitor arrived.\n');
+  execFileSync('soffice', ['--headless', '--convert-to', 'docx', '--outdir', dir, make('letter.txt')], { env, stdio: 'ignore' });
+  fs.writeFileSync(make('receipt.txt'), 'Receipt\n\nZebra crossing paint, invoice 4711\n');
+  execFileSync('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', dir, make('receipt.txt')], { env, stdio: 'ignore' });
+  execFileSync('pdftoppm', ['-r', '150', '-gray', '-singlefile', '-png', make('receipt.pdf'), make('receipt')]);
+  execFileSync('vips', ['colourspace', make('receipt.png'), make('receipt.v'), 'b-w']);
+  execFileSync('vips', ['jpegsave', make('receipt.v'), make('receipt.jpg'), '--Q', '85']);
+  const width = Number(execFileSync('vipsheader', ['-f', 'width', make('receipt.png')]).toString()), height = Number(execFileSync('vipsheader', ['-f', 'height', make('receipt.png')]).toString());
+  const jpeg = fs.readFileSync(make('receipt.jpg'));
+  const w = (width * 72) / 150, h = (height * 72) / 150, draw = `q ${w} 0 0 ${h} 0 0 cm /Im0 Do Q`;
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [4 0 R] /Count 1 >>',
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`), jpeg, Buffer.from('\nendstream')]),
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /XObject << /Im0 3 0 R >> >> /Contents 5 0 R >>`, `<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`];
+  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n')];
+  const offsets: number[] = [];
+  let at = parts[0]!.length;
+  objects.forEach((object, index) => {
+    const chunk = Buffer.concat([Buffer.from(`${index + 1} 0 obj\n`), Buffer.isBuffer(object) ? object : Buffer.from(object), Buffer.from('\nendobj\n')]);
+    offsets.push(at); parts.push(chunk); at += chunk.length;
+  });
+  parts.push(Buffer.from(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${at}\n%%EOF\n`));
+  return { pdf: fs.readFileSync(make('report.pdf')), docx: fs.readFileSync(make('letter.docx')), scan: Buffer.concat(parts) };
+}
+
+/**
+ * Text for search (C5b; features/project-files § Search), end to end: files
+ * written through Files are queued for their extractors with the write, read
+ * by the real converter host (a PDF's text layer, a Word file, OCR of a scan)
+ * or, plain text, by the app; found by their words through search — by the
+ * people who may read them, and by a share only inside it; and the project's
+ * *Search inside files* decides whether any of it runs.
+ */
+describe.skipIf(!extractTools).each(backends)('text for search ($name)', ({ postgres }) => {
+  it('finds a PDF, a Word file, a scan and a Markdown file by their words; a share sees only its own; Names only reads nothing, and turning it back on reads what is there', async () => {
+    const f = await fixture(postgres, { converters: 'real', extract: true });
+    const docs = documents(fs.mkdtempSync(path.join(os.tmpdir(), 'derive-docs-')));
+    f.store.connectUserNames(() => [{ id: 'bob', name: 'Bob', email: 'bob@example.com', emailVerified: true }]);
+    await f.store.setOrganizationMembership(f.organizationId, 'bob', 'member');
+    const bob = (await f.tokens.mintPrincipal('user:bob', [], f.project.id, undefined, f.organizationId, undefined, { shares: FILE_SHARE_REACH })).token;
+    const indexer = (f.gateway as any).filesSearch().indexer as { runUntilIdle(): Promise<number> };
+    const search = (q: string, token = f.maintainer) => f.call('GET', f.route(`/files/search?q=${encodeURIComponent(q)}`), token);
+    const settle = async () => { await indexer.runUntilIdle(); await f.drain(); await indexer.runUntilIdle(); await f.drain(); };
+    await search('x');
+    await settle();
+    await f.write({ 'site/data/raw/papers/report.pdf': docs.pdf, 'site/data/raw/papers/letter.docx': docs.docx, 'site/data/raw/scans/receipt.pdf': docs.scan,
+      'site/docs/zebra-notes.md': Buffer.from('Notes on the zebra herd\n') });
+    // Queued with the write: each file for the extractors that take it.
+    const queued = await f.store.db.prepare("SELECT deriver, name FROM derive_jobs WHERE deriver <> 'media' ORDER BY deriver, name").all();
+    expect(queued).toEqual([{ deriver: 'ocr', name: 'receipt.pdf' }, { deriver: 'ocr', name: 'report.pdf' }, { deriver: 'office', name: 'letter.docx' },
+      { deriver: 'pdf', name: 'receipt.pdf' }, { deriver: 'pdf', name: 'report.pdf' }, { deriver: 'text', name: 'zebra-notes.md' }]);
+    await settle();
+    const found = await search('zebra');
+    const byPath = Object.fromEntries(found.body.results.map((result: any) => [result.path, result]));
+    expect(Object.keys(byPath).sort()).toEqual(['site/data/raw/papers/letter.docx', 'site/data/raw/papers/report.pdf', 'site/data/raw/scans/receipt.pdf', 'site/docs/zebra-notes.md']);
+    expect(byPath['site/data/raw/papers/report.pdf']).toMatchObject({ match: 'content' });
+    expect(byPath['site/data/raw/papers/report.pdf'].snippet.filter((part: any) => part.match).map((part: any) => part.text)).toEqual(['zebra']);
+    expect(byPath['site/data/raw/papers/letter.docx']).toMatchObject({ match: 'content' });
+    // The scan's words were read by OCR: said (a tooltip), its text layer had none.
+    expect(byPath['site/data/raw/scans/receipt.pdf']).toMatchObject({ match: 'content', recognized: true });
+    expect(byPath['site/data/raw/papers/report.pdf'].recognized).toBeUndefined();
+    expect((await search('4711')).body.results.map((result: any) => result.path)).toEqual(['site/data/raw/scans/receipt.pdf']);
+    // What each made: the PDF's layer (1 page) and no OCR of it; the scan OCR'd.
+    const records = await f.store.db.prepare("SELECT deriver, meta FROM derived_files WHERE deriver IN ('pdf', 'ocr', 'office') ORDER BY deriver, meta").all() as Array<{ deriver: string; meta: string }>;
+    expect(records.map((record) => [record.deriver, JSON.parse(record.meta)])).toEqual(expect.arrayContaining([
+      ['ocr', expect.objectContaining({ pages: 1, ocrPages: 0 })], ['ocr', expect.objectContaining({ pages: 1, ocrPages: 1 })], ['office', expect.objectContaining({ chars: expect.any(Number) })]]));
+    // Bob holds a share of papers/ only: the scan's words are not his to find, nor the repository's.
+    expect((await f.call('POST', f.route('/file-shares/people'), f.maintainer, { path: 'site/data/raw/papers', people: ['user:bob'], access: 'read' })).status).toBe(200);
+    expect((await search('zebra', bob)).body.results.map((result: any) => result.path).sort()).toEqual(['site/data/raw/papers/letter.docx', 'site/data/raw/papers/report.pdf']);
+    expect((await search('4711', bob)).body.results).toEqual([]);
+
+    // Names only: nothing is searched, the organization's texts and records go, and a new file is not read (its jobs dropped, nothing recorded).
+    expect((await f.call('PUT', f.route('/files/search/settings'), f.maintainer, { contents: 'off' })).status).toBe(200);
+    expect((await search('4711')).body.results).toEqual([]);
+    expect(Number((await f.store.db.prepare('SELECT COUNT(*) AS n FROM file_texts').get() as any).n)).toBe(0);
+    await f.write({ 'site/data/raw/papers/later.pdf': docs.pdf });
+    await settle();
+    expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver IN ('text', 'pdf', 'office', 'ocr')").get() as any).n)).toBe(0);
+    expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver <> 'media'").get() as any).n)).toBe(0);
+    // On again: what the index holds is fed to the extractors (no walk), and found again.
+    expect((await f.call('PUT', f.route('/files/search/settings'), f.maintainer, { contents: 'auto' })).status).toBe(200);
+    await settle();
+    expect((await search('4711')).body.results.map((result: any) => result.path)).toEqual(['site/data/raw/scans/receipt.pdf']);
+    expect((await search('revenue')).body.results.map((result: any) => result.path).sort()).toEqual(['site/data/raw/papers/later.pdf', 'site/data/raw/papers/report.pdf']);
+  }, 300_000);
+});
+
+/**
+ * The app updated before the deriver container (review of be45d230): a host
+ * that does not know an extractor yet — its tools say nothing of it, or it
+ * answers "unknown op" — is outdated, not the file's fault. The jobs wait,
+ * nothing counted, the host is asked again later, and they run once it knows.
+ */
+describe.each(backends)('an outdated deriver ($name)', ({ postgres }) => {
+  it('keeps text jobs queued without a try counted while the deriver does not know them, and runs them once it does', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-outdated-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const socket = path.join(dir, 'host.sock');
+    // The deriver as C4 built it: thumbnails only. Then one that knows the ops but not yet the tools' flags, then today's.
+    let generation: 'c4' | 'protocol' | 'current' = 'c4';
+    const asked: string[] = [];
+    const server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n')));
+        const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
+        if (request.op === 'ping') {
+          answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, ...(generation === 'c4' ? {} : { text: true, ocr: true }) } }, outputs: [] });
+          return;
+        }
+        asked.push(request.op);
+        if (['image', 'heic', 'pdf', 'office', 'video'].includes(request.op)) { answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP); return; }
+        if (generation !== 'current') { answer({ ok: false, error: `unknown op ${request.op}` }); return; }
+        const text = Buffer.from(request.op === 'ocr' ? '' : 'Quarterly okapi census');
+        answer({ ok: true, meta: { pages: 1, chars: text.length }, outputs: text.length ? [{ variant: 'text', bytes: text.length }] : [] }, text);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const f = await fixture(postgres, { socket, extract: true });
+    await f.write({ 'site/data/raw/papers/census.pdf': Buffer.from('%PDF-1.4 census') });
+    const textJobs = async () => (await f.store.db.prepare("SELECT deriver, state, attempts, runAfter FROM derive_jobs WHERE deriver IN ('pdf', 'ocr') ORDER BY deriver").all()) as Array<Record<string, unknown>>;
+    await f.drain();
+    // C4's deriver: its tools say nothing of text or OCR. Waiting, nothing counted, not asked; the thumbnail is made.
+    expect((await textJobs()).map((job) => [job.deriver, job.state, Number(job.attempts)])).toEqual([['ocr', 'queued', 0], ['pdf', 'queued', 0]]);
+    expect(asked).toEqual(['pdf']);
+    expect(f.derivations.runnable()).not.toContain('pdf');
+    // Said once per deriver, not once per file.
+    expect(f.logs.filter((line) => /deriver does not know/.test(line)).map((line) => /know (\w+) yet/.exec(line)?.[1]).sort()).toEqual(['ocr', 'pdf']);
+    // Updated, but answering an op it does not know (the old protocol): still waiting, nothing counted.
+    generation = 'protocol';
+    f.advance(6 * 60_000);
+    await f.drain();
+    expect((await textJobs()).map((job) => [job.deriver, job.state, Number(job.attempts)])).toEqual([['ocr', 'queued', 0], ['pdf', 'queued', 0]]);
+    // Today's deriver: they run, the PDF is found by its words.
+    generation = 'current';
+    f.advance(6 * 60_000);
+    await f.drain();
+    expect(await textJobs()).toEqual([]);
+    expect((await f.store.db.prepare("SELECT extractor, text FROM file_texts WHERE extractor <> 'text'").all())).toEqual([{ extractor: 'pdf', text: 'Quarterly okapi census' }]);
+  }, 120_000);
+});
+
+/**
+ * OCR never holds every slot (review of be45d230: two big scans could hold
+ * both for minutes): with 2 slots it takes one, and a photo uploaded behind
+ * the scans gets its thumbnail meanwhile.
+ */
+describe.each(backends)('OCR and the slots ($name)', ({ postgres }) => {
+  it('runs one OCR job at a time of two slots: a thumbnail is made while scans are being read', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-slots-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const socket = path.join(dir, 'host.sock');
+    let reading = 0, mostAtOnce = 0;
+    const waiting: Array<() => void> = [];
+    const server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n')));
+        const answer = (header: unknown, body?: Buffer) => { connection.write(`${JSON.stringify(header)}\n`); if (body) connection.write(body); connection.end(); };
+        if (request.op === 'ping') { answer({ ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true, text: true, ocr: true } }, outputs: [] }); return; }
+        if (request.op === 'ocr') {
+          reading++; mostAtOnce = Math.max(mostAtOnce, reading);
+          waiting.push(() => { reading--; answer({ ok: true, meta: { pages: 1, ocrPages: 1 }, outputs: [] }); });
+          return;
+        }
+        if (request.op === 'pdf-text') { answer({ ok: true, meta: { pages: 1 }, outputs: [] }); return; }
+        answer({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: WEBP.length }] }, WEBP);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => { for (const go of waiting.splice(0)) go(); server.close(() => resolve()); }));
+    const f = await fixture(postgres, { socket, extract: true });
+    await f.write({ 'site/data/raw/scans/one.pdf': Buffer.from('%PDF-1.4 scan one'), 'site/data/raw/scans/two.pdf': Buffer.from('%PDF-1.4 scan two'),
+      'site/data/raw/scans/three.pdf': Buffer.from('%PDF-1.4 scan three') });
+    // The scans' thumbnails and text layers first (OCR runs behind them), then OCR takes one slot and hangs there.
+    f.derivations.start();
+    for (let waited = 0; reading < 1 && waited < 20_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(reading).toBe(1);
+    // A photo uploaded now gets the other slot.
+    await f.write({ 'site/data/raw/photos/beach.jpg': photo('beach-slots') });
+    const thumbnail = async () => (await f.listing('site/data/raw/photos')).body.entries.find((entry: any) => entry.name === 'beach.jpg')?.derived;
+    for (let waited = 0; !(await thumbnail())?.thumb && waited < 20_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await thumbnail()).toMatchObject({ thumb: true });
+    expect(reading).toBe(1);
+    // Each scan read in turn, never two at once.
+    for (let waited = 0; waited < 20_000 && Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver = 'ocr'").get() as any).n) < 3; waited += 50) {
+      waiting.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(mostAtOnce).toBe(1);
+    await f.derivations.stop();
+  }, 120_000);
 });

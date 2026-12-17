@@ -3,9 +3,11 @@ import { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
-  CANDIDATES_MAX, SCAN_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, explainSearch, countPlace, dueTextJobs, indexedPlace, migrateFileSearch, notePlace,
-  putEntries, putFileText, putFolderListing, searchIndex, sharedTrigrams, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
+  CANDIDATES_MAX, SCAN_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, explainSearch, countPlace, indexedPlace, migrateFileSearch, migrateTextQueue, notePlace,
+  putEntries, putFileText, putFolderListing, revertTextQueue, searchIndex, sharedTrigrams, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
 } from '../src/store/file-search.js';
+import { deriveJobs, deriveQueueStats, derivedRecords } from '../src/store/derivatives.js';
+import { EXTRACTORS } from '../src/domain/derivatives.js';
 import { normalQuery, snippetParts, textIndexable, textOf, tierOf, subtreeRange, prefixRange, comparePaths } from '../src/domain/file-search.js';
 import type { FileActivityChange } from '../src/domain/types.js';
 
@@ -74,7 +76,9 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     const tables = async () => (await store.db.prepare(name === 'PostgreSQL'
       ? 'SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()'
       : "SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((row) => row.name).filter((table) => /^file_(index|text)/.test(table)).sort();
-    expect(await tables()).toEqual(expect.arrayContaining(['file_index_entries', 'file_index_folders', 'file_index_gone', 'file_index_places', 'file_text_jobs', 'file_texts']));
+    expect(await tables()).toEqual(expect.arrayContaining(['file_index_entries', 'file_index_folders', 'file_index_gone', 'file_index_places', 'file_texts']));
+    // One queue (C5b): texts are read on the derivation queue; C5's own is gone.
+    expect(await tables()).not.toContain('file_text_jobs');
     if (name === 'PostgreSQL') {
       const indexes = await store.db.prepare(`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename LIKE 'file_index%'`).all() as Array<{ indexdef: string }>;
       for (const { indexdef } of indexes) expect(indexdef).not.toMatch(/\(.*\bpath\b[,)]/);
@@ -85,6 +89,42 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     expect(await tables()).toEqual([]);
     await migrateFileSearch(store.db);
     expect(await tables()).toEqual(expect.arrayContaining(['file_index_entries', 'file_index_folders', 'file_texts']));
+    await store.close();
+  });
+
+  it('moves C5\'s own text queue onto the derivation queue once, and back again (file_text_jobs recreated, nothing lost)', async () => {
+    const store = await open();
+    const { projectId, organizationId } = await project(store);
+    const extractors = EXTRACTORS.map((extractor) => extractor.name);
+    const source = (c: string) => `g-${c.repeat(40)}`;
+    const textJobs = async () => (await store.db.prepare('SELECT source, path, version FROM file_text_jobs ORDER BY source').all() as Array<Record<string, unknown>>)
+      .map((row) => [row.source, row.path, row.version]);
+    // As C5 left a database: its queue holding two files, a third already read.
+    await revertTextQueue(store.db, extractors);
+    await store.db.prepare(`INSERT INTO file_text_jobs (organizationId, source, projectId, place, path, version, size, at) VALUES (?, ?, ?, 'site', 'docs/a.md', 'c1', 10, 1),
+      (?, ?, ?, 'site', 'b.txt', '', NULL, 2)`).run(organizationId, source('a'), projectId, organizationId, source('b'), projectId);
+    await putFileText(store.db, { organizationId, source: source('c'), extractor: 'text', text: 'already read' });
+    await migrateTextQueue(store.db);
+    const jobs = await deriveJobs(store.db, organizationId, [source('a'), source('b')], 'text');
+    expect([...jobs.values()].map((job) => [job.source, job.name, job.path, job.version, job.priority, job.state]).sort()).toEqual([
+      [source('a'), 'a.md', 'docs/a.md', 'c1', 1, 'queued'], [source('b'), 'b.txt', 'b.txt', '', 1, 'queued']]);
+    expect((await deriveQueueStats(store.db, organizationId)).queued).toBe(2);
+    // What C5 had read is the text deriver's already: never read again.
+    expect([...(await derivedRecords(store.db, organizationId, [source('c')], 'text')).keys()]).toEqual([source('c')]);
+    const exists = async (table: string) => !!(await store.db.prepare(name === 'PostgreSQL'
+      ? 'SELECT 1 AS found FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?'
+      : "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+    expect(await exists('file_text_jobs')).toBe(false);
+    expect(await exists('file_text_feeds')).toBe(true);
+    // Down: C5's table again with the text jobs still to do; the extractors leave the derivation queue; every text stays.
+    await revertTextQueue(store.db, extractors);
+    expect(await textJobs()).toEqual([[source('a'), 'docs/a.md', 'c1'], [source('b'), 'b.txt', '']]);
+    expect((await deriveQueueStats(store.db, organizationId)).queued).toBe(0);
+    expect((await derivedRecords(store.db, organizationId, [source('c')], 'text')).size).toBe(0);
+    expect(await store.db.prepare('SELECT text FROM file_texts WHERE source = ?').get(source('c'))).toMatchObject({ text: 'already read' });
+    // And up again.
+    await migrateTextQueue(store.db);
+    expect((await deriveJobs(store.db, organizationId, [source('a'), source('b')], 'text')).size).toBe(2);
     await store.close();
   });
 
@@ -317,9 +357,14 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
       { path: 'docs/guide.md', op: 'add', contentId: 'a'.repeat(64), size: 100 },
       { path: 'docs/copy-of-guide.md', op: 'add', contentId: 'a'.repeat(64), size: 100 },
       { path: 'photo.jpg', op: 'add', contentId: 'b'.repeat(64), size: 100 }]);
-    const jobs = await dueTextJobs(store.db, 10);
-    expect(jobs.map((job) => job.source)).toEqual([source('a')]);
-    expect(jobs[0]).toMatchObject({ organizationId, projectId, place: 'resource_data', version: 'r1' });
+    // Texts are read on the derivation queue, queued with the write at its priority: plain text's once for both copies of a file; a photo is OCR's.
+    const blob = (c: string) => `g-${c.repeat(40)}`;
+    await write(store, projectId, 'site', 'c1', undefined, [{ path: 'docs/guide.md', op: 'add', contentId: 'c'.repeat(40), size: 100 },
+      { path: 'copy.md', op: 'add', contentId: 'c'.repeat(40), size: 100 }, { path: 'scan.png', op: 'add', contentId: 'e'.repeat(40), size: 100 }], { branch: 'main' });
+    const texts = await deriveJobs(store.db, organizationId, [blob('c'), blob('e')], 'text');
+    expect([...texts.keys()]).toEqual([blob('c')]);
+    expect(texts.get(blob('c'))).toMatchObject({ organizationId, projectId, place: 'site', version: 'c1', priority: 0, state: 'queued' });
+    expect([...(await deriveJobs(store.db, organizationId, [blob('c'), blob('e')], 'ocr')).keys()]).toEqual([blob('e')]);
     await putFileText(store.db, { organizationId, source: source('a'), extractor: 'text', text: 'How to configure the quantum flux capacitor safely.' });
     // Another organization's text with the same words is never searched.
     await putFileText(store.db, { organizationId: 'org_else', source: source('b'), extractor: 'text', text: 'quantum flux everywhere' });

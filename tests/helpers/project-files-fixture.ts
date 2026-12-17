@@ -18,6 +18,9 @@ import { WorldRegistry } from '../../src/world/registry.js';
 import { WorktreeProvider } from '../../src/world/worktree.js';
 import { ObjectSnapshotEngine, ProjectResourceService } from '../../src/world/resources.js';
 import { DEFAULT_AUTHORIZATION_PROFILES } from '../../src/platform/authorization.js';
+import { Derivations } from '../../src/platform/derivations.js';
+import type { FilesActivity } from '../../src/platform/files-activity.js';
+import type { ProjectFiles } from '../../src/world/project-files.js';
 
 // A project for the Files page (wiki features/project-files): two "GitHub"
 // repositories that are bare repositories on disk (through url.insteadOf),
@@ -52,7 +55,14 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   /** The database (default: SQLite in memory), e.g. a PostgreSQL URL. */
   store?: string;
   /** More of the gateway's dependencies (an email service, say). */
-  gateway?: Record<string, unknown> } = {}) {
+  gateway?: Record<string, unknown>;
+  /**
+   * A derivation worker beside the gateway, as main.ts runs one (C5b: plain
+   * text for search is read on its queue; no converter host here, so nothing
+   * else runs): `background` started as on a server, `drain` for the test to
+   * run (`derivations.runOnce()`).
+   */
+  derive?: 'background' | 'drain' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-files-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
@@ -98,6 +108,14 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
     agentInfo: { provider: 'mock', reason: 'project files test' }, ...extra.gateway });
   const server = await gateway.listen(await findFreePortFrom(49_800));
   cleanups.push(() => server.close());
+  let derivations: Derivations | undefined;
+  if (extra.derive) {
+    const reach = gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
+    derivations = new Derivations({ store, objects, files: reach.projectFiles(), activity: reach.filesActivity(), pollMs: 100 });
+    reach.derivationsService = derivations;
+    resources.derivedFiles = derivations;
+    if (extra.derive === 'background') { derivations.start(); cleanups.push(() => derivations!.stop()); }
+  }
   // Data mounted inside the repository, at site/data/raw (no data/ in Git).
   const data = await store.createResourceAttachment({ organizationId: project.organizationId!, projectId: project.id,
     name: 'raw_data', driver: 'volume@1', target: { kind: 'path', path: 'data/raw' }, access: 'write', isolation: 'fork',
@@ -113,6 +131,7 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
     json(): Promise<any>; text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer> }> =>
     fetch(`${server.url}/api/projects/${project.id}/files${raw ? '/raw' : ''}?path=${encodeURIComponent(query)}`,
       { headers: { authorization: `Bearer ${token}`, ...headers } });
-  return { tokens, owner, objects, remotes, resources, dir, store, project, gateway, data, corpus, site, binary, server, get, tokenFor, viewer: await tokenFor(capsOf('viewer') as string[]) };
+  return { tokens, owner, objects, remotes, resources, dir, store, project, gateway, data, corpus, site, binary, server, get, tokenFor, derivations,
+    viewer: await tokenFor(capsOf('viewer') as string[]) };
 }
 

@@ -27763,8 +27763,10 @@ function filesSearchRowHtml(row, state) {
   const folder = row.folder === wiki ? 'Wiki' : row.folder.split('/').join(' / ');
   const where = [across && project ? projectSlug(project) : '', folder].filter(Boolean).join(' / ');
   const icon = row.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file;
-  const snippet = row.snippet?.length ? `<span class="files-search-snippet">${row.snippet.map((part) => part.match ? `<mark>${esc(part.text)}</mark>` : esc(part.text)).join('')}</span>` : '';
-  const hint = [row.path, row.modified ? new Date(row.modified).toLocaleString() : '', row.size != null && row.kind !== 'folder' ? FV.formatBytes(row.size) : ''].filter(Boolean).join('\n');
+  // Words read from a picture or a scan (OCR) may be misread: said in the tooltip, never in the row.
+  const recognized = row.recognized ? 'Found in text read from the picture' : '';
+  const snippet = row.snippet?.length ? `<span class="files-search-snippet"${recognized ? ` data-recognized title="${esc(recognized)}"` : ''}>${row.snippet.map((part) => part.match ? `<mark>${esc(part.text)}</mark>` : esc(part.text)).join('')}</span>` : '';
+  const hint = [row.path, recognized, row.modified ? new Date(row.modified).toLocaleString() : '', row.size != null && row.kind !== 'folder' ? FV.formatBytes(row.size) : ''].filter(Boolean).join('\n');
   return `<a class="files-search-row${snippet ? ' has-snippet' : ''}" role="listitem" data-spa href="${esc(filesSearchHref(row))}" title="${esc(hint)}" data-path="${esc(row.path)}" data-match="${esc(row.match)}">
     <span class="files-recent-icon" aria-hidden="true">${icon}</span>
     <span class="files-search-main"><span class="files-recent-name"><span class="files-recent-file">${filesSearchMarked(row.name, row.match === 'path' || row.match === 'content' ? '' : state.q)}</span>${where ? `<span class="files-recent-where">${row.match === 'path' ? filesSearchMarked(where, state.q.split('/')[0]) : esc(where)}</span>` : ''}</span>${snippet}</span>
@@ -30915,7 +30917,7 @@ async function hydrateProjectSecrets(proj) {
 }
 
 // Search inside files (wiki planned/files-drive D10): what Files search reads the words of. One compact row; the cost in its tooltip.
-const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside text files (code, notes, CSV, JSON), read when they are saved. Automatic does this for repositories, the wiki and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 10–30% of the text’s size, and reading text uses some processing at each save.';
+const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside files — notes, code, PDFs, Word, Excel and PowerPoint, and the words in pictures and scans — read when they are saved. Automatic does this for repositories, the wiki and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 20–35 KB for a typical document; reading uses some processing at each save, most for pictures and scans.';
 function filesSearchSettingHtml() {
   return `<div class="setting-rows files-search-setting"><div class="setting-row"><span class="setting-label">Search inside files ${policyTip(FILES_SEARCH_CONTENTS_TIP)}</span>
     <span class="setting-value"><select id="files-search-contents" class="setting-input" aria-label="Search inside files" disabled>
