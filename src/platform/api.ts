@@ -13,9 +13,9 @@ import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
-import { relayOnlineTitle } from '../domain/browsing-relay.js';
+import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
-import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
+import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relayRequests, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -83,7 +83,7 @@ import { isChatPlatform, type ChatPlatform } from '../integrations/chat-platform
 import { chatThreadKey, type ChatReplies } from '../integrations/chat-replies.js';
 import { ChatLinkError, ChatLinks, type ChatLink } from '../integrations/chat-links.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
-import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult } from '../domain/search.js';
+import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult, type StatusStep } from '../domain/search.js';
 import { parseQuery } from '../domain/query-language.js';
 import { assertComputerFits, diskGrowsAtStart, providerLabel } from '../domain/computer-limits.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
@@ -8725,7 +8725,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const { request, created } = await openRelayRequest(store, { taskId, projectId: args.task.projectId, organizationId: args.organizationId,
       owner: args.owner, requester: args.person, want: 'online', ...(args.why ? { why: args.why } : {}) });
     if (created) {
-      const ask = relayOnlineTitle(args.owner === args.person ? undefined : args.ownerName);
+      const ask = relayOnlineTitle({ ...(args.ownerName ? { name: args.ownerName } : {}), yours: args.owner === args.person });
       const event = { taskId, type: 'relay.approval-requested', ts: Date.now(),
         payload: { requestId: request.id, ownerUserId: args.owner, audience: [`user:${args.owner}`], ask, want: 'online' } };
       const seq = await store.appendEvent(event);
@@ -11632,7 +11632,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       projects: new Map(projects.map((project) => [project.id, { name: project.name, slug: slugify(project.name) }])),
     };
     const forValues = forClauseValues(q);
-    let stepsForCaller: Record<string, Array<{ id: string; title: string }>> | undefined;
+    let stepsForCaller: Record<string, StatusStep[]> | undefined;
     // Every list reads the caller's own asks: `is:folded` keeps the nested rows
     // that need them, and any row offers the answers they can give (`mine`).
     if (forValues.length || ctx.userId) {
@@ -11654,6 +11654,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           for (const [taskId, ask] of await this.deps.store.attentionAsks(userId, organizationId)) asks.set(taskId, ask);
         ctx.attention.set(userId, asks);
       }
+      // The caller's tasks whose inbox row is a step (before the Status card's own steps join them).
+      const steppedTasks = new Set([...(ctx.userId ? ctx.attention.get(ctx.userId) ?? [] : [])]
+        .filter(([, ask]) => ask.kinds.includes('needs-you')).map(([taskId]) => taskId));
       // A Needs-you step on a task's Status card waits on the task's person: it
       // puts the task in their For me, each step listed there (wiki features/task-status § For me).
       for (const [taskId, own] of await this.statusStepsByPerson(projects)) {
@@ -11664,6 +11667,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         ask.at = Math.max(ask.at, own.at);
         if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
+      // A step the inbox lists for them that ticks itself: turning on their computer's relay (pramana#292).
+      if (ctx.userId) for (const [taskId, steps] of await this.turnOnSteps(ctx.userId, steppedTasks))
+        (stepsForCaller ??= {})[taskId] = [...(stepsForCaller[taskId] ?? []), ...steps];
     }
     ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || (ceos === 'organization' && project.coordinator))
       .map((project) => this.deps.store.kvGet(CEO_KEY(project.id))))).filter((id): id is string => !!id && !id.startsWith('creating:')));
@@ -11700,8 +11706,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   /** Each task's open Needs-you steps (Status card list items, not asks), with the person they wait on: the task's person. */
-  private async statusStepsByPerson(projects: Project[]): Promise<Map<string, { userId: string; at: number; steps: Array<{ id: string; title: string }> }>> {
-    const out = new Map<string, { userId: string; at: number; steps: Array<{ id: string; title: string }> }>();
+  /**
+   * The person's open asks to turn their computer's browsing relay on, as For me
+   * lists them under their tasks: the step, how to do it, and Ignore (it ticks
+   * itself; there is nothing to approve). Read only for tasks whose inbox row is
+   * such a step, so a list with none reads no relay requests.
+   */
+  private async turnOnSteps(userId: string, tasks: ReadonlySet<string>): Promise<Map<string, StatusStep[]>> {
+    const out = new Map<string, StatusStep[]>();
+    if (!tasks.size) return out;
+    const name = (await this.deps.store.userDisplayName(userId)) ?? undefined;
+    for (const request of await relayRequests(this.deps.store, { owner: userId })) {
+      if (request.want !== 'online' || request.status !== 'pending' || request.dismissed || !tasks.has(request.taskId)) continue;
+      const step: StatusStep = { id: request.id, title: relayOnlineTitle({ ...(name ? { name } : {}), yours: true }), how: RELAY_TURN_ON_HOW,
+        ignore: { method: 'POST', path: `/api/relay/requests/${encodeURIComponent(request.id)}/deny`, body: { dismiss: true } } };
+      (out.get(request.taskId) ?? out.set(request.taskId, []).get(request.taskId)!).push(step);
+    }
+    return out;
+  }
+
+  private async statusStepsByPerson(projects: Project[]): Promise<Map<string, { userId: string; at: number; steps: StatusStep[] }>> {
+    const out = new Map<string, { userId: string; at: number; steps: StatusStep[] }>();
     const rows = await this.deps.store.openStatusSteps(projects.map((project) => project.id)).catch(() => []);
     const people = new Map<string, string | undefined>();
     for (const row of rows) {

@@ -141,7 +141,7 @@ export function alertText(input: AlertTextInput): AlertText {
   const headline = scrubHeadline(payload.headline);
   if (headline && (kind === 'escalated' || kind === 'mentioned')) return { title: headline, body: body(true) };
   const action = actionFor(kind, event, payload, input.credentialType, task);
-  const item = kind === 'approval-requested' && typeof payload.requestId === 'string' && payload.requestId ? payload.requestId : undefined;
+  const item = (kind === 'approval-requested' || kind === 'needs-you') && typeof payload.requestId === 'string' && payload.requestId ? payload.requestId : undefined;
   return { title: clip(action.replace('{ref}', ref), TITLE_MAX), body: body(false), ...(item ? { item } : {}) };
 }
 
@@ -166,6 +166,8 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
         return 'Answer an app for {ref}';
       }
       return 'Approve a request for {ref}';
+    // A step only the person can take: turning on their computer's browsing relay (pramana#292).
+    case 'needs-you': return 'Turn on browsing for {ref}';
     case 'escalated':
       if (type === 'view.updated' && payload.waitingFor === 'account') return 'Sign in a model account for {ref}';
       if (type === 'view.updated' && payload.waitingFor !== 'human' && ['failed', 'blocked'].includes(String(payload.status ?? '')))

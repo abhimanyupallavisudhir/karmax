@@ -188,10 +188,18 @@ describe('browsing relays through the gateway', () => {
       body: JSON.stringify({ owner: 'person', why: 'The restaurant’s site blocks cloud servers.' }) })).json() as any;
     expect(asked).toMatchObject({ status: 'pending', online: false, message: expect.stringContaining('resumes by itself the moment it is online') });
     expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body.requestId).toBe(asked.requestId);
-    await until(async () => (await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'approval-requested'));
+    // A step the person takes, not an approval nobody can give (pramana#292); it names the account it means.
+    await until(async () => (await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'needs-you'));
+    expect((await store.listInbox('abhi', org)).filter((row) => row.taskId === own.id && row.kind === 'approval-requested')).toEqual([]);
+    // For me lists the step under the task: what to do, how (its tooltip), and Ignore; never "approval".
+    const forMe = (await call(await person('abhi'), 'GET', `/api/projects/${own.projectId}/search?q=for:me`)).body;
+    expect(forMe.reasons?.[own.id]).toContain('needs-you');
+    expect(forMe.reasons?.[own.id]).not.toContain('approval-requested');
+    expect(forMe.statusSteps?.[own.id]).toEqual([{ id: asked.requestId, title: 'Turn on browsing through your computer (as Abhimanyu)',
+      how: expect.stringContaining('`tavya relay`'), ignore: { method: 'POST', path: `/api/relay/requests/${asked.requestId}/deny`, body: { dismiss: true } } }]);
     const todos = async () => (await call(await person('abhi'), 'GET', `/api/tasks/${own.id}/todos`)).body.items.filter((i: any) => i.kind === 'relay');
     const [item] = await todos();
-    expect(item).toMatchObject({ title: 'Turn on browsing through your computer', mayDecide: true, done: false, dismiss: 'ignore' });
+    expect(item).toMatchObject({ title: 'Turn on browsing through your computer (as Abhimanyu)', mayDecide: true, done: false, dismiss: 'ignore' });
     expect(item.body).toContain('The restaurant’s site blocks cloud servers.');
     expect(item.body).toContain('`tavya relay --install`');
     expect(item.actions).toBeUndefined();
@@ -207,7 +215,8 @@ describe('browsing relays through the gateway', () => {
     await until(() => signals.some((s) => s.id === own.id && s.name === 'followUp'));
     const wake = signals.find((s) => s.id === own.id && s.name === 'followUp')!;
     expect((wake.args[0] as { text: string }).text).toBe('Abhimanyu’s computer (“abhi’s laptop”) is online again: browsing through it works now. Continue the work that needed it.');
-    await until(async () => !(await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'approval-requested'));
+    await until(async () => !(await store.listInbox('abhi', org)).some((row) => row.taskId === own.id && row.kind === 'needs-you'));
+    expect((await call(await person('abhi'), 'GET', `/api/projects/${own.projectId}/search?q=for:me`)).body.statusSteps?.[own.id]).toBeUndefined();
     await until(() => p.status().relay.state === 'online');
     // Online, a new ask needs no step.
     expect((await call(token, 'POST', `/api/tasks/${own.id}/relay/requests`, { owner: 'person' })).body).toMatchObject({ status: 'allowed', online: true });

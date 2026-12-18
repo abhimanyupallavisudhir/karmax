@@ -103,3 +103,30 @@ test('waits nobody takes part in do not move a task up the list', () => {
   assert.notEqual(at('done'), at('active'));
   assert.notEqual(at('waiting', 'human', 'review'), at('waiting', 'human'), 'a new stage');
 });
+
+// pramana#292: a task asked its person to turn on browsing through their
+// computer. That ticks itself when the relay comes online, so it is a step with
+// its how on hover and only Ignore, and the row says "a step", never "approval".
+test('a step that ticks itself offers Ignore and says how on hover; a Status step offers Done', () => {
+  const ctx = vm.createContext({ esc: (value) => String(value).replace(/"/g, '&quot;'), S: { searchResult: {
+    reasons: { relay: ['needs-you'] },
+    statusSteps: {
+      relay: [{ id: 'rrq_1', title: 'Turn on browsing through your computer (as Ada)', how: 'Turn on **Route agents’ browsing through this computer** in the tavya app, or run `tavya relay`.',
+        ignore: { method: 'POST', path: '/api/relay/requests/rrq_1/deny', body: { dismiss: true } } }],
+      card: [{ id: 'redirect', title: 'Add the redirect URI' }],
+    },
+  } } });
+  vm.runInContext([fn('rowStatusSteps'), fn('plainStepHow'), constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'),
+    fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('rowUrgencyHtml'), fn('urgencyRank'), constant('URGENCY_LEVELS'), fn('urgencyChip'),
+    fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
+  const relay = ctx.rowStatusSteps({ id: 'relay' });
+  assert.match(relay, />Turn on browsing through your computer \(as Ada\)</);
+  assert.match(relay, /title="Turn on Route agents’ browsing through this computer in the tavya app, or run tavya relay\."/, 'its how, without markdown');
+  assert.match(relay, /data-row-step-ignore[^>]*>Ignore</);
+  assert.doesNotMatch(relay, /data-row-step-done/, 'nothing to tick: it ticks itself');
+  const card = ctx.rowStatusSteps({ id: 'card' });
+  assert.match(card, /data-row-step-done[^>]*>Done</);
+  assert.doesNotMatch(card, /Ignore/);
+  assert.match(ctx.attentionChip({ id: 'relay', lastView: {} }), />Needs you: a step</);
+  assert.doesNotMatch(ctx.attentionChip({ id: 'relay', lastView: {} }), /approval/);
+});

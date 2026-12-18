@@ -271,6 +271,9 @@ export function normalizeUrgency(value: unknown, fallback: Urgency = 'normal'): 
  */
 export const DEFAULT_URGENCY: Record<InboxItem['kind'], Urgency> = {
   'approval-requested': 'high',
+  // A step only the person can take for the task to go on (turning on their
+  // computer's browsing relay): it blocks the agent as an approval does.
+  'needs-you': 'high',
   'review-requested': 'normal',
   escalated: 'normal',
   assigned: 'normal',
@@ -284,7 +287,7 @@ export interface InboxItem {
   userId: string;
   eventSeq: number;
   taskId: string;
-  kind: 'assigned' | 'mentioned' | 'review-requested' | 'approval-requested' | 'escalated' | 'update';
+  kind: 'assigned' | 'mentioned' | 'review-requested' | 'approval-requested' | 'needs-you' | 'escalated' | 'update';
   urgency: Urgency;
   unread: boolean;
   actionable: boolean;

@@ -7,7 +7,7 @@ import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { destinationAddresses, isPublicAddress, Mux, parseLanAllow, Throttle, encodeFrame, decodeFrame, FRAME, normalizeCaps, WINDOW } from '../src/relay/tunnel.mjs';
 import { siteOf } from '../src/relay/world-proxy.mjs';
-import { chooseRelay, pickComputer, relayBackText, sameNetwork, relayDropText, relayStatusText, relaySwitchText, type RelayComputer } from '../src/domain/browsing-relay.js';
+import { chooseRelay, pickComputer, relayBackText, relayOnlineTitle, sameNetwork, relayDropText, relayStatusText, relaySwitchText, type RelayComputer } from '../src/domain/browsing-relay.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
 
 describe('which addresses a relay reaches', () => {
@@ -171,6 +171,14 @@ describe('caps', () => {
     expect(normalizeCaps({})).toEqual({ maxConnections: 48, mbps: 20, dailyGb: 2 });
     expect(normalizeCaps({ maxConnections: 0, mbps: 1e9, dailyGb: 'x' })).toEqual({ maxConnections: 48, mbps: 20, dailyGb: 2 });
     expect(normalizeCaps({ maxConnections: 8, mbps: 5, dailyGb: 0.5 })).toEqual({ maxConnections: 8, mbps: 5, dailyGb: 0.5 });
+  });
+});
+
+describe('the step that asks to turn a relay on', () => {
+  it('names the account it means: a relay serves only the account it is signed in as (pramana#292)', () => {
+    expect(relayOnlineTitle({ name: 'Ada', yours: true })).toBe('Turn on browsing through your computer (as Ada)');
+    expect(relayOnlineTitle({ name: 'Ada', yours: false })).toBe('Turn on browsing through Ada’s computer');
+    expect(relayOnlineTitle()).toBe('Turn on browsing through your computer');
   });
 });
 

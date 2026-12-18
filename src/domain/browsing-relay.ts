@@ -239,9 +239,13 @@ export function relayBackText(args: { ownerName?: string; label?: string; ipChan
     + `${args.ipChanged ? ` ${MOVED}` : ''}${args.waited ? ' Continue the work that needed it.' : ''}`;
 }
 
-/** The "Needs you" step's title: the reader is the relay's owner ("your"), or someone else's computer is named. */
-export function relayOnlineTitle(ownerName?: string): string {
-  return `Turn on browsing through ${ownerName ? `${possessive(ownerName)}` : 'your'} computer`;
+/** The "Needs you" step's title: the reader is the relay's owner ("your"), or
+ * someone else's computer is named. The owner's own step names the account it
+ * means, since a relay serves only the account it is signed in as: someone with
+ * two accounts turned on the other one's (pramana#292). */
+export function relayOnlineTitle(owner: { name?: string; yours?: boolean } = {}): string {
+  if (owner.name && !owner.yours) return `Turn on browsing through ${possessive(owner.name)} computer`;
+  return `Turn on browsing through your computer${owner.name ? ` (as ${owner.name})` : ''}`;
 }
 
 /** The person's step for a relay that is offline (the "Needs you" item's body). */

@@ -146,7 +146,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     if (request.organizationId !== organizationId) continue;
     // Turning it on (the relay is allowed but offline): the owner's step on their computer, its how in the body.
     const online = request.want === 'online';
-    const title = online ? relayOnlineTitle(request.owner === request.requester ? undefined : (await store.userDisplayName(request.owner)) ?? undefined)
+    const ownerName = online ? (await store.userDisplayName(request.owner)) ?? undefined : undefined;
+    const title = online ? relayOnlineTitle({ ...(ownerName ? { name: ownerName } : {}), yours: request.owner === request.requester })
       : await personalRequestTitle(store, taskId, 'use', request.owner, 'computer to browse');
     const why = online ? [request.why, RELAY_TURN_ON_HOW].filter(Boolean).join('\n\n') : request.why;
     await push({ kind: 'relay', id: request.id, title, ...(why ? { why } : {}),

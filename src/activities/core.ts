@@ -6959,8 +6959,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const [ask] = await pendingOnlineAsks(store, taskId);
       if (!ask) return null;
       const { relayOnlineTitle } = await import('../domain/browsing-relay.js');
-      const name = ask.owner === ask.requester ? undefined : (await store.userDisplayName(ask.owner)) ?? undefined;
-      return { detail: `${relayOnlineTitle(name)}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
+      const name = (await store.userDisplayName(ask.owner)) ?? undefined;
+      return { detail: `${relayOnlineTitle({ ...(name ? { name } : {}), yours: ask.owner === ask.requester })}: the tavya app's switch, or \`tavya relay\`. This task resumes by itself once it is online.` };
     },
 
     async pendingServiceConnections(taskId: string): Promise<number> {
