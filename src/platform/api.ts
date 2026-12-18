@@ -180,6 +180,8 @@ import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskSta
 import { slug } from '../cli/refs.js';
 import { isTaskReference, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
+import { DECIDER_RULES, requestDecider, routeWhy, type RequestDecider } from './request-decider.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
 import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, projectCeo, retiredCeoKey, startCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
@@ -5794,7 +5796,7 @@ export class KarmaxApi {
    * decline. Else whom it waits on.
    */
   async credentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string):
-    Promise<{ mayApprove?: boolean; mayDeny?: boolean; mayDismiss?: boolean; waitingOn?: string }> {
+    Promise<{ mayApprove?: boolean; mayDeny?: boolean; mayDismiss?: boolean; waitingOn?: string; decider?: RequestDecider }> {
     if (request.status !== 'pending') return {};
     // The rule the resolve route decides by (src/platform/authz/rules/requests.ts).
     const reader = await this.authz.principalOf(caller, token);
@@ -5803,7 +5805,27 @@ export class KarmaxApi {
     const [approve, deny, dismiss] = [await judge('approve'), await judge('deny'), await judge('dismiss')];
     const waitingOn = approve.allow ? undefined : approve.whoCanGrantText
       ?? (approve.whoCanGrant?.length ? await this.authz.names(approve.whoCanGrant) : undefined);
-    return { mayApprove: approve.allow, mayDeny: deny.allow, mayDismiss: dismiss.allow, ...(waitingOn ? { waitingOn } : {}) };
+    const decider = await this.credentialDecider(caller, request, organizationId, approve.allow);
+    return { mayApprove: approve.allow, mayDeny: deny.allow, mayDismiss: dismiss.allow, ...(waitingOn ? { waitingOn } : {}), ...(decider ? { decider } : {}) };
+  }
+
+  /** Who decides a vault request and why (CC-2): a person's own item, its owner (or the
+   * Authorizer they chose); else whoever manages the vault or maintains the asking project. */
+  private async credentialDecider(caller: ScopedToken, request: CredentialAccessRequest, organizationId: string, may: boolean): Promise<RequestDecider | undefined> {
+    const { VaultItems } = await import('../autonomy/vault-items.js');
+    const item = request.itemId ? await new VaultItems(this.deps.store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
+    const owner = item?.ownerUserId ?? request.ownerUserId;
+    const reader = { ids: readerIds(caller), may };
+    if (owner) {
+      const yours = reader.ids.includes(`user:${owner}`);
+      const name = yours ? 'your' : `${(await this.deps.store.userDisplayName(owner)) ?? 'its owner'}’s`;
+      return requestDecider(this.deps.store, { principals: [`user:${owner}`], reader, rule: DECIDER_RULES.credentialPersonal(name) });
+    }
+    const askerProject = await this.deps.store.taskProjectIdAsync(request.taskId);
+    const holders = await this.authz.holders(organizationId, [{ capabilities: [ORGANIZATION_OWNER_CAPABILITY.manage] },
+      ...(askerProject ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: askerProject }] : [])]);
+    return requestDecider(this.deps.store, { principals: holders, reader,
+      rule: item?.ownerProjectId ? DECIDER_RULES.credentialProject : DECIDER_RULES.credential });
   }
 
   /** Who answers a task's questions: people, and the tasks it reports to — never a task reporting to it. */
@@ -10025,7 +10047,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const creatorTask = creator && (await this.deps.store.getTask(creator.taskId));
     if (!task || !creator || !creatorTask || ['done', 'cancelled', 'failed'].includes(creatorTask.lastView?.status ?? '')) return;
     const maker = await decisionMaker(this.deps.store, deniedBy, requestRef(request));
-    const by = maker ? makerWords(maker) : 'Someone';
+    const words = maker ? makerWords(maker) : 'Someone';
+    const by = words.charAt(0).toUpperCase() + words.slice(1);
     const asked = [`${request.authorization.level} authorization`,
       ...(request.credentialGrants?.length ? [`${request.credentialGrants.length} vault credential${request.credentialGrants.length > 1 ? 's' : ''}`] : [])];
     const message: Message = { id: `u${randomUUID()}`, role: 'user', author: `task:${task.id}`,
@@ -10126,13 +10149,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
 
   /** An authorization request as its GET route shows it to `caller`. */
   private async authorizationDecisionView(token: string, caller: ScopedToken, request: AuthorizationRequest)
-    : Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
+    : Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string; decider?: RequestDecider }> {
     if (request.status !== 'pending') return {};
     const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'authorization', request, organizationId: request.organizationId, verb });
     const mayApprove = await may('approve');
     const mayDeny = mayApprove || await may('deny');
-    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.authorizationDeciders(request));
-    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}) };
+    const deciders = await this.authorizationDeciders(request);
+    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, deciders);
+    const decider = await requestDecider(this.deps.store, { principals: deciders, reader: { ids: readerIds(caller), may: mayApprove },
+      rule: DECIDER_RULES.authorization, route: await routeWhy(this.deps.store, request) });
+    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}), ...(decider ? { decider } : {}) };
   }
 
   async resolveAuthorizationRequest(
@@ -10438,7 +10464,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   /** A request as its GET route shows it to `caller`: whether they may
    * approve or deny it, and else whom it waits on. */
   private async permissionDecisionView(token: string, caller: ScopedToken, request: PermissionRequest,
-    task: TaskRecord | undefined, organizationId: string): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
+    task: TaskRecord | undefined, organizationId: string): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string; decider?: RequestDecider }> {
     if (request.status !== 'pending') return {};
     const may = (verb: 'approve' | 'deny') => this.mayDecide(token, caller, { type: 'permission', request, task, organizationId, verb })
       .catch((error) => {
@@ -10448,8 +10474,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       });
     const mayApprove = await may('approve');
     const mayDeny = mayApprove || await may('deny');
-    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, await this.permissionDeciders(task, request, organizationId));
-    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}) };
+    const deciders = await this.permissionDeciders(task, request, organizationId);
+    const waitingOn = mayApprove ? undefined : await decidersText(this.deps.store, deciders);
+    const decider = await requestDecider(this.deps.store, { principals: deciders, reader: { ids: readerIds(caller), may: mayApprove },
+      rule: DECIDER_RULES.permission, route: await routeWhy(this.deps.store, request) });
+    return { mayApprove, mayDeny, ...(waitingOn ? { waitingOn } : {}), ...(decider ? { decider } : {}) };
   }
 
   private async decidePermission(
@@ -11527,7 +11556,15 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const onlyDraft = (id: string) => !!result.reasons?.[id]?.length && result.reasons[id]!.every((why) => why === 'draft');
     const counted = result.tasks.filter((task) => !isCeo(task, { ceos }) && !onlyDraft(task.id));
     for (const task of counted) counts[task.projectId] = (counts[task.projectId] ?? 0) + 1;
-    return { total: counted.length, counts };
+    // The same counts by organization: the bell's For me number is their sum
+    // over every organization, so it equals each one's sidebar total added up.
+    const organizationOf = new Map(projects.map((project) => [project.id, project.organizationId ?? 'org_personal']));
+    const organizations: Record<string, number> = {};
+    for (const [projectId, n] of Object.entries(counts)) {
+      const organizationId = organizationOf.get(projectId) ?? 'org_personal';
+      organizations[organizationId] = (organizations[organizationId] ?? 0) + n;
+    }
+    return { total: counted.length, counts, organizations };
   }
 
   /** Evaluate one query across already-authorized projects — an organization's,
@@ -15327,6 +15364,10 @@ function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): str
   return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }
 
+/** Who `caller` is among a request's deciders (`request-decider.ts`): its recorded principal, and a person's own `user:`. */
+function readerIds(caller: ScopedToken): string[] {
+  return [decidingPrincipal(caller), ...(caller.kind === 'human' && caller.humanSubject?.userId ? [`user:${caller.humanSubject.userId}`] : [])];
+}
 
 /** What an import's answer adds about the copies it made (git-broker.ts IMPORTS_DIR): where each is, and how its files arrive. */
 function copiesSaid(refs: Array<{ repo: string; ref: string; path?: string; contents?: 'on-demand' | 'full' }>): string {

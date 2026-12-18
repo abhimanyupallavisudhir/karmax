@@ -145,13 +145,15 @@ const SCOPES: Record<string, string> = {
  * called in for it. `request` says what the request itself records: whether
  * it is still open, and who decided it (a principal) if not.
  */
-export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'>, ref: RequestRef | undefined,
+export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'> & Partial<Pick<Store, 'getAvatar'>>, ref: RequestRef | undefined,
   request: { open: boolean; by?: string; declined?: boolean }): Promise<AvatarDecision | undefined> {
   if (!ref?.taskId) return undefined;
   const call = await readAvatarCall(store, ref);
   if (!call) return undefined;
   const task = call.taskId ? await store.getTask(call.taskId).catch(() => undefined) : undefined;
-  const base: AvatarDecision = { state: 'deciding', avatarId: call.avatarId,
+  // The project's or organization's judge reads as "the Approver" (wiki reviews/concept-consolidation CC-18).
+  const approver = !!(await store.getAvatar?.(call.avatarId).catch(() => undefined))?.duties;
+  const base: AvatarDecision = { state: 'deciding', avatarId: call.avatarId, ...(approver ? { approver: true as const } : {}),
     ...(call.taskId ? { taskId: call.taskId } : {}), ...(task?.num != null ? { num: task.num } : {}),
     ...(task?.projectId ? { projectId: task.projectId } : {}) };
   const decided = call.decided;

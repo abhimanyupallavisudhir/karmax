@@ -56,11 +56,13 @@ export async function decisionMaker(store: MakerStore,
   if (!by) return undefined;
   if (by.startsWith('user:')) return { by, label: (await store.userDisplayName(by.slice(5))) ?? 'a person' };
   if (by.startsWith('avatar:')) {
-    const name = (await store.getAvatar(by.slice(7)))?.name;
+    const avatar = await store.getAvatar(by.slice(7));
+    // The project's or organization's judge is "the Approver"; its title is a description, not a name.
+    const name = avatar?.duties ? undefined : avatar?.name;
     const call = ref?.taskId && store.kvGet ? await readAvatarCall(store as Pick<Store, 'kvGet'>, ref) : undefined;
     const own = call && `avatar:${call.avatarId}` === by ? call : undefined;
     const task = own?.taskId ? await store.getTask(own.taskId).catch(() => undefined) : undefined;
-    return { by, label: name ? `Authorizer ${name}` : 'an Authorizer',
+    return { by, label: avatar?.duties ? 'the Approver' : name ? `Authorizer ${name}` : 'an Authorizer',
       ...(own?.taskId ? { taskId: own.taskId } : {}), ...(task?.num != null ? { num: task.num } : {}),
       ...(own?.decided?.reason ? { reason: own.decided.reason } : {}) };
   }
@@ -93,7 +95,7 @@ export async function withDecisionMaker<T extends Asking & { status?: string; re
   const ref = requestRef(request);
   const decidedBy = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by, ref);
   // An Authorizer called in to decide it: deciding, what it decided, or that it stopped (avatar-decisions.ts).
-  const called = ref && store.kvGet ? await avatarDecision(store as Pick<Store, 'kvGet' | 'getTask'>, ref, {
+  const called = ref && store.kvGet ? await avatarDecision(store as Pick<Store, 'kvGet' | 'getTask' | 'getAvatar'>, ref, {
     open: request.status === 'pending', by: request.resolution?.by, declined: request.resolution?.action === 'deny' }) : undefined;
   return { ...request, ...(decidedBy ? { decidedBy } : {}), ...(called ? { avatarDecision: called } : {}) };
 }

@@ -145,7 +145,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     await help.waitFor();
     const text = await help.innerText();
     for (const line of ['v 1–9', 'Switch view', 'v s', 'Save search as view', '. 1–9', 'Share, Fork, Work locally, Save as template, Full screen',
-      'Ctrl+↵', 'Save, apply or send', 'g V', 'Go to passwords & payments', 'Esc'])
+      'Ctrl+↵', 'Save, apply or send', 'g V', 'Go to Vault & payments', 'Esc'])
       assert.ok(text.includes(line), `help lists “${line}”`);
     // Files' keys come from the same registry (wiki features/project-files § Keyboard).
     const files = await help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) }).innerText();

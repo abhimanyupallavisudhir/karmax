@@ -228,7 +228,7 @@ describe('CEOs: the organization’s in its CEO project; a project’s only once
     const [ceoProject] = await f.coordinators(organization.json.id);
     expect(ceoProject!.name).toBe('CEO');
     const ceo = await ceoOf(f, ceoProject!.id);
-    expect(ceo).toMatchObject({ title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev', projectId: ceoProject!.id });
+    expect(ceo).toMatchObject({ title: 'CEO', workflow: 'software-dev', projectId: ceoProject!.id });
     const organizationRole = coordinatorRolePrompt('organization');
     expect(ceo.params).toMatchObject({ draft: true, prompt: organizationRole, coordinator: { wakeHours: 24 },
       [ROLE_PROMPT_PARAM]: rolePromptMarkerFor(organizationRole) });
@@ -300,7 +300,7 @@ describe('CEOs: the organization’s in its CEO project; a project’s only once
 
     // The sidebar's numbers count only what came to wait.
     const counted = await f.call('ana', 'GET', `/api/${organization}/search?q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
-    expect(counted.json).toEqual({ total: 0, counts: {} });
+    expect(counted.json).toEqual({ total: 0, counts: {}, organizations: {} });
   });
 
   it('a CEO project still called Co-ordinator is renamed, and an autonomy’s co-ordinator becomes its CEO', async () => {
@@ -314,7 +314,7 @@ describe('CEOs: the organization’s in its CEO project; a project’s only once
     await f.store.kvSet(AUTONOMY_KEY(f.site.id), JSON.stringify({ scope: 'project', avatarTaskId: 'a', coordinatorTaskId: coordinator.id,
       wikiPage: { scope: 'project', path: 'autonomy' }, at: 1 }));
     const ceo = await ensureCeo(f.deps, f.site.id);
-    expect(ceo).toMatchObject({ id: coordinator.id, title: 'CEO (Project Co-ordinator)' });
+    expect(ceo).toMatchObject({ id: coordinator.id, title: 'Project CEO' });
     expect(await f.store.kvGet(CEO_KEY(f.site.id))).toBe(coordinator.id);
   });
 });
@@ -347,7 +347,7 @@ describe('Ask to the CEO', () => {
     // The default: nobody chose anything.
     const first = await f.ask('ana', 'Plan the launch');
     expect(first.status, JSON.stringify(first.json)).toBe(200);
-    expect(first.json).toMatchObject({ ceo: true, title: 'CEO (Organization Co-ordinator)', project: { name: 'CEO', coordinator: true } });
+    expect(first.json).toMatchObject({ ceo: true, title: 'CEO', project: { name: 'CEO', coordinator: true } });
     expect(first.json.awaitingApproval).toBeUndefined();
     const ceo = (await f.store.getTask(first.json.id))!;
     // Its prompt is its role, untouched: the Ask is never written into it.

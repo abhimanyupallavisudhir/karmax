@@ -3,6 +3,8 @@
 export interface AvatarDecision {
   state: 'deciding' | 'approved' | 'denied' | 'stopped';
   avatarId: string;
+  /** It is the project's or organization's Approver (the judge), not an Authorizer a task names (CC-18). */
+  approver?: true;
   /** The task it decides in, for the link. */
   taskId?: string;
   num?: number;

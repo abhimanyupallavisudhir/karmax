@@ -82,6 +82,8 @@ vm.runInContext(
     extractFunction('statusTone'),
     extractFunction('statusHtml'),
     extractFunction('viewStatusHtml'),
+    extractFunction('needsYou'),
+    extractFunction('landingResolve'),
     extractFunction('rowTime'),
     extractFunction('fmtWhen'),
     extractFunction('rowWhen'),
@@ -121,13 +123,13 @@ describe('waiting labels in task summaries', () => {
       status: 'waiting',
       state: { humanPauseOrigin: 'do' },
       waitingFor: { kind: 'human', detail: 'The agent finished its turn.' },
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(stageLabel({
       stage: 'review',
       status: 'waiting',
       state: {},
       waitingFor: { kind: 'human', detail: 'Review this proposal.' },
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(stageLabel({
       stage: 'merge',
       status: 'waiting',
@@ -137,7 +139,7 @@ describe('waiting labels in task summaries', () => {
         summary: 'GitHub Actions approval required',
         detail: 'GitHub returned action_required for CI run 410.',
       },
-    })).toBe('GitHub Actions approval required');
+    })).toBe('Needs you: GitHub Actions approval required');
     // A turn parked on its credential is not working (task 384 read "working"
     // for hours behind an exhausted login).
     expect(stageLabel({
@@ -173,10 +175,11 @@ describe('waiting labels in task summaries', () => {
     'GitHub Actions inspection unavailable',
   ])('preserves the structured status %s despite misleading diagnostic text', (summary) => {
     const detail = 'tests/billing.test.ts: expected "recent account payments have failed"; requires approval';
-    expect(waitingText({ kind: 'human', summary, detail })).toBe(summary);
+    // A wait on a person reads "Needs you: <why>" (CC-7).
+    expect(waitingText({ kind: 'human', summary, detail })).toBe(`Needs you: ${summary}`);
     expect(stageLabel({ stage: 'merge', status: 'waiting', state: {},
-      waitingFor: { kind: 'human', summary, detail } })).toBe(summary);
-    expect(waitingText({ kind: 'human', detail })).toBe('Needs input');
+      waitingFor: { kind: 'human', summary, detail } })).toBe(`Needs you: ${summary}`);
+    expect(waitingText({ kind: 'human', detail })).toBe('Needs you: an answer');
   });
 
   it('projects verbose workflow details to short wait labels', () => {
@@ -206,12 +209,12 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({
       kind: 'human',
       detail: 'A long internal explanation of the decision needed',
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(waitingText({
       kind: 'human',
       summary: '  GitHub Actions billing\n action required  ',
       detail: 'A long provider annotation and full failed-job inspection',
-    })).toBe('GitHub Actions billing action required');
+    })).toBe('Needs you: GitHub Actions billing action required');
     expect(waitingText({
       kind: 'responder',
       detail: 'The response agent is answering the working agent',
@@ -233,7 +236,7 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({ kind: 'timer' })).toBe('Waiting');
     // An agent that paused for an answer needs input, and says when it carries on without one.
     expect(waitingText({ kind: 'human', detail: 'Which region?', until: soon }))
-      .toBe(`Needs input until ${clock(soon)}`);
+      .toBe(`Needs you: an answer until ${clock(soon)}`);
     // A pause may end on another day; a bare clock time would read as today.
     const later = soon + 3 * 86_400_000;
     const day = new Date(later).toLocaleDateString([], { weekday: 'short' });
@@ -253,7 +256,7 @@ describe('waiting labels in task summaries', () => {
     expect(stageLabel({ stage: 'do', status: 'active', state: {}, waitingFor: timer })).toBe('Working');
     const ask = { kind: 'human', detail: 'Which region?', audience: ['@creator'], until };
     expect(stageLabel({ stage: 'do', status: 'waiting', state: {}, waitingFor: ask }))
-      .toBe(`Needs input until ${waitDeadline(until)}`);
+      .toBe(`Needs you: an answer until ${waitDeadline(until)}`);
   });
 
   // legibench3#18 read "working" through 23 minutes of identical infrastructure
@@ -484,14 +487,14 @@ describe('waiting labels in task summaries', () => {
       detail: 'GitHub annotation: Actions is disabled for this repository. Full evidence follows.',
       summary: 'GitHub Actions is disabled',
     });
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe('GitHub Actions is disabled');
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Needs you: GitHub Actions is disabled');
 
     // A new question on the same hold is a new label, not a duplicate frame.
     expect(patchTaskListFromEvent({
       taskId: 'task-1', type: 'view.updated',
       payload: { stage: 'merge', status: 'waiting', waitingFor: 'human', waitingSummary: 'Approve the deploy?' },
     })).toBe(true);
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Approve the deploy?');
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Needs you: Approve the deploy?');
   });
 
   it('keeps a pause deadline in compact live task updates', () => {
@@ -507,7 +510,7 @@ describe('waiting labels in task summaries', () => {
     expect(pause({ waitingFor: 'job', waitingSummary: 'render', waitingUntil: until.getTime() })).toBe(true);
     expect(stageLabel(context.S.tasks[0].lastView)).toMatch(/^Waiting for render until /);
     expect(pause({ waitingFor: 'human', waitingDetail: 'Which region?', waitingUntil: until.getTime() })).toBe(true);
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs input until ${waitDeadline(until.getTime())}`);
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs you: an answer until ${waitDeadline(until.getTime())}`);
   });
 });
 

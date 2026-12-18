@@ -212,7 +212,7 @@ describe('Project settings', () => {
     const ui = await settings({ path: '/org/settings' });
     const links = await ui.page.locator('.settings-layout a[href^="#settings-"]').evaluateAll((anchors) =>
       anchors.map((anchor) => [anchor.getAttribute('href'), anchor.textContent?.trim()]));
-    expect(links).toContainEqual(['#settings-code', 'Resources']);
+    expect(links).toContainEqual(['#settings-code', 'Infrastructure']);
     expect(links.map(([, label]) => label)).not.toContain('Data storage');
     const projects = ui.page.locator('section.settings-pane', { has: ui.page.locator('#settings-code') });
     expect(await projects.locator('.section-h', { hasText: 'Git & GitHub' }).count()).toBe(1);

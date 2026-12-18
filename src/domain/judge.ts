@@ -24,7 +24,7 @@ export const JUDGE_TEMPLATE_ID = 'avatar';
 
 /** Its name in the store and its title once installed, in a project and in the
  * organization alike: where it decides is said beside it (the store row's subtitle). */
-export const JUDGE_TITLE = 'Approve agent requests on your behalf (risky)';
+export const JUDGE_TITLE = 'Approver: decides agents’ requests on your behalf (risky)';
 
 export const JUDGE_DUTIES = ['approves'] as const;
 /** Duties it had until 2026-12-02: its forks answered and reviewed for the project. */
@@ -83,6 +83,6 @@ What only a person can decide (a personal or legal choice, an action in the real
 /** What it can do, in plain words, for the store's form (its authorization). */
 export function judgeAuthorityText(scope: JudgeScope): string {
   return scope === 'organization'
-    ? 'Everything a Super-administrator can do in this organization, with every vault credential'
-    : 'Everything a Project maintainer can do in this project, with every vault credential';
+    ? 'Everything a Super-administrator can do in this organization, with every vault item'
+    : 'Everything a Project maintainer can do in this project, with every vault item';
 }

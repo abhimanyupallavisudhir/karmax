@@ -72,7 +72,7 @@ it('shows a held task’s request on its row in every list, and approves it ther
     };
 
     await step('the project’s list, open when the agent asked, without a reload', asked);
-    expect(await row.locator('.task-state').innerText()).toMatch(/Needs approval|Waiting for approval/);
+    expect(await row.locator('.task-state').innerText()).toMatch(/Needs you: approval|Waiting for approval/);
     if (shots) await page.screenshot({ path: path.join(shots, 'held-task-row.png') });
     for (const [name, route] of [['the organization’s For me', ''], ['a search', `/website?q=${encodeURIComponent('is:awaiting-approval')}`]] as const) {
       await step(name, async () => { await page.goto(`${base}${route}`); await asked(); });

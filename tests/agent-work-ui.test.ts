@@ -79,7 +79,7 @@ describe('Agent work on the Queues page', () => {
       S.agentWork = ${JSON.stringify(queue)};
       $('#main').innerHTML = agentWorkPanel() + '<div id="marked">' + (S.agentWork = ${JSON.stringify(marked)}, agentWorkPanel()) + '</div>';
     `);
-    // Only held trees offer it (one waiting for a login to reset is held too: Run now starts it on the login kept back).
+    // Only held trees offer it (one waiting for a login to reset is held too: Skip the queue starts it on the login kept back).
     expect(await ui.page.locator('#main > .work-list [data-run-now]').evaluateAll((bs) => bs.map((b) => b.getAttribute('data-run-now')))).toEqual(['held', 'reset']);
     await ui.page.locator('#main > .work-list [data-run-now="held"]').click();
     await expect.poll(() => ui.calls.some((c) => c.method === 'PUT' && c.path.startsWith('/api/scheduling/run-now/held'))).toBe(true);
@@ -89,11 +89,11 @@ describe('Agent work on the Queues page', () => {
     await ui.close();
   });
 
-  it('offers Run now beside a held task\'s wait on its own page', async () => {
+  it('offers Skip the queue beside a held task\'s wait on its own page', async () => {
     const ui = await consolePage({ api: () => ({ ok: true }) });
     await ui.run(`installRunNow(); $('#main').innerHTML = conversationWaitNotice({ taskId: 't1',
       waitingFor: { kind: 'account', detail: 'Held for higher-priority work', until: Date.UTC(2030, 0, 1, 14, 20) } })`);
-    expect(await ui.page.locator('.wait-notice').innerText()).toMatch(/^Held for higher-priority work until .*Run now$/);
+    expect(await ui.page.locator('.wait-notice').innerText()).toMatch(/^Held for higher-priority work until .*Skip the queue$/);
     await ui.page.locator('.wait-notice [data-run-now="t1"]').click();
     await expect.poll(() => ui.calls.some((c) => c.method === 'PUT' && c.path.startsWith('/api/scheduling/run-now/t1'))).toBe(true);
     expect(ui.errors).toEqual([]);

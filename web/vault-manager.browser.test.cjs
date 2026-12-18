@@ -1,4 +1,4 @@
-// The Passwords card's vault manager is a table you can select from, as the
+// The Vault card's vault manager is a table you can select from, as the
 // import and task credential pickers are: Select all ticks what the search and
 // type filter show, and the head turns into the bulk bar — set either policy
 // for every ticked credential, or delete them all. Failures are reported and
@@ -57,7 +57,7 @@ let items = [
     });
     await page.goto('http://vmanager.test/');
     await page.locator('#vault-manage-open:not([disabled])').click();
-    const dialog = page.getByRole('dialog', { name: 'Vault credentials' });
+    const dialog = page.getByRole('dialog', { name: 'Vault' });
     await dialog.waitFor();
     const shown = () => dialog.locator('[data-vi]:visible').evaluateAll((rows) => rows.map((row) => row.dataset.vi));
     const head = dialog.locator('.vm-headlabel');
@@ -107,7 +107,7 @@ let items = [
     assert.equal(await head.innerText(), '1 selected', 'what could not be deleted stays selected');
     assert.equal(await dialog.locator('[data-vi="vi_aws"] .vault-manage-pick').isChecked(), true);
     assert.equal(await dialog.locator('.vm-total').innerText(), '3');
-    assert.match(await page.locator('#vault-manage-open').innerText(), /3 items/, 'the card counts what is left');
+    assert.match(await page.locator('#vault-manage-open').innerText(), /Items\s*3\b/, 'the card counts what is left');
     await dialog.getByRole('button', { name: 'Clear selection' }).click();
     assert.equal(await bulk.isVisible(), false);
 
