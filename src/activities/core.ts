@@ -901,6 +901,20 @@ export async function ownSubTaskResponses(store: Pick<Store, 'getTask'>, taskId:
  * commit made since is then only the checkout's (pramana#137's pull request
  * failed with "Could not parse object"). A failed fetch leaves the reset that
  * follows to say what is missing. */
+/**
+ * Put a pull request's worktree on its own branch at `head` (SPEC §11.1). Its
+ * branch is what is pushed and what lands, so the branch itself moves, and the
+ * worktree is checked out on it: whatever an agent left checked out there (its
+ * Reviewer testing a commit detached, another branch) is neither what moves nor
+ * what stays. `reset --hard` moved only that HEAD: the pull request was reviewed
+ * at the new commit while its branch, and GitHub, stayed at the old one
+ * (tavya-error 36c8650d5f6ee058). `-f`: what an agent changed there is discarded,
+ * as the reset did.
+ */
+function placePullRequest(world: World, repo: { root: string; branch: string }, head: string) {
+  return world.exec('git', ['checkout', '-q', '-f', '-B', repo.branch, head], { cwd: repo.root });
+}
+
 async function commitInto(world: World, root: string, head: string, source: string | undefined): Promise<void> {
   if (!source || source === root) return;
   if ((await world.exec('git', ['cat-file', '-e', `${head}^{commit}`], { cwd: root })).code === 0) return;
@@ -6321,7 +6335,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const exists = (await world.exec('git', ['rev-parse', '--is-inside-work-tree'], { cwd: repo.root }).catch(() => undefined))?.code === 0;
       if (exists) await commitInto(world, repo.root, args.head, args.checkout.root);
       const moved = exists
-        ? await world.exec('git', ['reset', '-q', '--hard', args.head], { cwd: repo.root })
+        ? await placePullRequest(world, repo, args.head)
         : await world.exec('git', ['worktree', 'add', '-q', '-B', repo.branch, repo.root, args.head], { cwd: args.checkout.root });
       if (moved.code !== 0) throw new Error(`could not put the pull request of "${args.checkout.name}" in place: ${moved.stderr || moved.stdout}`);
       (await record(handle.id, 'pull-request.snapshot', { checkout: args.checkout.name, childTaskId: args.childTaskId, branch: repo.branch, head: args.head }));
@@ -6338,7 +6352,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const full = await openWorld({ ...view, meta: { ...view.meta, pullRequest: undefined } });
       const source = worldRepos(full.handle).find((candidate) => candidate.name === repo.name && candidate.root !== repo.root);
       await commitInto(world, repo.root, head, source?.root);
-      const moved = await world.exec('git', ['reset', '-q', '--hard', head], { cwd: repo.root });
+      const moved = await placePullRequest(world, repo, head);
       if (moved.code !== 0) throw new Error(`could not move the pull request to ${head}: ${moved.stderr || moved.stdout}`);
       (await record(view.id, 'pull-request.snapshot', { checkout: repo.name, childTaskId: view.meta?.pullRequest, branch: repo.branch, head }));
     },

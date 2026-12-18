@@ -667,6 +667,56 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     }
   }, 150_000);
 
+  // tavya-error 36c8650d5f6ee058 (#1342, karmax PR 1368): the pull request's
+  // Reviewer ran `git checkout -q <sha>` in its worktree, detaching HEAD. Every
+  // later open_pr moved only that HEAD: the pull request was reviewed at the new
+  // commit while its branch, which is what is pushed and lands, stayed behind,
+  // and GitHub never saw the update.
+  it('v1.30 pushes a branch opened again after an agent detached its pull request\'s worktree', async () => {
+    const repo = await repoWithOrigin('branches-detached');
+    const project = (await h.store.createProject('Branches detached', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-detached-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-detached-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Updated change', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n@ship docs\n"
+          // What its Reviewer did: test the commit it was shown, detached.
+          + '@run cd ../.karmax-injection/pull-requests/* && git checkout -q --detach\n'
+          + "@run cd ../docs && echo 'more' >> DOCS.md && git commit -qam more\n@ship docs\n@incomplete",
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+      }],
+    });
+    try {
+      const origin = remoteBySlug.get(SLUG)!;
+      await expect.poll(async () => (await view(handle)).messages.map((m: any) => m.text).join('\n'), { timeout: 30_000 })
+        .toMatch(/shipped: docs as [^\n]*\(updated\)/);
+      const docsId = (await view(handle)).subTasks[0] as string;
+      const docs = h.client.workflow.getHandle(docsId);
+      const checkout = worldRepos((await h.store.currentWorld(task.id)) as any).find((candidate) => candidate.name === 'docs')!;
+      const updated = (await git(checkout.root, ['rev-parse', 'HEAD'])).stdout.trim();
+      // The update reaches GitHub: its branch, and the pull request, are at the new commit.
+      await expect.poll(async () => (await git(origin, ['rev-parse', `refs/heads/tavya/${docsId}`])).stdout.trim(), { timeout: 30_000 })
+        .toBe(updated);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      expect(prs).toHaveLength(1);
+      // And what lands is what was reviewed.
+      await docs.signal('confirm');
+      expect((await docs.result()).stage).toBe('done');
+      expect((await git(origin, ['show', 'main:DOCS.md'])).stdout).toContain('more');
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
   it('opens the PR at the PR stage and closes it once the merge lands', async () => {
     const repo = await repoWithOrigin('app');
     const taskId = newId('task');
