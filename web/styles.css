@@ -6510,6 +6510,14 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 #profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 #profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
 #profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* A card's note and "Only these merchants" (wiki features/payments § Card notes): one compact line. */
+.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; flex-basis: 100%; min-width: 0; }
+.card-rules input { font-size: var(--fs-12); padding: 2px 6px; min-width: 0; }
+.card-rules .card-note-input { flex: 2 1 12rem; max-width: 22rem; }
+.card-rules .card-lock-input { flex: 1 1 9rem; max-width: 16rem; }
+.card-rules.task-sub { gap: 8px; margin-top: 2px; }
+.card-rules .card-note-text { font-style: italic; overflow-wrap: anywhere; }
+.ab-row .ab-void { margin-left: 6px; padding: 0 6px; min-height: 0; }
 /* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
 #profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
 #profile-personal .personal-browser .presence-dot.on { background: var(--merged); }

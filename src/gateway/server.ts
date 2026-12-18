@@ -445,7 +445,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
-  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
+  if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route|failed|void)$/.test(p)
     || /^\/api\/organizations\/[^/]+\/payments\/requests\/[^/]+\/(?:approve|deny)$/.test(p)) return 'none';
   // A person's own chat accounts (src/integrations/chat-links.ts): the handler
   // takes the human subject; linking needs the person themself.
@@ -598,6 +598,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/payments/stripe/callback' || p === '/api/payments/stripe/webhook') return 'none';
   if (p === '/api/subscriptions/webhook' || p === '/api/subscriptions/paddle/webhook'
     || p === '/api/subscriptions/paddle/checkout-config') return 'none';
+  // A task's agent lists the cards it uses and those it may ask for without payment:read
+  // (as list_connections' discoverable ones); anyone else needs it (the handler checks).
+  if (p === '/api/cards' && read) return 'none';
   if (p.startsWith('/api/cards') || p.startsWith('/api/payments')) return read ? 'payment:read' : 'payment:write';
   // Installation-wide outbound email is operator configuration (settings:write),
   // like the mailbox provider. The connected secret never leaves the vault.
@@ -10560,7 +10563,7 @@ export class Gateway {
         return this.json(res, 200, (await store.listPaymentTransactions(paymentTransactions[1]!)));
       // A spend's decision (approve | deny), and routing one on a person's card to its owner.
       const paymentResolve = p.match(/^\/api\/organizations\/([^/]+)\/payments\/requests\/([^/]+)\/(approve|deny)$/)
-        ?? p.match(/^\/api\/payments\/requests\/()([^/]+)\/(approve|deny|route)$/);
+        ?? p.match(/^\/api\/payments\/requests\/()([^/]+)\/(approve|deny|route|failed|void)$/);
       if (paymentResolve && method === 'POST') {
         const request = (await store.getPaymentSpendRequest(paymentResolve[2]!));
         const caller = authRecord!;
@@ -10572,7 +10575,14 @@ export class Gateway {
           return this.json(res, routed.status, routed.body);
         }
         const b = await this.body(req);
-        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true, reason: b.reason });
+        if (paymentResolve[3] === 'failed' || paymentResolve[3] === 'void') {
+          const released = await this.releasePayment(token, caller, callerIdentity, request, paymentResolve[3], b.reason);
+          return this.json(res, released.status, released.body);
+        }
+        const { isCardGrantScope } = await import('../autonomy/payments.js');
+        if (b.grant !== undefined && !isCardGrantScope(b.grant)) return this.json(res, 400, { error: 'grant must be once, task or always' });
+        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny',
+          { always: b.always === true, reason: b.reason, ...(b.grant ? { grant: b.grant } : {}) });
         const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
           ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
         return this.json(res, decided.status, body);
@@ -11990,6 +12000,10 @@ export class Gateway {
         // own included, in the order tavya picks them, each saying whose it is
         // (wiki features/personal-items § Cards). Anyone else: the organization's.
         const callerTask = authRecord?.taskId && authRecord.taskId !== '*' ? await store.getTask(authRecord.taskId) : undefined;
+        if (!callerTask) {
+          const readable = await this.authz.check(token, 'payment:read', { organizationId: cardOrg ?? 'org_personal', ...(pid ? { projectId: pid } : {}) });
+          if (!readable.ok) return this.json(res, 403, { error: readable.reason ?? 'missing capability payment:read' });
+        }
         const rails = this.deps.paymentRegistry ?? this.deps.payments;
         const listed = callerTask && rails
           ? (await new BudgetService(store, rails).describeCards({ projectId: callerTask.projectId, taskId: callerTask.id,
@@ -12005,7 +12019,7 @@ export class Gateway {
         const orgQuery = cardOrg ? `?organizationId=${encodeURIComponent(cardOrg)}` : '';
         const cardAction = async (card: import('../autonomy/payments.js').Card, method: string, action: string) =>
           await this.cardInOrganization(card, cardOrg ?? 'org_personal') && may(method, `/api/cards/${encodeURIComponent(card.id)}${action}${orgQuery}`);
-        return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
+        const cards: Array<Record<string, unknown>> = (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
           // deployment no longer loads) still has a cap worth reporting.
@@ -12014,8 +12028,17 @@ export class Gateway {
           // A person's card says only what a task may know of it.
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
           return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
-            mayRaiseLimit: await cardAction(card, 'POST', '/fund'), mayRevoke: await cardAction(card, 'DELETE', '') };
-        })));
+            mayRaiseLimit: await cardAction(card, 'POST', '/fund'), mayRevoke: await cardAction(card, 'DELETE', ''),
+            ...(callerTask ? {} : { mayEdit: await cardAction(card, 'PATCH', '') }) };
+        }));
+        // A task's agent also sees the cards it may ask for (wiki features/payments § Asking for a card):
+        // name, last four, owner and its owner's rules only. request_spend naming one asks whoever decides it.
+        if (callerTask && rails) for (const { card, owner, why } of await new BudgetService(store, rails).describeRequestable({
+          projectId: callerTask.projectId, taskId: callerTask.id, organizationId: cardOrg, capabilities: authRecord!.caps, participant: authRecord!.participant }))
+          cards.push({ id: card.id, label: card.label, ...(card.last4 ? { last4: card.last4 } : {}), currency: card.currency ?? 'usd', owner,
+            ...(card.note ? { note: card.note } : {}), ...(card.merchantLock?.length ? { merchantLock: card.merchantLock } : {}),
+            requestable: true, ask: `Not usable yet: ${why}. request_spend naming it asks whoever decides it.` });
+        return this.json(res, 200, cards);
       }
       if (p === '/api/cards' && method === 'POST') {
         if (!this.deps.paymentRegistry && !this.deps.payments)
@@ -12035,12 +12058,16 @@ export class Gateway {
           const name = String(b.label ?? 'Card').trim();
           if (!name || (await store.listOrganizationCards(cardOrg)).some(c => c.label.trim().toLowerCase() === name.toLowerCase()))
             return this.json(res, 400, { error: 'Card name must be unique in the organization' });
+          const { normalizeCardNote, normalizeMerchantLock } = await import('../domain/card-rules.js');
+          const merchantLock = normalizeMerchantLock(b.merchantLock);
+          const note = normalizeCardNote(b.note);
           const card = await provider.provisionCard({
             scope: b.scope === 'project' ? 'project' : 'organization',
             scopeId: b.scope === 'project' ? b.projectId : cardOrg,
             label: b.label ?? 'Card',
             cap: Number(b.cap ?? 0),
-            merchantLock: Array.isArray(b.merchantLock) ? b.merchantLock : undefined,
+            merchantLock: merchantLock.length ? merchantLock : undefined,
+            ...(note ? { note } : {}),
             organizationId: cardOrg,
             currency: b.currency ? String(b.currency) : 'usd',
             cardholderId: b.cardholderId ? String(b.cardholderId) : undefined,
@@ -12086,6 +12113,27 @@ export class Gateway {
         if (!provider) return this.json(res, 400, { error: 'payment provider not found' });
         await provider.revoke(card.id);
         return this.json(res, 200, (await store.getCard(card.id)));
+      }
+      // An organization's or project's card: its name, its owner's note to agents and approvers, and
+      // "Only these merchants" (wiki features/payments § Card notes). Loosening a note or the merchants is
+      // a person's own act, never an agent's acting for them, as widening a person's sharing is.
+      if (cardMatch && method === 'PATCH') {
+        const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId ?? 'org_personal';
+        const card = (await store.getCard(cardMatch[1]!)) as import('../autonomy/payments.js').Card | undefined;
+        if (!card || card.status === 'canceled' || !(await this.cardInOrganization(card, cardOrg)))
+          return this.json(res, 404, { error: 'card not found in this organization' });
+        const b = await this.body(req);
+        try {
+          const saved = await this.editCardRules(card, b, callerIdentity, (patch) => store.updateCard(card.id, patch),
+            async (label) => (await store.listOrganizationCards(cardOrg)).some((other) => other.id !== card.id && other.status !== 'canceled'
+              && other.label.trim().toLowerCase() === label.toLowerCase()) ? 'Card name must be unique in the organization' : undefined);
+          if ('refused' in saved) return this.json(res, 403, { error: saved.refused });
+          await store.appendAudit({ principalId: actorPrincipal(callerIdentity.actor), action: 'payment.card.updated', scopeKey: `organization:${cardOrg}`,
+            detail: { cardId: card.id, changed: saved.changed } });
+          return this.json(res, 200, await store.getCard(card.id));
+        } catch (error) {
+          return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+        }
       }
 
       // accounts: API-key handles (broker; secrets write-only) + config-home
@@ -14312,7 +14360,9 @@ export class Gateway {
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
       /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
-      reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+      reason?: unknown;
+      /** A card ask (wiki features/payments § Asking for a card): this payment, this task, or always. */
+      grant?: import('../autonomy/payments.js').CardGrantScope } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
@@ -14343,7 +14393,8 @@ export class Gateway {
       // An approval draws on the approver's approval budget (wiki features/approval-budgets):
       // an Authorizer's fork draws on the Authorizer's.
       result = decision === 'deny' ? await budget.deny(request.id, principal)
-        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller) });
+        : await budget.approve(request.id, principal, false, { always: !!owner && opts.always === true, approver: decidingPrincipal(caller),
+          ...(opts.grant ? { grant: opts.grant } : {}) });
     } catch (error) {
       if (error instanceof CapabilityError) return { status: 403, body: { error: error.message } };
       throw error;
@@ -14356,7 +14407,7 @@ export class Gateway {
         status: result.status, requestId: request.id, approvalShort: result.approvalShort } };
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
-    await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
+    await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always || opts.grant === 'always' ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
       const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request: it is reserved for 30 minutes from this approval.`;
@@ -14445,6 +14496,38 @@ export class Gateway {
   }
 
   /**
+   * A payment that didn't go through (wiki features/payments § Failed fills):
+   * `failed` — the asking task's own agent reports it (`report_payment_failed`);
+   * `void` — whoever decides payments on its card voids it (Approval budgets).
+   * Either releases it from the task's budget, the card's limit and its
+   * approver's approval budget, and says who and why.
+   */
+  private async releasePayment(token: string, caller: ScopedToken, identity: CallerIdentity, request: any, how: 'failed' | 'void',
+    reason: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+    const store = this.deps.store;
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
+    const text = typeof reason === 'string' ? reason : '';
+    let result;
+    if (how === 'failed') {
+      if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the task that asked for a payment reports it failed' } };
+      result = await budget.voidPayment(request.id, actorPrincipal(identity.actor), text, { taskId: caller.taskId!, participant: caller.participant });
+    } else {
+      const card = request.cardId ? await store.getCard(request.cardId) : undefined;
+      const decider = await this.authz.principalOf(caller, token);
+      const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: 'approve',
+        organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
+      if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+      result = await budget.voidPayment(request.id, card?.scope === 'user' ? decidingPrincipal(caller) : actorPrincipal(identity.actor), text);
+    }
+    const now = await store.getPaymentSpendRequest(request.id);
+    if (now?.status !== 'voided') return { status: 409, body: { ...result, error: result.reason } };
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
+    return { status: 200, body: { ...result, status: 'voided' } };
+  }
+
+  /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
    * Authorizer decide, to the Authorizer they chose (called for them). Called by the
@@ -14461,9 +14544,17 @@ export class Gateway {
       const key = `spend-routed:${request.id}`;
       if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
       await store.kvSet(key, String(Date.now()));
-      const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      const { BudgetService } = await import('../autonomy/payments.js');
+      const cardAsk = this.deps.paymentRegistry || this.deps.payments
+        ? await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).cardAskOf(request.id) : undefined;
+      const routed = await this.deps.api!.routeSpendByAuthorizer(request, card, { cardAsk: cardAsk?.why });
       // "Approve all I hold" within an approval budget someone set (wiki features/approval-budgets):
-      // approved at once as its person; refused, it is announced and waits for them.
+      // approved at once as its person; refused, it is announced and waits for them. Never a card
+      // ask: letting a task use a card it wasn't given is a decision, not a standing approval.
+      if (routed?.auto && cardAsk) {
+        const audience = await this.deps.api!.announceSpend(request, card, routed.authorizerRoute, [`user:${routed.auto}`], [], { cardAsk: cardAsk.why });
+        return { status: 200, body: { routed: true, audience, authorizerRoute: routed.authorizerRoute } };
+      }
       if (routed?.auto) {
         const approved = await this.autoApproveSpend(request, card, routed.auto);
         if (approved) return { status: 200, body: { routed: true, approvedAutomatically: true, result: approved } };
@@ -14555,7 +14646,10 @@ export class Gateway {
     const key = `spend-routed:${request.id}`;
     if (await this.deps.store.kvGet(key)) return undefined;
     await this.deps.store.kvSet(key, String(Date.now()));
-    return this.deps.api!.routePersonalSpend(request, card);
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const cardAsk = this.deps.paymentRegistry || this.deps.payments
+      ? await new BudgetService(this.deps.store, this.deps.paymentRegistry ?? this.deps.payments!).cardAskOf(request.id) : undefined;
+    return this.deps.api!.routePersonalSpend(request, card, cardAsk ? { cardAsk: cardAsk.why } : {});
   }
 
   /**
@@ -14667,6 +14761,34 @@ export class Gateway {
   }
 
   /**
+   * A card's name, note and merchants as `body` changes them (wiki features/payments §
+   * Card notes): validated, refused when an agent acting for a person would loosen
+   * the note or the merchants (`refused`), else written with `write`.
+   */
+  private async editCardRules(card: { label: string; note?: string; merchantLock?: string[] }, body: Record<string, any>, identity: CallerIdentity,
+    write: (patch: { label?: string; note?: string | null; merchantLock?: string[] | null }) => Promise<unknown>,
+    nameTaken: (label: string) => Promise<string | undefined>, yours = false): Promise<{ changed: string[] } | { refused: string }> {
+    const { normalizeCardNote, normalizeMerchantLock, loosensCardRules } = await import('../domain/card-rules.js');
+    const patch: { label?: string; note?: string | null; merchantLock?: string[] | null } = {};
+    if (body.label !== undefined) {
+      const label = String(body.label).trim();
+      if (!label) throw new ValidationError('a card needs a name');
+      const taken = label.toLowerCase() !== card.label.trim().toLowerCase() ? await nameTaken(label) : undefined;
+      if (taken) throw new ValidationError(taken);
+      patch.label = label;
+    }
+    if (body.note !== undefined) patch.note = normalizeCardNote(body.note);
+    if (body.merchantLock !== undefined) patch.merchantLock = normalizeMerchantLock(body.merchantLock);
+    if (identity.actor.kind !== 'interactive-human') {
+      const loosens = loosensCardRules(card, patch);
+      if (loosens) return { refused: yours ? `Only you can ${loosens}, from your own session or the CLI; an agent acting for you cannot.`
+        : `Only a person can ${loosens}, from their own session or the CLI; an agent acting for them cannot.` };
+    }
+    if (Object.keys(patch).length) await write(patch);
+    return { changed: Object.keys(patch) };
+  }
+
+  /**
    * `/api/user/cards[/:id]`: a person's own payment cards (wiki
    * features/personal-items § Cards). They themself (session or CLI) register
    * cards and widen who reaches them; an agent acting for them may list,
@@ -14679,6 +14801,7 @@ export class Gateway {
     try { userId = requireHumanSubject(identity).userId; }
     catch { return this.json(res, 403, { error: 'a person (or an agent acting for one) is required' }); }
     if (!this.deps.paymentRegistry) return this.json(res, 400, { error: 'no payment provider configured' });
+    const { normalizeCardNote, normalizeMerchantLock } = await import('../domain/card-rules.js');
     const interactive = identity.actor.kind === 'interactive-human';
     const onlyYou = (what: string) => this.json(res, 403, { error: `Only you can ${what}, from your own session or the CLI; an agent acting for you cannot.` });
     const { PersonalCards } = await import('../autonomy/personal-cards.js');
@@ -14693,7 +14816,8 @@ export class Gateway {
       try {
         const card = await cards.register(userId, { label: String(b.label ?? ''), cap: Number(b.cap ?? 0),
           currency: b.currency ? String(b.currency) : undefined, sharing: b.sharing,
-          merchantLock: Array.isArray(b.merchantLock) ? b.merchantLock.map(String) : undefined,
+          merchantLock: b.merchantLock === undefined ? undefined : normalizeMerchantLock(b.merchantLock),
+          note: normalizeCardNote(b.note) ?? undefined,
           details: b.details ? { number: String(b.details.number ?? ''), cvc: String(b.details.cvc ?? ''),
             expMonth: Number(b.details.expMonth), expYear: Number(b.details.expYear), billing: b.details.billing } : undefined as never });
         await audit('payment.personal-card.created', { cardId: card.id, label: card.label });
@@ -14711,8 +14835,11 @@ export class Gateway {
             ?? (b.cap !== undefined && Number(b.cap) > card.cap ? 'raise its limit' : undefined);
           if (widens) return onlyYou(widens);
         }
+        const rules = await this.editCardRules(card, { note: b.note, merchantLock: b.merchantLock }, identity,
+          (patch) => store.updateCard(id, patch), async () => undefined, true);
+        if ('refused' in rules) return this.json(res, 403, { error: rules.refused });
         const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing });
-        await audit('payment.personal-card.updated', { cardId: id, label: saved.label });
+        await audit('payment.personal-card.updated', { cardId: id, label: saved.label, ...(rules.changed.length ? { changed: rules.changed } : {}) });
         return this.json(res, 200, saved);
       } catch (error) { return failed(error); }
     }

@@ -133,11 +133,18 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
     const card = request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
-    const title = card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
+    // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
+    const cardAsk = card && asked && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
+    const title = cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
+      : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : request.status === 'needs_funding' ? `Fund the card for ${amount}` : `Approve ${amount}`;
+    // Whoever decides reads the card owner's note beside the agent's reason; a payment that
+    // didn't go through says so (voided: released, wiki features/payments § Failed fills).
+    const why = [card?.note ? `Card note: “${card.note}”` : '', request.status === 'voided' ? String(request.reason ?? '') : '', request.why ?? '']
+      .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
-      ...(request.why ? { why: request.why } : {}),
-      state: asked ? 'open' : request.status === 'expired' || request.status === 'canceled' ? 'closed' : 'done',
+      ...(why ? { why } : {}),
+      state: asked ? 'open' : ['expired', 'canceled', 'voided'].includes(request.status) ? 'closed' : 'done',
       ...(!asked && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt }, { kind: 'spend', request });
   }

@@ -3951,7 +3951,10 @@ function approvalTrailRow(entry) {
     draw: `${task}${entry.byLabel ? ` · ${esc(entry.byLabel)}` : ''}`,
     refund: `${task} ↩`,
   })[entry.kind] ?? '';
-  return `<div class="ab-row" data-kind="${esc(entry.kind)}"><span class="ab-row-day">${esc(approvalDay(entry.at))}</span><span class="ab-row-amount">${entry.amount ? `${sign}${esc(money(Math.abs(entry.amount), entry.currency))}` : ''}</span><span class="ab-row-what">${what}</span></div>`;
+  // A payment that never went through is voided here by whoever decides its card (wiki features/payments § Failed fills).
+  const voidable = entry.kind === 'draw' && entry.requestId && ['settled', 'consumed', 'authorized', 'authorizing'].includes(entry.status);
+  const voided = entry.kind === 'draw' && entry.status === 'voided' ? '<span class="chip" title="It didn’t go through">Voided</span>' : '';
+  return `<div class="ab-row" data-kind="${esc(entry.kind)}"><span class="ab-row-day">${esc(approvalDay(entry.at))}</span><span class="ab-row-amount">${entry.amount ? `${sign}${esc(money(Math.abs(entry.amount), entry.currency))}` : ''}</span><span class="ab-row-what">${what}${voided}${voidable ? `<button type="button" class="btn sm ghost ab-void" data-ab-void="${esc(entry.requestId)}" title="It didn’t go through: release it from the budget and the card’s limit">Void</button>` : ''}</span></div>`;
 }
 function closeApprovalPopover() { document.querySelector('.ab-pop')?.remove(); }
 async function openApprovalPopover(pill) {
@@ -3989,6 +3992,14 @@ async function openApprovalPopover(pill) {
   pop.querySelector('.ab-unlimited')?.addEventListener('click', async () => {
     try { done(await api(path, { method: 'DELETE' })); } catch (error) { toast(plainError(error.message), true); }
   });
+  pop.querySelectorAll('[data-ab-void]').forEach((button) => button.addEventListener('click', async () => {
+    const reason = await promptText('What happened? (e.g. 3-D Secure failed; not on the bank statement)');
+    if (!reason?.trim()) return;
+    try {
+      await api(`/api/payments/requests/${encodeURIComponent(button.dataset.abVoid)}/void`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) });
+      toast('Voided'); approvalCache.delete(`${org}|${principal}`); refreshApprovalPills(org); closeApprovalPopover();
+    } catch (error) { toast(plainError(error.message), true); }
+  }));
 }
 globalThis.document?.addEventListener('click', (event) => {
   const pill = event.target?.closest?.('[data-ab-open]');
@@ -35869,6 +35880,24 @@ function cardActionsHtml(card) {
     ? `<button class="btn sm" data-fund="${esc(card.id)}" data-currency="${esc(card.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : '')
     + (card.mayRevoke === true ? `<button class="btn sm danger" data-revoke="${esc(card.id)}">Revoke</button>` : '');
 }
+// A card's own rules (wiki features/payments § Card notes): its owner's note to agents and approvers
+// (advice) and "Only these merchants" (enforced), in one compact line under the card. Editable where
+// the reader may edit the card; a change saves at once. Only a person may loosen either.
+const CARD_RULES_TIP = 'Only the limit and the merchants are enforced. The note is advice: agents follow it, and approvers refuse a payment that goes against it.';
+function cardRulesHtml(card, attr, editable) {
+  const lock = (card.merchantLock || []).join(', ');
+  if (!editable) return card.note || lock
+    ? `<div class="card-rules task-sub">${card.note ? `<span class="card-note-text" title="Note to agents and approvers">“${esc(card.note)}”</span>` : ''}${lock ? `<span title="Only these merchants">${esc(lock)} only</span>` : ''}</div>` : '';
+  return `<div class="card-rules"><input class="card-note-input" ${attr} maxlength="500" value="${esc(card.note || '')}" placeholder="Note to agents, e.g. Compute only" aria-label="${esc(`Note on ${card.label}`)}" title="Note to agents and approvers">`
+    + `<input class="card-lock-input" ${attr} value="${esc(lock)}" placeholder="Any merchant" aria-label="${esc(`Only these merchants for ${card.label}`)}" title="Only these merchants, e.g. hetzner.com, aws.amazon.com">${policyTip(CARD_RULES_TIP)}</div>`;
+}
+// Save a card's note or merchants as its inputs change; `patch(id, body)` writes it.
+function wireCardRules(box, attrName, patch) {
+  box.querySelectorAll(`.card-note-input[${attrName}]`).forEach((input) => input.addEventListener('change', () =>
+    patch(input.getAttribute(attrName), { note: input.value }, input)));
+  box.querySelectorAll(`.card-lock-input[${attrName}]`).forEach((input) => input.addEventListener('change', () =>
+    patch(input.getAttribute(attrName), { merchantLock: input.value }, input)));
+}
 function paymentStatusLabel(status) {
   const raw = String(status || '');
   if (PAYMENT_STATUS_LABELS[raw]) return PAYMENT_STATUS_LABELS[raw];
@@ -35886,7 +35915,7 @@ function personalCardRow(card) {
   return `<div class="setting-row personal-row" ${attr}>
     <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
     <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
-      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}</span>
+      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}${cardRulesHtml(card, attr, true)}</span>
     <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
   </div>`;
 }
@@ -35913,6 +35942,7 @@ async function hydratePersonalCards(card) {
     delete people[button.dataset.unshare];
     void save(button.dataset.pc, { sharing: { people } }, button);
   }));
+  wireCardRules(box, 'data-pc', (id, body, control) => save(id, body, control));
   box.querySelectorAll('.personal-limit').forEach((input) => input.addEventListener('change', () => {
     const cap = toMinorUnits(input.value, own(input.dataset.pc)?.currency || 'usd');
     if (!(cap > 0)) { toast('The limit must be more than zero', true); input.value = fromMinorUnits(own(input.dataset.pc)?.cap || 0, own(input.dataset.pc)?.currency || 'usd'); return; }
@@ -36041,7 +36071,7 @@ function paymentsCard(scope) {
       <label class="form-row">Postal code<input class="card-postal" autocomplete="billing postal-code" /></label></div>
       <label class="form-row">Country<input class="card-country" placeholder="US" maxlength="2" autocomplete="billing country" /></label>
       </fieldset>
-      <details class="payment-restrictions"><summary>Merchant restrictions</summary><label class="form-row">Allowed domains<input class="card-merchants" placeholder="example.com, shop.example.com" /></label></details>
+      <details class="payment-restrictions"><summary>Note and merchants ${policyTip(CARD_RULES_TIP)}</summary><label class="form-row">Note to agents<input class="card-note" maxlength="500" placeholder="e.g. Compute only" /></label><label class="form-row">Only these merchants<input class="card-merchants" placeholder="Any; e.g. hetzner.com, aws.amazon.com" /></label></details>
     </div>
     <button class="btn primary" data-addcard="${scope}">Add card</button>
     </details>
@@ -36541,9 +36571,16 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     const list = box.querySelector('.cards-list');
     list.innerHTML = cards.length
       ? cards.map((c) => `<div class="queue-item"><div style="flex:1"><b>${esc(c.label)}</b> ${c.last4 ? `<span class="mono">•••• ${esc(c.last4)}</span>` : ''}${c.status && c.status !== 'active' ? ` <span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}
-          <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left${c.merchantLock?.length ? ` · ${c.merchantLock.map(esc).join(', ')} only` : ''}</div></div>
+          <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left</div>
+          ${c.status === 'canceled' ? '' : cardRulesHtml(c, `data-card-rules="${esc(c.id)}"`, c.mayEdit === true)}</div>
         ${cardActionsHtml(c)}</div>`).join('')
       : '<div class="setting-muted">No cards</div>';
+    wireCardRules(list, 'data-card-rules', async (id, body, control) => {
+      control.disabled = true;
+      try { await api(`/api/cards/${encodeURIComponent(id)}${orgQ ? `?${orgQ}` : ''}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('Saved'); }
+      catch (e) { toast(plainError(e.message), true); }
+      finally { control.disabled = false; renderCards(); }
+    });
     list.querySelectorAll('[data-fund]').forEach((b) => b.addEventListener('click', async () => {
       const currency = b.dataset.currency || 'usd';
       const amt = await promptText(`Raise this card’s limit by how much (${currency.toUpperCase()})? Raise it with your bank first — ${siteName()} only mirrors the figure.`);
@@ -36576,6 +36613,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         label: field('.card-label') || 'Card',
         cap: Math.round(Number(field('.card-cap') || 0) * 100),
         merchantLock: field('.card-merchants').split(',').map((value) => value.trim()).filter(Boolean),
+        note: field('.card-note') || undefined,
         details: {
           number: field('.card-number'),
           cvc: field('.card-cvc'),
@@ -36585,7 +36623,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         },
       });
       // Clear the secret half from the DOM as soon as it has been vaulted.
-      for (const name of ['.card-label', '.card-cap', '.card-merchants', '.card-number', '.card-expiry',
+      for (const name of ['.card-label', '.card-cap', '.card-merchants', '.card-note', '.card-number', '.card-expiry',
         '.card-cvc', '.card-line1', '.card-city', '.card-postal', '.card-country'])
         box.querySelector(name).value = '';
       toast('Card added');

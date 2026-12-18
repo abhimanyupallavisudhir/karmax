@@ -1,6 +1,6 @@
 import { IMPORT_FILES, importFilesRequest } from '../platform/import-files-tool.js';
 import { explainQuery } from '../domain/authorization-explain.js';
-import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
+import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
@@ -450,11 +450,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         amount: { type: 'number', description: 'Amount in the smallest unit of the card\'s currency, e.g. 1250 for 12.50 USD or 1250 for 1,250 JPY.' },
         card_id: { type: 'string', description: 'Optional card id, as an alternative to card_name.' },
-        card_name: { type: 'string', description: 'Name of the card to use (unique within the organization). Follow the user’s instructions about which card to use.' },
+        card_name: { type: 'string', description: 'Name of the card to use (or its last four digits). Follow the user’s instructions and the card’s note.' },
         merchant: { type: 'string', description: 'The checkout’s domain, e.g. shop.example.com (or its https URL); nothing else.' },
         why: { type: 'string', description: 'Why this purchase is needed (shown to the human).' },
       },
       required: ['amount', 'why'],
+    },
+  },
+  {
+    name: 'report_payment_failed',
+    description: REPORT_PAYMENT_FAILED_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      properties: {
+        request_id: { type: 'string', description: 'The request_spend request that did not go through.' },
+        reason: { type: 'string', description: 'What the checkout showed, e.g. “3-D Secure failed: unable to authenticate”.' },
+      },
+      required: ['request_id', 'reason'],
     },
   },
   {
@@ -1849,6 +1861,10 @@ export function platformToolHandlers(
       return wikiToolAnswer(await platformRequest('GET', `/api/${scope}/${id}/wiki/search?q=${encodeURIComponent(String(args?.query ?? ''))}${wikiVersionQuery(args)}`));
     },
     async list_payments() { return JSON.stringify(await platformRequest('GET', '/api/cards')); },
+    async report_payment_failed(args) {
+      return JSON.stringify(await platformRequest('POST', `/api/payments/requests/${encodeURIComponent(String(args?.request_id ?? ''))}/failed`,
+        { reason: args?.reason ? String(args.reason) : '' }));
+    },
     async read_task_file(args) {
       return taskFileToolAnswer('read', await platformRequest('GET', taskFilesRoute(args?.task, `/read${taskFilesQuery(args, ['path', 'attempt', 'offset', 'limit'])}`)));
     },

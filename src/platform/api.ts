@@ -15,6 +15,7 @@ import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { RELAY_TURN_ON_HOW, relayOnlineTitle } from '../domain/browsing-relay.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
+import { cardRulesBlock } from '../domain/card-rules.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relayRequests, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
 import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizationJudge, projectJudge, recordJudge, removeJudge } from './judge.js';
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
@@ -5758,12 +5759,21 @@ export class KarmaxApi {
         // card also Always, and Deny — each through the spend's own route, which keeps every rule (budgets, the card's owner).
         const route = `/api/payments/requests/${encodeURIComponent(raw.request.id)}`;
         const funding = raw.request.status === 'needs_funding';
-        const actions = decide.allow ? [
+        // A card the task may not use yet (wiki features/payments § Asking for a card): how far to let it.
+        const cardAsk = !funding && raw.request.cardId && await this.deps.store.kvGet(`spend-card-ask:${raw.request.id}`);
+        const approve = (label: string, body: Record<string, unknown>, tip: string, primary = false) =>
+          ({ label, ...(primary ? { primary: true } : {}), route: { method: 'POST' as const, path: `${route}/approve`, body }, tip });
+        const actions = !decide.allow ? undefined : cardAsk ? [
+          approve('Pay once', { grant: 'once' }, 'This payment only', true),
+          approve('This task', { grant: 'task' }, 'This task may pay with this card from now on, within its budget'),
+          approve('Always', { grant: 'always' }, card?.scope === 'user' ? 'This task’s person may pay with this card from now on, without asking'
+            : 'This project’s tasks may pay with this card from now on, within their budgets'),
+          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }] : [
           { label: funding ? 'Retry' : 'Approve', primary: true, route: { method: 'POST' as const, path: `${route}/approve`, body: {} },
             ...(funding ? { tip: 'Once the card is funded' } : {}) },
           ...(!funding && card?.scope === 'user' ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/approve`, body: { always: true } },
             tip: 'This task’s person may pay with this card from now on, without asking' }] : []),
-          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }] : undefined;
+          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }];
         return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
           ...(actions ? { actions } : {}) };
       }
@@ -8792,7 +8802,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
   }
 
   async routePersonalSpend(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string;
-    merchant?: string | null; why?: string | null }, card: { id: string; scopeId?: string; label: string; cap: number; sharing?: unknown }):
+    merchant?: string | null; why?: string | null }, card: { id: string; scopeId?: string; label: string; cap: number; sharing?: unknown; note?: string; merchantLock?: string[] },
+    opts: { cardAsk?: string } = {}):
     Promise<{ audience: string[]; avatarId?: string }> {
     const store = this.deps.store;
     const owner = card.scopeId!;
@@ -8801,7 +8812,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     const ask = await personalSpendAsk(store, request, card);
     const audience = [`user:${owner}`];
     const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
-      payload: { requestId: request.id, cardId: card.id, ownerUserId: owner, audience, amount: request.amount, currency: request.currency, ask } };
+      payload: { requestId: request.id, cardId: card.id, ownerUserId: owner, audience, amount: request.amount, currency: request.currency, ask,
+        ...(card.note ? { cardNote: card.note } : {}), ...(opts.cardAsk ? { cardAsk: opts.cardAsk } : {}) } };
     const seq = await store.appendEvent(event);
     this.deps.bus?.emit({ ...event, seq });
     if (normalizeSharing(card.sharing).decides !== 'avatar') return { audience };
@@ -8815,9 +8827,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
       untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
     await this.callAvatar(avatar, 'decide', avatarTitle(ask),
       `${await personalSpendAsk(store, request, card, { merchant: false })}
-You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} asks to pay with it.
-${quoted ? `${quoted}\n` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment. Decide exactly once with platform_request: POST ${route}/approve with body {} (this payment only) or {"always": true} (this person's tasks may pay with it within their budgets from now on), or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
+You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} asks to pay with it${opts.cardAsk ? `, though it isn’t one of its cards yet (${opts.cardAsk})` : ''}.
+${(() => { const rules = cardRulesBlock(card, ownerName); return rules ? `${rules}\n` : ''; })()}${quoted ? `${quoted}\n` : ''}
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment${card.note ? ' and whether it keeps to their note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${opts.cardAsk ? '{"grant": "once"} (this payment only), {"grant": "task"} (this task may use the card), or {"grant": "always"} (this person\'s tasks may pay with it within their budgets from now on)' : '{} (this payment only) or {"always": true} (this person\'s tasks may pay with it within their budgets from now on)'}, or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner, subject: { kind: 'spend', id: request.id } });
     return { audience, avatarId: avatar.id };
@@ -8836,7 +8848,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    */
   async routeSpendByAuthorizer(request: { id: string; taskId: string; projectId: string; organizationId: string; amount: number; currency: string;
     merchant?: string | null; why?: string | null; participant?: string | null },
-    card: { id: string; scope: string; scopeId?: string; label: string }): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute; auto?: string } | undefined> {
+    card: { id: string; scope: string; scopeId?: string; label: string; note?: string; merchantLock?: string[] },
+    opts: { cardAsk?: string } = {}): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute; auto?: string } | undefined> {
     const store = this.deps.store;
     const authorization = this.deps.authorization;
     const task = await store.getTask(request.taskId);
@@ -8871,35 +8884,41 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
     if (auto) return { audience: [], authorizerRoute: route, auto };
     if (!asked.length) return undefined;
-    return { audience: await this.announceSpend(request, card, route, users.map((id) => `user:${id}`), avatars), authorizerRoute: route };
+    return { audience: await this.announceSpend(request, card, route, users.map((id) => `user:${id}`), avatars,
+      opts.cardAsk ? { cardAsk: opts.cardAsk } : {}), authorizerRoute: route };
   }
 
-  /** Ask for a spend: the people's inbox, and each Authorizer called to decide it. */
+  /** Ask for a spend: the people's inbox, and each Authorizer called to decide it. `extra.cardAsk`: it asks for a card the task may not use yet (why not). */
   async announceSpend(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; why?: string | null },
-    card: { id: string; label: string }, route: AuthorizerRoute | undefined, audience: string[], avatars: Avatar[] = [], extra: Record<string, unknown> = {}): Promise<string[]> {
+    card: { id: string; label: string; scope?: string; note?: string; merchantLock?: string[] }, route: AuthorizerRoute | undefined, audience: string[], avatars: Avatar[] = [], extra: Record<string, unknown> = {}): Promise<string[]> {
     const store = this.deps.store;
     const task = await store.getTask(request.taskId);
     if (!task) return [];
     const amount = `${(request.amount / 100).toFixed(2)} ${request.currency.toUpperCase()}`;
-    const ask = `${taskRef(task)} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”?`;
+    const cardAsk = typeof extra.cardAsk === 'string' ? extra.cardAsk : undefined;
+    const ask = cardAsk ? `Let ${taskRef(task)} use “${card.label}” to pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''}?`
+      : `${taskRef(task)} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”?`;
     if (audience.length) {
       const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
         payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask: extra.ask ?? ask,
-          ...(route ? { authorizerRoute: route } : {}), ...extra } };
+          ...(card.note ? { cardNote: card.note } : {}), ...(route ? { authorizerRoute: route } : {}), ...extra } };
       const seq = await store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
     }
     const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const owner = card.scope === 'project' ? 'its project' : 'the organization';
     for (const avatar of avatars) {
       const state = await this.budgets().poolState(organizationId, `task:${avatar.id}`);
       const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
       const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('merchant named by the requesting agent', request.merchant ?? undefined),
         untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
+      const rules = cardRulesBlock(card, owner);
       await this.callAvatar(avatar, 'decide', avatarTitle(ask),
         `${ask}
-You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your approval budget${state.left === null ? '' : `, which has ${money(state.left, state.currency)} left`}.
-${quoted ? `${quoted}\n` : ''}
-Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing. Decide exactly once with platform_request: POST ${route}/approve with body {}, or POST ${route}/deny with body {}. If only a person should decide, do nothing and say so. Then briefly report the decision.`,
+${cardAsk ? `“${card.label}” isn’t one of this task’s cards yet (${cardAsk}). Approving also lets the task use it: for this payment only (body {"grant": "once"}), for this task ({"grant": "task"}), or for this project’s tasks from now on ({"grant": "always"}). Prefer the narrowest that does the job.
+` : ''}You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your approval budget${state.left === null ? '' : `, which has ${money(state.left, state.currency)} left`}.
+${rules ? `${rules}\n` : ''}${quoted ? `${quoted}\n` : ''}
+Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing${card.note ? ' and keeps to the card owner’s note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${cardAsk ? '{"grant": …}' : '{}'}, or POST ${route}/deny with body {}. If only a person should decide, do nothing and say so. Then briefly report the decision.`,
         { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
         { subject: { kind: 'spend', id: request.id } });
     }

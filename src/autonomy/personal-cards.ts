@@ -23,6 +23,8 @@ export interface PersonalCardInput {
   details: CardDetails;
   sharing?: unknown;
   merchantLock?: string[];
+  /** Its owner's note to agents and approvers (advice; only the cap and the merchants are enforced). */
+  note?: string;
 }
 
 /** A person's card as they see it: what has been spent of its cap, and who it is always for. */
@@ -65,7 +67,7 @@ export class PersonalCards {
     if (!label) throw new ValidationError('a card needs a name');
     const card = await this.rail().provisionCard({ scope: 'user', scopeId: userId, label, cap: Number(input.cap),
       currency: input.currency, details: input.details, sharing: normalizeSharing(input.sharing),
-      ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}) });
+      ...(input.merchantLock?.length ? { merchantLock: input.merchantLock } : {}), ...(input.note ? { note: input.note } : {}) });
     return this.view(card);
   }
 

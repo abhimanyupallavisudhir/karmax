@@ -60,6 +60,38 @@ describe('a person’s own cards', () => {
   });
 });
 
+describe('a card’s note and “Only these merchants” (wiki features/payments § Card notes)', () => {
+  it('the person loosens them from their own session; an agent acting for them only adds to them or narrows them', async () => {
+    const created = await f.call('POST', '/api/user/cards', { cookie: f.cookie }, { label: 'Notes', cap: 5_000, details: TEST_CARD,
+      note: 'Compute only.', merchantLock: 'hetzner.com, aws.amazon.com' });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    expect(created.body).toMatchObject({ note: 'Compute only.', merchantLock: ['hetzner.com', 'aws.amazon.com'] });
+    const id = created.body.id as string;
+    const bearer = await delegatedAgent(f.user.id);
+    expect((await f.call('PATCH', `/api/user/cards/${id}`, { bearer }, { note: 'Compute only. Under $50.', merchantLock: ['hetzner.com'] })).body)
+      .toMatchObject({ note: 'Compute only. Under $50.', merchantLock: ['hetzner.com'] });
+    for (const loosen of [{ note: 'Anything.' }, { note: '' }, { merchantLock: [] }, { merchantLock: ['hetzner.com', 'shoes.example.com'] }]) {
+      const refused = await f.call('PATCH', `/api/user/cards/${id}`, { bearer }, loosen);
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toMatch(/Only you can/);
+    }
+    const loosened = await f.call('PATCH', `/api/user/cards/${id}`, { cookie: f.cookie }, { note: '', merchantLock: [] });
+    expect(loosened.status, JSON.stringify(loosened.body)).toBe(200);
+    expect(loosened.body.note ?? null).toBeNull();
+    expect(loosened.body.merchantLock ?? []).toEqual([]);
+    await f.call('DELETE', `/api/user/cards/${id}`);
+
+    // An organization's card: its payments page, the same rule.
+    const orgCard = await f.call('POST', `/api/cards?organizationId=${f.organization.id}`, { cookie: f.cookie },
+      { label: 'Company', cap: 10_000, provider: 'mock', note: 'Compute only.', merchantLock: ['hetzner.com'] });
+    expect(orgCard.status, JSON.stringify(orgCard.body)).toBe(200);
+    expect(orgCard.body).toMatchObject({ note: 'Compute only.', merchantLock: ['hetzner.com'] });
+    const edited = await f.call('PATCH', `/api/cards/${orgCard.body.id}?organizationId=${f.organization.id}`, { cookie: f.cookie }, { note: 'Anything.', merchantLock: [] });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    expect(edited.body).toMatchObject({ note: 'Anything.' });
+  });
+});
+
 describe('tavya personal cards (the CLI signed in as the person)', () => {
   it('adds, lists, shares, limits and removes their own cards, and decides a payment asked of one', async () => {
     const { access_token: token } = await f.deviceLogin();

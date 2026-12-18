@@ -4788,8 +4788,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const paymentCards = ((await paymentService?.cards(paymentCtx)) ?? []).map((card) => ({ ...card, owner: paymentOwners.get(card.id) }));
       // This agent's own cards and budget: the task's, narrowed by its authority.
       const paymentPolicy = (await paymentService?.participantPolicy(args.task.projectId, args.taskId, paymentParticipant));
+      // And those it may ask for (wiki features/payments § Asking for a card).
+      const paymentAsks = ((await paymentService?.describeRequestable(paymentCtx)) ?? []).map(({ card, owner }) => ({ ...card, owner }));
       const paymentContext = paymentPromptContext(paymentCards, paymentPolicy,
-        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget');
+        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget', paymentAsks);
       // The machine as recorded now (the workflow's copy of the handle predates a
       // size learned later), and the one the task's Computer asks for.
       let promptWorld = args.worldHandle;
@@ -5607,9 +5609,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   }, fill.requestId);
                   const card = request.cardId ? (await store.getCard(request.cardId)) : undefined;
                   if (!card) throw new Error('secure fill requires a reserved card');
-                  if (!(await new BudgetService(store, deps.paymentRegistry ?? deps.payments!).cards({
+                  // Its card may be one granted to this payment alone (a card ask answered "once").
+                  if (!(await new BudgetService(store, deps.paymentRegistry ?? deps.payments!).reachesFor({
                     projectId: args.task.projectId, taskId: args.taskId, capabilities: effective, participant,
-                  })).some(c => c.id === card.id)) throw new Error('card is no longer selected for this task');
+                  }, card.id, request.id))) throw new Error('card is no longer selected for this task');
                   // Any rail that can resolve a card's secret half is fillable; the
                   // mock rail deliberately cannot, because it moves no real money.
                   const provider = deps.paymentRegistry?.forCard(card as any);
