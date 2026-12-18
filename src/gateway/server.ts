@@ -9,6 +9,9 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
+import { parseAlertReceipts } from '../domain/alert-receipts.js';
+import { inboxItemPath } from '../collaboration/delivery.js';
+import { FRESH_SIGN_IN_MS, withAccount } from '../domain/account-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { machineWaits, type MachineWait } from '../world/machine-wait.js';
 import { REPOSITORY_ROUTE } from '../world/resource-repository.js';
@@ -82,7 +85,7 @@ import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, s
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
-import { Store } from '../store/db.js';
+import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { ProjectTransfers, ProjectTransferError } from '../platform/project-transfer.js';
 import { AttachmentStore, AttachmentError, MAX_FILE_BYTES, MAX_IMAGE_BYTES } from '../store/attachments.js';
@@ -455,6 +458,10 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
     || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
+  // A person's own alert state (#1596): the tip about a missed ask, what their alerts did, their test ask,
+  // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
+  if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
+    || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
   if (p === '/api/invitations/accept') return 'none';
   if (p.startsWith('/api/inbox')) return read ? 'inbox:read' : 'inbox:write';
   if (p === '/api/organization-directory' && read) return 'none';
@@ -2889,6 +2896,8 @@ export class Gateway {
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
+          // Accounts linked for alerts (Profile → Notifications), so the console reads their urgent asks.
+          linkedAccounts: (await this.deps.store.linkedAccounts(current.user.id)).length,
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
           sso: ssoSession(this.deps.identity),
           google: this.deps.identity.googleEnabled,
@@ -3560,6 +3569,9 @@ export class Gateway {
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
         if (notice) this.changes.publish(notice);
+        // A read or answer of one's ask is news to one's linked accounts' pages too (#1596: their alert goes).
+        if (notice?.personal && notice.area === 'inbox')
+          for (const linked of await store.linkedAccounts(notice.personal)) this.changes.publish({ area: 'inbox', personal: linked });
         if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
           const scope = await writtenScope(requestedScope, authRecord, store);
           if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);
@@ -5765,11 +5777,25 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, (await store.markInbox(subject.userId, inboxItem[1]!, b.unread !== false)) ?? null);
       }
+      // What an alert did on this person's page or device (#1596, src/domain/alert-receipts.ts).
+      if (p === '/api/inbox/receipts' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const receipts = parseAlertReceipts(await this.body(req).catch(() => ({})));
+        return this.json(res, 200, { recorded: await store.recordAlertReceipts(subject.userId, receipts) });
+      }
+      // The person's linked accounts' open high and critical asks (#1596): what to do, whose, and the task's link only.
+      if (p === '/api/inbox/linked' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, { asks: await this.linkedAskViews(subject.userId) });
+      }
       // The first urgent ask that could not interrupt this person, while still
       // nothing can: the console's one-time tip (wiki features/push-and-voice § Who an ask can alert).
       // Without organizationId: whichever of the person's organizations has one.
       if (p === '/api/inbox/unalerted') {
         const subject = requireHumanSubject(callerIdentity);
+        // Self-service (no inbox grant), so the organization named is checked here: one of the person's own.
+        if (requestedScope.organizationId && !(await store.hasOrganizationMembershipAsync(requestedScope.organizationId, subject.userId)))
+          return this.json(res, 404, { error: 'organization not found' });
         if (method === 'GET') return this.json(res, 200, { missed: await this.missedAlertView(subject.userId, requestedScope.organizationId) });
         if (!requestedScope.organizationId) return this.json(res, 400, { error: 'organizationId is required' });
         if (method === 'DELETE') {
@@ -5827,7 +5853,81 @@ export class Gateway {
         return this.json(res, 200, await store.listPushSends(subject.userId, { limit: Number(url.searchParams.get('limit') ?? 50) || 50,
           ...(device ? { deviceId: device } : {}) }));
       }
-      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now.
+      // Profile → Notifications → Test (#1596): a real ask of the person to themself, through the
+      // inbox, the outbox, the live notice and push like any other; it ends by itself (TEST_ASK_MS).
+      if (p === '/api/user/alert-test' && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+        const urgency = b.urgency === undefined ? 'critical' : String(b.urgency);
+        if (!['low', 'normal', 'high', 'critical'].includes(urgency)) return this.json(res, 400, { error: 'urgency must be low, normal, high or critical' });
+        const organizationId = requestedScope.organizationId ?? (await store.listOrganizations(subject.userId))[0]?.id;
+        if (!organizationId) return this.json(res, 409, { error: 'Join or create an organization first.' });
+        // Self-service, so the organization named is checked here: a test ask goes only to one of the person's own.
+        if (!(await store.hasOrganizationMembershipAsync(organizationId, subject.userId))) return this.json(res, 404, { error: 'organization not found' });
+        const ask = await store.createTestAsk(subject.userId, organizationId, urgency as import('../domain/types.js').Urgency);
+        // Every page of theirs reads its inbox again, this one too (no `client`): the arrival is the real one.
+        this.changes.publish({ area: 'inbox', personal: subject.userId, organizationId });
+        return this.json(res, 200, { ask, endsAt: ask.createdAt + TEST_ASK_MS });
+      }
+      // What a test (or any ask of theirs) did: each surface's receipts and what each push service answered.
+      if (p === '/api/user/alert-receipts' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        const ask = url.searchParams.get('ask') ?? '';
+        if (!/^[A-Za-z0-9_:-]{1,80}$/.test(ask)) return this.json(res, 400, { error: 'Pass ?ask=<inbox id>' });
+        return this.json(res, 200, { receipts: await store.alertReceiptsFor(subject.userId, ask), sends: await store.pushSendsFor(subject.userId, ask) });
+      }
+      // Accounts linked for alerts (#1596): linking needs a fresh sign-in to both accounts; either unlinks.
+      const accountLink = p.match(/^\/api\/user\/account-links(?:\/([^/]+)(?:\/(accept))?)?$/);
+      if (accountLink) {
+        const subject = requireHumanSubject(callerIdentity);
+        const [, rawOther, accept] = accountLink;
+        let other = rawOther;
+        try { other = rawOther === undefined ? undefined : decodeURIComponent(rawOther); } catch { return this.json(res, 400, { error: 'bad address' }); }
+        const fresh = await this.freshSignIn(req);
+        if (!other && method === 'GET') {
+          const requests = await store.accountLinkRequests(subject.userId);
+          const person = async (userId: string) => {
+            const user = await this.deps.identity?.userById(userId);
+            return { userId, name: user?.name ?? 'Unknown account', ...(user?.email ? { email: user.email } : {}) };
+          };
+          return this.json(res, 200, { fresh, freshForMs: fresh ? FRESH_SIGN_IN_MS : 0,
+            links: await Promise.all((await store.linkedAccounts(subject.userId)).map(person)),
+            incoming: await Promise.all(requests.incoming.map(async (request) => ({ ...(await person(request.userId)), at: request.at }))),
+            outgoing: requests.outgoing });
+        }
+        if (method === 'POST' && (!other || accept) && !fresh)
+          return this.json(res, 403, { error: 'Sign in again to link accounts.', code: 'fresh_sign_in' });
+        if (!other && method === 'POST') {
+          const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
+          const email = typeof b.email === 'string' ? b.email.trim() : '';
+          if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254) return this.json(res, 400, { error: 'Enter the other account\'s email.' });
+          const to = await this.deps.identity?.userByEmail(email);
+          if (to?.id === subject.userId) return this.json(res, 400, { error: 'That is this account.' });
+          await store.requestAccountLink(subject.userId, email, to?.id);
+          if (to) this.changes.publish({ area: 'user', personal: to.id });
+          // The same answer whether or not the account exists: nothing to learn here.
+          return this.json(res, 200, { requested: email.toLowerCase() });
+        }
+        if (other && accept && method === 'POST') {
+          if (!(await store.acceptAccountLink(subject.userId, other))) return this.json(res, 404, { error: 'That request has ended. Ask again from the other account.' });
+          this.changes.publish({ area: 'user', personal: other });
+          return this.json(res, 200, { linked: other });
+        }
+        if (other && !accept && method === 'DELETE') {
+          // Unlink, decline, or (an email) withdraw a request: never needs a fresh sign-in, it only takes away.
+          if (other.includes('@')) {
+            const email = other;
+            await store.cancelAccountLinkRequest(subject.userId, email, (await this.deps.identity?.userByEmail(email))?.id);
+          } else {
+            await store.unlinkAccount(subject.userId, other);
+            this.changes.publish({ area: 'user', personal: other });
+            this.changes.publish({ area: 'inbox', personal: other });
+          }
+          return this.json(res, 200, { ok: true });
+        }
+        return this.json(res, 405, { error: 'method not allowed' });
+      }
+      // A test alert (Profile → Notifications, a level's Test): one at that level to each of the person's devices, now, straight to the push services (the inbox, outbox and page are left out: /api/user/alert-test goes through them).
       if (p === '/api/user/push-test' && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
         if (!this.deps.pushTest) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
@@ -16699,6 +16799,37 @@ export class Gateway {
    * it the browser's cookie died 14 days after sign-in however active the
    * person was, while the database row lived on (task #1551).
    */
+  /** Whether this request's browser session was signed in within FRESH_SIGN_IN_MS (#1596: linking accounts). */
+  private async freshSignIn(req: http.IncomingMessage): Promise<boolean> {
+    const current = await this.identitySession(req).catch(() => undefined);
+    const created = new Date((current?.session as { createdAt?: string | Date } | undefined)?.createdAt ?? NaN).getTime();
+    return Number.isFinite(created) && Date.now() - created < FRESH_SIGN_IN_MS;
+  }
+
+  /** Pages of these people read their inbox again (a linked account's ask came or went: #1596). */
+  inboxChanged(userIds: readonly string[]): void {
+    for (const userId of new Set(userIds)) this.changes.publish({ area: 'inbox', personal: userId });
+  }
+
+  /** A person's linked accounts' open high and critical asks, as their alerts show them (#1596). */
+  private async linkedAskViews(userId: string) {
+    const { store } = this.deps;
+    const items = await store.linkedAsks(userId);
+    if (!items.length) return [];
+    const headers = await store.taskHeaders(items.map((item) => item.taskId));
+    const alerts = await store.inboxAlerts(items, await this.siteName);
+    const names = new Map<string, string>();
+    return Promise.all(items.map(async (item) => {
+      if (!names.has(item.userId)) names.set(item.userId, (await this.deps.identity?.userById(item.userId))?.name ?? 'your other account');
+      const header = headers.get(item.taskId);
+      const organization = await store.getOrganization(item.organizationId);
+      const project = header ? await store.getProject(header.projectId) : undefined;
+      return { id: item.id, accountId: item.userId, account: names.get(item.userId)!, urgency: item.urgency, createdAt: item.createdAt,
+        taskId: item.taskId, title: alerts.get(item.id)?.title ?? 'Needs you', tag: pushTag(item.taskId),
+        url: withAccount(inboxItemPath(item, header, organization, project), item.userId) };
+    }));
+  }
+
   private async identitySession(req: http.IncomingMessage) {
     if (!this.deps.identity) return undefined;
     const current = await this.deps.identity.session(requestHeaders(req.headers));

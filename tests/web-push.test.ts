@@ -96,7 +96,7 @@ describe('what a push notification says', () => {
       task: { id: 'task_1', num: 42, title: 'Ship the login page', projectId: 'proj_a' } }, { organization, project, siteName: 'tavya' });
     // One tag per task (#1546): its next notification replaces this one.
     expect(message).toEqual({ title: 'Approve a request for #42', body: 'Ship the login page', url: '/acme/web-app/tasks/42/status',
-      tag: 'tavya:task_1', urgency: 'high' });
+      tag: 'tavya:task_1', urgency: 'high', ask: 'inbox_1' });
   });
 
   it('opens the attempt that asks, by the task\'s number', async () => {

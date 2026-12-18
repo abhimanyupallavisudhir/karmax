@@ -8,6 +8,7 @@ import type { Store } from '../store/db.js';
 import { DeliveryHeld, inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
 import { alertText, pushTag } from '../domain/alert-text.js';
 import { RING_DAY_MS, ringDecision } from '../domain/ring-policy.js';
+import { withAccount } from '../domain/account-links.js';
 import { newId } from '../util/id.js';
 import { generateVapidKeys, sendPush, vapidKeyPair, type PushUrgency, type VapidKeyPair } from './web-push.js';
 
@@ -39,7 +40,9 @@ export function vaultVapidKeys(broker: CredentialBroker): () => Promise<VapidKey
  * is recorded against it. A close (`close: tag`) takes a notification away
  * whose ask is answered.
  */
-export interface PushMessage { title: string; body: string; url: string; tag: string; urgency: InboxItem['urgency']; renotify?: boolean; id?: string }
+export interface PushMessage { title: string; body: string; url: string; tag: string; urgency: InboxItem['urgency']; renotify?: boolean; id?: string;
+  /** The ask (its inbox row's id): the service worker's receipts name it (src/domain/alert-receipts.ts). */
+  ask?: string }
 export interface PushClose { close: string; id?: string }
 
 /** Where a ring opens: the task's Status tab, on the ask (`?item=` a request id) when it is one. */
@@ -67,9 +70,20 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
     // One per task: the console's own popup for it has the same tag, so one replaces the other.
     tag: pushTag(inbox.taskId),
     urgency: inbox.urgency,
+    ask: inbox.id,
     ...(context.renotify ? { renotify: true } : {}),
   };
 }
+
+/**
+ * What a linked account's device shows for this ask (#1596): only what to do and
+ * whose ask it is, and the task's link marked with that account (`?as=`), which a
+ * page signed in to another account answers with "open it in that account's window".
+ */
+export function linkedPushMessage(message: PushMessage, owner: { id: string; name?: string }): PushMessage {
+  return { ...message, body: `For ${owner.name || 'your other account'}`, url: withAccount(message.url, owner.id) };
+}
+
 
 const PUSH_URGENCY: Record<InboxItem['urgency'], PushUrgency> = { low: 'low', normal: 'normal', high: 'high', critical: 'high' };
 /** An ask a day old is still in the inbox; a device that was off that long need not ring for it. */
@@ -122,27 +136,45 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     const { store } = this.options;
     const { inbox } = envelope;
     const devices = await this.devices(inbox.userId);
-    if (!devices.length) return;
-    // Rings now, later or never (src/domain/ring-policy.ts).
+    // The person's linked accounts (#1596): their devices ring for a high or critical ask too, unless that
+    // account has an unread ask of its own about the task (it rings for that one: one alert per ask).
+    const linked: Array<{ userId: string; devices: PushSubscriptionRecord[] }> = [];
+    if (inbox.kind !== 'test' && (inbox.urgency === 'high' || inbox.urgency === 'critical'))
+      for (const userId of await store.linkedAccounts(inbox.userId))
+        if (!(await store.linkedAsks(userId)).every((item) => item.id !== inbox.id)) {
+          const theirs = await this.devices(userId);
+          if (theirs.length) linked.push({ userId, devices: theirs });
+        }
+    if (!devices.length && !linked.length) return;
+    // Rings now, later or never (src/domain/ring-policy.ts). A test (Profile → Notifications) rings at once.
     const now = this.options.now?.() ?? Date.now();
     const tag = pushTag(inbox.taskId);
-    const preferences = await store.getDeliveryPreferences(inbox.userId, inbox.organizationId);
-    const timeZone = await store.userTimeZone(inbox.userId);
     const last = await store.lastPushRing(inbox.userId, tag, now - RING_DAY_MS);
-    const activeUntil = this.options.presence?.(inbox.userId);
-    const decision = ringDecision({ urgency: inbox.urgency, queuedAt: envelope.queuedAt ?? now, now, unread: inbox.unread,
-      ...(activeUntil ? { activeUntil } : {}), quiet: { on: preferences.quietHours !== false, ...(timeZone ? { timeZone } : {}) },
-      ringsToday: inbox.urgency === 'critical' ? 0 : await store.pushRingsSince(inbox.userId, now - RING_DAY_MS),
-      ...(last ? { last: { urgency: last.urgency } } : {}) });
-    if ('hold' in decision) throw new DeliveryHeld(decision.hold, decision.why);
-    if ('drop' in decision) {
-      this.options.log?.(`not rung for ${inbox.id}: ${decision.drop === 'read' ? 'already read' : 'over the day\'s rings'}`);
-      return;
+    let renotify = true;
+    if (inbox.kind !== 'test') {
+      const preferences = await store.getDeliveryPreferences(inbox.userId, inbox.organizationId);
+      const timeZone = await store.userTimeZone(inbox.userId);
+      // At a tavya page in any of the accounts: the page shows it (one person).
+      const activeUntil = Math.max(0, ...[inbox.userId, ...linked.map((account) => account.userId)].map((userId) => this.options.presence?.(userId) ?? 0));
+      const decision = ringDecision({ urgency: inbox.urgency, queuedAt: envelope.queuedAt ?? now, now, unread: inbox.unread,
+        ...(activeUntil ? { activeUntil } : {}), quiet: { on: preferences.quietHours !== false, ...(timeZone ? { timeZone } : {}) },
+        ringsToday: inbox.urgency === 'critical' ? 0 : await store.pushRingsSince(inbox.userId, now - RING_DAY_MS),
+        ...(last ? { last: { urgency: last.urgency } } : {}) });
+      if ('hold' in decision) throw new DeliveryHeld(decision.hold, decision.why);
+      if ('drop' in decision) {
+        this.options.log?.(`not rung for ${inbox.id}: ${decision.drop === 'read' ? 'already read' : 'over the day\'s rings'}`);
+        return;
+      }
+      renotify = decision.renotify && !!last;
     }
     const organization = await store.getOrganization(inbox.organizationId);
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
-    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify: decision.renotify && !!last });
-    const sends = await this.send(inbox.userId, devices, message, { inboxId: inbox.id, taskId: inbox.taskId, tag, urgency: inbox.urgency, kind: 'ring' });
+    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify });
+    // A test ask (Profile's Test) is logged as a test: its devices say "Test alert", and it counts against no cap.
+    const about = { inboxId: inbox.id, taskId: inbox.taskId, tag, urgency: inbox.urgency, kind: 'ring' as const, ...(inbox.kind === 'test' ? { test: true } : {}) };
+    const sends = devices.length ? await this.send(inbox.userId, devices, message, about) : [];
+    const owner = { id: inbox.userId, ...(envelope.user?.name ? { name: envelope.user.name } : {}) };
+    for (const account of linked) sends.push(...await this.send(account.userId, account.devices, linkedPushMessage(message, owner), about));
     const retryable = sends.filter((send) => send.outcome === 'retry').map((send) => `${send.deviceId}: ${send.detail ?? send.status}`);
     if (!sends.some((send) => send.outcome === 'accepted') && retryable.length) throw new Error(`push delivery failed: ${retryable.join('; ')}`);
   }

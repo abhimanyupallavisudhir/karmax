@@ -239,8 +239,14 @@ export class AccountErasureService {
       const db = this.store.db, principal = `user:${userId}`;
       for (const org of await this.store.listOrganizations(userId)) await this.store.removeOrganizationMembership(org.id, userId);
       await db.prepare('DELETE FROM delivery_outbox WHERE inboxId IN (SELECT id FROM inbox WHERE userId=?)').run(userId);
-      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'push_sends', 'alert_rings', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
+      for (const table of ['inbox', 'delivery_preferences', 'user_preferences', 'push_subscriptions', 'push_sends', 'alert_rings', 'alert_receipts', 'task_status_seen', 'team_memberships', 'github_install_states', 'payment_oauth_states'])
         await db.prepare(`DELETE FROM ${table} WHERE userId=?`).run(userId);
+      // Accounts linked for alerts (#1596): both directions, and requests either way.
+      await db.prepare('DELETE FROM account_links WHERE userId=? OR linkedUserId=?').run(userId, userId);
+      for (const prefix of [`account-link-request:${userId}:`, `account-link-sent:${userId}:`])
+        for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
+      for (const row of await this.store.kvEntries('account-link-request:'))
+        if (row.key.endsWith(`:${userId}`)) await this.store.kvDelete(row.key);
       for (const table of ['project_memberships', 'task_subscribers']) await db.prepare(`DELETE FROM ${table} WHERE principalKey=?`).run(principal);
       await db.prepare('DELETE FROM principal_grants WHERE principalId=?').run(principal);
       // Which devices they had (labels like "Chrome on Android") and why each went: theirs alone, kept for nothing else.
