@@ -33,6 +33,8 @@ interface State {
   secretFiles: Record<string, string>;
   /** Git reaches GitHub through `tavya git-credential` (clone --git-via-tavya). */
   gitViaTavya?: boolean;
+  /** The account (user id) it was cloned as: its commands act as that account (wiki planned/cli-multi-account). */
+  account?: string;
   /** Where a repository is checked out, relative to the root, when not at its
    * world folder (`import` adopts folders as they are; `.` = the root itself). */
   checkouts?: Record<string, string>;
@@ -83,6 +85,9 @@ export class Workspace {
     if (moved.length) this.state.checkouts = Object.fromEntries(moved); else delete this.state.checkouts;
     this.save();
   }
+
+  get account(): string | undefined { return this.state.account; }
+  set account(value: string | undefined) { if (value) this.state.account = value; else delete this.state.account; this.save(); }
 
   get gitViaTavya(): boolean { return Boolean(this.state.gitViaTavya); }
   set gitViaTavya(value: boolean) { this.state.gitViaTavya = value; this.save(); }

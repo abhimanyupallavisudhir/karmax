@@ -246,7 +246,9 @@ export class RelayHub {
     mine.set(conn.id, conn);
     void this.deps.store.userDisplayName(conn.userId).then((owner) => {
       // `heartbeat`: it answers the relay's pings (so the relay may treat silence as a dead connection).
-      this.sendControl(conn.ws, { type: 'welcome', owner: owner ?? undefined, heartbeat: true });
+      // `took`: it replaced this machine's older relay of the same account (another process): it says so, once.
+      const took = previous.some((o) => o.id !== conn.id) ? conn.label : undefined;
+      this.sendControl(conn.ws, { type: 'welcome', owner: owner ?? undefined, heartbeat: true, ...(took ? { took } : {}) });
     });
     void this.queue(async () => {
       // The same machine under a new process: its tasks stay with it, unnoticed (same name, same network).

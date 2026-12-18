@@ -47257,12 +47257,27 @@ async function renderDeviceApproval() {
       levels = request.levels || []; projects = options;
       input.value = request.userCode; input.readOnly = true;
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
+      // Who approves, and a way to approve as another account (the CLI adds one account per approval).
+      const approver = request.approver || {};
+      const who = [approver.name, approver.email && approver.email !== approver.name ? approver.email : ''].filter(Boolean).join(' · ');
       $('#device-detail').innerHTML = `<p class="grant-who"><b>${esc(request.deviceName || request.client?.name || 'A device')}</b>
         <span class="task-sub">${esc(request.client?.name || '')}</span> ${grantClientChip(request.client)}</p>
-        ${grantLimitMarkup(levels, projects, request.requested || {})}`;
-      wireGrantLimit($('#device-detail'), levels, projects);
+        <p class="grant-as task-sub">${who ? `As <b>${esc(who)}</b> · ` : ''}<a href="#" id="device-other">Use another account</a></p>
+        ${request.forAnotherAccount ? '' : grantLimitMarkup(levels, projects, request.requested || {})}`;
+      $('#device-other').addEventListener('click', async (event) => {
+        event.preventDefault();
+        try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+        location.reload();
+      });
       $('#device-continue').hidden = true;
       $('.grant-actions').hidden = false;
+      if (request.forAnotherAccount) {
+        message.textContent = 'This sign-in is for another account. Use another account to approve it.';
+        $('#device-approve').hidden = true;
+        $('#device-deny').focus();
+        return;
+      }
+      wireGrantLimit($('#device-detail'), levels, projects);
       $('#device-approve').focus();
     } catch (error) { message.textContent = plainError(error); input.readOnly = false; input.select(); }
   };

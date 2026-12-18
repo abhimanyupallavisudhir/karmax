@@ -15,10 +15,38 @@ export interface StoredCredential {
   clientId?: string;
 }
 
-interface HostsFile {
+export interface AccountUser { id: string; name?: string; email?: string }
+
+/** One signed-in account as the commands see it. */
+export interface Account extends AccountUser {
+  server: string;
+  active: boolean;
+  /** Its sign-in ended (revoked, expired): kept so `tavya accounts` and the relay can say so. */
+  signedOut?: { at: number; reason: string };
+}
+
+interface AccountEntry {
+  user: AccountUser;
+  /** The token is in the OS keychain (server + user id), else in `credential`. */
+  keychain?: boolean;
+  credential?: StoredCredential;
+  signedOut?: { at: number; reason: string };
+  addedAt: number;
+}
+
+interface ServerEntry {
+  active?: string;
+  accounts: Record<string, AccountEntry>;
+  /** Which account an organization was resolved to (by id, with its slug): asked once, or the only one that could see it. */
+  routes?: Record<string, { account: string; slug?: string }>;
+}
+
+interface AccountsFile { version: 2; default?: string; servers: Record<string, ServerEntry> }
+
+/** The CLI before several accounts (≤1.x): one sign-in per server. Still written by an older CLI. */
+interface LegacyHosts {
   default?: string;
-  hosts: Record<string, { user?: { id?: string; name?: string; email?: string }; keychain?: boolean;
-    credential?: StoredCredential }>;
+  hosts: Record<string, { user?: { id?: string; name?: string; email?: string }; keychain?: boolean; credential?: StoredCredential }>;
 }
 
 export function configDir(): string {
@@ -42,83 +70,349 @@ export function normalizeServer(url: string): string {
   return parsed.origin;
 }
 
+/** Lowercase, accents and marks gone, NFC: `nisada` finds “Niṣāda”. */
+export function fold(text: string): string {
+  return text.normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC').toLowerCase().trim();
+}
+
+/** How an account reads to its person: its name, with the email when another signed-in account has the same name. */
+export function accountName(account: AccountUser, among: AccountUser[] = []): string {
+  const name = account.name || account.email || account.id;
+  const clash = among.some((other) => other.id !== account.id && fold(other.name || other.email || other.id) === fold(name));
+  if (!clash) return name;
+  const sameEmail = among.some((other) => other.id !== account.id && other.email && other.email === account.email);
+  return `${name} (${account.email && !sameEmail ? account.email : account.id})`;
+}
+
 /**
- * Sign-ins per server. Tokens go to the OS keychain where one is usable
- * (macOS Keychain, libsecret's `secret-tool`); otherwise into this file, which
- * only its owner can read. `TAVYA_NO_KEYCHAIN=1` forces the file.
+ * The accounts a selector names: a user id, an email, or a name — whole, or a
+ * unique start of a word — compared without case or accents. Several are
+ * returned as they are, for the caller to refuse (never a silent pick).
+ */
+export function matchAccounts<T extends AccountUser>(accounts: T[], selector: string): T[] {
+  const wanted = fold(selector);
+  if (!wanted) return [];
+  const exact = accounts.filter((a) => a.id === selector || fold(a.email ?? '') === wanted || fold(a.name ?? '') === wanted);
+  if (exact.length) return exact;
+  const words = (a: T) => [a.name ?? '', a.email ?? ''].flatMap((text) => fold(text).split(/[\s@._-]+/)).filter(Boolean);
+  return accounts.filter((a) => fold(a.name ?? '').startsWith(wanted) || fold(a.email ?? '').startsWith(wanted)
+    || words(a).some((word) => word.startsWith(wanted)));
+}
+
+const lockName = (...parts: string[]) => crypto.createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);
+
+/** Whether the process that wrote a lock is gone (on this computer). */
+function holderGone(lock: string): boolean {
+  let pid: number;
+  try { pid = Number(fs.readFileSync(lock, 'utf8')); } catch { return false; }
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+/**
+ * Hold `lock` (a file naming this process) while `fn` runs. A lock whose
+ * holder died is taken over at once; one older than a minute too (a holder
+ * on another machine sharing the folder, or a reused pid).
+ */
+async function holding<T>(lock: string, fn: () => Promise<T> | T): Promise<T> {
+  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  for (;;) {
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let age = 0;
+      try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
+      if (age > 60_000 || holderGone(lock)) { fs.rmSync(lock, { force: true }); continue; }
+      await new Promise((resolve) => setTimeout(resolve, 40 + Math.random() * 40));
+    }
+  }
+  try { return await fn(); } finally { fs.rmSync(lock, { force: true }); }
+}
+
+/**
+ * Sign-ins: several accounts per server (wiki planned/cli-multi-account), in
+ * `accounts.json`, tokens in the OS keychain under server + user id where one
+ * is usable (macOS Keychain, libsecret's `secret-tool`), else in that file,
+ * which only its owner can read. `TAVYA_NO_KEYCHAIN=1` forces the file.
+ *
+ * `hosts.json` is the older CLI's single sign-in per server. Its sign-ins are
+ * moved here (never copied: one refresh token kept in two places would be
+ * presented twice, and the server revokes a sign-in whose refresh token comes
+ * back). An older CLI that signs in again later writes there again, and that
+ * sign-in is moved in at the next run.
  */
 export class Credentials {
-  private file = path.join(configDir(), 'hosts.json');
+  readonly dir: string;
+  readonly file: string;
+  private legacyFile: string;
 
-  private read(): HostsFile {
-    try { return JSON.parse(fs.readFileSync(this.file, 'utf8')) as HostsFile; } catch { return { hosts: {} }; }
+  /** The OS keychain, unless this store must never use it (the relay service's: locked while nobody is logged in). */
+  private keychain: Keychain;
+
+  constructor(dir = configDir(), options: { keychain?: boolean } = {}) {
+    this.dir = dir;
+    this.keychain = options.keychain === false ? NO_KEYCHAIN : keychain;
+    this.file = path.join(dir, 'accounts.json');
+    this.legacyFile = path.join(dir, 'hosts.json');
   }
 
-  private write(value: HostsFile): void {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const temporary = `${this.file}.${process.pid}.tmp`;
+  // ── the file ──
+
+  private read(): AccountsFile {
+    let raw: string;
+    try { raw = fs.readFileSync(this.file, 'utf8'); } catch { return { version: 2, servers: {} }; }
+    try {
+      const parsed = JSON.parse(raw) as AccountsFile;
+      return parsed && typeof parsed.servers === 'object' ? parsed : { version: 2, servers: {} };
+    } catch { return { version: 2, servers: {} }; }
+  }
+
+  private write(value: AccountsFile): void {
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const temporary = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temporary, this.file);
   }
 
+  /** Change the file under its lock (several tavya processes write it). */
+  private change<T>(fn: (data: AccountsFile) => T): Promise<T> {
+    return holding(path.join(this.dir, 'accounts.lock'), () => {
+      const data = this.read();
+      const result = fn(data);
+      this.write(data);
+      return result;
+    });
+  }
+
+  /** The file's tokens are readable only by their owner: one found readable by others is fixed, and said. */
+  checkPermissions(warn: (text: string) => void = () => undefined): void {
+    if (process.platform === 'win32') return;
+    for (const file of [this.file, this.legacyFile]) {
+      let mode: number;
+      try { mode = fs.statSync(file).mode & 0o777; } catch { continue; }
+      if (mode & 0o077) { fs.chmodSync(file, 0o600); warn(`${file} was readable by others; it is now readable only by you`); }
+    }
+  }
+
+  /** Something that changes whenever the accounts do (the relay watches it). */
+  version(): string {
+    try { const stat = fs.statSync(this.file); return `${stat.mtimeMs}:${stat.size}:${stat.ino}`; } catch { return 'none'; }
+  }
+
+  // ── accounts ──
+
   defaultServer(): string | undefined { return this.read().default; }
 
-  servers(): string[] { return Object.keys(this.read().hosts); }
+  servers(): string[] { return Object.keys(this.read().servers); }
 
-  user(server: string): HostsFile['hosts'][string]['user'] { return this.read().hosts[server]?.user; }
+  accounts(server?: string): Account[] {
+    const data = this.read();
+    return Object.entries(data.servers).filter(([s]) => !server || s === server).flatMap(([s, entry]) =>
+      Object.values(entry.accounts).sort((a, b) => a.addedAt - b.addedAt).map((account) => ({ ...account.user, server: s,
+        active: entry.active === account.user.id, ...(account.signedOut ? { signedOut: account.signedOut } : {}) })));
+  }
 
-  get(server: string): StoredCredential | undefined {
-    const entry = this.read().hosts[server];
-    if (!entry) return undefined;
+  account(server: string, id: string): Account | undefined { return this.accounts(server).find((account) => account.id === id); }
+
+  active(server: string): Account | undefined { return this.accounts(server).find((account) => account.active); }
+
+  /** The accounts on a server whose sign-in still holds. */
+  signedIn(server: string): Account[] { return this.accounts(server).filter((account) => !account.signedOut); }
+
+  get(server: string, id: string): StoredCredential | undefined {
+    const entry = this.read().servers[server]?.accounts[id];
+    if (!entry || entry.signedOut) return undefined;
     if (entry.keychain) {
-      const value = keychain.get(server);
+      const value = this.keychain.get(server, id);
       if (value) try { return JSON.parse(value) as StoredCredential; } catch { /* fall through */ }
     }
     return entry.credential;
   }
 
-  save(server: string, credential: StoredCredential, user?: HostsFile['hosts'][string]['user']): void {
-    const data = this.read();
-    const inKeychain = keychain.set(server, JSON.stringify(credential));
-    data.hosts[server] = { ...data.hosts[server], ...(user ? { user } : {}), keychain: inKeychain,
-      ...(inKeychain ? { credential: undefined } : { credential }) };
-    data.default ??= server;
-    this.write(data);
+  /** Store a sign-in (a new account, or a renewed or replaced one). The first account of a server becomes active. */
+  async save(server: string, user: AccountUser, credential: StoredCredential, options: { activate?: boolean } = {}): Promise<void> {
+    const inKeychain = this.keychain.set(server, user.id, JSON.stringify(credential));
+    await this.change((data) => {
+      const entry = data.servers[server] ??= { accounts: {} };
+      const previous = entry.accounts[user.id];
+      entry.accounts[user.id] = { user: { ...previous?.user, ...stripUndefined(user) }, keychain: inKeychain,
+        ...(inKeychain ? {} : { credential }), addedAt: previous?.addedAt ?? Date.now() };
+      if (options.activate || !entry.active || !entry.accounts[entry.active]) entry.active = user.id;
+      data.default ??= server;
+    });
   }
 
-  setDefault(server: string): void { const data = this.read(); data.default = server; this.write(data); }
+  /** A renewal: only the token changes (never who is active). */
+  async renewed(server: string, id: string, credential: StoredCredential): Promise<void> {
+    const inKeychain = this.keychain.set(server, id, JSON.stringify(credential));
+    await this.change((data) => {
+      const entry = data.servers[server]?.accounts[id];
+      if (!entry) return;
+      entry.keychain = inKeychain;
+      if (inKeychain) delete entry.credential; else entry.credential = credential;
+      delete entry.signedOut;
+    });
+  }
+
+  async updateUser(server: string, user: AccountUser): Promise<void> {
+    await this.change((data) => {
+      const entry = data.servers[server]?.accounts[user.id];
+      if (entry) entry.user = { ...entry.user, ...stripUndefined(user) };
+    });
+  }
+
+  async setActive(server: string, id: string): Promise<void> {
+    await this.change((data) => {
+      const entry = data.servers[server];
+      if (!entry?.accounts[id]) return;
+      entry.active = id;
+      data.default = server;
+    });
+  }
+
+  async setDefault(server: string): Promise<void> { await this.change((data) => { data.default = server; }); }
+
+  /** The server refused this account's sign-in: its token goes, the account stays (signed out, and why). */
+  async signOut(server: string, id: string, reason: string): Promise<void> {
+    this.keychain.remove(server, id);
+    await this.change((data) => {
+      const entry = data.servers[server]?.accounts[id];
+      if (!entry) return;
+      delete entry.credential;
+      entry.keychain = false;
+      entry.signedOut = { at: Date.now(), reason };
+    });
+  }
+
+  /** Forget an account here altogether. The next active is the only one left, else none (commands then ask to choose). */
+  async remove(server: string, id: string): Promise<void> {
+    this.keychain.remove(server, id);
+    await this.change((data) => {
+      const entry = data.servers[server];
+      if (!entry) return;
+      delete entry.accounts[id];
+      for (const [org, route] of Object.entries(entry.routes ?? {})) if (route.account === id) delete entry.routes![org];
+      if (entry.active === id) {
+        const left = Object.values(entry.accounts).filter((account) => !account.signedOut);
+        entry.active = left.length === 1 ? left[0]!.user.id : undefined;
+        if (!entry.active) delete entry.active;
+      }
+      if (!Object.keys(entry.accounts).length) {
+        delete data.servers[server];
+        if (data.default === server) data.default = Object.keys(data.servers)[0];
+      }
+    });
+  }
+
+  // ── which account an organization goes to ──
+
+  route(server: string, organization: { id?: string; slug?: string }): string | undefined {
+    const routes = this.read().servers[server]?.routes ?? {};
+    if (organization.id && routes[organization.id]) return routes[organization.id]!.account;
+    return Object.values(routes).find((route) => organization.slug && route.slug === organization.slug)?.account;
+  }
+
+  async setRoute(server: string, organization: { id: string; slug?: string }, account: string): Promise<void> {
+    await this.change((data) => {
+      const entry = data.servers[server];
+      if (!entry?.accounts[account]) return;
+      (entry.routes ??= {})[organization.id] = { account, ...(organization.slug ? { slug: organization.slug } : {}) };
+    });
+  }
+
+  /** That account no longer sees the organization: forget it went there. */
+  async dropRoute(server: string, organization: { id?: string; slug?: string }, account: string): Promise<void> {
+    await this.change((data) => {
+      const routes = data.servers[server]?.routes;
+      for (const [id, route] of Object.entries(routes ?? {}))
+        if (route.account === account && (id === organization.id || (organization.slug && route.slug === organization.slug))) delete routes![id];
+    });
+  }
+
+  // ── renewal ──
 
   /**
-   * Run `fn` while no other tavya process is renewing this server's sign-in.
-   * The server revokes a sign-in whose refresh token is presented twice, so two
-   * processes must never renew from the same token. A lock older than 30 s
-   * belongs to a process that died and is taken over.
+   * Run `fn` while no other tavya process (a command, `tavya relay`) is
+   * renewing this account's sign-in. The server revokes a sign-in whose
+   * refresh token is presented twice, so two processes must never renew from
+   * the same token: the caller re-reads the store inside, and adopts a token
+   * someone else already saved.
    */
-  async exclusive<T>(server: string, fn: () => Promise<T>): Promise<T> {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const lock = path.join(path.dirname(this.file), `renew-${crypto.createHash('sha256').update(server).digest('hex').slice(0, 16)}.lock`);
-    for (;;) {
-      try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        let age = 0;
-        try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
-        if (age > 30_000) { fs.rmSync(lock, { force: true }); continue; }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
-    try { return await fn(); } finally { fs.rmSync(lock, { force: true }); }
+  exclusive<T>(server: string, id: string, fn: () => Promise<T>): Promise<T> {
+    return holding(path.join(this.dir, `renew-${lockName(server, id)}.lock`), fn);
   }
 
-  remove(server: string): void {
-    const data = this.read();
-    if (data.hosts[server]?.keychain) keychain.remove(server);
-    delete data.hosts[server];
-    if (data.default === server) data.default = Object.keys(data.hosts)[0];
-    this.write(data);
+  // ── sign-ins of an older CLI ──
+
+  /**
+   * Move `hosts.json`'s sign-ins (and their keychain items) in as accounts:
+   * the first run after an upgrade, and again whenever an older CLI signed in
+   * since. The same person already here takes the newer token (that one,
+   * written after the last move); the replaced sign-in is handed to `revoke`.
+   * `identify` answers who a sign-in is when the older CLI did not record it.
+   */
+  async migrate(identify: (server: string, credential: StoredCredential) => Promise<AccountUser | undefined>,
+    revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<string[]> {
+    let legacy: LegacyHosts;
+    try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return []; }
+    if (!legacy?.hosts || !Object.values(legacy.hosts).some((entry) => entry.credential || entry.keychain)) return [];
+    const moved: string[] = [];
+    for (const [server, entry] of Object.entries(legacy.hosts)) {
+      let credential = entry.credential;
+      if (entry.keychain) {
+        const value = this.keychain.getLegacy(server);
+        if (value) try { credential = JSON.parse(value) as StoredCredential; } catch { /* unreadable: the file's, if any */ }
+      }
+      if (!credential) { await this.dropLegacy(server); continue; }
+      const user: AccountUser | undefined = entry.user?.id ? { id: entry.user.id, ...stripUndefined({ name: entry.user.name, email: entry.user.email }) }
+        : await identify(server, credential).catch(() => undefined);
+      // Cannot tell who it is now (offline): left where it is, for the next run.
+      if (!user?.id) continue;
+      // An older CLI renewed it under the server's lock: hold that one too while moving it.
+      await holding(path.join(this.dir, `renew-${lockName(server)}.lock`), async () => {
+        const previous = this.get(server, user.id);
+        await this.save(server, user, credential!, { activate: legacy.default === server || !this.active(server) });
+        await this.dropLegacy(server);
+        if (previous?.refreshToken && previous.refreshToken !== credential!.refreshToken) await revoke(server, previous).catch(() => undefined);
+      });
+      moved.push(server);
+    }
+    if (legacy.default && this.read().servers[legacy.default]) await this.setDefault(legacy.default);
+    return moved;
+  }
+
+  /** Take a server's sign-in out of `hosts.json` (and the keychain), keeping the rest an older CLI wrote. */
+  private async dropLegacy(server: string): Promise<void> {
+    this.keychain.removeLegacy(server);
+    await holding(path.join(this.dir, 'hosts.lock'), () => {
+      let legacy: LegacyHosts;
+      try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return; }
+      const entry = legacy.hosts?.[server];
+      if (!entry) return;
+      // Who it was stays, so an older CLI still shows it; its token does not.
+      legacy.hosts[server] = { ...(entry.user ? { user: entry.user } : {}) };
+      const temporary = `${this.legacyFile}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, `${JSON.stringify(legacy, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, this.legacyFile);
+    });
   }
 }
 
-const SERVICE = 'tavya';
+function stripUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null)) as T;
+}
+
+/** The keychain's service names: the older CLI's item per server, and this one's per server and account. */
+const LEGACY_SERVICE = 'tavya';
+const SERVICE = 'tavya-account';
+
+interface Keychain {
+  get(server: string, id: string): string | undefined;
+  set(server: string, id: string, value: string): boolean;
+  remove(server: string, id: string): void;
+  getLegacy(server: string): string | undefined;
+  removeLegacy(server: string): void;
+}
+const NO_KEYCHAIN: Keychain = { get: () => undefined, set: () => false, remove: () => undefined, getLegacy: () => undefined, removeLegacy: () => undefined };
 
 const keychain = {
   available(): 'security' | 'secret-tool' | undefined {
@@ -128,24 +422,36 @@ const keychain = {
       && spawnSync('secret-tool', ['--version'], { stdio: 'ignore' }).status === 0) return 'secret-tool';
     return undefined;
   },
-  get(server: string): string | undefined {
+  account: (server: string, id: string) => `${server} ${id}`,
+  get(server: string, id: string): string | undefined {
     const tool = this.available();
-    const run = tool === 'security' ? spawnSync('security', ['find-generic-password', '-s', SERVICE, '-a', server, '-w'], { encoding: 'utf8' })
-      : tool === 'secret-tool' ? spawnSync('secret-tool', ['lookup', 'service', SERVICE, 'server', server], { encoding: 'utf8' }) : undefined;
+    const run = tool === 'security' ? spawnSync('security', ['find-generic-password', '-s', SERVICE, '-a', this.account(server, id), '-w'], { encoding: 'utf8' })
+      : tool === 'secret-tool' ? spawnSync('secret-tool', ['lookup', 'service', SERVICE, 'server', server, 'user', id], { encoding: 'utf8' }) : undefined;
     return run?.status === 0 && run.stdout.trim() ? run.stdout.trim() : undefined;
   },
-  set(server: string, value: string): boolean {
+  set(server: string, id: string, value: string): boolean {
     const tool = this.available();
     if (tool === 'security')
-      return spawnSync('security', ['add-generic-password', '-U', '-s', SERVICE, '-a', server, '-w', value], { stdio: 'ignore' }).status === 0;
+      return spawnSync('security', ['add-generic-password', '-U', '-s', SERVICE, '-a', this.account(server, id), '-w', value], { stdio: 'ignore' }).status === 0;
     if (tool === 'secret-tool')
-      return spawnSync('secret-tool', ['store', '--label', `tavya (${server})`, 'service', SERVICE, 'server', server],
+      return spawnSync('secret-tool', ['store', '--label', `tavya (${server}, ${id})`, 'service', SERVICE, 'server', server, 'user', id],
         { input: value, stdio: ['pipe', 'ignore', 'ignore'] }).status === 0;
     return false;
   },
-  remove(server: string): void {
+  remove(server: string, id: string): void {
     const tool = this.available();
-    if (tool === 'security') spawnSync('security', ['delete-generic-password', '-s', SERVICE, '-a', server], { stdio: 'ignore' });
-    if (tool === 'secret-tool') spawnSync('secret-tool', ['clear', 'service', SERVICE, 'server', server], { stdio: 'ignore' });
+    if (tool === 'security') spawnSync('security', ['delete-generic-password', '-s', SERVICE, '-a', this.account(server, id)], { stdio: 'ignore' });
+    if (tool === 'secret-tool') spawnSync('secret-tool', ['clear', 'service', SERVICE, 'server', server, 'user', id], { stdio: 'ignore' });
+  },
+  getLegacy(server: string): string | undefined {
+    const tool = this.available();
+    const run = tool === 'security' ? spawnSync('security', ['find-generic-password', '-s', LEGACY_SERVICE, '-a', server, '-w'], { encoding: 'utf8' })
+      : tool === 'secret-tool' ? spawnSync('secret-tool', ['lookup', 'service', LEGACY_SERVICE, 'server', server], { encoding: 'utf8' }) : undefined;
+    return run?.status === 0 && run.stdout.trim() ? run.stdout.trim() : undefined;
+  },
+  removeLegacy(server: string): void {
+    const tool = this.available();
+    if (tool === 'security') spawnSync('security', ['delete-generic-password', '-s', LEGACY_SERVICE, '-a', server], { stdio: 'ignore' });
+    if (tool === 'secret-tool') spawnSync('secret-tool', ['clear', 'service', LEGACY_SERVICE, 'server', server], { stdio: 'ignore' });
   },
 };

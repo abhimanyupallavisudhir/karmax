@@ -1932,6 +1932,12 @@ export class Gateway {
     return view ? this.deps.api.withLiveWait(taskId, view, waits) : view;
   }
 
+  /** The person a task acts for, as `{actsFor}` (nothing for a task acting for nobody). */
+  private async actsFor(taskId: string): Promise<{ actsFor?: string }> {
+    const person = await this.deps.store.taskPersonUserId(taskId).catch(() => undefined);
+    return person ? { actsFor: person } : {};
+  }
+
   private async withApprovalRequests(view: TaskView | undefined, taskId: string,
     counts?: ApprovalCounts): Promise<TaskView | undefined> {
     if (!view) return view;
@@ -8556,7 +8562,8 @@ export class Gateway {
         if (attempt !== null && !/^[1-9]\d{0,8}$/.test(attempt)) return this.json(res, 400, { error: 'attempt must be a positive number' });
         const rec = await store.taskPointerByNumAsync(byNumMatch[1]!, Number(byNumMatch[2]!), attempt === null ? undefined : Number(attempt));
         if (!rec) return this.json(res, 404, { error: 'no such task' });
-        return this.json(res, 200, rec);
+        // `actsFor`: whose account the task acts for (the CLI picks that signed-in account, wiki planned/cli-multi-account).
+        return this.json(res, 200, { ...rec, ...(await this.actsFor(rec.id)) });
       }
       // A task's readable address, from its id.
       const addressMatch = p.match(/^\/api\/tasks\/([^/]+)\/address$/);
@@ -8565,7 +8572,7 @@ export class Gateway {
         const project = pointer && await store.getProject(pointer.projectId);
         if (!pointer || !project) return this.json(res, 404, { error: 'no such task' });
         const organization = project.organizationId ? await store.getOrganization(project.organizationId) : undefined;
-        return this.json(res, 200, { ...pointer, path: taskPath(pointer, project, organization) });
+        return this.json(res, 200, { ...pointer, path: taskPath(pointer, project, organization), ...(await this.actsFor(pointer.id)) });
       }
       const viewMatch = p.match(/^\/api\/tasks\/([^/]+)$/);
       if (viewMatch && method === 'GET') {

@@ -427,6 +427,33 @@ export function normalizeCaps(raw = {}) {
 
 // ── the relay: the person's computer ──
 
+/**
+ * What a computer allows across every account it relays for (wiki
+ * planned/cli-multi-account § Relay): one connection cap, one rate and one
+ * daily data limit, because the accounts share the uplink and the IP's
+ * reputation. A relay made without one has its own.
+ * @param {Partial<typeof DEFAULT_CAPS>} [rawCaps] @param {() => number} [now]
+ */
+export function createBudget(rawCaps, now = Date.now) {
+  const caps = normalizeCaps(rawCaps);
+  const budget = {
+    caps,
+    throttle: new Throttle((caps.mbps * 1_000_000) / 8, now),
+    /** Connections open now, across every relay sharing it. */
+    open: 0,
+    day: dayOf(now()),
+    bytesToday: 0,
+    /** @param {number} n */
+    count(n) {
+      const today = dayOf(now());
+      if (today !== budget.day) { budget.day = today; budget.bytesToday = 0; }
+      budget.bytesToday += n;
+    },
+    spent() { return dayOf(now()) === budget.day && budget.bytesToday >= caps.dailyGb * 1e9; },
+  };
+  return budget;
+}
+
 /** A connected relay pings tavya this often (WebSocket pings are invisible to it, so it sends its own). */
 export const HEARTBEAT_MS = 10_000;
 /** Hearing nothing from tavya for this long means the connection is dead (a VPN switched, Wi-Fi changed,
@@ -479,6 +506,7 @@ const REFUSED_TEXT = 'Stopped: tavya did not accept this computer’s sign-in.';
  *   deadAfterMs?: number,
  *   connectTimeoutMs?: number,
  *   random?: () => number,
+ *   budget?: ReturnType<typeof createBudget>,
  * }} options
  */
 export function startRelay(options) {
@@ -486,10 +514,11 @@ export function startRelay(options) {
   // This process's own id: tavya keeps a task's browsing on the same computer across its reconnects.
   const instance = options.instance ?? randomUUID();
   const WS = options.WebSocket ?? globalThis.WebSocket;
-  const caps = normalizeCaps(options.caps);
+  const budget = options.budget ?? createBudget(options.caps, now);
+  const caps = budget.caps;
   const allow = parseLanAllow(options.lan);
   const connect = options.connect ?? ((address, port) => net.connect({ host: address, port }));
-  const throttle = new Throttle((caps.mbps * 1_000_000) / 8, now);
+  const throttle = budget.throttle;
   const random = options.random ?? Math.random;
   const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
   const deadAfterMs = options.deadAfterMs ?? DEAD_AFTER_MS;
@@ -518,6 +547,7 @@ export function startRelay(options) {
     const today = dayOf(now());
     if (today !== state.day) { state.day = today; state.bytesToday = 0; }
     state.bytesToday += n;
+    budget.count(n);
   };
 
   const tasksOf = () => [...new Map([...state.active.values()].map((c) => [c.task?.id, c.task])).values()].filter(Boolean);
@@ -531,22 +561,23 @@ export function startRelay(options) {
     const finish = (outcome, message) => {
       if (entry.done) return;
       entry.done = true;
-      state.active.delete(entry.id);
+      if (state.active.delete(entry.id)) budget.open--;
       const closed = { type: 'close', id: entry.id, task, host, port, outcome, ...(message ? { message } : {}),
         bytes: entry.bytesIn + entry.bytesOut, ms: now() - entry.at };
       state.recent.unshift(closed);
       state.recent.length = Math.min(state.recent.length, 200);
       emit(closed);
     };
-    if (state.active.size >= caps.maxConnections) {
+    if (budget.open >= caps.maxConnections) {
       stream.refuse('cap-connections', `the relay is carrying its limit of ${caps.maxConnections} connections`);
       return finish('refused', 'connection limit');
     }
-    if (dayOf(now()) === state.day && state.bytesToday >= caps.dailyGb * 1e9) {
+    if (budget.spent()) {
       stream.refuse('cap-data', `the relay carried its limit of ${caps.dailyGb} GB today`);
       return finish('refused', 'daily data limit');
     }
     state.active.set(entry.id, entry);
+    budget.open++;
     emit({ type: 'open', id: entry.id, task, host, port });
     let addresses;
     try { addresses = await destinationAddresses(host, port, { allow, lookup }); }
@@ -619,6 +650,8 @@ export function startRelay(options) {
           heartbeat = message.heartbeat === true;
           state.owner = message.owner;
           setStatus('online', message.owner ? `for ${message.owner}` : '');
+          // It took over from this machine's older relay of the same account (another process), which stops.
+          if (typeof message.took === 'string') emit({ type: 'took', label: message.took });
         } else if (message.type === 'replaced') {
           finalStatus = ['replaced', `${message.by ? `“${message.by}”` : 'Another computer'} now carries your agents’ browsing.`];
         } else if (message.type === 'refused') {

@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { Api, resolveServer } from './api.js';
-import { Credentials } from './config.js';
+import { accountName, Credentials, matchAccounts, type Account, type AccountUser, type StoredCredential } from './config.js';
+import { revokeCredential } from './service-accounts.js';
+import { completion } from './completion.js';
 import { parseRef, type Target } from './refs.js';
 import { CliError, EXIT, interactive, output, readStdin, type Output } from './util.js';
 import { Workspace } from './workspace.js';
-import { login, logout, logoutEverywhere, token, whoami } from './commands/auth.js';
+import { accounts, login, logout, logoutEverywhere, me, pickAccount, token, use, whoami } from './commands/auth.js';
 import { clone, diff, pull, push, status } from './commands/sync.js';
 import { env, run, secrets, setup } from './commands/env.js';
 import { personal, PERSONAL_HELP } from './commands/personal.js';
@@ -97,7 +99,12 @@ Tasks
 Account
   projects [--organization <org>]        Projects you can open
   open [<org>/<project>[#<task>]]        Open the workspace's project or task in the browser
-  login [--url <server>] | logout | whoami
+  login [--url <server>]                 Add an account (the browser that confirms decides which); it becomes active
+        [--account <account>]            … sign this one in again (its sign-in ended)
+  accounts                               Your accounts here, the active one marked (*), and whose relay is online
+  use <account>                          Act as this account from now on (a name, email or id; accents optional)
+  logout [<account>] [--all]             Sign an account out here (default: the active one)
+  whoami                                 Who you are acting as
   logout --everywhere [--yes]            End every session and sign-in of yours, and stop the tasks acting for you
   token create|list|revoke               Tokens for CI and scripts (--role, --project, --expires <days>)
 ${PERSONAL_HELP.trimEnd()}
@@ -105,9 +112,11 @@ ${RELAY_HELP.trimEnd()}
   api <METHOD> <path> [-d <json>|@file]  Any API call (--list prints the catalog)
   glossary [<word>]                      What a tavya word means: the same words as the console's ⓘ tips
   git-credential                         Git credential helper (organizations that allow it)
+  completion bash|zsh|fish               Shell completion (commands, and account names after --account and use)
 
-Options: --url <server>  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
-Inside a task world, KARMAX_GATEWAY_URL and KARMAX_TOKEN already sign tavya in.
+Options: --url <server>  --account <account> (or TAVYA_ACCOUNT)  --json  --quiet (-q: no progress)  --verbose (each file)  --help  --version
+With several accounts, a task, URL or organization picks the one that can see it (the task's own person first).
+Inside a task world, KARMAX_GATEWAY_URL and KARMAX_TOKEN already sign tavya in (and decide the account).
 `;
 
 const OPTIONS = {
@@ -127,6 +136,7 @@ const OPTIONS = {
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
   info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
   'allow-lan': { type: 'string', multiple: true }, install: { type: 'boolean' }, uninstall: { type: 'boolean' }, service: { type: 'boolean' }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
+  account: { type: 'string', multiple: true }, names: { type: 'boolean' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
 
@@ -145,22 +155,56 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (!command || flags.help || command === 'help') { process.stdout.write(HELP); return command || flags.help ? 0 : EXIT.usage; }
 
   const workspace = Workspace.find();
+  const credentials = new Credentials();
+  // Sign-ins an older tavya left (its one per server) become accounts here, moved, not copied.
+  credentials.checkPermissions((text) => out.warn(text));
+  await credentials.migrate(identify, revokeCredential).catch((error) => out.warn(`could not move an older sign-in in yet: ${(error as Error).message}`));
   // A pasted console URL names its server; a workspace remembers its own.
   const refServer = args[0] && /^https?:\/\//.test(args[0]) ? parseRef(args[0]).server : undefined;
-  const server = resolveServer(flags.url ?? refServer ?? (workspace && !process.env.TAVYA_URL ? workspace.server : undefined));
+  const selectors = [flags.account ?? []].flat().map(String);
+  const selector = command === 'relay' ? undefined : selectors.length > 1
+    ? usage('--account names one account (only `tavya relay` takes several)') : selectors[0] ?? process.env.TAVYA_ACCOUNT ?? undefined;
   const bearer = flags.token ?? (process.env.TAVYA_TOKEN || process.env.KARMAX_TOKEN || undefined);
-  const plainApi = () => new Api(server, new Credentials(), bearer);
+  if (bearer && selectors.length && command !== 'login' && command !== 'logout')
+    usage(`${flags.token ? '--token' : process.env.TAVYA_TOKEN ? 'TAVYA_TOKEN' : 'KARMAX_TOKEN'} decides the account; drop --account`);
+  // `--account` may name an account of another server (staging, self-hosted) when it names none of this one's.
+  let server = resolveServer(flags.url ?? refServer ?? (workspace && !process.env.TAVYA_URL ? workspace.server : undefined), credentials);
+  if (selector && !flags.url && !refServer && !matchAccounts(credentials.accounts(server), selector).length) {
+    const elsewhere = credentials.servers().filter((other) => matchAccounts(credentials.accounts(other), selector).length);
+    if (elsewhere.length === 1) server = elsewhere[0]!;
+  }
+  const accountCommand = ['login', 'logout', 'use', 'accounts', 'completion'].includes(command);
+  const named = selector && !bearer && !accountCommand ? pickAccount(credentials.accounts(server), selector, server, { signedOutToo: true }) : undefined;
+  // A workspace acts as the account it was cloned as, while that one is signed in here.
+  const cloned = workspace?.account && !named ? credentials.account(server, workspace.account) : undefined;
+  const accountId = named?.id ?? (cloned && !cloned.signedOut ? cloned.id : undefined);
+  const announce = (account: Account, why?: string) => {
+    const all = credentials.accounts(server);
+    if (out.json || out.quiet || all.filter((a) => !a.signedOut).length < 2) return;
+    process.stderr.write(`as ${accountName(account, all)}${why ? ` (${why})` : ''}\n`);
+  };
+  const plainApi = () => new Api(server, credentials, bearer, accountId, { pinned: Boolean(named), announce });
   // The first command on a terminal signs in, instead of failing with "run tavya login".
   const api = async () => {
     const client = plainApi();
-    if (client.signedIn || !interactive()) return client;
-    process.stderr.write(`Sign in to ${server} first.\n`);
-    await login(server, output(true), { browser: flags.browser !== false });
+    if (client.signedIn || !interactive() || bearer) return client;
+    // Several accounts and none active: say which to use, never sign in yet another.
+    if (!named && credentials.signedIn(server).length > 1) return client;
+    process.stderr.write(named ? `${accountName(named, credentials.accounts(server))}’s sign-in to ${server} ended; sign in again.\n` : `Sign in to ${server} first.\n`);
+    await login(server, output(true), { browser: flags.browser !== false, credentials, ...(named ? { account: named.id } : {}) });
     return plainApi();
   };
 
-  try { return await dispatch(command, args, flags, out, { server, workspace, plainApi, api, passthrough }); }
+  try { return await dispatch(command, args, flags, out, { server, workspace, plainApi, api, passthrough, credentials, selector, selectors, bearer }); }
   catch (error) { out.progress.abort(); throw error; }
+}
+
+function usage(message: string): never { throw new CliError(message, EXIT.usage); }
+
+/** Who an older tavya's sign-in is (it did not always record the id). */
+async function identify(server: string, credential: StoredCredential): Promise<AccountUser | undefined> {
+  const user = await me(new Api(server, new Credentials(), credential.accessToken)).catch(() => undefined);
+  return user?.id ? { id: user.id, ...(user.name ? { name: user.name } : {}), ...(user.email ? { email: user.email } : {}) } : undefined;
 }
 
 /** Which of a task's agents a command means: `--agent`, or `--role` (its former name). */
@@ -169,20 +213,26 @@ export function agentFlag(flags: Record<string, any>): string | undefined {
 }
 
 async function dispatch(command: string, args: string[], flags: Record<string, any>, out: Output, context: { server: string;
-  workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[] }): Promise<number> {
-  const { server, workspace, plainApi, api, passthrough } = context;
+  workspace: Workspace | undefined; plainApi: () => Api; api: () => Promise<Api>; passthrough: string[]; credentials: Credentials;
+  selector?: string; selectors: string[]; bearer?: string }): Promise<number> {
+  const { server, workspace, plainApi, api, passthrough, credentials } = context;
   switch (command) {
-    case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false }); return 0;
+    case 'login': await login(server, out, { ...(flags.name ? { name: flags.name } : {}), browser: flags.browser !== false, credentials,
+      ...(context.selector ? { account: context.selector } : {}) }); return 0;
     case 'logout':
       if (flags.everywhere) await logoutEverywhere(await api(), out, { yes: Boolean(flags.yes) });
-      else await logout(server, out);
+      else await logout(server, out, { ...(args[0] ?? context.selector ? { account: args[0] ?? context.selector } : {}), all: Boolean(flags.all) }, credentials);
       return 0;
+    case 'use': await use(server, args[0] ?? context.selector, out, credentials); return 0;
+    case 'accounts': case 'account': await accounts(out, { names: Boolean(flags.names), ...(flags.url ? { server } : {}) }, credentials); return 0;
+    case 'completion': return completion(args[0], out);
     case 'whoami': await whoami(await api(), out); return 0;
     // `--role` names a role here (`--level`, its former name, still works).
     case 'token': case 'tokens': await token(await api(), args, out, { ...flags, level: flags.role ?? flags.level }); return 0;
     case 'personal': case 'mine': await personal(await api(), args, out, flags); return 0;
     // Installing signs the service in on its own: the person's sign-in is not needed for it.
-    case 'relay': return relay(flags.install || flags.uninstall ? plainApi() : await api(), args, out, flags);
+    case 'relay': return relay({ server, store: credentials, api, ...(context.selectors.length ? { accounts: context.selectors } : {}),
+      ...(context.bearer ? { bearer: context.bearer } : {}) }, args, out, flags);
     case 'clone':
       if (!args[0]) throw new CliError('usage: tavya clone <organization>/<project>[#<task>] [directory]', EXIT.usage);
       await clone(await api(), args[0], args[1], out, { resources: flags.resources !== false, secrets: flags.secrets !== false,
@@ -238,7 +288,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
         if (!args[0]) throw new CliError('usage: tavya attach <task-id> --ticket <ticket>', EXIT.usage);
         return attach(server, args[0], { ticket: flags.ticket });
       }
-      const taskId = args[0] && /^task[_-]/.test(args[0]) ? args[0] : (await resolveTask(client, args[0], workspace)).taskId;
+      const taskId = (await resolveTask(client, args[0], workspace)).taskId;
       return attach(server, taskId, { token: await client.token() });
     }
     case 'fork': {
