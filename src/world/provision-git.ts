@@ -369,11 +369,17 @@ async function configureRepo(target: ProvisionTarget, root: string, spec: WorldS
   // Commit signing stays in the trusted Git broker. Leaving a long-lived signing
   // key in an agent-controlled world would make the isolation boundary moot.
   if (!hasOrigin) return;
+  // Provisioning owns this checkout, so it states each branch (-B) rather than
+  // assuming it is absent: the work branch may be the base itself (a checkout
+  // stacked on the task's own branch, restored without its recorded branch),
+  // and a reused clone may hold a stale local branch of that name (tavya-error
+  // 206732ab3422a7e8: `-b` refused both, on every retry).
+  const startBranch = `git -C ${quote(root)} checkout -q -B ${quote(branch)}`;
   const checkout = spec.branch
     ? `git -C ${quote(root)} checkout -q -B ${quote(spec.branch)} ${quote(`origin/${spec.branch}`)}`
     : requestedRemoteRefExists
-      ? `git -C ${quote(root)} checkout -q -B ${quote(base)} ${quote(`origin/${base}`)} && git -C ${quote(root)} checkout -q -b ${quote(branch)}`
-      : `git -C ${quote(root)} checkout -q -b ${quote(branch)}`;
+      ? `git -C ${quote(root)} checkout -q -B ${quote(base)} ${quote(`origin/${base}`)}${branch === base ? '' : ` && ${startBranch}`}`
+      : startBranch;
   await runOrThrow(target, checkout);
 }
 
