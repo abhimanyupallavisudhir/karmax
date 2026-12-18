@@ -193,6 +193,73 @@ describe('portable world checkpoints', () => {
     } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  // tavya-error 206732ab3422a7e8 (production, 2026-12-18): a task whose second
+  // checkout of one repository was stacked on the task's own branch could not
+  // be restored after hibernation: provisioning put every checkout on the task
+  // branch and Git refused to create it in the checkout whose base it was.
+  it('restores a checkout stacked on the task\'s own branch through cloud provisioning', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-stacked-checkpoint-'));
+    const source = path.join(dir, 'source'); fs.mkdirSync(source);
+    await gitOrThrow(source, ['init', '-q', '-b', 'main']); await ensureIdentity(source);
+    await gitOrThrow(source, ['commit', '--allow-empty', '-qm', 'base']);
+    const remote = path.join(dir, 'remote.git');
+    await gitOrThrow(dir, ['clone', '-q', '--bare', source, remote]);
+    const ssh = 'git@example:remote.git';
+    const store = await Store.create(':memory:');
+    const project = await store.createProject('Stacked recovery', { repos: [ssh], defaultBase: 'main' });
+    const task = await store.createTask({ projectId: project.id, title: 'Task', workflow: 'software-dev',
+      workflowVersion: '1.0.0', params: { prompt: 'fixture' } });
+    const taskBranch = `tavya/${task.id}`;
+    const plansBranch = `${taskBranch}-plans`;
+    await gitOrThrow(source, ['checkout', '-q', '-b', taskBranch]);
+    await gitOrThrow(source, ['commit', '--allow-empty', '-qm', 'task work']);
+    await gitOrThrow(source, ['checkout', '-q', '-b', plansBranch]);
+    await gitOrThrow(source, ['commit', '--allow-empty', '-qm', 'plans work']);
+    await gitOrThrow(source, ['push', '-q', remote, taskBranch, plansBranch]);
+    const plansHead = await gitOrThrow(source, ['rev-parse', plansBranch]);
+    const worktrees = new WorktreeProvider(path.join(dir, 'unused'));
+    const worlds = new WorldRegistry();
+    const open = async (handle: any) => {
+      const world = await worktrees.open(handle);
+      world.destroy = async () => fs.rmSync(handle.root, { recursive: true, force: true });
+      return world;
+    };
+    const target = {
+      async run(command: string) {
+        try {
+          const { stdout, stderr } = await promisify(execFile)('bash', ['-c', command], { env: { ...process.env,
+            GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file://${dir}/.insteadOf`, GIT_CONFIG_VALUE_0: 'git@example:' } });
+          return { stdout, stderr, code: 0 };
+        } catch (error: any) { return { stdout: error.stdout ?? '', stderr: error.stderr ?? '', code: 1 }; }
+      },
+      async writeFile(file: string, bytes: string | Buffer) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); },
+    };
+    worlds.register({ kind: 'checkpoint-cloud', parkable: true, async create(spec) {
+      const root = path.join(dir, `cloud-${spec.generation ?? 1}`);
+      const provisioned = await provisionGitRepos(target, spec, { root, home: dir, sshUrlError: 'ssh only', copyGlobsWarning: '' });
+      return open({ id: task.id, kind: 'checkpoint-cloud', root, base: spec.base,
+        branch: provisioned.repos[0]!.branch, repos: provisioned.repos });
+    }, open });
+    const checkpoints = new WorldCheckpointService(store, worlds, new LocalObjectStore(path.join(dir, 'objects')),
+      new CredentialBroker(new Vault(path.join(dir, 'vault'))));
+    try {
+      const world = await worlds.create('checkpoint-cloud', { taskId: task.id, repos: [ssh, ssh], base: 'main', layout: 'nested',
+        checkouts: [{ name: 'app', base: 'main', branch: taskBranch }, { name: 'plans', base: taskBranch, branch: plansBranch }] });
+      world.handle.meta = { projectId: project.id };
+      world.handle = await store.registerWorld(world.handle, project.id) as typeof world.handle;
+      await world.writeFile('plans/draft.md', 'uncommitted plan');
+      const checkpoint = await checkpoints.checkpoint(world.handle);
+      expect(checkpoint.repos.map((repo) => [repo.branch, repo.base])).toEqual([[taskBranch, 'main'], [plansBranch, taskBranch]]);
+      await world.destroy();
+      const handle = await checkpoints.restore(checkpoint.id, 'checkpoint-cloud');
+      expect(handle.repos!.map((repo) => repo.branch)).toEqual([taskBranch, plansBranch]);
+      const plans = handle.repos![1]!.root;
+      expect((await git(plans, ['branch', '--show-current'])).stdout.trim()).toBe(plansBranch);
+      expect(await gitOrThrow(plans, ['rev-parse', 'HEAD'])).toBe(plansHead);
+      expect(fs.readFileSync(path.join(plans, 'draft.md'), 'utf8')).toBe('uncommitted plan');
+    } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('encrypts a dirty binary delta, restores it into a new generation, and fences the stale generation', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-checkpoint-'));
     const repo = path.join(dir, 'repo');
