@@ -36061,8 +36061,10 @@ function relayHistoryWhat(e) {
 function relayHistoryRows(history) {
   return history.map((e) => {
     const when = new Date(e.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    const detail = [e.version, e.kind === 'service' ? 'installed' : '', e.code ? `code ${e.code}` : '', e.up != null ? `up ${insDuration(e.up * 1000)}` : ''].filter(Boolean).join(' · ');
-    return `<tr><td class="setting-muted">${esc(when)}</td><td title="${esc(e.label)}">${esc(e.label)}</td><td title="${esc(detail)}">${esc(relayHistoryWhat(e))}</td></tr>`;
+    // A flap kept as one row: how many times, and since when.
+    const first = e.count > 1 && e.first ? `${e.count} times since ${new Date(e.first).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '';
+    const detail = [first, e.version, e.kind === 'service' ? 'installed' : '', e.code ? `code ${e.code}` : '', e.up != null ? `up ${insDuration(e.up * 1000)}` : ''].filter(Boolean).join(' · ');
+    return `<tr><td class="setting-muted">${esc(when)}</td><td title="${esc(e.label)}">${esc(e.label)}</td><td title="${esc(detail)}">${esc(relayHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
   }).join('');
 }
 async function hydratePersonalRelay(card) {

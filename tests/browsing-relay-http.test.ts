@@ -376,13 +376,22 @@ describe('what a person and their CLI are told (#1590)', () => {
     expect((await latest.answer()).latest).toBe('1.4.22');
     expect(asked).toBe(1);
     now += 60_000; up = false;
+    expect((await latest.answer()).latest).toBe('1.4.22'); // stale: answered at once while npm is asked again
+    await latest.idle();
+    expect(asked).toBe(2);
     expect((await latest.answer()).latest).toBe('1.4.22'); // the last answer, kept while npm is away
     now += 5 * 60_000;
-    await latest.answer();
-    expect(asked).toBe(2);
+    await latest.answer(); await latest.idle();
+    expect(asked).toBe(2); // a failure waits ten minutes
     now += 5 * 60_000; up = true;
-    await latest.answer();
+    await latest.answer(); await latest.idle();
     expect(asked).toBe(3);
+
+    // A fresh server with npm hanging never holds a request past its short wait (the CLI's budget is longer).
+    const cold = new CliLatest({ fixed: '', waitMs: 200, fetch: (async () => new Promise(() => {})) as unknown as typeof fetch });
+    const started = Date.now();
+    expect(await cold.answer()).toEqual({ relayReconnectsFrom: '1.4.15', update: 'npm install -g @tavya/cli@latest' });
+    expect(Date.now() - started).toBeLessThan(400);
   });
 
   it('My computer names a relay that will stop at the next restart, and once it is off, when it stopped, why and its history', async () => {

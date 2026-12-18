@@ -10,6 +10,10 @@ export const UPDATE_NOTICE_EVERY_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_CHECK_EVERY_MS = 60 * 60 * 1000;
 /** After a failed lookup (offline, npm slow), the next one waits this long, so commands do not each wait on it. */
 const RETRY_AFTER_FAILURE_MS = 10 * 60 * 1000;
+/** The whole lookup (server and npm together) never takes longer than this: a command's exit waits on it at most this long. */
+export const UPDATE_CHECK_BUDGET_MS = 1500;
+/** The tavya server is asked first; npm too only if the server has not answered by then (or cannot say). */
+export const SERVER_HEAD_START_MS = 400;
 
 /** How this copy was installed, stamped by scripts/build-cli.mjs (`define` replaces the global
  * `process.env.TAVYA_PACKAGING`): `npm` (the package) or `binary` (a single executable). Unset when
@@ -43,8 +47,10 @@ export function updateServer(argv: string[] = process.argv.slice(2), env: NodeJS
 
 /**
  * The newest @tavya/cli, asked at most once an hour (remembered in the cache directory) while the
- * command runs: first the tavya server it talks to (`GET /api/cli/latest`, so a network that blocks
- * npm still hears of it), then npm (an older server, a self-host without the route). `notice()` names
+ * command runs: the tavya server it talks to (`GET /api/cli/latest`, so a network that blocks npm
+ * still hears of it), and npm as well if the server has not answered within SERVER_HEAD_START_MS or
+ * cannot say (an older server, a self-host without the route): the first version either gives wins,
+ * and the whole lookup ends within `timeoutMs` (UPDATE_CHECK_BUDGET_MS) whatever happens. `notice()` names
  * it when this copy is older, at most once a day; a slow or failed lookup is silent and never makes
  * an old answer count as fresh (`failedAt` only spaces out the next try).
  */
@@ -56,15 +62,34 @@ export function updateCheck(current: string, options: { now?: number; fetch?: ty
   const recent = (at: number | undefined, within: number) => typeof at === 'number' && at <= now && now - at < within;
   const fresh = recent(state.checkedAt, UPDATE_CHECK_EVERY_MS) || recent(state.failedAt, RETRY_AFTER_FAILURE_MS);
   const latest: Promise<string | undefined> = fresh ? Promise.resolve(state.latest) : (async () => {
+    const budget = options.timeoutMs ?? UPDATE_CHECK_BUDGET_MS;
+    const timers: NodeJS.Timeout[] = [];
+    const after = <T>(ms: number, value: T) => new Promise<T>((resolve) => { const t = setTimeout(resolve, ms, value); t.unref?.(); timers.push(t); });
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(budget)]);
     const ask = async (url: string, field: 'latest' | 'version') => {
       try {
-        const response = await (options.fetch ?? fetch)(url, { headers: { accept: 'application/json' },
-          signal: AbortSignal.timeout(options.timeoutMs ?? 2000) });
+        const response = await (options.fetch ?? fetch)(url, { headers: { accept: 'application/json' }, signal });
         const version = response.ok ? (await response.json() as Record<string, unknown>)[field] : undefined;
         return typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : undefined;
       } catch { return undefined; /* offline, or unreachable: ask again after a while */ }
     };
-    const found = await ask(`${options.server ?? updateServer()}/api/cli/latest`, 'latest') ?? await ask(LATEST, 'version');
+    const SLOW = Symbol('slow');
+    const lookup = (async () => {
+      const server = ask(`${options.server ?? updateServer()}/api/cli/latest`, 'latest');
+      const first = await Promise.race([server, after(Math.min(SERVER_HEAD_START_MS, budget), SLOW)]);
+      if (first !== SLOW) return first ?? ask(LATEST, 'version');
+      // The server is slow: npm too, and whichever names a version first.
+      const npm = ask(LATEST, 'version');
+      return new Promise<string | undefined>((resolve) => {
+        let left = 2;
+        for (const answer of [server, npm]) void answer.then((version) => { if (version) resolve(version); else if (!--left) resolve(undefined); });
+      });
+    })();
+    // The budget holds even if a request ignores its abort signal.
+    const found = await Promise.race([lookup, after(budget, undefined)]);
+    stop.abort();
+    for (const timer of timers) clearTimeout(timer);
     save(found ? { ...state, checkedAt: now, latest: found, failedAt: undefined } : { ...state, failedAt: now });
     return found ?? state.latest;
   })();

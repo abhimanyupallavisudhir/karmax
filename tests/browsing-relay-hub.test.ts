@@ -22,7 +22,7 @@ import { RelayHub, relayCloseLine } from '../src/gateway/relay-hub.js';
 // @ts-expect-error a plain .mjs module shipped into the task's computer beside the sign-in handover helper
 import { routeThroughRelay } from '../src/autonomy/relay-route.mjs';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
-import { relayCannotReconnect, relayKind, relayStatusText, relayStoppedWhy } from '../src/domain/browsing-relay.js';
+import { addRelayEvents, relayCannotReconnect, relayKind, relayStatusText, relayStoppedWhy } from '../src/domain/browsing-relay.js';
 import { appendRelayEvents, deleteRelayData, relayEvents, saveRelayBinding } from '../src/platform/relays.js';
 
 const DAY_MS = 86_400_000;
@@ -56,7 +56,7 @@ function fakeStore(opts: { people?: Record<string, string>; members?: string[]; 
 }
 
 /** The hub behind a WebSocket server, admitting `/ws/relay?user=<id>` and `/ws/relay/task` with a bearer `task:<id>`. */
-async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number;
+async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceMs?: number; signInCheckMs?: number; now?: () => number;
   /** Where each person's relay is seen from now (their network), over the URL's `ip`. */
   network?: Record<string, string>;
   /** Each relay's sign-in re-check (default: none, as for a relay without one). */
@@ -66,7 +66,7 @@ async function hubServer(store: ReturnType<typeof fakeStore>, opts: { dropGraceM
   const settled: string[] = [];
   const hub = new RelayHub({ store: store as any, tokens: { verify: async (token: string) => token.startsWith('task:') && !revoked.has(token)
     ? { taskId: token.slice(5), kind: 'agent' } as any : undefined }, recheckMs: 200, dropGraceMs: opts.dropGraceMs ?? 300,
-    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}),
+    ...(opts.signInCheckMs ? { signInCheckMs: opts.signInCheckMs } : {}), ...(opts.now ? { now: opts.now } : {}),
     presence: { tell: async (taskId, text, { wake }) => { told.push({ taskId, text, wake }); }, settled: async (request) => { settled.push(request.id); } } });
   const revoked = new Set<string>();
   const server = http.createServer();
@@ -814,6 +814,53 @@ describe('a person’s relay history (kept in the store, so a drop is explained 
     await deleteRelayData(store as any, 'ada');
     expect(store.kv.has('relay:events:ada')).toBe(false);
     expect(store.kv.has('relay:events:bob')).toBe(true);
+  });
+});
+
+describe('a flapping relay (a frozen network every 20 s, a crash loop)', () => {
+  it('a 30-minute flap is one counted pair, written at most every 30 s, and the history before it is kept', async () => {
+    const store = fakeStore();
+    let clock = Date.UTC(2026, 11, 18, 20);
+    // The history before the flap: 150 events of the day before, on 75 different computers (so none of it repeats).
+    const earlier = Array.from({ length: 150 }, (_, i) => ({ at: clock - DAY_MS + i * 60_000, event: (i % 2 ? 'closed' : 'online') as 'online' | 'closed',
+      relay: `before-${i >> 1}`, label: `computer ${i >> 1}`, version: 'cli 1.4.22', kind: 'cli' as const, ...(i % 2 ? { code: 1000, closer: 'relay' as const, reason: 'turned off' } : {}) }));
+    await appendRelayEvents(store as any, 'ada', earlier, clock);
+    let writes = 0;
+    const cas = store.kvCompareAndSet;
+    store.kvCompareAndSet = async (...args) => { if (args[0] === 'relay:events:ada') writes++; return cas(...args); };
+    const { hub, url } = await hubServer(store, { now: () => clock });
+    for (let i = 0; i < 90; i++) { // 90 × 20 s = 30 minutes
+      const r = await rawRelay(url, 'ada', { version: 'cli 1.4.22', instance: 'ada-flapping-1' });
+      clock += 10_000;
+      r.ws.terminate(); // dies without a close, as a frozen network or a killed process
+      await until(() => !hub.relayStatus('ada').online);
+      clock += 10_000;
+    }
+    // 180 events; the cap allows a short burst, then one write per 30 s of the hub's clock.
+    expect(writes).toBeLessThanOrEqual(4 + 30 * 60 / 30 + 1);
+    await hub.settleHistory();
+    const history = await relayEvents(store as any, 'ada', clock);
+    expect(history.slice(0, 150)).toEqual(earlier);
+    expect(history).toHaveLength(152);
+    expect(history[150]).toMatchObject({ event: 'online', relay: 'ada-flapping-1' });
+    expect(history[151]).toMatchObject({ event: 'closed', closer: 'network', code: 1006, count: 90,
+      first: Date.UTC(2026, 11, 18, 20, 0, 10), at: Date.UTC(2026, 11, 18, 20, 29, 50), up: 10 });
+    expect(store.kv.get('relay:events:ada')!.length).toBeLessThan(40_000);
+  });
+
+  it('collapses only identical connect-then-close repeats', () => {
+    const at = Date.UTC(2026, 11, 18);
+    const on = (t: number, extra = {}) => ({ at: at + t, event: 'online' as const, relay: 'r', label: 'L', version: 'cli 1.4.22', kind: 'cli' as const, ...extra });
+    const off = (t: number, extra = {}) => ({ at: at + t, event: 'closed' as const, relay: 'r', label: 'L', version: 'cli 1.4.22', kind: 'cli' as const,
+      code: 1006, closer: 'network' as const, ...extra });
+    const flap = addRelayEvents([], [on(0), off(1), on(2), off(3), on(4), off(5)], at + 10);
+    expect(flap).toEqual([on(0), { ...off(5), count: 3, first: at + 1 }]);
+    // A different ending, another network, another version: kept as they are.
+    expect(addRelayEvents(flap, [on(6), off(7, { closer: 'relay', code: 1000, reason: 'turned off' })], at + 10)).toHaveLength(4);
+    expect(addRelayEvents(flap, [on(6, { networkChanged: true }), off(7)], at + 10)).toHaveLength(4);
+    expect(addRelayEvents(flap, [on(6, { version: 'cli 1.4.23' }), off(7, { version: 'cli 1.4.23' })], at + 10)).toHaveLength(4);
+    // Still online after the repeats: the history ends online.
+    expect(addRelayEvents(flap, [on(6)], at + 10).at(-1)).toEqual(on(6));
   });
 });
 

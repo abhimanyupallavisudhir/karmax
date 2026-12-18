@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { cliVersionOf, olderVersion } from '../src/domain/cli-version.js';
-import { longRunning, updateCheck, updateCheckWanted, updateCommand, updateServer } from '../src/cli/update.js';
+import { longRunning, SERVER_HEAD_START_MS, UPDATE_CHECK_BUDGET_MS, updateCheck, updateCheckWanted, updateCommand, updateServer } from '../src/cli/update.js';
 
 let cache: string;
 const previous = process.env.TAVYA_CACHE_DIR;
@@ -85,6 +85,44 @@ it('asks the tavya server it talks to first, npm only when the server cannot say
   expect(await updateCheck('1.4.11', { now, fetch: both, server: SERVER }).notice())
     .toBe('tavya 1.4.22 is out (this is 1.4.11): npm install -g @tavya/cli@latest');
   expect(calls).toEqual([`${SERVER}/api/cli/latest`]);
+});
+
+it('never waits beyond its budget: npm joins a slow server, either may answer, and nothing that hangs holds the exit', async () => {
+  const now = Date.UTC(2026, 11, 18);
+  /** A request that never answers and ignores its abort signal (the worst a network or a fetch can do). */
+  const hang = () => new Promise<Response>(() => {});
+  const timed = async (fetch: typeof globalThis.fetch, current = '1.4.11') => {
+    const started = Date.now();
+    fs.rmSync(path.join(cache, 'update-check.json'), { force: true });
+    const notice = await updateCheck(current, { now, fetch, server: SERVER }).notice();
+    return { notice, ms: Date.now() - started };
+  };
+  const calls: string[] = [];
+  // The server hangs: npm is asked after the server's head start and answers.
+  const serverHangs = (async (url: string) => { calls.push(String(url)); return String(url).startsWith(SERVER) ? hang() : Response.json({ version: '1.4.22' }); }) as unknown as typeof fetch;
+  let run = await timed(serverHangs);
+  expect(run.notice).toMatch(/^tavya 1\.4\.22 is out/);
+  expect(calls).toEqual([`${SERVER}/api/cli/latest`, NPM]);
+  expect(run.ms).toBeGreaterThanOrEqual(SERVER_HEAD_START_MS - 20);
+  expect(run.ms).toBeLessThan(UPDATE_CHECK_BUDGET_MS);
+  // The server answers late but before npm: its answer counts.
+  const serverLate = (async (url: string) => String(url).startsWith(SERVER)
+    ? new Promise<Response>((r) => setTimeout(() => r(Response.json({ latest: '1.4.23' })), SERVER_HEAD_START_MS + 100)) : hang()) as unknown as typeof fetch;
+  expect((await timed(serverLate)).notice).toMatch(/^tavya 1\.4\.23 is out/);
+  // Both hang: silent, at the budget and no later; and the next command does not wait on it again for ten minutes.
+  run = await timed((async () => hang()) as unknown as typeof fetch);
+  expect(run.notice).toBeUndefined();
+  expect(run.ms).toBeGreaterThanOrEqual(UPDATE_CHECK_BUDGET_MS - 20);
+  expect(run.ms).toBeLessThan(UPDATE_CHECK_BUDGET_MS + 300);
+  const again = Date.now();
+  expect(await updateCheck('1.4.11', { now: now + 60_000, fetch: (async () => hang()) as unknown as typeof fetch, server: SERVER }).notice()).toBeUndefined();
+  expect(Date.now() - again).toBeLessThan(100);
+  // A server that cannot say (an older one, 404) hands over to npm at once, not after the head start.
+  calls.length = 0;
+  const old = registry('1.4.22');
+  run = await timed(old.fetch);
+  expect(run.notice).toMatch(/^tavya 1\.4\.22 is out/);
+  expect(run.ms).toBeLessThan(SERVER_HEAD_START_MS);
 });
 
 it('prints the notice at most once a day, however many commands run or however long a relay runs', async () => {

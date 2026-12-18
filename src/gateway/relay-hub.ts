@@ -32,7 +32,7 @@ import { chooseRelay, pickComputer, relayBackText, relayCannotReconnect, relayCl
   type RelayDropCause, type RelayEvent, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
 import { withTimeout } from '../util/timeout.js';
 import { appendRelayEvents, flushRelayLog, latestRelayEvents, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests,
-  relaySettings, saveRelayBinding, saveRelayDrop, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
+  relaySettings, saveRelayBinding, saveRelayDrop, accountClosed, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
 
 interface RelayConn {
   /** The relay process's own id (from its hello; stable across its reconnects). */
@@ -104,6 +104,10 @@ export interface RelayPresence {
 const HUB_STREAM_CAP = 512;
 /** How long a relay may be gone before the agents using it are told: a reconnect (backoff ≤ 30 s) fits inside. */
 export const RELAY_DROP_GRACE_MS = 90_000;
+/** A person's relay history is written at most once this often (events in between wait and go in one write)… */
+export const RELAY_HISTORY_WRITE_MS = 30_000;
+/** …after a burst of this many (a connect and a close, a reconnect: written as they happen). */
+export const RELAY_HISTORY_BURST = 4;
 /** A task that went through a relay this recently is "using" it, and hears when it drops. */
 export const RELAY_IN_USE_MS = 24 * 3_600_000;
 /** A binding's last use is written at most this often. */
@@ -149,12 +153,17 @@ export class RelayHub {
   /** History events not yet written, per person, and the chain that writes them (never awaited by the hub's own work). */
   private unwritten = new Map<string, RelayEvent[]>();
   private writing: Promise<void> = Promise.resolve();
+  /** The per-person write cap: when each person's history was last written, and the write waiting for the cap to pass. */
+  private lastWrite = new Map<string, { tokens: number; at: number }>();
+  private writeTimers = new Map<string, NodeJS.Timeout>();
   /** Where each person's last relay connected from (this process's view), for the history's network-change flag. */
   private lastAddress = new Map<string, string>();
   private readonly startedAt: number;
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
-    pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number }) {
+    pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number;
+    /** At most one write of a person's relay history this often (default RELAY_HISTORY_WRITE_MS). */
+    historyWriteMs?: number }) {
     const ping = setInterval(() => this.heartbeat(), deps.pingMs ?? 25_000);
     const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
@@ -289,6 +298,34 @@ export class RelayHub {
     }
   }
 
+  /**
+   * Their account is closing (wiki features/browsing-relay § History): every
+   * relay of theirs stops now, telling them why, and leaves nothing behind (no
+   * close in the history, no drop to report, no pending write) for the erasure
+   * to miss. Returns once the sockets are closed.
+   */
+  async closeAccount(userId: string): Promise<void> {
+    clearTimeout(this.dropTimers.get(userId));
+    this.dropTimers.delete(userId);
+    clearTimeout(this.writeTimers.get(userId));
+    this.writeTimers.delete(userId);
+    this.unwritten.delete(userId);
+    this.lastAddress.delete(userId);
+    this.lastWrite.delete(userId);
+    const closing = this.online(userId).map((conn) => {
+      conn.recorded = true; // no close event
+      conn.retired = true;  // no drop to tell anyone about
+      const closed = new Promise<void>((resolve) => { if (conn.ws.readyState === 3) resolve(); else conn.ws.once('close', () => resolve()); });
+      this.sendControl(conn.ws, { type: 'refused', reason: 'account-closed', message: 'Stopped: this tavya account was closed.' });
+      try { conn.ws.close(4403, 'account closed'); } catch { /* closed */ }
+      // A relay that never answers the close still goes: its socket is ended after a second.
+      setTimeout(() => { try { conn.ws.terminate(); } catch { /* gone */ } }, 1000).unref();
+      return closed;
+    });
+    await Promise.all(closing);
+    await this.settleHistory();
+  }
+
   /** What the owner's profile shows of their relay now: the computer a new session would use, and every one online. */
   relayStatus(userId: string): { online: boolean; label?: string; version?: string; since?: number; caps?: RelayConn['caps']; lan?: number;
     connections?: number; tasks?: Array<{ taskId: string; taskNum?: number; host: string }>;
@@ -373,6 +410,7 @@ export class RelayHub {
   private async dropped(owner: string, drop: { at: number; cause: RelayDropCause; label: string; version?: string }) {
     if (this.online(owner).length) return;
     const store = this.deps.store;
+    if (await accountClosed(store, owner)) return;
     const since = this.now() - RELAY_IN_USE_MS;
     const requests = await relayRequests(store, { owner });
     const askingOn = new Set(requests.filter((r) => r.want === 'online' && r.status === 'pending').map((r) => r.taskId));
@@ -656,27 +694,64 @@ export class RelayHub {
 
   // ── the person's relay history (wiki features/browsing-relay § History) ──
 
-  /** Events written so far (tests; close). */
+  /** Write every event still waiting (on the cap or in flight) now (tests; close). */
   async settleHistory(): Promise<void> {
+    for (const [owner, timer] of this.writeTimers) { clearTimeout(timer); this.writeTimers.delete(owner); this.chainWrite(owner); }
     // A write may queue another (an online event waits for the address it compares with): wait until nothing new was queued.
-    for (let seen = this.writing; ; seen = this.writing) { await seen; if (seen === this.writing) return; }
+    for (let seen = this.writing; ; seen = this.writing) {
+      await seen;
+      if (seen !== this.writing) continue;
+      if (!this.writeTimers.size) return;
+      for (const [owner, timer] of this.writeTimers) { clearTimeout(timer); this.writeTimers.delete(owner); this.chainWrite(owner); }
+    }
   }
 
+  /**
+   * An event for a person's history, written at once unless the person's
+   * writes are over their cap (a few at once, then one per
+   * RELAY_HISTORY_WRITE_MS): events in between wait and go in one write, so a
+   * relay reconnecting in a loop costs the store a write every half minute at
+   * most, however fast it loops, and its repeats collapse (addRelayEvents).
+   */
   private record(owner: string, event: RelayEvent) {
     const list = this.unwritten.get(owner) ?? [];
     list.push(event);
     this.unwritten.set(owner, list);
-    this.writing = this.writing.then(() => this.writeHistory());
+    const wait = this.writeWait(owner);
+    const waiting = this.writeTimers.get(owner);
+    if (waiting && wait > 0 && !this.closing) return;
+    clearTimeout(waiting);
+    this.writeTimers.delete(owner);
+    if (wait <= 0 || this.closing) { this.chainWrite(owner); return; }
+    const timer = setTimeout(() => { this.writeTimers.delete(owner); this.chainWrite(owner); }, wait);
+    timer.unref();
+    this.writeTimers.set(owner, timer);
   }
 
-  /** Write what is waiting, one row per person: several events since the last write are one write. Failures are logged, never thrown. */
-  private async writeHistory() {
-    const batch = [...this.unwritten];
-    this.unwritten.clear();
-    for (const [owner, events] of batch) {
-      await appendRelayEvents(this.deps.store, owner, events, this.now())
-        .catch((error) => console.warn(`[relay] could not add to ${owner}’s relay history:`, error?.message ?? error));
-    }
+  /** How long until this person's history may be written again: a burst of RELAY_HISTORY_BURST writes, then one per interval. */
+  private writeWait(owner: string): number {
+    const every = this.deps.historyWriteMs ?? RELAY_HISTORY_WRITE_MS;
+    const bucket = this.lastWrite.get(owner);
+    if (!bucket || every <= 0) return 0;
+    const tokens = Math.min(RELAY_HISTORY_BURST, bucket.tokens + (this.now() - bucket.at) / every);
+    return tokens >= 1 ? 0 : Math.ceil((1 - tokens) * every);
+  }
+
+  private chainWrite(owner: string) {
+    const every = this.deps.historyWriteMs ?? RELAY_HISTORY_WRITE_MS;
+    const bucket = this.lastWrite.get(owner);
+    const tokens = !bucket || every <= 0 ? RELAY_HISTORY_BURST : Math.min(RELAY_HISTORY_BURST, bucket.tokens + (this.now() - bucket.at) / every);
+    this.lastWrite.set(owner, { tokens: Math.max(0, tokens - 1), at: this.now() });
+    this.writing = this.writing.then(() => this.writeHistory(owner));
+  }
+
+  /** Write what is waiting for one person in one write. Failures are logged, never thrown. */
+  private async writeHistory(owner: string) {
+    const events = this.unwritten.get(owner);
+    if (!events?.length) return;
+    this.unwritten.delete(owner);
+    await appendRelayEvents(this.deps.store, owner, events, this.now())
+      .catch((error) => console.warn(`[relay] could not add to ${owner}’s relay history:`, error?.message ?? error));
   }
 
   private eventOf(conn: RelayConn, event: RelayEvent['event']): RelayEvent {

@@ -5907,7 +5907,8 @@ export class Gateway {
         if (authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length)
           return this.json(res, 403, { error: 'Account erasure requires unscoped installation user:write authority.' });
         if (!this.deps.identity) return this.json(res, 503, { error: 'identity service unavailable' });
-        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker);
+        const service = new AccountErasureService(store, this.deps.identity, this.deps.broker, undefined,
+          { fenced: async (id) => { await this.relayHub?.closeAccount(id); } });
         try {
           if (p === '/api/users/erasure-cases' && method === 'GET') return this.json(res, 200, await service.list());
           if (!erasureRoute) return this.json(res, 405, { error: 'method not allowed' });

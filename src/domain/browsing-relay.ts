@@ -337,8 +337,16 @@ export interface RelayEvent {
   closer?: RelayCloser;
   /** closed by tavya: why (`restarting`, `heartbeat`, `replaced`, `reconnected`, `sign-in revoked`, `turned-off`); by the relay: its words. */
   reason?: string;
-  /** closed: seconds it was up. */
+  /** closed: seconds it was up (the last time, when `count` > 1). */
   up?: number;
+  /**
+   * closed: the same connect-then-close happened this many times in a row (a
+   * relay flapping: a frozen network every 20 s, a crash loop), kept as one
+   * pair: the `online` before it is the first connect, `first` the first
+   * close, `at` the last.
+   */
+  count?: number;
+  first?: number;
 }
 
 /** Events kept per person: the newest this many, and none older than RELAY_EVENTS_DAYS. */
@@ -349,6 +357,31 @@ export const RELAY_EVENTS_DAYS = 30;
 export function boundRelayEvents(events: readonly RelayEvent[], now: number): RelayEvent[] {
   const cutoff = now - RELAY_EVENTS_DAYS * 86_400_000;
   return events.filter((event) => event.at >= cutoff).sort((a, b) => a.at - b.at).slice(-RELAY_EVENTS_LIMIT);
+}
+
+/** Whether two connects look alike (the same computer and program, from the same kind of network): a flap repeats them. */
+function sameOnline(a: RelayEvent, b: RelayEvent): boolean {
+  return a.event === 'online' && b.event === 'online' && a.label === b.label && a.version === b.version && a.kind === b.kind
+    && !!a.networkChanged === !!b.networkChanged;
+}
+
+/**
+ * Append events to a history, collapsing repeats: a connect-then-close the same
+ * as the one before it (same computer, version, close code, closer and reason)
+ * only counts up that one (`count`, `first`), so a flapping relay costs one pair
+ * however long it flaps, and the history before it is kept.
+ */
+export function addRelayEvents(events: readonly RelayEvent[], added: readonly RelayEvent[], now: number): RelayEvent[] {
+  const out = [...events];
+  for (const event of added) {
+    const [online, closed, again] = out.slice(-3);
+    if (event.event === 'closed' && online && closed?.event === 'closed' && again && sameOnline(online, again)
+      && closed.code === event.code && closed.closer === event.closer && closed.reason === event.reason
+      && closed.label === event.label && closed.version === event.version) {
+      out.splice(-2, 2, { ...event, count: (closed.count ?? 1) + 1, first: closed.first ?? closed.at });
+    } else out.push(event);
+  }
+  return boundRelayEvents(out, now);
 }
 
 /** Who closed it and why, from the close the hub saw (`endedBy` is tavya's own reason). */
