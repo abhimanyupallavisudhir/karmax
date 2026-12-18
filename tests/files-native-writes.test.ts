@@ -10,6 +10,7 @@ import { forgetReads, storedRef } from '../src/world/restic-engine.js';
 import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js';
 import { checkRepositoryUsage } from '../src/store/repository-usage.js';
 import { projectActivity } from '../src/store/file-activity.js';
+import { writeBudget } from '../src/world/restic-native/index.js';
 
 // Files' data edits written natively (wiki planned/files-drive D1, B1): one
 // new version per batch (or per burst of batches), made from the change
@@ -283,6 +284,74 @@ it('refuses new data past the organization’s storage quota, saying so', async 
     .toMatchObject({ status: 507, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
   expect((await f.store.getResourceAttachment(located.id))!.currentRevisionId ?? undefined).toBeUndefined();
 }, 120_000);
+
+// A native write that fails part way (wiki planned/files-drive § Native writer
+// failures; the CEO's review of PR 1368, items 6 and 12): the packs it stored
+// go at once (the usage totals with them) and the next upkeep prunes the rest;
+// a storage that stops answering fails it after the stall time, releasing
+// the write budget and the lock.
+/** A PostgreSQL URL with a schema of its own. */
+async function freshSchema(url: string): Promise<string> {
+  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = async (sql: string) => { const client = new Pool({ connectionString: url }); try { await client.query(sql); } finally { await client.end(); } };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.push(() => admin(`DROP SCHEMA ${schema} CASCADE`));
+  const scoped = new URL(url);
+  scoped.searchParams.set('options', `-c search_path=${schema}`);
+  return scoped.toString();
+}
+
+describe.each([{ name: 'SQLite', url: undefined as string | undefined },
+  ...(process.env.KARMAX_TEST_POSTGRES_URL ? [{ name: 'PostgreSQL', url: process.env.KARMAX_TEST_POSTGRES_URL }] : [])])('a native write that fails ($name)', ({ url }) => {
+  const dataFiles = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.store.listRepositoryFiles(`${f.data.id}@default`, 'data')).map((file) => file.name).sort();
+  const usage = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    Number(((await f.store.db.prepare('SELECT SUM(bytes) AS bytes FROM resource_repository_usage WHERE attachmentId=?').get(f.data.id)) as any)?.bytes ?? 0);
+
+  it('part way leaves nothing it stored counted, and schedules the prune', async () => {
+    const f = await fixture(url ? { store: await freshSchema(url) } : {});
+    const big = await f.upload(crypto.randomBytes(40 * 1024 * 1024));
+    const [files, bytes] = [await dataFiles(f), await usage(f)];
+    await f.store.kvDelete(`restic-prune:${f.data.id}@default`);
+    // The storage fails the second pack (a full disk, an outage).
+    const put = f.objects.put.bind(f.objects);
+    let packs = 0;
+    vi.spyOn(f.objects, 'put').mockImplementation(async (key, data, ...rest) => {
+      if (key.includes('/data/') && ++packs === 2) throw new Error('the storage is unavailable');
+      return put(key, data, ...rest);
+    });
+    const failed = await f.change([{ op: 'write', path: 'site/data/raw/big.bin', upload: big }]);
+    expect(failed.status).toBeGreaterThanOrEqual(500);
+    expect(packs).toBeGreaterThanOrEqual(2);
+    expect(await dataFiles(f)).toEqual(files);
+    expect(await usage(f)).toBe(bytes);
+    expect(await checkRepositoryUsage(f.store.db)).toEqual([]);
+    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeTruthy();
+    expect(await f.store.listRepositoryFiles(`${f.data.id}@default`, 'locks')).toEqual([]);
+    expect(writeBudget.held).toBe(0);
+    // The upkeep's prune runs, and the data is whole.
+    expect(await f.resources.pruneRepositories()).toBe(1);
+    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeFalsy();
+    expect(await f.read('site/data/raw/pages/a.txt')).toBe('alpha\n');
+  }, 120_000);
+
+  it('when the storage stops answering, fails after the stall time, releasing its share of the write budget and the lock', async () => {
+    const f = await fixture(url ? { store: await freshSchema(url) } : {});
+    const previous = process.env.KARMAX_RESTIC_NATIVE_STALL_MS;
+    process.env.KARMAX_RESTIC_NATIVE_STALL_MS = '500';
+    cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_STALL_MS; else process.env.KARMAX_RESTIC_NATIVE_STALL_MS = previous; });
+    const big = await f.upload(crypto.randomBytes(20 * 1024 * 1024));
+    await f.store.kvDelete(`restic-prune:${f.data.id}@default`);
+    const put = f.objects.put.bind(f.objects);
+    vi.spyOn(f.objects, 'put').mockImplementation(async (key, data, ...rest) => key.includes('/data/') ? new Promise(() => {}) : put(key, data, ...rest));
+    const started = Date.now();
+    const failed = await f.change([{ op: 'write', path: 'site/data/raw/big.bin', upload: big }]);
+    expect(failed).toMatchObject({ status: 409, body: { error: 'raw_data: nothing was saved (its storage stopped answering): try again.' } });
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(writeBudget.held).toBe(0);
+    expect(await f.store.listRepositoryFiles(`${f.data.id}@default`, 'locks')).toEqual([]);
+    expect(await f.store.kvGet(`restic-prune:${f.data.id}@default`)).toBeTruthy();
+  }, 120_000);
+});
 
 // The write path's SQL (the repository's files and locks, the quota, the
 // pending writes, the revision's compare-and-swap, the save lease) on

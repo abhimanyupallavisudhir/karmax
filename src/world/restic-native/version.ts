@@ -50,6 +50,10 @@ export interface WriteOptions {
   /** Refuse new data past the organization's quota. */
   quota: boolean;
   lock?: LockOptions;
+  /** Called, still under the lock, when the write fails after sending
+   * anything to be stored: the packs it stored that no index lists are
+   * removed already (RepositoryWriter.abandon); a prune takes the rest. */
+  schedulePrune?: () => Promise<void>;
   /** Time, for tests. */
   now?: () => number;
 }
@@ -75,13 +79,16 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     }
     return { baseSnapshots, editor: await TreeEditor.open(repository, roots, now) };
   });
+  const writer = new RepositoryWriter(repository, { quota: options.quota, held: () => lock.check() });
   try {
     const { baseSnapshots, editor } = lock.settled;
     const partOf = options.partOf;
     const before = new Map(editor.entries().map((node) => [node.name, partOf?.(node)]));
-    const writer = new RepositoryWriter(repository, { quota: options.quota, held: () => lock.check() });
     const results: BatchResult[] = [];
+    /** A refused batch stored blobs that nothing will name (they go into the index with the rest): a prune takes them. */
+    let refusedStored = false;
     for (const batch of batches) {
+      const stored = writer.stats.dataBlobs + writer.stats.treeBlobs;
       try {
         const edits: TreeEdit[] = [];
         for (const edit of batch) {
@@ -97,8 +104,10 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
           throw error;
         }
         results.push({ ok: false, error });
+        if (writer.stats.dataBlobs + writer.stats.treeBlobs > stored) refusedStored = true;
       }
     }
+    if (refusedStored) await options.schedulePrune?.();
     if (!results.some((result) => result.ok)) {
       await writer.flush();
       return { files: base?.files ?? 0, bytes: base?.bytes ?? 0, added: writer.stats.dataAddedPacked, fresh: [], results, stats: writer.stats };
@@ -173,7 +182,19 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     }
     const files = Object.values(parts).reduce((sum, part) => sum + part.files, 0), bytes = Object.values(parts).reduce((sum, part) => sum + part.bytes, 0);
     return { parts, files, bytes, added: writer.stats.dataAddedPacked, fresh, results, stats: writer.stats };
+  } catch (error) {
+    await abandoned(writer, error, options.schedulePrune);
+    throw error;
   } finally { await lock.release(); }
+}
+
+/** A write that failed: what its writer stored and no index lists goes now;
+ * if it sent anything, a prune is asked for (the rest, and anything stored
+ * after it gave up waiting). Never hides the write's own error. */
+export async function abandoned(writer: RepositoryWriter, error: unknown, schedulePrune?: () => Promise<void>): Promise<void> {
+  await writer.abandon(error).catch(() => undefined);
+  if (writer.stored) await schedulePrune?.().catch((failure: unknown) =>
+    console.warn(`native restic writer: prune not scheduled: ${failure instanceof Error ? failure.message : String(failure)}`));
 }
 
 /** Blobs an upload stored, if every one is still there (the index was read

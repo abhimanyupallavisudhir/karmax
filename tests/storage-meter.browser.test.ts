@@ -5,6 +5,9 @@ import type { Browser, Page } from 'playwright';
 import { launchChromium, openConsole } from './helpers/browser.js';
 import { projectFilesFixture } from './helpers/project-files-fixture.js';
 
+/** The page's own, inside page.evaluate. */
+declare const document: any;
+
 // The organization's storage meter in Files (wiki features/project-files §
 // Storage meter, planned/files-drive D5), driven in the shipped console against
 // a real gateway: "X of Y" with a small bar at the end of the Files bar, at the
