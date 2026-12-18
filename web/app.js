@@ -40617,7 +40617,7 @@ async function wirePushDevices() {
 // yet (an old sign-in) offers "Sign in again" in place, which keeps this session.
 function accountLinksHtml(state) {
   const row = (label, value, actions) => `<div class="setting-row account-link"><span class="setting-label">${label}</span><span class="setting-value setting-muted">${value}</span><span class="setting-actions">${actions}</span></div>`;
-  const who = (person) => `${esc(person.name)}${person.email ? ` <span class="setting-muted">${esc(person.email)}</span>` : ''}`;
+  const who = (person) => `<span${person.email ? ` title="${esc(person.email)}"` : ''}>${esc(person.name)}</span>`;
   return `<div class="setting-row"><span class="setting-label nowrap">Linked accounts ${policyTip('Your other tavya accounts. Their high and critical asks alert here too, with just the title and a link.')}</span>
       <span class="setting-value"></span>
       <span class="setting-actions"><button class="btn sm" type="button" id="account-link-add">Link</button></span></div>

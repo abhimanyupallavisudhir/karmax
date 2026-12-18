@@ -39,6 +39,8 @@ const PASSWORD = 'correct horse battery staple 96';
 const bus = new KarmaxBus();
 const vapid = generateVapidKeys();
 const PUSH_SETTLE_MS = 500;
+/** KARMAX_SCREENSHOT_DIR=<dir>: screens of the linked-accounts settings, a linked alert and the other-account page. */
+const shots = process.env.KARMAX_SCREENSHOT_DIR;
 
 /** Workflow stand-in: escalate_to_human stops a run and starts the next; nothing else is asked of it. */
 const client = { workflow: {
@@ -254,6 +256,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       expect(one.title).toBe('Verify the domain');
       await expect.poll(() => banners(a.page).count(), { timeout: 10_000 }).toBe(1);
       expect(await banners(a.page).innerText()).toContain('for Nisada');
+      if (shots) await a.page.screenshot({ path: `${shots}/linked-alert.png` });
       // Its own profile rings too: two profiles on one machine both ring (a stated trade-off).
       await exactlyOne(b.page, pushTag(task.id));
       // What reached this profile's push service: the title and the link, never the ask's words.
@@ -266,6 +269,7 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
       await a.page.goto(`${g.url}${linked[0]!.message.url}`);
       await expect.poll(() => a.page.locator('.other-account').innerText().catch(() => ''), { timeout: 10_000 }).toContain('Open in your Nisada window');
       expect(await a.page.locator('#other-account-url').inputValue()).not.toContain('as=');
+      if (shots) await a.page.screenshot({ path: `${shots}/other-account.png` });
       expect((await consoleRequest(a.context, g.url, 'GET', '/api/session')).user.id).toBe(main.user.id);
       // Read in its own account: both profiles' notifications go.
       const row = (await g.store.listInbox(second.user.id, second.organization.id)).find((item) => item.taskId === task.id)!;
@@ -286,6 +290,10 @@ it('one alert per ask wherever the page is, for a linked account too, and Profil
     await it_step('Profile\'s Test is a real ask: the arrival path shows it, the push replaces the popup, the toast says what happened', async () => {
       await a.page.goto(`${g.url}/profile#notifications`);
       await a.page.locator('[data-notify-test="critical"]').waitFor();
+      if (shots) {
+        await a.page.locator('.account-link').first().waitFor();
+        await a.page.locator('#notifications').screenshot({ path: `${shots}/linked-accounts.png` });
+      }
       const soundsBefore = await sounds(a.page);
       await a.page.locator('[data-notify-test="critical"]').click();
       const tag = pushTag(testAskTaskId(main.user.id));
