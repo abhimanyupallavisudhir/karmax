@@ -63,7 +63,7 @@ async function render() {
   $('give-open').hidden = !state.online || !here?.site || here.category === 'tavya' || !$('give').hidden || !/^https?:/.test(url ?? '');
   if (state.online && !givenLoaded) { givenLoaded = true; void loadGiven(); }
 
-  $('other-sites').value = state.policy.otherSites === 'allow' ? 'allow' : 'ask';
+  $('other-sites').value = state.policy.otherSites === 'ask' ? 'ask' : 'allow';
   const sites = Object.entries(state.policy.sites ?? {}).sort(([a], [b]) => a.localeCompare(b));
   $('sites-count').textContent = sites.length ? String(sites.length) : '';
   const list = $('sites');
@@ -87,7 +87,7 @@ async function render() {
       return button;
     };
     row.append(name, access,
-      toggle('approvals', 'A', 'Your Authorizer approves sending, buying, deleting and account changes here (else you do)'),
+      toggle('approvals', 'A', 'Your Authorizer approves actions here (never payments)'),
       toggle('downloads', '↓', 'Allow downloads from this site'),
       toggle('uploads', '↑', 'Allow agents to upload files here without asking'));
     list.append(row);

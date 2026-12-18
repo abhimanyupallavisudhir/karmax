@@ -315,6 +315,42 @@ fetch(url + '/json/version').then(r => r.json()).then(s => console.log(JSON.stri
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // A VM world (AWS, Agent37, Hetzner, Fly, Google Cloud) keeps its files
+  // across a park and boots afresh on every wake, handing out the same pids.
+  // Chrome's SingletonLock and the owner record, both written by the last
+  // boot's browser, then name a pid that some other process holds now: on
+  // DharmaArtha's worlds after 2026-12-15, the agent itself, SIGTERMed 1–2 s
+  // into its turn (exit 143). A pid names a browser only while that process
+  // runs on the profile.
+  it.each([
+    ['its owner record names that pid too', true],
+    ['no owner record', false],
+  ])('leaves alone a process that took the pid of the last boot\'s browser (%s)', async (_name, recorded) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-browser-reboot-'));
+    const { chrome, mcp } = fakeChrome(dir);
+    const profile = path.join(dir, 'profile');
+    fs.mkdirSync(profile, { mode: 0o700 });
+    // Whatever runs at that pid now: not a browser, not on the profile, in no job (an agent's harness).
+    const bystander = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(143)); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+    fs.symlinkSync(`${os.hostname()}-${bystander.pid}`, path.join(profile, 'SingletonLock'));
+    const port = await freePort();
+    if (recorded) fs.writeFileSync(path.join(profile, '.karmax-browser-owner.json'), JSON.stringify({ port, pid: bystander.pid }));
+    try {
+      const env = { ...process.env, KARMAX_CDP_PORT: String(port), KARMAX_CDP_CHROME: chrome, KARMAX_CDP_MCP_BIN: mcp,
+        KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: profile };
+      // Not a blocker: no browser holds the profile.
+      expect(await preflight(env)).toEqual({ ok: true });
+      const attached = JSON.parse((await exec(process.execPath, [launcher], { env, timeout: 20_000 })).stdout);
+      expect(attached.args).toEqual(expect.arrayContaining([`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`]));
+      expect(bystander.exitCode ?? bystander.signalCode).toBeNull();
+      expect(JSON.parse(fs.readFileSync(path.join(profile, '.karmax-browser-owner.json'), 'utf8'))).toEqual({ port, pid: attached.pid });
+    } finally {
+      bystander.kill('SIGKILL');
+      stopBrowsers(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // A desktop world asks for a visible browser (KARMAX_CDP_HEADFUL). If it

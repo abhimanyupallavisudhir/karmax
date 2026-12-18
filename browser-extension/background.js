@@ -774,7 +774,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const here = message.url ? await access(message.url) : undefined;
         return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: socket?.readyState === 1, stopped: !!stopped,
           tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
-          policy: policy ?? { sites: {}, otherSites: 'ask' }, here, log: log.slice(0, 30) };
+          policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
       }
       case 'sign-in': await signIn(message.server); return { ok: true };
       case 'sign-out': await signOut(); return { ok: true };

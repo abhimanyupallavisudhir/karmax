@@ -495,12 +495,13 @@ it('LT-22 does not take tavya\'s own browser from an earlier turn for a blocker'
   const fixture = codexFixture({ tools: BROWSER });
   stageBakedBrowser(fixture.root);
   await fixture.turn();
-  const own = spawn(process.execPath, ['-e', `require('node:http').createServer(() => {}).listen(${DEFAULT_CDP_PORT}, '127.0.0.1', () => console.log('up'))`],
-    { stdio: ['ignore', 'pipe', 'ignore'] });
+  // Like every browser the launcher opens, it runs on the world's profile: only that makes a recorded pid tavya's.
+  const profile = path.join(fixture.root, '.karmax-injection/agent/browser-profile');
+  const own = spawn(process.execPath, ['-e', `require('node:http').createServer(() => {}).listen(${DEFAULT_CDP_PORT}, '127.0.0.1', () => console.log('up'))`,
+    '--', `--user-data-dir=${profile}`], { stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     const listening = await new Promise<boolean>((resolve) => { own.stdout!.once('data', () => resolve(true)); own.once('exit', () => resolve(false)); });
     if (!listening) return; // the port is taken on this machine already
-    const profile = path.join(fixture.root, '.karmax-injection/agent/browser-profile');
     fs.mkdirSync(profile, { recursive: true });
     fs.writeFileSync(path.join(profile, '.karmax-browser-owner.json'), JSON.stringify({ port: DEFAULT_CDP_PORT, pid: own.pid }));
     const later = await fixture.turn();

@@ -19,7 +19,7 @@ tavya
 ### Summary (132)
 
 ```
-Let your tavya agents work in your own browser: their own tab group, only sites you allow, and they ask before they send or buy.
+Let your tavya agents work in your own browser: their own tab group, and they ask before sensitive sites, sending or buying.
 ```
 
 ### Category and language
@@ -44,7 +44,7 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Their own tab group. Each task's agent works only in tabs it opens itself, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
 
-• Only sites you allow. A new site asks you first, on the task in tavya. Email, banking, payments, password managers, government and sign-in sites each ask you, even under a site you allowed.
+• Sensitive sites ask first. Email, banking, payments, password managers, government, sign-in, tax and health sites each ask you, on the task in tavya, even under a site you allowed. Other sites are open to your agents unless you choose “Ask me first” or block them.
 
 • They ask before it matters. Sending a message, buying or paying, deleting, changing account or security settings, posting publicly and uploading a file wait for your “Allow once”.
 

@@ -6,7 +6,9 @@
  *   cannot set headers on a WebSocket). Those tokens open nothing else.
  * - `POST /api/person-browser`: the `person_browser` tool, for a task's agent.
  * - `/api/user/browser…`: Profile → Personal → Browser (the person, their CLI,
- *   or an agent acting for them, which may only narrow).
+ *   or an agent acting for them, which may only narrow): always the caller's
+ *   own browser, so nobody (an admin included) sets another person's, such as
+ *   who answers its requests (`answeredBy`).
  * - `/api/organizations/:id/browser-settings`: admins may turn it off.
  */
 import type http from 'node:http';
@@ -19,6 +21,7 @@ import type { ScopedToken } from '../platform/tokens.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
+import { personalAvatar } from '../platform/personal-owner.js';
 import type { BrowserConnection, BrowserHub } from './browser-hub.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
@@ -193,6 +196,12 @@ export class PersonBrowserRoutes {
             await audit('sharing', { sharing: next });
           }
           if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
+          // Who answers their browser's requests: their own choice, only ever for themself (an admin sets their own);
+          // an agent acting for them may only take it back towards them.
+          if (b.answeredBy !== undefined) {
+            await service.setAnsweredBy(userId, b.answeredBy, { narrowOnly: !themself });
+            await audit('answered-by', { from: prior.answeredBy ?? 'me', value: b.answeredBy });
+          }
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;
         return json(res, 200, await this.view(userId)), true;
       }
@@ -257,9 +266,31 @@ export class PersonBrowserRoutes {
     }
     const people = Object.keys(settings.sharing.people ?? {});
     return { sharing: settings.sharing, otherSites: settings.otherSites, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
+      answeredBy: settings.answeredBy ?? 'me', authorizerChosen: await this.authorizerChosen(userId),
+      authorizerDecisions: await this.decisionsView(userId, 100),
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
       ...(this.deps.handovers ? { signIns: await this.deps.handovers.list(userId) } : {}),
       log: await this.logView(userId, 50) };
+  }
+
+  /** Whether the person chose an Authorizer for their own items in any organization of theirs (else every card comes to them). */
+  private async authorizerChosen(userId: string): Promise<boolean> {
+    const { store } = this.deps;
+    for (const organizationId of (await store.personReachAsync(userId)).memberOf)
+      if (await personalAvatar(store, userId, organizationId)) return true;
+    return false;
+  }
+
+  /** What their Authorizer decided for them, each with its Authorizer's name. */
+  private async decisionsView(userId: string, limit: number) {
+    const { store, service } = this.deps;
+    const names = new Map<string, string>();
+    return Promise.all((await service.authorizerDecisions(userId, limit)).map(async (entry) => {
+      if (!names.has(entry.avatarId)) names.set(entry.avatarId, (await store.getAvatar(entry.avatarId).catch(() => undefined))?.name ?? 'Your Authorizer');
+      const decision = entry.decisionTaskId ? await store.getTask(entry.decisionTaskId).catch(() => undefined) : undefined;
+      return { ...entry, avatarName: names.get(entry.avatarId),
+        ...(decision?.num != null ? { decisionTaskNum: decision.num, decisionProjectId: decision.projectId } : {}) };
+    }));
   }
 
   private async logView(userId: string, limit: number) {
