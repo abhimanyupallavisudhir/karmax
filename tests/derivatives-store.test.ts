@@ -85,6 +85,7 @@ describe('the text extractors (C5b)', () => {
     // All are governed by Search inside files; OCR alone runs behind the others.
     expect(EXTRACTORS.every((extractor) => extractor.contents && DERIVERS.includes(extractor))).toBe(true);
     expect(DERIVERS.filter((deriver) => deriver.background)).toEqual([OCR_DERIVER]);
+    expect(DERIVERS.filter((deriver) => deriver.first)).toEqual([TEXT_DERIVER]);
     expect(extractorsSignature()).toBe('text1,pdf1,office1,ocr1');
   });
 });
@@ -100,6 +101,64 @@ describe.each(storeBackends)('derivation queue ($name)', ({ name, open }) => {
     const order: string[] = [];
     for (let job; (job = await claimDeriveJob(store.db, 1_000));) order.push(`${job.deriver}:${job.name}`);
     expect(order).toEqual(['media:scan.png', 'media:photo.jpg', 'ocr:scan.png', 'ocr:photo.jpg', 'media:paper.pdf', 'pdf:paper.pdf', 'ocr:paper.pdf']);
+    await store.close();
+  });
+
+  it('plain text runs before the converter host\'s kinds of its priority, however much older their backlog; a write still before any backfill', async () => {
+    // tavya.io, 2026-12-18: a PDF and Office backfill queued at 11:13 won every one of its organization's turns over
+    // plain text queued at 16:22, so 2,101 text jobs (read by the app, 200 a claim) waited behind ~5,000 one-file conversions.
+    const store = await open();
+    const { project, organizationId } = await withData(store);
+    const extractors = { registry: EXTRACTORS };
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 1, 'paper.pdf')], { ...extractors, priority: DERIVE_PRIORITY.backfill, now: 50 });
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 2, 'memo.docx')], { ...extractors, priority: DERIVE_PRIORITY.backfill, now: 60 });
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 3, 'notes.md'), sighting(project.id, 4, 'data.csv')],
+      { ...extractors, priority: DERIVE_PRIORITY.backfill, now: 100 });
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 5, 'written.pdf')], { ...extractors, priority: DERIVE_PRIORITY.write, now: 200 });
+    const order: string[] = [];
+    for (let job; (job = await claimDeriveJob(store.db, 1_000));) order.push(`${job.deriver}:${job.name}`);
+    expect(order).toEqual(['pdf:written.pdf', 'ocr:written.pdf', 'text:notes.md', 'text:data.csv', 'pdf:paper.pdf', 'office:memo.docx', 'ocr:paper.pdf']);
+    // A text batch takes the rest of its kind at once, whatever is older of other kinds.
+    await enqueueDerivations(store.db, organizationId, [sighting(project.id, 6, 'old.pdf')], { ...extractors, priority: DERIVE_PRIORITY.backfill, now: 1_000 });
+    await enqueueDerivations(store.db, organizationId, [7, 8, 9].map((n) => sighting(project.id, n, `n${n}.md`)), { ...extractors, priority: DERIVE_PRIORITY.backfill, now: 2_000 });
+    const first = (await claimDeriveJob(store.db, 3_000))!;
+    expect(first).toMatchObject({ deriver: 'text', name: 'n7.md' });
+    expect((await claimMoreDeriveJobs(store.db, first, 199, 3_000)).map((job) => job.name).sort()).toEqual(['n8.md', 'n9.md']);
+    await store.close();
+  });
+
+  it('a worker that dies holding a text batch strands none of it: after the lease every job is queued again, counted once, and runs', async () => {
+    // What a restart without a stop leaves (the process killed mid-batch): rows still \`running\` under a token nobody holds.
+    const store = await open();
+    const { project, organizationId } = await withData(store);
+    const texts = Array.from({ length: 120 }, (_, n) => sighting(project.id, n + 1, `n${n + 1}.md`));
+    await enqueueDerivations(store.db, organizationId, texts, { registry: [TEXT_DERIVER], priority: DERIVE_PRIORITY.backfill, now: 0 });
+    const lease = 5 * 60_000;
+    const first = (await claimDeriveJob(store.db, 10, lease))!;
+    expect(await claimMoreDeriveJobs(store.db, first, 199, 10)).toHaveLength(119);
+    expect(await deriveQueueStats(store.db, organizationId)).toMatchObject({ queued: 0, running: 120 });
+    // The worker is gone. Within its lease nobody takes its jobs...
+    expect(await claimDeriveJob(store.db, 10 + lease - 1, lease)).toBeUndefined();
+    // ... after it, every one is queued again (50 a claim), its try counted, and the organization's turn counts them all.
+    const counted = async () => Number(((await store.db.prepare('SELECT queued FROM derive_queues WHERE organizationId = ?').get(organizationId)) as { queued?: unknown } | undefined)?.queued ?? 0);
+    for (let at = 0; at < 3; at++) expect(await claimDeriveJob(store.db, 10 + lease + 1, lease, [])).toBeUndefined();
+    expect(await deriveQueueStats(store.db, organizationId)).toMatchObject({ queued: 120, running: 0 });
+    expect(await counted()).toBe(120);
+    // A new worker runs them all.
+    const done = new Set<string>();
+    for (let at = 0; ; at++) {
+      const job = await claimDeriveJob(store.db, 20 + lease + at, lease);
+      if (!job) break;
+      const batch = [job, ...await claimMoreDeriveJobs(store.db, job, 199, 20 + lease + at)];
+      for (const one of batch) {
+        expect(one.attempts).toBe(1);
+        expect(await completeDeriveJob(store.db, one, { objects: [], bytes: 0, meta: { chars: 1 } }, undefined, 30 + lease + at, { text: 'x' })).toBe(true);
+        done.add(one.source);
+      }
+    }
+    expect(done.size).toBe(120);
+    expect(await deriveQueueStats(store.db, organizationId)).toMatchObject({ queued: 0, running: 0, failed: 0 });
+    expect(await counted()).toBe(0);
     await store.close();
   });
 

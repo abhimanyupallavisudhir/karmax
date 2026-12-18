@@ -266,19 +266,20 @@ export function sightingsOfActivity(batch: { projectId: string; place: string; v
 
 /**
  * The next job to run, claimed for `DERIVE_LEASE_MS`: from the organization
- * served longest ago that has one due, its highest priority, oldest first.
+ * served longest ago that has one due, its highest priority, plain text before
+ * the converter host's kinds and OCR after them, oldest first.
  * Claims are compare-and-swap on the row (no lock held), so several workers
  * and hosts can claim at once; an expired lease is taken over.
  */
 export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs = DERIVE_LEASE_MS, derivers?: readonly string[],
-  background: ReadonlySet<string> = BACKGROUND): Promise<DeriveJob | undefined> {
+  lanes: ReadonlyMap<string, number> = LANES): Promise<DeriveJob | undefined> {
   // A lease that ran out (a worker died, the host restarted): queued again, attempt counted.
   await reclaimExpired(db, now);
   // Only derivers this server can run now (no converters, or a converter host that is down: their jobs wait, untouched),
   // each its own index walk, so a deriver's backlog never makes another's claim read past it.
   const names = derivers ?? DERIVERS.map((deriver) => deriver.name);
   if (!names.length) return undefined;
-  const rank = (row: Row) => Number(row.priority) * 2 + (background.has(String(row.deriver)) ? 1 : 0);
+  const rank = (row: Row) => Number(row.priority) * 3 + (lanes.get(String(row.deriver)) ?? 1);
   const queues = await db.prepare('SELECT organizationId FROM derive_queues WHERE queued > 0 ORDER BY servedAt, organizationId LIMIT 16').all() as Row[];
   for (const queue of queues) {
     const organizationId = String(queue.organizationId);
@@ -288,7 +289,7 @@ export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs 
         for (const priority of [DERIVE_PRIORITY.write, DERIVE_PRIORITY.backfill]) {
           const next = await db.prepare(`SELECT * FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ? AND runAfter <= ?
             ORDER BY runAfter LIMIT 1`).get(organizationId, deriver, priority, now) as Row | undefined;
-          // Lowest priority first; within one, a background deriver's (OCR) after every other's; then the oldest.
+          // Lowest priority first; within one, plain text's before every other's and a background deriver's (OCR) after them; then the oldest.
           if (next && (!row || rank(next) < rank(row) || (rank(next) === rank(row) && Number(next.runAfter) < Number(row.runAfter)))) row = next;
           if (next) break;
         }
@@ -313,8 +314,13 @@ export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs 
   return undefined;
 }
 
-/** The derivers that run after the others of their priority (OCR). */
-const BACKGROUND: ReadonlySet<string> = new Set(DERIVERS.filter((deriver) => deriver.background).map((deriver) => deriver.name));
+/**
+ * Each deriver's lane within a priority: 0 before the others (plain text, read
+ * by the app in batches), 1 the rest, 2 after them (OCR). Without lanes an
+ * organization's oldest job won whatever its deriver, so a converter backlog
+ * queued first held every text job behind it, one PDF at a time.
+ */
+const LANES: ReadonlyMap<string, number> = new Map(DERIVERS.map((deriver) => [deriver.name, deriver.first ? 0 : deriver.background ? 2 : 1]));
 
 /**
  * More due jobs of the claimed job's organization and deriver, claimed with
