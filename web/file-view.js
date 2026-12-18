@@ -11,6 +11,16 @@
   const THUMB_MAX = 3 * 1024 * 1024;     // images this small get a thumbnail in their folder
   const TABLE_ROWS = 5000;
   const svg = (body, width = 16, stroke = 1.8) => `<svg viewBox="0 0 24 24" width="${width}" height="${width}" fill="none" stroke="currentColor" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  // Share — a button that makes or shows a public link (and the selection
+  // menu's system share sheet, web/selection-share.js) — is one glyph
+  // everywhere: iOS's square and arrow up, an arrow leaving a box whose top
+  // stops short of it. Upload is a cloud with an arrow, so the two never read
+  // alike beside each other in Files' bar (an arrow up to a bar did).
+  // Copying a tavya address is not Share.
+  const GLYPHS = {
+    share: '<path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M8 10H7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-1"/>',
+    upload: '<path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="m8 17 4-4 4 4"/>',
+  };
   const ICONS = {
     directory: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
     file: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/>'),
@@ -23,8 +33,7 @@
     open: svg('<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>', 15, 2),
     download: svg('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>', 15, 2),
     copy: svg('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', 15, 2),
-    // Share makes a public link: a chain link (an arrow would read as Upload).
-    share: svg('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/>', 15, 2),
+    share: svg(GLYPHS.share, 15, 2),
   };
   const IMAGE = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
   const VIDEO = /\.(?:mp4|webm|mov|m4v)$/i;
@@ -948,6 +957,6 @@
     return status === 403 || status === 404 ? 'This no longer exists, or you can’t see it.' : 'This didn’t load. Refresh the page and try again.';
   }
 
-  globalThis.KarmaxFileView = { loadPdfView, loadHighlighter, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
+  globalThis.KarmaxFileView = { loadPdfView, loadHighlighter, ICONS, GLYPHS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
     isPhoto, label, render, sourceHtml, wireListing, listingOf, layoutOf, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();

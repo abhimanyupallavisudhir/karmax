@@ -102,7 +102,7 @@
         <h1 class="shared-drop-title">${esc(rootName)}</h1>
         <label class="shared-drop-zone" tabindex="0" title="You can add files here; you can’t see what is already in this folder.">
           <input type="file" multiple hidden>
-          <span class="shared-drop-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg></span>
+          <span class="shared-drop-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${FV.GLYPHS.upload}</svg></span>
           <span>Drop files here or <u>choose files</u></span>
         </label>
         <ul class="shared-drop-list" aria-live="polite"></ul>
