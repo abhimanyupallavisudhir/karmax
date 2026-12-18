@@ -171,6 +171,31 @@ linux('answers by forking `flock` per probe where there is no Python', async () 
   } finally { resetLockProbeForTests(); }
 });
 
+// CEO review of PR 2/2: an image without python3 must not take the dearer
+// fallback silently.
+linux('says once when there is no python3, and forks `flock` instead', async () => {
+  resetLockProbeForTests();
+  const previous = process.env.KARMAX_LOCK_PROBE_PYTHON;
+  process.env.KARMAX_LOCK_PROBE_PYTHON = path.join(directory(), 'no-such-python3');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const dir = directory();
+    const release = await new SharedWorldCoordination(dir).holdAccess('world');
+    const other = new SharedWorldCoordination(dir);
+    expect(await other.hasAccess('world')).toBe(true);
+    release();
+    expect(await other.hasAccess('world')).toBe(false);
+    expect(lockProbeStats()).toMatchObject({ helperStarts: 1, forkedProbes: 2 });
+    const said = warn.mock.calls.filter(([line]) => String(line).startsWith('[lock-probe] python3 not found'));
+    expect(said).toHaveLength(1);
+  } finally {
+    warn.mockRestore();
+    if (previous === undefined) delete process.env.KARMAX_LOCK_PROBE_PYTHON;
+    else process.env.KARMAX_LOCK_PROBE_PYTHON = previous;
+    resetLockProbeForTests();
+  }
+});
+
 // pramana#155 (2026-11-01): publishing a task's resources waited 30 s for its
 // world while another process held it (waking a parked Hetzner machine, or
 // scanning a 1.1-million-file resource: minutes), three times, then stopped

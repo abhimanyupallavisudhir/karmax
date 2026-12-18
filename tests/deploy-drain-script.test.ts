@@ -238,10 +238,14 @@ it('does not drain into an app whose release this checkout does not know (its da
 // process were in its own namespace, and would take the other's records for
 // orphans (and the other its own). No drain unless both follow the same rules.
 it('drains only between releases that judge each other\'s processes alike', () => {
-  for (const [oldLiveness, newLiveness] of [['', '1'], ['1', ''], ['1', '2']] as const) {
+  // An image with no label (a release from before PR 1/2) is a mismatch, even beside another without one.
+  for (const [oldLiveness, newLiveness] of [['', '1'], ['1', ''], ['', ''], ['1', '2']] as const) {
     const result = run(up, { minutes: '30', wanted: 'image', oldLiveness, newLiveness });
     expect(result.drainer).toBe('');
     expect(result.calls).not.toContain('docker exec -u 0 old');
+    // Stopped as before: compose recreates the app in place, no second app beside it.
+    expect(result.calls).toContain('dc up -d --remove-orphans\n');
+    expect(result.calls).not.toContain('--scale app=2');
     expect(result.stdout).toContain(`liveness rules ${oldLiveness || 'none'} -> ${newLiveness || 'none'}`);
   }
   expect(run(up, { minutes: '30', wanted: 'image' }).drainer).toBe('old');
