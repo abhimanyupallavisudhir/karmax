@@ -179,7 +179,7 @@ runFullTrust: see the justification. The startup task ("tavya") starts the File 
 4. Sign in to the demo account once: answer or archive what the last reviewer left; check project Research has files.
 5. Partner Center → tavya → Start submission: Pricing and availability, Properties, Age ratings (IARC), Packages (upload the .appx), Store listings (English), Submission options (runFullTrust text, notes for certification with the demo credentials). Submit.
 6. Identity: the publisher account's verification (ID and selfie) is done (2026-12-18); Partner Center may still ask the account holder to confirm something by email or phone during the first certification.
-7. After certification: check the listing at https://apps.microsoft.com/detail/9N2M2T8X46HM, install from the Store on a clean Windows, sign in, add a project to File Explorer; then set `msStoreUrl`/download page links if wanted.
+7. After certification: check the listing at https://apps.microsoft.com/detail/9N2M2T8X46HM, install from the Store on a clean Windows, sign in, add a project to File Explorer. Then a follow-up change can point tavya.io/download's Windows button at the Store listing.
 
 ## Risks we know of
 
