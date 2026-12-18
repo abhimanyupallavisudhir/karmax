@@ -1105,6 +1105,11 @@ container_mb() {
 host_available_mb() { awk '/^MemAvailable:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo; }
 
 # The drainer's phase, as it writes it in its own container.
+# The liveness rules a container or image follows (its io.tavya.liveness label), empty when it has none.
+liveness_rules() {
+  docker inspect -f '{{index .Config.Labels "io.tavya.liveness"}}' "$1" 2>/dev/null | sed -n 's/^\([0-9][0-9]*\)$/\1/p'
+}
+
 drain_phase() {
   docker exec "$1" sh -c 'cat "$KARMAX_DRAIN_CONTROL/state.json" 2>/dev/null' 2>/dev/null \
     | sed -n 's/.*"phase":"\([a-z-]*\)".*/\1/p'
@@ -1162,6 +1167,14 @@ start_drain() {
     return 0
   fi
   old=$(live_app_id) || return 0
+  # Both releases judge each other's records on the shared volume (agent
+  # records, work profiles, slot leases, anchors): only by the same rules, or
+  # each takes the other's for orphans (io.tavya.liveness, src/util/process-liveness.ts).
+  old_rules=$(liveness_rules "$old"); new_rules=$(liveness_rules "$(app_image)")
+  if [ -z "$old_rules" ] || [ "$old_rules" != "$new_rules" ]; then
+    note "No drain: the two releases judge each other's processes differently (liveness rules ${old_rules:-none} -> ${new_rules:-none}); it stops as before."
+    return 0
+  fi
   if ! use=$(container_mb "$old") || [ -z "$use" ]; then note 'No drain: could not read what the app uses; it stops as before.'; return 0; fi
   available=$(host_available_mb)
   floor=$(env_value KARMAX_DEPLOY_DRAIN_MIN_FREE_MB)

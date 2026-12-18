@@ -37,6 +37,9 @@ interface Installation {
   draining?: boolean;
   /** The running app image's revision is one this checkout knows (default), or not. */
   knownRevision?: boolean;
+  /** The liveness rules (io.tavya.liveness) of the running app and of the new image; '' when unlabelled. */
+  oldLiveness?: string;
+  newLiveness?: string;
 }
 
 /** Run `call` (shell) with the operator's functions and these stubs; returns what Docker was asked. */
@@ -71,6 +74,8 @@ docker() {
     "inspect -f {{index .Config.Labels \\"com.docker.compose.config-hash\\"}} old") echo running ;;
     "inspect -f {{index .Config.Labels \\"org.opencontainers.image.revision\\"}} old") echo ${revision} ;;
     "inspect -f {{.Image}} old") echo sha256:running ;;
+    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} old") echo ${install.oldLiveness ?? '1'} ;;
+    "inspect -f {{index .Config.Labels \\"io.tavya.liveness\\"}} karmax-app") echo ${install.newLiveness ?? '1'} ;;
     "image inspect -f {{.Id}} karmax-app") echo sha256:${wanted === 'image' ? 'built' : 'running'} ;;
     "inspect -f {{.State.Running}} earlier") echo ${install.earlier === 'running' ? 'true' : 'false'} ;;
     "inspect -f {{.Name}} old") [ -n "$renamed" ] && echo /karmax-app-draining || echo /karmax-app-1 ;;
@@ -227,6 +232,19 @@ it('does not drain into an app whose release this checkout does not know (its da
   const result = run(up, { minutes: '30', wanted: 'config', knownRevision: false });
   expect(result.drainer).toBe('');
   expect(result.stdout).toContain("the running release's data epoch is unknown");
+});
+
+// CEO review of PR 1/2: a release from before PR 1/2 judges a pid as if every
+// process were in its own namespace, and would take the other's records for
+// orphans (and the other its own). No drain unless both follow the same rules.
+it('drains only between releases that judge each other\'s processes alike', () => {
+  for (const [oldLiveness, newLiveness] of [['', '1'], ['1', ''], ['1', '2']] as const) {
+    const result = run(up, { minutes: '30', wanted: 'image', oldLiveness, newLiveness });
+    expect(result.drainer).toBe('');
+    expect(result.calls).not.toContain('docker exec -u 0 old');
+    expect(result.stdout).toContain(`liveness rules ${oldLiveness || 'none'} -> ${newLiveness || 'none'}`);
+  }
+  expect(run(up, { minutes: '30', wanted: 'image' }).drainer).toBe('old');
 });
 
 it('replaces the app only through up_stack, apart from the stops that must not drain', () => {
