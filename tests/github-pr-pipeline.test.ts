@@ -627,6 +627,46 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     }
   }, 150_000);
 
+  // tavya-error ebc162504b2ad0c5 (#1342): an agent opened a branch's pull
+  // request with a placeholder description, then again at the same commit with
+  // the real one. The second call answered as a repeat of the first and the
+  // pull request kept the placeholder.
+  it('v1.30 takes a new description when a branch is opened again at the same commit', async () => {
+    const repo = await repoWithOrigin('branches-describe');
+    const project = (await h.store.createProject('Branches describe', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-describe-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-describe-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Described change', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n"
+          + '@ship docs :: docs: Guide :: PLACEHOLDER\n@ship docs :: docs: Guide :: The full description.\n@incomplete',
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+      }],
+    });
+    try {
+      await expect.poll(async () => (await view(handle)).messages.map((m: any) => m.text).join('\n'), { timeout: 30_000 })
+        .toMatch(/shipped: docs as [^\n]*\n[^\n]*shipped: docs as [^\n]*\(updated\)/);
+      expect((await view(handle)).subTasks).toHaveLength(1);
+      const docs = h.client.workflow.getHandle((await view(handle)).subTasks[0] as string);
+      await expect.poll(async () => (await view(docs)).reviewInfo?.pullRequestDescription, { timeout: 30_000 }).toBe('The full description.');
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      expect(prs).toHaveLength(1);
+      await expect.poll(() => prs[0].body, { timeout: 30_000 }).toContain('The full description.');
+      expect(prs[0].body).not.toContain('PLACEHOLDER');
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
   it('opens the PR at the PR stage and closes it once the merge lands', async () => {
     const repo = await repoWithOrigin('app');
     const taskId = newId('task');

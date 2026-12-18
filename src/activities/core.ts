@@ -4,6 +4,7 @@ import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
+import { shipRequestId } from '../domain/pull-requests.js';
 import { ANY_PROVIDER, applyComputer, describeMachine, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
   MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
@@ -5436,11 +5437,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(deps.client && (args.role === 'do' || args.role === 'agent') ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {
             const turnId = args.agentTurnId ?? legacyAgentTurnId ?? 'turn';
             try {
+              // A description is published: nothing the task received goes with it.
+              const asked = { ...request, ...(request.description ? { description: (await taskSecrets.refresh()).scrub(request.description) } : {}) };
               return await deps.client!.workflow.getHandle(args.taskId).executeUpdate('shipBranch', {
-                // A description is published: nothing the task received goes with it.
-                args: [{ ...request, ...(request.description ? { description: (await taskSecrets.refresh()).scrub(request.description) } : {}),
-                  ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
-                  requestId: `${turnId}:${request.name}:${request.head}` }],
+                args: [{ ...asked, ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
+                  requestId: shipRequestId(turnId, asked) }],
               }) as import('../agent/runtime.js').ShipBranchOutcome;
             } catch (error) {
               return { ok: false as const, reason: `this task cannot open one branch's pull request on its own right now (${error instanceof Error ? error.message : String(error)}); finish with open_pr instead` };

@@ -336,7 +336,7 @@ export class MockAdapter implements AgentAdapter {
             if (!ctx.shipBranch) throw new Error('not available in this turn');
             const shipped = await ctx.shipBranch({ name: name.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(data ? { data: true } : {}),
               ...(description.trim() ? { description: description.trim() } : {}) });
-            outputs.push(`shipped: ${name.trim()} as ${shipped.childTaskId} on ${shipped.branch}`);
+            outputs.push(`shipped: ${name.trim()} as ${shipped.childTaskId} on ${shipped.branch}${shipped.updated ? ' (updated)' : ''}`);
           } catch (e: any) {
             outputs.push(`ship refused: ${e?.message ?? e}`);
           }

@@ -8,6 +8,7 @@ import { git } from '../src/world/git.js';
 import { ensureProjectWikiRepository } from '../src/wiki/repository.js';
 import { worldRepoTarget } from '../src/world/types.js';
 import { MERGE_QUEUE_WORKFLOW, SIG_ENQUEUE, SIG_RELEASE, mergeQueueId } from '../src/coordinators/names.js';
+import { shipRequestId } from '../src/domain/pull-requests.js';
 
 /**
  * Several branches per task (SPEC §11.1): ONE agent in ONE world, a checkout
@@ -209,6 +210,15 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     // Everything landed: nothing is left to list.
     expect(await files()).toEqual([]);
   }, 150_000);
+
+  it('a retried open_pr is the same request; another description, title or data at the same commit is a new one', () => {
+    const asked = { name: 'docs', head: 'abc', description: 'PLACEHOLDER' };
+    expect(shipRequestId('t1', asked)).toBe(shipRequestId('t1', { ...asked }));
+    for (const other of [{ ...asked, description: 'The full description.' }, { ...asked, title: 'docs: Guide' }, { ...asked, data: true },
+      { ...asked, head: 'def' }, { ...asked, name: 'wiki' }])
+      expect(shipRequestId('t1', other)).not.toBe(shipRequestId('t1', asked));
+    expect(shipRequestId('t2', asked)).not.toBe(shipRequestId('t1', asked));
+  });
 
   it('opening a pull request again before Review updates it; after it lands, the branch opens a new one', async () => {
     const repo = await h.makeRepo('ship-again');
