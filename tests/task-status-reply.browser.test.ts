@@ -68,15 +68,17 @@ describe('Status item Reply (real gateway, mock agent)', () => {
       // that read — it once folded away with the item, and the person never
       // saw it. Wait for the console to show the item as seen: crossed out in
       // place, or folded.
-      // (A string: it runs in the page, whose DOM this file's types do not know.)
-      const seenState = await step('the console shows the item as seen', async () => (await page.waitForFunction(`(() => {
-        const folded = !!document.querySelector('#task-status [data-status-fold="seen:answers"]');
-        const struck = !!document.querySelector('#task-status [data-todo-id="q-db"].done');
+      // A function, not a string: the console's CSP forbids eval, which polling a string needs.
+      // It runs in the page, whose DOM this file's types do not know.
+      const seenState = await step('the console shows the item as seen', async () => (await page.waitForFunction(() => {
+        const doc = (globalThis as unknown as { document: { querySelector(selector: string): unknown } }).document;
+        const folded = !!doc.querySelector('#task-status [data-status-fold="seen:answers"]');
+        const struck = !!doc.querySelector('#task-status [data-todo-id="q-db"].done');
         return folded || struck ? {
           folded,
-          sentOnScreen: !!document.querySelector('#task-status .todo-list:not(.todo-done-list) > [data-todo-id="q-db"] .status-reply-sent'),
+          sentOnScreen: !!doc.querySelector('#task-status .todo-list:not(.todo-done-list) > [data-todo-id="q-db"] .status-reply-sent'),
         } : null;
-      })()`, undefined, { timeout: 30_000, polling: 'raf' })).jsonValue());
+      }, undefined, { timeout: 30_000, polling: 'raf' })).jsonValue());
       // Sent lasts 8 s from the send, and the read comes a quarter of a second after it.
       expect(Date.now() - sentAt, 'the console re-read the task before the Sent mark ended').toBeLessThan(8_000);
       expect(seenState, 'Sent stays under the replied item, unfolded, once it is seen').toEqual({ folded: false, sentOnScreen: true });
