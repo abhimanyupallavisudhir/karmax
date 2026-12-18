@@ -431,10 +431,6 @@ jobs:
       - name: Build the installer (NSIS) and the MSIX
         id: build
         if: ${{ !cancelled() }}
-        env:
-          STORE_IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME }}
-          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
-          STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME }}
         run: npm run dist:win
       # As a person installs it: silently, per user, no administrator; tavya-files.exe beside the app answers.
       - name: The installer installs, and File Explorer sync is there
@@ -447,16 +443,16 @@ jobs:
           ls "$LOCALAPPDATA/Programs/tavya"
           "$LOCALAPPDATA/Programs/tavya/resources/tavya-files.exe" status | tee "$RUNNER_TEMP/status.json"
           node -e "const s = require(process.argv[1]); if (!s.available) { console.error(s); process.exit(1) }" "$RUNNER_TEMP/status.json"
-      # The Store build with package identity: installed with a test certificate (the Store signs the real one), then the
-      # same end-to-end run inside it (Invoke-CommandInDesktopPackage), so registration, downloads and pins are checked
-      # from the MSIX too.
+      # The Store build with the Store's identity (tavya.tavya), installed with a throwaway certificate of its subject (the
+      # Store signs the real one), then the same end-to-end run inside it (Invoke-CommandInDesktopPackage), so
+      # registration, downloads and pins are checked from the MSIX too.
       - name: The MSIX installs, and syncs with package identity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && vars.STORE_PUBLISHER == '' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $appx = Get-ChildItem dist\*.appx | Select-Object -First 1
-          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=tavya-test' -KeyUsage DigitalSignature -FriendlyName 'tavya test' `
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=5939345C-CF2A-419A-829D-A05F53AFA114' -KeyUsage DigitalSignature -FriendlyName 'tavya test' `
             -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
           $password = ConvertTo-SecureString -String 'test' -Force -AsPlainText
           Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$($cert.Thumbprint)" -FilePath "$env:RUNNER_TEMP\test.pfx" -Password $password | Out-Null
@@ -466,8 +462,10 @@ jobs:
           & $signtool sign /fd SHA256 /f "$env:RUNNER_TEMP\test.pfx" /p test $appx.FullName
           if ($LASTEXITCODE -ne 0) { throw 'signing the test MSIX failed' }
           Add-AppxPackage -Path $appx.FullName
-          $package = Get-AppxPackage -Name 'tavya.Desktop.Test'
+          $package = Get-AppxPackage -Name 'tavya.tavya'
           $package | Format-List Name, Version, PackageFamilyName, InstallLocation
+          # The family name Partner Center reserved: proves the manifest's identity is the Store's.
+          if ($package.PackageFamilyName -ne 'tavya.tavya_2jxewnp7h4kfp') { throw "family $($package.PackageFamilyName) is not the Store's" }
           $helper = Join-Path $package.InstallLocation 'app\resources\tavya-files.exe'
           if (-not (Test-Path $helper)) { throw "no $helper" }
           $report = "$env:RUNNER_TEMP\msix-selftest.json"

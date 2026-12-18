@@ -40,3 +40,21 @@ test('a failed signed Mac build stops the release instead of publishing Linux al
   const release = workflow.slice(workflow.indexOf('\n  release:\n'));
   assert.match(release, /\n    if: \$\{\{[^\n]*needs\.mac\.result != 'failure'[^\n]*\}\}\n/);
 });
+
+// Windows' package family name: the identity's name, '_', then the first 8 bytes of SHA-256 over the publisher
+// (UTF-16LE) in Crockford base32, as Windows derives it.
+const familyName = (name, publisher) => {
+  const hash = require('node:crypto').createHash('sha256').update(Buffer.from(publisher, 'utf16le')).digest().subarray(0, 8);
+  const bits = [...hash].map((byte) => byte.toString(2).padStart(8, '0')).join('') + '0';
+  const alphabet = '0123456789abcdefghjkmnpqrstvwxyz';
+  return `${name}_${bits.match(/.{5}/g).map((five) => alphabet[parseInt(five, 2)]).join('')}`;
+};
+
+test('the MSIX carries the identity Partner Center reserved, and CI installs that identity', () => {
+  assert.equal(familyName(config.appx.identityName, config.appx.publisher), 'tavya.tavya_2jxewnp7h4kfp');
+  assert.equal(config.appx.publisherDisplayName, 'tavya');
+  const msix = step('The MSIX installs, and syncs with package identity').text;
+  assert.ok(msix.includes(`-Subject '${config.appx.publisher}'`), 'the throwaway certificate has the publisher as its subject');
+  assert.ok(msix.includes(`Get-AppxPackage -Name '${config.appx.identityName}'`));
+  assert.ok(msix.includes("'tavya.tavya_2jxewnp7h4kfp'"));
+});

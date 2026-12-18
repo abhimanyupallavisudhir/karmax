@@ -18,6 +18,8 @@ const path = require('node:path');
 const { bakedConfig, DEFAULT_URL } = require('./src/config.cjs');
 
 const APP_ID = 'io.tavya.app';
+// The Microsoft Store's identity for tavya (Partner Center, reserved 2026-12-18; desktop/README.md § Windows).
+const STORE_IDENTITY = { name: 'tavya.tavya', publisher: 'CN=5939345C-CF2A-419A-829D-A05F53AFA114', publisherDisplayName: 'tavya' };
 const host = new URL(bakedConfig(path.join(__dirname, 'src')).url || DEFAULT_URL).hostname;
 const profile = process.env.MAC_PROVISIONING_PROFILE;
 const team = process.env.APPLE_TEAM_ID;
@@ -121,11 +123,11 @@ module.exports = {
   appx: {
     applicationId: 'tavya',
     displayName: 'tavya',
-    // Partner Center's identity once the Store account exists (repository variables; not secrets). The defaults make
-    // a package CI installs with a test certificate.
-    identityName: process.env.STORE_IDENTITY_NAME || 'tavya.Desktop.Test',
-    publisher: process.env.STORE_PUBLISHER || 'CN=tavya-test',
-    publisherDisplayName: process.env.STORE_PUBLISHER_DISPLAY_NAME || 'tavya',
+    // Partner Center's identity for the app (Product identity; public, not secrets). Store ID 9N2M2T8X46HM, family
+    // tavya.tavya_2jxewnp7h4kfp. CI installs the same identity with a throwaway certificate of this subject.
+    identityName: STORE_IDENTITY.name,
+    publisher: STORE_IDENTITY.publisher,
+    publisherDisplayName: STORE_IDENTITY.publisherDisplayName,
     backgroundColor: '#181220',
     languages: ['en-US'],
     minVersion: '10.0.17763.0',
