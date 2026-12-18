@@ -117,3 +117,43 @@ With 1–3 a small edit is ≈ 2.3 s p50 / ≈ 2.8 s p95: R2's three PUTs and li
    - Limits: only tavya's managed storage (a customer's own S3 bucket keeps today's
      path), and files over ~1 MiB still upload before the answer.
 </content>
+
+---
+
+# After (same benchmark, same day)
+
+`files-save-after-safe-r2.json` (cuts 1–4) and `files-save-after-r2.json` (cuts 1–4 and
+the one-round-trip writer below). Same store model, PostgreSQL 16, 8 vCPU.
+
+| Save | Before p50 / p95 | Cuts 1–4 | + one round trip |
+|---|---|---|---|
+| Edit of one existing file (n = 60) | 3.64 / 3.98 s | 2.59 / 2.80 s | **0.95 / 1.13 s** |
+| A new file (n = 20) | 3.70 / 4.29 s | 2.59 / 3.01 s | **0.94 / 1.08 s** |
+| First write in a new project (n = 5) | 8.56 / 9.39 s | 4.67 / 4.71 s | **2.26 / 2.33 s** |
+
+By size, an edit's p50/p95 (s): 200 B 0.95/1.17, 1.5 KB 0.94/1.13, 8 KB 0.94/1.00,
+64 KiB 0.95/0.99, 1 MiB 1.03/1.22.
+
+**One round trip (cut 6).** A repository file is seen — by the repository server, restic
+and the native reader — through its database row, not its object. So the writer stores
+a version's index and snapshot while its packs upload, and records the rows in restic's
+order (every pack, then the index, then the snapshot) once all are stored. If a pack
+fails, nothing staged is recorded; its objects are deleted with the pending writes
+nothing names. This keeps restic's crash ordering as anyone can observe it, and changes
+nothing that is kept. A new repository's key and config are stored at once the same way
+(config recorded last).
+
+Steps of an edit now (p50 ms): the slowest of the 3–4 PUTs at once 892; database 320
+(138 queries, nearly all overlapping the PUTs); lock 3; revision row + activity log 6;
+request handling ~6. Nothing is read from R2.
+
+**Why p95 is still ~1.1 s.** One R2 PUT from tavya.io is ~750 ms p50 / ~900 ms p95,
+and the save waits for the slowest of its 3–4 parallel PUTs (a data pack and a tree pack
+— restic keeps one blob type per pack — the index and the snapshot). R2's Local Uploads
+would not help: tavya's bucket is in the EU jurisdiction, where it is not supported, and
+the host (Leipzig) is in the bucket's region already. Under 1 s p95 needs the save to
+be durable before R2 has it: option S above, asked of the CEO.
+
+**Pinned:** `tests/files-native-writes.test.ts` "keeps a small edit within its budget"
+(150 ms on every storage write, 60 ms on every read: no reads, no lock wait, one round
+trip, answered within 0.4 s; it takes ~170 ms now and failed on the code before).

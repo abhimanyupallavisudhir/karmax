@@ -1,0 +1,1173 @@
+{
+  "label": "after-r2",
+  "at": "2026-12-18T13:33:47.866Z",
+  "rttMs": 50,
+  "jitterMs": 10,
+  "sizes": [
+    200,
+    1500,
+    8000,
+    65536,
+    1048576
+  ],
+  "database": "16.16 (Debian 16.16-1.pgdg12+1)",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "first": {
+    "n": 5,
+    "client": {
+      "p50": 2258.3,
+      "p95": 2333,
+      "max": 2333
+    },
+    "bySize": {
+      "800": {
+        "p50": 2258.3,
+        "p95": 2333,
+        "max": 2333
+      }
+    },
+    "steps": {
+      "db": {
+        "p50": 340.7,
+        "p95": 369.3,
+        "max": 369.3,
+        "count": 189,
+        "share": 15.7
+      },
+      "gw.access": {
+        "p50": 1.9,
+        "p95": 3.2,
+        "max": 3.2,
+        "count": 1,
+        "share": 0.1
+      },
+      "gw.body": {
+        "p50": 1.6,
+        "p95": 2.9,
+        "max": 2.9,
+        "count": 1,
+        "share": 0.1
+      },
+      "gw.parse": {
+        "p50": 0.1,
+        "p95": 0.4,
+        "max": 0.4,
+        "count": 1,
+        "share": 0
+      },
+      "gw.shares": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "files.places": {
+        "p50": 2.8,
+        "p95": 5.6,
+        "max": 5.6,
+        "count": 1,
+        "share": 0.2
+      },
+      "db.tx": {
+        "p50": 43.1,
+        "p95": 51.5,
+        "max": 51.5,
+        "count": 23,
+        "share": 2.1
+      },
+      "files.top-level": {
+        "p50": 6.1,
+        "p95": 11.6,
+        "max": 11.6,
+        "count": 1,
+        "share": 0.3
+      },
+      "files.check-version": {
+        "p50": 3,
+        "p95": 5.1,
+        "max": 5.1,
+        "count": 1,
+        "share": 0.2
+      },
+      "data.attachment": {
+        "p50": 0.4,
+        "p95": 0.6,
+        "max": 0.6,
+        "count": 1,
+        "share": 0
+      },
+      "data.refuse-unseen": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "data.repository": {
+        "p50": 0.5,
+        "p95": 0.5,
+        "max": 0.5,
+        "count": 1,
+        "share": 0
+      },
+      "s3.PUT": {
+        "p50": 4537.2,
+        "p95": 4957.1,
+        "max": 4957.1,
+        "count": 6,
+        "share": 212
+      },
+      "restic.ensure-repository": {
+        "p50": 785.6,
+        "p95": 873.4,
+        "max": 873.4,
+        "count": 1,
+        "share": 36.7
+      },
+      "lease.take": {
+        "p50": 1.2,
+        "p95": 2.7,
+        "max": 2.7,
+        "count": 1,
+        "share": 0.1
+      },
+      "repo.list.keys": {
+        "p50": 0.4,
+        "p95": 0.6,
+        "max": 0.6,
+        "count": 1,
+        "share": 0
+      },
+      "s3.GET": {
+        "p50": 398.6,
+        "p95": 472.3,
+        "max": 472.3,
+        "count": 2,
+        "share": 17.9
+      },
+      "repo.get.keys": {
+        "p50": 178.8,
+        "p95": 208.2,
+        "max": 208.2,
+        "count": 1,
+        "share": 7.9
+      },
+      "repo.get.config": {
+        "p50": 198.6,
+        "p95": 297.2,
+        "max": 297.2,
+        "count": 1,
+        "share": 10.1
+      },
+      "repo.list.index": {
+        "p50": 1.3,
+        "p95": 1.5,
+        "max": 1.5,
+        "count": 2,
+        "share": 0.1
+      },
+      "restic.open": {
+        "p50": 408.8,
+        "p95": 481.8,
+        "max": 481.8,
+        "count": 1,
+        "share": 18.3
+      },
+      "repo.lock-if-free": {
+        "p50": 2.6,
+        "p95": 3.3,
+        "max": 3.3,
+        "count": 1,
+        "share": 0.1
+      },
+      "lock.atomic": {
+        "p50": 2.6,
+        "p95": 3.4,
+        "max": 3.4,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.index": {
+        "p50": 0.7,
+        "p95": 0.7,
+        "max": 0.7,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-open": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "lock.settled-reads": {
+        "p50": 0.7,
+        "p95": 0.9,
+        "max": 0.9,
+        "count": 1,
+        "share": 0
+      },
+      "native.lock": {
+        "p50": 3.6,
+        "p95": 4.6,
+        "max": 4.6,
+        "count": 1,
+        "share": 0.2
+      },
+      "native.content": {
+        "p50": 1.4,
+        "p95": 3.2,
+        "max": 3.2,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.edit": {
+        "p50": 0.1,
+        "p95": 0.6,
+        "max": 0.6,
+        "count": 1,
+        "share": 0
+      },
+      "native.count": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-save": {
+        "p50": 0.9,
+        "p95": 1.2,
+        "max": 1.2,
+        "count": 2,
+        "share": 0
+      },
+      "repo.put.snapshots": {
+        "p50": 799.1,
+        "p95": 979.3,
+        "max": 979.3,
+        "count": 1,
+        "share": 37.8
+      },
+      "repo.put.data": {
+        "p50": 1710.8,
+        "p95": 1867.9,
+        "max": 1867.9,
+        "count": 2,
+        "share": 79.9
+      },
+      "repo.put.index": {
+        "p50": 857.3,
+        "p95": 919,
+        "max": 919,
+        "count": 1,
+        "share": 39.3
+      },
+      "flush.packs": {
+        "p50": 907.9,
+        "p95": 945.5,
+        "max": 945.5,
+        "count": 1,
+        "share": 41.7
+      },
+      "flush.staged": {
+        "p50": 0,
+        "p95": 33.7,
+        "max": 33.7,
+        "count": 1,
+        "share": 0.5
+      },
+      "repo.record.index": {
+        "p50": 2.2,
+        "p95": 2.7,
+        "max": 2.7,
+        "count": 1,
+        "share": 0.1
+      },
+      "repo.record.snapshots": {
+        "p50": 1.8,
+        "p95": 2,
+        "max": 2,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.finish": {
+        "p50": 939.1,
+        "p95": 984.6,
+        "max": 984.6,
+        "count": 1,
+        "share": 42.5
+      },
+      "repo.unlock": {
+        "p50": 1,
+        "p95": 1.4,
+        "max": 1.4,
+        "count": 1,
+        "share": 0
+      },
+      "native.unlock": {
+        "p50": 1,
+        "p95": 1.4,
+        "max": 1.4,
+        "count": 1,
+        "share": 0
+      },
+      "lease.release": {
+        "p50": 1,
+        "p95": 1.5,
+        "max": 1.5,
+        "count": 1,
+        "share": 0
+      },
+      "restic.save-lease_write": {
+        "p50": 1363.3,
+        "p95": 1430,
+        "max": 1430,
+        "count": 1,
+        "share": 61.3
+      },
+      "data.write": {
+        "p50": 2196.4,
+        "p95": 2283.7,
+        "max": 2283.7,
+        "count": 1,
+        "share": 98
+      },
+      "data.revision": {
+        "p50": 12.7,
+        "p95": 19,
+        "max": 19,
+        "count": 1,
+        "share": 0.6
+      },
+      "data.usage": {
+        "p50": 2.2,
+        "p95": 2.9,
+        "max": 2.9,
+        "count": 1,
+        "share": 0.1
+      },
+      "keep.change-files": {
+        "p50": 2220.7,
+        "p95": 2299.5,
+        "max": 2299.5,
+        "count": 1,
+        "share": 98.8
+      },
+      "keep.audit": {
+        "p50": 1.3,
+        "p95": 1.7,
+        "max": 1.7,
+        "count": 1,
+        "share": 0.1
+      },
+      "keep.seq": {
+        "p50": 0.5,
+        "p95": 0.5,
+        "max": 0.5,
+        "count": 1,
+        "share": 0
+      },
+      "files.data": {
+        "p50": 2224.1,
+        "p95": 2301.7,
+        "max": 2301.7,
+        "count": 1,
+        "share": 98.9
+      },
+      "gw.apply": {
+        "p50": 2247.4,
+        "p95": 2316.5,
+        "max": 2316.5,
+        "count": 1,
+        "share": 99.7
+      },
+      "gw.commits-log": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "gw.audit": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "total": {
+        "p50": 2252.2,
+        "p95": 2323,
+        "max": 2323,
+        "count": 1,
+        "share": 100
+      }
+    }
+  },
+  "edit": {
+    "n": 60,
+    "client": {
+      "p50": 954.9,
+      "p95": 1133.3,
+      "max": 1219
+    },
+    "bySize": {
+      "200": {
+        "p50": 954.5,
+        "p95": 1165.6,
+        "max": 1165.6
+      },
+      "1500": {
+        "p50": 943.8,
+        "p95": 1133.3,
+        "max": 1133.3
+      },
+      "8000": {
+        "p50": 936.3,
+        "p95": 998,
+        "max": 998
+      },
+      "65536": {
+        "p50": 945.5,
+        "p95": 994.9,
+        "max": 994.9
+      },
+      "1048576": {
+        "p50": 1026.4,
+        "p95": 1219,
+        "max": 1219
+      }
+    },
+    "steps": {
+      "db": {
+        "p50": 319.8,
+        "p95": 371.4,
+        "max": 432.4,
+        "count": 138,
+        "share": 33.6
+      },
+      "gw.access": {
+        "p50": 1.4,
+        "p95": 2.5,
+        "max": 17.8,
+        "count": 1,
+        "share": 0.2
+      },
+      "gw.body": {
+        "p50": 1.4,
+        "p95": 3.9,
+        "max": 5.4,
+        "count": 1,
+        "share": 0.2
+      },
+      "gw.parse": {
+        "p50": 0.1,
+        "p95": 1.1,
+        "max": 1.5,
+        "count": 1,
+        "share": 0
+      },
+      "gw.shares": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "files.places": {
+        "p50": 1.9,
+        "p95": 5,
+        "max": 6.3,
+        "count": 1,
+        "share": 0.2
+      },
+      "files.check-version": {
+        "p50": 2.5,
+        "p95": 6.5,
+        "max": 8.2,
+        "count": 1,
+        "share": 0.3
+      },
+      "data.attachment": {
+        "p50": 0.4,
+        "p95": 1,
+        "max": 2,
+        "count": 2,
+        "share": 0.1
+      },
+      "data.refuse-unseen": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "data.repository": {
+        "p50": 0.2,
+        "p95": 0.6,
+        "max": 0.7,
+        "count": 1,
+        "share": 0
+      },
+      "restic.ensure-repository": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "db.tx": {
+        "p50": 18.9,
+        "p95": 26.1,
+        "max": 30.4,
+        "count": 11,
+        "share": 2
+      },
+      "lease.take": {
+        "p50": 1.1,
+        "p95": 1.8,
+        "max": 6.5,
+        "count": 1,
+        "share": 0.1
+      },
+      "restic.open": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "repo.lock-if-free": {
+        "p50": 1.4,
+        "p95": 2.4,
+        "max": 2.8,
+        "count": 1,
+        "share": 0.2
+      },
+      "lock.atomic": {
+        "p50": 1.4,
+        "p95": 2.4,
+        "max": 2.8,
+        "count": 1,
+        "share": 0.2
+      },
+      "repo.list.index": {
+        "p50": 0.4,
+        "p95": 0.6,
+        "max": 0.8,
+        "count": 1,
+        "share": 0
+      },
+      "native.index": {
+        "p50": 0.4,
+        "p95": 0.7,
+        "max": 0.8,
+        "count": 1,
+        "share": 0
+      },
+      "native.base-snapshot": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-open": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "lock.settled-reads": {
+        "p50": 0.5,
+        "p95": 0.8,
+        "max": 1,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.lock": {
+        "p50": 2.3,
+        "p95": 3.6,
+        "max": 4.1,
+        "count": 1,
+        "share": 0.3
+      },
+      "native.content": {
+        "p50": 1.3,
+        "p95": 14.3,
+        "max": 191.3,
+        "count": 1,
+        "share": 0.6
+      },
+      "native.edit": {
+        "p50": 0.2,
+        "p95": 0.3,
+        "max": 0.3,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-save": {
+        "p50": 2,
+        "p95": 3,
+        "max": 4.4,
+        "count": 2,
+        "share": 0.2
+      },
+      "s3.PUT": {
+        "p50": 3051.9,
+        "p95": 3275.6,
+        "max": 3521.9,
+        "count": 4,
+        "share": 317.1
+      },
+      "repo.put.data": {
+        "p50": 1676.8,
+        "p95": 1793.7,
+        "max": 1911,
+        "count": 2,
+        "share": 174.4
+      },
+      "repo.put.snapshots": {
+        "p50": 835.5,
+        "p95": 940.7,
+        "max": 1083.1,
+        "count": 1,
+        "share": 86.8
+      },
+      "repo.put.index": {
+        "p50": 850.7,
+        "p95": 1004.6,
+        "max": 1107.6,
+        "count": 1,
+        "share": 88
+      },
+      "flush.packs": {
+        "p50": 891.5,
+        "p95": 970.2,
+        "max": 1062.3,
+        "count": 1,
+        "share": 92.4
+      },
+      "flush.staged": {
+        "p50": 0,
+        "p95": 149.5,
+        "max": 244.7,
+        "count": 1,
+        "share": 3.3
+      },
+      "repo.record.index": {
+        "p50": 1.8,
+        "p95": 2.6,
+        "max": 3.2,
+        "count": 1,
+        "share": 0.2
+      },
+      "repo.record.snapshots": {
+        "p50": 1.4,
+        "p95": 2.4,
+        "max": 5.2,
+        "count": 1,
+        "share": 0.2
+      },
+      "native.finish": {
+        "p50": 918.5,
+        "p95": 1034.3,
+        "max": 1112.9,
+        "count": 1,
+        "share": 96.2
+      },
+      "repo.unlock": {
+        "p50": 0.9,
+        "p95": 1.6,
+        "max": 4.9,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.unlock": {
+        "p50": 0.9,
+        "p95": 1.6,
+        "max": 4.9,
+        "count": 1,
+        "share": 0.1
+      },
+      "lease.release": {
+        "p50": 0.7,
+        "p95": 1.2,
+        "max": 1.5,
+        "count": 1,
+        "share": 0.1
+      },
+      "restic.save-lease_write": {
+        "p50": 929.6,
+        "p95": 1099.1,
+        "max": 1179.3,
+        "count": 1,
+        "share": 97.6
+      },
+      "data.write": {
+        "p50": 929.6,
+        "p95": 1099.1,
+        "max": 1179.3,
+        "count": 1,
+        "share": 97.6
+      },
+      "data.revision": {
+        "p50": 5.7,
+        "p95": 10.2,
+        "max": 12.5,
+        "count": 1,
+        "share": 0.6
+      },
+      "data.usage": {
+        "p50": 1.4,
+        "p95": 2.5,
+        "max": 4.8,
+        "count": 1,
+        "share": 0.2
+      },
+      "keep.change-files": {
+        "p50": 937.2,
+        "p95": 1110.4,
+        "max": 1188.5,
+        "count": 1,
+        "share": 98.5
+      },
+      "keep.audit": {
+        "p50": 0.8,
+        "p95": 1.4,
+        "max": 3.2,
+        "count": 1,
+        "share": 0.1
+      },
+      "keep.seq": {
+        "p50": 0.2,
+        "p95": 0.5,
+        "max": 0.5,
+        "count": 1,
+        "share": 0
+      },
+      "files.data": {
+        "p50": 938.6,
+        "p95": 1112,
+        "max": 1190,
+        "count": 1,
+        "share": 98.7
+      },
+      "gw.apply": {
+        "p50": 944.7,
+        "p95": 1117.3,
+        "max": 1196.7,
+        "count": 1,
+        "share": 99.4
+      },
+      "gw.commits-log": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "gw.audit": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "total": {
+        "p50": 949.5,
+        "p95": 1125.7,
+        "max": 1207.1,
+        "count": 1,
+        "share": 100
+      }
+    }
+  },
+  "new": {
+    "n": 20,
+    "client": {
+      "p50": 937.9,
+      "p95": 1077.1,
+      "max": 1132.5
+    },
+    "bySize": {
+      "200": {
+        "p50": 886.3,
+        "p95": 1075.2,
+        "max": 1075.2
+      },
+      "1500": {
+        "p50": 904.3,
+        "p95": 966,
+        "max": 966
+      },
+      "8000": {
+        "p50": 933.8,
+        "p95": 986.5,
+        "max": 986.5
+      },
+      "65536": {
+        "p50": 964.1,
+        "p95": 1077.1,
+        "max": 1077.1
+      },
+      "1048576": {
+        "p50": 936.4,
+        "p95": 1132.5,
+        "max": 1132.5
+      }
+    },
+    "steps": {
+      "db": {
+        "p50": 289,
+        "p95": 341.5,
+        "max": 346.2,
+        "count": 139,
+        "share": 31
+      },
+      "gw.access": {
+        "p50": 1.4,
+        "p95": 4.6,
+        "max": 4.6,
+        "count": 1,
+        "share": 0.2
+      },
+      "gw.body": {
+        "p50": 1.6,
+        "p95": 4.6,
+        "max": 5.2,
+        "count": 1,
+        "share": 0.2
+      },
+      "gw.parse": {
+        "p50": 0.1,
+        "p95": 1,
+        "max": 1.4,
+        "count": 1,
+        "share": 0
+      },
+      "gw.shares": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "files.places": {
+        "p50": 2,
+        "p95": 4,
+        "max": 4.9,
+        "count": 1,
+        "share": 0.2
+      },
+      "files.check-version": {
+        "p50": 2.6,
+        "p95": 5,
+        "max": 6.4,
+        "count": 1,
+        "share": 0.3
+      },
+      "data.attachment": {
+        "p50": 0.3,
+        "p95": 0.9,
+        "max": 0.9,
+        "count": 2,
+        "share": 0
+      },
+      "data.refuse-unseen": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "data.repository": {
+        "p50": 0.2,
+        "p95": 0.3,
+        "max": 0.5,
+        "count": 1,
+        "share": 0
+      },
+      "restic.ensure-repository": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "db.tx": {
+        "p50": 18.8,
+        "p95": 22,
+        "max": 25.1,
+        "count": 11,
+        "share": 2
+      },
+      "lease.take": {
+        "p50": 1,
+        "p95": 1.5,
+        "max": 2,
+        "count": 1,
+        "share": 0.1
+      },
+      "restic.open": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "repo.lock-if-free": {
+        "p50": 1.4,
+        "p95": 3.1,
+        "max": 7.2,
+        "count": 1,
+        "share": 0.2
+      },
+      "lock.atomic": {
+        "p50": 1.4,
+        "p95": 3.1,
+        "max": 7.2,
+        "count": 1,
+        "share": 0.2
+      },
+      "repo.list.index": {
+        "p50": 0.5,
+        "p95": 0.7,
+        "max": 0.7,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.index": {
+        "p50": 0.5,
+        "p95": 0.7,
+        "max": 0.7,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.base-snapshot": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-open": {
+        "p50": 0,
+        "p95": 0.1,
+        "max": 0.1,
+        "count": 1,
+        "share": 0
+      },
+      "lock.settled-reads": {
+        "p50": 0.6,
+        "p95": 0.9,
+        "max": 0.9,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.lock": {
+        "p50": 2.3,
+        "p95": 4,
+        "max": 8.4,
+        "count": 1,
+        "share": 0.3
+      },
+      "native.content": {
+        "p50": 1.2,
+        "p95": 7.3,
+        "max": 9.6,
+        "count": 1,
+        "share": 0.3
+      },
+      "native.edit": {
+        "p50": 0.2,
+        "p95": 0.2,
+        "max": 0.3,
+        "count": 1,
+        "share": 0
+      },
+      "native.trees-save": {
+        "p50": 1.8,
+        "p95": 2.5,
+        "max": 3.9,
+        "count": 2,
+        "share": 0.2
+      },
+      "s3.PUT": {
+        "p50": 2993.3,
+        "p95": 3179.5,
+        "max": 3310.2,
+        "count": 4,
+        "share": 319
+      },
+      "repo.put.data": {
+        "p50": 1677.4,
+        "p95": 1797,
+        "max": 1970,
+        "count": 2,
+        "share": 179
+      },
+      "repo.put.snapshots": {
+        "p50": 789.9,
+        "p95": 883.4,
+        "max": 918.1,
+        "count": 1,
+        "share": 83.8
+      },
+      "repo.put.index": {
+        "p50": 824.8,
+        "p95": 931.8,
+        "max": 1020,
+        "count": 1,
+        "share": 85.7
+      },
+      "flush.packs": {
+        "p50": 886.8,
+        "p95": 1036.5,
+        "max": 1071,
+        "count": 1,
+        "share": 93.9
+      },
+      "flush.staged": {
+        "p50": 0,
+        "p95": 93.3,
+        "max": 177.9,
+        "count": 1,
+        "share": 2.2
+      },
+      "repo.record.index": {
+        "p50": 1.8,
+        "p95": 2.2,
+        "max": 2.3,
+        "count": 1,
+        "share": 0.2
+      },
+      "repo.record.snapshots": {
+        "p50": 1.3,
+        "p95": 1.8,
+        "max": 2.2,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.finish": {
+        "p50": 907.5,
+        "p95": 1040.3,
+        "max": 1075.4,
+        "count": 1,
+        "share": 96.5
+      },
+      "repo.unlock": {
+        "p50": 1,
+        "p95": 1.4,
+        "max": 1.4,
+        "count": 1,
+        "share": 0.1
+      },
+      "native.unlock": {
+        "p50": 1,
+        "p95": 1.4,
+        "max": 1.5,
+        "count": 1,
+        "share": 0.1
+      },
+      "lease.release": {
+        "p50": 0.8,
+        "p95": 1,
+        "max": 1.1,
+        "count": 1,
+        "share": 0.1
+      },
+      "restic.save-lease_write": {
+        "p50": 914.3,
+        "p95": 1049.5,
+        "max": 1091,
+        "count": 1,
+        "share": 97.6
+      },
+      "data.write": {
+        "p50": 914.4,
+        "p95": 1049.5,
+        "max": 1091.1,
+        "count": 1,
+        "share": 97.6
+      },
+      "data.revision": {
+        "p50": 5.8,
+        "p95": 7.4,
+        "max": 8.2,
+        "count": 1,
+        "share": 0.6
+      },
+      "data.usage": {
+        "p50": 1.4,
+        "p95": 1.8,
+        "max": 1.8,
+        "count": 1,
+        "share": 0.2
+      },
+      "keep.change-files": {
+        "p50": 921.7,
+        "p95": 1056.9,
+        "max": 1099.7,
+        "count": 1,
+        "share": 98.5
+      },
+      "keep.audit": {
+        "p50": 0.9,
+        "p95": 1.4,
+        "max": 1.5,
+        "count": 1,
+        "share": 0.1
+      },
+      "keep.seq": {
+        "p50": 0.3,
+        "p95": 0.4,
+        "max": 0.5,
+        "count": 1,
+        "share": 0
+      },
+      "files.data": {
+        "p50": 922.9,
+        "p95": 1058.1,
+        "max": 1101.4,
+        "count": 1,
+        "share": 98.6
+      },
+      "gw.apply": {
+        "p50": 929.7,
+        "p95": 1064.1,
+        "max": 1109.3,
+        "count": 1,
+        "share": 99.4
+      },
+      "gw.commits-log": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "gw.audit": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "count": 1,
+        "share": 0
+      },
+      "total": {
+        "p50": 933.2,
+        "p95": 1069.7,
+        "max": 1118.6,
+        "count": 1,
+        "share": 100
+      }
+    }
+  }
+}
