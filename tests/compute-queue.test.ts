@@ -332,11 +332,12 @@ describe('a parked world that cannot wake where its disk is', () => {
       const worlds = new WorldRegistry();
       worlds.register({ kind: 'hetzner', parkable: true, destroy: vi.fn(async () => {}), probe: async () => undefined } as any);
       const elsewhere = vi.fn(async () => roomElsewhere);
+      const addNotice = vi.fn(async () => {});
       const lifecycle = new WorldLifecycleManager(f.store, worlds,
-        { checkpoint: vi.fn(), addNotice: vi.fn(async () => {}), roomElsewhere: elsewhere } as any);
+        { checkpoint: vi.fn(), addNotice, roomElsewhere: elsewhere } as any);
       const retry = vi.fn(async () => true);
       lifecycle.retry = retry;
-      return { moved: await lifecycle.relocateStuckWakes(now), retry, elsewhere };
+      return { moved: await lifecycle.relocateStuckWakes(now), retry, elsewhere, addNotice };
     }
     const small = { ignored: { entries: [{ path: 'node_modules', bytes: 300 * 1024 ** 2, likelySecret: false }], truncated: false } };
 
@@ -349,11 +350,13 @@ describe('a parked world that cannot wake where its disk is', () => {
       const unknown = await stuckWorld(f, { ignoredUnknown: true });
       const handles = [cheap, nothingIgnored, bigIgnored, unknown];
       const now = Date.now();
-      const { moved, retry } = await sweep(f, true, now - 60_000, now, ...handles);
+      const { moved, retry, addNotice } = await sweep(f, true, now - 60_000, now, ...handles);
       expect(moved).toBe(handles.length);
       for (const handle of handles) {
         expect(await f.store.worldState(handle.id)).toBe('hibernated');
         expect(retry).toHaveBeenCalledWith(handle.id);
+        // Its agent is told what did not carry over (Git-ignored files, running processes).
+        expect(addNotice).toHaveBeenCalledWith(handle.id, STUCK_WAKE_NOTICE);
         expect((await f.store.eventsSince(handle.id, 0)).find((event) => event.type === 'world.hibernated')?.payload)
           .toMatchObject({ reason: 'room-elsewhere' });
       }

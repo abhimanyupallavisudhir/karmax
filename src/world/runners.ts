@@ -1223,14 +1223,15 @@ export const COMPUTE_HIBERNATED_NOTICE = 'While this task waited, the organizati
   + 'track, and the same uncommitted changes. Git-ignored files (installed dependencies, build output, caches) and running processes '
   + 'did not carry over: reinstall or restart what you need.';
 
-/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
-/** A stuck parked world whose move would fetch or rebuild at most this much
- * (its Git-ignored files and project data) moves at once (relocateStuckWakes). */
+/** A parked world whose move to a cheaper computer would fetch or rebuild at
+ * most this much (its Git-ignored files and project data) moves there
+ * (returnToCheaperComputers). A refused wake moves whatever it costs (relocateStuckWakes). */
 export const CHEAP_MOVE_BYTES = 1024 ** 3;
 
 /** How long a world stays parked before it moves to a cheaper computer (returnToCheaperComputers). */
 export const RETURN_AFTER_MS = 30 * 60_000;
 
+/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
 export const STUCK_WAKE_NOTICE = 'This task\'s parked computer could not start again where its disk was (no room there), so it was restored from '
   + 'its last checkpoint on a new machine. You have the same files your repositories track, the same uncommitted changes and the same '
   + 'project data. Git-ignored files (installed dependencies, build output, caches) and running processes did not carry over: '

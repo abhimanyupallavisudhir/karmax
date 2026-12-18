@@ -486,13 +486,19 @@ export class WorldCheckpointService {
    * room and is within its max price — as its restore would route it
    * (compute-router.ts). Only looks: it joins no account's queue. */
   async roomElsewhere(handle: WorldHandle): Promise<boolean> {
-    if (!this.router || await taskProvider(this.store, handle.id)) return false;
+    return (await this.whereElsewhere(handle)) !== undefined;
+  }
+
+  /** The provider `roomElsewhere` would move this world's task to (the
+   * cheapest with room), or undefined. */
+  async whereElsewhere(handle: WorldHandle): Promise<string | undefined> {
+    if (!this.router || await taskProvider(this.store, handle.id)) return undefined;
     const checkpoint = await this.store.latestWorldCheckpoint(handle.id);
     const routing = checkpoint ? await this.routingOf(checkpoint, handle.id) : undefined;
-    if (!routing || !isAnyProvider(routing.config.worldProvider)) return false;
+    if (!routing || !isAnyProvider(routing.config.worldProvider)) return undefined;
     const route = await this.router.route(routing.organizationId, routing.config, undefined,
       { taskId: handle.id, worldId: handle.id, peek: true }, routing.autoNeeds);
-    return route.candidates.some((candidate) => candidate.provider !== handle.kind && !candidate.doubt);
+    return route.candidates.find((candidate) => candidate.provider !== handle.kind && !candidate.doubt)?.provider;
   }
 
   /**

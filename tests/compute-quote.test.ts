@@ -388,7 +388,7 @@ describe('the API', () => {
     await seedProfiles(store, 'mock');
     tokens = new TokenAuthority();
     const worlds = new WorldRegistry();
-    const client = { workflow: { getHandle: () => ({ query: async () => [], signal: async (...args: unknown[]) => { signals.push(args); },
+    const client = { workflow: { getHandle: (id: string) => ({ query: async () => [], signal: async (...args: unknown[]) => { signals.push([...args, id]); },
       executeUpdate: async () => ({ applied: [] }) }), start: async () => ({}) } } as any;
     connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
     api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: dir, providerConnections: connections });
@@ -525,6 +525,55 @@ describe('the API', () => {
     await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: 90_000 } });
     await api.updateParams(editor, id, { computer: { cpu: 2, maxPriceMicrosPerHour: null } });
     expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+  });
+
+  // A Task default read live is read at a waiting task's next try, which comes
+  // up to 5 minutes later (CAPACITY_WAIT_MS): saving it tries the tasks it held at once.
+  it('tries the waiting tasks a Task-default max price held again at once when it is removed or raised, not when lowered', async () => {
+    const p = await project();
+    const organizationId = p.organizationId!;
+    const make = async (computer: object) => (await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer } })).body.id as string;
+    const held = await make({ cpu: 2 });
+    const own = await make({ cpu: 2, maxPriceMicrosPerHour: 40_000 });
+    const running = await make({ cpu: 2 });
+    const stopped = await make({ cpu: 2 });
+    const views = async () => {
+      for (const id of [held, own]) await store.saveView(id, { taskId: id, status: 'waiting', stage: 'setup', updatedAt: Date.now(),
+        waitingFor: { kind: 'retry', summary: 'Waiting for a machine' } } as any);
+      await store.saveView(running, { taskId: running, status: 'running', stage: 'do', updatedAt: Date.now() } as any);
+      // Stopped for its price, Retry offered: a raised default frees it too.
+      await store.saveView(stopped, { taskId: stopped, status: 'blocked', stage: 'setup', updatedAt: Date.now(),
+        actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
+        error: "This task's max price, $0.05/h, is below every computer that can take it: the cheapest is AWS (tavya's) at $0.19/h. Run on AWS (tavya's) at $0.19/h to start now." } as any);
+    };
+    const retried = () => signals.filter((args) => args[0] === 'retry').map((args) => args.at(-1)).sort();
+    const saveProject = (computer: object | null) => json('PATCH', `/api/settings/project/${p.id}/__common__`, { values: { computer } });
+    expect((await saveProject({ provider: 'any', maxPriceMicrosPerHour: 50_000 })).status).toBe(200);
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBe(50_000);
+    await views();
+    signals.length = 0;
+    // Lowered: nothing it held can run now that could not before.
+    await saveProject({ provider: 'any', maxPriceMicrosPerHour: 30_000 });
+    expect(retried()).toEqual([]);
+    // Raised, then removed: those it held try again at once; one with its own price, or not waiting, is left alone.
+    await saveProject({ provider: 'any', maxPriceMicrosPerHour: 60_000 });
+    expect(retried()).toEqual([held, stopped].sort());
+    signals.length = 0;
+    await saveProject({ provider: 'any' });
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBeUndefined();
+    expect(retried()).toEqual([held, stopped].sort());
+    // The organization's default, through its settings and through the API (set_execution_policy).
+    signals.length = 0;
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { maxPriceMicrosPerHour: 20_000 } } });
+    expect((await store.effectiveTaskConfig(p.id, held)).maxPriceMicrosPerHour).toBe(20_000);
+    expect(retried()).toEqual([]);
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: {} } });
+    expect(retried()).toEqual([held, stopped].sort());
+    const admin = (await tokens.mintPrincipal('user:admin', ['*'], undefined, 60_000, organizationId)).token;
+    await api.setExecutionPolicy(admin, { organizationId, policy: { maxPriceMicrosPerHour: 20_000 } });
+    signals.length = 0;
+    await api.setExecutionPolicy(admin, { organizationId, policy: { maxPriceMicrosPerHour: null as unknown as undefined } });
+    expect(retried()).toEqual([held, stopped].sort());
   });
 
   it('raises a waiting task\'s ceiling and tries again at once; a resize keeps it as set', async () => {

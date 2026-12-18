@@ -311,6 +311,14 @@ function waitsForRoom(error: unknown): boolean {
   return Boolean(room) && room!.name !== 'ComputeCreditExhausted';
 }
 
+/** A refused wake that will move: its refusal, saying where to (the wait's
+ * one line, web/app.js machineWhy: "Hetzner at its CPU limit · moving to Google Cloud"). */
+function movingTo(error: unknown, provider: string): unknown {
+  const full = capacityCause(error) as ProviderCapacityFull | undefined;
+  if (!full) return error;
+  return new ProviderCapacityFull(`${full.message.trim()} Moving to ${providerLabel(provider)}.`, { cause: error, ...(full.limit ? { limit: full.limit } : {}) });
+}
+
 function capacityFailure(error: unknown): ApplicationFailure | undefined {
   for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
     if (cause instanceof ProviderCapacityFull || (cause as { name?: string }).name === 'ProviderCapacityFull') {
@@ -2351,8 +2359,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // for its transition. Re-enter admission before opening the provider.
       }
     } catch (error) {
-      await wakeRefused(handle, taskId, error).catch(() => undefined);
-      throw worldUnreachable(handle, error);
+      const moving = await wakeRefused(handle, taskId, error).catch(() => undefined);
+      throw worldUnreachable(handle, moving ? movingTo(error, moving) : error);
     } finally { releaseAccess?.(); }
   }
 
@@ -2431,8 +2439,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   /** A parked world its account had no room to wake: the task waits its turn
    * for that account, and the lifecycle sweep moves it elsewhere once the
    * wait has lasted (WAKE_RELOCATE_AFTER_MS, runners.ts). */
-  async function wakeRefused(handle: WorldHandle, taskId: string, error: unknown): Promise<void> {
-    if (!isRemote(handle.kind) || !capacityCause(error)) return;
+  async function wakeRefused(handle: WorldHandle, taskId: string, error: unknown): Promise<string | undefined> {
+    if (!isRemote(handle.kind) || !capacityCause(error)) return undefined;
     const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
     const project = await store.getProject(String(current.meta?.projectId ?? (await store.getTask(taskId))?.projectId ?? ''));
     const organizationId = project?.organizationId;
@@ -2448,6 +2456,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       ...(computer?.cpu !== undefined ? { cpu: computer.cpu } : {}), ...(computer?.diskGb !== undefined ? { diskGb: computer.diskGb } : {}) }).catch(() => undefined);
     if ((await store.worldState(handle.id)) === 'parked' && !(await store.kvGet(wakeFullKey(handle.id))))
       await store.kvSet(wakeFullKey(handle.id), JSON.stringify({ since: Date.now(), generation: current.generation ?? 1 }));
+    // Where the lifecycle sweep will move it, within the minute, so its wait can say so.
+    return await deps.checkpoints?.whereElsewhere(current).catch(() => undefined);
   }
 
   /** A cloud world that cannot be woken or reached right now (a provider

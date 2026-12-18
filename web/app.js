@@ -10940,14 +10940,29 @@ function machineWhy(detail) {
   const text = String(detail || '').replace(/\s+/g, ' ').trim().replace(/^Waiting for a machine:?\s*/i, '');
   if (!text) return '';
   const short = (said) => (said.length > 64 ? `${said.slice(0, 63).trimEnd()}…` : said);
-  // The router's: every computer within its max price is full, each named "Name (whose): why".
+  // Which of a provider's limits it met, from what it said: two facts kept
+  // apart from a max price, which limits only the others (owner, 2026-12-18).
+  const limitOf = (said) => (/\bCPUs?\b|\bcores?\b/.test(said) ? 'at its CPU limit'
+    : /\bpublic IP/.test(said) ? 'at its IP limit'
+    : /\bdisks?\b|\bvolumes?\b/.test(said) ? 'at its disk limit'
+    : /\bmachines?\b|\bservers?\b|\binstances?\b|\bsandbox/.test(said) ? 'at its machine limit' : 'full');
+  // A refused wake that moves at once says where to (core.ts movingTo).
+  const moving = /\bMoving to ([^.]+)\.\s*$/.exec(text)?.[1];
+  const then = moving ? ` · moving to ${moving}` : '';
+  // The router's: every computer within its max price is full, each named "Name (whose): why";
+  // with a max price, dearer ones would have room.
   const every = /^Every computer this task can use(?: at up to (\$[\d.]+\/h))? is full \((.*)\)\./.exec(text);
   if (every) {
-    const names = [...new Set([...`; ${every[2]}`.matchAll(/; ([A-Z][\w.]*(?: [A-Z][\w.]*)*)(?: \([^)]*\))?: /g)].map((match) => match[1]))];
-    return short(`${names.length ? `${names.join(', ')} full` : 'all full'}${every[1] ? ` within max ${every[1]}` : ''}`);
+    const name = String.raw`[A-Z][\w.]*(?: [A-Z][\w.]*)*(?: \([^)]*\))?: `;
+    const full = new Map();
+    for (const [, who, said] of `; ${every[2]}`.matchAll(new RegExp(String.raw`; ([A-Z][\w.]*(?: [A-Z][\w.]*)*)(?: \([^)]*\))?: (.*?)(?=; ${name}|$)`, 'g')))
+      if (!full.has(who)) full.set(who, limitOf(said));
+    // One provider: which of its limits; several: their names (the tooltip has each one's why).
+    const which = full.size === 1 ? [...full].map(([who, limit]) => `${who} ${limit}`)[0] : full.size ? `${[...full.keys()].join(', ')} full` : 'all full';
+    return short(`${which}${every[1] ? `; others above max ${every[1]}` : ''}${then}`);
   }
   const none = /^No computer this task can use costs up to (\$[\d.]+\/h)/.exec(text);
-  if (none) return `none within max ${none[1]}`;
+  if (none) return `all above max ${none[1]}`;
   const first = text.split(/(?<=[.!?]) /)[0].replace(/\.$/, '');
   // An account's budget (account-room.ts): whose, and what of it is in use.
   const account = /(?:'s|organization's) ([\w.]+(?: Cloud)?) (?:computers|account)\b/.exec(first)?.[1];
@@ -10970,8 +10985,8 @@ function machineWhy(detail) {
   if (poolFull) return short(`${poolFull[1]}: no CPU or memory free`);
   if (/^Waiting for room in its runner pool$/.test(first)) return 'runner pool full';
   // A provider's own refusal: "Hetzner refused a …: <why>".
-  const refused = /^([\w.]+(?: Cloud)?) refused [^:]+: (?:\S+'s [\w.]+(?: Cloud)? account has |the [\w.]+ account's )?(.+)$/.exec(first);
-  if (refused) return short(`${refused[1]}: ${refused[2].replace(/, counted across all its projects,/, '').replace(/; .*$/, '')}`);
+  const refused = /^([\w.]+(?: Cloud)?) refused [^:]+: (.+)$/.exec(first);
+  if (refused) return short(`${refused[1]} ${limitOf(refused[2])}${then}`);
   return short(first.replace(/; (?:waiting|\S+ waits)\b.*$/i, ''));
 }
 function waitTitle(v) {

@@ -5837,6 +5837,20 @@ export class Store {
     return rows.map(rowToTask);
   }
 
+  /** A project's open tasks that may be waiting or stopped for a machine, with
+   * their params and a light view (no conversation): those a changed Task-default
+   * max price may free (KarmaxApi.setExecutionPolicy). */
+  async tasksMaybeWaitingForMachine(projectId: string): Promise<TaskRecord[]> {
+    const rows = await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
+      executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId,
+      createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber, notes,
+      CASE WHEN lastView IS NULL THEN NULL ELSE json_remove(lastView, '$.messages', '$.transcripts', '$.reviewInfo') END AS lastView
+      FROM tasks WHERE projectId=?
+      AND COALESCE(json_extract(lastView, '$.status'), '') IN ('waiting', 'blocked')
+      ORDER BY ord, createdAt`).all(projectId);
+    return rows.map((row) => rowToTask(row));
+  }
+
   /** Tasks currently armed on a trigger (stored-not-started), across all projects.
    *  The durable source of truth the dispatcher re-arms from on boot (SPEC §3.3).
    *

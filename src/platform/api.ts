@@ -90,7 +90,7 @@ import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
   type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, NO_COMPUTER, runsOnHost,
-  MAX_PRICE_BY_PARAM, maxPriceSetter, withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
+  MAX_PRICE_BY_PARAM, maxPriceSetter, ownMaxPrice, withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
 import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
@@ -732,6 +732,21 @@ export interface TaskParamsView {
 /** What a fork at a message says about where it starts: the reply it follows,
  * the messages it leaves out to start at a turn's end, and its files. */
 export interface ForkNote { after?: string; skipped?: string[]; files?: ForkWorldSource['files'] }
+
+/** Whether a task's Retry is offered, and whether its wait or stop is one a
+ * price may end (waiting for a machine, or stopped for its max price). */
+function machineRetry(lastView: TaskRecord['lastView']): { retryAvailable: boolean; forMachine: boolean } {
+  const view = lastView as (typeof lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
+  const waitsForMachine = view?.waitingFor?.kind === 'retry';
+  const retryAvailable = waitsForMachine || Boolean(view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false));
+  const forMachine = waitsForMachine
+    || [view?.waitingFor?.detail, view?.waitingFor?.summary, view?.error].some((said) => priceMayFreeMachine(String(said ?? '')));
+  return { retryAvailable, forMachine };
+}
+const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
+  const { retryAvailable, forMachine } = machineRetry(lastView);
+  return retryAvailable && forMachine;
+};
 
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
@@ -1744,9 +1759,45 @@ export class KarmaxApi {
       if (!pool || pool.organizationId !== input.organizationId) throw new Error('runner pool does not belong to this organization');
       if (provider && pool.provider !== provider) throw new Error('runner pool provider must match the execution provider');
     }
-    if (project) (await this.deps.store.setProjectExecutionPolicy(project.id, policy));
-    else (await this.deps.store.setOrganizationExecutionPolicy(input.organizationId, policy as OrganizationExecutionPolicy));
+    await this.savingTaskDefaults(input.organizationId, project?.id, async () => {
+      if (project) (await this.deps.store.setProjectExecutionPolicy(project.id, policy));
+      else (await this.deps.store.setOrganizationExecutionPolicy(input.organizationId, policy as OrganizationExecutionPolicy));
+    });
     return (await this.getExecutionPolicy(token, input));
+  }
+
+  /**
+   * Save a project's or organization's Task defaults (`save`), then let a
+   * Task-default max price removed or raised take effect now: the tasks it
+   * held (none of their own) try for a machine again at once. Their next try
+   * would otherwise come up to CAPACITY_WAIT_MS's 5 minutes later, or never
+   * for one stopped for its price. Every save of Task defaults goes through
+   * here (setExecutionPolicy; the gateway's settings routes).
+   */
+  async savingTaskDefaults<T>(organizationId: string, projectId: string | undefined, save: () => Promise<T>): Promise<{ saved: T; retried: number }> {
+    const projects = projectId ? [projectId] : (await this.deps.store.listOrganizationProjects(organizationId)).map((each) => each.id);
+    const priceOf = async (id: string) => (await this.deps.store.effectiveProjectConfig(id)).maxPriceMicrosPerHour;
+    const before = new Map<string, number | undefined>();
+    for (const id of projects) before.set(id, await priceOf(id));
+    const saved = await save();
+    let retried = 0;
+    for (const [id, was] of before) {
+      const now = await priceOf(id);
+      if (was != null && (now == null || now > was)) retried += await this.retryUnderDefaultPrice(id);
+    }
+    return { saved, retried };
+  }
+
+  /** Ask a project's tasks held by its Task-default max price (none of their
+   * own) to try for a machine again now. The system's own nudge, like the
+   * compute waker's: it changes nothing but when the next try is. */
+  private async retryUnderDefaultPrice(projectId: string): Promise<number> {
+    let retried = 0;
+    for (const task of await this.deps.store.tasksMaybeWaitingForMachine(projectId)) {
+      if (ownMaxPrice(task.params) != null || !waitsForMachinePrice(task.lastView)) continue;
+      if (await this.workflowHandle(task.id, task).then((handle) => handle.signal(SIG.retry)).then(() => true, () => false)) retried++;
+    }
+    return retried;
   }
 
   private async require(token: string, tool: string, scope?: { projectId?: string; taskId?: string; organizationId?: string }) {
@@ -2158,11 +2209,7 @@ export class KarmaxApi {
    * a person: a price does not fix it. `retried` says whether it is trying
    * now; else `retryAvailable` whether its Retry would. */
   private async retryForMachine(token: string, task: TaskRecord): Promise<{ retried: boolean; retryAvailable: boolean }> {
-    const view = task.lastView as (typeof task.lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
-    const waitsForMachine = view?.waitingFor?.kind === 'retry';
-    const retryAvailable = waitsForMachine || Boolean(view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false));
-    const forMachine = waitsForMachine
-      || [view?.waitingFor?.detail, view?.waitingFor?.summary, view?.error].some((said) => priceMayFreeMachine(String(said ?? '')));
+    const { retryAvailable, forMachine } = machineRetry(task.lastView);
     const retried = retryAvailable && forMachine
       && (await this.signalTask(token, task.id, 'retry').then(() => true, () => false));
     return { retried, retryAvailable };

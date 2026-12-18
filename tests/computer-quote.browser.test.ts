@@ -143,7 +143,7 @@ it('says in its line why a task waits for a machine, and offers only one-click f
       waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: ${JSON.stringify(detail)}, ahead: 1 } });`;
   await ui.run(`installComputerPriceFix(); ${waiting({ computer: { cpu: 8, maxPriceMicrosPerHour: 357_000 }, _maxPriceBy: { by: 'user:u1', label: 'Ann' } })}`);
   const line = ui.page.locator('#main .wait-notice');
-  expect(await line.innerText()).toMatch(/^Waiting for a machine · Hetzner full within max \$0\.357\/h · 1 ahead\s*Run on Google Cloud at \$0\.547\/h\s*Remove max price$/);
+  expect(await line.innerText()).toMatch(/^Waiting for a machine · Hetzner at its CPU limit; others above max \$0\.357\/h · 1 ahead\s*Run on Google Cloud at \$0\.547\/h\s*Remove max price$/);
   expect(await line.getAttribute('title')).toBe(detail);
   expect(await line.locator('a').count()).toBe(0);
   await ui.page.getByRole('button', { name: 'Remove max price' }).click();
