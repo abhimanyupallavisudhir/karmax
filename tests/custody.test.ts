@@ -11,6 +11,9 @@ process.env.KARMAX_HOME = HOME;
 
 let custody: typeof import('../src/agent/custody.js');
 const agentsDir = () => path.join(HOME, 'state', 'agents');
+/** A record's file: `<pid>@<pid namespace>.json` where namespaces exist. */
+const NS = (() => { try { return /\[(\d+)\]/.exec(fs.readlinkSync('/proc/self/ns/pid'))?.[1]; } catch { return undefined; } })();
+const recordName = (pid: number | undefined) => NS ? `${pid}@${NS}.json` : `${pid}.json`;
 
 const spawned: number[] = [];
 /** A long-lived, detached child (its own process group), like a real agent. */
@@ -114,9 +117,9 @@ describe('process-tree custody', () => {
   it('registers a pidfile and unregisters it', () => {
     const pid = spawnDetachedSleep();
     custody.registerAgent({ pid, cmd: 'sleep', owner: process.pid, startedAt: Date.now() });
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(true);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(true);
     custody.unregisterAgent(pid);
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(false);
   });
 
   it('killAgent terminates the process group and clears the record', async () => {
@@ -124,7 +127,7 @@ describe('process-tree custody', () => {
     custody.registerAgent({ pid, cmd: 'sleep', owner: process.pid, startedAt: Date.now() });
     await custody.killAgent(pid, 500);
     expect(await waitDead(pid)).toBe(true);
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(false);
   });
 
   // AD-18: macOS self-hosters have no procfs. Identity comes from `ps` there,
@@ -162,7 +165,7 @@ describe('process-tree custody', () => {
     await custody.killAgent(root.pid, 500, custodyId);
     expect(await waitDead(root.pid!)).toBe(true);
     expect(await waitDead(descendant)).toBe(true);
-    expect(fs.existsSync(path.join(agentsDir(), `${root.pid}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(root.pid)))).toBe(false);
   });
 
   it('releaseAgent reaps detached background tools after a successful root exit', async () => {
@@ -181,7 +184,7 @@ describe('process-tree custody', () => {
 
     await custody.releaseAgent(root.pid, custodyId, 500);
     expect(await waitDead(descendant)).toBe(true);
-    expect(fs.existsSync(path.join(agentsDir(), `${root.pid}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(root.pid)))).toBe(false);
   });
 
   it('preserves an outer custody marker when nesting agent turns', () => {
@@ -196,7 +199,7 @@ describe('process-tree custody', () => {
     custody.registerAgent({ pid, cmd: 'sleep', owner: await deadOwnerPid(), startedAt: Date.now() });
 
     const result = custody.reapOrphans();
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(false); // always cleared
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(false); // always cleared
     expect(result.cleared).toBeGreaterThanOrEqual(1);
 
     if (process.platform === 'linux') {
@@ -223,7 +226,7 @@ describe('process-tree custody', () => {
     const result = custody.reapOrphans();
     expect(result.reaped).toBe(process.platform === 'linux' ? 1 : 0);
     if (process.platform === 'linux') expect(await waitDead(descendant)).toBe(true);
-    expect(fs.existsSync(path.join(agentsDir(), `${root.pid}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(root.pid)))).toBe(false);
   });
 
   it('reapOrphans spares an agent whose owner process is still alive (dual-instance boot)', async () => {
@@ -238,7 +241,7 @@ describe('process-tree custody', () => {
     expect(result.skipped).toBe(1);
     expect(isAlive(pid)).toBe(true);
     // The pidfile survives too — custody must persist for when the owner dies.
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(true);
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(true);
     custody.unregisterAgent(pid);
   });
 
@@ -248,7 +251,7 @@ describe('process-tree custody', () => {
     custody.registerAgent({ pid, cmd: 'definitely-not-sleep-xyz', owner: await deadOwnerPid(), startedAt: Date.now() });
 
     const result = custody.reapOrphans();
-    expect(fs.existsSync(path.join(agentsDir(), `${pid}.json`))).toBe(false); // stale file cleared
+    expect(fs.existsSync(path.join(agentsDir(), recordName(pid)))).toBe(false); // stale file cleared
     expect(result.reaped).toBe(0); // but the live, mismatched process is spared
     expect(isAlive(pid)).toBe(true);
   });
@@ -265,7 +268,7 @@ describe('process-tree custody', () => {
     // Agent-SDK rail) while the recorded start tick does not: this is exactly a
     // recycled pid now owned by an unrelated process.
     custody.registerAgent({ pid, cmd: 'sleep', owner: await deadOwnerPid(), startedAt: Date.now() });
-    const file = path.join(agentsDir(), `${pid}.json`);
+    const file = path.join(agentsDir(), recordName(pid));
     const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
     expect(rec.pidStart).toBeTruthy(); // registerAgent stamps it
     fs.writeFileSync(file, JSON.stringify({ ...rec, pidStart: String(Number(rec.pidStart) + 12345) }));
@@ -290,7 +293,7 @@ describe('process-tree custody', () => {
     // incarnation: the pid was recycled, so this is NOT a live karmax instance and
     // the record must not be spared forever.
     custody.registerAgent({ pid, cmd: 'sleep', owner: process.pid, startedAt: Date.now() });
-    const file = path.join(agentsDir(), `${pid}.json`);
+    const file = path.join(agentsDir(), recordName(pid));
     const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
     expect(rec.ownerStart).toBeTruthy();
     fs.writeFileSync(file, JSON.stringify({ ...rec, ownerStart: String(Number(rec.ownerStart) + 12345) }));
@@ -304,7 +307,7 @@ describe('process-tree custody', () => {
   linuxOnly('reapOrphans refuses to group-kill a legacy record that carries no start tick', async () => {
     const pid = spawnDetachedSleep();
     custody.registerAgent({ pid, cmd: 'sleep', owner: await deadOwnerPid(), startedAt: Date.now() });
-    const file = path.join(agentsDir(), `${pid}.json`);
+    const file = path.join(agentsDir(), recordName(pid));
     const { pidStart: _drop, ...legacy } = JSON.parse(fs.readFileSync(file, 'utf8'));
     fs.writeFileSync(file, JSON.stringify(legacy)); // a record written before this fix
 
