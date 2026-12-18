@@ -131,6 +131,8 @@ describe('asking about files', () => {
     // Bob develops in a project of his own; of the drive he holds only a share of Reports, to view.
     const notes = await h.store.createProject(newId('Bob notes'), {}, 'org_personal', { creator: bob.user.id });
     await h.authorization.grant('system:test', { principalId: `user:${bob.user.id}`, scopeKey: projectScope(notes.id), profileId: 'developer' });
+    // Shared by a maintainer of the drive (a share opens only while its sharer can read what it shares).
+    await h.authorization.grant('system:test', { principalId: 'user:a', scopeKey: projectScope(project.id), profileId: 'maintainer' });
     await putFileGrant(h.store.db, { projectId: project.id, organizationId: 'org_personal', path: 'Reports', kind: 'folder', grantee: `user:${bob.user.id}`,
       access: 'read', data: true, createdBy: 'user:a', at: Date.now() });
     // He may not ask the organization (no organization-wide task:create): his Ask is a quick task in his project, as the console sends it.
