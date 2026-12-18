@@ -1,0 +1,150 @@
+// One place for what a task needs from you (#1592): a task's list row and its
+// page's header say the same thing, from one function (taskLabel) over its
+// state and its requests' records (needs); every open ask has one place to act
+// on it; an ask no message makes is shown on opening the task.
+// #1566 read "Needs approval · Critical" in the list (from an inbox row the
+// approval never closed) and "Waiting" on its page.
+// Run: node web/one-label.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const src = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
+function fn(name) {
+  const start = src.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`${name} not found`);
+  const signatureEnd = src.indexOf(') {', start);
+  for (let i = signatureEnd + 2, depth = 0; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) return src.slice(start, i + 1);
+  }
+  throw new Error(`unterminated ${name}`);
+}
+const constant = (name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0];
+
+const ctx = vm.createContext({
+  esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
+  ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: { searchResult: { needs: {} } },
+  setupFixHtml: () => '', setupFixes: () => [], fixesHtml: () => '', addLoginFix: () => ({}), conceptText: () => '',
+  // The row's other columns: not what this test is about.
+  isSeries: () => false, projectLabel: () => '', attentionChip: () => '', unreadRow: () => '', archiveButtonHtml: () => '', customBranch: () => false,
+  priorityFlag: () => '', tagChips: () => '', coordinatorChip: () => '', statusUnseenChip: () => '', pipeline: () => '', rowWhen: () => '', rowAskHtml: () => '',
+  taskRecord: () => undefined, safeHref: (href) => href,
+  taskErrorHtml: (text) => `<div class="task-error">${text}<button data-fix>Retry</button></div>`, todoMarkdownHtml: (body) => `<div class="todo-md">${body}</div>`,
+});
+vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'),
+  ...['stoppedHold', 'taskStatus', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
+    'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
+    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests'].map(fn)].join('\n'), ctx);
+const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
+const urgency = (html) => html.match(/urgency-chip (\w+)/)?.[1] || '';
+// The header's stage picker shows its label in its first option.
+const headerLabels = (html) => [...(html.match(/<option value="" selected>([^<]*) ▾<\/option>/) ? [html.match(/<option value="" selected>([^<]*) ▾<\/option>/)[1].replace(/&amp;/g, '&')] : []), ...labels(html)];
+
+const UNTIL = Date.UTC(2026, 11, 19, 9);
+const WAITS = {
+  'a question': { status: 'waiting', waitingFor: { kind: 'human' } },
+  'a loud question': { status: 'waiting', waitingFor: { kind: 'human', urgency: 'critical', summary: 'Pick a plan' } },
+  'an error hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'error' } },
+  'a CI hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'ci' } },
+  'an authorization hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'authorization' } },
+  'a merge hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'merge' } },
+  'a request hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'request' } },
+  'a stopped turn': { status: 'blocked', waitingFor: { kind: 'human', reason: 'error' } },
+  'its Review': { stage: 'review', status: 'waiting', waitingFor: { kind: 'confirm' } },
+  'a timer (#1566)': { status: 'waiting', waitingFor: { kind: 'timer', until: UNTIL } },
+  'a job': { status: 'waiting', waitingFor: { kind: 'job', summary: 'render', until: UNTIL } },
+  'its parent': { status: 'waiting', waitingFor: { kind: 'parent' } },
+  'a sub-task': { status: 'waiting', waitingFor: { kind: 'subtask' } },
+  'a login': { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' } },
+  'a quota': { status: 'waiting', waitingFor: { kind: 'account', provider: 'claude', reason: 'quota', earliestResetAt: UNTIL } },
+  'a machine': { status: 'waiting', waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: 'All 4 computers this organization may run at once are in use.', until: UNTIL } },
+  'working': { status: 'active' },
+  'landing': { stage: 'merge', status: 'active' },
+  'done': { stage: 'done', status: 'done' },
+};
+const NEEDS = {
+  nothing: undefined,
+  'an open spend (critical)': { kinds: ['spend'], open: 1, urgency: 3 },
+  'two requests': { kinds: ['permission', 'credential'], open: 2, urgency: 2 },
+  'a Status step': { kinds: ['step'], open: 0, urgency: 1 },
+};
+
+test('a task\'s list row and its page\'s header say the same, for every wait and every need', () => {
+  for (const [wait, view] of Object.entries(WAITS)) for (const [need, needs] of Object.entries(NEEDS)) {
+    const v = { taskId: 't1', stage: 'do', state: {}, ...view, ...(needs ? { needs } : {}) };
+    // The list reads needs from its search (TaskView.needs on the page, a list's needs per row).
+    ctx.S.searchResult = { needs: needs ? { t1: needs } : {} };
+    const row = ctx.taskRow({ id: 't1', title: 'Ship', params: {}, lastView: { ...v, needs: undefined } });
+    const state = row.match(/<div class="task-state">([\s\S]*?)<\/div>\s*<div class="task-right">/)[1];
+    for (const moves of [[], [{ target: 'done', label: 'Done' }]]) {
+      const header = ctx.stageIndicator({ ...v, stageTransitions: moves }, 't1');
+      const where = `${wait} with ${need}${moves.length ? ' (stage menu)' : ''}`;
+      assert.deepEqual(headerLabels(header), labels(state), `${where}: the same words`);
+      assert.equal(urgency(header), urgency(state), `${where}: the same urgency`);
+    }
+  }
+});
+
+test('the label comes from open request records, never from an event count or an inbox row', () => {
+  const timer = { taskId: 't1', stage: 'do', state: {}, status: 'waiting', waitingFor: { kind: 'timer', until: UNTIL } };
+  // #1566 after its approval: an old count and an inbox reason, no open record.
+  ctx.S.searchResult = { needs: {}, reasons: { t1: ['approval-requested'] }, urgency: { t1: 'critical' } };
+  const row = ctx.taskRow({ id: 't1', title: 'Ship', params: {}, lastView: { ...timer, approvalRequests: 1 } });
+  assert.deepEqual(labels(row.match(/<div class="task-state">([\s\S]*?)<\/div>/)[1]), [labels(ctx.stageIndicator(timer, 't1'))[0]]);
+  assert.doesNotMatch(row, /approval|critical/);
+  // While its record is open: said once, as loud as it was asked.
+  const asking = { ...timer, needs: { kinds: ['spend'], open: 1, urgency: 3 } };
+  assert.deepEqual(labels(ctx.stageIndicator(asking, 't1')).slice(1), ['Needs you: approval']);
+  assert.equal(urgency(ctx.stageIndicator(asking, 't1')), 'critical');
+  // A plain hold on a person that is really the request reads as it, once.
+  assert.deepEqual(labels(ctx.viewStatusHtml({ ...asking, waitingFor: { kind: 'human' } })), ['Needs you: approval']);
+  // One source in the code too: rows and the header draw it through viewStatusHtml.
+  assert.match(fn('taskRow'), /viewStatusHtml\(v, needs\)/);
+  assert.match(fn('stageIndicator'), /taskLabel\(v\)/);
+  assert.doesNotMatch(src, /v\.approvalRequests \? statusHtml\('Needs you: approval'/, 'the header has no second approval chip');
+});
+
+test('an elicitation answered on its Status item is not repeated in the Requests card', () => {
+  const elicitationRows = (cards) => cards.map((card) => `<div data-elicitation="${card.id}"></div>`).join('');
+  Object.assign(ctx, { elicitationRows, connectionRows: () => '', permissionRequestRows: () => '', authorizationRequestRows: () => '',
+    repositoryAccessRequestRows: () => '', credentialRequestRows: () => '' });
+  ctx.S = { elicitations: [{ id: 'el_allow', status: 'open' }, { id: 'el_form', status: 'open' }], searchResult: { needs: {} } };
+  const v = { todos: { items: [
+    { id: 'elicitation:el_allow', kind: 'elicitation', requestId: 'el_allow', actions: [{ label: 'Allow', route: { method: 'POST', path: '/x' } }] },
+    { id: 'elicitation:el_form', kind: 'elicitation', requestId: 'el_form' },
+  ] } };
+  const card = ctx.conversationApprovalRequests(v);
+  assert.doesNotMatch(card, /el_allow/, 'one click on its item answers it: not twice');
+  assert.match(card, /el_form/, 'one that needs its form stays where its form is (its item opens it)');
+});
+
+test('an ask no message makes keeps every button: an error hold, a spend with funding', () => {
+  // An error hold's item carries the error's own fixes (taskErrorHtml), as the hold card did.
+  const body = ctx.statusItemBodyHtml({ projectId: 'p', taskId: 't1' }, { kind: 'attention', body: 'Push failed' });
+  assert.match(body, /class="status-error"><div class="task-error">Push failed<button data-fix>Retry<\/button>/);
+  assert.doesNotMatch(ctx.statusItemBodyHtml({}, { kind: 'question', body: 'Pick one' }), /task-error/);
+  // A spend: Approve/Deny through its route, and Fund in Stripe a link out (it was only on the Summary card).
+  const fund = ctx.askActionHtml({ label: 'Fund in Stripe', href: 'https://stripe.example/fund' }, 'data-todo-action="2"');
+  assert.match(fund, /^<a class="btn sm" href="https:\/\/stripe\.example\/fund" target="_blank" rel="noopener">Fund in Stripe ↗<\/a>$/);
+  assert.match(ctx.askActionHtml({ label: 'Approve', primary: true, route: { method: 'POST', path: '/a' } }, 'data-todo-action="0"'),
+    /^<button type="button" class="btn sm primary" data-todo-action="0">Approve<\/button>$/);
+  // The Escalate… of the hold card is on its item.
+  assert.match(fn('statusTabItemHtml'), /data-status-escalate/);
+});
+
+test('opening a task shows the ask its conversation does not make', () => {
+  vm.runInContext([fn('silentAsk'), fn('sortedTodos'), constant('itemSection'), constant('todoClosed')].join('\n'), ctx);
+  const said = { id: 'm1', role: 'agent', text: 'Buying the domain.', ts: 100 };
+  const spend = { id: 'spend:sp_1', kind: 'spend', requestId: 'sp_1', section: 'you', createdAt: 200, done: false };
+  const view = (items, extra = {}) => ({ status: 'waiting', messages: [said], todos: { items }, ...extra });
+  assert.equal(ctx.silentAsk(view([spend]))?.id, 'spend:sp_1', 'a spend from a tool call after the last message');
+  assert.equal(ctx.silentAsk(view([{ ...spend, createdAt: 50 }])), undefined, 'one the conversation was already about');
+  assert.equal(ctx.silentAsk(view([{ ...spend, done: true }])), undefined, 'a decided one');
+  assert.equal(ctx.silentAsk(view([{ ...spend, mayDecide: false }])), undefined, 'one the reader cannot decide');
+  const hold = { id: 'question:wait', kind: 'attention', section: 'you', wait: true, createdAt: 0, done: false };
+  assert.equal(ctx.silentAsk(view([hold]))?.id, 'question:wait', 'an error hold said only by its wait');
+  assert.equal(ctx.silentAsk(view([{ ...hold, id: 'question:m1', messageId: 'm1' }])), undefined, 'a question its message asks');
+  assert.equal(ctx.silentAsk(view([spend], { state: { draft: true } })), undefined);
+});

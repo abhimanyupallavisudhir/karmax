@@ -253,7 +253,6 @@ import { AuthorizationRequests } from '../platform/authorization-requests.js';
 import { AutomationTips, type TipPlace } from '../platform/automation-tips.js';
 import { isTipEvent, isTipKind, isTipLink, TIP_EVENTS, TIP_KINDS, type TipLink } from '../domain/automation-tips.js';
 import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../platform/judge.js';
-import { RepositoryAccessRequests } from '../integrations/repository-access.js';
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
