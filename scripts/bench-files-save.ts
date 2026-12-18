@@ -157,6 +157,9 @@ async function main() {
         [rows.map((i) => `cp_${i}`), rows.map((i) => `world_${i % 300}`), rows.map(() => 1), rows.map(() => seedProject.id), rows.map(manifest), rows.map(() => Date.now())]);
     } finally { await pool.end(); }
   }
+  // As a boot does (a release with write-time checkpoint columns fills them for rows saved before it).
+  const migrate = (store as unknown as { migrateCheckpointDelta?: () => Promise<void> }).migrateCheckpointDelta;
+  if (migrate) await migrate.call(store);
   const caps = DEFAULT_AUTHORIZATION_PROFILES.find((profile) => profile.id === 'maintainer')!.capabilities as string[];
 
   const project = async (name: string) => {
