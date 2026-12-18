@@ -4,6 +4,7 @@
 #   scripts/rehearse-upgrade.sh [--from REV] [--to REV] [--work DIR] [--keep]
 #                               [--no-runner] [--before-update CMD]
 #                               [--drain MINUTES [--drain-turn SECONDS]]
+#                               [--by update|up]
 #
 # FROM (default origin/master, the deployed revision) is installed from a
 # scratch clone with its own `deploy/karmax up`, seeded with production-shaped
@@ -25,6 +26,11 @@
 # answered meanwhile (a request loop through Caddy), the peak memory of the
 # stack's containers and the peak of PostgreSQL connections.
 #
+# --by up replaces the app without a release, as an operator's edit does
+# (2026-12-18: KARMAX_DERIVER=on and `karmax up` restarted 5 turns): step d
+# edits .turnkey.env and runs FROM's own `deploy/karmax up` instead of the
+# update. Use it with --from and --to the same revision, the one under test.
+#
 # Nothing reaches production or spends credit: the stack is its own Compose
 # project, agents are the mock, worlds come from a local E2B stand-in
 # (scripts/rehearsal/fake-e2b.ts) and the card is the vault-card rail. Needs
@@ -43,6 +49,7 @@ RUNNER=1
 BEFORE_UPDATE=''
 DRAIN=''
 DRAIN_TURN=150
+BY=update
 # Reserved (RFC 2606): it never resolves, and Caddy treats it as a public name
 # whose certificate it manages from storage, as tavya.io's. Caddy never gets a
 # certificate for a .localhost name here: the Caddyfile's on-demand catch-all
@@ -73,6 +80,7 @@ while [ "$#" -gt 0 ]; do
     --before-update) BEFORE_UPDATE=$2; shift 2 ;;
     --drain) DRAIN=$2; shift 2 ;;
     --drain-turn) DRAIN_TURN=$2; shift 2 ;;
+    --by) BY=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; echo "rehearse: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -434,7 +442,16 @@ previous_app=$(app_container)
 watch_app & WATCHER=$!
 update_started=$(date +%s)
 updated=0
-if step "d. Update to TO (TO's deploy/karmax update ${DEPLOY_SHA:0:12})" update.log deploy_like_production; then
+# --by up: a setting the app's Compose service reads changes, and `up` applies it.
+replace_by_up() {
+  sed -i '/^KARMAX_AUTHZ_SHADOW=/d' deploy/.turnkey.env
+  printf 'KARMAX_AUTHZ_SHADOW=1\n' >> deploy/.turnkey.env
+  ./deploy/karmax up || return 1
+  [ "$(app_container)" != "$previous_app" ] || { echo 'rehearse: `up` did not replace the app'; return 1; }
+}
+if [ "$BY" = up ]; then
+  if step "d. Replace the app: .turnkey.env edited, then FROM's deploy/karmax up" update.log replace_by_up; then updated=1; fi
+elif step "d. Update to TO (TO's deploy/karmax update ${DEPLOY_SHA:0:12})" update.log deploy_like_production; then
   deployed=$(git -C "$WORK/install" rev-parse HEAD)
   if [ "$deployed" = "$DEPLOY_SHA" ]; then updated=1
   else record FAIL "the install is at $deployed after the update, not $DEPLOY_SHA"; fi

@@ -188,6 +188,18 @@ it('leaves an unchanged app alone: `karmax up` neither drains nor restarts it', 
   expect(result.calls).toContain('dc up -d --remove-orphans\n');
 });
 
+it('drains the app at `restart`, which replaces it although nothing Compose sees changed', () => {
+  const result = run(`need_docker() { :; }; require_sealed_secrets_open() { :; }; wait_ready() { log wait_ready; }
+touch "$ENV_FILE"; cmd_restart`, { minutes: '30' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.drainer).toBe('old');
+  expect(result.calls).toMatch(/dc up -d --no-deps --no-recreate --scale app=2 app\ndc up -d --no-deps caddy\nwait_ready/);
+  // Switch off: today's restart, said so.
+  const off = run(`need_docker() { :; }; require_sealed_secrets_open() { :; }; wait_ready() { :; }; touch "$ENV_FILE"; cmd_restart`);
+  expect(off.stdout).toContain('No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off)');
+  expect(off.calls).toContain('dc up -d --force-recreate --no-build app');
+});
+
 it('keeps an earlier drainer finishing its turns when `up` leaves the app as it is', () => {
   const result = run(up, { minutes: '30', draining: true });
   expect(result.calls).not.toContain('docker stop');

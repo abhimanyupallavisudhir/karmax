@@ -1271,6 +1271,20 @@ up_stack() {
   fi
 }
 
+# A new app container on the same release and settings: what the app reads at
+# boot outside Compose ($KARMAX_HOME/karmax.env) changed. Drains like any
+# replacement; never `docker restart`, which ends every running turn.
+cmd_restart() {
+  need_docker
+  [ -f "$ENV_FILE" ] || die 'this instance is not configured'
+  require_sealed_secrets_open
+  live_app_id >/dev/null || die 'the app is not running; start it with ./deploy/karmax up'
+  note 'Replacing the app container…'
+  up_stack --force && wait_ready || die 'Karmax failed its readiness check after the restart'
+  hand_off
+  note 'Restarted.'
+}
+
 cmd_update() {
   need_docker
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
@@ -1678,6 +1692,8 @@ Usage: ./deploy/karmax COMMAND
   up DOMAIN [PREVIEW-DOMAIN]  Configure or start the complete HTTPS stack
   doctor                       Validate configuration, containers, DNS, and HTTPS
   status                       Show service health
+  restart                      Replace the app container (after editing karmax.env in its data
+                               home), draining its running turns when the drain is on
   logs [SERVICE]               Follow logs (app by default)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
@@ -1724,6 +1740,7 @@ case "$command" in
   prune-images) need_docker; prune_release_images ;;
   restore) cmd_restore "$@" ;;
   update) cmd_update "$@" ;;
+  restart) cmd_restart "$@" ;;
   rotate-postgres-password) cmd_rotate_postgres_password "$@" ;;
   rotate-vault-key) cmd_rotate_vault_key "$@" ;;
   seal-secrets) cmd_seal_secrets "$@" ;;
