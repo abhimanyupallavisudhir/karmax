@@ -17,6 +17,7 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { startRelay } from '../src/relay/tunnel.mjs';
 import { createProxy } from '../src/relay/world-proxy.mjs';
 import { saveRelaySharing } from '../src/platform/relays.js';
+import { CliLatest } from '../src/gateway/cli-latest.js';
 
 /**
  * Browsing relays through tavya's real gateway (wiki features/browsing-relay):
@@ -355,4 +356,54 @@ describe('browsing relays through the gateway', () => {
     expect(JSON.stringify(read.body)).not.toContain('abhi');
     expect((await call(outsider, 'POST', `/api/tasks/${janes.id}/relay/requests`, { owner: 'abhi' })).status).toBe(403);
   }, 30_000);
+});
+
+describe('what a person and their CLI are told (#1590)', () => {
+  it('GET /api/cli/latest answers anyone the newest CLI and the first whose relay reconnects', async () => {
+    const response = await fetch(`${server.url}/api/cli/latest`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ relayReconnectsFrom: '1.4.15', update: 'npm install -g @tavya/cli@latest' });
+    // The answer comes from npm, asked at most once an hour; an unreachable npm is "unknown", fast, and asked again after ten minutes.
+    let now = Date.UTC(2026, 11, 18), asked = 0, up = true;
+    const latest = new CliLatest({ now: () => now, fixed: '', fetch: (async () => {
+      asked++;
+      if (!up) throw new TypeError('fetch failed');
+      return Response.json({ version: '1.4.22' });
+    }) as unknown as typeof fetch });
+    expect((await latest.answer()).latest).toBe('1.4.22');
+    now += 59 * 60_000;
+    expect((await latest.answer()).latest).toBe('1.4.22');
+    expect(asked).toBe(1);
+    now += 60_000; up = false;
+    expect((await latest.answer()).latest).toBe('1.4.22'); // the last answer, kept while npm is away
+    now += 5 * 60_000;
+    await latest.answer();
+    expect(asked).toBe(2);
+    now += 5 * 60_000; up = true;
+    await latest.answer();
+    expect(asked).toBe(3);
+  });
+
+  it('My computer names a relay that will stop at the next restart, and once it is off, when it stopped, why and its history', async () => {
+    const abhi = await person('abhi');
+    // A CLI before 1.4.15, connecting by hand (it would exit at any close).
+    const url = new URL('/ws/relay', server.url);
+    url.protocol = 'ws:';
+    const old = startRelay({ url: url.href, headers: async () => ({ authorization: `Bearer ${abhi}` }), label: 'ThinkPad', version: 'cli 1.4.11' });
+    cleanup.push(() => old.stop());
+    await until(() => old.status().status === 'online');
+    const on = await call(abhi, 'GET', '/api/user/relay');
+    expect(on.body.relay.computers).toEqual([expect.objectContaining({ label: 'ThinkPad', version: 'cli 1.4.11',
+      update: 'tavya 1.4.11 stops whenever tavya restarts. Update it: npm install -g @tavya/cli@latest' })]);
+    expect(on.body.relay.stopped).toBeUndefined();
+    old.stop();
+    await until(async () => (await call(abhi, 'GET', '/api/user/relay')).body.history?.length === 2);
+    const off = (await call(abhi, 'GET', '/api/user/relay')).body;
+    expect(off.relay).toMatchObject({ online: false, stopped: { why: 'Turned off on the computer.',
+      update: 'tavya 1.4.11 can’t reconnect by itself. Update it: npm install -g @tavya/cli@latest' } });
+    // Newest first, without addresses.
+    expect(off.history.map((e: any) => [e.event, e.closer, e.code])).toEqual([['closed', 'relay', 1000], ['online', undefined, undefined]]);
+    expect(JSON.stringify(off.history)).not.toMatch(/127\.0\.0\.|::1/);
+  });
 });

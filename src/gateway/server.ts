@@ -73,7 +73,7 @@ import { pushTag } from '../domain/alert-text.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
-import type { RelaySignInState } from '../domain/browsing-relay.js';
+import { relayStoppedWhy, type RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
@@ -170,6 +170,7 @@ import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, current
   runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
   type ReviewShare } from './review-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
+import { CliLatest } from './cli-latest.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
   openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
@@ -352,6 +353,8 @@ export interface GatewayDeps {
   oauthMetadataFetch?: typeof fetch;
   /** The desktop apps' releases behind /download/desktop/ (default: GitHub, KARMAX_DESKTOP_RELEASES_REPO). */
   desktopReleases?: DesktopReleases;
+  /** Where `GET /api/cli/latest` reads the newest CLI release (npm; tests pass their own). */
+  cliLatest?: CliLatest;
   /** Model benchmarks for the model picker (default: the bundled snapshot,
    *  refreshed daily when ARTIFICIAL_ANALYSIS_API_KEY is set). */
   artificialAnalysis?: ArtificialAnalysis;
@@ -389,7 +392,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/projects\/[^/]+\/public-access$/.test(p)) return read ? 'project:settings:read' : 'project:settings:write';
   if (/^\/api\/tasks\/[^/]+\/conversation-share$/.test(p)) return 'task:conversation:share';
   if (p === MCP_CLIENT_METADATA_PATH && read) return 'none';
-  if (p === '/api/meta' || p === '/api/session' || p.startsWith('/api/health/')) return 'none';
+  if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
   const personBrowserRoute = personBrowserRouteCapability(p, read);
@@ -1255,6 +1258,7 @@ export class Gateway {
   /** Sign-ins people give their tasks from the extension (wiki features/browser-extension § Sign-in handover). */
   handovers!: SignInHandovers;
   private desktopReleases!: DesktopReleases;
+  private cliLatest!: CliLatest;
   /** Marks the remote MCP server's loopback `/api` calls as this gateway's own. */
   private loopbackSecret = crypto.randomBytes(24).toString('hex');
   private loopbackUrl?: string;
@@ -1395,6 +1399,7 @@ export class Gateway {
     this.appGrants = new AppGrants(deps.store, identity ? { sessions: {
       state: (id) => identity.sessionState(id), end: (id) => identity.endSession(id) } } : {});
     this.desktopReleases = deps.desktopReleases ?? new DesktopReleases({ repo: process.env.KARMAX_DESKTOP_RELEASES_REPO });
+    this.cliLatest = deps.cliLatest ?? new CliLatest();
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
@@ -3404,6 +3409,8 @@ export class Gateway {
         return this.sendWebResponse(res, response);
       } catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
     }
+    // The newest tavya CLI, for CLIs to say when they are behind (public: the package is).
+    if (p === '/api/cli/latest' && method === 'GET') return this.json(res, 200, await this.cliLatest.answer());
     if (p === '/api/meta' && method === 'GET') {
       const consoleRevision = staticAssetRevision(path.join(this.deps.staticDir, 'app.js'));
       return this.json(res, 200, {
@@ -14666,7 +14673,12 @@ export class Gateway {
     const settings = await relays.relaySettings(store, userId);
     const peopleNames = Object.fromEntries(await Promise.all(Object.keys(settings.sharing.people ?? {})
       .map(async (id) => [id, (await store.userDisplayName(id)) ?? 'Someone'] as const)));
-    return { relay: this.relayHub?.relayStatus(userId) ?? { online: false }, ...settings, peopleNames, log, requests: pending };
+    // The history of its connections, newest first, and while it is off, when it stopped and why (an old CLI: how to update).
+    const events = await relays.relayEvents(store, userId);
+    const relay = this.relayHub?.relayStatus(userId) ?? { online: false };
+    const stopped = relay.online ? undefined : relayStoppedWhy(events);
+    return { relay: { ...relay, ...(stopped ? { stopped } : {}) }, ...settings, peopleNames, log, requests: pending,
+      history: events.slice(-50).reverse() };
   }
 
   /**

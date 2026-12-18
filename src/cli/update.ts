@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { olderVersion } from '../domain/cli-version.js';
-import { cacheDir } from './config.js';
+import { cacheDir, DEFAULT_SERVER, normalizeServer } from './config.js';
 
 const LATEST = 'https://registry.npmjs.org/@tavya/cli/latest';
+/** The notice is printed at most this often, whatever runs: a relay running for days, or many commands a day. */
+export const UPDATE_NOTICE_EVERY_MS = 24 * 60 * 60 * 1000;
 /** npm is asked at most this often: tavya publishes several releases a day (a day's cache once named 1.4.13 while 1.4.18 was out). */
 export const UPDATE_CHECK_EVERY_MS = 60 * 60 * 1000;
 /** After a failed lookup (offline, npm slow), the next one waits this long, so commands do not each wait on it. */
@@ -23,45 +25,63 @@ export function updateCommand(how = PACKAGING, script = process.argv[1] ?? '', p
   return /[\\/]_npx[\\/]/.test(script) ? 'npx @tavya/cli@latest' : 'npm install -g @tavya/cli@latest';
 }
 
-/** Look for updates only where someone will read the notice: a released copy on a terminal, not --json. */
+/** Look for updates only where someone will read the notice: a released copy on a terminal, not --json, not -q. */
 export function updateCheckWanted(argv: string[], interactive: boolean, how = PACKAGING, env: NodeJS.ProcessEnv = process.env): boolean {
   const own = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
-  return Boolean(how) && !env.TAVYA_NO_UPDATE_CHECK && interactive && !own.includes('--json')
+  const quiet = own.some((arg) => arg === '--quiet' || /^-[a-zA-Z]*q[a-zA-Z]*$/.test(arg));
+  return Boolean(how) && !env.TAVYA_NO_UPDATE_CHECK && interactive && !own.includes('--json') && !quiet
     && own[0] !== 'git-credential';
 }
 
+/** The server this command talks to, as far as it can be told without reading the sign-in (`--url`, TAVYA_URL, else tavya.io). */
+export function updateServer(argv: string[] = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env): string {
+  const own = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
+  const at = own.findIndex((arg) => arg === '--url' || arg.startsWith('--url='));
+  const flag = at < 0 ? undefined : own[at]!.startsWith('--url=') ? own[at]!.slice(6) : own[at + 1];
+  try { return normalizeServer(flag || env.TAVYA_URL || DEFAULT_SERVER); } catch { return DEFAULT_SERVER; }
+}
+
 /**
- * The newest @tavya/cli on npm, asked at most once an hour (remembered in the cache directory) while
- * the command runs. `notice()` names it when this copy is older; a slow or failed lookup is silent and
- * never makes an old answer count as fresh (`failedAt` only spaces out the next try).
+ * The newest @tavya/cli, asked at most once an hour (remembered in the cache directory) while the
+ * command runs: first the tavya server it talks to (`GET /api/cli/latest`, so a network that blocks
+ * npm still hears of it), then npm (an older server, a self-host without the route). `notice()` names
+ * it when this copy is older, at most once a day; a slow or failed lookup is silent and never makes
+ * an old answer count as fresh (`failedAt` only spaces out the next try).
  */
-export function updateCheck(current: string, options: { now?: number; fetch?: typeof fetch; timeoutMs?: number } = {}) {
+export function updateCheck(current: string, options: { now?: number; fetch?: typeof fetch; timeoutMs?: number; server?: string } = {}) {
   const file = path.join(cacheDir(), 'update-check.json');
   const now = options.now ?? Date.now();
-  let state: { checkedAt?: number; latest?: string; failedAt?: number } = {};
+  let state: { checkedAt?: number; latest?: string; failedAt?: number; toldAt?: number } = {};
   try { state = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* never checked */ }
   const recent = (at: number | undefined, within: number) => typeof at === 'number' && at <= now && now - at < within;
   const fresh = recent(state.checkedAt, UPDATE_CHECK_EVERY_MS) || recent(state.failedAt, RETRY_AFTER_FAILURE_MS);
   const latest: Promise<string | undefined> = fresh ? Promise.resolve(state.latest) : (async () => {
-    let found: string | undefined;
-    try {
-      const response = await (options.fetch ?? fetch)(LATEST, { headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(options.timeoutMs ?? 2000) });
-      const version = response.ok ? (await response.json() as { version?: unknown }).version : undefined;
-      if (typeof version === 'string') found = version;
-    } catch { /* offline, or npm unreachable: ask again after a while */ }
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const next = found ? { checkedAt: now, latest: found } : { ...state, failedAt: now };
-      fs.writeFileSync(file, `${JSON.stringify(next)}\n`);
-    } catch { /* an unwritable cache only means asking again */ }
+    const ask = async (url: string, field: 'latest' | 'version') => {
+      try {
+        const response = await (options.fetch ?? fetch)(url, { headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(options.timeoutMs ?? 2000) });
+        const version = response.ok ? (await response.json() as Record<string, unknown>)[field] : undefined;
+        return typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : undefined;
+      } catch { return undefined; /* offline, or unreachable: ask again after a while */ }
+    };
+    const found = await ask(`${options.server ?? updateServer()}/api/cli/latest`, 'latest') ?? await ask(LATEST, 'version');
+    save(found ? { ...state, checkedAt: now, latest: found, failedAt: undefined } : { ...state, failedAt: now });
     return found ?? state.latest;
   })();
+  function save(next: typeof state) {
+    state = next;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(next)}\n`);
+    } catch { /* an unwritable cache only means asking (and telling) again */ }
+  }
   return {
+    /** One line when this copy is behind, at most once a day (the line is taken as printed). */
     async notice(): Promise<string | undefined> {
       const version = await latest;
-      return version && olderVersion(current, version)
-        ? `tavya ${version} is available (this is ${current}). Update: ${updateCommand()}` : undefined;
+      if (!version || !olderVersion(current, version) || recent(state.toldAt, UPDATE_NOTICE_EVERY_MS)) return undefined;
+      save({ ...state, toldAt: now });
+      return `tavya ${version} is out (this is ${current}): ${updateCommand()}`;
     },
   };
 }

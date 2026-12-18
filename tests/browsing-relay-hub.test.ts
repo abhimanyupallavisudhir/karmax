@@ -15,13 +15,17 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WebSocketServer } from 'ws';
-import { retryDelay, startRelay } from '../src/relay/tunnel.mjs';
+import { WebSocket, WebSocketServer } from 'ws';
+import { decodeFrame, encodeFrame, FRAME, frameJson, retryDelay, startRelay } from '../src/relay/tunnel.mjs';
 import { createProxy } from '../src/relay/world-proxy.mjs';
 import { RelayHub, relayCloseLine } from '../src/gateway/relay-hub.js';
 // @ts-expect-error a plain .mjs module shipped into the task's computer beside the sign-in handover helper
 import { routeThroughRelay } from '../src/autonomy/relay-route.mjs';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
+import { relayCannotReconnect, relayKind, relayStatusText, relayStoppedWhy } from '../src/domain/browsing-relay.js';
+import { appendRelayEvents, deleteRelayData, relayEvents, saveRelayBinding } from '../src/platform/relays.js';
+
+const DAY_MS = 86_400_000;
 
 let cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const step of cleanup.reverse()) await step(); cleanup = []; ports.length = 0; });
@@ -37,6 +41,11 @@ function fakeStore(opts: { people?: Record<string, string>; members?: string[]; 
     kvSet: async (k: string, v: string) => { kv.set(k, v); },
     kvDelete: async (k: string) => { kv.delete(k); },
     kvEntries: async (prefix: string) => [...kv.entries()].filter(([k]) => k.startsWith(prefix)).sort().map(([key, value]) => ({ key, value })),
+    kvCompareAndSet: async (k: string, expected: string | undefined, next: string | undefined) => {
+      if (kv.get(k) !== expected) return false;
+      if (next === undefined) kv.delete(k); else kv.set(k, next);
+      return true;
+    },
     getTask: async (id: string) => tasks[id] ? { id, num: tasks[id]!.num, title: `Task ${id}`, projectId: 'p1' } as any : undefined,
     getProject: async () => ({ id: 'p1', organizationId: 'o1' }) as any,
     getOrganization: async () => ({ id: 'o1', name: 'Acme' }) as any,
@@ -682,5 +691,183 @@ describe('browsing through a person’s computer', () => {
     // The delay itself: 0.5 s up to a ceiling doubling per try (1, 2, 4 … 30 s).
     expect([0, 1, 2, 5, 9].map((n) => retryDelay(n, () => 1))).toEqual([1000, 2000, 4000, 30_000, 30_000]);
     expect([0, 5].map((n) => retryDelay(n, () => 0))).toEqual([500, 500]);
+  });
+});
+
+// ── #1590: relays that cannot reconnect, the persisted history, relays a restart left behind ──
+
+/**
+ * A relay speaking the wire protocol by hand, as an old CLI does: it says hello
+ * and records every control message tavya sends it, and (like tavya 1.4.11,
+ * whose timers were unref'd) never reconnects once its socket closes.
+ */
+async function rawRelay(url: string, user: string, hello: { version: string; instance: string; label?: string; ip?: string }) {
+  const ws = new WebSocket(`${url.replace('http', 'ws')}/ws/relay?user=${user}${hello.ip ? `&ip=${encodeURIComponent(hello.ip)}` : ''}`);
+  const controls: any[] = [];
+  let closed: { code: number; reason: string } | undefined;
+  ws.on('message', (data, binary) => {
+    if (!binary) return;
+    const frame = decodeFrame(data as Buffer);
+    if (frame.type === FRAME.CONTROL) controls.push(frameJson(frame.payload));
+  });
+  ws.on('close', (code, reason) => { closed = { code, reason: String(reason) }; });
+  ws.on('error', () => {});
+  await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+  ws.send(encodeFrame(FRAME.CONTROL, 0, { type: 'hello', label: hello.label ?? `${user}’s laptop`, version: hello.version, protocol: 1,
+    instance: hello.instance, caps: {}, lan: 0 }));
+  await until(() => controls.some((c) => c.type === 'welcome'));
+  cleanup.push(() => ws.terminate());
+  return { ws, controls, closed: () => closed };
+}
+
+describe('a relay that cannot reconnect by itself (tavya CLI before 1.4.15)', () => {
+  it('is named at hello (My computer, the task’s relay line), and only it is told why at tavya’s restart; a current relay is never refused', async () => {
+    const store = fakeStore();
+    const { hub, url } = await hubServer(store);
+    const old = await rawRelay(url, 'ada', { version: 'cli 1.4.11', instance: 'ada-old-cli-1' });
+    const current = await rawRelay(url, 'bob', { version: 'cli 1.4.22', instance: 'bob-new-cli-1' });
+    const desktop = await rawRelay(url, 'bob', { version: 'desktop 0.9.0', instance: 'bob-desktop-1', label: 'Bob’s desktop' });
+
+    // At hello: the owner's My computer says it will stop, and how to fix it; current relays and the desktop app (which retries) say nothing.
+    expect(hub.relayStatus('ada').computers).toEqual([expect.objectContaining({ version: 'cli 1.4.11',
+      update: 'tavya 1.4.11 stops whenever tavya restarts. Update it: npm install -g @tavya/cli@latest' })]);
+    expect(hub.relayStatus('bob').computers!.every((c) => !c.update)).toBe(true);
+    // The task's relay line (what its computer and agent are told) names it too.
+    expect(relayStatusText({ state: 'online', label: 'ThinkPad', version: 'cli 1.4.11' }))
+      .toBe('Browsing can go through the person’s computer (“ThinkPad”). It runs tavya 1.4.11, which stops whenever tavya restarts: '
+        + 'if it goes offline, they must update it (`npm install -g @tavya/cli@latest`) before turning it on again.');
+    expect(relayStatusText({ state: 'online', label: 'ThinkPad', version: 'cli 1.4.15' })).toBe('Browsing can go through the person’s computer (“ThinkPad”).');
+    const sent: string[] = [];
+    const ws = new WebSocket(`${url.replace('http', 'ws')}/ws/relay/task`, { headers: { authorization: 'Bearer task:t1' } });
+    ws.on('message', (data, binary) => { if (binary) { const f = decodeFrame(data as Buffer); if (f.type === FRAME.CONTROL) sent.push(frameJson(f.payload).message); } });
+    cleanup.push(() => ws.terminate());
+    await until(() => sent.some((m) => /It runs tavya 1\.4\.11, which stops whenever tavya restarts/.test(m)));
+
+    // tavya restarts: the old relay is sent the words it prints (1.4.11 prints a `refused` message verbatim, then exits as it would anyway).
+    await hub.close();
+    await until(() => !!old.closed() && !!current.closed() && !!desktop.closed());
+    expect(old.controls.filter((c) => c.type === 'refused')).toEqual([{ type: 'refused', reason: 'outdated',
+      message: 'tavya is restarting, and this relay (tavya 1.4.11) can’t reconnect by itself, so it stops here. '
+        + 'Update it with npm install -g @tavya/cli@latest, then run tavya relay again.' }]);
+    expect(old.closed()).toEqual({ code: 1001, reason: 'tavya is restarting' });
+    // A refusal would stop a relay that can reconnect: never sent to them.
+    for (const r of [current, desktop]) {
+      expect(r.controls.filter((c) => c.type === 'refused')).toEqual([]);
+      expect(r.closed()).toEqual({ code: 1001, reason: 'tavya is restarting' });
+    }
+  });
+
+  it('reads versions: only a CLI older than 1.4.15 cannot reconnect', () => {
+    expect(relayCannotReconnect('cli 1.4.11')).toBe('1.4.11');
+    expect(relayCannotReconnect('cli 1.4.14')).toBe('1.4.14');
+    expect(relayCannotReconnect('cli 1.4.15')).toBeUndefined();
+    expect(relayCannotReconnect('cli 2.0.0')).toBeUndefined();
+    expect(relayCannotReconnect('desktop 0.1.0')).toBeUndefined();
+    expect(relayCannotReconnect('')).toBeUndefined();
+    expect(relayCannotReconnect('cli next')).toBeUndefined();
+    expect(relayKind('cli 1.4.22', false)).toBe('cli');
+    expect(relayKind('cli 1.4.22', true)).toBe('service');
+    expect(relayKind('desktop 0.9.0', false)).toBe('desktop');
+    expect(relayKind('', false)).toBe('other');
+  });
+});
+
+describe('a person’s relay history (kept in the store, so a drop is explained after a deploy)', () => {
+  it('records each connect and close with who ended it, how long it was up and a network-change flag, and never an address', async () => {
+    const store = fakeStore();
+    const network: Record<string, string> = { ada: '198.51.100.7' };
+    const { hub, url, sleep } = await hubServer(store, { network });
+    const r = relay(url, 'ada', { version: 'cli 1.4.22', random: () => 0 });
+    await until(() => r.handle.status().status === 'online');
+    // Asleep (its socket dies without a close), then back from another network (a VPN switched on).
+    network.ada = '203.0.113.9';
+    sleep('ada');
+    await until(() => r.events.filter((e) => e.type === 'status' && e.status === 'online').length === 2, 8000);
+    // Then turned off on the computer.
+    r.handle.stop();
+    await until(async () => { await hub.settleHistory(); return (await relayEvents(store as any, 'ada')).length === 4; });
+    const history = await relayEvents(store as any, 'ada');
+    expect(history.map(({ event, closer, reason, code, networkChanged }) => ({ event, closer, reason, code, networkChanged }))).toEqual([
+      { event: 'online', closer: undefined, reason: undefined, code: undefined, networkChanged: undefined },
+      { event: 'closed', closer: 'network', reason: undefined, code: 1006, networkChanged: undefined },
+      { event: 'online', closer: undefined, reason: undefined, code: undefined, networkChanged: true },
+      { event: 'closed', closer: 'relay', reason: 'turned off', code: 1000, networkChanged: undefined },
+    ]);
+    for (const e of history) expect(e).toMatchObject({ version: 'cli 1.4.22', kind: 'cli', label: 'ada’s laptop', relay: expect.any(String) });
+    expect(history[1]!.up).toBeGreaterThanOrEqual(0);
+    expect(store.kv.get('relay:events:ada')).not.toMatch(/198\.51\.100|203\.0\.113|127\.0\.0/);
+    expect(relayStoppedWhy(history)).toEqual({ at: history[3]!.at, why: 'Turned off on the computer.' });
+  });
+
+  it('keeps the newest 200 events within 30 days, one row per person, appends that race each other kept, and is erased with the account', async () => {
+    const store = fakeStore();
+    const now = Date.UTC(2026, 11, 18);
+    const event = (at: number, n: number) => ({ at, event: 'online' as const, relay: `r${n}`, label: 'L', version: 'cli 1.4.22', kind: 'cli' as const });
+    await appendRelayEvents(store as any, 'ada', [event(now - 31 * DAY_MS, 0), ...Array.from({ length: 250 }, (_, i) => event(now - 250 + i, i + 1))], now);
+    const kept = await relayEvents(store as any, 'ada', now);
+    expect(kept).toHaveLength(200);
+    expect(kept[0]!.relay).toBe('r51');
+    expect(kept.at(-1)!.relay).toBe('r250');
+    // Two writers at once (an old process closing while the new one starts): both appends survive.
+    await Promise.all([appendRelayEvents(store as any, 'bob', [event(now, 1)], now), appendRelayEvents(store as any, 'bob', [event(now + 1, 2)], now)]);
+    expect((await relayEvents(store as any, 'bob', now)).map((e) => e.relay)).toEqual(['r1', 'r2']);
+    await deleteRelayData(store as any, 'ada');
+    expect(store.kv.has('relay:events:ada')).toBe(false);
+    expect(store.kv.has('relay:events:bob')).toBe(true);
+  });
+});
+
+describe('a relay a restart left behind', () => {
+  const lostText = /computer \(“ada’s laptop”\) went offline at \d\d:\d\d UTC: it did not come back after tavya restarted \(it runs tavya 1\.4\.11, which cannot reconnect by itself: they must update it with `npm install -g @tavya\/cli@latest`\)/;
+
+  it('is reported to the tasks using it once, after the grace, with why; the next restart does not report it again', async () => {
+    const store = fakeStore();
+    const before = await hubServer(store);
+    const old = await rawRelay(before.url, 'ada', { version: 'cli 1.4.11', instance: 'ada-old-cli-1' });
+    await saveRelayBinding(store as any, 't1', { owner: 'ada', relay: 'ada-old-cli-1', ip: '198.51.100.1', label: 'ada’s laptop', at: Date.now(), used: Date.now() });
+    await before.hub.close(); // the deploy: 1.4.11 exits and never comes back
+    await until(() => !!old.closed());
+
+    const after = await hubServer(store, { dropGraceMs: 300 });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(after.told).toEqual([]); // within the grace: a relay that reconnects is never reported
+    await until(() => after.told.length === 1);
+    expect(after.told[0]).toMatchObject({ taskId: 't1', wake: false });
+    expect(after.told[0]!.text).toMatch(lostText);
+    await after.hub.settleHistory();
+    expect((await relayEvents(store as any, 'ada')).at(-1)).toMatchObject({ event: 'lost', version: 'cli 1.4.11' });
+    expect(relayStoppedWhy(await relayEvents(store as any, 'ada'))).toEqual(expect.objectContaining({
+      why: 'It did not come back after tavya restarted.', update: 'tavya 1.4.11 can’t reconnect by itself. Update it: npm install -g @tavya/cli@latest' }));
+
+    // Another restart while it is still off: nobody is told again.
+    await after.hub.close();
+    const again = await hubServer(store, { dropGraceMs: 100 });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(again.told).toEqual([]);
+    // And when the person starts it (updated), the task hears it is back.
+    const back = relay(again.url, 'ada', { version: 'cli 1.4.22' });
+    await until(() => back.handle.status().status === 'online');
+    await until(() => again.told.some((t) => t.taskId === 't1' && /is online again/.test(t.text)));
+  });
+
+  it('a killed process (no close recorded) counts too; a relay that comes back within the grace is not reported', async () => {
+    const store = fakeStore();
+    const now = Date.now();
+    // The history a SIGKILLed tavya leaves: the relays' last word is "online".
+    await appendRelayEvents(store as any, 'ada', [{ at: now - 60_000, event: 'online', relay: 'ada-cli', label: 'ada’s laptop', version: 'cli 1.4.11', kind: 'cli' }]);
+    await appendRelayEvents(store as any, 'bob', [{ at: now - 60_000, event: 'online', relay: 'bob-cli', label: 'bob’s laptop', version: 'cli 1.4.22', kind: 'cli' }]);
+    await saveRelayBinding(store as any, 't1', { owner: 'ada', relay: 'ada-cli', ip: '198.51.100.1', label: 'ada’s laptop', at: now, used: now });
+    await saveRelayBinding(store as any, 't2', { owner: 'bob', relay: 'bob-cli', ip: '198.51.100.2', label: 'bob’s laptop', at: now, used: now });
+    const started = Date.now();
+    const { url, told } = await hubServer(store, { dropGraceMs: 500 });
+    const bob = relay(url, 'bob', { version: 'cli 1.4.22', instance: 'bob-cli' } as any);
+    await until(() => bob.handle.status().status === 'online');
+    await until(() => told.length >= 1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(told.map((t) => t.taskId)).toEqual(['t1']);
+    expect(told[0]!.text).toMatch(lostText);
+    // "went offline at" is when this process started, not when the relay last connected.
+    const said = told[0]!.text.match(/went offline at (\d\d:\d\d) UTC/)![1];
+    expect([new Date(started).toISOString().slice(11, 16), new Date(started + 60_000).toISOString().slice(11, 16)]).toContain(said);
   });
 });

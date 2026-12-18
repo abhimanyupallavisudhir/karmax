@@ -27,11 +27,12 @@ import { randomUUID } from 'node:crypto';
 import { decodeFrame, encodeFrame, frameJson, FRAME, normalizeCaps } from '../relay/tunnel.mjs';
 import type { Store } from '../store/db.js';
 import type { TokenAuthority } from '../platform/tokens.js';
-import { chooseRelay, pickComputer, relayBackText, relayDropText, relayNetworkChangedText, relaySignInEndedText, relayStatusText, relaySwitchText,
-  type RelayBinding, type RelayCandidate, sameNetwork, type RelayComputer, type RelayDropCause, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
+import { chooseRelay, pickComputer, relayBackText, relayCannotReconnect, relayCloseOf, relayDropText, relayKind, relayNetworkChangedText, relayOutdatedText,
+  relayRestartStopText, relaySignInEndedText, relayStatusText, relaySwitchText, type RelayBinding, type RelayCandidate, sameNetwork, type RelayComputer,
+  type RelayDropCause, type RelayEvent, type RelaySignInState, type RelayState } from '../domain/browsing-relay.js';
 import { withTimeout } from '../util/timeout.js';
-import { flushRelayLog, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests, relaySettings, saveRelayBinding,
-  saveRelayDrop, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
+import { appendRelayEvents, flushRelayLog, latestRelayEvents, organizationAllowsRelays, relayBinding, relayBindings, relayDrop, relayGrant, relayRequests,
+  relaySettings, saveRelayBinding, saveRelayDrop, settleOnlineAsks, type RelayLogDelta, type RelayRequest } from '../platform/relays.js';
 
 interface RelayConn {
   /** The relay process's own id (from its hello; stable across its reconnects). */
@@ -63,6 +64,10 @@ interface RelayConn {
   signIn?: () => Promise<RelaySignInState>;
   /** A re-check of its sign-in is under way (one at a time, however slow). */
   checking?: boolean;
+  /** Its CLI version when it cannot reconnect by itself (`relayCannotReconnect`): it stops at tavya's next restart. */
+  outdated?: string;
+  /** Its close is already in the person's history (tavya's shutdown records it before the socket finishes closing). */
+  recorded?: boolean;
 }
 
 interface TaskStatus { state: RelayState; owner?: string; message: string; label?: string; ownerName?: string; others: Array<{ userId: string; name: string }> }
@@ -106,7 +111,7 @@ const USED_EVERY_MS = 5 * 60_000;
 /** A sign-in re-check that has not answered by then keeps the relay (asked again at the next one). */
 const SIGN_IN_CHECK_MS = 10_000;
 
-type HubStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'getTask' | 'getProject' | 'taskPersonUserId'
+type HubStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'kvCompareAndSet' | 'getTask' | 'getProject' | 'taskPersonUserId'
   | 'userDisplayName' | 'hasOrganizationMembershipAsync' | 'getOrganization'>;
 
 const ENDED = new Set(['done', 'cancelled', 'failed']);
@@ -141,6 +146,12 @@ export class RelayHub {
   /** Presence work, in order (tests await it: `settle`). */
   private pending: Promise<unknown> = Promise.resolve();
   private closing = false;
+  /** History events not yet written, per person, and the chain that writes them (never awaited by the hub's own work). */
+  private unwritten = new Map<string, RelayEvent[]>();
+  private writing: Promise<void> = Promise.resolve();
+  /** Where each person's last relay connected from (this process's view), for the history's network-change flag. */
+  private lastAddress = new Map<string, string>();
+  private readonly startedAt: number;
 
   constructor(private deps: { store: HubStore; tokens: Pick<TokenAuthority, 'verify'>; presence?: RelayPresence; now?: () => number;
     pingMs?: number; recheckMs?: number; dropGraceMs?: number; signInCheckMs?: number }) {
@@ -148,6 +159,8 @@ export class RelayHub {
     const recheck = setInterval(() => { void this.recheckRelays(); void this.recheckAll(); }, deps.recheckMs ?? 30_000);
     const flush = setInterval(() => { void this.flush(); }, 10_000);
     for (const timer of [ping, recheck, flush]) { timer.unref(); this.timers.push(timer); }
+    this.startedAt = this.now();
+    void this.queue(() => this.leftBehind());
   }
 
   private now() { return this.deps.now?.() ?? Date.now(); }
@@ -190,6 +203,9 @@ export class RelayHub {
           conn.caps = normalizeCaps(message.caps);
           conn.lan = Number(message.lan) || 0;
           conn.since = this.now();
+          const outdated = relayCannotReconnect(conn.version);
+          if (outdated) conn.outdated = outdated;
+          this.recordOnline(conn);
           this.arrived(conn);
         } else if (message.type === 'ping') {
           // The relay's own heartbeat: it cannot see WebSocket pings, so after a network switch it would wait out TCP's minutes.
@@ -209,6 +225,7 @@ export class RelayHub {
     });
     ws.on('close', (code: number, reason: Buffer) => {
       if (hello) console.info(relayCloseLine(conn, code, String(reason ?? ''), this.now()));
+      if (hello && !conn.recorded) this.recordClose(conn, code, String(reason ?? ''));
       for (const pair of conn.streams.values()) {
         this.sendFrame(pair.task.ws, FRAME.CLOSE, pair.taskSid, { code: 'relay-offline', message: 'the relay disconnected' });
         this.unpair(pair, 'done');
@@ -275,7 +292,7 @@ export class RelayHub {
   /** What the owner's profile shows of their relay now: the computer a new session would use, and every one online. */
   relayStatus(userId: string): { online: boolean; label?: string; version?: string; since?: number; caps?: RelayConn['caps']; lan?: number;
     connections?: number; tasks?: Array<{ taskId: string; taskNum?: number; host: string }>;
-    computers?: Array<{ label: string; version: string; since: number; service: boolean; connections: number }> } {
+    computers?: Array<{ label: string; version: string; since: number; service: boolean; connections: number; update?: string }> } {
     const list = this.online(userId);
     const top = this.relay(userId, pickComputer(this.computers(userId))?.id);
     if (!top) return { online: false };
@@ -285,7 +302,7 @@ export class RelayHub {
       connections: list.reduce((n, conn) => n + conn.streams.size, 0),
       tasks: [...new Map(tasks.map((t) => [`${t.taskId}\0${t.host}`, t])).values()].slice(0, 50),
       computers: list.sort((a, b) => b.since - a.since).map((conn) => ({ label: conn.label, version: conn.version, since: conn.since,
-        service: conn.service, connections: conn.streams.size })) };
+        service: conn.service, connections: conn.streams.size, ...(conn.outdated ? { update: relayOutdatedText(conn.outdated) } : {}) })) };
   }
 
   // ── presence: sticky sessions, drops and returns ──
@@ -346,14 +363,14 @@ export class RelayHub {
     clearTimeout(this.dropTimers.get(conn.userId));
     const timer = setTimeout(() => {
       this.dropTimers.delete(conn.userId);
-      void this.queue(() => this.dropped(conn.userId, { at, cause, label: conn.label }));
+      void this.queue(() => this.dropped(conn.userId, { at, cause, label: conn.label, version: conn.version }));
     }, this.deps.dropGraceMs ?? RELAY_DROP_GRACE_MS);
     timer.unref();
     this.dropTimers.set(conn.userId, timer);
   }
 
   /** Still gone after the grace: tell the agents that used it lately, or wait on an approval for it. */
-  private async dropped(owner: string, drop: { at: number; cause: RelayDropCause; label: string }) {
+  private async dropped(owner: string, drop: { at: number; cause: RelayDropCause; label: string; version?: string }) {
     if (this.online(owner).length) return;
     const store = this.deps.store;
     const since = this.now() - RELAY_IN_USE_MS;
@@ -368,10 +385,11 @@ export class RelayHub {
     for (const taskId of tasks) {
       // One that asked for it to be turned on already knows it is off.
       if (askingOn.has(taskId) || await this.ended(taskId)) continue;
-      await this.tell(taskId, relayDropText({ ...(ownerName ? { ownerName } : {}), label: drop.label, cause: drop.cause, at: drop.at }), false);
+      await this.tell(taskId, relayDropText({ ...(ownerName ? { ownerName } : {}), label: drop.label, cause: drop.cause, at: drop.at,
+        ...(drop.version ? { version: drop.version } : {}) }), false);
       told.push(taskId);
     }
-    await saveRelayDrop(store, owner, { ...drop, tasks: told });
+    await saveRelayDrop(store, owner, { at: drop.at, cause: drop.cause, label: drop.label, tasks: told });
   }
 
   /**
@@ -551,7 +569,8 @@ export class RelayHub {
       const state: RelayState = relay ? 'online' : 'offline';
       const others = await Promise.all(choice.others.map(async (userId) => ({ userId, name: (await name(userId))! })));
       status = { state, owner: choice.owner, ...(ownerName ? { ownerName } : {}), ...(relay ? { label: relay.label } : {}), others,
-        message: relayStatusText({ state, ...(ownerName ? { ownerName } : {}), ownTask: choice.owner === conn.person, ...(relay ? { label: relay.label } : {}) }) };
+        message: relayStatusText({ state, ...(ownerName ? { ownerName } : {}), ownTask: choice.owner === conn.person,
+          ...(relay ? { label: relay.label, version: relay.version } : {}) }) };
     } else {
       const ownerName = await name(choice.owner);
       const others = await Promise.all(choice.others.map(async (userId) => ({ userId, name: (await name(userId))! })));
@@ -619,10 +638,100 @@ export class RelayHub {
     for (const timer of this.timers) clearInterval(timer);
     for (const timer of this.dropTimers.values()) clearTimeout(timer);
     for (const conn of [...[...this.relays.values()].flatMap((mine) => [...mine.values()]), ...this.tasks]) {
-      if ('service' in conn) conn.endedBy = 'restarting';
+      if ('service' in conn) {
+        conn.endedBy = 'restarting';
+        // A CLI older than 1.4.15 exits at this close whatever it is told: tell it why (it prints a `refused` message), so its
+        // person reads why it stopped and how to make it stay, not "reconnecting" from a process that is gone. Newer relays
+        // reconnect by themselves and are never sent a refusal, which would stop them.
+        if (conn.outdated) this.sendControl(conn.ws, { type: 'refused', reason: 'outdated', message: relayRestartStopText(conn.outdated) });
+        // Recorded now: the socket's own close may come after this process has stopped writing.
+        this.recordClose(conn, 1001, 'tavya is restarting');
+      }
       try { conn.ws.close(1001, 'tavya is restarting'); } catch { /* closed */ }
     }
     await this.flush();
     await this.settle();
+    await this.settleHistory();
+  }
+
+  // ── the person's relay history (wiki features/browsing-relay § History) ──
+
+  /** Events written so far (tests; close). */
+  async settleHistory(): Promise<void> {
+    // A write may queue another (an online event waits for the address it compares with): wait until nothing new was queued.
+    for (let seen = this.writing; ; seen = this.writing) { await seen; if (seen === this.writing) return; }
+  }
+
+  private record(owner: string, event: RelayEvent) {
+    const list = this.unwritten.get(owner) ?? [];
+    list.push(event);
+    this.unwritten.set(owner, list);
+    this.writing = this.writing.then(() => this.writeHistory());
+  }
+
+  /** Write what is waiting, one row per person: several events since the last write are one write. Failures are logged, never thrown. */
+  private async writeHistory() {
+    const batch = [...this.unwritten];
+    this.unwritten.clear();
+    for (const [owner, events] of batch) {
+      await appendRelayEvents(this.deps.store, owner, events, this.now())
+        .catch((error) => console.warn(`[relay] could not add to ${owner}’s relay history:`, error?.message ?? error));
+    }
+  }
+
+  private eventOf(conn: RelayConn, event: RelayEvent['event']): RelayEvent {
+    return { at: this.now(), event, relay: conn.id, label: conn.label, version: conn.version, kind: relayKind(conn.version, conn.service) };
+  }
+
+  /** A relay said hello. Whether it came from another network than the person's last relay is read here, the address itself never kept. */
+  private recordOnline(conn: RelayConn) {
+    const event = this.eventOf(conn, 'online');
+    const prior = this.lastAddress.get(conn.userId);
+    this.lastAddress.set(conn.userId, conn.ip);
+    // The first after a restart compares with the newest computer a task of theirs was bound to (the store keeps its address).
+    const before = prior !== undefined ? Promise.resolve(prior)
+      : relayBindings(this.deps.store, conn.userId).then((rows) => rows.map((row) => row.binding).sort((a, b) => b.used - a.used)[0]?.ip, () => undefined);
+    this.writing = this.writing.then(async () => {
+      const address = await before;
+      this.record(conn.userId, { ...event, ...(address !== undefined && conn.ip && !sameNetwork(address, conn.ip) ? { networkChanged: true } : {}) });
+    });
+  }
+
+  private recordClose(conn: RelayConn, code: number, words: string) {
+    conn.recorded = true;
+    const { closer, reason } = relayCloseOf(code, words, conn.endedBy);
+    this.record(conn.userId, { ...this.eventOf(conn, 'closed'), code, closer, ...(reason ? { reason } : {}),
+      up: Math.round(Math.max(0, this.now() - conn.since) / 1000) });
+  }
+
+  /**
+   * A new process: relays that were online when the last one ended (their
+   * history ends with tavya closing them to restart, or with them online: the
+   * process was killed) get the drop grace to come back. One that does not is
+   * `lost`: its tasks hear it once, with why, as any drop (an old CLI cannot
+   * reconnect, so it is named), and the history says so, so the next restart
+   * does not tell them again.
+   */
+  private async leftBehind() {
+    const latest = await latestRelayEvents(this.deps.store).catch(() => []);
+    for (const { owner, event } of latest) {
+      const wasOnline = event.event === 'online' || (event.event === 'closed' && event.closer === 'tavya' && event.reason === 'restarting');
+      if (!wasOnline || this.online(owner).length || this.dropTimers.has(owner)) continue;
+      const timer = setTimeout(() => {
+        this.dropTimers.delete(owner);
+        void this.queue(() => this.lost(owner, event));
+      }, this.deps.dropGraceMs ?? RELAY_DROP_GRACE_MS);
+      timer.unref();
+      this.dropTimers.set(owner, timer);
+    }
+  }
+
+  private async lost(owner: string, last: RelayEvent) {
+    if (this.closing || this.online(owner).length) return;
+    // When it went: when tavya closed it, or (a killed process left it "online") when this one started.
+    const at = last.event === 'closed' ? last.at : this.startedAt;
+    this.record(owner, { at: this.now(), event: 'lost', relay: last.relay, label: last.label, version: last.version, kind: last.kind });
+    if (await relayDrop(this.deps.store, owner)) return;
+    await this.dropped(owner, { at, cause: 'restart', label: last.label, version: last.version });
   }
 }

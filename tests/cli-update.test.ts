@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { cliVersionOf, olderVersion } from '../src/domain/cli-version.js';
-import { longRunning, updateCheck, updateCheckWanted, updateCommand } from '../src/cli/update.js';
+import { longRunning, updateCheck, updateCheckWanted, updateCommand, updateServer } from '../src/cli/update.js';
 
 let cache: string;
 const previous = process.env.TAVYA_CACHE_DIR;
@@ -15,15 +15,21 @@ afterEach(() => {
   if (previous === undefined) delete process.env.TAVYA_CACHE_DIR; else process.env.TAVYA_CACHE_DIR = previous;
 });
 
-/** A registry that answers `version` and counts the questions. */
+const SERVER = 'https://tavya.test';
+const NPM = 'https://registry.npmjs.org/@tavya/cli/latest';
+/** npm answering `version`, behind a tavya server without /api/cli/latest (an older one): counts npm's questions. */
 const registry = (version: unknown, status = 200) => {
   const calls: string[] = [];
   const fetch = (async (url: string) => {
+    if (String(url).startsWith(SERVER)) return new Response('{"error":"not found"}', { status: 404 });
     calls.push(String(url));
     return new Response(JSON.stringify({ name: '@tavya/cli', version }), { status });
   }) as unknown as typeof globalThis.fetch;
   return { calls, fetch };
 };
+/** Each check below is a different day, so the once-a-day notice never hides what a test looks at. */
+const forget = () => { const file = path.join(cache, 'update-check.json'); try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); delete s.toldAt; fs.writeFileSync(file, JSON.stringify(s)); } catch { /* none */ } };
+const check = (current: string, options: Parameters<typeof updateCheck>[1]) => { forget(); return updateCheck(current, { server: SERVER, ...options }); };
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 
@@ -58,44 +64,80 @@ it('looks for updates only from a released copy, on a terminal, for people', () 
   expect(updateCheckWanted(['run', '--', 'jq', '--json'], true, 'npm', {})).toBe(true); // the command's own flag
   expect(updateCheckWanted(['git-credential', 'get'], true, 'npm', {})).toBe(false);
   expect(updateCheckWanted(['clone', 'acme/site'], true, 'binary', { TAVYA_NO_UPDATE_CHECK: '1' })).toBe(false);
+  // -q / --quiet asks for no chatter: no notice either.
+  expect(updateCheckWanted(['relay', '-q'], true, 'npm', {})).toBe(false);
+  expect(updateCheckWanted(['sync', '-qv'], true, 'npm', {})).toBe(false);
+  expect(updateCheckWanted(['relay', '--quiet'], true, 'npm', {})).toBe(false);
+  expect(updateCheckWanted(['run', '--', 'grep', '-q', 'x'], true, 'npm', {})).toBe(true); // the command's own flag
+});
+
+it('asks the tavya server it talks to first, npm only when the server cannot say', async () => {
+  expect(updateServer([], {})).toBe('https://tavya.io');
+  expect(updateServer([], { TAVYA_URL: 'staging.tavya.io' })).toBe('https://staging.tavya.io');
+  expect(updateServer(['status', '--url', 'http://127.0.0.1:4505/x'], { TAVYA_URL: 'tavya.io' })).toBe('http://127.0.0.1:4505');
+  expect(updateServer(['status', '--url=https://self.example'], {})).toBe('https://self.example');
+  const calls: string[] = [];
+  const both = (async (url: string) => {
+    calls.push(String(url));
+    return String(url).startsWith(SERVER) ? Response.json({ latest: '1.4.22', relayReconnectsFrom: '1.4.15' }) : Response.json({ version: '9.9.9' });
+  }) as unknown as typeof fetch;
+  const now = Date.UTC(2026, 11, 18);
+  expect(await updateCheck('1.4.11', { now, fetch: both, server: SERVER }).notice())
+    .toBe('tavya 1.4.22 is out (this is 1.4.11): npm install -g @tavya/cli@latest');
+  expect(calls).toEqual([`${SERVER}/api/cli/latest`]);
+});
+
+it('prints the notice at most once a day, however many commands run or however long a relay runs', async () => {
+  const calls: string[] = [];
+  const server = (async (url: string) => { calls.push(String(url)); return Response.json({ latest: '1.4.22' }); }) as unknown as typeof fetch;
+  const now = Date.UTC(2026, 11, 18, 9);
+  const at = (ms: number) => updateCheck('1.4.20', { now: now + ms, fetch: server, server: SERVER }).notice();
+  expect(await at(0)).toMatch(/^tavya 1\.4\.22 is out/);
+  expect(await at(60_000)).toBeUndefined();            // the next command
+  expect(await at(5 * HOUR)).toBeUndefined();          // a relay's hourly check, later that day (it asked again)
+  expect(calls.length).toBe(2);
+  expect(await at(DAY - 1)).toBeUndefined();
+  expect(await at(DAY)).toMatch(/^tavya 1\.4\.22 is out/); // a day on
+  // Up to date: nothing, and nothing counted as told.
+  expect(await updateCheck('1.4.22', { now: now + 3 * DAY, fetch: server, server: SERVER }).notice()).toBeUndefined();
 });
 
 it('says when npm has a newer version, asking at most once an hour', async () => {
   const npm = registry('1.4.2');
   const now = Date.UTC(2026, 9, 17);
-  expect(await updateCheck('1.0.1', { now, fetch: npm.fetch }).notice())
-    .toMatch(/^tavya 1\.4\.2 is available \(this is 1\.0\.1\)\. Update: /);
-  expect(npm.calls).toEqual(['https://registry.npmjs.org/@tavya/cli/latest']);
+  expect(await check('1.0.1', { now, fetch: npm.fetch }).notice())
+    .toMatch(/^tavya 1\.4\.2 is out \(this is 1\.0\.1\): npm install -g @tavya\/cli@latest/);
+  expect(npm.calls).toEqual([NPM]);
   // Remembered: later commands within the hour ask nobody, and a current copy says nothing.
-  expect(await updateCheck('1.0.1', { now: now + HOUR - 1, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is available/);
-  expect(await updateCheck('1.4.2', { now: now + 60_000, fetch: npm.fetch }).notice()).toBeUndefined();
+  expect(await check('1.0.1', { now: now + HOUR - 1, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is out/);
+  expect(await check('1.4.2', { now: now + 60_000, fetch: npm.fetch }).notice()).toBeUndefined();
   expect(npm.calls).toHaveLength(1);
   // An hour later it asks again: tavya publishes several releases a day (1.4.11 named 1.4.13, cached a day, while 1.4.18 was out).
   const newer = registry('1.5.0');
-  expect(await updateCheck('1.4.2', { now: now + HOUR, fetch: newer.fetch }).notice()).toMatch(/^tavya 1\.5\.0 is available/);
+  expect(await check('1.4.2', { now: now + HOUR, fetch: newer.fetch }).notice()).toMatch(/^tavya 1\.5\.0 is out/);
   expect(newer.calls).toHaveLength(1);
 });
 
 it('stays silent when npm is unreachable or answers nonsense, and waits a while before asking again', async () => {
   const now = Date.UTC(2026, 9, 17);
   const offline = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch;
-  expect(await updateCheck('1.0.1', { now, fetch: offline }).notice()).toBeUndefined();
+  expect(await check('1.0.1', { now, fetch: offline }).notice()).toBeUndefined();
   const npm = registry('1.4.2');
-  expect(await updateCheck('1.0.1', { now: now + 1000, fetch: npm.fetch }).notice()).toBeUndefined();
+  expect(await check('1.0.1', { now: now + 1000, fetch: npm.fetch }).notice()).toBeUndefined();
   expect(npm.calls).toHaveLength(0);
   // Ten minutes on, it asks again (a failure is never remembered as an answer).
-  expect(await updateCheck('1.0.1', { now: now + 10 * 60_000, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is available/);
+  expect(await check('1.0.1', { now: now + 10 * 60_000, fetch: npm.fetch }).notice()).toMatch(/1\.4\.2 is out/);
   expect(npm.calls).toHaveLength(1);
 
   fs.rmSync(path.join(cache, 'update-check.json'));
-  expect(await updateCheck('1.0.1', { now, fetch: registry('1.4.2', 503).fetch }).notice()).toBeUndefined();
+  expect(await check('1.0.1', { now, fetch: registry('1.4.2', 503).fetch }).notice()).toBeUndefined();
   fs.rmSync(path.join(cache, 'update-check.json'));
-  expect(await updateCheck('1.0.1', { now, fetch: registry({ evil: true }).fetch }).notice()).toBeUndefined();
+  expect(await check('1.0.1', { now, fetch: registry({ evil: true }).fetch }).notice()).toBeUndefined();
   // A failed check keeps what an earlier one found for the notice, but not as a fresh answer: the next try asks npm.
   fs.writeFileSync(path.join(cache, 'update-check.json'), JSON.stringify({ checkedAt: now - 2 * DAY, latest: '1.4.13' }));
-  expect(await updateCheck('1.4.11', { now, fetch: offline }).notice()).toMatch(/1\.4\.13 is available/);
+  expect(await check('1.4.11', { now, fetch: offline }).notice()).toMatch(/1\.4\.13 is out/);
   const latest = registry('1.4.18');
-  expect(await updateCheck('1.4.11', { now: now + 10 * 60_000, fetch: latest.fetch }).notice()).toMatch(/^tavya 1\.4\.18 is available/);
+  expect(await check('1.4.11', { now: now + 10 * 60_000, fetch: latest.fetch }).notice()).toMatch(/^tavya 1\.4\.18 is out/);
   expect(latest.calls).toHaveLength(1);
 });
 

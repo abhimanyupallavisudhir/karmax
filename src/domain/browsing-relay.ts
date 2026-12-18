@@ -3,6 +3,7 @@
  * the rules, without I/O. Who a relay serves, which relay a task's browsing
  * uses, and what the task's computer is told.
  */
+import { olderVersion } from './cli-version.js';
 import { possessive, sharingAllows, sharingShows, type PersonalSharing } from './personal-items.js';
 
 /** When a task's browser goes through its person's computer: never, for sites
@@ -75,10 +76,12 @@ export const RELAY_ASK_RESUMES = 'they get a step to turn it on that ticks itsel
 /** What the task's computer (and through it, the agent) is told. Names are
  * display names; `ownTask` says whether the relay is the task's person's. */
 export function relayStatusText(args: { state: RelayState; ownerName?: string; ownTask?: boolean; label?: string;
-  personName?: string; organization?: string }): string {
+  personName?: string; organization?: string; version?: string }): string {
   const whose = args.ownTask || !args.ownerName ? 'the person’s' : possessive(args.ownerName);
+  const outdated = args.version ? relayCannotReconnect(args.version) : undefined;
   switch (args.state) {
-    case 'online': return `Browsing can go through ${whose} computer${args.label ? ` (“${args.label}”)` : ''}.`;
+    case 'online': return `Browsing can go through ${whose} computer${args.label ? ` (“${args.label}”)` : ''}.`
+      + (outdated ? ` It runs tavya ${outdated}, which stops whenever tavya restarts: if it goes offline, they must update it (\`${CLI_UPDATE_COMMAND}\`) before turning it on again.` : '');
     case 'offline': return `${args.ownTask || !args.ownerName ? 'The person’s' : possessive(args.ownerName)} relay is offline. `
       + `If you need it, ask with use_person_computer {site, ask: "person"}: ${RELAY_ASK_RESUMES}`;
     case 'disabled': return `${args.organization ?? 'This organization'} turned off browsing through people’s computers.`;
@@ -199,23 +202,26 @@ const SIGN_IN_ENDED: Record<RelaySignInEnd, string> = {
 /** What the relay is told (and shows) when its sign-in ends: why, never a generic line. */
 export const relaySignInEndedText = (end: RelaySignInEnd): string => SIGN_IN_ENDED[end] ?? SIGN_IN_ENDED.revoked;
 
-/** Why a relay went away, as the hub saw it close. */
-export type RelayDropCause = 'unreachable' | 'stopped' | 'signed-out' | 'turned-off';
+/** Why a relay went away, as the hub saw it close. `restart`: it was online when tavya restarted and did not come back. */
+export type RelayDropCause = 'unreachable' | 'stopped' | 'signed-out' | 'turned-off' | 'restart';
 
 const DROP_CAUSE: Record<RelayDropCause, string> = {
   unreachable: 'it stopped answering, so their computer may be asleep (a closed laptop lid) or off the network',
   stopped: 'they turned it off',
   'signed-out': 'its sign-in to tavya ended',
   'turned-off': 'it was turned off from tavya',
+  restart: 'it did not come back after tavya restarted',
 };
 
 const whoseComputer = (ownerName: string | undefined, label?: string) =>
   `${ownerName ? possessive(ownerName) : 'The person’s'} computer${label ? ` (“${label}”)` : ''}`;
 
 /** What an agent using (or waiting on) a relay hears when it drops and nothing of theirs takes over. */
-export function relayDropText(args: { ownerName?: string; label?: string; cause: RelayDropCause; at: number }): string {
+export function relayDropText(args: { ownerName?: string; label?: string; cause: RelayDropCause; at: number; version?: string }): string {
   const when = new Date(args.at).toISOString().slice(11, 16);
-  return `${whoseComputer(args.ownerName, args.label)} went offline at ${when} UTC: ${DROP_CAUSE[args.cause]}. `
+  const outdated = args.version ? relayCannotReconnect(args.version) : undefined;
+  return `${whoseComputer(args.ownerName, args.label)} went offline at ${when} UTC: ${DROP_CAUSE[args.cause] ?? DROP_CAUSE.unreachable}`
+    + `${outdated ? ` (it runs tavya ${outdated}, which cannot reconnect by itself: they must update it with \`${CLI_UPDATE_COMMAND}\`)` : ''}. `
     + 'Browsing goes through this task’s own connection meanwhile. If you need theirs, ask with the browser tool use_person_computer '
     + '{site, ask: "person"}: they get a "Turn on browsing through your computer" step that ticks itself and resumes this task when it is back.';
 }
@@ -271,3 +277,103 @@ export interface RelayLogEntry {
 export const RELAY_LOG_LIMIT = 500;
 /** How long a row is kept. */
 export const RELAY_LOG_DAYS = 30;
+
+// ── relays that cannot reconnect, and the history of a person's relays ──
+
+/** The first tavya CLI whose relay reconnects by itself (#1500): before it, the
+ * process exited (code 0) whenever its connection closed, a tavya restart included. */
+export const RELAY_RECONNECTS_FROM = '1.4.15';
+/** How a person updates the tavya CLI installed from npm (the way almost everyone has it). */
+export const CLI_UPDATE_COMMAND = 'npm install -g @tavya/cli@latest';
+
+/**
+ * The CLI version of a relay that cannot reconnect by itself (`cli 1.4.11` →
+ * `1.4.11`), else undefined. Only the CLI exits: the desktop app's process
+ * stays up and retries, and a version tavya cannot read is not nagged about.
+ */
+export function relayCannotReconnect(version: string): string | undefined {
+  const cli = /^cli (\d+\.\d+\.\d+)$/.exec(version.trim())?.[1];
+  return cli && olderVersion(cli, RELAY_RECONNECTS_FROM) ? cli : undefined;
+}
+
+/** What the console says of a relay online that will stop at tavya's next restart. */
+export const relayOutdatedText = (cli: string): string =>
+  `tavya ${cli} stops whenever tavya restarts. Update it: ${CLI_UPDATE_COMMAND}`;
+
+/** What a relay that cannot reconnect prints as tavya restarts (sent as `refused`, which it prints, and then exits as it would anyway). */
+export const relayRestartStopText = (cli: string): string =>
+  `tavya is restarting, and this relay (tavya ${cli}) can’t reconnect by itself, so it stops here. `
+  + `Update it with ${CLI_UPDATE_COMMAND}, then run tavya relay again.`;
+
+/** What kind of relay it is, from its hello. */
+export type RelayKind = 'cli' | 'service' | 'desktop' | 'other';
+export function relayKind(version: string, service: boolean): RelayKind {
+  if (service) return 'service';
+  const word = /^(\w+)\s/.exec(version)?.[1];
+  return word === 'cli' ? 'cli' : word === 'desktop' ? 'desktop' : 'other';
+}
+
+/** Who ended a relay's connection: tavya (and why), the relay itself, or the network (no close at all). */
+export type RelayCloser = 'tavya' | 'relay' | 'network';
+
+/**
+ * One line of a person's relay history (`relay:events:<owner>`), kept so a
+ * drop can be explained after a deploy (the stdout log line is lost with the
+ * container). Ids, names and numbers only: never an address.
+ */
+export interface RelayEvent {
+  at: number;
+  /** `online`: it said hello; `closed`: its socket closed; `lost`: it was online when tavya restarted and did not come back. */
+  event: 'online' | 'closed' | 'lost';
+  /** The relay process's own id. */
+  relay: string;
+  label: string;
+  version: string;
+  kind: RelayKind;
+  /** online: it came from another network than the person's previous relay connection. */
+  networkChanged?: boolean;
+  /** closed: the WebSocket close code. */
+  code?: number;
+  closer?: RelayCloser;
+  /** closed by tavya: why (`restarting`, `heartbeat`, `replaced`, `reconnected`, `sign-in revoked`, `turned-off`); by the relay: its words. */
+  reason?: string;
+  /** closed: seconds it was up. */
+  up?: number;
+}
+
+/** Events kept per person: the newest this many, and none older than RELAY_EVENTS_DAYS. */
+export const RELAY_EVENTS_LIMIT = 200;
+export const RELAY_EVENTS_DAYS = 30;
+
+/** Keep the newest events within both limits, oldest first. */
+export function boundRelayEvents(events: readonly RelayEvent[], now: number): RelayEvent[] {
+  const cutoff = now - RELAY_EVENTS_DAYS * 86_400_000;
+  return events.filter((event) => event.at >= cutoff).sort((a, b) => a.at - b.at).slice(-RELAY_EVENTS_LIMIT);
+}
+
+/** Who closed it and why, from the close the hub saw (`endedBy` is tavya's own reason). */
+export function relayCloseOf(code: number, words: string, endedBy?: string): { closer: RelayCloser; reason?: string } {
+  if (endedBy) return { closer: 'tavya', reason: endedBy };
+  if (code === 1006) return { closer: 'network' };
+  if (code === 1000 && words === 'stopped') return { closer: 'relay', reason: 'turned off' };
+  if (code === 1000 && words === 'reconnect') return { closer: 'relay', reason: 'reconnecting' };
+  if (code === 1001) return { closer: 'relay', reason: 'going away' };
+  const clean = words.replace(/[^\w .:'’-]/g, '').slice(0, 60);
+  return { closer: 'relay', ...(clean ? { reason: clean } : {}) };
+}
+
+/** A person's relays are all off: when the last one stopped, and why, in their words (the console's My computer). */
+export function relayStoppedWhy(events: readonly RelayEvent[]): { at: number; why: string; update?: string } | undefined {
+  const last = [...events].reverse().find((event) => event.event !== 'online');
+  if (!last || (last.event === 'closed' && last.closer === 'tavya' && (last.reason === 'replaced' || last.reason === 'reconnected'))) return undefined;
+  const outdated = relayCannotReconnect(last.version);
+  const update = outdated ? `tavya ${outdated} can’t reconnect by itself. Update it: ${CLI_UPDATE_COMMAND}` : undefined;
+  const why = last.event === 'lost' || (last.closer === 'tavya' && last.reason === 'restarting')
+    ? 'It did not come back after tavya restarted.'
+    : last.closer === 'network' || last.reason === 'heartbeat' ? 'It stopped answering: asleep, or off the network.'
+    : last.closer === 'relay' && last.reason === 'turned off' ? 'Turned off on the computer.'
+    : last.reason?.startsWith('sign-in') ? 'Its sign-in to tavya ended.'
+    : last.reason === 'turned-off' ? 'Turned off from tavya.'
+    : 'Its connection closed.';
+  return { at: last.at, why, ...(update ? { update } : {}) };
+}
