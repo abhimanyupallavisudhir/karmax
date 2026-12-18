@@ -148,3 +148,37 @@ test('opening a task shows the ask its conversation does not make', () => {
   assert.equal(ctx.silentAsk(view([{ ...hold, id: 'question:m1', messageId: 'm1' }])), undefined, 'a question its message asks');
   assert.equal(ctx.silentAsk(view([spend], { state: { draft: true } })), undefined);
 });
+
+test('every open request has exactly one place on the task page to decide it, and none is hidden', () => {
+  // Which kinds' Needs-you items the server gives buttons of their own (KarmaxApi.decideTaskRequest's `actions`).
+  const api = fs.readFileSync(`${__dirname}/../src/platform/api.ts`, 'utf8');
+  const start = api.indexOf('private async decideTaskRequest(');
+  const body = api.slice(start, api.indexOf('\n  }\n', start));
+  const itemButtons = new Set();
+  const cases = body.split(/\n\s*case /).slice(1);
+  for (const block of cases) {
+    const kinds = [...block.slice(0, block.indexOf('{')).matchAll(/'([a-z-]+)':/g)].map((m) => m[1]);
+    if (/\bactions\b/.test(block)) for (const kind of kinds) itemButtons.add(kind);
+  }
+  assert.deepEqual([...itemButtons].sort(), ['elicitation', 'environment', 'relay', 'spend'], 'the kinds decided on their item');
+  // The conversation's Requests card, with one open request of every kind it lists.
+  const rows = (kind) => (list) => list.map((r) => `<div data-req="${kind}:${r.id}"></div>`).join('');
+  Object.assign(ctx, { elicitationRows: rows('elicitation'), connectionRows: rows('connection'), permissionRequestRows: rows('permission'),
+    authorizationRequestRows: rows('authorization'), repositoryAccessRequestRows: rows('repository-access'), credentialRequestRows: rows('credential') });
+  const open = [{ id: 'r1', status: 'pending' }];
+  ctx.S = { searchResult: { needs: {} }, elicitations: [{ id: 'r1', status: 'open' }], connections: [{ id: 'r1', status: 'requested' }],
+    permissionRequests: open, authorizationRequests: open, repositoryAccessRequests: open, approvalRequests: open };
+  const REQUEST_KINDS = ['permission', 'authorization', 'credential', 'connection', 'account', 'project-account', 'spend', 'repository-access', 'elicitation', 'relay', 'environment'];
+  // account and project-account requests are connections (the Requests card's connection rows).
+  const cardKind = (kind) => (['account', 'project-account'].includes(kind) ? 'connection' : kind);
+  const items = REQUEST_KINDS.map((kind) => ({ id: `${kind}:r1`, kind, requestId: 'r1', section: 'you', path: '/o/p/tasks/1',
+    ...(itemButtons.has(kind) ? { actions: [{ label: 'Allow', route: { method: 'POST', path: '/x' } }] } : {}) }));
+  const card = ctx.conversationApprovalRequests({ todos: { items } });
+  for (const kind of REQUEST_KINDS) {
+    const places = (itemButtons.has(kind) ? 1 : 0) + (card.includes(`data-req="${cardKind(kind)}:r1"`) ? 1 : 0);
+    assert.equal(places, 1, `${kind}: one place to decide it`);
+  }
+  // An item without buttons of its own opens the card (Open → the Requests card), so none is hidden.
+  assert.match(src, /item\.path \? `<a class="btn sm" data-spa href="\$\{esc\(item\.path\)\}" data-todo-go>Open<\/a>`/);
+  assert.match(src, /data-todo-go'\)\) \{\n[^\n]*\n\s*setTimeout\(\(\) => document\.getElementById\('task-approval-requests'\)/);
+});
