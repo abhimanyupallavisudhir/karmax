@@ -70,6 +70,7 @@ import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
 import { WorldBusy } from '../world/shared-coordination.js';
+import { ProcessAnchorUnavailable, thisProcessOwner } from '../util/process-liveness.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
@@ -374,7 +375,7 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // their retryable infrastructure classification through this outer boundary.
   if (err instanceof AdmissionBackpressureError || err instanceof AgentAdmissionInfrastructureError
     || err instanceof AgentResourcesUnavailableError || err instanceof AgentChannelLost || err instanceof RemoteAgentCliUnavailable
-    || err instanceof AgentToolsUnavailable || tavyaDatabaseOutage(err)) {
+    || err instanceof AgentToolsUnavailable || err instanceof ProcessAnchorUnavailable || tavyaDatabaseOutage(err)) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
   // The model kept answering without doing anything (no-progress.ts): a person
@@ -5288,6 +5289,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             costMicros: 0, fundingSource, costClassification: 'none', startedAt: Date.now(), endedAt: Date.now(),
             metadata: { ...usageMetadata, costBasis: 'request-count-only' } }));
         }
+        // What this turn leaves on the data volume (agent records, work profiles,
+        // host-slot leases) names this process's pid namespace, and an app in
+        // another container (a deploy's drain) judges it by this process's
+        // anchor: without one, it starts nothing (src/util/process-liveness.ts).
+        thisProcessOwner();
         // Only a turn running on this host waits for its capacity (turnRunsOnHost);
         // account-level concurrency is enforced separately for every rail.
         if (turnRunsOnHost(args.worldHandle.kind)) {
