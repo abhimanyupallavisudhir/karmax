@@ -1396,11 +1396,16 @@ async function softwareDevImpl(
   let changedFilesStale = false;
   /** Per pull request, the heads it was opened at that it took; an update it
    * refused (it came after approval) is not what lands. */
-  const shippedHeads = new Map<string, string[]>();
-  /** A pull request (v1.30): the commit its agent opened it at again, not yet in its worktree. */
-  let pendingHead: string | undefined;
+  const shippedHeads = new Map<string, string[]>(Object.entries(continued?.subTasks.shippedHeads ?? {}));
+  /** A pull request (v1.30): the commit its agent opened it at again, not yet
+   * in its worktree. Carried across continue-as-new with the request it came
+   * with: a run that continued between the two took the request alone, and
+   * reviewed and pushed its branch at the old commit (tavya-error
+   * e5a9fbaf44022fa3, #1342's karmax PR 1368). */
+  let pendingHead: string | undefined = continued?.pullRequest?.pendingHead;
   // A pull request opened with its task's data (SPEC §11.1): what it publishes
   // when approved. Undefined for one opened before pull requests carried data.
+  // An update's data travels into the next run as its input's.
   let pullRequestData: PullRequestData[] | undefined = input.shippedFrom?.data;
   const pullRequestDataKey = input.shippedFrom ? `${input.shippedFrom.taskId}:${input.shippedFrom.checkout}` : '';
   /** Review says what data a pull request publishes with its code. */
@@ -6306,6 +6311,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         project: { ...childInput.project, multiPr: false },
         confirm: { layers: softwareDevConfirmLayers },
         ...(liveResponder ? { responder: liveResponder } : {}),
+        // A test's history bound holds for its pull requests too.
+        ...(input.continueAfterEvents ? { continueAfterEvents: input.continueAfterEvents } : {}),
         shippedFrom: { taskId, checkout: checkout.name, world: view, ...(request.data === true ? { data: taken.data ?? [] } : {}),
           ...(request.description ? { description: request.description } : {}) },
       } as SoftwareDevInput],
@@ -6676,6 +6683,8 @@ Inspect the complete current diff and specifically compare its delta from the re
       target: adoption.project.defaultTarget ?? adoption.project.defaultBase ?? target,
     } : undefined;
     return { ...next, ...(adopted ? { project: adopted.project } : {}), base: adopted?.base ?? base, goalMode, responder: liveResponder,
+      // A pull request's data is what its latest update said, not its first opening's.
+      ...(next.shippedFrom && pullRequestData !== undefined ? { shippedFrom: { ...next.shippedFrom, data: pullRequestData } } : {}),
       ...(permanentCoordinator ? { coordinator: { ...permanentCoordinator, failures: coordinatorFailures } } : {}), recovery: {
       resumeStage: 'do', messages: [], world: world as TaskRecoveryCheckpoint['world'], session, sessionHome, seen, target: adopted?.target ?? target,
       prs, reviewInfo, checkoutApprovals, landing, repairValidationPending,
@@ -6687,7 +6696,9 @@ Inspect the complete current diff and specifically compare its delta from the re
         goalMode,
         confirmLayers: softwareDevConfirmLayers,
         subTasks: { ids: subTaskIds, outstanding: [...outstanding], awaitingResponse: [...awaitingResponse], raises, settled,
-          ...(shipments.length ? { shipments } : {}), ...(queuedSubTasks.length ? { queued: queuedSubTasks } : {}) },
+          ...(shipments.length ? { shipments } : {}), ...(queuedSubTasks.length ? { queued: queuedSubTasks } : {}),
+          ...(shippedHeads.size ? { shippedHeads: Object.fromEntries(shippedHeads) } : {}) },
+        ...(pendingHead ? { pullRequest: { pendingHead } } : {}),
         collaborations: { pending: [...pendingCollaborations], settled: [...settledCollaborations] },
         consumed: [...consumed],
         checkoutHeads,
