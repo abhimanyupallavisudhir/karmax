@@ -45,6 +45,34 @@
    "role": {"notnull":false,"default":false},
    "participant": {"notnull":false,"default":false}
   },
+  "alert_rings": {
+   "userId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "urgency": {"notnull":true,"default":false},
+   "ask": {"notnull":false,"default":false}
+  },
+  "approval_budget_ledger": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "amount": {"notnull":true,"default":false},
+   "currency": {"notnull":true,"default":false},
+   "byPrincipal": {"notnull":false,"default":false},
+   "counterpart": {"notnull":false,"default":false},
+   "note": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "approval_budgets": {
+   "organizationId": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "currency": {"notnull":true,"default":false},
+   "granted": {"notnull":false,"default":false},
+   "original": {"notnull":true,"default":false},
+   "toppedUpAt": {"notnull":true,"default":false},
+   "toppedUpBy": {"notnull":false,"default":false}
+  },
   "attachment_scopes": {
    "attachmentId": {"notnull":true,"default":false},
    "projectId": {"notnull":true,"default":false}
@@ -156,7 +184,8 @@
    "organizationId": {"notnull":true,"default":false},
    "packs": {"notnull":true,"default":false},
    "grantedBy": {"notnull":true,"default":false},
-   "grantedAt": {"notnull":true,"default":false}
+   "grantedAt": {"notnull":true,"default":false},
+   "endsAt": {"notnull":false,"default":false}
   },
   "compute_price_changes": {
    "organizationId": {"notnull":true,"default":false},
@@ -184,7 +213,10 @@
    "checkoutUrl": {"notnull":false,"default":false},
    "taxCents": {"notnull":false,"default":false},
    "totalCents": {"notnull":false,"default":false},
-   "expiredMicros": {"notnull":false,"default":false}
+   "expiredMicros": {"notnull":false,"default":false},
+   "note": {"notnull":false,"default":false},
+   "revokedAt": {"notnull":false,"default":false},
+   "revokedBy": {"notnull":false,"default":false}
   },
   "compute_trials": {
    "userId": {"notnull":true,"default":false},
@@ -215,6 +247,32 @@
    "holder": {"notnull":true,"default":false},
    "expiresAt": {"notnull":true,"default":false}
   },
+  "dav_locks": {
+   "token": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "parentHash": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathKey": {"notnull":true,"default":false},
+   "depth": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "owner": {"notnull":false,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "timeoutSeconds": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "dav_properties": {
+   "projectId": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "parentHash": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathKey": {"notnull":true,"default":false},
+   "ns": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "value": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
   "delivery_outbox": {
    "id": {"notnull":true,"default":false},
    "inboxId": {"notnull":true,"default":false},
@@ -231,6 +289,50 @@
    "userId": {"notnull":true,"default":false},
    "organizationId": {"notnull":true,"default":false},
    "json": {"notnull":true,"default":false}
+  },
+  "derive_jobs": {
+   "organizationId": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "deriver": {"notnull":true,"default":false},
+   "deriverVersion": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "size": {"notnull":false,"default":false},
+   "priority": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "attempts": {"notnull":true,"default":false},
+   "refusals": {"notnull":true,"default":false},
+   "runAfter": {"notnull":true,"default":false},
+   "claimToken": {"notnull":false,"default":false},
+   "claimedUntil": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "derive_queues": {
+   "organizationId": {"notnull":true,"default":false},
+   "queued": {"notnull":true,"default":false},
+   "servedAt": {"notnull":true,"default":false}
+  },
+  "derived_files": {
+   "organizationId": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "deriver": {"notnull":true,"default":false},
+   "deriverVersion": {"notnull":true,"default":false},
+   "objects": {"notnull":true,"default":false},
+   "meta": {"notnull":false,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "derived_refs": {
+   "organizationId": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "holder": {"notnull":true,"default":false},
+   "sample": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
   },
   "events": {
    "seq": {"notnull":true,"default":false},
@@ -265,6 +367,323 @@
    "endedAt": {"notnull":false,"default":false},
    "exitCode": {"notnull":false,"default":false},
    "runnerLeaseId": {"notnull":false,"default":false}
+  },
+  "file_activity": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "op": {"notnull":true,"default":false},
+   "fromPath": {"notnull":false,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "previousVersion": {"notnull":false,"default":false},
+   "contentId": {"notnull":false,"default":false},
+   "size": {"notnull":false,"default":false},
+   "at": {"notnull":true,"default":false},
+   "actor": {"notnull":true,"default":false},
+   "via": {"notnull":true,"default":false},
+   "seq": {"notnull":false,"default":false},
+   "fromPathHash": {"notnull":false,"default":false}
+  },
+  "file_activity_batches": {
+   "seq": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
+  },
+  "file_bookmarks": {
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "createdBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "file_event_outbox": {
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "folded": {"notnull":true,"default":true},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "file_grants": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "grantee": {"notnull":true,"default":false},
+   "access": {"notnull":true,"default":false},
+   "data": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":false,"default":false},
+   "createdBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":false,"default":false},
+   "endedWhy": {"notnull":false,"default":false},
+   "claimHash": {"notnull":false,"default":false}
+  },
+  "file_import_folders": {
+   "importId": {"notnull":true,"default":false},
+   "seq": {"notnull":true,"default":false},
+   "sourceId": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "page": {"notnull":false,"default":false},
+   "done": {"notnull":true,"default":false},
+   "found": {"notnull":true,"default":false}
+  },
+  "file_import_items": {
+   "importId": {"notnull":true,"default":false},
+   "seq": {"notnull":true,"default":false},
+   "folder": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "sourceId": {"notnull":true,"default":false},
+   "revision": {"notnull":true,"default":false},
+   "size": {"notnull":false,"default":false},
+   "mtime": {"notnull":false,"default":false},
+   "exportMime": {"notnull":false,"default":false},
+   "exportExtension": {"notnull":false,"default":false},
+   "state": {"notnull":true,"default":false},
+   "target": {"notnull":false,"default":false},
+   "targetHash": {"notnull":false,"default":false},
+   "prior": {"notnull":false,"default":false},
+   "contentId": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false},
+   "uploadId": {"notnull":false,"default":false}
+  },
+  "file_import_seen": {
+   "attachmentId": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "sourceId": {"notnull":true,"default":false},
+   "revision": {"notnull":true,"default":false},
+   "contentId": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
+  },
+  "file_imports": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "actor": {"notnull":false,"default":false},
+   "connectionId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "account": {"notnull":true,"default":false},
+   "sourceId": {"notnull":true,"default":false},
+   "sourceName": {"notnull":true,"default":false},
+   "destination": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "inside": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "reason": {"notnull":false,"default":false},
+   "message": {"notnull":false,"default":false},
+   "walking": {"notnull":true,"default":false},
+   "filesFound": {"notnull":true,"default":false},
+   "bytesFound": {"notnull":true,"default":false},
+   "filesDone": {"notnull":true,"default":false},
+   "bytesDone": {"notnull":true,"default":false},
+   "filesSkipped": {"notnull":true,"default":false},
+   "filesFailed": {"notnull":true,"default":false},
+   "foldersFailed": {"notnull":true,"default":true},
+   "runAfter": {"notnull":true,"default":false},
+   "claimToken": {"notnull":false,"default":false},
+   "claimedUntil": {"notnull":false,"default":false},
+   "claimedAt": {"notnull":false,"default":false},
+   "unavailableSince": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "finishedAt": {"notnull":false,"default":false}
+  },
+  "file_index_entries": {
+   "rid": {"notnull":true,"default":false},
+   "id": {"notnull":true,"default":false},
+   "folderId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "nameKey": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "size": {"notnull":false,"default":false},
+   "modified": {"notnull":true,"default":true},
+   "source": {"notnull":false,"default":false}
+  },
+  "file_index_entries_fts": {
+   "nameKey": {"notnull":false,"default":false}
+  },
+  "file_index_entries_fts_config": {
+   "k": {"notnull":true,"default":false},
+   "v": {"notnull":false,"default":false}
+  },
+  "file_index_entries_fts_data": {
+   "id": {"notnull":true,"default":false},
+   "block": {"notnull":false,"default":false}
+  },
+  "file_index_entries_fts_docsize": {
+   "id": {"notnull":true,"default":false},
+   "sz": {"notnull":false,"default":false}
+  },
+  "file_index_entries_fts_idx": {
+   "segid": {"notnull":true,"default":false},
+   "term": {"notnull":true,"default":false},
+   "pgno": {"notnull":false,"default":false}
+  },
+  "file_index_folders": {
+   "rid": {"notnull":true,"default":false},
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "pathKey": {"notnull":true,"default":false},
+   "nameKey": {"notnull":true,"default":false},
+   "search": {"notnull":true,"default":false},
+   "modified": {"notnull":true,"default":true}
+  },
+  "file_index_folders_fts": {
+   "search": {"notnull":false,"default":false}
+  },
+  "file_index_folders_fts_config": {
+   "k": {"notnull":true,"default":false},
+   "v": {"notnull":false,"default":false}
+  },
+  "file_index_folders_fts_data": {
+   "id": {"notnull":true,"default":false},
+   "block": {"notnull":false,"default":false}
+  },
+  "file_index_folders_fts_docsize": {
+   "id": {"notnull":true,"default":false},
+   "sz": {"notnull":false,"default":false}
+  },
+  "file_index_folders_fts_idx": {
+   "segid": {"notnull":true,"default":false},
+   "term": {"notnull":true,"default":false},
+   "pgno": {"notnull":false,"default":false}
+  },
+  "file_index_gone": {
+   "folderId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
+  },
+  "file_index_places": {
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "branch": {"notnull":false,"default":false},
+   "version": {"notnull":false,"default":false},
+   "state": {"notnull":true,"default":false},
+   "target": {"notnull":false,"default":false},
+   "cursor": {"notnull":false,"default":false},
+   "walkVersion": {"notnull":false,"default":false},
+   "files": {"notnull":true,"default":true},
+   "folders": {"notnull":true,"default":true},
+   "startedAt": {"notnull":false,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "finishedAt": {"notnull":false,"default":false},
+   "checkedAt": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false}
+  },
+  "file_link_uploads": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "link": {"notnull":true,"default":false},
+   "client": {"notnull":true,"default":false},
+   "size": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "saving": {"notnull":false,"default":false},
+   "savedAs": {"notnull":false,"default":false}
+  },
+  "file_links": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "nodeKind": {"notnull":true,"default":false},
+   "pins": {"notnull":false,"default":false},
+   "data": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":false,"default":false},
+   "createdBy": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":false,"default":false},
+   "endedWhy": {"notnull":false,"default":false},
+   "followPath": {"notnull":false,"default":false},
+   "followAt": {"notnull":false,"default":false}
+  },
+  "file_opens": {
+   "personId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "pathHash": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
+  },
+  "file_text_feeds": {
+   "projectId": {"notnull":true,"default":false},
+   "signature": {"notnull":true,"default":false},
+   "modified": {"notnull":true,"default":false},
+   "entry": {"notnull":true,"default":false},
+   "done": {"notnull":true,"default":false},
+   "fed": {"notnull":true,"default":false},
+   "read": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "file_texts": {
+   "rid": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "extractor": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "text": {"notnull":true,"default":false},
+   "chars": {"notnull":true,"default":false},
+   "truncated": {"notnull":true,"default":true},
+   "extractedAt": {"notnull":true,"default":false}
+  },
+  "file_texts_fts": {
+   "scope": {"notnull":false,"default":false},
+   "text": {"notnull":false,"default":false}
+  },
+  "file_texts_fts_config": {
+   "k": {"notnull":true,"default":false},
+   "v": {"notnull":false,"default":false}
+  },
+  "file_texts_fts_data": {
+   "id": {"notnull":true,"default":false},
+   "block": {"notnull":false,"default":false}
+  },
+  "file_texts_fts_docsize": {
+   "id": {"notnull":true,"default":false},
+   "sz": {"notnull":false,"default":false}
+  },
+  "file_texts_fts_idx": {
+   "segid": {"notnull":true,"default":false},
+   "term": {"notnull":true,"default":false},
+   "pgno": {"notnull":false,"default":false}
+  },
+  "file_trash_emptied": {
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "upTo": {"notnull":true,"default":false},
+   "previousUpTo": {"notnull":false,"default":false},
+   "at": {"notnull":true,"default":false},
+   "actor": {"notnull":true,"default":false}
+  },
+  "file_trash_exits": {
+   "activityId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "place": {"notnull":true,"default":false},
+   "how": {"notnull":true,"default":false},
+   "version": {"notnull":false,"default":false},
+   "path": {"notnull":false,"default":false},
+   "at": {"notnull":true,"default":false},
+   "actor": {"notnull":true,"default":false}
   },
   "git_connections": {
    "id": {"notnull":true,"default":false},
@@ -453,7 +872,9 @@
    "nameVisibility": {"notnull":true,"default":true},
    "storagePacks": {"notnull":true,"default":true},
    "computePacks": {"notnull":true,"default":true},
-   "seatLimit": {"notnull":false,"default":false}
+   "seatLimit": {"notnull":false,"default":false},
+   "publicProjects": {"notnull":true,"default":true},
+   "publicWiki": {"notnull":true,"default":true}
   },
   "payment_connections": {
    "organizationId": {"notnull":true,"default":false},
@@ -500,7 +921,10 @@
    "updatedAt": {"notnull":true,"default":false},
    "expiresAt": {"notnull":true,"default":false},
    "resolvedBy": {"notnull":false,"default":false},
-   "participant": {"notnull":false,"default":false}
+   "participant": {"notnull":false,"default":false},
+   "approvalPool": {"notnull":false,"default":false},
+   "covered": {"notnull":false,"default":false},
+   "approvedAt": {"notnull":false,"default":false}
   },
   "payment_transactions": {
    "id": {"notnull":true,"default":false},
@@ -625,7 +1049,9 @@
    "config": {"notnull":true,"default":false},
    "ord": {"notnull":true,"default":true},
    "folder": {"notnull":false,"default":false},
-   "coordinator": {"notnull":true,"default":true}
+   "coordinator": {"notnull":true,"default":true},
+   "publicReadOnly": {"notnull":true,"default":true},
+   "publicData": {"notnull":true,"default":true}
   },
   "promoted_artifacts": {
    "id": {"notnull":true,"default":false},
@@ -639,6 +1065,24 @@
    "name": {"notnull":true,"default":false},
    "createdAt": {"notnull":true,"default":false},
    "expiresAt": {"notnull":false,"default":false}
+  },
+  "push_sends": {
+   "id": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "deviceId": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "inboxId": {"notnull":false,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "test": {"notnull":true,"default":true},
+   "service": {"notnull":true,"default":false},
+   "status": {"notnull":false,"default":false},
+   "outcome": {"notnull":true,"default":false},
+   "detail": {"notnull":false,"default":false},
+   "tag": {"notnull":false,"default":false},
+   "urgency": {"notnull":false,"default":false},
+   "kind": {"notnull":false,"default":false},
+   "openedAt": {"notnull":false,"default":false},
+   "dismissedAt": {"notnull":false,"default":false}
   },
   "push_subscriptions": {
    "id": {"notnull":true,"default":false},
@@ -765,6 +1209,13 @@
    "content": {"notnull":false,"default":false},
    "createdAt": {"notnull":true,"default":false}
   },
+  "resource_repository_usage": {
+   "attachmentId": {"notnull":true,"default":false},
+   "storageLocationId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "files": {"notnull":true,"default":false}
+  },
   "resource_revisions": {
    "id": {"notnull":true,"default":false},
    "attachmentId": {"notnull":true,"default":false},
@@ -785,6 +1236,35 @@
    "storageLocationId": {"notnull":false,"default":false},
    "refs": {"notnull":true,"default":false},
    "bytes": {"notnull":true,"default":false}
+  },
+  "resumable_upload_parts": {
+   "uploadId": {"notnull":true,"default":false},
+   "seq": {"notnull":true,"default":false},
+   "content": {"notnull":true,"default":false},
+   "tree": {"notnull":false,"default":false}
+  },
+  "resumable_uploads": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "repository": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "view": {"notnull":true,"default":false},
+   "metadata": {"notnull":true,"default":false},
+   "size": {"notnull":true,"default":false},
+   "received": {"notnull":true,"default":false},
+   "cut": {"notnull":true,"default":false},
+   "parts": {"notnull":true,"default":false},
+   "tailBlob": {"notnull":false,"default":false},
+   "anchor": {"notnull":false,"default":false},
+   "madeAttachment": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "busyBy": {"notnull":false,"default":false},
+   "busyUntil": {"notnull":false,"default":false}
   },
   "runner_pools": {
    "id": {"notnull":true,"default":false},
@@ -1027,7 +1507,8 @@
    "userId": {"notnull":true,"default":false},
    "itemId": {"notnull":true,"default":false},
    "at": {"notnull":true,"default":false},
-   "putAway": {"notnull":true,"default":true}
+   "putAway": {"notnull":true,"default":true},
+   "follow": {"notnull":true,"default":true}
   },
   "task_subscribers": {
    "taskId": {"notnull":true,"default":false},
@@ -1074,7 +1555,8 @@
    "changedAt": {"notnull":false,"default":false},
    "sourceAt": {"notnull":false,"default":false},
    "seenAllAt": {"notnull":false,"default":false},
-   "task": {"notnull":false,"default":false}
+   "task": {"notnull":false,"default":false},
+   "attachments": {"notnull":false,"default":false}
   },
   "tasks": {
    "id": {"notnull":true,"default":false},
@@ -1138,7 +1620,9 @@
    "state": {"notnull":true,"default":false},
    "reservedCostMicros": {"notnull":true,"default":true},
    "createdAt": {"notnull":true,"default":false},
-   "releasedAt": {"notnull":false,"default":false}
+   "releasedAt": {"notnull":false,"default":false},
+   "restartCause": {"notnull":false,"default":false},
+   "restartFailure": {"notnull":false,"default":false}
   },
   "usage_events": {
    "id": {"notnull":true,"default":false},
@@ -1160,7 +1644,8 @@
   "user_preferences": {
    "userId": {"notnull":true,"default":false},
    "defaultOrganizationId": {"notnull":false,"default":false},
-   "dismissed": {"notnull":false,"default":false}
+   "dismissed": {"notnull":false,"default":false},
+   "timeZone": {"notnull":false,"default":false}
   },
   "vault_entries": {
    "handle": {"notnull":true,"default":false},
@@ -1194,7 +1679,9 @@
    "generation": {"notnull":true,"default":false},
    "projectId": {"notnull":true,"default":false},
    "manifest": {"notnull":true,"default":false},
-   "createdAt": {"notnull":true,"default":false}
+   "createdAt": {"notnull":true,"default":false},
+   "deltaBytes": {"notnull":false,"default":false},
+   "deltaLocation": {"notnull":false,"default":false}
   },
   "world_instances": {
    "worldId": {"notnull":true,"default":false},
