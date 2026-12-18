@@ -21,6 +21,35 @@ describe('ci-flake-report', () => {
     for (const cause of ['github-download', 'apt-mirror', 'temporal-server-gone'] as const) expect(INFRASTRUCTURE.has(cause)).toBe(true);
   });
 
+  // CI #4119 (2026-12-10): the Temporal CLI's cache missed, fetch.sh rode out
+  // three 504s, and the shard then failed a test. Retries that recovered are not the cause.
+  it('counts a download that recovered on retry as nothing, and one that gave up as infrastructure', () => {
+    const url = 'https://github.com/temporalio/cli/releases/download/v1.7.2/temporal_cli_1.7.2_linux_amd64.tar.gz';
+    const retried = [1, 2, 3].flatMap((n) => [`${t}curl: (22) The requested URL returned error: 504`, `${t}fetch.sh: ${url}: download failed (attempt ${n}/8)`]);
+    expect(classifyFailure('Run npm test -- --shard=4/15',
+      [...retried, `${t} FAIL  tests/repository-docs.test.ts > repository guidance > links every tracked benchmark result`].join('\n'))).toBe('test-failure');
+    expect(classifyFailure('Run ./.github/actions/temporal-cli', [...retried, `${t}fetch.sh: ${url}: gave up after 8 attempts`].join('\n'))).toBe('github-download');
+    // The PostgreSQL image's wal-g download, inside a BuildKit build (CI #3437 gave up after curl's own four tries).
+    const walg = 'https://github.com/wal-g/wal-g/releases/download/v3.0.9/wal-g-pg-22.04-amd64';
+    const built = [`${t}#30 19.69 curl: (22) The requested URL returned error: 504`, `${t}#30 19.70 wal-g: ${walg}: download failed (attempt 1/8)`];
+    expect(classifyFailure('Install the turnkey stack and boot the hosted control plane', [...built, `${t}#30 ERROR: process "/bin/sh -c set -eu" did not complete successfully`].join('\n'))).toBe('unknown');
+    expect(classifyFailure('Install the turnkey stack and boot the hosted control plane', [...built, `${t}#30 3:02.1 wal-g: ${walg}: gave up after 8 attempts`].join('\n'))).toBe('github-download');
+    const restic = 'restic: downloading https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2: HTTP 618';
+    expect(classifyFailure('Run npm test -- --shard=2/15', `${t}${restic}; retrying\n${t} FAIL  tests/forms.test.ts > a form > saves`)).toBe('test-failure');
+    expect(classifyFailure('Install the turnkey stack and boot the hosted control plane', `${t}${restic}; retrying\n${t}${restic}`)).toBe('github-download');
+  });
+
+  it('names the release image push and the runner\'s own port holder (task #1142)', () => {
+    expect(classifyFailure('Publish the release image', `${t}20554faa1197: Pushed\n${t}error from registry: unavailable\n${t}unavailable`)).toBe('image-registry');
+    expect(classifyFailure('Publish the release image',
+      `${t}failed to copy: failed to do request: Put "https://ghcr.io/v2/***/karmax-app/blobs/upload/4.caa28d45?[REDACTED]": write tcp 10.0.140.185:54426->20.29.134.18:443: write: connection reset by peer`)).toBe('image-registry');
+    expect(classifyFailure('Install the turnkey stack and boot the hosted control plane', [
+      `${t}caddy-1  | Error: loading initial config: loading new config: http app module: start: listening on :443: listen tcp :443: bind: address already in use`,
+      `${t}karmax: Caddy is not serving karmax.localhost; its logs are above`, `${t}karmax: Caddy failed to start`,
+    ].join('\n'))).toBe('port-held');
+    for (const cause of ['image-registry', 'port-held'] as const) expect(INFRASTRUCTURE.has(cause)).toBe(true);
+  });
+
   it('keeps code and test failures apart from infrastructure', () => {
     const failing = `${t} FAIL  tests/forms.test.ts > a form > saves\n${t}AssertionError: expected 1 to be 2`;
     expect(classifyFailure('Run npm test -- --shard=3/10', failing)).toBe('test-failure');

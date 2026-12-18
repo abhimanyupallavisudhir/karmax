@@ -59,7 +59,8 @@ export interface AccountUse {
   worlds: Set<string>;
 }
 
-export async function accountUse(store: Store, provider: string, organizationId: string | null): Promise<AccountUse> {
+/** `exceptTask`: leave out that task's lease (a refused one, taken before its machine). */
+export async function accountUse(store: Store, provider: string, organizationId: string | null, exceptTask?: string): Promise<AccountUse> {
   const size = (cpu: number | null | undefined) => cpu ?? providerDefaults(provider)?.cpu ?? 2;
   const holds = parkedHolds(provider);
   const [leases, live] = await Promise.all([store.runningLeases(provider, organizationId), store.liveWorlds(provider, organizationId)]);
@@ -70,6 +71,7 @@ export async function accountUse(store: Store, provider: string, organizationId:
   };
   const leased = new Set(leases.map((lease) => lease.worldId));
   for (const lease of leases) {
+    if (exceptTask && lease.taskId === exceptTask) continue;
     use.machines++; use.cpu += size(lease.cpu);
     const mine = of(lease.organizationId); mine.machines++; mine.cpu += size(lease.cpu);
   }
@@ -84,33 +86,92 @@ export async function accountUse(store: Store, provider: string, organizationId:
   return use;
 }
 
+/** How long a provider's refusal teaches its account's real size: machines
+ * tavya does not run come and go (a staging server sharing the account). */
+export const CEILING_MEMORY_MS = 60 * 60_000;
+
+type Ceiling = Partial<Record<'cpu' | 'machines' | 'diskGb', number>>;
+const ceilingKey = (key: string) => `account-ceiling:${key}`;
+
+/** What the provider's last refusals say the account really holds for tavya
+ * (fresh ones only). */
+async function learnedCeiling(store: Store, key: string, now: number): Promise<Ceiling> {
+  const raw = await store.kvGet(ceilingKey(key)).catch(() => undefined);
+  if (!raw) return {};
+  try {
+    const value = JSON.parse(raw) as Ceiling & { at: number };
+    if (now - value.at >= CEILING_MEMORY_MS) return {};
+    return Object.fromEntries((['cpu', 'machines', 'diskGb'] as const).filter((unit) => typeof value[unit] === 'number').map((unit) => [unit, value[unit]]));
+  } catch { return {}; }
+}
+
+/**
+ * The provider refused a machine for one of its account limits (a Hetzner
+ * customer's CPUs count every project's servers, a staging server too): what
+ * tavya runs there now plus this machine is more than the account holds for
+ * it, so until it learns otherwise its budget is what it runs now. Without
+ * this a budget above the provider's real room let every wake try, fail and
+ * wait 15 minutes (pramana#231, 2026-12-18). `taskId`: the refused task, whose
+ * own lease (taken before the machine) is not part of what runs.
+ */
+export async function noteCeiling(store: Store, scope: string, provider: string, limit: 'cpu' | 'machines' | 'disk',
+  request: { taskId?: string; worldId?: string; cpu?: number; diskGb?: number }, now = Date.now()): Promise<void> {
+  const use = await accountUse(store, provider, scope === MANAGED_COMPUTE ? null : scope, request.taskId);
+  const key = accountKey(scope, provider);
+  const learned = await learnedCeiling(store, key, now);
+  const unit = limit === 'disk' ? 'diskGb' : limit;
+  const asked = unit === 'cpu' ? request.cpu ?? providerDefaults(provider)?.cpu ?? 2
+    : unit === 'machines' ? 1 : request.worldId && use.worlds.has(request.worldId) ? 0 : accountDiskGb(provider, request.diskGb);
+  const ceiling = Math.max(0, use[unit] + asked - 1);
+  await store.kvSet(ceilingKey(key), JSON.stringify({ ...learned, [unit]: ceiling, at: now }));
+}
+
+/** A machine was made on the account: a learned ceiling it now passes was too low. */
+export async function forgetCeiling(store: Store, scope: string, provider: string, now = Date.now()): Promise<void> {
+  const key = accountKey(scope, provider);
+  const learned = await learnedCeiling(store, key, now);
+  if (!Object.keys(learned).length) return;
+  const use = await accountUse(store, provider, scope === MANAGED_COMPUTE ? null : scope);
+  if ((['cpu', 'machines', 'diskGb'] as const).some((unit) => learned[unit] !== undefined && use[unit] > learned[unit]!))
+    await store.kvDelete(ceilingKey(key));
+}
+
 export async function accountRoom(store: Store, account: Account, request: RoomRequest, now = Date.now()): Promise<NoRoom | undefined> {
-  const { provider, pool = {} } = account;
+  const { provider } = account;
   const scope = account.managed ? MANAGED_COMPUTE : request.organizationId;
   const key = accountKey(scope, provider);
+  // The budget, lowered to what the provider's own refusals showed it holds.
+  const learned = await learnedCeiling(store, key, now);
+  // A configured 0 has always meant no budget stated; a learned 0 is no room.
+  const pool: AccountPool = Object.fromEntries(Object.entries(account.pool ?? {}).filter(([, value]) => value));
+  const lowered = new Set<string>();
+  for (const unit of ['cpu', 'machines', 'diskGb'] as const)
+    if (learned[unit] !== undefined && (pool[unit] === undefined || learned[unit]! < pool[unit]!)) { pool[unit] = learned[unit]; lowered.add(unit); }
   const queue = await waiters(store, now);
   const queued = queue.some((waiter) => key in waiter.accounts);
   // Nothing to weigh and nobody waiting: the provider's own refusal is the limit.
-  if (!pool.machines && !pool.cpu && !pool.diskGb && !queued) return undefined;
+  if (pool.machines === undefined && pool.cpu === undefined && pool.diskGb === undefined && !queued) return undefined;
   const use = await accountUse(store, provider, account.managed ? null : request.organizationId);
   const cpu = request.cpu ?? providerDefaults(provider)?.cpu ?? 2;
   const exists = request.worldId !== undefined && use.worlds.has(request.worldId);
   const machine = exists && parkedHolds(provider).machine ? 0 : 1;
   const disk = exists ? 0 : accountDiskGb(provider, request.diskGb);
   const name = account.managed ? `${BRAND}'s ${providerName(provider)} computers` : `This organization's ${providerName(provider)} account`;
+  // A limit the provider showed: it counts machines tavya does not run.
+  const theirs = (unit: string) => lowered.has(unit) ? ` (${providerName(provider)}'s own limit, which counts machines ${BRAND} does not run)` : '';
   let refusal: NoRoom | undefined;
-  if (pool.machines && use.machines + machine > pool.machines)
+  if (pool.machines !== undefined && use.machines + machine > pool.machines)
     refusal = ({ reason: `all ${pool.machines} in use`, message: account.managed
-      ? `All ${pool.machines} of ${name} are in use; waiting for one to free up.`
-      : `${name} runs as many machines as it allows (${pool.machines}); waiting for one to free up.` });
-  else if (pool.cpu && use.cpu + cpu > pool.cpu)
+      ? `All ${pool.machines} of ${name} are in use${theirs('machines')}; waiting for one to free up.`
+      : `${name} runs as many machines as it allows (${pool.machines}${theirs('machines')}); waiting for one to free up.` });
+  else if (pool.cpu !== undefined && use.cpu + cpu > pool.cpu)
     refusal = ({ reason: `${use.cpu} of its ${pool.cpu} CPUs in use`, message: account.managed
-      ? `${name} are using ${use.cpu} of their ${pool.cpu} CPUs; waiting for room.`
-      : `${name} is using ${use.cpu} of its ${pool.cpu} CPUs; waiting for room.` });
-  else if (pool.diskGb && use.diskGb + disk > pool.diskGb)
+      ? `${name} are using ${use.cpu} of their ${pool.cpu} CPUs${theirs('cpu')}; waiting for room.`
+      : `${name} is using ${use.cpu} of its ${pool.cpu} CPUs${theirs('cpu')}; waiting for room.` });
+  else if (pool.diskGb !== undefined && use.diskGb + disk > pool.diskGb)
     refusal = ({ reason: `${use.diskGb} of its ${pool.diskGb} GB of disk taken`, message: account.managed
-      ? `${name}' disks take ${use.diskGb} of their ${pool.diskGb} GB (parked ones too); waiting for room.`
-      : `${name}'s disks take ${use.diskGb} of its ${pool.diskGb} GB (parked ones too); waiting for room.` });
+      ? `${name}' disks take ${use.diskGb} of their ${pool.diskGb} GB (parked ones too${theirs('diskGb')}); waiting for room.`
+      : `${name}'s disks take ${use.diskGb} of its ${pool.diskGb} GB (parked ones too${theirs('diskGb')}); waiting for room.` });
   else if (queued && request.taskId) {
     // Room now: is it someone else's, who waited first and could take it?
     // Its place: where it waits, or where it would join — after everyone
@@ -120,9 +181,9 @@ export async function accountRoom(store: Store, account: Account, request: RoomR
         since: Number.POSITIVE_INFINITY, accounts: {} };
     const line = ordered(await withStandings(store,
       [...queue.filter((waiter) => waiter.taskId !== me.taskId), { ...me, accounts: { ...me.accounts, [key]: now } }], now), key);
-    const diskFits = (waiter: Waiter) => !pool.diskGb || use.diskGb + accountDiskGb(provider, waiter.diskGb) <= pool.diskGb;
-    const fits = (waiter: Waiter) => (!pool.cpu || use.cpu + (waiter.cpu ?? cpu) <= pool.cpu) && diskFits(waiter);
-    const known = Boolean(pool.cpu || pool.diskGb || pool.machines);
+    const diskFits = (waiter: Waiter) => pool.diskGb === undefined || use.diskGb + accountDiskGb(provider, waiter.diskGb) <= pool.diskGb;
+    const fits = (waiter: Waiter) => (pool.cpu === undefined || use.cpu + (waiter.cpu ?? cpu) <= pool.cpu) && diskFits(waiter);
+    const known = pool.cpu !== undefined || pool.diskGb !== undefined || pool.machines !== undefined;
     // Where the budget is known, one ahead blocks only if it could take this
     // room, or has waited long enough to keep it — CPUs and machines free as
     // worlds park, so keeping them lets a big machine through; disk frees

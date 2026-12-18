@@ -221,7 +221,7 @@ it('reads another task\'s files from the command line, as it has them, never its
     .then(async (response) => ({ status: response.status, body: await response.json() as any }));
   expect((await get(`/api/tasks/${num}/files/read?path=proof.lean`)).body).toMatchObject({ content: 'theorem t : True := trivial', state: { mode: 'live' } });
   expect(await get(`/api/tasks/%23${num}/files/search?q=trivial&projectId=${f.project.id}`)).toMatchObject({ status: 200, body: { files: expect.any(Number) } });
-  expect(await get('/api/tasks/999/files')).toEqual({ status: 404, body: { error: 'There is no task #999 in this project' } });
+  expect(await get('/api/tasks/999/files')).toEqual({ status: 404, body: { error: 'There is no task #999 in project site-builder. A task of another project: <project>#999, or its id.' } });
   expect((await get(`/api/tasks/${num}/files/read?path=.env`)).status).toBe(403);
   // A viewer may read a task's conversation, so its files too.
   expect((await f.tavya(f.laptop, ['task', 'cat', ref, 'proof.lean'], { token: f.viewer })).stdout).toBe('theorem t : True := trivial\n');

@@ -158,7 +158,7 @@ function fixture() {
     assert.match(await waiting.getAttribute('class'), /\bmuted\b/);
     assert.match(await waiting.getAttribute('title'), /Waiting on Grace Admin/);
     assert.equal(await waiting.locator('input[type=checkbox]').count(), 0);
-    assert.equal(await waiting.locator('.todo-kind').getAttribute('title'), 'Permission request');
+    assert.equal(await waiting.locator('.todo-kind').getAttribute('title'), 'Access request');
     // An agent's step for a person is ticked with "I did it".
     assert.equal(await card.locator('[data-todo-tick="redirect"]').getAttribute('title'), 'I did it');
     await page.locator('#tp-rail').evaluate((el) => { el.scrollTop = 0; });
@@ -277,7 +277,8 @@ function fixture() {
     await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Sent'));
     const reply = requests.find((r) => r.path.endsWith('/signal') || r.path.endsWith('/messages'));
     assert.ok(reply, 'the answer was sent');
-    assert.equal(reply.body.text, 'eu-west');
+    // Named by its Needs-you id (the server heads it with what it asked: the CEO's "Nothing for now" came bare from here).
+    assert.equal(reply.body.text, '> Re: Question · form:m2:0\n\neu-west');
 
     // A request someone else decides: Waiting on, no ✕, no action.
     await pane.locator('[data-todo-toggle="permission:preq1"]').click();

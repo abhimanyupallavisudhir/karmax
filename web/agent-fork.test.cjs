@@ -150,11 +150,11 @@ ok(chip.includes('>#42 Ship &lt;billing&gt;</a>'), 'the link carries the task nu
 ok(!chip.includes('af-resume-reuse-model') && !chip.includes('Re-use same AI model'), 'no separate model-reuse option');
 ok(chip.includes('class="af-resume-clear"'), 'the chip keeps its clear button');
 ok(chip.includes('class="af-resume-reauthorize"') && chip.includes('Re-authorize previous grants?'), 'a source with known grants offers to re-authorize them');
-// An authorized agent one may call: its authorization, granted without approval, lowerable in the form.
+// An Authorizer one may call: its authorization, granted without approval, lowerable in the form.
 S.avatars = [{ id: 'task_source', name: 'Source', callable: true }];
 const avatarChip = resumeChosenInner({ taskId: 'task_source', role: 'do' }, source);
-ok(avatarChip.includes('✦ Authorized agent') && avatarChip.includes('Its authorization') && !avatarChip.includes('Re-authorize previous grants?'),
-  'an authorized agent source starts the fork from its authorization');
+ok(avatarChip.includes('✦ Authorizer') && avatarChip.includes('Its authorization') && !avatarChip.includes('Re-authorize previous grants?'),
+  'an Authorizer source starts the fork from its authorization');
 S.avatars = [];
 ok(chip.includes('class="af-resume-reauth" hidden'), 'the option starts hidden until a form with grant controls claims it');
 ok(chip.includes('Project maintainer · Website, Billing + 2 credentials'), 'the option summarizes the level, scope and vault item grants it would apply');

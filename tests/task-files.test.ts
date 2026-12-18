@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -211,15 +211,16 @@ describe("another task's files", () => {
       .rejects.toThrow(new CapabilityError(`Reading task #${f.prover.num}'s files needs the right to read its conversation (task:conversation:read) in its project.`));
     // Cannot see the task at all: as if there were none (#1102).
     const blind = await f.mint(['repository:read']);
-    const none = `There is no task #${f.prover.num} in this project`;
-    await expect(f.api.listTaskFiles(blind, String(f.prover.num))).rejects.toThrow(new NotFoundError(none));
-    await expect(f.api.listTaskFiles(f.reader, '9999')).rejects.toThrow(new NotFoundError('There is no task #9999 in this project'));
+    // The same words as a number no task has (src/platform/task-ref.ts), saying where it looked.
+    const none = (num: number) => new NotFoundError(`There is no task #${num} in project nonvf. A task of another project: <project>#${num}, or its id.`);
+    await expect(f.api.listTaskFiles(blind, String(f.prover.num))).rejects.toThrow(none(f.prover.num!));
+    await expect(f.api.listTaskFiles(f.reader, '9999')).rejects.toThrow(none(9999));
     // Another organization's task, by its id: the same answer as an id that never existed.
     const other = await f.store.createOrganization({ name: 'other' });
     const elsewhere = await f.store.createProject('elsewhere', {}, other.id);
     const foreign = await f.store.createTask({ projectId: elsewhere.id, title: 'Private', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } });
-    await expect(f.api.listTaskFiles(f.reader, foreign.id)).rejects.toThrow(new NotFoundError(`There is no task ${foreign.id}`));
-    await expect(f.api.listTaskFiles(f.reader, 'task_never')).rejects.toThrow(new NotFoundError('There is no task task_never'));
+    await expect(f.api.listTaskFiles(f.reader, foreign.id)).rejects.toThrow(new NotFoundError(`There is no task ${foreign.id}.`));
+    await expect(f.api.listTaskFiles(f.reader, 'task_never')).rejects.toThrow(new NotFoundError('There is no task task_never.'));
     // No such attempt.
     await expect(f.api.listTaskFiles(f.reader, String(f.prover.num), { attempt: 3 })).rejects.toThrow(`Task #${f.prover.num} has no attempt 3`);
   });
@@ -303,11 +304,73 @@ describe("importing another task's branch", () => {
     expect(f.signals).toHaveLength(2);
   });
 
+  /** A task of another project of the organization with no repositories at all (an organization's CEO), and its world. */
+  async function otherProject(f: Awaited<ReturnType<typeof fixture>>) {
+    const project = await f.store.createProject('steering', { repos: [], worldProvider: 'worktree' }, f.organization.id);
+    const ceo = await f.store.createTask({ projectId: project.id, title: 'Steer the organization', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'steer' } });
+    const world = await f.worlds.create('worktree', { taskId: ceo.id, base: 'main' });
+    world.handle = await f.store.registerWorld(world.handle, project.id) as WorldHandle;
+    expect(world.handle.repos ?? []).toEqual([]);
+    // Organization-wide, as a CEO's: it may read the other project's tasks.
+    const caps = ['task:read', 'task:conversation:read', 'task:conversation:message', 'task:git:import'];
+    const token = (await f.tokens.mint({ taskId: ceo.id, organizationId: f.organization.id, profileId: 'do', role: 'do',
+      principal: `task-agent:${ceo.id}:do`, ceiling: caps, grantorCaps: caps })).token;
+    return { project, ceo, world, token };
+  }
+
+  it('imports another project\'s running task into a world with no checkout: a copy under .karmax-injection/imports', async () => {
+    const f = await fixture();
+    const ceo = await otherProject(f);
+    const tip = await gitOrThrow(f.root, ['rev-parse', 'HEAD']);
+    const imported = await f.api.importTaskBranch(ceo.token, `nonvf#${f.prover.num}`);
+    expect(imported).toMatchObject({ sourceTaskId: f.prover.id, from: 'live',
+      refs: [{ repo: 'proofs', ref: `refs/tavya/tasks/${f.prover.id}/proofs`, sha: tip, path: '.karmax-injection/imports/proofs', contents: 'full' }] });
+    expect(imported.message).toContain(`This world has no checkout of proofs, so it went into a copy at .karmax-injection/imports/proofs: cd there and use refs/tavya/tasks/${f.prover.id}/proofs with Git.`);
+    const copy = path.join(ceo.world.handle.root, '.karmax-injection/imports/proofs');
+    expect(await gitOrThrow(copy, ['show', `refs/tavya/tasks/${f.prover.id}/proofs:src/Main.lean`])).toContain('norm_num');
+    // Its base came along through the broker, so the task's work reads as a diff.
+    expect(await gitOrThrow(copy, ['diff', '--name-only', `origin/main...refs/tavya/tasks/${f.prover.id}/proofs`])).toBe('src/Main.lean');
+  });
+
+  it('fetches a stopped task\'s published branch with its own project\'s Git access, which the importer\'s project lacks', async () => {
+    const f = await fixture();
+    const ceo = await otherProject(f);
+    // GitHub, as far as Git can tell: the prover's repository, reached by an SSH-shaped URL only with its project's access.
+    const remote = path.join(f.dir, 'proofs.git');
+    await gitOrThrow(f.dir, ['clone', '-q', '--bare', f.repo, remote]);
+    await gitOrThrow(f.root, ['push', '-q', remote, `HEAD:refs/heads/${f.world.handle.branch}`]);
+    const tip = await gitOrThrow(f.root, ['rev-parse', 'HEAD']);
+    const sshRemote = 'git@example:proofs.git';
+    f.world.handle = await f.store.registerWorld({ ...f.world.handle, kind: 'e2b', generation: (f.world.handle.generation ?? 0) + 1,
+      repo: sshRemote, repos: f.world.handle.repos!.map((repo) => ({ ...repo, repo: sshRemote })) }, f.project.id) as WorldHandle;
+    await f.store.setWorldState(f.world.handle, 'parked');
+    await f.store.appendEvent({ taskId: f.prover.id, type: 'push.branch', ts: Date.now(), payload: { branch: f.world.handle.branch, repos: ['proofs'], reason: 'agent-collaboration' } });
+    const used: string[] = [];
+    const access = vi.spyOn(KarmaxApi.prototype as any, 'gitBrokerAuth').mockImplementation(async (projectId: unknown) => {
+      return async () => {
+        used.push(String(projectId));
+        if (projectId !== f.project.id) throw new Error('repository is not enrolled in this project: git@example:proofs.git');
+        return { env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file://${f.dir}/.insteadOf`, GIT_CONFIG_VALUE_0: 'git@example:' } };
+      };
+    });
+    try {
+      const imported = await f.api.importTaskBranch(ceo.token, f.prover.id);
+      expect(imported).toMatchObject({ sourceTaskId: f.prover.id, from: 'published',
+        refs: [{ ref: `refs/tavya/tasks/${f.prover.id}/proofs`, sha: tip, path: '.karmax-injection/imports/proofs', contents: 'full' }] });
+      const copy = path.join(ceo.world.handle.root, '.karmax-injection/imports/proofs');
+      expect(await gitOrThrow(copy, ['show', `refs/tavya/tasks/${f.prover.id}/proofs:src/Main.lean`])).toContain('norm_num');
+      expect(fs.readFileSync(path.join(copy, '.git/config'), 'utf8')).not.toContain('insteadOf');
+      // Every credential the broker fetched with was the source project's.
+      expect(used.length).toBeGreaterThan(0);
+      expect(new Set(used)).toEqual(new Set([f.project.id]));
+    } finally { access.mockRestore(); }
+  });
+
   it('refuses a task the caller may not read', async () => {
     const f = await fixture();
     const destination = await f.worlds.create('worktree', { taskId: f.reviewer.id, repos: [f.repo], base: 'main' });
     await f.store.registerWorld(destination.handle, f.project.id);
     const importer = await f.mint(['task:git:import']);
-    await expect(f.api.importTaskBranch(importer, String(f.prover.num))).rejects.toThrow(new NotFoundError(`There is no task #${f.prover.num} in this project`));
+    await expect(f.api.importTaskBranch(importer, String(f.prover.num))).rejects.toThrow(new NotFoundError(`There is no task #${f.prover.num} in project nonvf. A task of another project: <project>#${f.prover.num}, or its id.`));
   });
 });

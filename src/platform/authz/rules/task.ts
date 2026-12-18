@@ -6,7 +6,7 @@
  * The answer is the task's authority as its next turn mints it
  * (`taskAuthorityNow`: its stored grant bounded by its person now, its
  * parent's for a sub-task, what was approved for it since, narrowed to the
- * authorized agent it runs as or that authorized it), so it is what the task can do,
+ * Authorizer it runs as or that authorized it), so it is what the task can do,
  * not what it was once given.
  */
 import { allows } from '../../capabilities.js';

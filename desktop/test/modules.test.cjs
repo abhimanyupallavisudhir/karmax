@@ -12,7 +12,7 @@ const { resolveServer, serverFromEnvironment } = require('../src/config.cjs');
 const { linkTarget, argvTarget, consolePath } = require('../src/links.cjs');
 const { loopbackSignIn } = require('../src/loopback.cjs');
 const { Hotkey, validAccelerator, displayAccelerator, defaultAccelerator } = require('../src/hotkey.cjs');
-const { autostartEntry, autostartFile, linuxExecutable } = require('../src/autostart.cjs');
+const { autostartEntry, autostartFile, linuxExecutable, createLaunchAtLogin } = require('../src/autostart.cjs');
 const { appImageEntry } = require('../src/appimage.cjs');
 const { Updates, updateKind, debDownloadUrl, noRelease } = require('../src/updates.cjs');
 const { DeviceToken } = require('../src/device-token.cjs');
@@ -139,11 +139,50 @@ test('shortcuts: valid accelerators, readable labels, plain reasons when they ca
   assert.match(status.reason, /only while tavya is in front/);
 });
 
+test('launch at login on Windows is a login item that starts in the tray', () => {
+  const calls = [];
+  let open = false;
+  const app = { getLoginItemSettings: (o) => { calls.push(['get', o]); return { openAtLogin: open }; },
+    setLoginItemSettings: (o) => { calls.push(['set', o]); open = o.openAtLogin; } };
+  const login = createLaunchAtLogin(app, { platform: 'win32', windowsStore: false });
+  assert.equal(login.get(), false);
+  assert.equal(login.set(true), true);
+  assert.deepEqual(calls.find((c) => c[0] === 'set')[1], { openAtLogin: true, args: ['--hidden'] });
+  assert.equal(login.set(false), false);
+});
+
+test('launch at login in the Store copy is its startup task, asked through tavya-files', async () => {
+  const calls = [];
+  let state = { task: 'tavyaFiles', state: 'disabled', enabled: false };
+  const app = { getLoginItemSettings: () => { throw new Error('a packaged app never reads its private Run key'); }, setLoginItemSettings: () => { throw new Error('nor writes it'); } };
+  const login = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: ['tavya.exe', '--hidden'], startup: async (args) => {
+    calls.push(args);
+    // Windows enables it only if the person did not turn it off in Settings.
+    if (args[0] === '--enable' && state.state !== 'disabledByUser') state = { ...state, state: 'enabled', enabled: true };
+    if (args[0] === '--disable') state = { ...state, state: 'disabled', enabled: false };
+    return state;
+  } });
+  assert.equal(login.get(), false);
+  assert.equal(await login.set(true), true);
+  assert.equal(login.get(), true);
+  assert.equal(await login.refresh(), true);
+  assert.equal(await login.set(false), false);
+  assert.deepEqual(calls, [['--enable'], [], ['--disable']]);
+  assert.equal(login.openedAtLogin(), true);
+  // Turned off by the person in Settings: Windows refuses to turn it on again, and the app says so by staying off.
+  state = { task: 'tavyaFiles', state: 'disabledByUser', enabled: false };
+  assert.equal(await login.set(true), false);
+  // No helper, or Windows refused: the last known state stands.
+  const broken = createLaunchAtLogin(app, { platform: 'win32', windowsStore: true, argv: [], startup: async () => ({ error: 'no task' }) });
+  assert.equal(await broken.set(true), false);
+  assert.equal(broken.openedAtLogin(), false);
+});
+
 test('launch at login on Linux is an XDG autostart entry that starts in the tray', () => {
   const entry = autostartEntry({ exec: '/home/me/Apps/tavya 1.0.AppImage' });
   assert.match(entry, /^Exec="\/home\/me\/Apps\/tavya 1\.0\.AppImage" --hidden$/m);
   assert.match(autostartEntry({ exec: '/opt/tavya/tavya' }), /^Exec=\/opt\/tavya\/tavya --hidden$/m);
-  assert.equal(autostartFile({ XDG_CONFIG_HOME: '/c' }), '/c/autostart/io.tavya.app.desktop');
+  assert.equal(autostartFile({ XDG_CONFIG_HOME: '/c' }), path.join('/c', 'autostart', 'io.tavya.app.desktop'));
   assert.equal(linuxExecutable({ APPIMAGE: '/a/t.AppImage' }, '/tmp/.mount/tavya'), '/a/t.AppImage');
   assert.equal(linuxExecutable({}, '/opt/tavya/tavya'), '/opt/tavya/tavya');
   const appImage = appImageEntry({ appImage: '/home/me/tavya.AppImage', icon: '/i.png' });
@@ -178,6 +217,10 @@ test('updates: a Mac and an AppImage update themselves, a .deb links the new pac
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: { APPIMAGE: '/a' } }), 'self');
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: {}, packageType: 'deb' }), 'link');
   assert.equal(updateKind({ packaged: true, platform: 'linux', env: {}, packageType: 'rpm' }), 'none');
+  // Windows: the installer (NSIS) updates itself from the same feed; the Store's copy is updated by the Store.
+  assert.equal(updateKind({ packaged: true, platform: 'win32', windowsStore: false }), 'self');
+  assert.equal(updateKind({ packaged: true, platform: 'win32', windowsStore: true }), 'none');
+  assert.equal(updateKind({ packaged: false, platform: 'win32' }), 'none');
   assert.equal(debDownloadUrl(ORIGIN, 'arm64'), 'https://tavya.io/download/desktop/tavya-linux-arm64.deb');
 
   const seen = [];
@@ -375,10 +418,18 @@ test('the bridge answers only the console\'s top frame and passes {code, message
     const opened = store.editToOpen({ id: 'p||site/a.md', name: 'a.md' });
     assert.equal(path.basename(opened), 'a.md');
     assert.equal(fs.readFileSync(opened, 'utf8'), 'mine\n');
-    assert.ok(!(fs.statSync(path.join(root, 'offline-edits')).mode & 0o077));
+    // Only its owner can read it (POSIX permissions; Windows keeps a user's profile to that user).
+    if (process.platform !== 'win32') assert.ok(!(fs.statSync(path.join(root, 'offline-edits')).mode & 0o077));
     store.dropEdit({ id: 'p||site/a.md' });
     assert.deepEqual(store.edits().edits, []);
     assert.throws(() => store.saveEdit({ id: 'x' }), { code: 'invalid' });
     assert.ok(createOfflineStore({ dir: path.join(root, 'u', 'offline-files'), origin: ORIGIN, request: async () => ({}) }).edits().edits.length === 0);
   });
 }
+
+test('a console window opened from another takes its size, a step down and right', () => {
+  const { cascadedBounds, STEP } = require('../src/windows.cjs');
+  assert.deepEqual(cascadedBounds({ x: 100, y: 50, width: 1200, height: 800 }), { x: 100 + STEP, y: 50 + STEP, width: 1200, height: 800 });
+  assert.deepEqual(cascadedBounds(undefined), { width: 1280, height: 840 });
+  assert.deepEqual(cascadedBounds({ x: 0, y: 0, width: 0, height: 0 }), { width: 1280, height: 840 });
+});

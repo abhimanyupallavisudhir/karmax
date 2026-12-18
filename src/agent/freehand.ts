@@ -9,7 +9,6 @@ import { karmaxHome } from '../config/paths.js';
 import { scrubbedEnv } from '../autonomy/config-homes.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { activityDetail } from './activity.js';
-import { atomicPrivateWrite } from './codex-history-files.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec,
   remoteControlBridge, startControlBridge, type ControlBridge, type RemoteControlBridge } from './control-bridge.js';
 import { createCustodyEnv, killAgent, registerAgent, unregisterAgent } from './custody.js';
@@ -20,8 +19,10 @@ import { modelProviderFromModel } from './provider-registry.js';
 import { FREEHAND_MCP_TIMEOUT_S, FREEHAND_VENDORS, ensureLocalFreehand, freehandRemoteDirectory } from './freehand-install.js';
 import { agentRecordId, isRemoteAgentWorld, REMOTE_ROOT, RemoteAgentCliUnavailable, remoteAgentEnv, spawnRemoteAgentProcess, turnAgent,
   validAcpSessionId, type RemoteSpawnedProcess } from './remote-process.js';
-import { exportRemoteAcpSession, hostAcpSessionFile, multiplexAcpChannel, prepareRemoteAcpTurn, readHostAcpSession,
-  validAcpExport, type RemoteAcpTurn } from './remote-acp.js';
+import { exportRemoteAcpSession, multiplexAcpChannel, prepareRemoteAcpTurn, SessionSaveFailure, type RemoteAcpTurn } from './remote-acp.js';
+import { openStoredSession, saveSession, storedSession } from './session-store.js';
+import { sessionSaveNotice } from './session-notice.js';
+import { writeLocalFileStream } from '../world/stream-to-world.js';
 import { sessionFiles } from './acp-harnesses.js';
 import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
 import { workEnvironment } from './work-environment.js';
@@ -81,7 +82,7 @@ export function freehandInstructions(systemPrompt: string, servers: string[], co
     systemPrompt.trim(),
     '',
     '## Tools from bash',
-    `Every tool named above (pause, open_pr, update_todo, create_task, read_wiki, execute_connection_tool, …) is on the MCP server \`${CONTROL_SERVER_NAME}\`: `
+    `Every tool named above (pause, open_pr, update_status, create_task, read_memory, execute_connection_tool, …) is on the MCP server \`${CONTROL_SERVER_NAME}\`: `
       + `\`${command} mcp call ${CONTROL_SERVER_NAME} <tool> '<JSON arguments>'\` calls one (\`-\` instead of the JSON reads it from stdin, for long arguments), `
       + `\`${command} mcp tools ${CONTROL_SERVER_NAME} [<tool>]\` lists them or shows one's input schema.`
       + (others.length ? ` This task's other MCP servers, the same way: ${others.map((name) => `\`${name}\``).join(', ')}.` : ''),
@@ -272,7 +273,7 @@ export class FreehandAdapter implements AgentAdapter {
       for (const [name, value] of Object.entries(work)) env[name] ??= value;
       env.PATH = `${remoteTurn!.home.runtimeBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
       remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'freehand', agent, command: 'freehand', args, cwd, env,
-        home, relay: remoteTurn!.relay, ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(ctx.signal ? { signal: ctx.signal } : {}) });
+        home, relay: remoteTurn!.relay, ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}), ...(ctx.signal ? { signal: ctx.signal } : {}) });
       remoteProcess.on('error', () => {});
       const channel = multiplexAcpChannel(remoteProcess, (frame) => remoteBridge?.serve(frame, (reply) => channel.sendControl(reply)));
       child = remoteProcess;
@@ -389,14 +390,14 @@ export class FreehandAdapter implements AgentAdapter {
     });
     if (!remote && (child as ChildProcess).pid) unregisterAgent((child as ChildProcess).pid);
     // Wherever the turn ended, the host keeps the session as it now is.
-    let saveError: Error | undefined;
+    let saveError: SessionSaveFailure | undefined;
     if (sessionId) {
       saveError = remote
         ? await exportRemoteAcpSession(runtimeWorld, 'freehand', remoteTurn!.home, sessionId, { cwd, env: {} })
         : await saveLocalSession(home, sessionId);
     }
     await release();
-    if (saveError) void ctx.emitActivity({ id: 'freehand-session-save', kind: 'status', phase: 'failed', title: 'Could not keep the session', detail: saveError.message });
+    if (saveError) void ctx.emitActivity({ id: 'freehand-session-save', kind: 'status', ...sessionSaveNotice(saveError) });
     const usage = freehandTurnUsage(result?.usage, baseline, input.profile.model!);
     if (usage) ctx.reportUsage?.(usage);
     if (ctx.signal?.aborted) throw new Error('freehand turn cancelled');
@@ -428,28 +429,25 @@ export class FreehandAdapter implements AgentAdapter {
 /** This host's copy of a session into an agent's local home, when that home lacks it. */
 async function restoreLocalSession(home: string, session: string): Promise<void> {
   if (fs.existsSync(path.join(home, 'sessions', session))) return;
-  const stored = readHostAcpSession('freehand', session);
-  if (!stored || !validAcpExport(stored, session, 'freehand')) return;
+  const stored = storedSession('freehand', session);
+  if (!stored) return;
   const file = path.join(home, `karmax-import-${session}.json`);
-  fs.writeFileSync(file, stored, { mode: 0o600 });
   try {
+    await writeLocalFileStream(file, openStoredSession(stored), {}, { file: 0o600 });
     await promisify(execFile)(process.execPath, [fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)), 'import', home, session,
       JSON.stringify(sessionFiles('freehand', session)), file]);
   } finally { fs.rmSync(file, { force: true }); }
 }
 
 /** Keep a local session on the host as a cloud world's is kept. */
-async function saveLocalSession(home: string, session: string): Promise<Error | undefined> {
+async function saveLocalSession(home: string, session: string): Promise<SessionSaveFailure | undefined> {
+  const file = path.join(home, `karmax-export-${session}.json`);
   try {
-    const file = path.join(home, `karmax-export-${session}.json`);
     await promisify(execFile)(process.execPath, [fileURLToPath(new URL('./acp-session-files.mjs', import.meta.url)), 'export', home, session,
       JSON.stringify(sessionFiles('freehand', session)), file], { maxBuffer: 1024 * 1024 });
-    const content = fs.readFileSync(file);
-    fs.rmSync(file, { force: true });
-    if (!validAcpExport(content, session, 'freehand')) throw new Error(`the Freehand session export is not session ${session}`);
-    atomicPrivateWrite(hostAcpSessionFile('freehand', session), content);
+    await saveSession('freehand', session, fs.createReadStream(file), { compressed: false });
     return undefined;
   } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
+    return SessionSaveFailure.from(error, 'freehand', session);
+  } finally { fs.rmSync(file, { force: true }); }
 }

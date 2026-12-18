@@ -10,6 +10,7 @@ class TavyaBridgeViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(SpeechRecognitionPlugin())
         bridge?.registerPluginInstance(TavyaPhonePlugin())
         bridge?.registerPluginInstance(TavyaOfflineFilesPlugin())
+        bridge?.registerPluginInstance(TavyaCameraBackupPlugin())
         // Links an App Intent made while the app was starting.
         TavyaLinks.bridgeReady()
     }

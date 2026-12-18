@@ -231,9 +231,17 @@ it('dropping a save’s leftover snapshot never fails the save: upkeep forgets i
 
 it('gives a repository made before fast keys one, once, and restic opens it with that key alone', async () => {
   const f = await fixture();
-  const revision = await f.resources.importFiles(f.attachment.id, [{ path: 'a.txt', data: Buffer.from('fast') }]);
+  // Made natively (task #1579), a repository's only key is its fast one.
+  const native = await fixture();
+  await native.resources.importFiles(native.attachment.id, [{ path: 'a.txt', data: Buffer.from('native') }]);
+  const nativeKeys = (await native.store.listRepositoryFiles(repositoryName(native.attachment.id), 'keys')).map((file) => file.name);
+  expect(nativeKeys).toEqual([await native.store.kvGet(`restic-fast-key:${repositoryName(native.attachment.id)}`)]);
+  // Made by `restic init` (the escape hatch), it has one beside the key restic made.
+  const before = process.env.KARMAX_RESTIC_NATIVE;
+  process.env.KARMAX_RESTIC_NATIVE = '0';
+  const revision = await f.resources.importFiles(f.attachment.id, [{ path: 'a.txt', data: Buffer.from('fast') }])
+    .finally(() => { if (before === undefined) delete process.env.KARMAX_RESTIC_NATIVE; else process.env.KARMAX_RESTIC_NATIVE = before; });
   const repository = repositoryName(f.attachment.id);
-  // Made now, it has one beside the key `restic init` made.
   const made = (await f.store.listRepositoryFiles(repository, 'keys')).map((file) => file.name);
   const fast = await f.store.kvGet(`restic-fast-key:${repository}`);
   expect(made).toHaveLength(2);

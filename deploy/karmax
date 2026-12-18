@@ -30,7 +30,11 @@ note() { echo "• $*"; }
 # database for ~15 s (tavya-error d035db8d7325aeb6, 2026-11-17; wiki
 # incidents/lessons). Without attestations an unchanged image keeps its ID.
 # (Compose 5.3's per-service `provenance: false` does not reach the bake build.)
+# The deriver (thumbnails and previews, wiki ops/deriver) runs where
+# .turnkey.env says KARMAX_DERIVER=on: its Compose profile.
 dc() {
+  COMPOSE_PROFILES=${COMPOSE_PROFILES:-$([ "$(env_value KARMAX_DERIVER)" = on ] && echo deriver || true)} \
+  KARMAX_DERIVER_SOURCE=$(deriver_source) \
   BUILDX_NO_DEFAULT_ATTESTATIONS=1 \
   KARMAX_CADDYFILE_SHA256=$(sha256sum "$DEPLOY_DIR/Caddyfile" 2>/dev/null | cut -d' ' -f1) \
   KARMAX_REVISION=$(git -C "$ROOT_DIR" rev-parse --verify -q HEAD 2>/dev/null || true) \
@@ -128,6 +132,8 @@ prune_release_images() {
 # the previous revision from source, so neither is needed once the update is up.
 prune_build_cache() {
   docker image prune -f >/dev/null || true
+  # A deriver no longer run here (turned off, or rolled back to a commit without one): its image goes too.
+  has_service deriver || docker image rm "$(deriver_image)" >/dev/null 2>&1 || true
   docker builder prune -f --max-used-space 8gb >/dev/null 2>&1 \
     || docker builder prune -f --keep-storage 8gb >/dev/null 2>&1 \
     || docker builder prune -f --filter until=72h >/dev/null || true
@@ -211,9 +217,30 @@ ensure_secrets() (
 # are pinned and not re-pulled, and builds carry no attestations (dc), so an
 # unchanged image keeps its ID and its container is not recreated.
 build_images() {
-  if [ "${1:-}" = --pull ]; then dc build --pull app && dc build postgresql caddy
-  else dc build app postgresql caddy
+  if [ "${1:-}" = --pull ]; then dc build --pull app && dc build postgresql caddy || return
+  else dc build app postgresql caddy || return
   fi
+  build_deriver
+}
+
+# The deriver's image (deploy/Deriver.Dockerfile): built here, only when what it
+# is made of changed — its image is labelled with the hash of the Dockerfile and
+# the converter host, and a matching label builds nothing, so its container is
+# never recreated by an update that did not change it, whatever the build cache
+# kept. Nothing when the checkout has no deriver service or it is not turned on
+# (a rollback to an older commit, a self-host that did not opt in).
+deriver_image() { printf '%s-deriver\n' "${COMPOSE_PROJECT_NAME:-karmax}"; }
+deriver_source() {
+  cat "$DEPLOY_DIR/Deriver.Dockerfile" "$ROOT_DIR/src/world/derive/converter-host.mjs" 2>/dev/null | sha256sum | cut -c1-16
+}
+has_service() { dc config --services 2>/dev/null | grep -qx "$1"; }
+build_deriver() {
+  has_service deriver || return 0
+  want=$(deriver_source)
+  have=$(docker image inspect --format '{{ index .Config.Labels "karmax.deriver-source" }}' "$(deriver_image)" 2>/dev/null || true)
+  [ "$want" != "$have" ] || return 0
+  note 'Building the deriver image (converters for thumbnails and previews)…'
+  dc build deriver
 }
 
 # A release image is the app image CI built once for a commit, named by digest
@@ -237,7 +264,7 @@ check_release_image() {
   built_from=$(image_revision "$1")
   [ "$built_from" = "$2" ] || die "release image $1 was built from ${built_from:-an unknown commit}, not $2"
 }
-use_release_image() { docker tag "$1" "$(app_image)" && dc build postgresql caddy; }
+use_release_image() { docker tag "$1" "$(app_image)" && dc build postgresql caddy && build_deriver; }
 # The image `up` runs: the recorded release image while it is this checkout's
 # commit, so restarting an instance never swaps tested bytes for a local build.
 recorded_release_image() {
@@ -1268,7 +1295,10 @@ cmd_rotate_postgres_password() {
     rm -f "$staged"; die 'PostgreSQL refused the new password; nothing was changed'
   fi
   mv "$staged" "$ENV_FILE"
-  note 'Password changed. Restarting PostgreSQL and Temporal with it…'
+  # PostgreSQL keeps running: the password is not part of its container's
+  # configuration (compose.turnkey.yml, postgres_password), so Compose
+  # recreates only what signs in with it.
+  note 'Password changed. Restarting Temporal and the backups with it…'
   dc up -d --no-build --remove-orphans
   wait_ready || die 'Karmax failed its readiness check after the password change'
   report_app_role
@@ -1369,14 +1399,18 @@ require_sealed_secrets_open() {
 
 # seal_file NAME FILE KEY_ARN: replace FILE's secret by its sealed copy, once
 # the app's image has proven the copy opens to the same secret on this host.
+# The proof runs as the app's own user, which is not this script's (karmax,
+# uid 10001), so the sealed copy gets the secrets' mode before it is mounted:
+# a 0600 copy owned by the operator could not be read there (#1372).
 seal_file() (
   name=$1 file=$2 key=$3
   umask 077
   dc run --rm --no-deps -T app npm run --silent seal-secret -- seal --key "$key" "$name" < "$file" > "$file.sealed.tmp" \
     && [ -s "$file.sealed.tmp" ] \
+    && secret_mode "$file.sealed.tmp" \
     && dc run --rm --no-deps -T -v "$file.sealed.tmp:/run/seal/sealed:ro" -v "$file:/run/seal/plain:ro" app \
       npm run --silent seal-secret -- same "$name" /run/seal/sealed /run/seal/plain \
-    && secret_mode "$file.sealed.tmp" && mv "$file.sealed.tmp" "$file" \
+    && mv "$file.sealed.tmp" "$file" \
     || { rm -f "$file.sealed.tmp"; exit 1; }
 )
 
@@ -1397,7 +1431,13 @@ cmd_seal_secrets() {
     [ -s "$file" ] || continue
     if is_sealed "$file"; then note "${pair%%:*} is already sealed"; continue; fi
     ( umask 077 && cp -p "$file" "$file.unsealed" ) || die "could not keep a copy of ${pair%%:*} while sealing it"
-    seal_file "$name" "$file" "$key" || die "could not seal ${pair%%:*} with KMS (is kms:Encrypt and kms:Decrypt allowed for this host?); it is unchanged"
+    if ! seal_file "$name" "$file" "$key"; then
+      # All or nothing: the ones sealed before it get their plain files back
+      # (the app still runs on those), and no second plain copy is left behind.
+      rm -f "$file.unsealed"
+      for secret in $sealed; do mv "$SECRETS_DIR/$secret.unsealed" "$SECRETS_DIR/$secret"; done
+      die "could not seal ${pair%%:*} with KMS (is kms:Encrypt and kms:Decrypt allowed for this host?); nothing was changed"
+    fi
     sealed="$sealed ${pair%%:*}"
     note "Sealed ${pair%%:*}"
   done
@@ -1421,6 +1461,7 @@ Usage: ./deploy/karmax COMMAND
   doctor                       Validate configuration, containers, DNS, and HTTPS
   status                       Show service health
   logs [SERVICE]               Follow logs (app by default)
+  restart SERVICE              Restart one service in place (e.g. deriver)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
   prune-images                 Remove release images older than the running and rollback ones
@@ -1461,6 +1502,7 @@ case "$command" in
   doctor) cmd_doctor "$@" ;;
   status) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc ps ;;
   logs) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc logs -f --tail=200 "${1:-app}" ;;
+  restart) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; [ -n "${1:-}" ] || die 'usage: restart SERVICE'; dc restart "$1" ;;
   backup) cmd_backup "$@" ;;
   prune-backups) prune_backups ;;
   prune-images) need_docker; prune_release_images ;;

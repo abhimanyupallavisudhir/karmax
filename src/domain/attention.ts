@@ -43,10 +43,10 @@ export const CAUSES = {
   'ci-held': { label: 'CI failure held for a person', verdict: 'avoidable', tip: 'Landing stopped on a CI failure it could not settle' },
   'review-fell-through': { label: 'Agent reviewer didn’t decide', verdict: 'avoidable', tip: 'An agent was set to review, but the review reached a person' },
   'approved-before': { label: 'Approved before', verdict: 'avoidable', tip: 'The same request was approved earlier in this project: a policy could grant it' },
-  'avatar-could': { label: 'An authorized agent could have decided', verdict: 'avoidable', tip: 'The request also went to an authorized agent, but a person decided it' },
+  'avatar-could': { label: 'An Authorizer could have decided', verdict: 'avoidable', tip: 'The request also went to an Authorizer, but a person decided it' },
   'sign-in-again': { label: 'Signed in again', verdict: 'avoidable', tip: 'An app account that was connected before had to be signed in again' },
   'agent-wrong': { label: 'Agent got it wrong', verdict: 'avoidable', tip: 'The message corrects something the agent did' },
-  'could-find-out': { label: 'Agent could have found out', verdict: 'avoidable', tip: 'The answer was in the task, the project or the wiki' },
+  'could-find-out': { label: 'Agent could have found out', verdict: 'avoidable', tip: 'The answer was in the task, the project or Memory' },
   // ── necessary ───────────────────────────────────────────────────────────
   decision: { label: 'A decision only you can make', verdict: 'necessary', tip: 'A choice of direction, priority or risk' },
   taste: { label: 'Taste or judgment', verdict: 'necessary', tip: 'How something should look, read or feel' },

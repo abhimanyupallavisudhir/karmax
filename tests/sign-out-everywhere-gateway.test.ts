@@ -107,7 +107,7 @@ describe('signing out everywhere through the API', () => {
     // member. Every request is authorized against live membership.
     expect((await f.call('DELETE', `/api/organizations/${f.organization.id}/members/${bob.id}`, { cookie: carolCookie })).status).toBe(200);
     expect((await me({ cookie: bobCookie })).status).toBe(200);
-    expect((await projectRead(bobCookie)).status).toBe(403);
+    expect((await projectRead(bobCookie)).status).toBe(404);
   });
 
   it('lets an installation\'s administrator sign someone out everywhere', async () => {

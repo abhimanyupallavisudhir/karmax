@@ -18,7 +18,7 @@ it('discovers and saves install commands per repository in Project Settings → 
       if (pathname === '/api/projects/project/environment/proposal') return route.fulfill({ json: {
         spec: { install: { web: ['npm ci', 'npx playwright install --with-deps chromium'] } },
         evidence: ['web: "npm ci" (package-lock.json)'], composeFiles: [] } });
-      if (pathname === '/api/projects/project/environment' && request.method() === 'PUT') {
+      if (pathname === '/api/projects/project/environment' && request.method() === 'PATCH') {
         saved.push(request.postDataJSON());
         return route.fulfill({ json: { spec: {}, digest: 'd' } });
       }
@@ -31,6 +31,7 @@ it('discovers and saves install commands per repository in Project Settings → 
     await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     // The panel renders only for the project that is open, so a late answer
     // for another project cannot fill in this one's form.
@@ -39,6 +40,8 @@ it('discovers and saves install commands per repository in Project Settings → 
     const install = (name: string) => page.locator(`[data-environment-install="${name}"]`);
     await expect.poll(() => install('api').inputValue()).toBe('uv sync');
     expect(await install('web').inputValue()).toBe('');
+    // Each Install field says on its ⓘ that tavya does not run it: its agents do (wiki features/project-environment).
+    expect(await page.locator('#project-environment-box .info-dot[title^="Your agents run these before building or testing"]').count()).toBe(2);
     await page.click('#environment-propose');
     await expect.poll(() => install('web').inputValue()).toBe('npm ci\nnpx playwright install --with-deps chromium');
     expect(await install('api').inputValue()).toBe('uv sync');
@@ -46,10 +49,8 @@ it('discovers and saves install commands per repository in Project Settings → 
 
     await page.click('#environment-save');
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0]).toMatchObject({
-      setup: ['sudo apt-get install -y jq'], boot: [],
-      install: { web: ['npm ci', 'npx playwright install --with-deps chromium'], api: ['uv sync'] },
-    });
+    // Only what changed: the discovered install for web (api's and the setup are kept as they are).
+    expect(saved[0]).toEqual({ install: { web: ['npm ci', 'npx playwright install --with-deps chromium'] } });
     expect(errors).toEqual([]);
   } finally { await browser.close(); }
 });
@@ -87,6 +88,7 @@ it('shows each provider\'s ready image in one row, with Rebuild through its API 
     await page.addStyleTag({ content: fs.readFileSync('web/styles.css', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
     await evaluate(page, `toast = () => {}; S.projectId = 'project'; hydrateProjectEnvironment({ id: 'project', organizationId: 'org' })`);
 

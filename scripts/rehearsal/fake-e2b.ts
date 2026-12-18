@@ -24,6 +24,18 @@
  *  The load test (benchmarks/load) parks hundreds of worlds on one host and
  *  uses it; a stopped container is then a paused sandbox, and connecting
  *  starts it and hands envd its environment again.
+ *
+ *  --memory-mb N (default 512) sizes each sandbox's memory, as a computer's
+ *  size does on E2B, and --add-host name:address (repeatable) adds a line to
+ *  every sandbox's /etc/hosts, so worlds reach an instance whose name has no
+ *  DNS (scripts/files-roundtrip/run.sh: `--add-host <domain>:host-gateway`).
+ *
+ *  --auto-resume answers envd traffic for a paused sandbox by resuming it
+ *  first, as E2B does for sandboxes made with `autoResume` (karmax's are,
+ *  src/world/e2b.ts). Without it such a request gets 502 "is paused", which
+ *  a process whose cache still holds the sandbox as running (the gateway,
+ *  when the activity worker parked it) reports as "Sandbox is probably not
+ *  running anymore".
  */
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -45,6 +57,11 @@ const image = option('image');
 const network = option('network');
 const pauseMode = option('pause-mode', 'freeze');
 if (pauseMode !== 'freeze' && pauseMode !== 'stop') throw new Error('--pause-mode is freeze or stop');
+const autoResume = process.argv.includes('--auto-resume');
+const memoryMB = Number(option('memory-mb', '512'));
+if (!Number.isInteger(memoryMB) || memoryMB < 128) throw new Error('--memory-mb is a whole number of MiB, at least 128');
+const extraHosts = process.argv.flatMap((argument, index) => argument === '--add-host' ? [process.argv[index + 1] ?? ''] : []);
+if (extraHosts.some((entry) => !/^[^:\s]+:\S+$/.test(entry))) throw new Error('--add-host is name:address');
 
 function log(message: string) { console.log(`${new Date().toISOString()} ${message}`); }
 
@@ -112,7 +129,7 @@ function describe(sandbox: Sandbox) {
     sandboxID: sandbox.sandboxID, templateID: sandbox.templateID, clientID: 'rehearsal', alias: sandbox.templateID,
     metadata: sandbox.metadata, startedAt: sandbox.startedAt,
     endAt: endAt.get(sandbox.sandboxID) ?? new Date(Date.parse(sandbox.startedAt) + 3_600_000).toISOString(),
-    state: sandbox.state, cpuCount: 2, memoryMB: 512, diskSizeMB: 10_240, envdVersion: ENVD_VERSION, volumeMounts: [],
+    state: sandbox.state, cpuCount: 2, memoryMB, diskSizeMB: 10_240, envdVersion: ENVD_VERSION, volumeMounts: [],
   };
 }
 
@@ -145,7 +162,7 @@ async function create(body: Record<string, unknown>): Promise<Sandbox> {
       'karmax.rehearsal.started': new Date().toISOString(),
       'karmax.rehearsal.env': JSON.stringify(record(body.envVars)),
     },
-    HostConfig: { NetworkMode: network, Memory: 512 * 1024 * 1024 },
+    HostConfig: { NetworkMode: network, Memory: memoryMB * 1024 * 1024, ...(extraHosts.length ? { ExtraHosts: extraHosts } : {}) },
   });
   if (created.status !== 201) throw new Error(`docker create: ${created.status} ${JSON.stringify(created.body)}`);
   const started = await docker('POST', `/containers/rehearsal-sandbox-${id}/start`);
@@ -220,11 +237,7 @@ async function api(request: http.IncomingMessage, response: http.ServerResponse)
     return send(response, 204);
   }
   if (method === 'POST' && action === 'connect') {
-    if (sandbox.state === 'paused' && pauseMode === 'stop') {
-      await docker('POST', `${container}/start`);
-      await initialize(id);
-      log(`resumed ${id}`);
-    } else if (sandbox.state === 'paused') { await docker('POST', `${container}/unpause`); log(`resumed ${id}`); }
+    if (sandbox.state === 'paused') await resume(id);
     endAt.set(id, new Date(Date.now() + Number(body.timeout ?? 300) * 1000).toISOString());
     return send(response, sandbox.state === 'paused' ? 201 : 200, connection(sandbox));
   }
@@ -242,13 +255,30 @@ async function api(request: http.IncomingMessage, response: http.ServerResponse)
   return send(response, 404, { code: 404, message: `no route ${method} ${url.pathname}` });
 }
 
+/** Resumes a paused sandbox: its frozen container thawed, or a stopped one started and handed its environment again. */
+const resuming = new Map<string, Promise<void>>();
+function resume(id: string): Promise<void> {
+  const container = `/containers/rehearsal-sandbox-${id}`;
+  let pending = resuming.get(id);
+  if (!pending) {
+    pending = (async () => {
+      if (pauseMode === 'stop') { await docker('POST', `${container}/start`); await initialize(id); }
+      else await docker('POST', `${container}/unpause`);
+      log(`resumed ${id}`);
+    })().finally(() => resuming.delete(id));
+    resuming.set(id, pending);
+  }
+  return pending;
+}
+
 /** envd traffic: the SDK sends every sandbox's to one E2B_SANDBOX_URL and
  *  names the sandbox in a header, as it does through E2B's own proxy. */
 async function forward(request: http.IncomingMessage, response: http.ServerResponse) {
   const id = String(request.headers['e2b-sandbox-id'] ?? '');
   const sandbox = await inspect(id);
   if (!sandbox) return send(response, 502, { code: 502, message: `sandbox ${id} not found` });
-  if (sandbox.state === 'paused') return send(response, 502, { code: 502, message: `sandbox ${id} is paused` });
+  if (sandbox.state === 'paused' && !autoResume) return send(response, 502, { code: 502, message: `sandbox ${id} is paused` });
+  if (sandbox.state === 'paused') await resume(id);
   const upstream = http.request({ host: sandbox.address, port: ENVD_PORT, path: request.url, method: request.method,
     headers: request.headers }, (reply) => {
     response.writeHead(reply.statusCode ?? 502, reply.headers);

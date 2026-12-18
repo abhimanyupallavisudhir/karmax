@@ -1,7 +1,7 @@
 /**
  * Who answers an app's questions (MCP elicitation) for an app account — its
  * answer policy (wiki features/mcp-elicitation § Answer policy): Ask me (the
- * person), Let the authorized agent decide (the project's authorized agent, through the same
+ * person), Let the Authorizer decide (the project's Authorizer, through the same
  * decide path as other requests), or Approve automatically (the server's
  * defaults, a required choice's narrowest approval). A page to visit, a secret
  * or personal details always go to the person; a task's own agent never
@@ -157,7 +157,7 @@ describe('an app account\'s answer policy', () => {
     await call;
   });
 
-  it('Let the authorized agent decide: routed to it, people not alerted; it answers as the authorized agent, or leaves it to them', async () => {
+  it('Let the Authorizer decide: routed to it, people not alerted; it answers as the Authorizer, or leaves it to them', async () => {
     await setPolicy('avatar');
     const called: McpElicitation[] = [];
     const avatar = () => ({ judge: async () => 'task_judge', call: async (record: McpElicitation) => { called.push(record); return true; } });
@@ -166,7 +166,7 @@ describe('an app account\'s answer policy', () => {
     expect(routed.route).toEqual({ avatar: 'task_judge' });
     expect(called.map((r) => r.id)).toEqual([routed.id]);
     expect(asked().at(-1)!.payload).toMatchObject({ recipients: [], avatar: 'task_judge' });
-    // Another authorized agent, or this one for a card not routed to it, may not.
+    // Another Authorizer, or this one for a card not routed to it, may not.
     await expect(elicitations.answer(task, routed.id, { avatarId: 'task_other' }, 'accept', { confirm: true })).rejects.toThrow(/Only/);
     expect(await elicitations.answer(task, routed.id, { avatarId: 'task_judge' }, 'accept', { confirm: true, note: 'routine' }))
       .toMatchObject({ status: 'accepted', decidedAs: 'avatar', decidedBy: 'avatar:task_judge' });
@@ -182,16 +182,16 @@ describe('an app account\'s answer policy', () => {
     await elicitations.answer(task, second.id, 'alice', 'decline');
     expect(result(await call2)).toEqual({ action: 'decline' });
 
-    // The owner takes it back: the authorized agent loses the card at once.
+    // The owner takes it back: the Authorizer loses the card at once.
     const call3 = execute('archive_thread', { thread: 't3' }, { elicitationAvatar: avatar });
     const third = await card();
     await setPolicy('ask');
-    await expect(elicitations.answer(task, third.id, { avatarId: 'task_judge' }, 'accept', { confirm: true })).rejects.toThrow(/no longer lets the authorized agent decide/);
+    await expect(elicitations.answer(task, third.id, { avatarId: 'task_judge' }, 'accept', { confirm: true })).rejects.toThrow(/no longer lets the Authorizer decide/);
     await elicitations.answer(task, third.id, 'alice', 'cancel');
     await call3;
   });
 
-  it('Let the authorized agent decide, with no authorized agent that approves requests: the person is asked', async () => {
+  it('Let the Authorizer decide, with no Authorizer that approves requests: the person is asked', async () => {
     await setPolicy('avatar');
     const call = execute('archive_thread', { thread: 't1' }, { elicitationAvatar: () => ({ judge: async () => undefined, call: async () => true }) });
     const open = await card();
@@ -243,7 +243,7 @@ describe('Approve automatically, against Google\'s Gmail (2026-07-28)', () => {
 });
 
 /**
- * Agents through the API: an agent answers a card only as the authorized agent it was
+ * Agents through the API: an agent answers a card only as the Authorizer it was
  * routed to, or for an approval the account's policy makes automatic; never
  * the task's own agent. People choose the policy; an agent only tightens it.
  */
@@ -287,7 +287,7 @@ describe('agents and the policy through the gateway', () => {
     const client = { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => ({ status: 'waiting', stage: 'do' }) }) } } as any;
     const worlds = new WorldRegistry();
     api = new KarmaxApi({ store, tokens, client, worlds, taskQueue: 'test', contentDir: home });
-    // The project's authorized agent, as KarmaxApi.elicitationAvatar finds it (tests/judge.test.ts covers finding and calling it).
+    // The project's Authorizer, as KarmaxApi.elicitationAvatar finds it (tests/judge.test.ts covers finding and calling it).
     (api as any).elicitationAvatar = () => ({ judge: async () => 'task_judge', call: async () => true });
     const gateway = await Gateway.create({ store, tokens, api, client, worlds, broker, serviceConnections: new ServiceConnections(store, broker, () => { throw new Error('Composio used'); }),
       bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
@@ -329,7 +329,7 @@ describe('agents and the policy through the gateway', () => {
     expect((await byAgent.json() as any).error).toMatch(/Only the account’s owner can choose who answers Gmail's requests/);
     expect((await putPolicy('auto', { user: 'bob' })).status).toBe(403);
     expect((await putPolicy('sometimes')).status).toBe(400);
-    expect(await (await putPolicy('avatar')).json()).toMatchObject({ policy: 'avatar', set: true, by: 'user:alice', label: 'Let the authorized agent decide' });
+    expect(await (await putPolicy('avatar')).json()).toMatchObject({ policy: 'avatar', set: true, by: 'user:alice', label: 'Let the Authorizer decide' });
     const listed = await (await request(`/api/connections?organizationId=${org}`)).json() as any[];
     expect(listed.find((c) => c.id === 'conn_gmail')).toMatchObject({ elicitationPolicy: 'avatar' });
     expect((await store.auditRecent(20)).find((row: any) => row.action === 'mcp.elicitation.policy')).toMatchObject({ principalId: 'user:alice' });
@@ -350,16 +350,16 @@ describe('agents and the policy through the gateway', () => {
     expect((await looser.json() as any).error).toMatch(/Only a person can make Shop mail ask less .* an agent may only make it ask more/);
   });
 
-  it('the authorized agent answers a card routed to it, as the authorized agent; not once the owner takes it back', async () => {
+  it('the Authorizer answers a card routed to it, as the Authorizer; not once the owner takes it back', async () => {
     await putPolicy('avatar');
     const call = archive('t2');
     const card = await openCard();
     expect(card).toMatchObject({ policy: 'avatar', avatar: 'task_judge' });
-    const fork = await store.createTask({ projectId: project, title: 'Authorized agent: decide Gmail\'s question', workflow: 'just-do', workflowVersion: '1.0.0',
+    const fork = await store.createTask({ projectId: project, title: 'Authorizer: decide Gmail\'s question', workflow: 'just-do', workflowVersion: '1.0.0',
       params: { prompt: 'decide', _avatarRole: 'decide' }, createdBy: { kind: 'user', userId: 'alice' } });
     const avatarToken = await agentFor(fork.id, 'avatar:task_judge');
-    // A fork of the authorized agent tavya did not start to decide (anyone who may call it can start one) is not the authorized agent deciding.
-    const stray = await store.createTask({ projectId: project, title: 'Authorized agent at work', workflow: 'just-do', workflowVersion: '1.0.0',
+    // A fork of the Authorizer tavya did not start to decide (anyone who may call it can start one) is not the Authorizer deciding.
+    const stray = await store.createTask({ projectId: project, title: 'Authorizer at work', workflow: 'just-do', workflowVersion: '1.0.0',
       params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'alice' } });
     expect((await request(`/api/tasks/${taskId}/elicitations/${card.id}`, { token: await agentFor(stray.id, 'avatar:task_judge'), method: 'POST',
       body: { action: 'accept', content: { confirm: true } } })).status).toBe(403);
@@ -376,7 +376,7 @@ describe('agents and the policy through the gateway', () => {
     await putPolicy('ask');
     const refused = await request(`/api/tasks/${taskId}/elicitations/${second.id}`, { token: avatarToken, method: 'POST', body: { action: 'accept', content: { confirm: true } } });
     expect(refused.status).toBe(403);
-    expect((await refused.json() as any).error).toMatch(/no longer lets the authorized agent decide/);
+    expect((await refused.json() as any).error).toMatch(/no longer lets the Authorizer decide/);
     await request(`/api/tasks/${taskId}/elicitations/${second.id}`, { method: 'POST', body: { action: 'decline' } });
     await call2;
   }, 30_000);
@@ -398,8 +398,8 @@ describe('agents and the policy through the gateway', () => {
   }, 30_000);
 });
 
-describe('an autonomous project’s own app accounts: its authorized agent answers their questions by default', () => {
-  it('reads unset as authorized agent decides for a project account where the project or its organization runs itself; a person’s stays Ask me', async () => {
+describe('an autonomous project’s own app accounts: its Authorizer answers their questions by default', () => {
+  it('reads unset as Authorizer decides for a project account where the project or its organization runs itself; a person’s stays Ask me', async () => {
     const store = await Store.create(':memory:');
     await store.claimPersonalOrganization('owner');
     const shop = await store.createProject('Shop');

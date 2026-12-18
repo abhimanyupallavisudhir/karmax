@@ -28,7 +28,7 @@ export const CREATE_TASK_GRANTS = 'Grant it what it needs: `authorization` {leve
   + 'A `draft` is only held: ask with request_permission and its task id when it should run.';
 
 /** Whom request_permission asks (KarmaxApi.permissionGrantors), shared by both tool surfaces. */
-export const PERMISSION_ROUTING = 'Audience selectors: task:<id>, authorized-agent:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. '
+export const PERMISSION_ROUTING = 'Audience selectors: task:<id>, authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. '
   + 'Omit audience to ask the nearest who can grant it: a task you act for that holds it (your parent, or the task whose agent created yours; its agent decides), '
   + 'else the lowest of @maintainers, @admins and @superadmins that can. platform_request(GET, "/api/agent/escalation-targets?capabilities=<a,b>") lists '
   + 'everyone who can, nearest first; the result names them too (canGrant). A sub-task already holds everything its parent does. ';
@@ -182,6 +182,11 @@ export const PLATFORM_REQUEST_EXCLUDED_PATHS = [
  * that was checked is always the string that is sent.
  */
 export function normalizePlatformPath(path: string): string {
+  // An API path has no fragment: a `#` is part of what it names (a task as
+  // `site#12`, src/platform/task-ref.ts), never the place a URL parser would
+  // cut it off and drop the rest (`/api/tasks/site#12/params` reached
+  // `/api/tasks/site`).
+  path = path.replace(/#/g, '%23');
   let url: URL;
   try {
     // Mirror the dispatchers exactly: concatenation onto an origin, not

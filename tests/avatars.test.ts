@@ -77,7 +77,7 @@ describe('Avatars are tasks', () => {
     const f = await fixture();
     expect(await f.store.avatarAvailability(f.project.id)).toEqual({ organization: true, project: 'inherit', effective: true });
     await f.store.kvSet(`avatars:project:${f.project.id}`, 'disabled');
-    await expect(f.saveAvatar()).rejects.toThrow('Authorized agents are disabled for this project');
+    await expect(f.saveAvatar()).rejects.toThrow('Authorizers are disabled for this project');
   });
 
   it('gives a fork by someone who may call it the Avatar’s authorization without a grant', async () => {
@@ -110,18 +110,18 @@ describe('Avatars are tasks', () => {
     const dev = await f.tokenFor('dev');
     const forked = await f.fork(dev, avatar.id);
     // The form re-sends its Authorization on every save: still granted by the
-    // authorized agent, whether it keeps all of it or takes less.
+    // Authorizer, whether it keeps all of it or takes less.
     await f.api.setTaskAuthorization(dev, forked.id, f.maintainer);
     expect(stored((await f.store.getTask(forked.id))!)).toMatchObject({ principal: `avatar:${avatar.id}`, level: 'maintainer' });
     await f.api.setTaskAuthorization(dev, forked.id, { level: 'developer', scope: 'projects', projectIds: [f.project.id] });
     expect(stored((await f.store.getTask(forked.id))!)).toMatchObject({ principal: `avatar:${avatar.id}`, level: 'developer' });
     // Editing the draft keeps the rule: it cannot become an Avatar itself.
-    await expect(f.api.updateArmedParams(dev, forked.id, { avatar: {} })).rejects.toThrow('can\'t be authorized agents themselves');
+    await expect(f.api.updateArmedParams(dev, forked.id, { avatar: {} })).rejects.toThrow('can\'t be Authorizers themselves');
     // And the developer may start it.
     await expect(f.api.queueTask(dev, forked.id)).resolves.toMatchObject({ id: forked.id });
   });
 
-  it('lets a fork take less than the authorized agent’s authorization, but not more', async () => {
+  it('lets a fork take less than the Authorizer’s authorization, but not more', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar();
     const dev = await f.tokenFor('dev');
@@ -130,7 +130,7 @@ describe('Avatars are tasks', () => {
       params: { 'agent:do': { provider: 'mock', resumeFrom: { taskId: avatar.id, role: 'do' } } } });
     expect(stored(less)).toMatchObject({ principal: `avatar:${avatar.id}`, level: 'developer' });
     expect((await taskAuthorityNow(f.store, f.authorization, less)).capabilities).not.toContain('review:approve');
-    // A narrower authorized agent cannot be forked into a wider authorization.
+    // A narrower Authorizer cannot be forked into a wider authorization.
     const narrow = await f.api.createTask(f.owner, { projectId: f.project.id, draft: true, prompt: 'Narrow',
       authorization: developer, params: { avatar: {} } });
     await expect(f.api.createTask(dev, { projectId: f.project.id, draft: true, prompt: 'More', authorization: f.maintainer,
@@ -216,7 +216,7 @@ describe('Avatars are tasks', () => {
     const f = await fixture();
     const closed = await f.saveAvatar();
     const dev = await f.tokenFor('dev');
-    await expect(f.fork(dev, closed.id, { avatar: {} })).rejects.toThrow('can\'t be authorized agents themselves');
+    await expect(f.fork(dev, closed.id, { avatar: {} })).rejects.toThrow('can\'t be Authorizers themselves');
     const open = await f.saveAvatar({ forksMayBeAvatars: true });
     const child = await f.fork(dev, open.id, { avatar: { callableBy: ['user:dev'] } });
     // The child Avatar is backed by its parent, so its own forks still reach the owner's grant.
@@ -228,7 +228,7 @@ describe('Avatars are tasks', () => {
     expect((await taskAuthorityNow(f.store, f.authorization, grandchild)).capabilities).toEqual([]);
   });
 
-  it('gives a Responder that forks it the Avatar’s authority, granted by the authorized agent', async () => {
+  it('gives a Responder that forks it the Avatar’s authority, granted by the Authorizer', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar();
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, draft: true, prompt: 'x',

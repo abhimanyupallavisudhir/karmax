@@ -8,7 +8,7 @@ tavya clone acme/site                                # repositories, data and se
 tavya clone acme/site#123                            # a task, as its cloud world has it
 ```
 
-A workspace is a task's world on your laptop: the same folders, the project wiki,
+A workspace is a task's world on your laptop: the same folders, the project's Memory,
 data versions at their paths, secret files, and the project's install commands.
 
 | | |

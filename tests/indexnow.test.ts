@@ -3,6 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { announceChangedPages, indexNowKey, indexNowKeyFile } from '../src/gateway/indexnow.js';
+import { contentDays } from '../src/gateway/page-dates.js';
 import { Gateway } from '../src/gateway/server.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
@@ -96,5 +97,37 @@ describe('announcing changed public pages to search engines (IndexNow)', () => {
     } finally {
       await close();
     }
+  });
+});
+
+/**
+ * The landing and Pricing are composed from site.js, the plans and the launch settings, so no file
+ * dates them. Before this they had no <lastmod>, and IndexNow announced them once, ever: a new
+ * landing never reached Bing until it happened to crawl. Each is now dated by the day its words changed.
+ */
+describe('dating the composed pages by their words', () => {
+  let store: Store;
+  beforeAll(async () => { store = await Store.create(':memory:'); });
+  afterAll(async () => store.close());
+
+  it('keeps a page\'s day while its words stay the same, and moves it the day they change', async () => {
+    const pages = [{ path: '/', content: '# tavya\n\nThe best agent workspace.' }, { path: '/pricing', content: '# Pricing\n\n- Team: $19' }];
+    expect(await contentDays(store, pages, '2026-12-16')).toEqual({ '/': '2026-12-16', '/pricing': '2026-12-16' });
+    // A restart days later with nothing changed: same days, so IndexNow announces nothing.
+    expect(await contentDays(store, pages, '2026-12-20')).toEqual({ '/': '2026-12-16', '/pricing': '2026-12-16' });
+    const repriced = [pages[0]!, { path: '/pricing', content: '# Pricing\n\n- Team: $21' }];
+    expect(await contentDays(store, repriced, '2026-12-22')).toEqual({ '/': '2026-12-16', '/pricing': '2026-12-22' });
+    // Announced by day, so the changed page is the one sent.
+    const { calls, send } = (() => {
+      const calls: string[][] = [];
+      return { calls, send: (async (_url: string, init?: RequestInit) => { calls.push(JSON.parse(String(init?.body)).urlList); return new Response(null, { status: 200 }); }) as unknown as typeof fetch };
+    })();
+    const origin = 'https://tavya.example';
+    const dated = async (content: typeof pages, today: string) => Object.entries(await contentDays(store, content, today)).map(([path, lastmod]) => ({ path, lastmod }));
+    await announceChangedPages({ store, origin, entries: await dated(repriced, '2026-12-22'), fetch: send });
+    expect(await announceChangedPages({ store, origin, entries: await dated(repriced, '2026-12-23'), fetch: send })).toEqual([]);
+    const relaunched = [{ path: '/', content: '# tavya\n\nA new landing.' }, repriced[1]!];
+    expect(await announceChangedPages({ store, origin, entries: await dated(relaunched, '2026-12-24'), fetch: send })).toEqual(['/']);
+    expect(calls.at(-1)).toEqual([`${origin}/`]);
   });
 });

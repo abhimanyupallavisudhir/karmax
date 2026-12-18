@@ -12,8 +12,9 @@ import type { TaskRecord, TaskView } from '../src/domain/types.js';
 /**
  * A permanent co-ordinator never finishes (wiki features/coordinator §
  * Retiring): it shows no Cancel and no Done; its stage menu's Retire stops it,
- * as Cancel would, and only a person may. A project's CEO retired is replaced
- * by a new CEO draft at once; Restore undoes it. Ordinary tasks are unchanged.
+ * as Cancel would, and only a person may. A project's CEO retired leaves the
+ * project without one (the Task store installs another); the organization's is
+ * replaced by a new CEO draft at once. Restore undoes it. Ordinary tasks are unchanged.
  */
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closers.splice(0)) await close(); });
@@ -74,7 +75,7 @@ async function fixture() {
   /** A task's agent holding everything (Super-administrator), as a CEO of the organization would. */
   const agent = async (taskId: string) => (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: 'user:ana',
     projectId: site.id, organizationId: organization.id, ceiling: ['*'], grantorCaps: ['*'] })).token;
-  return { store, api, deps, site, organization, call, people, signals, ceo, ordinary, coordinator, agent };
+  return { store, api, deps, site, organization, call, people, signals, ceo, ordinary, coordinator, agent, running };
 }
 
 const targets = (view: { stageTransitions?: Array<{ target: string }> }) => view.stageTransitions?.map((move) => move.target);
@@ -157,18 +158,18 @@ describe('retiring a permanent co-ordinator', () => {
     expect(f.signals).toEqual([{ taskId: f.ordinary.id, name: 'cancel' }]);
   });
 
-  it('a retired CEO leaves its project a new CEO draft to start; Restore makes it the CEO again while that draft is untouched', async () => {
+  it('a retired project CEO leaves its project without one, to install again; Restore makes it the CEO again (#1520)', async () => {
     const f = await fixture();
     const retired = await f.call('ana', 'POST', `/api/tasks/${f.ceo.id}/stage`, { target: 'cancelled' });
     expect(retired.status, JSON.stringify(retired.json)).toBe(200);
     expect(f.signals).toEqual([{ taskId: f.ceo.id, name: 'cancel' }]);
-    // At once, before its run publishes the cancellation: the draft boot would make.
-    const next = (await projectCeo(f.store, f.site.id))!;
-    expect(next.id).not.toBe(f.ceo.id);
-    expect(next).toMatchObject({ title: 'CEO (Project Co-ordinator)', params: { draft: true, coordinator: { wakeHours: 24 } },
-      createdBy: { kind: 'user', userId: 'ana' } });
+    // At once, before its run publishes the cancellation: no CEO, and no draft in its place.
+    expect(await projectCeo(f.store, f.site.id)).toBeUndefined();
+    expect((await f.store.listTasks(f.site.id)).filter((task) => task.params?.coordinator && task.params?.draft)).toEqual([]);
+    const store = await f.call('ana', 'GET', `/api/projects/${f.site.id}/task-store`);
+    expect(store.json.tasks.find((item: any) => item.id === 'ceo').installed).toEqual([]);
 
-    // Its run settles cancelled; Restore brings it back as the CEO, and the draft goes.
+    // Its run settles cancelled; Restore brings it back as the CEO.
     await f.store.saveView(f.ceo.id, { ...(f.ceo.lastView as TaskView), stage: 'cancelled', status: 'cancelled',
       waitingFor: undefined, actions: [], state: { cancelled: true, cancelledFrom: 'do' } });
     const view = await f.call('ana', 'GET', `/api/tasks/${f.ceo.id}`);
@@ -176,18 +177,57 @@ describe('retiring a permanent co-ordinator', () => {
     const restored = await f.call('ana', 'POST', `/api/tasks/${f.ceo.id}/stage`, { target: 'do' });
     expect(restored.status, JSON.stringify(restored.json)).toBe(200);
     expect((await projectCeo(f.store, f.site.id))!.id).toBe(f.ceo.id);
-    expect(await f.store.getTask(next.id)).toBeUndefined();
+    // Nothing made a draft on the way.
+    expect((await f.store.listTasks(f.site.id)).filter((task) => task.params?.coordinator).map((task) => task.id).sort())
+      .toEqual([f.ceo.id, f.coordinator.id].sort());
   });
 
-  it('Restore keeps a replacement CEO someone already started', async () => {
+  it('Restore keeps a CEO someone installed after the retirement', async () => {
     const f = await fixture();
     expect((await f.call('ana', 'POST', `/api/tasks/${f.ceo.id}/stage`, { target: 'cancelled' })).status).toBe(200);
-    const next = (await projectCeo(f.store, f.site.id))!;
-    expect(next.id).not.toBe(f.ceo.id);
-    await f.store.updateTaskParams(next.id, { ...next.params, draft: false });
+    const installed = await f.call('ana', 'POST', `/api/projects/${f.site.id}/task-store/ceo`, {});
+    expect(installed.status, JSON.stringify(installed.json)).toBe(201);
+    expect(installed.json.id).not.toBe(f.ceo.id);
+    expect(installed.json.params.draft).toBe(false);
     await f.store.saveView(f.ceo.id, { ...(f.ceo.lastView as TaskView), stage: 'cancelled', status: 'cancelled',
       waitingFor: undefined, actions: [], state: { cancelled: true, cancelledFrom: 'do' } });
     expect((await f.call('ana', 'POST', `/api/tasks/${f.ceo.id}/stage`, { target: 'do' })).status).toBe(200);
-    expect((await projectCeo(f.store, f.site.id))!.id).toBe(next.id);
+    expect((await projectCeo(f.store, f.site.id))!.id).toBe(installed.json.id);
+  });
+
+  it('the organization\'s CEO retired is replaced by a new CEO draft at once; Restore makes it the CEO again while that draft is untouched', async () => {
+    const f = await fixture();
+    const { project } = await f.store.ensureOrganizationCoordinatorProject(f.organization.id);
+    const ceo = await f.running(await ensureCeo(f.deps, project.id));
+    expect((await f.call('ana', 'POST', `/api/tasks/${ceo.id}/stage`, { target: 'cancelled' })).status).toBe(200);
+    const next = (await projectCeo(f.store, project.id))!;
+    expect(next.id).not.toBe(ceo.id);
+    expect(next).toMatchObject({ title: 'CEO', params: { draft: true, coordinator: { wakeHours: 24 } },
+      createdBy: { kind: 'user', userId: 'ana' } });
+    await f.store.saveView(ceo.id, { ...(ceo.lastView as TaskView), stage: 'cancelled', status: 'cancelled',
+      waitingFor: undefined, actions: [], state: { cancelled: true, cancelledFrom: 'do' } });
+    expect((await f.call('ana', 'POST', `/api/tasks/${ceo.id}/stage`, { target: 'do' })).status).toBe(200);
+    expect((await projectCeo(f.store, project.id))!.id).toBe(ceo.id);
+    expect(await f.store.getTask(next.id)).toBeUndefined();
   });
 });
+
+// pramana#276 (2026-12-16): a Cancel while the task published its data
+// answered ok, and the workflow dropped it. It now waits for the step to end,
+// and the answer says so.
+describe('a Cancel while a landing step runs', () => {
+  it('is accepted as pending (202), and says when it takes effect; otherwise as before', async () => {
+    const f = await fixture();
+    const landing = await f.running(f.ordinary, { stage: 'review', status: 'active', waitingFor: undefined,
+      state: { lifecycleTransitionBlocked: true } });
+    const pending = await f.call('ana', 'POST', `/api/tasks/${landing.id}/signal`, { signal: 'cancel' });
+    expect(pending.status, JSON.stringify(pending.json)).toBe(202);
+    expect(pending.json).toEqual({ ok: true, cancelPending: true,
+      note: 'Cancels when the step it is running (publishing its data or merging) ends, unless that step lands it.' });
+    expect(f.signals).toEqual([{ taskId: landing.id, name: 'cancel' }]);
+    await f.running(f.ordinary);
+    const now = await f.call('ana', 'POST', `/api/tasks/${landing.id}/signal`, { signal: 'cancel' });
+    expect(now).toEqual({ status: 200, json: { ok: true } });
+  });
+});
+

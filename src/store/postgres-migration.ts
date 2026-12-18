@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { openSqlDatabase, type SqlDatabase } from './sql.js';
+import { CHECKED_JSON_COLUMNS, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 
 const MIGRATION_TABLE = 'karmax_migrations';
 
@@ -113,7 +113,12 @@ export async function importSqliteDatabase(sourceFile: string, target: SqlDataba
             const placeholders = columns.map(() => '?').join(',');
             const insert = target.prepare(`INSERT INTO ${quote(table)} (${columns.map(quote).join(',')})
               VALUES (${placeholders}) ON CONFLICT DO NOTHING`);
-            for (const row of rows) (await insert.run(...columns.map((column) => convert(row[column], targetColumns.get(column)))));
+            // Columns PostgreSQL checks as jsonb when written (Store.migrateJsonChecks):
+            // an old row holding a NUL or lone surrogate escape is written as jsonText would.
+            const checked = new Set<string>(CHECKED_JSON_COLUMNS[table] ?? []);
+            const value = (row: Record<string, unknown>, column: string) =>
+              checked.has(column) && typeof row[column] === 'string' ? storableJsonText(row[column] as string) : row[column];
+            for (const row of rows) (await insert.run(...columns.map((column) => convert(value(row, column), targetColumns.get(column)))));
             const after = (await count(target, table));
             if (after !== rows.length)
               throw new Error(`expected ${rows.length} rows, found ${after}`);

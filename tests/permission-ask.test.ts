@@ -90,18 +90,18 @@ describe('authorizationAsk', () => {
 
   it('counts vault credentials without naming them, and says when access is wider than projects', () => {
     expect(authorizationAsk({ ...held, level: { id: 'developer', name: 'Developer' }, scope: 'projects', projects: ['Site'], credentials: ['use-credential:item:a', 'use-credential:item:a'] }).question)
-      .toBe('Let #1060\'s agent start #1089 as Developer in Site with a vault credential?');
+      .toBe('Let #1060\'s agent start #1089 as Developer in Site with a vault item?');
     expect(authorizationAsk({ ...held, level: { id: 'administrator', name: 'Administrator' }, scope: 'organization', organization: 'Acme', credentials: ['use-credential:item:a', 'use-credential:item:b'] }).question)
-      .toBe('Let #1060\'s agent start #1089 as Administrator across Acme with 2 vault credentials?');
+      .toBe('Let #1060\'s agent start #1089 as Administrator across Acme with 2 vault items?');
     expect(authorizationAsk({ ...held, level: { id: 'god', name: 'God' }, scope: 'global' }).question)
       .toBe('Let #1060\'s agent start #1089 as God?');
   });
 
   it('never understates credentials: all of them, or a tag or domain that may cover several', () => {
     const ask = (...credentials: string[]) => authorizationAsk({ ...held, level: maintainer, scope: 'projects', projects: ['Site'], credentials });
-    expect(ask('use-credential:item:a', 'use-credential:*').question).toContain('in Site with every vault credential?');
+    expect(ask('use-credential:item:a', 'use-credential:*').question).toContain('in Site with every vault item?');
     for (const some of ['use-credential:tag:prod', 'use-credential:domain:stripe.com']) {
-      expect(ask(some).question).toContain('in Site with vault credentials?');
+      expect(ask(some).question).toContain('in Site with vault items?');
       expect(ask(some).detail).toContain(`Vault credentials: ${some}`);
     }
     expect(ask('use-credential:item:a').detail).not.toContain('item:a');

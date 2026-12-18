@@ -75,10 +75,10 @@ describe.skipIf(!sshdAvailable)('Hetzner worlds (fake Cloud API, real sshd)', ()
     ledger = new Map();
     provider = vmProvider(driver);
   });
-  const vmProvider = (driver: HetznerDriver) =>
-    new VmWorldProvider(driver, async () => connection(hetzner.token), undefined, {
+  const vmProvider = (driver: HetznerDriver, managed = false) =>
+    new VmWorldProvider(driver, async () => ({ ...connection(hetzner.token), ...(managed ? { managed: true } : {}) }), undefined, {
       socket: hetzner.socket, user: os.userInfo().username, home: hetzner.home,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
       ledger: {
         kvEntries: async (prefix) => [...ledger].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
         kvSet: (key, value) => { ledger.set(key, value); },
@@ -96,7 +96,7 @@ describe.skipIf(!sshdAvailable)('Hetzner worlds (fake Cloud API, real sshd)', ()
     const asked: Array<{ new?: boolean } | undefined> = [];
     const recording = new VmWorldProvider(driver, async (_organizationId, _provider, options) => { asked.push(options); return connection(hetzner.token); },
       undefined, { socket: hetzner.socket, user: os.userInfo().username, home: hetzner.home,
-        provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false } });
+        provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null });
     const world = await recording.create({ taskId: 'task_new', base: 'main', generation: 1, organizationId: 'org_h' });
     expect(asked[0]).toEqual({ new: true });
     const made = asked.length;
@@ -183,7 +183,7 @@ describe.skipIf(!sshdAvailable)('Hetzner worlds (fake Cloud API, real sshd)', ()
     expect(await (await provider.open(handle)).readFile('hooks.log')).toBe('setup\nboot\nboot\nsetup\nboot\n');
     // Another process opening the running world (a worker restart) replays nothing.
     const other = new VmWorldProvider(driver, async () => connection(hetzner.token), undefined, {
-      socket: hetzner.socket, user: os.userInfo().username, home: hetzner.home, provision: { stamp, script: 'exit 1', sudo: false } });
+      socket: hetzner.socket, user: os.userInfo().username, home: hetzner.home, provision: { stamp, script: 'exit 1', sudo: false }, bootMarker: null });
     expect(await (await other.open(handle)).readFile('hooks.log')).toBe('setup\nboot\nboot\nsetup\nboot\n');
   });
 
@@ -278,6 +278,25 @@ describe.skipIf(!sshdAvailable)('Hetzner worlds (fake Cloud API, real sshd)', ()
     expect([hetzner.servers.size, hetzner.volumes.size]).toEqual([1, 1]);
   });
 
+  // pramana#231 (2026-12-18): on tavya's own account the wait showed an
+  // "Open hetzner.com" button and named other organizations' tasks; nobody but
+  // tavya can act on that account. It says which limit, and which one it was.
+  it('on tavya\'s own account, says only which limit is full, naming no console and no other task', async () => {
+    hetzner.sharedCoresLimit = 4;
+    const managed = vmProvider(driver, true);
+    await managed.create({ taskId: 'task_busy', base: 'main', generation: 1, organizationId: 'org_h' });
+    const refused = await managed.create({ taskId: 'task_big', base: 'main', generation: 1, organizationId: 'org_h',
+      resources: { cpu: 4, memoryMb: 8192 } }).then(() => undefined, (error: unknown) => error);
+    expect(refused).toBeInstanceOf(ProviderCapacityFull);
+    expect((refused as ProviderCapacityFull).limit).toBe('cpu');
+    expect((refused as Error).message).toBe('Hetzner refused a 4-CPU, 8 GB server: tavya\'s Hetzner account has no 4 CPUs free. '
+      + 'tavya waits until there is room, or runs the task elsewhere.');
+    // The organization's own account says which limit too, for tavya to learn from.
+    hetzner.primaryIpLimit = 1;
+    const own = await provider.create({ taskId: 'task_ip_more', base: 'main', generation: 1, organizationId: 'org_h' }).then(() => undefined, (error: unknown) => error);
+    expect((own as ProviderCapacityFull).limit).toBe('machines');
+  });
+
   // pramana#79 (2026-10-17): a publication woke a parked world and Hetzner
   // refused "Primary IP limit exceeded": every server held an IPv4 and an IPv6
   // address, so the project's limit of ten admitted five servers.
@@ -335,7 +354,7 @@ describe.skipIf(!sshdAvailable)('Hetzner worlds (fake Cloud API, real sshd)', ()
   it('replaces a woken server that never answers SSH', async () => {
     const reachable = new VmWorldProvider(driver, async () => connection(hetzner.token), undefined, {
       socket: hetzner.socket, user: os.userInfo().username, home: hetzner.home, reachableMs: 1_500,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
     });
     const world = await reachable.create({ taskId: 'task_deaf', base: 'main', generation: 1, organizationId: 'org_h' });
     await world.writeFile('kept.txt', 'kept');

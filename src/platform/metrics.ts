@@ -1,15 +1,16 @@
 import type { Store } from '../store/db.js';
 import {
-  boundedDim, branchCiRun, CI_CLASSES, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
-  SETUP_CAUSES, setupCause, taskOutcome, THRESHOLD_RULES, type MetricName, type RateWindows, type RuleFinding, type TaskOutcome,
-  type ThresholdRuleId, type Thresholds,
+  boundedDim, branchCiRun, CI_CLASSES, MODEL_FAILURE_EVENT, modelFailureDim, parseModelFailureDim, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
+  parseSetupSummary, SETUP_CAUSES, SETUP_ENDED_EVENT, setupCause, setupPhaseLabel, setupSummaryFromSteps, setupTimeRose, taskOutcome, THRESHOLD_RULES,
+  type MetricName, type RateWindows, type RuleFinding, type SetupSummary, type TaskOutcome, type ThresholdRuleId, type Thresholds,
 } from '../domain/metrics.js';
 import { conversationalTask } from '../domain/attention.js';
 import { syntheticTask } from '../domain/metrics.js';
+import { restartLabel } from '../domain/turn-admission.js';
 import {
   activeOrganizations, admissionsBetween, closeIncident, dayOf, factId, incidentsSince, insertFacts, markClearing, metricEvents,
   metricProjectEvents, openIncident, openIncidents, organizationsWithUsage, pruneFacts, readDays, readFacts, readMetricTaskStates,
-  readOutcomes, replaceCostDays, tasksWithPullRequests, spendRows, touchIncident, writeMetricTaskState, writeOutcome, type Fact, type IncidentRow, type OutcomeRow,
+  readOutcomes, replaceCostDays, setupStepRuns, tasksWithPullRequests, spendRows, touchIncident, writeMetricTaskState, writeOutcome, type Fact, type IncidentRow, type OutcomeRow,
 } from '../store/metrics.js';
 import { touchesBetween } from '../store/attention.js';
 import { usageCostUsd } from '../scheduling/costs.js';
@@ -34,6 +35,7 @@ import { consoleOrigin, taskPath } from '../domain/console-links.js';
 export const METRIC_EVENT_TYPES = [
   'view.updated', 'world.resized', 'world.hibernated', 'world.auto-sized',
   'github.ci.rerun-requested', 'github.ci.target-red', 'github.ci.elsewhere-red', 'github.ci.repair-requested', 'github.ci.validation-current',
+  SETUP_ENDED_EVENT, MODEL_FAILURE_EVENT,
 ] as const;
 /** Project events: every GitHub delivery is one (src/integrations/github-app.ts inboxEvents), and each release says so. */
 export const METRIC_PROJECT_EVENT_TYPES = ['github.workflow_run.completed', 'tavya.deployed'] as const;
@@ -65,6 +67,9 @@ interface Cursor {
   projectEventsAt: number; admittedAt: number;
   /** When spend was last recomputed, and from which day the first recomputation started. */
   costAt?: number;
+  /** From when setup time is recorded whole (the first run summarized or found as steps; else when the ledger began counting it):
+   * a window before it says nothing to the setupTime rule. Unset until the setup history was read (MetricsLedger.setupHistory). */
+  setupFrom?: number;
 }
 interface TaskState {
   seq?: number;
@@ -123,10 +128,13 @@ export class MetricsLedger {
   private async save(cursor: Cursor) { await this.store.kvSet(CURSOR_KEY, JSON.stringify(cursor)); }
 
   /** Where the record starts: nothing before it was projected. */
-  async coverage(): Promise<{ from: number; seq: number } | undefined> {
+  async coverage(): Promise<{ from: number; seq: number; setupFrom?: number } | undefined> {
     const raw = await this.store.kvGet(CURSOR_KEY);
     if (!raw) return undefined;
-    try { const cursor = JSON.parse(raw) as Cursor; return { from: cursor.recordFrom, seq: cursor.seq }; } catch { return undefined; }
+    try {
+      const cursor = JSON.parse(raw) as Cursor;
+      return { from: cursor.recordFrom, seq: cursor.seq, ...(cursor.setupFrom != null ? { setupFrom: cursor.setupFrom } : {}) };
+    } catch { return undefined; }
   }
 
   /** Move a record kept by an earlier version to this one's definitions (VERSION). */
@@ -158,6 +166,8 @@ export class MetricsLedger {
     await this.upgrade();
     let cursor = await this.cursor();
     let events = 0, facts = 0;
+    // Setup time before runs summarized themselves: read once from their steps.
+    if (cursor.setupFrom == null) ({ cursor, facts } = await this.setupHistory(cursor));
     // Task events, by seq.
     const watermark = await this.store.eventWatermark();
     const max = Number(((await this.store.db.prepare('SELECT MAX(seq) AS seq FROM events').get()) as { seq?: unknown } | undefined)?.seq ?? 0);
@@ -288,6 +298,19 @@ export class MetricsLedger {
       if (rawStage !== 'escalated') state.stage = rawStage;
       return;
     }
+    // A turn its model provider failed: written as it is recorded, by kind, context size, effort, harness and model.
+    if (type === MODEL_FAILURE_EVENT) {
+      const dim = modelFailureDim(payload);
+      const drops = Number(payload.drops);
+      if (dim) add({ id: factId('modelfail', taskId, seq), metric: 'model.failure', dim, at: ts,
+        value: Number.isFinite(drops) && drops > 0 ? Math.round(drops) : 0 });
+      return;
+    }
+    if (type === SETUP_ENDED_EVENT) {
+      const summary = parseSetupSummary(payload);
+      if (summary) for (const fact of setupFacts(taskId, summary, ts)) add(fact);
+      return;
+    }
     if (type === 'world.resized' || (type === 'world.hibernated' && payload.resize)) {
       const resize = type === 'world.resized' ? payload : payload.resize;
       const from = resize?.from ?? {}, to = resize?.to ?? {};
@@ -338,6 +361,39 @@ export class MetricsLedger {
       }
     }
     return tasks;
+  }
+
+  // ── setup time: the history from before runs summarized themselves ──────
+
+  /**
+   * Setup runs recorded only as steps (wiki features/setup-steps, since
+   * 2026-12-11) become the same facts a `setup.ended` summary makes, under
+   * the same ids (a run found both ways counts once). Read once per record;
+   * `setupFrom` then says from when setup time is whole.
+   */
+  private async setupHistory(cursor: Cursor): Promise<{ cursor: Cursor; facts: number }> {
+    const runs = await setupStepRuns(this.store.db, cursor.recordFrom);
+    const tasks = await this.tasks([...new Set(runs.map((run) => run.taskId))]);
+    const facts: Fact[] = [];
+    let first = this.now();
+    for (const run of runs) {
+      const task = tasks.get(run.taskId);
+      const summary = setupSummaryFromSteps({ ...run, turnId: run.turn });
+      if (!task || task.synthetic || !summary) continue;
+      first = Math.min(first, summary.startedAt);
+      if (summary.endedAt < cursor.recordFrom) continue;
+      for (const fact of setupFacts(run.taskId, summary, summary.endedAt))
+        facts.push({ ...fact, organizationId: task.organizationId, projectId: task.projectId, taskId: run.taskId });
+    }
+    const summarized = ((await this.store.db.prepare(`SELECT MIN(ts) AS ts FROM events WHERE type = ?`).get(SETUP_ENDED_EVENT)) as { ts?: unknown } | undefined)?.ts;
+    if (summarized != null) first = Math.min(first, Number(summarized));
+    const next = { ...cursor, setupFrom: Math.max(cursor.recordFrom, first) };
+    let written = 0;
+    await this.store.db.transaction(async () => {
+      written = await insertFacts(this.store.db, facts);
+      await this.save(next);
+    });
+    return { cursor: next, facts: written };
   }
 
   // ── project events: default branches and deploys ─────────────────────────
@@ -414,6 +470,11 @@ export class MetricsLedger {
       // `<turn>:attempt:<n>` (src/domain/turn-admission.ts): the activity ran again after its turn had started.
       const attempt = Number(/:attempt:(\d+)$/.exec(row.id)?.[1] ?? 1);
       if (attempt > 1) facts.push({ ...base, id: factId('restart', row.id), metric: 'turn.restarted' });
+      // A release of tavya restarted it: counted with the rest, but no sign of a regression (wiki features/metrics § Restarts).
+      if (attempt > 1 && row.restartCause === 'deploy') facts.push({ ...base, id: factId('restart-deploy', row.id), metric: 'turn.restarted-by-deploy' });
+      // Why it ran, for the report's split (none recorded: "unknown").
+      const cause = attempt > 1 ? restartLabel(row.restartCause, row.restartFailure) : undefined;
+      if (cause) facts.push({ ...base, id: factId('restart-cause', row.id), metric: 'turn.restart-cause', dim: cause });
     }
     if (!facts.length) return 0;
     let written = 0;
@@ -458,6 +519,17 @@ export class MetricsLedger {
     }
     await this.store.db.transaction(async () => replaceCostDays(this.store.db, organizationId, fromDay, toDay, [...sums.values()]));
   }
+}
+
+/** The facts one setup run counts (wiki features/metrics § Setup time): its machine time whatever its end, its time to ready
+ * when it got there, and each phase. Ids name the run, so its summary and its steps make the same ones. */
+function setupFacts(taskId: string, summary: SetupSummary, at: number): Array<Omit<Fact, 'organizationId' | 'projectId' | 'taskId'>> {
+  const facts: Array<Omit<Fact, 'organizationId' | 'projectId' | 'taskId'>> = [
+    { id: factId('setup-machine', taskId, summary.turnId), metric: 'setup.machine', dim: summary.run, at, value: summary.machineMs }];
+  if (summary.outcome === 'completed') facts.push({ id: factId('setup-time', taskId, summary.turnId), metric: 'setup.time', dim: summary.run, at, value: summary.ms });
+  for (const [phase, ms] of Object.entries(summary.phases))
+    if (ms > 0) facts.push({ id: factId('setup-phase', taskId, summary.turnId, phase), metric: 'setup.phase', dim: phase, at, value: ms });
+  return facts;
 }
 
 interface TaskInfo { organizationId: string; projectId: string; createdAt: number; params: Record<string, unknown>; synthetic: boolean; withPr?: boolean }
@@ -582,10 +654,20 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   // A deploy at least 6 hours ago, within the week: its window is compared with the week before it.
   const deploy = (await readFacts(store.db, '*', ['deploy'], now - week, now - 6 * HOUR_MS)).at(-1)?.at;
   const facts = await readFacts(store.db, organizationId,
-    ['turn.attempt', 'turn.restarted', 'task.started', 'setup.failed'], Math.min(from, (deploy ?? now) - week), now + 1);
+    ['turn.attempt', 'turn.restarted', 'turn.restarted-by-deploy', 'task.started', 'setup.failed', 'setup.machine'], Math.min(from, (deploy ?? now) - week), now + 1);
   const of = (metric: MetricName) => facts.filter((fact) => fact.metric === metric);
-  const windows = (count: MetricName, base: MetricName): RateWindows => {
-    const c = of(count), b = of(base);
+  // The restarts a deploy caused say how many turns were running when it happened, not whether it broke anything:
+  // without them, a window since one deploy no longer holds the next one's restarts as a regression of its own.
+  // Both facts of a deploy's restart come from its one admission: same task, same time.
+  const byDeploy = new Map<string, number>();
+  for (const fact of of('turn.restarted-by-deploy')) byDeploy.set(`${fact.taskId}\u0000${fact.at}`, (byDeploy.get(`${fact.taskId}\u0000${fact.at}`) ?? 0) + 1);
+  const restarts = of('turn.restarted').filter((fact) => {
+    const key = `${fact.taskId}\u0000${fact.at}`, left = byDeploy.get(key) ?? 0;
+    if (left) byDeploy.set(key, left - 1);
+    return !left;
+  });
+  const windows = (count: MetricName | ReadonlyArray<{ at: number }>, base: MetricName): RateWindows => {
+    const c = typeof count === 'string' ? of(count) : count, b = of(base);
     return {
       now: { count: countIn(c, period.from, end), base: countIn(b, period.from, end) },
       previous: { count: countIn(c, from, period.from), base: countIn(b, from, period.from) },
@@ -598,8 +680,8 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   const rules = thresholds;
 
   if (rules.restarts.enabled) {
-    const result = rateRose(windows('turn.restarted', 'turn.attempt'), rules.restarts, { count: 'restarted', base: 'turn attempts' });
-    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(of('turn.restarted').filter((f) => f.at >= period.from)) });
+    const result = rateRose(windows(restarts, 'turn.attempt'), rules.restarts, { count: 'restarted', base: 'turn attempts' });
+    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(restarts.filter((f) => f.at >= period.from)) });
   }
   if (rules.setupFailures.enabled) {
     const result = rateRose(windows('setup.failed', 'task.started'), rules.setupFailures, { count: 'setup failures', base: 'tasks started' });
@@ -632,6 +714,23 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
         value: Math.round(redHours * 10) / 10, previous: null, examples: [],
         summary: `${episode.key}: CI has failed on the newest commit of the default branch for ${redHours.toFixed(1)} h${episode.url ? ` (${episode.url})` : ''}` });
     }
+  }
+  if (rules.setupTime.enabled) {
+    // A week before setup time was recorded whole (setupFrom) is not a fast week (wiki features/metrics § Setup time).
+    const setupFrom = (await setupCoverage(store)) ?? Infinity;
+    const machine = of('setup.machine');
+    const window = (a: number, b: number) => {
+      const runs = machine.filter((fact) => fact.at >= a && fact.at < b);
+      return { machineMs: runs.reduce((sum, fact) => sum + fact.value, 0), runs: runs.length, started: countIn(of('task.started'), a, b) };
+    };
+    const current = window(period.from, end);
+    const result = setupTimeRose(current, { ...window(from, period.from), recorded: from >= setupFrom }, rules.setupTime);
+    // The examples: the tasks whose setup took most machine time this week.
+    const perTask = new Map<string, number>();
+    for (const fact of machine) if (fact.at >= period.from && fact.taskId) perTask.set(fact.taskId, (perTask.get(fact.taskId) ?? 0) + fact.value);
+    const longest = [...perTask].sort((a, b) => b[1] - a[1]).slice(0, EXAMPLES);
+    findings.push({ rule: 'setupTime', scope: '', ...result, examples: longest.map(([taskId]) => taskId),
+      notes: Object.fromEntries(longest.map(([taskId, ms]) => [taskId, `${Math.round(ms / 60_000)} min of setup`])) });
   }
   const needOutcomes = rules.costPerLanded.enabled || rules.attentionPerTask.enabled || rules.successRate.enabled;
   const [outcomesNow, outcomesBefore] = needOutcomes ? await Promise.all([
@@ -668,6 +767,13 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   return findings;
 }
 const countIn = (facts: ReadonlyArray<{ at: number }>, from: number, to: number) => count(facts, from, to);
+
+/** From when setup time is recorded whole (the ledger's `setupFrom`); undefined before the ledger has read it. */
+export async function setupCoverage(store: Store): Promise<number | undefined> {
+  const raw = await store.kvGet(CURSOR_KEY);
+  if (!raw) return undefined;
+  try { const value = (JSON.parse(raw) as Cursor).setupFrom; return value == null ? undefined : Number(value); } catch { return undefined; }
+}
 
 /** How long a rule must stay quiet before its incident counts as recovered: a
  * rolling window crossing its threshold back and forth is one incident. A
@@ -794,7 +900,39 @@ const hours = (ms: number | null) => (ms == null ? null : ms / HOUR_MS);
 export interface MetricSeries {
   /** landed / failed / cancelled: tasks by the day they reached their outcome (each task once); stops: each time a task stopped on an error. */
   started: number[]; landed: number[]; failed: number[]; cancelled: number[]; stops: number[]; restarts: number[]; setupFailures: number[];
-  ciOwn: number[]; ciShared: number[]; ciInfrastructure: number[]; costUsd?: number[];
+  ciOwn: number[]; ciShared: number[]; ciInfrastructure: number[];
+  /** Hours of setup machine time (wiki features/metrics § Setup time). */
+  setupHours: number[];
+  costUsd?: number[];
+}
+
+/** How long tasks waited for their computers, and where the time went (wiki features/metrics § Setup time). */
+export interface SetupReport {
+  /** Setup runs that made a computer ready (a task's first, or one brought back from its checkpoint). */
+  runs: Compared;
+  /** Runs that failed or were stopped before the computer was ready. */
+  unfinished: Compared;
+  /** From the computer asked for to ready, of the runs that got there. */
+  minutes: { median: Compared; p90: Compared };
+  /** Time a computer of a task was running or starting during setup (waiting for a machine left out), every run. */
+  machineHours: Compared;
+  /** Machine time per task started: what the setupTime rule watches. */
+  machineMinutesPerTask: Compared;
+  /** Where setup's time went, most first: hours, share of all, and minutes per run that had the phase. */
+  byPhase: Array<{ phase: string; label: string; hours: number; share: number; minutesPerRun: number; runs: number }>;
+  slowestPhase: { phase: string; label: string; hours: number; share: number; minutesPerRun: number } | null;
+  /** Projects by setup machine time, most first. */
+  byProject: Array<{ id: string; name: string; runs: number; medianMinutes: number | null; p90Minutes: number | null; machineHours: number }>;
+  /** When setup time began to be recorded, if inside the previous period (that period's numbers are partial). */
+  recordedFrom?: string;
+}
+
+export interface ModelFailureRow {
+  kind: string; context: string; effort: string; harness: string; model: string;
+  /** Failed turns (or stops) in the period and the one before. */
+  now: number; prev: number;
+  /** Requests the provider dropped in them, this period. */
+  drops: number;
 }
 
 export interface MetricsReport {
@@ -808,10 +946,19 @@ export interface MetricsReport {
     open: Compared; stuck: number; landedShare: Compared; hoursToLand: { median: Compared; p90: Compared };
     /** The tasks that failed in the period, newest first, with how each ended. */
     failures: Array<{ task: string; outcome: string }> };
-  reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared; setupFailures: Compared;
+  reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared;
+    /** Of the restarts, those a release of tavya caused: how many turns were running at each deploy. */
+    deployRestarts: Compared;
+    /** The restarts by why they ran: deploy, restart, failure:tools|auth|sandbox|other, and unknown (nothing recorded,
+     * as for every restart before the kinds were kept), most first (wiki features/metrics § Restarts). */
+    restartsByCause: Array<{ cause: string; now: number; prev: number }>;
+    setupFailures: Compared;
     setupByCause: Array<{ cause: string; label: string; now: number; prev: number }>; resized: Record<string, number>;
     /** Each time a task stopped on an error for someone to fix, whatever came of it; by the stage it stopped in. */
-    stops: Compared; stopsByStage: Record<string, number> };
+    stops: Compared; stopsByStage: Record<string, number>;
+    /** Turns a model provider failed (`model.failure`), by kind, context bucket, effort, harness and model: this period and the one before. */
+    modelFailures: ModelFailureRow[] };
+  setup: SetupReport;
   ci: { failures: Record<string, Compared>; reruns: Compared; rerunsByReason: Record<string, number>;
     hoursWaitedOnTarget: { total: Compared; median: number | null };
     defaultBranchRedHours: Compared; redNow: Array<{ repository: string; workflow: string; hours: number; url?: string; projectId: string }>;
@@ -829,11 +976,27 @@ export interface MetricsReport {
   thresholds: Thresholds;
 }
 
+/** `model.failure` rows grouped by their dim: counts now and before, drops now; most first. */
+function modelFailures(rows: ReadonlyArray<{ day: number; metric: string; dim: string; count: number; total: number }>,
+  firstDay: number, today: number, previousFirst: number): ModelFailureRow[] {
+  const by = new Map<string, { now: number; prev: number; drops: number }>();
+  for (const row of rows) {
+    if (row.metric !== 'model.failure' || row.day < previousFirst || row.day > today) continue;
+    const entry = by.get(row.dim) ?? { now: 0, prev: 0, drops: 0 };
+    if (row.day >= firstDay) { entry.now += row.count; entry.drops += row.total; } else entry.prev += row.count;
+    by.set(row.dim, entry);
+  }
+  return [...by].map(([dim, entry]) => ({ ...parseModelFailureDim(dim), now: Math.round(entry.now), prev: Math.round(entry.prev), drops: Math.round(entry.drops) }))
+    .sort((a, b) => b.now - a.now || b.drops - a.drops || b.prev - a.prev || a.model.localeCompare(b.model));
+}
+
 const isoDay = (day: number) => new Date(day * DAY_MS).toISOString().slice(0, 10);
 const iso = (ts: number) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
 export async function metricsReport(store: Store, organizationId: string, options: {
   days?: number; projectId?: string; now?: number; incidents?: 'open' | 'all' | 'none'; coverageFrom?: number;
+  /** From when setup time is recorded whole (MetricsLedger.coverage().setupFrom). */
+  setupFrom?: number;
   /** Projects whose names the caller may read; others count, unnamed. */
   readable?: (projectId: string) => boolean | Promise<boolean>;
 } = {}): Promise<MetricsReport> {
@@ -853,7 +1016,7 @@ export async function metricsReport(store: Store, organizationId: string, option
   const cmp = (metric: string, field: 'count' | 'total' = 'count', dim?: string) => { const [a, b] = both(metric, field, dim); return compared(a, b); };
 
   // Facts for what does not add up by day: percentiles.
-  const facts = await readFacts(store.db, organizationId, ['ci.waited'], previousFrom, end, projectId);
+  const facts = await readFacts(store.db, organizationId, ['ci.waited', 'setup.time'], previousFrom, end, projectId);
   const values = (metric: string, a: number, b: number) => facts.filter((f) => f.metric === metric && f.at >= a && f.at < b).map((f) => f.value);
 
   // Outcomes: each task once, by how it ended — one computation for the counts, the share, the series and the rule.
@@ -930,6 +1093,7 @@ export async function metricsReport(store: Store, organizationId: string, option
       })])) as Pick<MetricSeries, 'landed' | 'failed' | 'cancelled'>,
       restarts: pick('turn.restarted'), setupFailures: pick('setup.failed'), ciOwn: pick('ci.failure', 'count', 'own'),
       ciShared: pick('ci.failure', 'count', 'shared'), ciInfrastructure: pick('ci.failure', 'count', 'infrastructure'),
+      setupHours: pick('setup.machine', 'total', undefined, HOUR_MS),
       costUsd: Array.from({ length }, (_, index) => {
         const a = firstOf + index * width, b = a + width - 1;
         return Math.round(((spend('cost.model', a, b) + spend('cost.compute', a, b)) / 1e6) * 100) / 100;
@@ -946,6 +1110,36 @@ export async function metricsReport(store: Store, organizationId: string, option
   const links = await taskLinks(store, [...visible.flatMap((incident) => (incident.detail.examples as string[] | undefined) ?? []),
     ...failureRows.map((row) => row.taskId)]);
   const coverageFrom = options.coverageFrom;
+
+  // Setup time: runs and machine time from the day rows, percentiles from the facts.
+  const setupMinutes = (a: number, b: number, q: number) => {
+    const value = quantile(values('setup.time', a, b), q);
+    return value == null ? null : value / 60_000;
+  };
+  const [ready, readyPrev] = both('setup.time');
+  const [machineRuns, machineRunsPrev] = both('setup.machine');
+  const [machineMs, machineMsPrev] = both('setup.machine', 'total');
+  const phaseTotal = new Map<string, { ms: number; runs: number }>();
+  for (const row of rows) if (row.metric === 'setup.phase' && row.day >= firstDay && row.day <= today) {
+    const entry = phaseTotal.get(row.dim) ?? { ms: 0, runs: 0 };
+    entry.ms += row.total; entry.runs += row.count; phaseTotal.set(row.dim, entry);
+  }
+  const allPhases = [...phaseTotal.values()].reduce((total, entry) => total + entry.ms, 0);
+  const byPhase = [...phaseTotal].sort((a, b) => b[1].ms - a[1].ms).map(([phase, entry]) => ({
+    phase, label: setupPhaseLabel(phase), hours: Math.round((entry.ms / HOUR_MS) * 100) / 100,
+    share: allPhases ? Math.round((entry.ms / allPhases) * 100) / 100 : 0,
+    minutesPerRun: entry.runs ? Math.round((entry.ms / entry.runs / 60_000) * 10) / 10 : 0, runs: Math.round(entry.runs) }));
+  const setupProjects = new Map<string, { machineMs: number; times: number[] }>();
+  for (const row of rows) if (row.metric === 'setup.machine' && row.day >= firstDay && row.day <= today) {
+    const entry = setupProjects.get(row.projectId) ?? { machineMs: 0, times: [] };
+    entry.machineMs += row.total; setupProjects.set(row.projectId, entry);
+  }
+  for (const fact of facts) if (fact.metric === 'setup.time' && fact.at >= from && fact.at < end) {
+    const entry = setupProjects.get(fact.projectId) ?? { machineMs: 0, times: [] };
+    entry.times.push(fact.value); setupProjects.set(fact.projectId, entry);
+  }
+  const minutesOf = (ms: number | null) => (ms == null ? null : Math.round((ms / 60_000) * 10) / 10);
+  const setupFrom = await setupCoverage(store);
 
   return {
     organizationId, ...(projectId ? { projectId } : {}),
@@ -965,12 +1159,39 @@ export async function metricsReport(store: Store, organizationId: string, option
     reliability: {
       turnAttempts: compared(attempts, attemptsPrev), restarts: compared(restarts, restartsPrev),
       restartRate: compared(ratio(restarts, attempts), ratio(restartsPrev, attemptsPrev), 3),
+      deployRestarts: cmp('turn.restarted-by-deploy'),
+      restartsByCause: (() => {
+        const causesNow = dims('turn.restart-cause'), causesPrev = dims('turn.restart-cause', previousFirst, firstDay - 1);
+        const known = (by: Record<string, number>) => Object.values(by).reduce((total, n) => total + n, 0);
+        const unknown = { now: Math.max(0, restarts - known(causesNow)), prev: Math.max(0, restartsPrev - known(causesPrev)) };
+        return [...[...new Set([...Object.keys(causesNow), ...Object.keys(causesPrev)])]
+          .map((cause) => ({ cause, now: causesNow[cause] ?? 0, prev: causesPrev[cause] ?? 0 })),
+          ...(unknown.now || unknown.prev ? [{ cause: 'unknown', ...unknown }] : [])]
+          .sort((a, b) => b.now - a.now || b.prev - a.prev || a.cause.localeCompare(b.cause));
+      })(),
       setupFailures: cmp('setup.failed'),
       setupByCause: [...new Set([...Object.keys(setupNow), ...Object.keys(setupPrev)])]
         .map((cause) => ({ cause, label: SETUP_CAUSES[cause as keyof typeof SETUP_CAUSES] ?? cause, now: setupNow[cause] ?? 0, prev: setupPrev[cause] ?? 0 }))
         .sort((a, b) => b.now - a.now || b.prev - a.prev),
       resized: dims('world.resized'),
       stops: cmp('task.stopped'), stopsByStage: dims('task.stopped'),
+      modelFailures: modelFailures(rows, firstDay, today, previousFirst),
+    },
+    setup: {
+      runs: compared(ready, readyPrev),
+      unfinished: compared(machineRuns - ready, machineRunsPrev - readyPrev),
+      minutes: { median: compared(setupMinutes(from, end, 0.5), setupMinutes(previousFrom, from, 0.5), 1),
+        p90: compared(setupMinutes(from, end, 0.9), setupMinutes(previousFrom, from, 0.9), 1) },
+      machineHours: compared(machineMs / HOUR_MS, machineMsPrev / HOUR_MS, 1),
+      machineMinutesPerTask: compared(started ? machineMs / 60_000 / started : null, startedPrev ? machineMsPrev / 60_000 / startedPrev : null, 1),
+      byPhase,
+      slowestPhase: byPhase[0] ? { phase: byPhase[0].phase, label: byPhase[0].label, hours: byPhase[0].hours, share: byPhase[0].share,
+        minutesPerRun: byPhase[0].minutesPerRun } : null,
+      byProject: await Promise.all([...setupProjects].sort((a, b) => b[1].machineMs - a[1].machineMs).slice(0, 5).map(async ([id, entry]) => ({
+        id, name: (await named(id)) ? projects.get(id) ?? id : 'Another project', runs: entry.times.length,
+        medianMinutes: minutesOf(quantile(entry.times, 0.5)), p90Minutes: minutesOf(quantile(entry.times, 0.9)),
+        machineHours: Math.round((entry.machineMs / HOUR_MS) * 100) / 100 }))),
+      ...(setupFrom != null && setupFrom > previousFrom ? { recordedFrom: iso(setupFrom) } : {}),
     },
     ci: {
       failures: Object.fromEntries(Object.keys(CI_CLASSES).map((key) => [key, cmp('ci.failure', 'count', key)])),

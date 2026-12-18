@@ -33,7 +33,7 @@ const SLUG = 'acme/widgets';
 const REMOTE = `git@github.com:${SLUG}.git`;
 
 /** An in-memory GitHub, exercising the exact REST surface karmax uses. */
-function fakeGithub() {
+function fakeGithub(repository: { private?: boolean } = {}) {
   const prs: any[] = [];
   const comments: { number: number; body: string }[] = [];
   const calls: string[] = [];
@@ -48,6 +48,9 @@ function fakeGithub() {
     const json = (status: number, value: unknown) =>
       new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
     if (u.pathname.includes('/compare/')) return json(200, { ahead_by: 0 });
+    // Who can read it: answered only when a test says (else GitHub's 404, read as public).
+    if (repository.private !== undefined && /^\/repos\/[^/]+\/[^/]+$/.test(u.pathname) && method === 'GET')
+      return json(200, { private: repository.private });
     const list = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls$/);
     if (list && method === 'GET') {
       const head = u.searchParams.get('head');
@@ -191,14 +194,15 @@ describe('GitHub PR client', () => {
   it('opens once, then updates the same PR instead of opening a second one', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const first = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'One', body: 'first' });
+    const first = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'One', description: { text: 'first' } });
     expect(first.created).toBe(true);
-    const second = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'Two', body: 'second' });
+    const second = await api.openOrUpdate(SLUG, { head: 'tavya/t1', base: 'main', title: 'Two', description: { text: 'second' } });
     expect(second.created).toBe(false);
     expect(second.pr.number).toBe(first.pr.number);
     expect(gh.prs).toHaveLength(1);
     expect(gh.prs[0].title).toBe('Two');
-    expect(gh.prs[0].body).toBe('second');
+    // Its own marked section (src/integrations/pr-description.ts), refreshed in place.
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description ([0-9a-f]{32}) -->\nsecond\n<!-- \/tavya:description \1 -->$/);
   });
 
   it('proposes a fork branch to its upstream and links GitHub\'s prefilled pull-request page', async () => {
@@ -220,7 +224,7 @@ describe('GitHub PR client', () => {
       return Response.json({ message: 'not found' }, { status: 404 });
     }) as typeof fetch;
     const api = new GithubPrApi('personal-token', { apiBase: 'https://api.github.test', fetch: fetcher });
-    const first = await api.openOrUpdate('acme/widgets', { head: 'tavya/t1', base: 'main', title: 'Fix', body: 'Why', headOwner: 'jane' });
+    const first = await api.openOrUpdate('acme/widgets', { head: 'tavya/t1', base: 'main', title: 'Fix', description: { text: 'Why' }, headOwner: 'jane' });
     expect(first).toMatchObject({ created: true, pr: { number: 3 } });
     expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ head: 'jane:tavya/t1', base: 'main' });
     expect(calls[0]?.path).toBe('/repos/acme/widgets/pulls?state=all&per_page=1&head=jane%3Atavya%2Ft1');
@@ -229,13 +233,13 @@ describe('GitHub PR client', () => {
     await expect(api.findByHead('acme/widgets', 'tavya/t1')).resolves.toBeUndefined();
 
     const link = new URL(upstreamPullRequestUrl('acme/widgets', {
-      base: 'main', headRepository: 'jane/widgets', head: 'tavya/t1', title: 'Fix the widget', body: 'x'.repeat(5000),
+      base: 'main', headRepository: 'jane/widgets', head: 'tavya/t1', title: 'Fix the widget', description: { text: 'x'.repeat(5000) },
     }));
     expect(`${link.origin}${link.pathname}`).toBe('https://github.com/acme/widgets/compare/main...jane:widgets:tavya/t1');
     expect(link.searchParams.get('quick_pull')).toBe('1');
     expect(link.searchParams.get('title')).toBe('Fix the widget');
     expect(link.searchParams.get('body')!.length).toBeLessThan(3100);
-    expect(() => upstreamPullRequestUrl('acme/widgets', { base: 'main', headRepository: '../x', head: 'b', title: '', body: '' }))
+    expect(() => upstreamPullRequestUrl('acme/widgets', { base: 'main', headRepository: '../x', head: 'b', title: '', description: { text: '' } }))
       .toThrow(/repository slug/);
   });
 
@@ -526,20 +530,20 @@ describe('GitHub PR client', () => {
   it('reopens a PR that was closed without merging, but never reopens a merged one', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const { pr } = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const { pr } = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     await api.update(SLUG, pr.number, { state: 'closed' });
-    expect((await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' })).pr.state).toBe('open');
+    expect((await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } })).pr.state).toBe('open');
 
     // Retargeted while closed: reopen first, then change the base (task 387).
     await api.update(SLUG, pr.number, { state: 'closed' });
-    const retargeted = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'release', title: 'T', body: 'b' });
+    const retargeted = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'release', title: 'T', description: { text: 'b' } });
     expect(retargeted.pr).toMatchObject({ number: pr.number, state: 'open' });
     expect(gh.prs[0].base.ref ?? gh.prs[0].base).toBe('release');
 
     // A closed PR GitHub will not reopen is replaced by a fresh one.
     await api.update(SLUG, pr.number, { state: 'closed' });
     gh.prs[0].unreopenable = true;
-    const replaced = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const replaced = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     expect(replaced).toMatchObject({ created: true, pr: { state: 'open' } });
     expect(replaced.pr.number).not.toBe(pr.number);
     gh.prs.splice(1);
@@ -547,7 +551,7 @@ describe('GitHub PR client', () => {
 
     gh.prs[0].state = 'closed';
     gh.prs[0].merged_at = '2026-01-01T00:00:00Z';
-    const merged = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', body: 'b' });
+    const merged = await api.openOrUpdate(SLUG, { head: 'tavya/t2', base: 'main', title: 'T', description: { text: 'b' } });
     expect(merged.pr.state).toBe('closed');
     expect(merged.pr.merged).toBe(true);
   });
@@ -555,7 +559,7 @@ describe('GitHub PR client', () => {
   it.each(['merged', 'closed'])('opens a fresh PR for new work after a %s PR', async (state) => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    const input = { head: 'karmax/followup', base: 'main', title: 'Follow-up', body: 'New work' };
+    const input = { head: 'karmax/followup', base: 'main', title: 'Follow-up', description: { text: 'New work' } };
     const original = await api.openOrUpdate(SLUG, input);
     gh.prs[0].state = 'closed';
     if (state === 'merged') gh.prs[0].merged_at = '2026-01-01T00:00:00Z';
@@ -574,7 +578,7 @@ describe('GitHub PR client', () => {
   it('adopts the existing PR when GitHub rejects the create as a duplicate', async () => {
     const gh = fakeGithub();
     const api = new GithubPrApi('t', gh.options);
-    await api.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', body: 'b' });
+    await api.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', description: { text: 'b' } });
     // A racing creator sees no PR from `findByHead`, so it POSTs and gets a 422.
     const raced = new GithubPrApi('t', { ...gh.options, fetch: (async (url: string, init: RequestInit = {}) => {
       if ((init.method ?? 'GET') === 'GET' && String(url).includes('/pulls?')) {
@@ -583,7 +587,7 @@ describe('GitHub PR client', () => {
       }
       return gh.fetcher(url as any, init);
     }) as unknown as typeof fetch });
-    const result = await raced.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', body: 'b' })
+    const result = await raced.openOrUpdate(SLUG, { head: 'tavya/t3', base: 'main', title: 'T', description: { text: 'b' } })
       .catch((e) => e as Error);
     expect(result).toBeInstanceOf(Error); // both lookups blind → the 422 surfaces
     expect(gh.prs).toHaveLength(1);
@@ -1105,6 +1109,7 @@ describe('GitHub-authoritative merge activity', () => {
   it('marks a reviewed draft ready with the App installation, and says which permission GitHub lacks when it refuses', async () => {
     let draft = true;
     let refuse = false;
+    let outage = false;
     const marks: Array<string | undefined> = [];
     const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
       const url = new URL(String(input));
@@ -1116,6 +1121,7 @@ describe('GitHub-authoritative merge activity', () => {
       });
       if (url.pathname === '/graphql' && String(body.query).includes('markPullRequestReadyForReview')) {
         marks.push(auth);
+        if (outage) return Response.json({ message: 'Server Error' }, { status: 502 });
         if (refuse) return Response.json({ data: { markPullRequestReadyForReview: null },
           errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
         draft = false;
@@ -1172,6 +1178,11 @@ describe('GitHub-authoritative merge activity', () => {
     expect(refused.detail).toContain('could not mark it ready: GitHub answered "Resource not accessible by integration".');
     expect(refused.detail).toContain('Its installation on acme has not approved Pull requests: Read and write (https://github.com/organizations/acme/settings/installations/7).');
     expect(marks).toEqual(['Bearer installation-token', 'Bearer installation-token']);
+
+    // GitHub not answering is retried, never put to a person (#1006).
+    outage = true;
+    await expect(core.mergeGithubPrs(handle, refs, { mode: 'preflight' })).resolves.toMatchObject({
+      status: 'retryable-error', detail: expect.stringMatching(/502/) });
   });
 
   it('classifies terminal CI, GitHub review, draft/closed PRs, and stale targets instead of polling forever', async () => {
@@ -2661,6 +2672,90 @@ describe('Sub-task landing freshness (GH-26)', () => {
 });
 
 describe('PR stage (remote policy "pr")', () => {
+  // Decision C (wiki features/pr-descriptions): the agent's report, written for
+  // the task's conversation, is published only where that conversation's readers
+  // are; anywhere else only what it wrote for the pull request.
+  const report = 'Built the greeter. Trade-off: no i18n. A customer\'s bill was $451.54.';
+  async function committedWorld(gh: ReturnType<typeof fakeGithub>, taskId: string) {
+    const core = await coreFor(gh);
+    const repo = await repoWithGithubOrigin(taskId);
+    const handle = await core.createWorld({ taskId, repo, base: 'main', target: 'main', kind: 'worktree' });
+    await fs.promises.writeFile(path.join(handle.root, 'feature.txt'), 'x');
+    await git(handle.root, ['add', '-A']);
+    await git(handle.root, ['commit', '-q', '-m', 'work']);
+    return { core, handle };
+  }
+
+  it('describes a private repository\'s pull request with the agent\'s report, refreshed from the newer one', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_private');
+    await core.openPr(handle, 'main', { title: 'Greeter', report, summary: '1 file(s) changed.', changedFileCount: 1 });
+    expect(gh.prs[0].body).toContain(`\n${report}\n\n---\n`);
+    expect(gh.prs[0].body).toContain('task_desc_private');
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Newer report: fixed the review comments.', changedFileCount: 1 });
+    expect(gh.prs).toHaveLength(1);
+    expect(gh.prs[0].body).toContain('Newer report: fixed the review comments.');
+    expect(gh.prs[0].body).not.toContain(report);
+    await core.destroyWorld(handle);
+  });
+
+  it('never publishes the report in a public repository: its description, else the count of files', async () => {
+    const gh = fakeGithub({ private: false });
+    const { core, handle } = await committedWorld(gh, 'task_desc_public');
+    await core.openPr(handle, 'main', { title: 'Greeter', report, summary: 'Signalled: the bill was $451.54.', changedFileCount: 1 });
+    expect(gh.prs[0].body).not.toContain('451.54');
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\n1 file\(s\) changed\.\n\n---\ntavya task/);
+    await core.openPr(handle, 'main', { title: 'Greeter', report, description: 'Adds a greeter. Trade-off: English only.', changedFileCount: 1 });
+    expect(gh.prs[0].body).toContain('\nAdds a greeter. Trade-off: English only.\n\n---\n');
+    expect(gh.prs[0].body).not.toContain('451.54');
+    // Visibility nobody could read counts as public.
+    const unknown = fakeGithub();
+    const other = await committedWorld(unknown, 'task_desc_unknown');
+    await other.core.openPr(other.handle, 'main', { title: 'Greeter', report, changedFileCount: 1 });
+    expect(unknown.prs[0].body).not.toContain('451.54');
+    await core.destroyWorld(handle);
+    await other.core.destroyWorld(other.handle);
+  });
+
+  it('keeps a description someone wrote over a refresh, and the notes added around its own', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_edited');
+    await core.openPr(handle, 'main', { title: 'Greeter', report });
+    // A reviewer adds a note below tavya's section: tavya keeps it and still refreshes its own.
+    gh.prs[0].body = `${gh.prs[0].body}\n\nReviewer: please also check the docs.`;
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Second report.' });
+    expect(gh.prs[0].body).toContain('Second report.');
+    expect(gh.prs[0].body.endsWith('\n\nReviewer: please also check the docs.')).toBe(true);
+    // Someone rewrites the description (#1507's agent PATCHed it through the github tool).
+    const written = '## What\'s built\n- A greeter\n\n## Trade-offs\n- English only';
+    gh.prs[0].body = written;
+    await core.openPr(handle, 'main', { title: 'Greeter v2', report: 'Third report.' });
+    expect(gh.prs[0].body).toBe(written);
+    expect(gh.prs[0].title).toBe('Greeter v2');
+    const events = (await core.store.eventsSince('task_desc_edited', 0)).filter((event: any) => event.type === 'pr.updated');
+    expect(events.at(-1)?.payload).toMatchObject({ descriptionKept: true });
+    await core.destroyWorld(handle);
+  });
+
+  it('takes over the old file-count body it wrote before, and only that', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_legacy');
+    await core.openPr(handle, 'main', { title: 'Greeter', report });
+    gh.prs[0].body = `1 file(s) changed.\n\n---\ntavya task \`task_desc_legacy\` · branch \`${handle.branch}\``;
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Report.' });
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\nReport\.\n/);
+    await core.destroyWorld(handle);
+  });
+
+  it('cuts a report too long for GitHub, keeping the footer that names the task', async () => {
+    const gh = fakeGithub({ private: true });
+    const { core, handle } = await committedWorld(gh, 'task_desc_long');
+    await core.openPr(handle, 'main', { title: 'Greeter', report: 'Line of the report 😀\n'.repeat(5_000) });
+    expect(Buffer.byteLength(gh.prs[0].body)).toBeLessThanOrEqual(65_536);
+    expect(gh.prs[0].body).toMatch(/… \(truncated\)\n\n---\ntavya task `task_desc_long`/);
+    await core.destroyWorld(handle);
+  });
+
   it('pushes the task branch and opens a PR carrying the task summary', async () => {
     const gh = fakeGithub();
     const core = await coreFor(gh);
@@ -2670,7 +2765,7 @@ describe('PR stage (remote policy "pr")', () => {
     await git(handle.root, ['add', '-A']);
     await git(handle.root, ['commit', '-q', '-m', 'work']);
 
-    const opened = await core.openPr(handle, 'main', { title: 'Add a feature', summary: 'Adds feature.txt.' });
+    const opened = await core.openPr(handle, 'main', { title: 'Add a feature', description: 'Adds feature.txt.' });
     expect(opened).toHaveLength(1);
     expect(opened[0]).toMatchObject({ repo: 'svc', slug: SLUG, number: 1, state: 'open' });
     expect(gh.prs[0].title).toBe('Add a feature');
@@ -2683,11 +2778,12 @@ describe('PR stage (remote policy "pr")', () => {
     expect((await git(origin, ['rev-parse', '--verify', handle.branch])).code).toBe(0);
 
     // Re-running the stage (retry, or a follow-up that reopened Do) updates it.
-    const again = await core.openPr(handle, 'main', { title: 'Add a feature v2', summary: 'More.' });
+    const again = await core.openPr(handle, 'main', { title: 'Add a feature v2', description: 'More.' });
     expect(again[0]!.number).toBe(1);
     expect(gh.prs).toHaveLength(1);
     expect(gh.prs[0].title).toBe('Add a feature v2');
-    await core.openPr(handle, 'main', { summary: '😀'.repeat(70_000) });
+    expect(gh.prs[0].body).toContain('More.');
+    await core.openPr(handle, 'main', { description: '😀'.repeat(70_000) });
     expect(Buffer.byteLength(gh.prs[0].body, 'utf8')).toBeLessThanOrEqual(65_536);
     expect(gh.prs[0].body).toContain('task_pr1');
     expect(gh.prs[0].body).not.toContain('\uFFFD');
@@ -2957,9 +3053,9 @@ describe('PR stage (remote policy "pr")', () => {
       workflowVersion: '1.26.0', params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'jane' } }));
     const handle = await core.createWorld({ taskId: task.id, projectId: project.id, repo,
       base: 'main', target: 'main', kind: 'worktree' });
-    await fs.promises.writeFile(path.join(handle.root, 'change.txt'), 'x');
-    await git(handle.root, ['add', '-A']);
-    await git(handle.root, ['commit', '-q', '-m', 'change']);
+    await fs.promises.writeFile(path.join(handle.workdir ?? handle.root, 'change.txt'), 'x');
+    await git(handle.workdir ?? handle.root, ['add', '-A']);
+    await git(handle.workdir ?? handle.root, ['commit', '-q', '-m', 'change']);
 
     await expect(core.openPr(handle, 'main', {})).rejects.toThrow(
       /^Your GitHub connection needs to be renewed\. Reconnect GitHub on your profile, then press Retry\. .*bad_refresh_token.*2026-08-17T06:30:00\.000Z.*not a branch-history conflict/i,
@@ -3034,6 +3130,84 @@ describe('PR stage (remote policy "pr")', () => {
     // The unchanged companion branch is not published merely because it shares
     // the task world; it has no proposal and therefore no PR.
     expect((await git(path.join(tmp, 'unchanged-wiki-origin.git'), ['rev-parse', '--verify', wikiCheckout.branch])).code).not.toBe(0);
+    await core.destroyWorld(handle);
+  });
+
+  /** legibench3#27: a task attached a companion repository it had created to
+   * its project for a moment, then detached it. Its world kept the checkout
+   * (with no commits of the task's own), and landing asked GitHub for an
+   * identity on it before noticing there was nothing to propose. */
+  async function companionWorld(name: string, catalogued = true) {
+    const gh = fakeGithub();
+    const app = await repoWithGithubOrigin(`${name}-app`);
+    const companion = await repoWithGithubOrigin(`${name}-companion`, 'acme/companion');
+    const core = await coreFor(gh, {
+      status() { return { configured: true, oauthConfigured: true, userAuthorized: true }; },
+      activeUserAccountId() { return '77'; },
+      async userAccessToken() { return 'connected-user-token'; },
+      async brokerCredentials() { return { httpsToken: 'installation-token', env: { GH_TOKEN: 'installation-token' } }; },
+      async repositoryCloneToken() { return 'clone-token'; },
+    });
+    // An organization of its own never borrows the host's GitHub login, so a
+    // repository the project does not have has no identity at all.
+    const organization = (await core.store.createOrganization({ name: `Acme ${name}` }));
+    (await core.store.setOrganizationMembership(organization.id, 'jane', 'owner'));
+    const project = (await core.store.createProject(`Companion ${name}`, { repos: [app] }, organization.id));
+    const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: '42', accountLogin: 'acme', accountType: 'Organization' }));
+    const widgets = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: '77', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'main', private: true,
+      gitConnectionId: connection.id }));
+    const companionRepository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: '78', owner: 'acme', name: 'companion', sshUrl: 'git@github.com:acme/companion.git', defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: companionRepository.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: widgets.id }));
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Companion', workflow: 'software-dev',
+      workflowVersion: '1.26.0', params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'jane' } }));
+    const handle = await core.createWorld({ taskId: task.id, projectId: project.id, repos: [app, companion],
+      base: 'main', target: 'main', kind: 'worktree' });
+    // The companion was enrolled from its network source while attached …
+    handle.repos![1]!.source = companionRepository.sshUrl;
+    const durable = (await core.store.updateWorldCheckouts((await core.store.currentWorld(task.id))!, () => handle.repos!)) as typeof handle;
+    // … and detached again before the task landed (or, uncatalogued, it is a
+    // repository tavya has no identity for at all).
+    (await core.store.detachProjectRepository(project.id, companionRepository.id));
+    if (!catalogued) (await core.store.db.prepare('DELETE FROM repositories WHERE id=?').run(companionRepository.id));
+    const appCheckout = durable.repos![0]!;
+    await fs.promises.writeFile(path.join(appCheckout.root, 'paper.txt'), 'authors');
+    await git(appCheckout.root, ['add', '-A']);
+    await git(appCheckout.root, ['commit', '-q', '-m', 'paper change']);
+    return { gh, core, task, handle: durable, appCheckout, companionCheckout: durable.repos![1]! };
+  }
+
+  it('opens the changed checkout\'s PR without an identity for a checkout with nothing to propose (legibench3#27)', async () => {
+    const { gh, core, task, handle, companionCheckout } = await companionWorld('identity', false);
+    const opened = await core.openPr(handle, 'main', { title: 'Paper' });
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatchObject({ slug: SLUG });
+    expect(gh.prs.map((pr) => pr.repo)).toEqual([SLUG]);
+    expect((await git(path.join(tmp, 'identity-companion-origin.git'), ['rev-parse', '--verify', companionCheckout.branch])).code).not.toBe(0);
+    expect((await core.store.eventsOfType(task.id, 'pr.skipped')).map((event: any) => event.payload.repo))
+      .toContain(companionCheckout.name);
+    await core.destroyWorld(handle);
+  });
+
+  it('stops counting a checkout whose repository was removed from the project\'s sources', async () => {
+    const { core, task, handle, companionCheckout } = await companionWorld('retired');
+    await fs.promises.writeFile(path.join(companionCheckout.root, 'stray.txt'), 'x');
+    await git(companionCheckout.root, ['add', '-A']);
+    await git(companionCheckout.root, ['commit', '-q', '-m', 'unpublished companion work']);
+
+    await expect(core.openPr(handle, 'main', { title: 'Paper' })).resolves.toHaveLength(1);
+    const current = (await core.store.currentWorld(task.id))!;
+    expect(current.repos!.filter((repo) => repo.role !== 'project-wiki').map((repo) => repo.name)).toEqual([handle.repos![0]!.name]);
+    // Its files stay in the world; it is only no longer a task repository.
+    expect(fs.existsSync(path.join(companionCheckout.root, 'stray.txt'))).toBe(true);
+    const retired = (await core.store.eventsOfType(task.id, 'world.repository-retired'));
+    expect(retired).toHaveLength(1);
+    expect(retired[0]!.payload).toMatchObject({ repo: companionCheckout.name, source: 'git@github.com:acme/companion.git', commits: 1 });
+    expect((await core.store.eventsOfType(task.id, 'pr.opened'))).toHaveLength(1);
     await core.destroyWorld(handle);
   });
 
@@ -3224,6 +3398,9 @@ describe('PR stage (remote policy "pr")', () => {
     const repo = await repoWithGithubOrigin('nocred');
     const handle = await core.createWorld({ taskId: 'task_pr3', projectId: project.id, repo,
       base: 'main', target: 'main', kind: 'worktree' });
+    await fs.promises.writeFile(path.join(handle.workdir ?? handle.root, 'change.txt'), 'x');
+    await git(handle.workdir ?? handle.root, ['add', '-A']);
+    await git(handle.workdir ?? handle.root, ['commit', '-q', '-m', 'change']);
     await expect(core.openPr(handle, 'main', {})).rejects.toThrow(/GitHub identity\/authorization is missing for acme\/widgets.*not a branch-history conflict/i);
     await core.destroyWorld(handle);
   });
@@ -3484,7 +3661,9 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
   /** `manage`: the App may add collaborators to the code repository too (it
    * always may on the wiki). `github`: what the creator linked on GitHub. */
   async function setup(options: { acceptable?: boolean; invitedTo?: string; adminInOrganization?: boolean; manage?: boolean;
-    github?: 'linked' | 'none' | 'broken' } = {}) {
+    github?: 'linked' | 'none' | 'broken';
+    /** The creator's other GitHub account, @octo-admin, administers the code repository; no tavya role mirrors it, no wiki. */
+    creatorAdmin?: boolean } = {}) {
     const gh = fakeGithub();
     const visible = new Set<string>([SLUG]);
     const fetcher = (async (url: string, init: RequestInit = {}) => {
@@ -3495,6 +3674,7 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       return gh.fetcher(url, init);
     }) as typeof fetch;
     const accepted: unknown[][] = [];
+    const added: unknown[][] = [];
     const linked = (options.github ?? 'linked') === 'linked';
     const app = {
       status: () => ({ userAuthorized: linked, oauthConfigured: true,
@@ -3503,7 +3683,8 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
           occurredAt: Date.parse('2026-08-17T06:30:00.000Z'), disconnected: true, providerError: 'bad_refresh_token' } } : {}) }),
       activeUserAccountId: () => linked ? 'member-account' : undefined,
       hasLinkedUserAccount: async (userId: string) => userId === 'member' ? options.github !== 'none' : true,
-      listUserAccounts: async (userId: string) => userId === 'member' ? linked ? [{ id: 'member-account', login: 'octo-member', active: true }] : []
+      listUserAccounts: async (userId: string) => userId === 'member' ? linked ? [{ id: 'member-account', login: 'octo-member', active: true },
+        ...(options.creatorAdmin ? [{ id: 'member-admin', login: 'octo-admin', active: false }] : [])] : []
         : userId === 'owner' && options.adminInOrganization ? [{ id: 'owner-account', login: 'srajma', active: true }] : [],
       userAccessToken: async () => {
         if (!linked) throw new Error('GitHub is not connected');
@@ -3512,12 +3693,15 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       installationToken: async () => 'installation-token',
       brokerCredentials: async () => ({ env: {} }),
       repositoryCollaborators: async (repository: { name: string }) => repository.name !== 'project-wiki'
-        ? [{ login: 'srajma', role: 'admin' }, ...(options.manage && visible.has(SLUG) ? [{ login: 'octo-member', role: 'push' }] : [])]
+        ? [{ login: 'srajma', role: 'admin' }, ...(options.creatorAdmin ? [{ login: 'octo-admin', role: 'admin' }] : []),
+          ...((options.manage || options.creatorAdmin) && visible.has(SLUG) ? [{ login: 'octo-member', role: 'push' }] : [])]
         : [...visible].includes(WIKI_SLUG) ? [{ login: 'octo-member', role: 'push' }] : [],
       repositoryInvitations: async () => [],
-      addRepositoryCollaborator: async (repository: { name: string }) => {
+      addRepositoryCollaborator: async (...args: [{ name: string }, string, string]) => {
+        const [repository] = args;
         if (repository.name === 'project-wiki') return { invitationId: 5 };
-        if (!options.manage) throw new Error('GitHub API 403: Resource not accessible by integration');
+        if (!options.manage && !options.creatorAdmin) throw new Error('GitHub API 403: Resource not accessible by integration');
+        added.push(args);
         return { invitationId: 6 };
       },
       acceptRepositoryInvitation: async (...args: unknown[]) => {
@@ -3534,7 +3718,9 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
         return true;
       },
     };
-    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    // No tavya role gives @octo-member the code repository: only its admins can.
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app, ':memory:',
+      options.creatorAdmin ? { authorization: async () => ({ capabilitiesAsync: async () => [] }) } : {});
     (await core.store.claimPersonalOrganization('owner'));
     const project = (await core.store.createProject('Wiki access'));
     (await core.store.setOrganizationMembership(project.organizationId!, 'member', 'member'));
@@ -3558,10 +3744,10 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
       return { name, repo, root: repo, branch, base: 'main', target: 'main', localPath: repo, sourceAuthority: 'origin',
         ...(role ? { role } : {}) };
     };
-    const repos = [await checkout('widgets', SLUG), await checkout('project-wiki', WIKI_SLUG, 'project-wiki')];
+    const repos = [await checkout('widgets', SLUG), ...(options.creatorAdmin ? [] : [await checkout('project-wiki', WIKI_SLUG, 'project-wiki')])];
     const handle = { id: task.id, kind: 'worktree', root: repos[0]!.root, workdir: repos[0]!.root, branch, base: 'main',
       repo: repos[0]!.repo, meta: { projectId: project.id }, repos } as any;
-    return { core, gh, visible, accepted, handle, task };
+    return { core, gh, visible, accepted, added, handle, task, organizationId: project.organizationId! };
   }
 
   it('gives the task\'s creator access to the project wiki, then opens its pull request', async () => {
@@ -3586,13 +3772,13 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
   it('opens the pull request as the App for a creator with no GitHub account, naming them', async () => {
     const { core, gh, handle, task } = await setup({ github: 'none' });
     core.store.connectUserNames(() => [{ id: 'member', name: 'Mira Member', email: 'mira@example.com' }]);
-    const opened = await core.openPr(handle, 'main', { title: 'Member task', summary: 'Changed the intro.' });
+    const opened = await core.openPr(handle, 'main', { title: 'Member task', description: 'Changed the intro.' });
     expect(opened.map((pr: TaskPullRequest) => pr.slug)).toEqual([SLUG, WIKI_SLUG]);
     expect(gh.prs.map((pr) => pr.body)).toEqual([
       expect.stringContaining('Requested in tavya by Mira Member'),
       expect.stringContaining('Requested in tavya by Mira Member'),
     ]);
-    expect(gh.prs[0].body).toMatch(/^Changed the intro\./);
+    expect(gh.prs[0].body).toMatch(/^<!-- tavya:description [0-9a-f]{32} -->\nChanged the intro\./);
     expect(gh.tokens).toContain('Bearer installation-token');
     expect(gh.tokens).not.toContain('Bearer member-token');
     const events = (await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'pr.opened-by-app');
@@ -3648,6 +3834,33 @@ describe('Pull requests opened as a person who cannot see the repository', () =>
     });
     const events = (await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'repository-access.approval-requested');
     expect(events.map((event: any) => event.payload)).toEqual([expect.objectContaining({ slug: SLUG, login: 'octo-member', recipients: ['owner'] })]);
+  });
+
+  it('opens the pull request at once when its Authorizer\'s "Approve all I hold" gives access to a repository they administer', async () => {
+    const { core, gh, visible, accepted, added, handle, task, organizationId } = await setup({ creatorAdmin: true });
+    visible.delete(SLUG);
+    // Its creator is its Authorizer (the default), opted in; their other account administers the repository.
+    await core.store.claimTaskStart(task.id, { authorizer: ['@creator'] }, 'start');
+    await core.store.kvSet(`auto-approve:member:${organizationId}`, 'on');
+    const opened = await core.openPr(handle, 'main', { title: 'Member task' });
+    expect(opened.map((pr: TaskPullRequest) => pr.slug)).toEqual([SLUG]);
+    expect(gh.prs.map((pr) => pr.repo)).toEqual([SLUG]);
+    // Write access for the task's account, no more, accepted as them.
+    expect(added).toEqual([[expect.objectContaining({ name: 'widgets' }), 'octo-member', 'push']]);
+    expect(accepted).toContainEqual(['member', 'member-account', 6]);
+    const types = (await core.store.eventsSince(task.id, 0)).map((event: any) => event.type);
+    expect(types).not.toContain('repository-access.approval-requested');
+    expect((await core.store.eventsSince(task.id, 0)).filter((event: any) => event.type === 'repository-access.approval-resolved')
+      .map((event: any) => event.payload)).toEqual([expect.objectContaining({ action: 'approve', by: 'member', automatic: true })]);
+  });
+
+  it('without the opt-in, the same request waits for a person', async () => {
+    const { core, visible, added, handle, task } = await setup({ creatorAdmin: true, adminInOrganization: true });
+    visible.delete(SLUG);
+    await core.store.claimTaskStart(task.id, { authorizer: ['@creator'] }, 'start');
+    await expect(core.openPr(handle, 'main', { title: 'Member task' })).rejects.toMatchObject({
+      type: 'github-repository-access', message: `GitHub account octo-member can't see ${SLUG}. Asked srajma to give octo-member access; the task continues once they approve.` });
+    expect(added).toEqual([]);
   });
 
   it('withdraws what it asked the admins once the creator can see the repository', async () => {

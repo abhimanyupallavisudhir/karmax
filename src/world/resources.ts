@@ -1,5 +1,8 @@
+import { phase } from '../util/phases.js';
+import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import { dataSize, setupPhase, setupProgress } from './setup-log.js';
 import { ProviderOutage } from '../agent/limits.js';
 import { transferResourceChunk } from './resource-transfer.js';
 import { forEachConcurrent } from '../util/async-batch.js';
@@ -13,7 +16,7 @@ import type { Client } from '@temporalio/client';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { organizationScope } from '../autonomy/vault-keys.js';
 import type { IgnoredResourceInventory, Project, ResourceAttachment, ResourceAccess, ResourceCandidate,
-  PullRequestData, ResourceChangeSummary, ResourceLease, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation } from '../domain/types.js';
+  PullRequestData, ResourceChangeSummary, ResourceLease, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation, FileActivityChange, FileActivityInput } from '../domain/types.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { StorageLocationService } from '../store/storage-locations.js';
 import type { Store } from '../store/db.js';
@@ -33,25 +36,34 @@ import { handleRef, recordSecretRefs } from '../autonomy/task-secrets.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { dataFilledDisk, ComputerUnfit } from '../domain/computer-limits.js';
 import { checkWorldDisk, describeDisk, diskWasFull, isDiskFullMessage } from './disk.js';
-import { onDemandResource } from './data-disk.js';
+import { filesTopLevelData, onDemandResource, type DataSizer } from './data-disk.js';
+import { choosableResource, dataChoiceOf, onDemandChoice, type DataChoice } from '../domain/task-data.js';
 import { expandPath } from '../util/expand.js';
 import { managedRepoPath } from './worktree.js';
 import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, type Parts, type PartsCapture,
+import { EditRefused, nativeReads, type FileEdit, type NativeRepository } from './restic-native/index.js';
+import { trashExits } from '../store/file-trash.js';
+import { UploadError } from './resumable-uploads.js';
+import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, type FileUploadRow } from '../store/file-uploads.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
+import { ResourceEdge } from './resource-edge.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
+import { changesFromDiff, validActor, type FileActivityVia } from '../domain/file-activity.js';
 import { checkpointStale } from './checkpoint-staleness.js';
-import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
+import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, partStampKey, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
 import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './resource-merge-undo.js';
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
-import { installTool, mergeParts, partChanges, readFetched, readGrant, readManifest, removeGrants, saveParts, topLevel,
-  writeFetched, writeGrant, writeManifest } from './resource-on-demand.js';
+import { fetchedEntry, installTool, mergeParts, otherPlaces, ownEntries, partChanges, partialParts, readFetched, readFetchedEntries, readGrant, readManifest,
+  parsePartStamps, readPartStamps, removeGrants, restorePartial, saveParts, topLevel, worldPlaces, writeFetched, writeGrant, writeManifest,
+  type OtherPlaces, type PartStamps } from './resource-on-demand.js';
 
 const COPY_GLOB_SECRET_BYTES = 64 * 1024;
 const PACK_BYTES = CHUNK_BYTES;
@@ -453,6 +465,20 @@ export class WorkspaceConflict extends Error {
 
 export { WorldNotRunningError };
 
+interface PendingFileWrite {
+  batch: FileEdit[];
+  activity: { actor?: string; via?: FileActivityInput['via'] };
+  /** Trash items this batch brings back: out of Trash with its version, if the batch applies. */
+  restores?: string[];
+  resolve(value: { revisionId: string; changes: FileActivityChange[] }): void;
+  reject(error: unknown): void;
+}
+
+/** Which part of an on-demand version a top-level entry is in (as ResticResources.split cuts them). */
+function partOfNode(node: { name: string; type: string }): string {
+  return node.type === 'dir' && validPartName(node.name) && node.name !== ROOT_PART ? node.name : ROOT_PART;
+}
+
 /** A data version too large to restore on the host to change a file of it. */
 export class ResourceTooLargeError extends Error {
   constructor(name: string) { super(`${name} is too large to change here: change it in a task.`); }
@@ -466,7 +492,12 @@ export class ProjectResourceService {
   readonly restic: ResticResources;
   readonly repositoryServer: ResourceRepositoryServer;
   private loopback?: Promise<string>;
-  private edge?: () => string | undefined;
+  /** Whether saves go through the Cloudflare edge or straight here (resource-edge.ts). */
+  readonly edgeRoute?: ResourceEdge;
+  /** Derived files (thumbnails, previews; src/platform/derivations.ts): told after a prune, which may have removed the last copy of
+   * some content, and when a resource's repositories go — so derived objects go with what they were made of. */
+  derivedFiles?: { pruned(repository: string, native: () => Promise<NativeRepository>): Promise<unknown>; removed(repositories: readonly string[]): Promise<unknown>;
+    projectRemoved(projectId: string): Promise<unknown> };
 
   /** `repositories.world` is where a remote sandbox reaches the repositories
    * (the public URL); this host's own restic uses a loopback port. */
@@ -490,13 +521,15 @@ export class ProjectResourceService {
       if (!fallback) throw new Error('resource storage is not configured');
       return fallback;
     };
-    this.edge = repositories.edge;
+    if (repositories.edge) this.edgeRoute = new ResourceEdge({ store, url: () => repositories.edge?.() });
     const tokens = new RepositoryTokens(broker);
     this.repositoryServer = new ResourceRepositoryServer({ store, tokens, objects, edge: () => !!repositories.edge?.(),
       ...(repositories.proxyReads ? { proxyReads: true } : {}) });
     this.restic = new ResticResources({ store, broker, tokens, locationOf, objects,
       endpoints: { host: () => this.loopbackUrl(),
-        world: (handle) => repositories.edge?.() ?? repositories.world?.(handle),
+        // Reads skip the edge: it carries upload bytes and nothing else (RepositoryEndpoints.world).
+        world: (handle) => repositories.world?.(handle) ?? repositories.edge?.(),
+        ...(this.edgeRoute ? { edge: this.edgeRoute } : {}),
         direct: (repository) => this.repositoryServer.directUploads(repository.name) },
       ...(repositories.cacheDir ? { cacheDir: repositories.cacheDir } : {}) });
     if (engine instanceof ObjectSnapshotEngine) engine.setAttachmentResolver(async (id) => (await store.getResourceAttachment(id)));
@@ -569,7 +602,7 @@ export class ProjectResourceService {
     const ephemeralPaths = new Set<string>(Array.isArray(world.handle.meta?.ephemeralPaths)
       ? world.handle.meta!.ephemeralPaths as string[] : []);
     const projections: Record<string, { target: string; revisionId?: string; access: string; onDemand?: true; name?: string;
-      bytes?: number; files?: number; parts?: number; held?: number }> = {};
+      bytes?: number; files?: number; parts?: number; held?: number; chosen?: string; missing?: string[] }> = {};
     let compression: boolean | undefined;
     type Restore = { attachment: ResourceAttachment; lease: { id: string }; target: string; revisionId: string; revision: ResourceRevision };
     const restores: Restore[] = [];
@@ -585,8 +618,23 @@ export class ProjectResourceService {
         scopeKey: `project:${projectId}`, detail: { attachmentId: attachment.id, leaseId: lease.id,
           revisionId, access: attachment.access, worldGeneration: generation } }));
     };
-    for (const attachment of (await this.store.listResourceAttachments(projectId))) {
+    const attachments = await this.store.listResourceAttachments(projectId);
+    // Every place this world will have, for what a resource at its root never holds (wiki features/project-files).
+    const places = worldPlaces(world.handle, attachments.flatMap((attachment) => {
+      const location = attachment.target.kind === 'path' ? attachment.target : secretLocation(attachment);
+      const target = location && !absentRepository(world.handle, attachment) ? attachmentPath(world.handle, attachment, location) : undefined;
+      return target ? [target] : [];
+    }));
+    // What of each resource the task chose to get (wiki features/resource-storage § A task chooses its data).
+    const taskParams = (await this.store.getTask(taskId))?.params as Record<string, unknown> | undefined;
+    for (const attachment of attachments) {
       options.signal?.throwIfAborted();
+      // Files' top-level data lives at the world's root: never inside a checkout there (a world made before it, with one repository).
+      if (filesTopLevelData(attachment) && worldRepos(world.handle).some((repo) => repo.root === world.handle.root)) {
+        await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+          `resource "${attachment.name}" (the project's top-level files) is not here: this world's root is a repository checkout` } });
+        continue;
+      }
       const missing = absentRepository(world.handle, attachment);
       if (missing) {
         await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
@@ -611,12 +659,20 @@ export class ProjectResourceService {
           }
           await settle(attachment, lease, undefined, revisionId);
         } else if (isSnapshotDriver(attachment.driver)) {
-          const target = attachment.target.kind === 'path' ? worldLocationPath(world.handle, attachment.target) : undefined;
+          const target = attachment.target.kind === 'path' ? attachmentPath(world.handle, attachment, attachment.target) : undefined;
           if (!target) throw new Error(`resource "${attachment.name}" requires a path target`);
-          if (onDemand(attachment)) {
+          const choice = choosableResource(attachment) ? dataChoiceOf(taskParams, attachment.id) : undefined;
+          if (onDemand(attachment) || onDemandChoice(choice)) {
             if (target !== '.') await ensureWorldExcluded(world, target);
-            // Its listing, not its bytes: only the parts this task had fetched before it parked come back.
-            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, options.signal);
+            // A ready image's copy of another version is stale: this world fetches what it needs instead.
+            const image = options.overImage?.[attachment.id];
+            const imageHolds = Boolean(image && image.target === target && image.revisionId === revisionId);
+            if (image && !imageHolds && target !== '.')
+              await world.exec('bash', ['-c', 'chmod -R u+w -- "$1" 2>/dev/null; rm -rf -- "$1"', 'fresh', path.posix.join(world.handle.root, target)],
+                { cwd: world.handle.root });
+            // Its listing, not its bytes: what the task chose, or what it held when it last parked, comes back.
+            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, otherPlaces(target, places),
+              options.signal, imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'));
             projections[attachment.id] = { target, revisionId, access: attachment.access, onDemand: true, ...listing };
             await settle(attachment, lease, target, revisionId);
           } else if (revisionId) {
@@ -664,6 +720,7 @@ export class ProjectResourceService {
       const durationMs = Math.max(0, Math.round(tookMs));
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: begun.has(entry) ? begun.get(entry)! + durationMs : Date.now(),
         payload: { attachmentId: entry.attachment.id, revisionId: entry.revisionId, durationMs } });
+      reachedBytes.set(entry, Number(entry.revision.bytes) || 0);
       await settle(entry.attachment, entry.lease, entry.target, entry.revisionId, madeReadOnly);
       unsettled.delete(entry);
     };
@@ -687,6 +744,7 @@ export class ProjectResourceService {
           options.signal?.throwIfAborted();
           await timed('resource.transfer', () => transferResourceChunk(world, relativeOf(file), data, offset,
             { compress: compression, signal: options.signal }));
+          reachedBytes.set(entry, (reachedBytes.get(entry) ?? 0) + data.length);
           progress();
         }, options), { itemId: attachment.id });
         await restored(entry, performance.now() - began, false);
@@ -703,7 +761,22 @@ export class ProjectResourceService {
     };
     const kept = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && held(entry));
     const restic = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && !held(entry));
-    const restoreAll = async (progress: () => void) => {
+    // How far restoring has got, as the setup under way shows it (setup-log.ts):
+    // finished copies whole, running ones as far as they have got.
+    const totalBytes = restores.reduce((sum, entry) => sum + (Number(entry.revision.bytes) || 0), 0);
+    const reachedBytes = new Map<Restore, number>();
+    const restoredSoFar = () => {
+      const bytes = [...reachedBytes.values()].reduce((sum, value) => sum + value, 0);
+      void setupProgress(totalBytes ? `${dataSize(Math.min(bytes, totalBytes))} of ${dataSize(totalBytes)}`
+        : `${restores.length - unsettled.size} of ${restores.length}`);
+    };
+    const restoreAll = async (moved: () => void) => {
+      const progress = (reached?: { index: number; bytes: number }) => {
+        moved();
+        const entry = reached ? restic[reached.index] : undefined;
+        if (entry) reachedBytes.set(entry, Math.max(reachedBytes.get(entry) ?? 0, reached!.bytes));
+        restoredSoFar();
+      };
       for (const entry of kept) {
         await announce(entry, Date.now());
         await restored(entry, 0, true);
@@ -721,12 +794,20 @@ export class ProjectResourceService {
         finished: async (index, tookMs, error) => {
           if (error) await failed(restic[index]!);
           else await restored(restic[index]!, tookMs, true);
+        },
+        // Kept even when resuming succeeds: the cause would be lost otherwise (2026-12-14).
+        resumed: async (index, error) => {
+          await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+            `Restoring ${restic[index]!.attachment.name} stopped partway; it was resumed in place. ${error.message}`,
+            attachmentId: restic[index]!.attachment.id } });
         } }), { worldKind: world.handle.kind, operation: `${restic.length} resources` });
       await forEachConcurrent(restores.filter((entry) => entry.revision.engine !== RESTIC_ENGINE), (entry) => legacyOne(entry, progress),
         HOST_RESTORES_AT_ONCE);
     };
     try {
       if (excluded.length) await ensureWorldExcluded(world, excluded);
+      if (restores.length) await setupPhase('data', 'Restoring project data', totalBytes ? dataSize(totalBytes)
+        : `${restores.length} ${restores.length === 1 ? 'copy' : 'copies'}`);
       // Restoring takes as long as the data needs, not world setup's budget,
       // as long as it keeps moving (setup-clock.ts; pramana #191: 31 GB).
       await (options.clock && restores.length ? options.clock.offClock(restoreAll) : restoreAll(() => {}));
@@ -767,7 +848,7 @@ export class ProjectResourceService {
     for (const attachment of await this.store.listResourceAttachments(projectId)) {
       if (isSecretLike(attachment) || !isSnapshotDriver(attachment.driver) || onDemand(attachment) || !attachment.currentRevisionId) continue;
       if (absentRepository(world.handle, attachment) || attachment.target.kind !== 'path') continue;
-      const target = worldLocationPath(world.handle, attachment.target);
+      const target = attachmentPath(world.handle, attachment, attachment.target);
       if (!target || target === '.' || target.startsWith('..')) continue;
       const revision = await this.store.getResourceRevision(attachment.currentRevisionId);
       if (!revision || revision.engine !== RESTIC_ENGINE) continue;
@@ -792,11 +873,13 @@ export class ProjectResourceService {
       { revisionId: entry.revision.id, target: entry.target, bytes: Math.max(0, Number(entry.revision.bytes) || 0) }]));
   }
 
-  /** An on-demand resource in a new world: the parts this task held when it
-   * last parked are restored (none for anyone else: a sub-task fetches what it
-   * needs), and `tavya-data` gets the listing and a grant to fetch the rest. */
+  /** An on-demand resource in a new world: what this task held when it last
+   * parked comes back, else what it chose (a sub-task fetches what it needs),
+   * and `tavya-data` gets the listing and a grant to fetch the rest. `held`:
+   * a ready image already holds all of it. */
   private async materializeOnDemand(world: World, taskId: string, attachment: ResourceAttachment, target: string, leaseId: string,
-    revisionId: string | undefined, signal?: AbortSignal): Promise<{ name: string; bytes: number; files: number; parts: number; held: number }> {
+    revisionId: string | undefined, others: OtherPlaces, signal: AbortSignal | undefined, choice: DataChoice | 'held')
+    : Promise<{ name: string; bytes: number; files: number; parts: number; held: number; chosen?: string; missing?: string[] }> {
     const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
     if (revisionId && !revision) throw new Error(`resource "${attachment.name}" revision is missing`);
     const parts = revision ? await this.partsOf(attachment, revision) : {};
@@ -804,27 +887,49 @@ export class ProjectResourceService {
     const absolute = path.posix.join(world.handle.root, target);
     const made = await world.exec('mkdir', ['-p', '--', absolute], { cwd: world.handle.root });
     if (made.code !== 0) throw new Error(`could not create ${target}: ${made.stderr.trim()}`);
-    const held = (await this.heldBefore(taskId, attachment.id)).filter((name) => parts[name]);
-    if (held.length) {
+    // What it held when it last parked; a world never made yet starts with what the task chose and the parts holding the files
+    // attached to it (Files' Start a task with it…: wiki features/project-files § Ask and tasks on files).
+    const before = choice === 'held' ? Object.keys(parts) : await this.heldBefore(taskId, attachment.id);
+    const chosen = choice === 'all' ? Object.keys(parts) : choice === 'none' || choice === 'held' ? [] : choice;
+    const wanted = before ?? [...new Set([...chosen, ...await this.attachedParts(taskId, attachment, target, Object.keys(parts))])];
+    // Each wanted path is a part whole, or a path inside one; what the version lacks is said, not fetched.
+    const whole: string[] = []; const inPart = new Map<string, string[]>(); const missing: string[] = [];
+    for (const entry of wanted) {
+      // Another place in its folder (a checkout, other data) is never one of its parts.
+      if (others.names.includes(entry.split('/')[0]!)) continue;
+      if (parts[entry]) { whole.push(entry); continue; }
+      const part = entry.startsWith('./') ? ROOT_PART : entry.includes('/') ? entry.slice(0, entry.indexOf('/')) : ROOT_PART;
+      const relative = entry.startsWith('./') ? entry.slice(2) : entry;
+      if (!parts[part] || (part === ROOT_PART && relative.includes('/'))) { missing.push(entry); continue; }
+      inPart.set(part, [...(inPart.get(part) ?? []), relative]);
+    }
+    for (const name of whole) inPart.delete(name);
+    const bytes = whole.reduce((sum, name) => sum + parts[name]!.bytes, 0);
+    if (choice !== 'held' && (whole.length || inPart.size)) {
       const startedAt = Date.now();
       const began = performance.now();
       await this.store.appendEvent({ taskId, type: 'world.resource-restoring', ts: startedAt, payload: { attachmentId: attachment.id, revisionId,
-        bytes: held.reduce((sum, name) => sum + parts[name]!.bytes, 0), files: held.reduce((sum, name) => sum + parts[name]!.files, 0) } });
-      for (const name of held) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
+        bytes, files: whole.reduce((sum, name) => sum + parts[name]!.files, 0) } });
+      for (const name of whole) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
         { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); } }), { itemId: attachment.id });
+      for (const [name, paths] of inPart) await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
+        parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); } }),
+        { itemId: attachment.id });
       const durationMs = Math.round(performance.now() - began);
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: startedAt + durationMs,
         payload: { attachmentId: attachment.id, revisionId, durationMs } });
     }
-    await this.writeDataFiles(world, attachment, target, repository, parts, held);
-    // For the agent's prompt: what there is, and how much of it is here.
-    return { name: attachment.name, ...partsTotals(parts), parts: Object.keys(parts).length,
-      held: held.reduce((sum, name) => sum + parts[name]!.bytes, 0) };
+    if (missing.length) await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+      `${attachment.name} has no ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', …' : ''}: not fetched (tavya-data ls shows what there is)` } });
+    await this.writeDataFiles(world, attachment, target, repository, parts, whole, others, inPart);
+    // For the agent's prompt: what there is, how much of it is here, and what the task chose.
+    return { name: attachment.name, ...partsTotals(parts), parts: Object.keys(parts).length, held: bytes,
+      ...(before === undefined && Array.isArray(choice) ? { chosen: choice.join(', ') } : {}), ...(missing.length ? { missing } : {}) };
   }
 
   /** What `tavya-data` works from: the version's parts, the parts here, the grant. */
   private async writeDataFiles(world: World, attachment: ResourceAttachment, target: string, repository: Repository, parts: Parts,
-    held?: Iterable<string>): Promise<void> {
+    held?: Iterable<string>, others?: OtherPlaces, partial?: Map<string, string[]>): Promise<void> {
     await ensureWorldExcluded(world, '.karmax-injection').catch(() => undefined);
     const reader = await this.restic.worldReader(world, repository);
     await installTool(world);
@@ -832,8 +937,9 @@ export class ProjectResourceService {
     this.grants.set(`${world.handle.id}\0${attachment.id}`, { expiresAt: reader.expiresAt, base: reader.env.RESTIC_REPOSITORY! });
     await writeManifest(world, { version: 1, attachmentId: attachment.id, name: attachment.name, path: path.posix.join(world.handle.root, target),
       label: attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name, access: attachment.access,
-      restic: reader.binary, parts, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) });
-    if (held) await writeFetched(world, attachment.id, held);
+      restic: reader.binary, parts, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}),
+      ...(others && (others.names.length || others.inside.length) ? { others } : {}) });
+    if (held) await writeFetched(world, attachment.id, held, partial ?? new Map());
   }
   private grants = new Map<string, { expiresAt: number; base: string }>();
 
@@ -859,12 +965,37 @@ export class ProjectResourceService {
     }
   }
 
-  /** The parts a task held when it last parked (kv `resource-fetched:<task>:<attachment>`). */
-  private async heldBefore(taskId: string, attachmentId: string): Promise<string[]> {
+  /** The parts a task held when it last parked (kv `resource-fetched:<task>:<attachment>`); undefined before its world first parked. */
+  private async heldBefore(taskId: string, attachmentId: string): Promise<string[] | undefined> {
+    const recorded = await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`);
+    if (recorded === undefined || recorded === null) return undefined;
     try {
-      const value = JSON.parse((await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`)) ?? '[]');
-      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : [];
+      const value = JSON.parse(recorded);
+      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string' && fetchedEntry(name)) : [];
     } catch { return []; }
+  }
+
+  /** The parts of an on-demand resource mounted at `target` that hold a task's attached files of its own project (`params.projectFiles`). */
+  private async attachedParts(taskId: string, attachment: ResourceAttachment, target: string, names: readonly string[]): Promise<string[]> {
+    const task = await this.store.getTask(taskId).catch(() => undefined);
+    let refs: ReturnType<typeof parseProjectFileRefs>;
+    try { refs = parseProjectFileRefs(task?.params?.projectFiles); } catch { return []; }
+    if (!task || !refs) return [];
+    return partsHolding(refs.filter((ref) => ref.projectId === task.projectId).map((ref) => ref.path), target, names);
+  }
+
+  /** Exact sizes of what a task's setup restores (data-disk.ts): a version's
+   * parts, splitting one saved whole, and the bytes of paths inside a part. */
+  dataSizer(): DataSizer {
+    return {
+      parts: (attachment, revision) => this.partsOf(attachment, revision),
+      pathBytes: async (attachment, revision, part, paths) => {
+        const parts = await this.partsOf(attachment, revision);
+        if (!parts[part]) return 0;
+        const nodes = await this.restic.nodes(this.restic.of(attachment, revision), parts[part]!.snapshot, paths);
+        return nodes.reduce((sum, node) => sum + (node.type === 'file' ? node.size : 0), 0);
+      },
+    };
   }
 
   /** Restore a version, whole or every part of it. */
@@ -1081,12 +1212,208 @@ export class ProjectResourceService {
     } finally { await fs.promises.rm(scratch, { recursive: true, force: true }); }
   }
 
-  async importDirectory(attachmentId: string, source: string): Promise<ResourceRevision> {
+  /** `activity`: who saves it and how, for the file activity log (Files: `files`/`offline`; an import: `import`). */
+  async importDirectory(attachmentId: string, source: string, activity?: { actor: string; via: FileActivityVia }): Promise<ResourceRevision> {
     const root = path.resolve(source);
     const stat = await fs.promises.stat(root);
-    if (stat.isDirectory()) return this.importPath(attachmentId, root, '.');
-    if (stat.isFile()) return this.importPath(attachmentId, path.dirname(root), path.basename(root));
+    if (stat.isDirectory()) return this.importPath(attachmentId, root, '.', undefined, activity);
+    if (stat.isFile()) return this.importPath(attachmentId, path.dirname(root), path.basename(root), undefined, activity);
     throw new Error('resource import source must be a regular file or directory');
+  }
+
+  /**
+   * Change a data resource's files natively (wiki planned/files-drive D1):
+   * `batch` (applied whole, or refused with EditRefused) becomes part of its
+   * next version, written by tavya's restic writer without restoring
+   * anything: only the bytes it adds and the trees on its way are stored.
+   * Batches arriving while a version is being written go into the next one
+   * (of the same actor and route), so a burst of uploads makes a handful of
+   * versions; each caller still hears of its own batch. The version is
+   * recorded with its file changes (`activity`) and made current only if the
+   * current version is still the one it was written on; otherwise it is
+   * written again on the new one. A version in another storage location than
+   * new ones are saved in cannot be changed this way (NativeWriteUnavailable).
+   */
+  changeFiles(attachmentId: string, batch: FileEdit[], activity?: { actor?: string; via?: FileActivityInput['via']; restores?: string[] })
+    : Promise<{ revisionId: string; changes: FileActivityChange[] }> {
+    return new Promise((resolve, reject) => {
+      let queue = this.fileWrites.get(attachmentId);
+      if (!queue) this.fileWrites.set(attachmentId, queue = { pending: [], running: false });
+      const { restores, ...rest } = activity ?? {};
+      queue.pending.push({ batch, activity: rest, ...(restores?.length ? { restores } : {}), resolve, reject });
+      if (!queue.running) void this.drainFileWrites(attachmentId, queue);
+    });
+  }
+
+  /** The writes of `round` whose folder deletes (`seen`) find nothing logged inside since; the others refused (409). */
+  private async refuseUnseen(attachment: ResourceAttachment, round: PendingFileWrite[]): Promise<PendingFileWrite[]> {
+    const kept: PendingFileWrite[] = [];
+    for (const write of round) {
+      let refused: string | undefined;
+      for (const edit of write.batch)
+        if (edit.op === 'delete' && edit.seen !== undefined && await this.store.fileActivityChangedUnder(attachment.projectId, attachment.id, edit.path, edit.seen)) {
+          refused = edit.path; break;
+        }
+      if (refused === undefined) kept.push(write);
+      else write.reject(new EditRefused(`${refused.split('/').pop()} changed since you saw it.`, 'conflict'));
+    }
+    return kept;
+  }
+
+  /**
+   * Put back files or folders of earlier versions (Versions and Trash, wiki
+   * planned/files-drive D3, D4): each item's node, read from its version
+   * (which must still exist: its revision row, and its snapshot under the
+   * write's lock), is grafted at `to` in the next version — no bytes move,
+   * the blobs are the repository's already, so it costs what a rename does.
+   * Items arriving together go into one version (changeFiles' coalescing);
+   * each is applied or refused on its own. `restores`: the Trash item it
+   * brings back (out of Trash in the version's transaction).
+   */
+  async restoreFiles(attachmentId: string, items: ReadonlyArray<{ revisionId: string; path: string; to: string; expect?: string; free?: boolean; restores?: string }>,
+    activity: { actor: string; via?: FileActivityInput['via'] }): Promise<Array<{ ok: true; revisionId: string; path: string } | { ok: false; error: unknown }>> {
+    const attachment = await this.requiredAttachment(attachmentId);
+    // KARMAX_RESTIC_NATIVE=0 (the escape hatch): a graft needs the native writer; each item says so (Versions, Trash).
+    if (!nativeReads()) return items.map(() => ({ ok: false as const, error: new NativeWriteUnavailable(attachment.name, 'off') }));
+    const repository = await this.restic.current(attachment);
+    return Promise.all(items.map(async (item) => {
+      try {
+        const revision = await this.store.getResourceRevision(item.revisionId);
+        if (!revision || revision.attachmentId !== attachmentId) throw new EditRefused('That version is no longer kept.', 'missing');
+        if (revision.engine !== RESTIC_ENGINE) throw new EditRefused('That version is in an older storage format: restore it whole in Settings.', 'refused');
+        if (this.restic.of(attachment, revision).name !== repository.name) throw new NativeWriteUnavailable(attachment.name);
+        const ref = storedRef(revision);
+        const top = item.path.split('/')[0]!;
+        const snapshot = ref.snapshot ?? (ref.parts?.[top] && top !== ROOT_PART ? ref.parts[top]!.snapshot : ref.parts?.[ROOT_PART]?.snapshot);
+        if (!snapshot) throw new EditRefused(`${item.path} is not in that version any more.`, 'missing');
+        const { revisionId, changes } = await this.changeFiles(attachmentId, [{ op: 'graft', path: item.to, from: { snapshot, path: item.path },
+          ...(item.expect ? { expect: item.expect } : {}), ...(item.free ? { free: true } : {}) }],
+        { ...activity, ...(item.restores ? { restores: [item.restores] } : {}) });
+        // Where it landed: the graft's own row comes last (folders made on its way before it).
+        return { ok: true as const, revisionId, path: changes.at(-1)?.path ?? item.to };
+      } catch (error) { return { ok: false as const, error }; }
+    }));
+  }
+
+  private readonly fileWrites = new Map<string, { pending: PendingFileWrite[]; running: boolean }>();
+
+  private async drainFileWrites(attachmentId: string, queue: { pending: PendingFileWrite[]; running: boolean }): Promise<void> {
+    queue.running = true;
+    try {
+      while (queue.pending.length) {
+        // One version records one actor and route: the others' batches go into the next.
+        const first = queue.pending[0]!;
+        const key = (write: PendingFileWrite) => `${write.activity.actor ?? ''}\n${write.activity.via ?? ''}`;
+        const round = queue.pending.filter((write) => key(write) === key(first));
+        queue.pending = queue.pending.filter((write) => key(write) !== key(first));
+        try { await this.writeFileRound(attachmentId, round); }
+        catch (error) { for (const write of round) write.reject(error); }
+      }
+    } finally {
+      queue.running = false;
+      if (!queue.pending.length) this.fileWrites.delete(attachmentId);
+      else void this.drainFileWrites(attachmentId, queue);
+    }
+  }
+
+  /**
+   * A Trash item brought back once, however often it is asked (a double-click,
+   * two tabs, an agent's retry): one already out of Trash answers where it
+   * landed (or "Not in Trash" when it was deleted forever) and is not grafted
+   * again; a second ask in the same round follows the first's answer. This
+   * queue serializes an attachment's writes on this server, so the check
+   * holds until the version is recorded.
+   */
+  private async oncePerTrashItem(round: PendingFileWrite[]): Promise<PendingFileWrite[]> {
+    const ids = round.flatMap((write) => write.restores ?? []);
+    if (!ids.length) return round;
+    const out = await trashExits(this.store.db, ids);
+    const leaders = new Map<string, PendingFileWrite>();
+    const kept: PendingFileWrite[] = [];
+    for (const write of round) {
+      const id = write.restores?.[0];
+      if (id === undefined) { kept.push(write); continue; }
+      const exit = out.get(id);
+      if (exit?.how === 'restored') { write.resolve({ revisionId: exit.version ?? '', changes: [{ path: exit.path ?? '', op: 'add' }] }); continue; }
+      if (exit) { write.reject(new EditRefused('Not in Trash.', 'missing')); continue; }
+      const leader = leaders.get(id);
+      if (leader) {
+        const [resolve, reject] = [leader.resolve, leader.reject];
+        leader.resolve = (value) => { resolve(value); write.resolve(value); };
+        leader.reject = (error) => { reject(error); write.reject(error); };
+        continue;
+      }
+      leaders.set(id, write);
+      kept.push(write);
+    }
+    return kept;
+  }
+
+  private async writeFileRound(attachmentId: string, asked: PendingFileWrite[]): Promise<void> {
+    let round = await this.oncePerTrashItem(asked);
+    if (!round.length) return;
+    for (let attempt = 0; ; attempt++) {
+      const attachment = await phase('data.attachment', () => this.requiredAttachment(attachmentId));
+      if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
+      const current = attachment.currentRevisionId ? await phase('data.attachment', () => this.store.getResourceRevision(attachment.currentRevisionId!)) : undefined;
+      // A folder deleted as a sync client last saw it (`seen`): refused if anything at or under it was logged since. The log
+      // holds every version up to `current` (their rows commit with them); a version made after it fails this round's
+      // promotion, and the round is written again on it and checked again (wiki planned/files-drive P4-2).
+      round = await phase('data.refuse-unseen', () => this.refuseUnseen(attachment, round));
+      if (!round.length) return;
+      if (current && current.engine !== RESTIC_ENGINE)
+        throw new Error(`${attachment.name} is still being converted to the current storage format; try again in an hour.`);
+      const restic = this.restic;
+      const repository = await phase('data.repository', () => restic.current(attachment));
+      if (current && restic.of(attachment, current).name !== repository.name) throw new NativeWriteUnavailable(attachment.name);
+      const ref = current ? storedRef(current) : undefined;
+      const parted = Boolean(ref?.parts) || onDemand(attachment);
+      // A one-file resource's write (path '') replaces its one file, under the name it has.
+      let only: string | undefined;
+      if (round.some((write) => write.batch.some((edit) => (edit.op === 'write' || edit.op === 'graft') && edit.path === ''))) {
+        const entries = ref?.snapshot ? await restic.treeAt(repository, ref.snapshot, '') : undefined;
+        only = entries?.length === 1 ? entries[0]!.name : path.posix.basename(attachment.target.kind === 'path' ? attachment.target.path : '') || attachment.name;
+      }
+      const batches = round.map((write) => only === undefined ? write.batch
+        : write.batch.map((edit) => (edit.op === 'write' || edit.op === 'graft') && edit.path === '' ? { ...edit, path: only! } : edit));
+      const written = await phase('data.write', () => restic.writeFiles(repository, ref && { ...ref, ...(current!.files != null ? { files: current!.files } : {}), bytes: current!.bytes },
+        batches, { quota: true, ...(parted ? { partOf: partOfNode } : {}) }));
+      // A one-file resource's change is of the resource itself: path ''.
+      const changesOf = (changes: FileActivityChange[]) => only === undefined ? changes : changes.map((change) => change.path === only ? { ...change, path: '' } : change);
+      const settle = (revisionId?: string) => written.results.forEach((result, at) => {
+        const write = round[at]!;
+        if (!result.ok) write.reject(result.error);
+        else if (revisionId) write.resolve({ revisionId, changes: changesOf(result.changes) });
+      });
+      if (!written.snapshot && !written.parts) { settle(); return; }
+      const capture = written.parts
+        ? { parts: written.parts, files: written.files, bytes: written.bytes, added: written.added, fresh: written.fresh }
+        : { snapshot: written.snapshot!, files: written.files, bytes: written.bytes, added: written.added };
+      const fields = restic.revisionFields(capture, repository);
+      const changes = written.results.flatMap((result) => result.ok ? changesOf(result.changes) : []);
+      // Where each restored Trash item landed: its graft's own row comes last.
+      const restores = written.results.flatMap((result, at) => result.ok ? (round[at]!.restores ?? [])
+        .map((id) => ({ id, path: changesOf(result.changes).at(-1)?.path ?? '' })) : []);
+      const activity = round[0]!.activity;
+      let revision: ResourceRevision;
+      try {
+        revision = await phase('data.revision', () => this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: current?.id, ...fields,
+          metadata: { files: true } }, current?.id, activity.actor ? { changes, ...activity, ...(restores.length ? { restores } : {}) } : undefined));
+      } catch (error) {
+        await restic.discard(repository, written.fresh);
+        // Changed meanwhile (a task's publication, another server's write): written again on the new current version.
+        const now = await this.store.getResourceAttachment(attachmentId);
+        if (now && (now.currentRevisionId ?? undefined) !== current?.id && attempt < 5) continue;
+        throw error;
+      }
+      await phase('data.usage', async () => this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
+        provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: written.added, unit: 'byte', costMicros: 0,
+        fundingSource: (await this.store.getStorageLocation(fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
+        startedAt: revision.createdAt, endedAt: revision.createdAt,
+        metadata: { attachmentId, revisionId: revision.id, files: capture.files } }));
+      settle(revision.id);
+      return;
+    }
   }
 
   /** The resource's current version, written into `target` on this host (a
@@ -1112,7 +1439,8 @@ export class ProjectResourceService {
   }
 
   /** Save `entry` of a directory on this host as the resource's new current version. */
-  private async importPath(attachmentId: string, directory: string, entry: string, createdByTaskId?: string): Promise<ResourceRevision> {
+  private async importPath(attachmentId: string, directory: string, entry: string, createdByTaskId?: string,
+    activity?: { actor: string; via: FileActivityVia }): Promise<ResourceRevision> {
     const attachment = (await this.requiredAttachment(attachmentId));
     if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources accept files');
     const restic = this.restic;
@@ -1122,15 +1450,52 @@ export class ProjectResourceService {
     const whole = await restic.backupDirectory(directory, repository, { quota: true, entry, ...(parent ? { parent } : {}) });
     const capture = (await this.storedCapture(attachment, repository, whole, current)).capture;
     const fields = restic.revisionFields(capture, repository);
-    const revision = (await this.store.saveResourceRevision({ attachmentId, parentRevisionId: attachment.currentRevisionId,
-      ...fields, metadata: { imported: true }, createdByTaskId }));
-    (await this.store.promoteResourceRevision(attachmentId, revision.id, attachment.currentRevisionId));
+    // What it changed, told from the two versions' trees, goes into the log with it (one transaction).
+    const actor = activity?.actor ?? (createdByTaskId ? `task:${createdByTaskId}` : undefined);
+    const changes = actor ? await this.versionChanges(attachment, current, fields) : undefined;
+    const revision = (await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: attachment.currentRevisionId,
+      ...fields, metadata: { imported: true }, createdByTaskId }, attachment.currentRevisionId,
+      changes && actor ? { changes, actor, via: activity?.via ?? 'import' } : undefined));
     (await this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
       taskId: createdByTaskId, provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: capture.added,
       unit: 'byte', costMicros: 0, fundingSource: (await this.store.getStorageLocation(fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
       startedAt: revision.createdAt, endedAt: revision.createdAt,
       metadata: { attachmentId, revisionId: revision.id, files: capture.files } }));
     return revision;
+  }
+
+  /**
+   * The file changes `to` makes over `from` (the file activity log, wiki
+   * planned/files-drive D2): from the two versions' trees, reading only the
+   * subtrees whose ids differ. A file-shaped resource is its one file (path
+   * ''). Undefined when they cannot be told (another engine, another
+   * repository, a read failing): the version is still saved, without rows —
+   * a write never fails over its log (stated trade-off).
+   */
+  async versionChanges(attachment: ResourceAttachment, from: Pick<ResourceRevision, 'sealedRef' | 'engine'> | undefined,
+    to: Pick<ResourceRevision, 'sealedRef' | 'engine'>): Promise<FileActivityChange[] | undefined> {
+    try {
+      if (to.engine !== RESTIC_ENGINE || (from && from.engine !== RESTIC_ENGINE)) return undefined;
+      const repository = this.restic.of(attachment, to);
+      if (from && this.restic.of(attachment, from).name !== repository.name) return undefined;
+      const diff = await this.restic.diffVersions(repository, from ? storedRef(from) : undefined, storedRef(to));
+      if (fileShaped(attachment)) {
+        const file = diff.find((change) => change.after?.type === 'file');
+        return file ? [{ path: '', op: from ? 'change' : 'add', kind: 'file', ...(file.after?.identity ? { contentId: file.after.identity } : {}),
+          ...(file.after?.size !== undefined ? { size: file.after.size } : {}) }] : [];
+      }
+      return changesFromDiff(diff);
+    } catch (error) {
+      console.warn(`[file activity] ${attachment.name}: could not tell what changed: ${message(error)}`);
+      return undefined;
+    }
+  }
+
+  /** A task's publication as the log records it: by the task, `via: task`. */
+  private async taskActivity(taskId: string, attachment: ResourceAttachment, from: ResourceRevision | undefined,
+    to: Pick<ResourceRevision, 'sealedRef' | 'engine'>): Promise<FileActivityInput | undefined> {
+    const changes = await this.versionChanges(attachment, from, to);
+    return changes ? { changes, actor: `task:${taskId}`, via: 'task' } : undefined;
   }
 
   /** One-time exit ramp for the deprecated host-only copyGlobs setting. The
@@ -1256,12 +1621,74 @@ export class ProjectResourceService {
     await this.restic.forgetUnreferenced(repository, snapshots).catch(() => this.restic.discard(repository, snapshots));
   }
 
+  /** Where an upload into this data stores its parts: the repository new
+   * versions go to, and the storage location whose quota counts them (wiki
+   * features/project-files § Resumable uploads). */
+  async uploadPlace(attachmentId: string): Promise<{ repository: string; storageLocationId?: string }> {
+    const repository = await this.restic.current(await this.uploadAttachment(attachmentId));
+    return { repository: repository.name, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) };
+  }
+
+  /** One part of a resumable upload, stored as blobs of the data's repository and anchored (ResticResources.storeUploadPart). */
+  async storeUploadPart(attachmentId: string, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean): Promise<{ content: string[]; size: number; tail?: string; tailSize: number; tree?: string; anchor: string }> {
+    const attachment = await this.uploadAttachment(attachmentId);
+    return this.restic.storeUploadPart(await this.restic.current(attachment), upload, source, final, { quota: true });
+  }
+
+  /** Anchors an upload no longer needs (replaced by a newer one, or the upload is over): upkeep forgets them, and the next prune frees what only they held. */
+  async discardAnchors(repositoryName: string, anchors: string[]): Promise<void> {
+    const repository = await this.repositoryNamed(repositoryName);
+    if (repository && anchors.length) await this.restic.discard(repository, anchors);
+  }
+
+  /** A resumable upload a change wrote: its row goes, and its anchor (the version names its blobs now). */
+  async usedUpload(upload: FileUploadRow): Promise<void> {
+    if (!(await deleteFileUpload(this.store.db, upload.id, Date.now() + 60_000))) return;
+    if (upload.anchor) await this.discardAnchors(upload.repository, [upload.anchor]);
+  }
+
+  /** The data an upload goes into; removed in Settings meanwhile, the upload is over (410). */
+  private async uploadAttachment(attachmentId: string): Promise<ResourceAttachment> {
+    const attachment = await this.store.getResourceAttachment(attachmentId);
+    if (!attachment || !isSnapshotDriver(attachment.driver)) throw new UploadError('The data this upload was going into is gone.', 410);
+    return attachment;
+  }
+
+  /** Remove an upload (given up, or expired) unless a part is arriving: its
+   * anchor is forgotten and the next prune of its repository reclaims what it stored, and data it made
+   * that never got a version goes with it. False when a part is arriving. */
+  async discardUpload(upload: FileUploadRow, now = Date.now()): Promise<boolean> {
+    if (!(await deleteFileUpload(this.store.db, upload.id, now))) return false;
+    // Its anchor goes at upkeep's next forget, and what only it held at the prune after.
+    if (upload.anchor) await this.discardAnchors(upload.repository, [upload.anchor]);
+    await this.store.kvSet(`restic-prune:${upload.repository}`, String(now));
+    // Data made for uploads (a large file kept as data in a repository's folder) that none of them wrote into yet.
+    const attachment = await this.store.getResourceAttachment(upload.attachmentId);
+    if (attachment && (upload.madeAttachment || (attachment.source as { madeForUpload?: unknown }).madeForUpload === true)
+      && !attachment.currentRevisionId && !(await attachmentHasUploads(this.store.db, attachment.id, upload.id)))
+      await this.deleteAttachment(attachment.id);
+    return true;
+  }
+
+  /** Uploads left past their expiry, removed (their bytes go at the next prune). */
+  async expireUploads(now = Date.now()): Promise<number> {
+    let expired = 0;
+    for (const upload of await expiredFileUploads(this.store.db, now)) {
+      try { if (await this.discardUpload(upload, now)) expired++; }
+      catch (error) { console.warn(`upload ${upload.id}: not removed yet: ${message(error)}`); }
+    }
+    return expired;
+  }
+
   /** Hourly upkeep of the resource repositories: forget snapshots no version
    * names (after a day, so a save in progress is never touched), prune what
    * that freed, and move a batch of versions saved before restic into it
    * (10 GiB a run: the bytes pass through this host). */
   async maintainRepositories(now = Date.now(), options: { convertBytes?: number } = {})
     : Promise<{ forgotten: number; pruned: number; converted: number; keyed: number }> {
+    // Uploads given up by being left: what they stored goes with this run's prune.
+    await this.expireUploads(now);
     // What saves discarded first: known to be unneeded, it need not wait a day.
     let forgotten = await this.restic.forgetDiscarded((name) => this.repositoryNamed(name));
     const byRepository = new Map<string, string[]>();
@@ -1287,10 +1714,13 @@ export class ProjectResourceService {
     for (const { key } of await this.store.kvEntries('restic-prune:')) {
       const repository = await this.repositoryNamed(key.slice('restic-prune:'.length));
       if (!repository) { await this.store.kvDelete(key); continue; }
-      // A save holding the repository makes this wait for the next run.
+      // A save holding the repository makes this wait for the next run. An
+      // upload in progress does not: its anchor snapshot keeps its blobs.
       if (await this.restic.saveInProgress(repository)) continue;
       try { await this.restic.prune(repository); pruned++; }
-      catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); }
+      catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); continue; }
+      await this.derivedFiles?.pruned(repository.name, () => this.restic.native(repository))
+        .catch((error) => console.warn(`resource repository ${repository.name}: derived files not checked: ${message(error)}`));
     }
     return pruned;
   }
@@ -1378,7 +1808,9 @@ export class ProjectResourceService {
     await this.engine.abandonProgress?.(attachment);
     for (const revision of (await this.store.listResourceRevisions(attachmentId)))
       if (revision.engine !== RESTIC_ENGINE) await this.engine.delete?.(revision);
+    const repositories = this.derivedFiles ? [...new Set((await this.store.attachmentRepositoryFiles(attachment.id)).map((file) => file.repository))] : [];
     await this.restic.removeRepositories(attachment);
+    await this.derivedFiles?.removed(repositories).catch((error) => console.warn(`resource ${attachment.id}: derived files not released: ${message(error)}`));
     // Only the resource's own secret is its to delete. A vault item it projects
     // may control a live external account or serve another project, and any
     // other handle belongs to someone else (AU-40).
@@ -1389,6 +1821,7 @@ export class ProjectResourceService {
 
   async deleteProject(projectId: string): Promise<void> {
     for (const attachment of (await this.store.listResourceAttachments(projectId, true))) await this.deleteAttachment(attachment.id);
+    await this.derivedFiles?.projectRemoved(projectId).catch((error) => console.warn(`project ${projectId}: derived files not released: ${message(error)}`));
     (await this.store.kvDelete(`project-environment:${projectId}`));
     (await this.store.kvDelete(`project-environment-builds:${projectId}`));
     (await this.store.kvDelete(`project-services:${projectId}`));
@@ -1515,7 +1948,8 @@ export class ProjectResourceService {
     // Discarded or staged by someone else meanwhile, this throws; the snapshot
     // no revision names goes with the next sweep (collectRepositoryGarbage).
     const revision = (await this.store.saveAndPromoteResourceRevision({ attachmentId: attachment.id, parentRevisionId: baseline?.id,
-      ...captured.fields, metadata: { candidate: true, sourcePath }, createdByTaskId: taskId }, baseline?.id));
+      ...captured.fields, metadata: { candidate: true, sourcePath }, createdByTaskId: taskId }, baseline?.id,
+      await this.taskActivity(taskId, attachment, baseline, captured.fields)));
     (await this.store.recordUsage({ organizationId: project.organizationId!, projectId: project.id, taskId,
       worldId: handle.id, provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: captured.capture.added, unit: 'byte',
       costMicros: 0, fundingSource: (await this.store.getStorageLocation(captured.fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
@@ -1940,9 +2374,11 @@ export class ProjectResourceService {
       const revision = await this.store.saveResourceRevision({ attachmentId: attachment.id, parentRevisionId: item.baseRevisionId,
         engine, ...(storageLocationId ? { storageLocationId } : {}), sealedRef, rootDigest, bytes, ...(files !== undefined ? { files } : {}),
         metadata: { summary: item.summary, pullRequestSnapshot: item.revisionId }, createdByTaskId: taskId });
+      const base = item.baseRevisionId ? await this.store.getResourceRevision(item.baseRevisionId) : undefined;
+      const activity = await this.taskActivity(taskId, attachment, base, revision);
       try {
         await this.serializePublish(attachment.id, taskId, async () => {
-          await this.store.promoteResourceRevision(attachment.id, revision.id, item.baseRevisionId);
+          await this.store.promoteResourceRevision(attachment.id, revision.id, item.baseRevisionId, activity);
           await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:promote', scopeKey: `project:${attachment.projectId}`,
             detail: { attachmentId: attachment.id, from: item.baseRevisionId, to: revision.id, summary: item.summary, pullRequest: key } });
         });
@@ -2459,7 +2895,7 @@ export class ProjectResourceService {
     // A manifest only of a folder kept whole: a copy in parts is merged part by part.
     const digest = await stampCopy(world, resourceAbsolutePath(handle, attachment), file, file || parted ? undefined : manifest);
     if (!digest || !parted) return digest;
-    const held = await readFetched(world, attachment.id);
+    const held = await readFetchedEntries(world, attachment.id);
     return crypto.createHash('sha256').update(JSON.stringify([digest, held ? [...held].sort() : null])).digest('hex');
   }
 
@@ -2518,7 +2954,7 @@ export class ProjectResourceService {
   }
 
   /** Save the parts a world holds of a resource whose copy was `baseline`. */
-  private async saveWorldParts(world: World, handle: WorldHandle, lease: { id: string }, attachment: ResourceAttachment,
+  private async saveWorldParts(world: World, handle: WorldHandle, lease: { id: string; taskId?: string }, attachment: ResourceAttachment,
     baseline: ResourceRevision | undefined, options: { key: string; quota: boolean; checkContinue?: () => Promise<void>;
       onProgress?: (progress: { files: number; totalFiles: number; bytes: number; totalBytes: number }) => void })
     : Promise<{ base: Parts; baseline?: ResourceRevision; repository: Repository; capture: PartsCapture; fetched: Set<string> }> {
@@ -2527,10 +2963,31 @@ export class ProjectResourceService {
     const repository = baseline ? this.restic.of(attachment, baseline) : await this.restic.current(attachment);
     const target = resourceAbsolutePath(handle, attachment);
     // A world that holds no record of what it fetched (it got the whole resource) holds every part.
-    const held = (await readFetched(world, attachment.id)) ?? (projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base)));
-    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options,
+    const entries = await readFetchedEntries(world, attachment.id);
+    const held = entries ? new Set(entries.filter((entry) => !entry.includes('/'))) : projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base));
+    const partial = partialParts(entries ?? []);
+    // A part the world fetched and only read is not saved again (pramana#276).
+    const vouched = await readPartStamps(world, attachment.id);
+    const stampsKey = lease.taskId ? partStampKey(lease.taskId, lease.id) : undefined;
+    const kept = stampsKey ? parsePartStamps(await this.store.kvGet(stampsKey)) : {};
+    const stamps: PartStamps = {
+      take: (name) => stampCopy(world, path.posix.join(target, name), false),
+      shows: (name, snapshot, digest) => [kept[name], vouched[name]].some((stamp) => stamp?.snapshot === snapshot && stamp.digest === digest),
+      keep: async (name, snapshot, digest) => {
+        if (!stampsKey) return;
+        kept[name] = { snapshot, digest };
+        await this.store.kvSet(stampsKey, JSON.stringify(kept));
+      },
+    };
+    const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options, partial, stamps,
+      others: otherPlaces(resourcePath(handle, attachment), worldPlaces(handle)),
       ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
-    if (!sameSet(held, saved.fetched)) await writeFetched(world, attachment.id, saved.fetched);
+    if (!sameSet(held, saved.fetched) || saved.completed.length) await writeFetched(world, attachment.id, saved.fetched, saved.partial);
+    // A part held in part that was written into anyway: nothing of it is lost, and the agent is told why it is whole now.
+    if (lease.taskId) for (const { part, changed } of saved.completed)
+      await this.store.appendEvent({ taskId: lease.taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+        `${locationLabel(attachment.target as WorldLocation)}/${part} was fetched only in part (read-only) but changed anyway `
+        + `(${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', …' : ''}): the rest of it was fetched so that nothing is lost, and it is saved whole.` } });
     return { base, ...(baseline ? { baseline } : {}), repository, capture: saved.capture, fetched: saved.fetched };
   }
 
@@ -2545,8 +3002,9 @@ export class ProjectResourceService {
       parentRevisionId: lease.revisionId, ...this.restic.revisionFields(saved.capture, saved.repository),
       metadata: { checkpoint: true, ...carriedIntegration(saved.baseline, lease.taskId) }, createdByTaskId: lease.taskId })).id);
     await this.store.kvSet(`resource-checkpoint:${handle.id}:${attachment.id}`, JSON.stringify({ leaseId: lease.id, revisionId: id }));
-    await this.store.kvSet(`resource-fetched:${lease.taskId}:${attachment.id}`, JSON.stringify([...saved.fetched].sort()));
     await writeFetched(world, attachment.id, saved.fetched);
+    const entries = (await readFetchedEntries(world, attachment.id)) ?? [...saved.fetched];
+    await this.store.kvSet(`resource-fetched:${lease.taskId}:${attachment.id}`, JSON.stringify([...entries].sort()));
     if (!unchanged) {
       const manifest = await readManifest(world, attachment.id).catch(() => undefined);
       if (manifest) await writeManifest(world, { ...manifest, parts: saved.capture.parts });
@@ -2556,7 +3014,7 @@ export class ProjectResourceService {
 
   /** Remember which parts a task holds, for its world to have them back after a park. */
   private async rememberHeld(world: World, taskId: string, attachmentId: string): Promise<void> {
-    const held = await readFetched(world, attachmentId).catch(() => undefined);
+    const held = await readFetchedEntries(world, attachmentId).catch(() => undefined);
     if (held) await this.store.kvSet(`resource-fetched:${taskId}:${attachmentId}`, JSON.stringify([...held].sort()));
   }
 
@@ -2580,7 +3038,11 @@ export class ProjectResourceService {
     const [baseParts, currentParts] = [base ? await this.partsOf(attachment, base) : {}, await this.partsOf(attachment, current)];
     if (options.ownChangesOnly && sameParts(baseParts, mine.parts)) return { merged: 'none', fetched: held };
     const label = attachment.target.kind === 'path' ? path.posix.basename(attachment.target.path) : attachment.name;
-    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held, { ...options, label, theirsId: currentId });
+    const others = otherPlaces(resourcePath(place.world.handle, attachment), worldPlaces(place.world.handle));
+    const partial = partialParts(await readFetchedEntries(place.world, attachment.id) ?? []);
+    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held,
+      { ...options, label, theirsId: currentId, others, partial });
+    await writeFetched(place.world, attachment.id, result.fetched, result.partial);
     return { ...(result.merged ? { merged: result.merged } : {}), fetched: result.fetched };
   }
 
@@ -2612,7 +3074,10 @@ export class ProjectResourceService {
       revisionId?: string; parent?: string }> {
     const attachment = await this.requiredAttachment(attachmentId);
     if (!isSnapshotDriver(attachment.driver)) throw new Error(`resource "${attachment.name}" has no files to transfer`);
-    const base = this.edge?.() ?? options.publicUrl;
+    // Only an upload needs the edge, and only while it serves; a read is redirected to the store by tavya.
+    const edge = options.access === 'append' ? await this.edgeRoute?.forSaves() : undefined;
+    if (options.access === 'append' && this.edgeRoute?.url() && !edge) await this.edgeRoute.countDirect();
+    const base = edge ?? options.publicUrl;
     const expiresAt = Date.now() + 23 * 3_600_000;
     if (options.access === 'read') {
       const revisionId = options.revisionId ?? attachment.currentRevisionId;
@@ -2662,9 +3127,10 @@ export class ProjectResourceService {
     if (!parent) added = bytes;
     let revision: ResourceRevision;
     try {
+      const fields = this.restic.revisionFields({ snapshot, files: files.length, bytes, added }, repository);
+      const changes = validActor(principal) ? await this.versionChanges(attachment, baseline, fields) : undefined;
       revision = await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: baseline?.id,
-        ...this.restic.revisionFields({ snapshot, files: files.length, bytes, added }, repository),
-        metadata: { workspace: true, savedBy: principal } }, baseline?.id);
+        ...fields, metadata: { workspace: true, savedBy: principal } }, baseline?.id, changes ? { changes, actor: principal, via: 'sync' } : undefined);
     } catch (error) {
       if (/baseline changed/.test(message(error))) throw new WorkspaceConflict((await this.requiredAttachment(attachmentId)));
       throw error;
@@ -2688,8 +3154,10 @@ export class ProjectResourceService {
     }
     let revision: ResourceRevision;
     try {
+      const fields = this.restic.revisionFields(stored.capture, repository);
+      const changes = validActor(principal) ? await this.versionChanges(attachment, baseline, fields) : undefined;
       revision = await this.store.saveAndPromoteResourceRevision({ attachmentId: attachment.id, parentRevisionId: baseline?.id,
-        ...this.restic.revisionFields(stored.capture, repository), metadata: { workspace: true, savedBy: principal } }, baseline?.id);
+        ...fields, metadata: { workspace: true, savedBy: principal } }, baseline?.id, changes ? { changes, actor: principal, via: 'sync' } : undefined);
     } catch (error) {
       if (/baseline changed/.test(message(error))) throw new WorkspaceConflict((await this.requiredAttachment(attachment.id)));
       throw error;
@@ -2718,7 +3186,8 @@ export class ProjectResourceService {
       repository, snapshot, { key: `workspace:${lease.id}:${snapshot.slice(0, 16)}`, mirror: true });
     // The world now holds the whole resource: every part is its own.
     if (projectionOf(world.handle, attachmentId)?.onDemand || await readFetched(world, attachmentId)) {
-      const disk = await topLevel(world, resourceAbsolutePath(world.handle, attachment));
+      const disk = ownEntries(await topLevel(world, resourceAbsolutePath(world.handle, attachment)),
+        otherPlaces(resourcePath(world.handle, attachment), worldPlaces(world.handle)));
       await writeFetched(world, attachmentId, [...disk.folders, ...(disk.loose.length ? [ROOT_PART] : [])]);
     }
     // A push into a task comes while it is in Review, which then shows what it changed.
@@ -2827,9 +3296,11 @@ export class ProjectResourceService {
       }
       const revision = (await this.store.saveResourceRevision({ attachmentId, parentRevisionId: base,
         ...this.restic.revisionFields(saved, repository), metadata: { summary }, createdByTaskId: taskId }));
+      // What this publication changes in the current version (base → it): the log's rows, written with the promotion.
+      const activity = await this.taskActivity(taskId, attachment, base ? await this.store.getResourceRevision(base) : undefined, revision);
       try {
         const published = await this.serializePublish(attachmentId, taskId, async () => {
-          const promoted = (await this.store.promoteResourceRevision(attachmentId, revision.id, base));
+          const promoted = (await this.store.promoteResourceRevision(attachmentId, revision.id, base, activity));
           (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:promote',
             scopeKey: `project:${attachment.projectId}`, detail: { attachmentId, from: base, to: revision.id, summary,
               ...(kept.size ? { keptOwn: kept.size, keptOwnPaths: [...kept].slice(0, 100) } : {}),
@@ -3440,7 +3911,7 @@ function resourcePath(handle: WorldHandle, attachment: ResourceAttachment): stri
   // Historical file secrets were root-relative and recorded only as ephemeral.
   if (location.repository === undefined && Array.isArray(handle.meta?.ephemeralPaths)
     && handle.meta.ephemeralPaths.includes(location.path)) return safePath(location.path);
-  const target = worldLocationPath(handle, location);
+  const target = attachmentPath(handle, attachment, location);
   if (target === undefined) throw new Error(`this world has no checkout of the ${location.repository} repository`);
   return target;
 }
@@ -3457,6 +3928,11 @@ function secretLocation(attachment: ResourceAttachment): WorldLocation | undefin
     : attachment.target.kind === 'environment' ? attachment.target.dotenv : undefined;
 }
 /** The repository a resource is placed in, when this world has no checkout of it. */
+/** Where a resource's location is in a world: Files' top-level data is always at the world's root
+ * (wiki features/project-files), whatever the agent's working folder; anything else as its location says. */
+function attachmentPath(handle: WorldHandle, attachment: ResourceAttachment, location: WorldLocation): string | undefined {
+  return filesTopLevelData(attachment) && location === attachment.target ? '.' : worldLocationPath(handle, location);
+}
 function absentRepository(handle: WorldHandle, attachment: ResourceAttachment): string | undefined {
   const location = attachment.target.kind === 'path' ? attachment.target
     : attachment.target.kind === 'environment' ? attachment.target.dotenv : undefined;
@@ -3597,4 +4073,27 @@ async function ensureRoom(place: ResticPlace, bytes: number): Promise<void> {
   const free = await place.world.exec('df', ['-Pk', '--', place.file ? path.posix.dirname(place.path) : place.path], { cwd: place.world.handle.root })
     .then((result) => Number(result.stdout.trim().split('\n').pop()?.split(/\s+/)[3]) * 1024).catch(() => NaN);
   if (Number.isFinite(free) && bytes + SYNC_HEADROOM_BYTES > free) throw new SyncNoRoomError(path.posix.basename(place.path), bytes, free);
+}
+
+/**
+ * The parts of an on-demand resource mounted at `target` (world-relative) that
+ * hold `paths` (Files paths, which are world-relative too): the top-level
+ * folder each is in, `.` for a file beside them, every part for the mount or a
+ * folder above it. Parts are the unit fetched: a file deep in a folder brings
+ * that whole top-level folder.
+ */
+export function partsHolding(paths: readonly string[], target: string, names: readonly string[]): string[] {
+  const mount = target.split('/').filter((segment) => segment && segment !== '.');
+  const found = new Set<string>();
+  for (const filesPath of paths) {
+    const segments = filesPath.split('/').filter(Boolean);
+    if (segments.length <= mount.length) {
+      if (mount.slice(0, segments.length).every((segment, i) => segments[i] === segment)) for (const name of names) found.add(name);
+      continue;
+    }
+    if (!mount.every((segment, i) => segments[i] === segment)) continue;
+    const first = segments[mount.length]!;
+    found.add(names.includes(first) ? first : '.');
+  }
+  return names.filter((name) => found.has(name));
 }

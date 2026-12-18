@@ -1,0 +1,110 @@
+{
+  "machine": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGB": 8.3,
+    "node": "v22.16.0"
+  },
+  "at": "2026-12-13T20:33:13.427Z",
+  "dir": "/tmp/bench-anchor-a",
+  "results": {
+    "small10k": {
+      "oneRequestMs": {
+        "median": 218.20370800000092,
+        "p90": 221.6625980000008,
+        "min": 215.5328669999999,
+        "max": 223.05862799999886
+      },
+      "resumableMs": {
+        "median": 429.1088439999985,
+        "p90": 442.9755329999971,
+        "min": 425.01770000000033,
+        "max": 448.03436000000056
+      },
+      "runs": 20,
+      "note": "warm (2 runs dropped); one request = POST uploads + POST changes; resumable = POST (create) + PATCH + POST changes"
+    },
+    "upload2g": {
+      "bytes": 2147483648,
+      "createMs": 3.1,
+      "sendS": 21.78,
+      "writeMs": 219,
+      "totalS": 22,
+      "throughputMiBs": 93.1,
+      "parts": 4,
+      "partS": [
+        0.66,
+        2.67,
+        10.56,
+        7.89
+      ],
+      "serverRssBaseMB": 305.7,
+      "serverRssPeakMB": 650.3,
+      "tempPeakBytes": 0,
+      "storedBytes": 2148202735,
+      "readBackSha256Matches": true
+    },
+    "resume50": {
+      "bytes": 2147483648,
+      "cutAtBytes": 1073741824,
+      "keptBytes": 1073741824,
+      "lostBytes": 0,
+      "offsetSettledMs": 60.2,
+      "firstHalfS": 10.64,
+      "resumeS": 10.82,
+      "totalS": 21.75,
+      "serverRssPeakMB": 694.5,
+      "tempPeakBytes": 0,
+      "readBackSha256Matches": true
+    },
+    "staged2g": {
+      "bytes": 2147483648,
+      "stageS": 4.42,
+      "completeS": 14.05,
+      "totalS": 18.47,
+      "stagedBytes": 2147483648,
+      "storedAtCompletionBytes": 4295271230,
+      "rssPeakMB": 1177,
+      "note": "in-process; the completion is B1's writer reading the staged objects back; the staged objects would then be deleted"
+    },
+    "upload10g": {
+      "bytes": 10737418240,
+      "createMs": 68.5,
+      "sendS": 109.45,
+      "writeMs": 256.8,
+      "totalS": 109.78,
+      "throughputMiBs": 93.3,
+      "parts": 12,
+      "partS": [
+        0.73,
+        2.6,
+        10.62,
+        10.75,
+        10.83,
+        10.98,
+        10.99,
+        11.3,
+        10.59,
+        10.8,
+        10.64,
+        8.61
+      ],
+      "serverRssBaseMB": 400.3,
+      "serverRssPeakMB": 691.2,
+      "tempPeakBytes": 0,
+      "storedBytes": 10747748839,
+      "readBackSha256Matches": true
+    },
+    "parts1m": {
+      "parts": 64,
+      "partMs": {
+        "median": 245.11208199999965,
+        "p90": 287.134739000001,
+        "min": 220.59311300000263,
+        "max": 300.0678719999996
+      },
+      "storedBytes": 130629919,
+      "note": "1 MiB parts of a 64 MiB upload, sequential; stored = what the repository grew by while they arrived (data, trees, anchors, index)"
+    }
+  }
+}

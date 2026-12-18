@@ -46,7 +46,7 @@ describe('GitHub PR client', () => {
       () => api.comment(bad, 1, 'x'), () => api.commentOnce(bad, 1, 'x', 'key'), () => api.approve(bad, 1, 'sha', 'x'),
       () => api.merge(bad, 1, 'sha'), () => api.fastForwardTarget(bad, 'main', 'sha'), () => api.readiness(bad, 1),
       () => api.failedChecksForRef(bad, 'sha'), () => api.updateBranch(bad, 1, 'sha'),
-      () => api.openOrUpdate(bad, { head: 'b', base: 'main', title: 't', body: 'b' }),
+      () => api.openOrUpdate(bad, { head: 'b', base: 'main', title: 't', description: { text: 'b' } }),
     ];
     for (const attempt of attempts) await expect(attempt()).rejects.toThrow(/repository slug/);
     expect(calls).toEqual([]);
@@ -58,20 +58,20 @@ describe('GitHub PR client', () => {
       on('GET', '/repos/acme/app/compare/main...karmax%2Ft', () => json(200, { ahead_by: 2 })),
       on('POST', '/repos/acme/app/pulls', () => json(201, pr(2))),
     );
-    const result = await api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' });
+    const result = await api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } });
     expect(result).toMatchObject({ created: true, pr: { number: 2, state: 'open', merged: false } });
-    expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { title: 'T', body: 'B', head: 'karmax/t', base: 'main' } });
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { title: 'T', body: expect.stringContaining('\nB\n'), head: 'karmax/t', base: 'main' } });
   });
 
   it('keeps a merged PR when the branch has nothing new, and refuses an unreadable comparison', async () => {
     const merged = pr(1, { state: 'closed', merged: true });
     const same = github(on('GET', /\/pulls\?state=all/, () => json(200, [merged])),
       on('GET', /\/compare\//, () => json(200, { ahead_by: 0 })));
-    expect(await same.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    expect(await same.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .toMatchObject({ created: false, pr: { number: 1, merged: true } });
     const garbled = github(on('GET', /\/pulls\?state=all/, () => json(200, [merged])),
       on('GET', /\/compare\//, () => json(200, { ahead_by: 'lots' })));
-    await expect(garbled.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    await expect(garbled.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .rejects.toThrow('GitHub did not report whether the branch contains new commits');
     expect(garbled.calls.some((call) => call.method === 'POST')).toBe(false);
   });
@@ -80,28 +80,28 @@ describe('GitHub PR client', () => {
     // GitHub refuses a base change on a closed PR (task 387), so it is reopened on its own first.
     const reopened = github(on('GET', /\/pulls\?state=all/, () => json(200, [pr(1, { state: 'closed' })])),
       on('PATCH', '/repos/acme/app/pulls/1', (body) => json(200, pr(1, { state: 'open', ...(body.title ? { title: body.title } : {}) }))));
-    expect(await reopened.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    expect(await reopened.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .toMatchObject({ created: false, pr: { number: 1, state: 'open' } });
     expect(reopened.calls.filter((call) => call.method === 'PATCH').map((call) => call.body))
-      .toEqual([{ state: 'open' }, { title: 'T', body: 'B', base: 'main' }]);
+      .toEqual([{ state: 'open' }, { title: 'T', body: expect.stringContaining('\nB\n'), base: 'main' }]);
 
     const closed = github(on('GET', /\/pulls\?state=all/, () => json(200, [pr(1, { state: 'closed' })])),
       on('PATCH', '/repos/acme/app/pulls/1', () => json(422, { message: 'state cannot be changed' })),
       on('POST', '/repos/acme/app/pulls', () => json(201, pr(3))));
-    expect(await closed.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    expect(await closed.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .toMatchObject({ created: true, pr: { number: 3 } });
     expect(closed.calls.filter((call) => call.method === 'PATCH').map((call) => call.body)).toEqual([{ state: 'open' }]);
 
     // Only GitHub's refusal means "cannot reopen": a transient failure must not duplicate the PR.
     const flaky = github(on('GET', /\/pulls\?state=all/, () => json(200, [pr(1, { state: 'closed' })])),
       on('PATCH', '/repos/acme/app/pulls/1', () => json(502, { message: 'bad gateway' })));
-    await expect(flaky.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    await expect(flaky.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .rejects.toMatchObject({ name: 'GithubApiError', status: 502 });
     expect(flaky.calls.some((call) => call.method === 'POST')).toBe(false);
 
     const outage = github(on('GET', /\/pulls\?state=all/, () => json(200, [pr(1)])),
       on('PATCH', '/repos/acme/app/pulls/1', () => json(502, { message: 'bad gateway' })));
-    await expect(outage.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    await expect(outage.api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .rejects.toMatchObject({ name: 'GithubApiError', status: 502 });
     expect(outage.calls.some((call) => call.method === 'POST')).toBe(false);
   });
@@ -112,13 +112,13 @@ describe('GitHub PR client', () => {
       on('GET', /\/pulls\?state=all/, () => json(200, listed++ === 0 ? [] : after)),
       on('POST', '/repos/acme/app/pulls', () => json(422, { message: 'Validation Failed' })));
     listed = 0;
-    await expect(fails([]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    await expect(fails([]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .rejects.toMatchObject({ status: 422 });
     listed = 0;
-    await expect(fails([pr(4, { merged: true })]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    await expect(fails([pr(4, { merged: true })]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .rejects.toMatchObject({ status: 422 });
     listed = 0;
-    expect(await fails([pr(5)]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    expect(await fails([pr(5)]).api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .toMatchObject({ created: false, pr: { number: 5 } });
   });
 
@@ -299,7 +299,7 @@ describe('GitHub PR client', () => {
         errors: [{ resource: 'PullRequest', code: 'invalid', field: 'base' }] })),
       on('GET', '/repos/acme/app/pulls/3', () => json(500, { message: 'No commits between main and x' })),
     );
-    const empty = await api.openOrUpdate(SLUG, { head: 'tavya/t', base: 'main', title: 't', body: '', headOwner: 'jane' })
+    const empty = await api.openOrUpdate(SLUG, { head: 'tavya/t', base: 'main', title: 't', description: { text: '' }, headOwner: 'jane' })
       .catch((error) => error);
     expect(refusedAsEmpty(empty)).toBe(true);
     expect(refusedAsEmpty(await api.get(SLUG, 2).catch((error) => error))).toBe(false);
@@ -327,7 +327,7 @@ describe('Comparing branches GitHub cannot diff (pramana#149)', () => {
     const { api } = github(
       on('GET', /\/pulls\?state=all/, () => json(200, [pr(1, { state: 'closed', merged: true })])),
       on('GET', /\/compare\//, tooLong), counts({ target: { oid: 'b'.repeat(40) }, compare: { aheadBy: 0, behindBy: 4 } }));
-    expect(await api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', body: 'B' }))
+    expect(await api.openOrUpdate(SLUG, { head: 'karmax/t', base: 'main', title: 'T', description: { text: 'B' } }))
       .toMatchObject({ created: false, pr: { number: 1, merged: true } });
   });
 

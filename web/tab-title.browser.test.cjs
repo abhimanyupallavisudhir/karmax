@@ -68,7 +68,7 @@ const root = __dirname;
     // Each page names itself, most specific part first, the site last.
     assert.equal(await titleOf({ tab: 'tasks' }), 'karmax · tavya', 'a project list');
     assert.equal(await titleOf({ tab: 'queue' }), 'Queues · karmax · tavya');
-    assert.equal(await titleOf({ tab: 'wiki' }), 'Wiki · karmax · tavya');
+    assert.equal(await titleOf({ tab: 'wiki' }), 'Memory · karmax · tavya');
     assert.equal(await titleOf({ tab: 'settings' }), 'Settings · karmax · tavya', 'project settings');
     // Files names the open file, as an editor tab would.
     assert.equal(await titleOnly({ tab: 'files', filesPath: 'src/gateway/app.ts' }), 'app.ts · karmax · tavya', 'a file');
@@ -76,7 +76,7 @@ const root = __dirname;
     assert.equal(await titleOf({ tab: 'home' }), 'Acme · tavya', 'the organization home');
     assert.equal(await titleOnly({ tab: 'insights' }), 'Insights · Acme · tavya');
     assert.equal(await titleOnly({ tab: 'organization' }), 'Settings · Acme · tavya', 'organization settings');
-    assert.equal(await titleOf({ tab: 'inbox' }), 'Inbox · tavya');
+    assert.equal(await titleOf({ tab: 'inbox' }), 'For me · tavya');
     assert.equal(await titleOnly({ tab: 'profile' }), 'Profile · tavya');
 
     // A task page names the task, then where it lives.
@@ -87,16 +87,21 @@ const root = __dirname;
     await page.evaluate(() => { const { S, renderMain } = window.titleTest; S.view = { ...S.view, title: 'Fix sign-in' }; renderMain(); });
     assert.equal(await page.title(), 'Fix sign-in · karmax #7 · tavya', 'a renamed task');
 
-    // Something waiting on you shows as the bell's count, in front.
+    // Something waiting on you shows as the bell's count, in front: For me's one
+    // count (CC-4) — the tasks for you in every organization and the open notices.
     await page.evaluate(() => {
       const { S, updateBell } = window.titleTest;
-      S.inbox = [{ id: 'n1', unread: true, kind: 'ask', taskId: 'other' }, { id: 'n2', unread: true, kind: 'approval' },
+      S.forMeCounts = { total: 2, counts: { p1: 1, p9: 1 }, organizations: { o1: 1, o9: 1 } };
+      S.inbox = [{ id: 'n1', unread: true, kind: 'ask', taskId: 'other' }, { id: 'n2', unread: true, actionable: true, kind: 'approval' },
         { id: 'n3', unread: true, kind: 'update' }];
       updateBell();
     });
-    assert.equal(await page.title(), '(2) Fix sign-in · karmax #7 · tavya', 'the unread count leads; routine updates do not count');
-    await page.evaluate(() => { const { S, updateBell } = window.titleTest; S.inbox = []; updateBell(); });
-    assert.equal(await page.title(), 'Fix sign-in · karmax #7 · tavya', 'the count goes once read');
+    assert.equal(await page.title(), '(3) Fix sign-in · karmax #7 · tavya',
+      'the count leads: two tasks and one notice; an ask about a task counts as its task, routine updates not at all');
+    await page.evaluate(() => { const { S, updateBell } = window.titleTest; S.inbox.forEach((item) => { item.unread = false; }); updateBell(); });
+    assert.equal(await page.title(), '(3) Fix sign-in · karmax #7 · tavya', 'reading does not change what waits on you: the approval is still open');
+    await page.evaluate(() => { const { S, updateBell } = window.titleTest; S.forMeCounts = { total: 0, counts: {}, organizations: {} }; S.inbox = []; updateBell(); });
+    assert.equal(await page.title(), 'Fix sign-in · karmax #7 · tavya', 'the count goes once nothing waits');
 
     // A route that is still loading names what it opens.
     await page.evaluate(() => { window.titleTest.closeTaskDom(); window.titleTest.renderRouteLoadingPage('Task #9', 'Loading task…'); });

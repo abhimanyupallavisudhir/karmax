@@ -1,5 +1,5 @@
 // Task #955 (2026-11-17): an agent asked for an app connection while it worked.
-// The open list marked the row "Needs approval" at once, but its Connect button
+// The open list marked the row "Needs you: approval" at once, but its Connect button
 // came only with a reload. A row offers what its task asks as soon as it asks.
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser } from 'playwright';
@@ -50,7 +50,7 @@ it('a connection asked for while the agent works shows its Connect button on the
 
     const gmail = await step('the agent asks for Gmail: its row offers Connect', async () => {
       const asked = await ask('conn_gmail', 'Gmail', 'gmail');
-      await row.getByText('Needs approval').waitFor({ timeout: 10_000 });
+      await row.getByText('Needs you: approval').waitFor({ timeout: 10_000 });
       await row.locator('[data-connection="conn_gmail"] [data-connection-action="connect"]').waitFor({ timeout: 10_000 });
       return asked;
     });
@@ -64,7 +64,7 @@ it('a connection asked for while the agent works shows its Connect button on the
 
     await step('then it asks for Stripe: the open row offers Connect without a reload (#955)', async () => {
       await ask('conn_stripe', 'Stripe', 'mcp:com.stripe/mcp');
-      await row.getByText('Needs approval').waitFor({ timeout: 10_000 });
+      await row.getByText('Needs you: approval').waitFor({ timeout: 10_000 });
       await row.locator('[data-connection="conn_stripe"] [data-connection-action="connect"]').waitFor({ timeout: 10_000 });
     });
     expect(errors).toEqual([]);

@@ -53,7 +53,7 @@ describe('review artifact viewer', () => {
       addEventListener: (_type: string, handler: () => Promise<void>) => { click = handler; } };
     const resolved = { kind: 'open', external: false, url: signed('explainer.mp4'), name: 'explainer.mp4', mediaType: 'video/mp4', bytes: 91_503_508 };
     const api = vi.fn(async () => { await new Promise((resolve) => setImmediate(resolve)); return resolved; });
-    Object.assign(t.context, { api, document: { getElementById: (id: string) => ({ 'review-actions': { querySelectorAll: () => [btn] } })[id] ?? null } });
+    Object.assign(t.context, { api, markSharedPreviews: () => {}, document: { getElementById: (id: string) => ({ 'review-actions': { querySelectorAll: () => [btn] } })[id] ?? null } });
     vm.runInContext(wire, t.context);
     t.context.wireReviewActions({ taskId: 'task-1', reviewInfo: { actions: [{ kind: 'open', target: 'out/explainer.mp4' }] } });
     await click();
@@ -176,7 +176,7 @@ describe('review artifact viewer', () => {
     };
     let shellKeydown: (event: any) => void;
     const context = vm.createContext({
-      document: { activeElement: null, createElement: () => dialog, querySelector: () => null,
+      document: { activeElement: null, createElement: () => dialog, querySelector: () => null, getElementById: () => null,
         body: { appendChild: vi.fn() },
         addEventListener: (_name: string, handler: (event: any) => void) => { shellKeydown = handler; } },
       URL: { createObjectURL: () => 'blob:test' }, esc: (s: string) => s, ICON: new Proxy({}, { get: () => '' }),
@@ -184,11 +184,14 @@ describe('review artifact viewer', () => {
       renderMarkdown: () => '', texToggleHtml: () => '', mountMarkdownSurface: vi.fn(), wireTexToggles: vi.fn(), closeTask, S: state,
       $: select, resetChord: vi.fn(), inRail: () => false,
       focusedEnterAction: () => null,
+      // Esc tries the page's own Escape commands first (none here), then closes the top panel.
+      dispatchKey: () => false, filesTypeAhead: () => false,
     });
     vm.runInContext(source + '\n' + app.slice(app.indexOf('function closeTopOverlay()'),
       app.indexOf('// -- the dispatcher')) + '\n' + app.slice(app.indexOf('function bindKeys()'),
       app.indexOf('// -- the ⌘K palette')), context);
-    for (const name of ['setConversationFullscreen', 'takesTypedKeys']) {
+    // Esc first puts away an empty message box pinned where the reader is (none here).
+    for (const name of ['setConversationFullscreen', 'takesTypedKeys', 'composerPinned', 'pinnedComposerEmpty', 'unpinEmptyComposer']) {
       const start = app.indexOf(`function ${name}(`);
       vm.runInContext(app.slice(start, app.indexOf('\n}', start) + 2), context);
     }

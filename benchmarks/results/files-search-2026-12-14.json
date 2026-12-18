@@ -1,0 +1,355 @@
+{
+  "date": "2026-12-14T03:09:56.776Z",
+  "host": "8 vCPU, 8 GB",
+  "runs": 51,
+  "postgres": {
+    "version": "16.16",
+    "files": 2600004,
+    "pramanaFiles": 1600004,
+    "measures": [
+      {
+        "name": "exact, rare (1 file)",
+        "query": "bottom.txt",
+        "p50": 16.94,
+        "p95": 24.85,
+        "results": 1,
+        "tiers": "exact"
+      },
+      {
+        "name": "exact, common (40,000 files named page-07.bin)",
+        "query": "page-07.bin",
+        "p50": 70.2,
+        "p95": 82.66,
+        "results": 30,
+        "partial": true,
+        "tiers": "exact"
+      },
+      {
+        "name": "prefix, rare",
+        "query": "file-04217",
+        "p50": 20.14,
+        "p95": 28.12,
+        "results": 10,
+        "tiers": "prefix"
+      },
+      {
+        "name": "prefix, common (1.5M names start \"page-\")",
+        "query": "page-",
+        "p50": 11.53,
+        "p95": 15.13,
+        "results": 30,
+        "partial": true,
+        "tiers": "prefix"
+      },
+      {
+        "name": "substring, rare",
+        "query": "04217",
+        "p50": 17.64,
+        "p95": 20.19,
+        "results": 11,
+        "tiers": "substring"
+      },
+      {
+        "name": "substring, common (\"age-0\": 1.2M)",
+        "query": "age-0",
+        "p50": 176.35,
+        "p95": 204.34,
+        "results": 30,
+        "partial": true,
+        "tiers": "substring"
+      },
+      {
+        "name": "path (folder part)",
+        "query": "offline/folder-123",
+        "p50": 11.73,
+        "p95": 14.37,
+        "results": 30,
+        "tiers": "path"
+      },
+      {
+        "name": "path, no match by name (\"b17/v03\")",
+        "query": "b17/v03",
+        "p50": 21.16,
+        "p95": 25.12,
+        "results": 30,
+        "tiers": "path"
+      },
+      {
+        "name": "two letters (\"07\")",
+        "query": "07",
+        "p50": 55.68,
+        "p95": 67.79,
+        "results": 30,
+        "tiers": "substring"
+      },
+      {
+        "name": "no match",
+        "query": "zebra-crossing",
+        "p50": 19.81,
+        "p95": 27.91,
+        "results": 0,
+        "tiers": ""
+      },
+      {
+        "name": "scoped to sources/s12 (37,000 files), common",
+        "query": "page-1",
+        "p50": 47.51,
+        "p95": 54.07,
+        "results": 30,
+        "partial": true,
+        "tiers": "prefix"
+      },
+      {
+        "name": "contents (one word, 200 of 20,000 texts) + names",
+        "query": "kestrel",
+        "p50": 63.21,
+        "p95": 73.36,
+        "results": 30,
+        "tiers": "content"
+      },
+      {
+        "name": "organization: 51 projects, \"report\"",
+        "query": "report",
+        "p50": 72.57,
+        "p95": 87.32,
+        "results": -1
+      },
+      {
+        "name": "organization: 51 projects, \"page-07.bin\"",
+        "query": "page-07.bin",
+        "p50": 188.78,
+        "p95": 234.92,
+        "results": -1
+      },
+      {
+        "name": "organization: 51 projects, \"zebra-crossing\"",
+        "query": "zebra-crossing",
+        "p50": 127.61,
+        "p95": 152.92,
+        "results": -1
+      }
+    ],
+    "write": {
+      "1 file": {
+        "withIndex": 2.99,
+        "without": 1.22,
+        "perFileWith": 2.99,
+        "perFileWithout": 1.22
+      },
+      "1000 files": {
+        "withIndex": 367.29,
+        "without": 43.96,
+        "perFileWith": 0.37,
+        "perFileWithout": 0.04
+      }
+    },
+    "sizes": {
+      "file_index_places": 16384,
+      "file_index_places_pkey": 16384,
+      "idx_file_index_places_state": 40960,
+      "file_index_folders": 55369728,
+      "file_index_folders_pkey": 15605760,
+      "idx_file_index_folders_path": 35373056,
+      "idx_file_index_folders_tree": 27688960,
+      "idx_file_index_folders_name": 2555904,
+      "file_index_entries": 618938368,
+      "file_index_entries_pkey": 200359936,
+      "idx_file_index_entries_folder": 37945344,
+      "idx_file_index_entries_name": 101613568,
+      "idx_file_index_entries_recent": 322355200,
+      "idx_file_index_entries_source": 419782656,
+      "file_index_gone": 0,
+      "file_index_gone_pkey": 8192,
+      "file_texts": 40960000,
+      "file_texts_pkey": 2916352,
+      "idx_file_texts_search": 4194304,
+      "idx_file_index_entries_trgm": 76169216,
+      "idx_file_index_folders_trgm": 14188544,
+      "toast": 434176
+    },
+    "totalBytes": 1976532992,
+    "plans": {
+      "substring rare (candidates)": "Limit  (cost=1949.28..2798.34 rows=1 width=34) (actual time=6.184..6.217 rows=11 loops=1)\n  Buffers: shared hit=512 read=5\n  ->  Nested Loop  (cost=1949.28..2798.34 rows=1 width=34) (actual time=6.183..6.214 rows=11 loops=1)\n        Buffers: shared hit=512 read=5\n        ->  Bitmap Heap Scan on file_index_entries e  (cost=1948.85..2219.63 rows=69 width=58) (actual time=6.146..6.153 rows=11 loops=1)\n              Recheck Cond: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (\"nameKey\" ~~ '%04217%'::text))\n              Heap Blocks: exact=2\n              Buffers: shared hit=469 read=4\n              ->  Bitmap Index Scan on idx_file_index_entries_trgm  (cost=0.00..1948.84 rows=69 width=0) (actual time=6.137..6.137 rows=11 loops=1)\n                    Index Cond: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (\"nameKey\" ~~ '%04217%'::text))\n                    Buffers: shared hit=467 read=4\n        ->  Index Scan using file_index_folders_pkey on file_index_folders f  (cost=0.42..8.39 rows=1 width=24) (actual time=0.005..0.005 rows=1 loops=11)\n              Index Cond: (id = e.\"folderId\")\n              Filter: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (place = 'raw_data'::text))\n              Buffers: shared hit=43 read=1\nPlanning:\n  Buffers: shared hit=18\nPlanning Time: 0.279 ms\nExecution Time: 6.240 ms",
+      "exact common (candidates)": "Limit  (cost=7333.99..47562.85 rows=530 width=34) (actual time=17.020..19.246 rows=2001 loops=1)\n  Buffers: shared hit=3436\n  ->  Hash Join  (cost=7333.99..47562.85 rows=530 width=34) (actual time=17.018..19.108 rows=2001 loops=1)\n        Hash Cond: (e.\"folderId\" = f.id)\n        Buffers: shared hit=3436\n        ->  Index Scan using idx_file_index_entries_name on file_index_entries e  (cost=0.43..40161.25 rows=25922 width=58) (actual time=0.015..1.642 rows=2001 loops=1)\n              Index Cond: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (\"nameKey\" = 'page-07.bin'::text))\n              Buffers: shared hit=2005\n        ->  Hash  (cost=7259.52..7259.52 rows=5923 width=24) (actual time=16.988..16.990 rows=42270 loops=1)\n              Buckets: 65536 (originally 8192)  Batches: 1 (originally 1)  Memory Usage: 2824kB\n              Buffers: shared hit=1431\n              ->  Bitmap Heap Scan on file_index_folders f  (cost=341.13..7259.52 rows=5923 width=24) (actual time=4.210..10.647 rows=42270 loops=1)\n                    Recheck Cond: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (place = 'raw_data'::text))\n                    Heap Blocks: exact=1032\n                    Buffers: shared hit=1431\n                    ->  Bitmap Index Scan on idx_file_index_folders_tree  (cost=0.00..339.65 rows=5923 width=0) (actual time=4.092..4.092 rows=42270 loops=1)\n                          Index Cond: ((\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text) AND (place = 'raw_data'::text))\n                          Buffers: shared hit=399\nPlanning:\n  Buffers: shared hit=18\nPlanning Time: 0.242 ms\nExecution Time: 19.501 ms",
+      "walk window bound": "Limit  (cost=1564.66..1564.73 rows=1 width=42) (actual time=9.452..9.453 rows=1 loops=1)\n  Buffers: shared hit=15059 read=2 dirtied=2\n  ->  Index Only Scan Backward using idx_file_index_entries_recent on file_index_entries  (cost=0.56..125143.08 rows=1600105 width=42) (actual time=0.030..8.710 rows=20000 loops=1)\n        Index Cond: (\"projectId\" = 'proj_mxmp2nsi50b67ea995'::text)\n        Heap Fetches: 11101\n        Buffers: shared hit=15059 read=2 dirtied=2\nPlanning:\n  Buffers: shared hit=1\nPlanning Time: 0.123 ms\nExecution Time: 9.470 ms"
+    }
+  },
+  "sqlite": {
+    "files": 2600004,
+    "pramanaFiles": 1600004,
+    "measures": [
+      {
+        "name": "exact, rare (1 file)",
+        "query": "bottom.txt",
+        "p50": 15.86,
+        "p95": 19.45,
+        "results": 1,
+        "tiers": "exact"
+      },
+      {
+        "name": "exact, common (40,000 files named page-07.bin)",
+        "query": "page-07.bin",
+        "p50": 19.94,
+        "p95": 24.44,
+        "results": 30,
+        "partial": true,
+        "tiers": "exact"
+      },
+      {
+        "name": "prefix, rare",
+        "query": "file-04217",
+        "p50": 15.98,
+        "p95": 27.11,
+        "results": 10,
+        "tiers": "prefix"
+      },
+      {
+        "name": "prefix, common (1.5M names start \"page-\")",
+        "query": "page-",
+        "p50": 12.97,
+        "p95": 17.07,
+        "results": 30,
+        "partial": true,
+        "tiers": "prefix"
+      },
+      {
+        "name": "substring, rare",
+        "query": "04217",
+        "p50": 14.34,
+        "p95": 21.77,
+        "results": 11,
+        "tiers": "substring"
+      },
+      {
+        "name": "substring, common (\"age-0\": 1.2M)",
+        "query": "age-0",
+        "p50": 181.59,
+        "p95": 380.87,
+        "results": 30,
+        "partial": true,
+        "tiers": "substring"
+      },
+      {
+        "name": "path (folder part)",
+        "query": "offline/folder-123",
+        "p50": 15.77,
+        "p95": 29.53,
+        "results": 30,
+        "tiers": "path"
+      },
+      {
+        "name": "path, no match by name (\"b17/v03\")",
+        "query": "b17/v03",
+        "p50": 23.31,
+        "p95": 36.46,
+        "results": 30,
+        "tiers": "path"
+      },
+      {
+        "name": "two letters (\"07\")",
+        "query": "07",
+        "p50": 30.55,
+        "p95": 40.4,
+        "results": 30,
+        "tiers": "substring"
+      },
+      {
+        "name": "no match",
+        "query": "zebra-crossing",
+        "p50": 14.63,
+        "p95": 23.33,
+        "results": 0,
+        "tiers": ""
+      },
+      {
+        "name": "scoped to sources/s12 (37,000 files), common",
+        "query": "page-1",
+        "p50": 27.11,
+        "p95": 39.25,
+        "results": 30,
+        "partial": true,
+        "tiers": "prefix"
+      },
+      {
+        "name": "contents (one word, 200 of 20,000 texts) + names",
+        "query": "kestrel",
+        "p50": 17.73,
+        "p95": 19.95,
+        "results": 30,
+        "tiers": "content"
+      },
+      {
+        "name": "organization: 51 projects, \"report\"",
+        "query": "report",
+        "p50": 320.75,
+        "p95": 461.12,
+        "results": -1
+      },
+      {
+        "name": "organization: 51 projects, \"page-07.bin\"",
+        "query": "page-07.bin",
+        "p50": 368.8,
+        "p95": 407.1,
+        "results": -1
+      },
+      {
+        "name": "organization: 51 projects, \"zebra-crossing\"",
+        "query": "zebra-crossing",
+        "p50": 157.11,
+        "p95": 167.81,
+        "results": -1
+      }
+    ],
+    "write": {
+      "1 file": {
+        "withIndex": 0.68,
+        "without": 0.26,
+        "perFileWith": 0.68,
+        "perFileWithout": 0.26
+      },
+      "1000 files": {
+        "withIndex": 206.56,
+        "without": 21.81,
+        "perFileWith": 0.21,
+        "perFileWithout": 0.02
+      }
+    },
+    "sizes": {
+      "file_index_entries": 546660352,
+      "file_index_entries_fts_config": 4096,
+      "file_index_entries_fts_data": 85643264,
+      "file_index_entries_fts_docsize": 26787840,
+      "file_index_entries_fts_idx": 61440,
+      "file_index_folders": 48852992,
+      "file_index_folders_fts_config": 4096,
+      "file_index_folders_fts_data": 13053952,
+      "file_index_folders_fts_docsize": 2908160,
+      "file_index_folders_fts_idx": 12288,
+      "file_index_gone": 4096,
+      "file_index_places": 4096,
+      "file_texts": 27373568,
+      "file_texts_fts_config": 4096,
+      "file_texts_fts_data": 5181440,
+      "file_texts_fts_docsize": 229376,
+      "file_texts_fts_idx": 4096,
+      "idx_file_index_entries_folder": 96178176,
+      "idx_file_index_entries_name": 132886528,
+      "idx_file_index_entries_recent": 214040576,
+      "idx_file_index_entries_source": 300990464,
+      "idx_file_index_folders_name": 12197888,
+      "idx_file_index_folders_path": 23851008,
+      "idx_file_index_folders_tree": 18882560,
+      "idx_file_index_places_state": 4096,
+      "sqlite_autoindex_file_index_entries_1": 122757120,
+      "sqlite_autoindex_file_index_folders_1": 10252288,
+      "sqlite_autoindex_file_index_gone_1": 4096,
+      "sqlite_autoindex_file_index_places_1": 4096,
+      "sqlite_autoindex_file_texts_1": 2154496
+    },
+    "totalBytes": 1690992640,
+    "plans": {}
+  },
+  "notes": [
+    "sqlite rerun 2026-12-14 03:45 with the shared FTS5 trigram read for organization-wide search (one read per search, grouped by project)"
+  ]
+}

@@ -33,9 +33,12 @@ export const MAX_LAG_DAYS = 14;
 const DAY_MS = 24 * 3600_000;
 const URGENT_SEVERITIES = new Set(['high', 'critical']);
 
-/** Claude Code names a model by its id: "Added Claude Opus 5.5 (`claude-opus-5-5`)". */
+/** Claude Code names a model by its id on the line that adds it: "Added Claude Opus 5.5
+ *  (`claude-opus-5-5`)". Other lines quote ids of models it has long had ("Fixed dated model IDs
+ *  such as `claude-haiku-4-5-20251001` failing on Microsoft Foundry", 2.1.348). */
 function claudeModels(notes) {
-  return [...notes.matchAll(/`(claude-[a-z]+-\d+(?:-\d+)*)`/g)].map((match) => match[1]);
+  return notes.split('\n').filter((line) => /^\s*[-*]?\s*Added\b/.test(line))
+    .flatMap((line) => [...line.matchAll(/`(claude-[a-z]+-\d+(?:-\d+)*)`/g)].map((match) => match[1]));
 }
 
 /** Codex names it in words where it joins a catalog or becomes the default:

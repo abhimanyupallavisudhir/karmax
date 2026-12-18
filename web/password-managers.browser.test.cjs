@@ -40,7 +40,8 @@ const shots = process.argv[2];
             links[which].push(link);
             return json(link);
           }
-          return json(links[which]);
+          // As GET /api/vault/password-managers says of each (the console reads it fail-closed).
+          return json(links[which].map((link) => ({ canManage: true, ...link })));
         }
         if (/\/password-managers\/[^/]+\/items$/.test(p)) {
           const q = (url.searchParams.get('query') || '').toLowerCase();
@@ -61,7 +62,7 @@ const shots = process.argv[2];
             items[which].push(item);
             return json(item);
           }
-          return json(items[which]);
+          return json(items[which].map((item) => ({ canManage: true, canReveal: true, ...item })));
         }
         if (p === '/api/user/personal-avatars') return json({ organizations: [] });
         return json([]);

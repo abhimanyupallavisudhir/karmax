@@ -33,15 +33,47 @@ export function participantRole(key: string): AgentRole {
   return 'agent';
 }
 
-/** What people call it. Reviewers are numbered from the second. */
-export function participantLabel(key: string): string {
-  if (key === MAIN_AGENT) return 'Agent';
+/** An agent someone called in with `@` (`agent-N`), numbered from 1. */
+export function isCalledAgent(key: unknown): boolean {
+  return typeof key === 'string' && /^agent-[1-9][0-9]{0,2}$/.test(key);
+}
+
+/** The main agent is "Agent 0" once a task has an Agent 1 (any `agent-N`),
+ * else "Agent": the number exists to tell it from its numbered siblings, so a
+ * Responder or Reviewer alone leaves it "Agent". Display only: its key and
+ * selector stay `do` / `agent:do`. */
+export function mainAgentLabel(agents: Iterable<string> = []): string {
+  for (const key of agents) if (isCalledAgent(key)) return 'Agent 0';
+  return 'Agent';
+}
+
+/** What people call it, among the task's `agents` (keys). Reviewers are
+ * numbered from the second; the main agent per mainAgentLabel. */
+export function participantLabel(key: string, agents?: Iterable<string>): string {
+  if (key === MAIN_AGENT) return mainAgentLabel(agents);
   if (key === 'responder') return 'Responder';
   if (key === 'confirm') return 'Reviewer';
   const review = /^confirm-(\d+)$/.exec(key);
   if (review) return `Reviewer ${review[1]}`;
   const agent = /^agent-(\d+)$/.exec(key);
   return agent ? `Agent ${agent[1]}` : key;
+}
+
+/** Every agent a conversation shows: authors and agents addressed. */
+export function conversationAgentKeys(messages: ReadonlyArray<Pick<Message, 'role' | 'author' | 'to'>>): string[] {
+  const keys = new Set<string>([MAIN_AGENT]);
+  for (const m of messages) {
+    const author = messageAuthor(m);
+    if (author && isParticipantKey(author)) keys.add(author);
+    for (const selector of m.to ?? []) { const key = selectorAgent(selector); if (key) keys.add(key); }
+  }
+  return [...keys];
+}
+
+/** participantLabel bound to a task's agents. */
+export function participantLabels(agents: Iterable<string>): (key: string) => string {
+  const listed = [...agents];
+  return (key) => participantLabel(key, listed);
 }
 
 /** Participant key of the reviewer playing agent Review layer `agentIndex`
@@ -108,6 +140,32 @@ export function addressedTo(m: Pick<Message, 'role' | 'author' | 'to'>, key: str
   return m.to.includes(agentSelector(key));
 }
 
+/** tavya's quiet notices (a pull request landed, another agent started or
+ * stopped working, a file another agent wrote…) are news to read, not a call:
+ * their ids start with this. */
+export const QUIET_NOTICE = 'prn-';
+/** Whether `m` is one of tavya's quiet notices (QUIET_NOTICE). */
+export function isQuietNotice(m: Pick<Message, 'id'>): boolean { return String(m.id ?? '').startsWith(QUIET_NOTICE); }
+
+/** Whether `m` asks agent `key` for a turn while several agents work at once:
+ * addressed to it, and not a quiet notice. One rule for both sides of a turn:
+ * the workflow starts the agent's next turn for such a message, and an agent
+ * that cannot read messages mid-turn (an ACP harness: OpenCode, Kimi Code,
+ * Antigravity) ends its turn early only for one, so an ended turn always has a
+ * next one (so-arena#6: "Agent 0 stopped working" ended Agent 1's turn, and no
+ * turn followed). */
+export function callsAgent(m: Pick<Message, 'id' | 'role' | 'author' | 'to'>, key: string): boolean {
+  return addressedTo(m, key) && !isQuietNotice(m);
+}
+
+/** Whether a follow-up that arrives mid-turn should end the turn of an agent
+ * that cannot read it until its next one (an ACP harness), to hand it over:
+ * one that calls it (callsAgent) in a conversation of several agents
+ * (`participant`, its key), else anything but a quiet notice. */
+export function handsOverMidTurn(m: Pick<Message, 'id' | 'role' | 'author' | 'to'>, participant?: string): boolean {
+  return participant ? callsAgent(m, participant) : !isQuietNotice(m);
+}
+
 /** The agents `m` calls, in mention order. */
 export function calledAgents(m: Pick<Message, 'role' | 'author' | 'to'>): string[] {
   if (!m.to) return addressedTo(m, MAIN_AGENT) ? [MAIN_AGENT] : [];
@@ -125,22 +183,6 @@ export function mentionedPeople(m: Pick<Message, 'to'>): string[] {
 }
 
 /**
- * The recipients of a message typed in a composer: `mentions` are the
- * selectors in the order they first appear in the text. Text before the first
- * mention is spoken to the default recipient (the main agent), which then goes
- * first; a message that starts with a mention reaches only those mentioned.
- */
-export function composeRecipients(text: string, mentions: Array<{ selector: string; index: number }>,
-  defaultRecipient = agentSelector(MAIN_AGENT)): string[] {
-  const ordered = [...mentions].sort((a, b) => a.index - b.index);
-  const first = ordered[0]?.index ?? text.length;
-  const out: string[] = [];
-  if (!ordered.length || text.slice(0, first).trim()) out.push(defaultRecipient);
-  for (const mention of ordered) if (!out.includes(mention.selector)) out.push(mention.selector);
-  return out;
-}
-
-/**
  * The conversation as agent `key` receives it: its own replies stay its own
  * (`agent`), and everything anyone else said becomes input (`user`) prefixed
  * with the speaker, so a resumed or freshly started provider session reads one
@@ -148,7 +190,7 @@ export function composeRecipients(text: string, mentions: Array<{ selector: stri
  * (delivered counts, live-delivery cursors) mean the same in both arrays.
  */
 export function conversationFor(messages: readonly Message[], key: string,
-  labelOf: (participant: string) => string = participantLabel,
+  labelOf: (participant: string) => string = participantLabels(conversationAgentKeys(messages)),
   workOf?: (m: Message) => string | undefined): Message[] {
   return messages.map((m) => {
     if (m.role === 'system') return m;
@@ -158,7 +200,9 @@ export function conversationFor(messages: readonly Message[], key: string,
       // What it did on the way, compactly (commands, edits, tools), so the
       // thread reads like the one people see, without its full output.
       const work = workOf?.(m);
-      return { ...m, role: 'user', text: `${labelOf(author!)}: ${work ? `${work}\n` : ''}${m.text}` };
+      // Its author named even for the main agent (whose own messages carry
+      // none), so a reader of this view knows which agent said it.
+      return { ...m, role: 'user', author, text: `${labelOf(author!)}: ${work ? `${work}\n` : ''}${m.text}` };
     }
     const speaker = m.authorLabel?.trim();
     const label = speaker && m.author ? `${speaker}: ` : '';
@@ -187,4 +231,9 @@ export function workDigest(items: ReadonlyArray<{ kind?: string; title?: string;
     return item.kind === 'command' ? `ran \`${title}\`${mark}` : `${title}${mark}`;
   });
   return `(${done.length > max ? `… ${done.length - max} earlier steps; ` : ''}${shown.join('; ')})`;
+}
+
+/** A task's agent keys as its last saved view lists them. */
+export function taskAgentKeys(task: { lastView?: { participants?: ReadonlyArray<{ key: string }> } } | undefined): string[] {
+  return task?.lastView?.participants?.map((p) => p.key) ?? [];
 }

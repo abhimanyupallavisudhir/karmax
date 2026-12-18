@@ -42,7 +42,7 @@ it('lets a Project maintainer manage the project’s own credentials beside the 
     await step('open the project’s Passwords & payments', () => page.goto(`${g.url}/${organization.slug}/shop/settings#project-payments`));
     const card = page.locator('#vault-card');
     await step('the card counts the project’s and the organization’s, never another project’s', () =>
-      card.locator('#vault-manage-open').getByText('2 items').waitFor());
+      card.locator('#vault-manage-open .vault-manage-count', { hasText: /^2$/ }).waitFor());
     await step('it imports nothing: password managers are the organization’s', async () => {
       expect(await card.locator('.bitwarden-file-import').count()).toBe(0);
       expect(await page.locator('#project-connections').count()).toBe(1);
@@ -79,7 +79,7 @@ it('lets a Project maintainer manage the project’s own credentials beside the 
       await card.locator('.vi-secret[data-field="secret"]').fill('courier-secret');
       await card.locator('.vi-add').click();
       await expect.poll(async () => (await vault.list()).find((item) => item.label === 'Courier API')?.ownerProjectId).toBe(shop.id);
-      await card.locator('#vault-manage-open').getByText('3 items').waitFor();
+      await card.locator('#vault-manage-open .vault-manage-count', { hasText: /^3$/ }).waitFor();
     });
     expect(errors).toEqual([]);
   } finally { await context.close(); }

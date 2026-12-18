@@ -1,0 +1,69 @@
+{
+  "at": "2026-12-17T23:41:28.215Z",
+  "results": [
+    {
+      "backend": "SQLite",
+      "rows": 3010000,
+      "fillSeconds": 13,
+      "backfill": {
+        "rows": 3010000,
+        "moves": 5000,
+        "ms": 6350
+      },
+      "serves": {
+        "nothing new since its cursor": {
+          "p50": 0.195,
+          "p95": 0.342
+        },
+        "first serve after 3 edits": {
+          "p50": 0.27,
+          "p95": 0.412
+        },
+        "first serve after a rename": {
+          "p50": 0.241,
+          "p95": 0.388
+        },
+        "first serve after a delete": {
+          "p50": 0.263,
+          "p95": 0.426
+        }
+      },
+      "plans": {
+        "arriving": "SEARCH file_activity USING INDEX idx_file_activity_file (projectId=? AND place=? AND pathHash=? AND at>?) | USE TEMP B-TREE FOR ORDER BY",
+        "leaving": "SEARCH file_activity USING INDEX idx_file_activity_from (projectId=? AND place=? AND fromPathHash=? AND at>?) | USE TEMP B-TREE FOR ORDER BY"
+      }
+    },
+    {
+      "backend": "PostgreSQL",
+      "rows": 3010000,
+      "fillSeconds": 59,
+      "backfill": {
+        "rows": 3010000,
+        "moves": 5000,
+        "ms": 8294
+      },
+      "serves": {
+        "nothing new since its cursor": {
+          "p50": 1.037,
+          "p95": 1.371
+        },
+        "first serve after 3 edits": {
+          "p50": 1.665,
+          "p95": 2.337
+        },
+        "first serve after a rename": {
+          "p50": 1.616,
+          "p95": 2.113
+        },
+        "first serve after a delete": {
+          "p50": 1.599,
+          "p95": 2.183
+        }
+      },
+      "plans": {
+        "arriving": "Limit  (cost=22.30..22.30 rows=1 width=18) |   ->  Sort  (cost=22.30..22.30 rows=1 width=18) |         Sort Key: at, id |         ->  Index Scan using idx_file_activity_file on file_activity  (cost=0.56..22.29 rows=1 width=18) |               Index Cond: ((\"projectId\" = 'proj_pramana'::text) AND (place = 'att_corpus'::text) AND (\"pathHash\" = ANY ('{6b17b8fcc411a533c822a5117e33cf73,6f55263a72958bc05a53249cb573489f,2140060b92fba86bad896bbf29f3f86a,da3792d5b81f81af535ab4e444d4dbb9}'::text[])) AND (at > '1730000000000'::bigint))",
+        "leaving": "Limit  (cost=8.00..8.00 rows=1 width=18) |   ->  Sort  (cost=8.00..8.00 rows=1 width=18) |         Sort Key: at, id |         ->  Index Scan using idx_file_activity_from on file_activity  (cost=0.28..7.99 rows=1 width=18) |               Index Cond: ((\"projectId\" = 'proj_pramana'::text) AND (place = 'att_corpus'::text) AND (at > '1730000000000'::bigint)) |               Filter: (\"fromPathHash\" = ANY ('{6b17b8fcc411a533c822a5117e33cf73,6f55263a72958bc05a53249cb573489f,2140060b92fba86bad896bbf29f3f86a,da3792d5b81f81af535ab4e444d4dbb9}'::text[]))"
+      }
+    }
+  ]
+}

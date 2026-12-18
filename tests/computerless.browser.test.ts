@@ -199,7 +199,7 @@ describe('a task without a computer, in the console', () => {
       await dialog.locator('textarea').press('ControlOrMeta+Enter');
       let ceo: Awaited<ReturnType<typeof allTasks>>[number] | undefined;
       await expect.poll(async () => {
-        ceo = (await allTasks()).find((task) => task.params?.coordinator && task.title === 'CEO (Organization Co-ordinator)');
+        ceo = (await allTasks()).find((task) => task.params?.coordinator && task.title === 'CEO');
         return ceo?.params?.draft;
       }, { timeout: 15_000 }).toBe(false);
       // It starts with its role as its prompt; the question is its first message, never part of it.
@@ -301,7 +301,7 @@ describe('a task without a computer, in the console', () => {
     await expect.poll(() => pictureShown(asked.locator('.msg-images img')), { timeout: 10_000 }).toBe(true);
     expect(await asked.locator('.msg-file').textContent()).toContain('invoice.txt');
     const link = asked.locator('a', { hasText: '[[org:billing/plans]]' });
-    expect(await link.getAttribute('href')).toBe('/personal/wiki#billing%2Fplans');
+    expect(await link.getAttribute('href')).toBe('/personal/memory#billing%2Fplans');
     await shot('conversation');
     // Asked: the draft is gone, attachments too.
     await reopen();

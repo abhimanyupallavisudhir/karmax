@@ -12,6 +12,7 @@ import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
 import { formatMinorUnits } from '../util/currency.js';
 import { assertRunnableProvider } from './provider-registry.js';
+import { AgentMadeNoProgress, noProgressGuard, type NoProgressState } from './no-progress.js';
 
 /** An amount in minor units of `currency`, as the approver reads it: 1250 JPY, 12.500 KWD. */
 const money = (minor: number | undefined, currency = 'usd') => `${formatMinorUnits(minor ?? 0, currency)} ${currency.toUpperCase()}`;
@@ -53,6 +54,9 @@ export interface TurnJournal {
   shipped?: Array<{ checkout: string; childTaskId: string; branch: string }>;
   /** Absolute `msgs` index delivered so far (initial snapshot + mid-turn follow-ups). */
   delivered?: number;
+  /** The no-progress guard's count since the turn last moved (no-progress.ts),
+   *  so a retried or continued attempt keeps counting. */
+  noProgress?: NoProgressState;
 }
 
 export interface RunTurnDeps {
@@ -69,10 +73,10 @@ export interface RunTurnDeps {
   onActivity?: (activity: AgentActivity) => void | Promise<void>;
   /** Validate and normalize create_sub_task `params` (PL-11). A refusal throws,
    *  so the agent gets a tool error and nothing is queued. */
-  subTaskParams?: (params: unknown) => Promise<SubTaskRequest['params']>;
+  subTaskParams?: (params: unknown) => Promise<{ params?: SubTaskRequest['params']; dataChoices: string[] }>;
   /** Save a draft sub-task of this task now (POST /api/tasks/:id/sub-tasks),
-   *  returning its task id; it starts when queued. */
-  createSubTaskDraft?: (t: SubTaskRequest) => Promise<string>;
+   *  returning its task id and what it gets of each data resource; it starts when queued. */
+  createSubTaskDraft?: (t: SubTaskRequest) => Promise<{ id: string; dataChoices?: string[] }>;
   /** Budget service + scope for request_spend (SPEC §7.6); omitted = payments off. */
   budget?: {
     request(ctx: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[] }, args: { amount: number; merchant?: string; why?: string; cardId?: string }): Promise<{
@@ -87,7 +91,8 @@ export interface RunTurnDeps {
     }>;
   };
   spendCtx?: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[]; participant?: string };
-  onSpend?: (req: any, outcome: any) => void | Promise<void>;
+  /** Told of every spend; may answer with the outcome after routing (approved automatically: wiki features/approval-budgets). */
+  onSpend?: (req: any, outcome: any) => void | Promise<void> | Promise<any>;
   /** Cancellation propagated from the workflow (SPEC §5.6 mid-turn cancel). */
   signal?: AbortSignal;
   heartbeat?: () => void;
@@ -104,6 +109,8 @@ export interface RunTurnDeps {
   /** Pull follow-up messages queued in the workflow at/after `fromIndex` so a
    *  streaming adapter can inject them into the live session mid-turn (SPEC §5.6). */
   pullFollowUps?: (fromIndex: number) => Promise<import('../domain/types.js').Message[]>;
+  /** This agent's key in a conversation of several agents (AgentContext.participant). */
+  participant?: string;
   /** Durable per-turn journal: `restored` is what an interrupted earlier attempt of
    *  this same turn recorded; `save` must persist before the tool call returns. */
   journal?: { restored?: TurnJournal; save(journal: TurnJournal): Promise<void> };
@@ -111,13 +118,15 @@ export interface RunTurnDeps {
    *  added, rotated or disabled in project settings reaches the running turn. */
   pullSecretEnv?: () => Promise<Record<string, string>>;
   platformRequest?: (method: string, path: string, body?: unknown) => Promise<unknown>;
+  platformDownload?: (path: string) => Promise<import('./platform-request.js').PlatformDownload>;
+  platformUpload?: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string) => Promise<unknown>;
   /** Ask the task's workflow to ship one branch as its own pull request (SPEC
    *  §11.1). It answers once the sub-task owning it exists, or with why not. */
   shipBranch?: (request: ShipBranchRequest) => Promise<ShipBranchOutcome>;
   fillPaymentCard?: (args: {
     requestId: string;
     selectors: import('../autonomy/card-fill.js').CardFillSelectors;
-  }) => Promise<{ filled: true; origin: string }>;
+  }) => Promise<{ filled: true; origin: string; masked: boolean }>;
 }
 
 export type { ShipBranchRequest, ShipBranchOutcome } from '../domain/types.js';
@@ -246,6 +255,12 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   let worldHandle: import('../world/types.js').WorldHandle | undefined = restored.worldHandle;
   const shipped: NonNullable<TurnJournal['shipped']> = [...(restored.shipped ?? [])];
   let delivered = restored.delivered;
+  // A model answering again and again without doing anything ends the turn,
+  // counted across this turn's attempts (no-progress.ts, task #1337).
+  const progress = noProgressGuard(restored.noProgress);
+  let stalled: AgentMadeNoProgress | undefined;
+  const guardStop = new AbortController();
+  const turnSignal = deps.signal ? AbortSignal.any([deps.signal, guardStop.signal]) : guardStop.signal;
   // Saves are serialized so a later snapshot can never be overwritten by an earlier one.
   let journalSaves = Promise.resolve();
   const journal = (): Promise<void> => {
@@ -261,6 +276,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(skills.length ? { skills: [...skills] } : {}),
       ...(worldHandle ? { worldHandle } : {}), ...(shipped.length ? { shipped: [...shipped] } : {}),
       ...(delivered !== undefined ? { delivered } : {}),
+      ...(progress.state() ? { noProgress: progress.state() } : {}),
     };
     // A failed save leaves this attempt's in-memory outcome intact; only a later
     // retry would lose it, which is no worse than before the journal existed.
@@ -314,7 +330,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
     role: input.role,
     ...(input.agent ? { agent: input.agent } : {}),
-    openPr() {
+    openPr(description) {
       // Finishing hands the task's whole proposal to Review: the main agent,
       // which drives the task and knows when all of it is done, decides that
       // (wiki features/collaboration-model § Kept exceptions). Another agent's
@@ -324,6 +340,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
         : `open_pr finishes the task's work, which its main agent ("Agent") decides; as ${input.role === 'confirm' ? 'its Reviewer, decide with confirm_decision' : input.role === 'responder' ? 'its Responder, give your answer in your reply' : 'this step, finish your turn'}.`);
       openPrRequested = true;
       completed = true;
+      // It rides on the review info, which the workflow keeps across turns
+      // and runs: the newest description stands until another replaces it.
+      if (description) reviewInfo = { ...reviewInfo, pullRequestDescription: description };
       return journal();
     },
     // Optional, structured task-finish annotation. Provider completion is established
@@ -371,10 +390,12 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
         return deps.createSubTaskDraft({ title: t.title, prompt: t.prompt, ...(t.params !== undefined ? { params: t.params } : {}) });
       }
       // Unvalidated params never reach a child: without a validator, refuse them.
+      // With one, it runs even without params: it chooses the child's data.
       if (t.params !== undefined && !deps.subTaskParams) throw new Error('sub-task params are unavailable in this turn');
-      const params = t.params === undefined ? undefined : (await deps.subTaskParams!(t.params));
+      const { params, dataChoices } = deps.subTaskParams ? (await deps.subTaskParams(t.params)) : { params: undefined, dataChoices: [] };
       addOnce(subTasks, { title: t.title, prompt: t.prompt, ...(params ? { params } : {}) });
-      return journal();
+      await journal();
+      return { dataChoices };
     },
     respondToSubTask(r) {
       addOnce(subTaskResponses, r);
@@ -433,7 +454,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     // The branch's pull request opens (or, opened before, moves to this commit)
     // as its own sub-task, while the agent keeps working in its checkout.
-    async shipBranch({ name, title, data }) {
+    async shipBranch({ name, title, data, description }) {
       if (!changesWork) throw new Error(changesWorkRefusal('open a branch\'s pull request'));
       const current = worldHandle ?? input.world.handle;
       // A retried turn asks again: the workflow answers a ship it already made.
@@ -443,7 +464,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!checkout) throw new Error(`this task has no branch named "${name}"; its branches are ${repos.map((repo) => `"${repo.name}"`).join(', ')}`);
       const head = await input.world.exec('git', ['rev-parse', 'HEAD'], { cwd: checkout.root });
       if (head.code !== 0 || !head.stdout.trim()) throw new Error(`could not read the head of "${checkout.name}": ${head.stderr || head.stdout}`);
-      const outcome = await deps.shipBranch({ name: checkout.name, ...(title ? { title } : {}), ...(data !== undefined ? { data } : {}), head: head.stdout.trim(), handle: current });
+      const outcome = await deps.shipBranch({ name: checkout.name, ...(title ? { title } : {}), ...(data !== undefined ? { data } : {}),
+        ...(description ? { description } : {}), head: head.stdout.trim(), handle: current });
       if (!outcome.ok) throw new Error(outcome.reason);
       if (!shipped.some((entry) => entry.childTaskId === outcome.childTaskId))
         shipped.push({ checkout: outcome.checkout, childTaskId: outcome.childTaskId, branch: outcome.branch });
@@ -452,8 +474,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     },
     async requestSpend(args) {
       if (!deps.budget || !deps.spendCtx) return { status: 'denied', reason: 'payments not configured' };
-      const outcome = await deps.budget.request(deps.spendCtx, args);
-      await deps.onSpend?.(args, outcome);
+      const asked = await deps.budget.request(deps.spendCtx, args);
+      const outcome = (await deps.onSpend?.(args, asked)) ?? asked;
       // Surface a pending spend so a person can fund or approve it, published
       // like create_review_info: at once, not when the turn ends (#960).
       if (outcome.status !== 'granted') {
@@ -492,12 +514,24 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!deps.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this turn`);
       return deps.platformRequest(method, path, body);
     },
+    async platformDownload(path) {
+      if (!deps.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
+      return deps.platformDownload(path);
+    },
+    async platformUpload(path, body, size, contentType) {
+      if (!deps.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
+      return deps.platformUpload(path, body, size, contentType);
+    },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
     emitActivity(given) {
       // Every harness's ids, however long, are recorded and sent short.
       const id = boundedStepId(given.id), activity = id === given.id ? given : { ...given, id };
-      output.flush(); answer.observe(activity); return observe(async () => {
+      output.flush(); answer.observe(activity);
+      const counted = stalled ? {} : progress.observe(activity);
+      if (counted.save) void journal();
+      if (counted.fired) { stalled = counted.fired; guardStop.abort(counted.fired); }
+      return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
       await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);
@@ -513,12 +547,13 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     onSession: deps.onSession ? session => observe(() => deps.onSession!(session)) : undefined,
     reportUsage: deps.onProviderUsage,
     reportQuota: deps.onQuotaReading,
-    signal: deps.signal,
+    signal: turnSignal,
     heartbeat: deps.heartbeat,
     ...(liveSecretEnv ? { onSecretEnvChange(listener: () => void | Promise<void>) {
       secretEnvListeners.add(listener);
       return () => { secretEnvListeners.delete(listener); };
     } } : {}),
+    ...(deps.participant ? { participant: deps.participant } : {}),
     pullFollowUps: deps.pullFollowUps ? async (fromIndex) => {
       const messages = await deps.pullFollowUps!(fromIndex);
       for (const message of messages) (await trace?.markOnce('followup.offered', { requestId: `${trace.context.taskId}:${message.id}` }, `followup:${message.id}`));
@@ -535,6 +570,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     // A task without a computer: tavya's own tools only, host-side on an API
     // key, or its login's CLI in the machine the activity gave it (harnessWorld).
     turn = isComputerlessWorld(input.world) ? await runComputerlessTurn(adapter, input, ctx) : await adapter.runTurn(input, ctx);
+    // An adapter may return what it had once stopped: the turn still did nothing.
+    if (stalled) throw stalled;
     deps.onProviderResult?.(turn);
     if (!deps.signal?.aborted) output.flush();
     await drainObservers();
@@ -565,7 +602,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(turn.termination.reason ? { detail: turn.termination.reason } : {}),
     }));
     if (observerFailed) throw observerError;
-  } catch (error) {
+  } catch (caught) {
+    // The guard stopped the adapter: whatever it threw for that, the cause is the guard's.
+    const error = stalled && !deps.signal?.aborted ? stalled : caught;
     output.discard();
     // Someone stopped the agent or cancelled the task (not a worker shutdown,
     // which resumes the turn): that is not a failure.

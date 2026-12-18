@@ -56,6 +56,7 @@ const PROMPT = 'Add a dark-mode toggle to the settings page, and make it remembe
     await page.keyboard.press('Escape');
     // Fork from here: the fork's form is named after the task it forks.
     await page.locator('.msg-fork').last().click({ force: true });
+    await page.locator('.fork-menu').getByRole('menuitem', { name: 'New task' }).click();
     await page.locator('#tf-title').waitFor();
     await page.waitForTimeout(1500);
     await shot('7-fork');

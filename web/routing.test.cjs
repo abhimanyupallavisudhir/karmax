@@ -56,6 +56,10 @@ eval(extractFn('taskTabOf'));
 eval(extractConst('DEFAULT_LIST_QUERY'));
 eval(extractConst('ORG_VIEWS'));
 eval(extractConst('PROJECT_SCOPED_TABS'));
+eval(extractConst('MEMORY_SEGMENT'));
+eval(extractConst('FORMER_MEMORY_SEGMENT'));
+eval(extractConst('projectTabOf'));
+eval(extractConst('projectTabSegment'));
 eval(extractFn('slugify'));
 eval(extractFn('projectSlug'));
 eval(extractFn('projectById'));
@@ -72,6 +76,9 @@ eval(extractFn('syncOrganizationSwitcher'));
 eval(extractFn('orgBase'));
 eval(extractFn('fileRouteTarget'));
 eval(extractFn('attemptFromQuery'));
+eval(extractFn('orgMemorySegment'));
+eval(extractFn('orgView'));
+eval(extractFn('memoryAddress'));
 eval(extractFn('parseRoute'));
 eval(extractFn('wikiViewFromQuery'));
 eval(extractFn('wikiRoute'));
@@ -171,21 +178,43 @@ eq(parseRoute('/acme/website-redesign/tasks/42/checkin'),
 for (const old of ['overview', 'approvals']) eq(parseRoute(`/acme/website-redesign/tasks/42/${old}`).taskTab, 'checkin', `/${old} opens the conversation`);
 eq(parseRoute('/acme/website-redesign/tasks/42/nonsense').taskTab, null, 'an unknown view pins nothing');
 
-// ── Wiki routes (org-level bottom-left link + project tab) ────────────────────
-eq(globalRoute('orgwiki'), '/acme/wiki', 'internal tab "orgwiki" → URL segment "wiki"');
-eq(parseRoute('/acme/wiki'), { name: 'global', org: 'acme', tab: 'orgwiki' }, 'parse /<org>/wiki as the organization wiki');
-eq(projectRoute('P1', 'wiki'), '/acme/website-redesign/wiki', 'project wiki route');
-// The wiki's branch view is part of its URL (task 367: it had none).
-eq(wikiRoute('P1', 'task:367', 'reviews/2026-09-26'), '/acme/website-redesign/wiki?task=367#reviews%2F2026-09-26', 'a task view with an open entry');
-eq(wikiRoute('P1', 'branch:feature/x'), '/acme/website-redesign/wiki?branch=feature%2Fx', 'a branch view');
-eq(wikiRoute('P1', ''), '/acme/website-redesign/wiki', 'the default branch has the plain wiki URL');
-eq(parseRoute('/acme/website-redesign/wiki?task=367').wikiView, 'task:367', 'a task view parses back');
-eq(parseRoute('/acme/website-redesign/wiki?branch=feature%2Fx').wikiView, 'branch:feature/x', 'a branch view parses back');
-eq(parseRoute('/acme/website-redesign/wiki').wikiView, undefined, 'the default view carries no selector');
-eq(parseRoute('/acme/website-redesign/queue?task=367').wikiView, undefined, 'only the wiki reads a view');
-eq(parseRoute('/acme/website-redesign/wiki'),
+// ── Memory routes (org-level bottom-left link + project tab) ──────────────────
+// The page is called Memory (it was the wiki): its internal tab key stays `wiki`/`orgwiki`,
+// its address says `memory`.
+eq(globalRoute('orgwiki'), '/acme/memory', 'internal tab "orgwiki" → URL segment "memory"');
+eq(parseRoute('/acme/memory'), { name: 'global', org: 'acme', tab: 'orgwiki' }, 'parse /<org>/memory as the organization Memory');
+eq(parseRoute('/acme/wiki'), { name: 'global', org: 'acme', tab: 'orgwiki' }, 'an old /<org>/wiki still parses');
+eq(projectRoute('P1', 'wiki'), '/acme/website-redesign/memory', 'project Memory route');
+// Memory's branch view is part of its URL (task 367: it had none).
+eq(wikiRoute('P1', 'task:367', 'reviews/2026-09-26'), '/acme/website-redesign/memory?task=367#reviews%2F2026-09-26', 'a task view with an open entry');
+eq(wikiRoute('P1', 'branch:feature/x'), '/acme/website-redesign/memory?branch=feature%2Fx', 'a branch view');
+eq(wikiRoute('P1', ''), '/acme/website-redesign/memory', 'the default branch has the plain Memory URL');
+eq(parseRoute('/acme/website-redesign/memory?task=367').wikiView, 'task:367', 'a task view parses back');
+eq(parseRoute('/acme/website-redesign/memory?branch=feature%2Fx').wikiView, 'branch:feature/x', 'a branch view parses back');
+eq(parseRoute('/acme/website-redesign/memory').wikiView, undefined, 'the default view carries no selector');
+eq(parseRoute('/acme/website-redesign/queue?task=367').wikiView, undefined, 'only Memory reads a view');
+eq(parseRoute('/acme/website-redesign/memory'),
   { name: 'project', org: 'acme', slug: 'website-redesign', tab: 'wiki', taskKey: null, taskTab: null, q: 'for:me -is:archived' },
-  'parse a project wiki tab');
+  'parse a project Memory tab');
+eq(parseRoute('/acme/website-redesign/wiki?task=367').wikiView, 'task:367', 'an old project /wiki address still parses');
+
+// ── Old /wiki addresses are rewritten to /memory, query and #entry kept ───────
+eq(memoryAddress('/acme/website-redesign/wiki?branch=x#features%2Ffoo'), '/acme/website-redesign/memory?branch=x#features%2Ffoo', 'a project /wiki link keeps its query and hash');
+eq(memoryAddress('/acme/website-redesign/wiki#features/foo'), '/acme/website-redesign/memory#features/foo', 'an unencoded hash is kept as is');
+eq(memoryAddress('/acme/wiki#memories/signup'), '/acme/memory#memories/signup', 'the organization /wiki keeps its hash');
+eq(memoryAddress('/acme/wiki'), '/acme/memory', 'a bare organization /wiki');
+eq(memoryAddress('/projects/website-redesign/wiki#a'), '/projects/website-redesign/memory#a', 'a pre-organization project link');
+eq(memoryAddress('/acme/website-redesign/memory#a'), '', 'a new address is left alone');
+eq(memoryAddress('/acme/website-redesign/tasks/42'), '', 'other pages are left alone');
+eq(memoryAddress('/acme/settings/wiki'), '', 'an organization view segment is not a project');
+// A project named "Memory" (made before the word was reserved) keeps /<org>/memory,
+// so that organization's Memory stays at /<org>/wiki.
+S.projects.push({ id: 'PM', name: 'Memory', organizationId: 'org_globex' });
+eq(globalRoute('orgwiki', organizationById('org_globex')), '/globex/wiki', 'a project called Memory keeps /<org>/memory');
+eq(parseRoute('/globex/memory').name, 'project', '/<org>/memory then opens that project');
+eq(parseRoute('/globex/wiki'), { name: 'global', org: 'globex', tab: 'orgwiki' }, 'and /<org>/wiki its organization\'s Memory');
+eq(memoryAddress('/globex/wiki#x'), '', 'no rewrite where /memory is a project');
+S.projects.pop();
 
 // ── Round-trip: build → parse → resolve ───────────────────────────────────────
 const r = parseRoute(projectRoute('P2'));

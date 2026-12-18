@@ -125,14 +125,14 @@ describe.skipIf(skipLive || !token)('GitHub pull requests against real GitHub', 
     await gitOrThrow(local, ['commit', '-q', '-m', 'karmax live client test']);
     await gitOrThrow(local, ['push', '-q', '-u', 'origin', branch]);
 
-    const opened = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client', body: 'first' });
+    const opened = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client', description: { text: 'first' } });
     expect(opened.created).toBe(true);
     expect(opened.pr.state).toBe('open');
     expect(opened.pr.head).toBe(branch);
 
     // The idempotency guarantee, against GitHub's real 422 on a duplicate head:
     // the second call must adopt and update the same PR, never open a second.
-    const again = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client (v2)', body: 'second' });
+    const again = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client (v2)', description: { text: 'second' } });
     expect(again.created).toBe(false);
     expect(again.pr.number).toBe(opened.pr.number);
     expect(again.pr.title).toBe('karmax live: client (v2)');
@@ -142,7 +142,7 @@ describe.skipIf(skipLive || !token)('GitHub pull requests against real GitHub', 
     expect((await api.get(slug, opened.pr.number)).state).toBe('closed');
 
     // A closed-unmerged PR is reopened rather than duplicated: the task is live again.
-    const reopened = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client', body: 'third' });
+    const reopened = await api.openOrUpdate(slug, { head: branch, base: mainBranch, title: 'karmax live: client', description: { text: 'third' } });
     expect(reopened.created).toBe(false);
     expect(reopened.pr.number).toBe(opened.pr.number);
     expect(reopened.pr.state).toBe('open');

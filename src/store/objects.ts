@@ -1,9 +1,11 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export interface ObjectStore {
-  put(key: string, data: Buffer, contentType?: string): Promise<void>;
+  /** `options.signal` aborting cancels the upload. */
+  put(key: string, data: Buffer, contentType?: string, options?: { signal?: AbortSignal }): Promise<void>;
   get(key: string): Promise<Buffer>;
   /** The object's bytes as they arrive, only `range`'s when given, with the
    * object's whole size — so a large object is served without holding it in
@@ -130,8 +132,8 @@ export class S3ObjectStore implements ObjectStore {
   constructor(private options: S3ObjectStoreOptions) { this.fetcher = options.fetch ?? fetch; }
 
   /** Sends Content-MD5, so the store rejects a body corrupted in transit. */
-  async put(key: string, data: Buffer, contentType = 'application/octet-stream'): Promise<void> {
-    await this.request('PUT', key, { body: data, contentType });
+  async put(key: string, data: Buffer, contentType = 'application/octet-stream', options: { signal?: AbortSignal } = {}): Promise<void> {
+    await this.request('PUT', key, { body: data, contentType, ...(options.signal ? { signal: options.signal } : {}) });
   }
   async get(key: string): Promise<Buffer> {
     const response = await this.request('GET', key);
@@ -208,7 +210,7 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   private async request(method: string, key: string, options: ObjectRequestOptions & { body?: Buffer; contentType?: string;
-    query?: Record<string, string>; allowMissing?: boolean; range?: string } = {}): Promise<Response> {
+    query?: Record<string, string>; allowMissing?: boolean; range?: string; signal?: AbortSignal } = {}): Promise<Response> {
     // An empty key addresses the bucket itself (a listing), never an object.
     if (key.includes('..') || (!key && !options.query)) throw new Error('invalid object key');
     const body = options.body ?? Buffer.alloc(0);
@@ -246,8 +248,9 @@ export class S3ObjectStore implements ObjectStore {
     // compresses a text type on the fly and drops its Content-Length, so a size
     // (a whole getStream, a HEAD) would be unknown and the bytes re-encoded.
     const sent = { ...headers, 'accept-encoding': 'identity', ...(options.range ? { range: options.range } : {}) };
-    const response = await this.fetcher(base, { method, headers: sent, ...(method === 'PUT' ? { body: body as any } : {}),
-      ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}) });
+    const response = await phase(`s3.${method}`, () => this.fetcher(base, { method, headers: sent, ...(method === 'PUT' ? { body: body as any } : {}),
+      ...(options.timeoutMs || options.signal ? { signal: AbortSignal.any([...options.timeoutMs ? [AbortSignal.timeout(options.timeoutMs)] : [],
+        ...options.signal ? [options.signal] : []]) } : {}) }));
     if (options.allowMissing && response.status === 404) return response;
     if (!response.ok) throw new Error(`object store ${method} failed (${response.status}): ${(await response.text()).slice(0, 300)}`);
     return response;

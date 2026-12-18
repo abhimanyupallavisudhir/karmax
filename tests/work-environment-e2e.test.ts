@@ -137,7 +137,7 @@ describe('project environment versus model authentication', () => {
       let raw = ''; for await (const chunk of req) raw += chunk;
       headers.push(String(req.headers.authorization));
       calls++;
-      const body = JSON.parse(raw);
+      JSON.parse(raw);
       const done = calls % 2 === 0;
       const item = done
         ? { id: `msg_${calls}`, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] }

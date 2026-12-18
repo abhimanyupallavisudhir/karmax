@@ -96,15 +96,16 @@ const root = __dirname;
     assert.equal(await page.locator('a', { hasText: 'PR #3' }).getAttribute('target'), '_blank', 'another site still opens in a new tab');
     assert.match(await page.locator('a', { hasText: 'src/theme.ts' }).getAttribute('href'), /^\/test\/project\/tasks\/4\/file\?path=src%2Ftheme\.ts$/,
       'a relative link still cites a file in the task\'s world');
-    // Followed for real: the wiki opens on the task's branch, which the page names, with the way back.
+    // Followed for real: an old /wiki link (posted before the page was called Memory) opens Memory on the
+    // task's branch, its address rewritten to /memory with `from` and the entry kept, with the way back.
     await open();
     await page.evaluate(() => { delete history.pushState; });
     await page.locator('a', { hasText: 'deploy guide' }).click();
     // The address keeps `from`: a reload or a copy follows the same live rule.
-    await page.waitForFunction(() => location.search === '?from=4' && decodeURIComponent(location.hash) === '#guides/deploy');
+    await page.waitForFunction(() => location.pathname === '/test/project/memory' && location.search === '?from=4' && decodeURIComponent(location.hash) === '#guides/deploy');
     await page.locator('#wiki-pane', { hasText: 'Theme tokens ship first' }).waitFor();
     await page.locator('#wiki-branch-notice code', { hasText: 'tavya/t1' }).waitFor();
-    assert.equal(await page.locator('#wiki-branch-notice a').getAttribute('href'), '/test/project/wiki#guides%2Fdeploy', 'one click back to main');
+    assert.equal(await page.locator('#wiki-branch-notice a').getAttribute('href'), '/test/project/memory#guides%2Fdeploy', 'one click back to main');
     if (process.argv[3]) await page.screenshot({ path: process.argv[3] });
     assert.deepEqual(popups, [], 'no new tab was opened');
     assert.deepEqual(errors.filter((e) => !/Failed to fetch|abort/i.test(e)), []);

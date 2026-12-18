@@ -1,7 +1,7 @@
 import type { PrincipalRef } from '../domain/types.js';
 import { ValidationError, NotFoundError } from './errors.js';
 import type { Store } from '../store/db.js';
-import { historyEntry, indexTaskHistory, readTaskHistory, searchTaskHistory, type HistoryEntry, type HistoryKind,
+import { HISTORY_WINDOW_MAX, historyEntry, indexTaskHistory, readTaskHistory, searchTaskHistory, type HistoryEntry, type HistoryKind,
   type HistoryTask, type Scrubbing } from '../store/task-history.js';
 
 /**
@@ -19,8 +19,8 @@ export interface HistoryScope { named: string; tasks: HistoryScopeTask[] }
 
 /** About what one answer of read_history holds, in characters. */
 export const HISTORY_ANSWER_MAX = 60_000;
-/** The least of an entry shown before it is cut. */
-const ENTRY_MIN = 2_000;
+/** The least of an entry shown before it is cut: the answer's share of each of the most entries a read returns. */
+const ENTRY_MIN = Math.floor(HISTORY_ANSWER_MAX / HISTORY_WINDOW_MAX);
 const MARKS = /[«»]/g;
 
 export interface HistoryHitView { ref: string; taskId: string; num?: number; attempt?: number; ts: number; kind: HistoryKind; who: string; snippet: string }

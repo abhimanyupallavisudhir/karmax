@@ -1,0 +1,52 @@
+{
+  "at": "2026-12-12T08:33:13.502Z",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "results": [
+    {
+      "backend": "postgres",
+      "rows": 2000000,
+      "seedMs": 21174.06,
+      "perUploadQuotaRead": {
+        "scanBeforeMs": 135.8,
+        "totalsNowMs": 2.56,
+        "speedup": 53.05
+      },
+      "meterRequestMs": 5.02,
+      "migrationUpMs": 1938.77,
+      "recordFile": {
+        "withTotalMsEach": 1.06,
+        "bareInsertMsEach": 0.53
+      },
+      "dailyCheck": {
+        "ms": 734.97,
+        "driftFound": 1,
+        "driftAfterRepair": 0
+      },
+      "serverVersion": "16.16 (Debian 16.16-1.pgdg12+1)"
+    },
+    {
+      "backend": "sqlite",
+      "rows": 2000000,
+      "seedMs": 8527.27,
+      "perUploadQuotaRead": {
+        "scanBeforeMs": 263.29,
+        "totalsNowMs": 0.45,
+        "speedup": 585.09
+      },
+      "meterRequestMs": 0.97,
+      "migrationUpMs": 1213.45,
+      "recordFile": {
+        "withTotalMsEach": 0.23,
+        "bareInsertMsEach": 0.13
+      },
+      "dailyCheck": {
+        "ms": 1208.96,
+        "driftFound": 1,
+        "driftAfterRepair": 0
+      }
+    }
+  ]
+}

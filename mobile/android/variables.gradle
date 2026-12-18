@@ -18,4 +18,6 @@ ext {
     robolectricVersion = '4.16'
     androidxTestCoreVersion = '1.7.0'
     mockWebServerVersion = '4.12.0'
+    // Camera backup in the background (CameraBackupWorker).
+    androidxWorkVersion = '2.10.1'
 }

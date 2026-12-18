@@ -16,7 +16,8 @@ export interface HostedPlan {
   storageBytes: number;
   additionalActiveUserStorageBytes: number;
   /** Managed compute credit each month, in USD micros at tavya's prices
-   * (COMPUTE_PRICE_MULTIPLIER × the provider's). Team adds
+   * (computers at COMPUTE_PRICE_MULTIPLIER × the provider's, the rest at
+   * cost: passThroughMultiplier). Team adds
    * additionalActiveUserComputeCreditMicros for every active user beyond
    * includedActiveUsers. */
   computeCreditMicros: number;
@@ -37,6 +38,17 @@ export const STORAGE_PACK = Object.freeze({ bytes: 100 * GIB, monthlyPriceCents:
  * `expiryMonths` after it was paid for (wiki features/managed-compute §
  * Prepaid credit). Every price tavya shows is before tax, as here. */
 export const COMPUTE_PACK = Object.freeze({ creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12 });
+
+/** One calendar year (COMPUTE_PACK.expiryMonths) after `at` (UTC): when
+ * credit paid for, or gifted, at `at` expires. */
+export function prepaidExpiry(at: number): number {
+  const date = new Date(at);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + COMPUTE_PACK.expiryMonths, date.getUTCDate(), date.getUTCHours(),
+    date.getUTCMinutes(), date.getUTCSeconds(), date.getUTCMilliseconds());
+}
+
+/** At most this many $10 packs in one operator gift (POST …/subscription/gift-compute). */
+export const MAX_GIFTED_COMPUTE_PACKS = 1000;
 
 /** The monthly compute pack sold until 2026-12: $10 of credit each month on
  * the subscription. No longer sold; subscriptions that still carry it are
@@ -72,12 +84,38 @@ export const COMPUTE_TRIAL = Object.freeze({ creditMicros: 5_000_000, days: 14 }
  * own provider accounts are not limited. */
 export const FREE_COMPUTER = Object.freeze({ cpu: 2, memoryMb: 4096, diskGb: 40 });
 
-/** Managed compute is charged at the provider's own list price times this:
- * it covers the payment provider's fee, idle capacity and abuse, and is the
- * one number behind every compute price tavya shows. */
+/** tavya's computers (their running time and disk) are charged at the
+ * provider's own list price times this: it covers the payment provider's fee,
+ * idle capacity and abuse, and is the one number behind every computer price
+ * tavya shows. Nothing else the credit pays for is: see passThroughMultiplier. */
 export const COMPUTE_PRICE_MULTIPLIER = 2;
 
-/** The most an operator may mark one organization's compute up, in percent
+/** Paddle's share of a credit dollar it sells: its fee is 5% of the total
+ * paid (tax included) + $0.50, exactly, on all 10 transactions of the 90 days
+ * to 2026-12-15, which came to 9.13% of the $100 of packs' credit (task #1486).
+ * 10% is one untaxed $10 pack, what auto top-up buys. FX at payout is not in it. */
+export const PAYMENT_FEE_SHARE = 0.10;
+
+/** What tavya pays a provider on top of the cost it reports, to buy its
+ * credit: OpenRouter's 5.5% on card purchases (Standard tier, 2026-12-15).
+ * Every other provider (operator model gateways, fal.ai, Unifically,
+ * Composio) charges none; a gateway's own priceMultiplier is its whole cost. */
+export const PROVIDER_PURCHASE_FEE: Readonly<Record<string, number>> = Object.freeze({ openrouter: 0.055 });
+
+/** Everything the credit pays for except tavya's computers — models (the
+ * included one, any other on OpenRouter, operator gateways), image, video,
+ * speech, dictation and paid app tools — is charged at cost: what the
+ * provider charged times this, the fees tavya pays to buy it and to sell the
+ * credit and nothing more (owner's decision, 2026-12-15; task #1484). */
+export function passThroughMultiplier(provider: string): number {
+  return (1 + (PROVIDER_PURCHASE_FEE[provider] ?? 0)) / (1 - PAYMENT_FEE_SHARE);
+}
+
+/** Whether usage of `kind` is one of tavya's computers (charged at the
+ * organization's compute multiplier) rather than spend passed through at cost. */
+export const isComputeUsage = (kind: string) => kind === 'world.active' || kind === 'world.disk';
+
+/** The most an operator may mark one organization's computers up, in percent
  * of the provider's price (COMPUTE_PRICE_MULTIPLIER − 1 is the default). */
 export const COMPUTE_MARKUP_MAX_PERCENT = 1_000;
 
@@ -98,21 +136,49 @@ export function computeMultiplierAt(changes: readonly ComputePriceChange[], at: 
   return markup == null ? COMPUTE_PRICE_MULTIPLIER : 1 + markup / 100;
 }
 
-/** What tavya charges for usage the provider priced at `costMicros` over
+/** An organization's prices over time: its compute price changes, and when
+ * this installation began charging pass-through spend at cost (the first
+ * boot of that release, Store.passThroughSince; null: not yet). */
+export interface CreditPricing { changes: readonly ComputePriceChange[]; passThroughSince: number | null }
+
+/** A usage row as pricing sees it: its kind and provider say which price applies. */
+export interface PricedUsage { costMicros: number; startedAt: number; endedAt: number; kind?: string; provider?: string }
+
+/** The multiplier on `usage` at `at`. Computers: the organization's compute
+ * multiplier. Pass-through spend: at cost (passThroughMultiplier) from the
+ * cut-over, never above what the organization's own multiplier would charge
+ * (CEO, 2026-12-15: a negotiated price is never raised); before it, the
+ * organization's multiplier, as it was charged then. A row of no kind is
+ * priced as a computer. */
+export function creditMultiplierAt(pricing: CreditPricing, usage: Pick<PricedUsage, 'kind' | 'provider'>, at: number): number {
+  const compute = computeMultiplierAt(pricing.changes, at);
+  if (usage.kind === undefined || isComputeUsage(usage.kind) || pricing.passThroughSince == null || at < pricing.passThroughSince) return compute;
+  return Math.min(compute, passThroughMultiplier(usage.provider ?? ''));
+}
+
+/** What pass-through spend costs at `at` under `pricing`, × what the
+ * provider charged: on OpenRouter (models, generation and dictation through
+ * it) and on every other provider. */
+export function passThroughPrices(pricing: CreditPricing, at: number): { openrouter: number; other: number } {
+  return { openrouter: creditMultiplierAt(pricing, { kind: 'agent.cost', provider: 'openrouter' }, at),
+    other: creditMultiplierAt(pricing, { kind: 'agent.cost', provider: '' }, at) };
+}
+
+/** What tavya charges for `usage` the provider priced at `costMicros` over
  * [startedAt, endedAt) (an instant when endedAt ≤ startedAt), counting only
  * its part inside [from, to), each slice at the price then in effect: a
  * price change applies from when it was made, never to earlier use.
  * Unrounded, for summing. */
-export function usageChargeMicros(changes: readonly ComputePriceChange[], usage: { costMicros: number; startedAt: number; endedAt: number },
-  from = -Infinity, to = Infinity): number {
+export function usageChargeMicros(pricing: CreditPricing, usage: PricedUsage, from = -Infinity, to = Infinity): number {
   const cost = Math.max(0, Number(usage.costMicros) || 0);
   const duration = usage.endedAt - usage.startedAt;
-  if (!(duration > 0)) return usage.startedAt >= from && usage.startedAt < to ? cost * computeMultiplierAt(changes, usage.startedAt) : 0;
+  if (!(duration > 0)) return usage.startedAt >= from && usage.startedAt < to ? cost * creditMultiplierAt(pricing, usage, usage.startedAt) : 0;
   const start = Math.max(usage.startedAt, from), end = Math.min(usage.endedAt, to);
+  const boundaries = [...pricing.changes.map((change) => change.from), ...(pricing.passThroughSince != null ? [pricing.passThroughSince] : [])];
   let charged = 0;
   for (let at = start; at < end;) {
-    const next = Math.min(end, changes.find((change) => change.from > at)?.from ?? Infinity);
-    charged += cost * (next - at) / duration * computeMultiplierAt(changes, at);
+    const next = Math.min(end, ...boundaries.filter((boundary) => boundary > at));
+    charged += cost * (next - at) / duration * creditMultiplierAt(pricing, usage, at);
     at = next;
   }
   return charged;

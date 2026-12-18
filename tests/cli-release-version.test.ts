@@ -171,4 +171,14 @@ describe('the CLI release workflow', () => {
     const { RELEASE_WORKFLOWS } = await import('../src/integrations/github-app.js');
     expect(RELEASE_WORKFLOWS.has(check.name)).toBe(true);
   });
+
+  // `tavya relay`'s tunnel (src/relay) is bundled too; a change to it alone published nothing until #1500.
+  it('runs on a change to any file the bundle is made of', () => {
+    execFileSync(process.execPath, ['scripts/build-cli.mjs'], { stdio: ['ignore', 'ignore', 'inherit'] });
+    const inputs = Object.keys(JSON.parse(fs.readFileSync('cli/dist/meta.json', 'utf8')).inputs);
+    const paths: string[] = parse(fs.readFileSync('.github/workflows/cli-release.yml', 'utf8')).on.push.paths;
+    const covered = (file: string) => paths.some((p) => p.endsWith('/**') ? file.startsWith(p.slice(0, -2)) : file === p);
+    expect(inputs.length).toBeGreaterThan(10);
+    expect(inputs.filter((file) => !covered(file))).toEqual([]);
+  }, 60_000);
 });

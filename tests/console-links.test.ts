@@ -87,7 +87,7 @@ describe('console links', () => {
     for (const kind of ['memory', 'none']) {
       const prompt = assemblePrompt({ profile: { id: 'p', provider: 'mock' } as any, role: 'do', task,
         world: { kind, root: '/w', branch: 'b', base: 'main' } as any, links });
-      expect(prompt).toContain('Links: when you mention a task, project, wiki page, file or setting');
+      expect(prompt).toContain('Links: when you mention a task, project, Memory page, file or setting');
       expect(prompt).toContain('This task: https://tavya.io/acme/web-site/tasks/7.');
       expect(prompt).toContain('/settings#<card> (e.g. #project-environment, #project-secrets)');
       expect(prompt).toContain('another of its projects: https://tavya.io/acme/<project id>/… with the same paths.');

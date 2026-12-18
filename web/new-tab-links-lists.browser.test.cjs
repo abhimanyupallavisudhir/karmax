@@ -25,22 +25,23 @@ runNewTabChecks(async ({ check, open, opensInNewTab, sameDocument, ORIGIN }) => 
   await check('task rows open in a new tab; a plain click opens in place', async (t) => {
     const { page } = t;
     await open(page, '/org/workspace?q=', '.task-row[data-id="t1"]');
-    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1');
-    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1', { button: 'middle' });
+    // A task opened in a new tab is told the list it came from (?back=, web/app.js originHref).
+    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1?back=%2Forg%2Fworkspace%3Fq%3D');
+    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1?back=%2Forg%2Fworkspace%3Fq%3D', { button: 'middle' });
     await page.locator('.task-row[data-id="t1"] a.row-link').click();
     await page.waitForURL(`${ORIGIN}/org/workspace/tasks/1`);
     assert.ok(await sameDocument(page), 'no reload');
     // The organization home lists every project's tasks the same way.
     await open(page, '/org?q=', '.task-row[data-id="t1"]');
-    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1');
-    await opensInNewTab(t, '.task-row[data-draft="t2"] a.row-link', '/org/workspace/tasks/2');
+    await opensInNewTab(t, '.task-row[data-id="t1"] a.row-link', '/org/workspace/tasks/1?back=%2Forg%3Fq%3D');
+    await opensInNewTab(t, '.task-row[data-draft="t2"] a.row-link', '/org/workspace/tasks/2?back=%2Forg%3Fq%3D');
   });
 
   await check('draft and scheduled rows open in a new tab; a plain click edits in place', async (t) => {
     const { page } = t;
     await open(page, '/org/workspace?q=', '.task-row[data-draft="t2"]');
-    await opensInNewTab(t, '.task-row[data-draft="t2"] a.row-link', '/org/workspace/tasks/2');
-    await opensInNewTab(t, '.task-row[data-armed="t3"] a.row-link', '/org/workspace/tasks/3');
+    await opensInNewTab(t, '.task-row[data-draft="t2"] a.row-link', '/org/workspace/tasks/2?back=%2Forg%2Fworkspace%3Fq%3D');
+    await opensInNewTab(t, '.task-row[data-armed="t3"] a.row-link', '/org/workspace/tasks/3?back=%2Forg%2Fworkspace%3Fq%3D');
     await page.locator('.task-row[data-draft="t2"] a.row-link').click();
     await page.locator('#tf-page').waitFor();
     assert.equal(page.url(), `${ORIGIN}/org/workspace?q=`, 'the form opens over the list');

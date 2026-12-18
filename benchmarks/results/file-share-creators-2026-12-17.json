@@ -1,0 +1,63 @@
+{
+  "at": "2026-12-17T22:11:32.636Z",
+  "results": [
+    {
+      "backend": "SQLite",
+      "fillSeconds": 0.3,
+      "principalGrants": 40001,
+      "creatorReach": {
+        "p50": 0.187,
+        "p95": 0.234
+      },
+      "publicLink": {
+        "without": {
+          "p50": 0.213,
+          "p95": 0.287
+        },
+        "with": {
+          "p50": 0.425,
+          "p95": 0.552
+        }
+      },
+      "shareRoots": {
+        "without": {
+          "p50": 0.185,
+          "p95": 0.244
+        },
+        "with": {
+          "p50": 0.39,
+          "p95": 0.451
+        }
+      }
+    },
+    {
+      "backend": "PostgreSQL",
+      "fillSeconds": 0.9,
+      "principalGrants": 40001,
+      "creatorReach": {
+        "p50": 0.717,
+        "p95": 0.892
+      },
+      "publicLink": {
+        "without": {
+          "p50": 1.286,
+          "p95": 1.84
+        },
+        "with": {
+          "p50": 1.904,
+          "p95": 2.557
+        }
+      },
+      "shareRoots": {
+        "without": {
+          "p50": 1.131,
+          "p95": 1.823
+        },
+        "with": {
+          "p50": 1.891,
+          "p95": 2.647
+        }
+      }
+    }
+  ]
+}

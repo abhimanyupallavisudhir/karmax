@@ -9,11 +9,12 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { query, tool, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { CLAUDE_EXTRA_ARGS, CLAUDE_MCP_DELIVERY, controlMcpServer } from '../src/agent/claude.js';
+import { CLAUDE_EXTRA_ARGS, CLAUDE_MCP_DELIVERY, CLAUDE_SETTINGS_DELIVERY, controlMcpServer } from '../src/agent/claude.js';
+import { claudeWorkEnvironment } from '../src/agent/work-environment.js';
 import { ClaudeStreamUsage } from '../src/agent/claude-stream-usage.js';
 import { PLATFORM_TOOL_SCHEMAS } from '../src/agent/tools.js';
 
-it('Claude 2.1.332 preserves SDK tools, explicit effort, resume and fork', async () => {
+it('Claude 2.1.348 preserves SDK tools, explicit effort, resume and fork', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-sdk-compat-'));
   const requests: any[] = [];
   const calls: string[] = [];
@@ -236,7 +237,7 @@ async function messagesFixture(reply: (body: any) => any,
 // funding-analysis#2: what a turn spent is counted from the CLI's frames, so a turn
 // the usage limit ends is metered too. The main loop streams its final output count
 // (`message_delta`); a sub-agent's frames carry only its exact input and cache counts.
-it('Claude 2.1.332 frames meter every request of a turn, sub-agents included', async () => {
+it('Claude 2.1.348 frames meter every request of a turn, sub-agents included', async () => {
   const spent = (n: number) => ({ input_tokens: 1000 * n + 1, output_tokens: 50 + n,
     cache_read_input_tokens: 100 * n + 2, cache_creation_input_tokens: 10 * n + 3 });
   const fixture = await messagesFixture((body) => {
@@ -376,4 +377,41 @@ it('Claude starts stdio MCP servers from the initialize request, their env off t
   expect(argv).toHaveLength(1);
   expect(argv[0]!.join(' ')).not.toContain(secret); // …which never reached the command line
   expect(argv[0]).not.toContain('--mcp-config');
+}, 60_000);
+
+// SDK 0.3.345 deprecated sending inline `settings` on Claude Code's command line
+// (`--settings`), which a host that spawns Claude Code itself gets by default, and
+// a later SDK switches the default. tavya's settings are its work-environment hook:
+// delivered in the initialize request, the hook still runs before the first
+// command, so Bash sees the project's secret, and neither the hook nor the
+// secret is on the command line.
+it('Claude runs the work-environment hook from settings delivered at initialize, off the command line', async () => {
+  const secret = `work-env-${crypto.randomUUID()}`;
+  const fixture = await messagesFixture((body) => lastUser(body).includes('tool_result')
+    ? { type: 'text', text: 'done' }
+    : { type: 'tool_use', id: 'tool_bash', name: 'Bash', input: { command: 'printf "seen:%s" "$PROJECT_SECRET"' } });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-work-env-'));
+  const work = await claudeWorkEnvironment({ world: { handle: { root, kind: 'worktree' } },
+    secretEnv: { PROJECT_SECRET: secret } } as any);
+  const argv: string[][] = [];
+  let result = '';
+  const session = query({ prompt: 'work-env-marker', options: {
+    cwd: root, model: 'claude-opus-5-5', tools: ['Bash'], strictMcpConfig: true, settingSources: [], env: fixture.env,
+    settings: work.settings, settingsDelivery: CLAUDE_SETTINGS_DELIVERY,
+    spawnClaudeCodeProcess: (o: { command: string; args: string[]; cwd?: string; env: Record<string, string | undefined>; signal: AbortSignal }) => {
+      argv.push([o.command, ...o.args]);
+      return spawn(o.command, o.args, { cwd: o.cwd, env: o.env, signal: o.signal, stdio: ['pipe', 'pipe', 'ignore'] });
+    },
+    canUseTool: async (_name: string, input: any) => ({ behavior: 'allow' as const, updatedInput: input }),
+  } as any });
+  try {
+    for await (const m of session as AsyncIterable<any>) {
+      if (m.type === 'user') for (const block of m.message?.content ?? [])
+        if (block.type === 'tool_result') result += JSON.stringify(block.content);
+    }
+  } finally { session.close(); await work.cleanup(); await fixture.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  expect(result).toContain(`seen:${secret}`); // the hook ran and Bash sourced the file…
+  expect(argv).toHaveLength(1);
+  expect(argv[0]).not.toContain('--settings'); // …with no settings on the command line
+  expect(argv[0]!.join(' ')).not.toContain('CLAUDE_ENV_FILE');
 }, 60_000);

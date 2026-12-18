@@ -1,5 +1,5 @@
 // Connecting secrets is risky, and the console says so where it matters: the
-// Passwords card carries the standing warning (and points at Connected apps),
+// Vault card carries the standing warning (and points at Connected apps),
 // and each credential approval warns about the access mode it grants.
 // Run: node web/vault-risk-warning.browser.test.cjs [screenshot.png]
 const { chromium } = require('playwright');
@@ -42,16 +42,16 @@ const requests = [
     await page.locator('#vault-card').waitFor();
 
     const warning = page.locator('#vault-card [role="note"]');
-    assert.equal(await warning.count(), 1, 'the Passwords card carries one risk warning');
+    assert.equal(await warning.count(), 1, 'the Vault card carries one risk warning');
     // One line, the detail a tip away.
     const text = (await warning.innerText()).replace(/\s+/g, ' ');
     assert.match(text, /at your own risk/i);
-    assert.match(text, /prefer.*MCP or Composio/i);
+    assert.match(text, /prefer connected apps/i);
     assert.ok((await warning.boundingBox()).height < 48, 'the warning is one line');
     const tip = await warning.locator('.info-dot').getAttribute('title');
     assert.match(tip, /agent sees.*model provider.*training data/i, 'reveal: leaves for the model provider and training data');
     assert.match(tip, /blind use.*prompt injection.*malicious site/i, 'use: still leakable by a misbehaving agent');
-    assert.equal(await warning.getByRole('link', { name: /MCP or Composio/ }).getAttribute('href'), '#settings-connections',
+    assert.equal(await warning.getByRole('link', { name: 'connected apps', exact: true }).getAttribute('href'), '#settings-connections',
       'points at Connected apps');
     const box = await warning.boundingBox();
     const vault = await page.locator('#vault-manage-open').boundingBox();

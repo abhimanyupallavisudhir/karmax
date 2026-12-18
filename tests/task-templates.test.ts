@@ -152,17 +152,18 @@ describe('task templates', () => {
     expect(own.body.projectId).toBe(website);
   });
 
+  // Not even told they exist (wiki features/public-projects § Zero leakage).
   it('refuses another organization’s templates', async () => {
     const foreign = await store.createTaskTemplate({ organizationId: otherOrgId, projectId: theirs, name: 'Theirs', workflow: 'software-dev', params: { prompt: 'secret' } });
     const foreignOrg = await store.createTaskTemplate({ organizationId: otherOrgId, name: 'Theirs too', workflow: 'software-dev', params: { prompt: 'secret' } });
     for (const id of [foreign.id, foreignOrg.id]) {
-      expect((await call('PATCH', `/api/templates/${id}`, { name: 'pwned' })).status).toBe(403);
-      expect((await call('DELETE', `/api/templates/${id}`)).status).toBe(403);
+      expect((await call('PATCH', `/api/templates/${id}`, { name: 'pwned' })).status).toBe(404);
+      expect((await call('DELETE', `/api/templates/${id}`)).status).toBe(404);
     }
     expect((await store.getTaskTemplate(foreign.id))?.name).toBe('Theirs');
-    expect((await call('GET', `/api/organizations/${otherOrgId}/templates`)).status).toBe(403);
-    expect((await call('GET', `/api/projects/${theirs}/templates`)).status).toBe(403);
-    expect((await call('POST', `/api/organizations/${otherOrgId}/templates`, { name: 'smuggled', params: {} })).status).toBe(403);
+    expect((await call('GET', `/api/organizations/${otherOrgId}/templates`)).status).toBe(404);
+    expect((await call('GET', `/api/projects/${theirs}/templates`)).status).toBe(404);
+    expect((await call('POST', `/api/organizations/${otherOrgId}/templates`, { name: 'smuggled', params: {} })).status).toBe(404);
     const smuggled = await call('POST', `/api/projects/${website}/tasks`, { templateId: foreignOrg.id, draft: true });
     expect(smuggled.status).toBe(404);
     expect(JSON.stringify(smuggled.body)).not.toContain('secret');

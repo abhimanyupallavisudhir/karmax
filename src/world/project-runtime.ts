@@ -8,6 +8,7 @@ import { e2bTemplate, e2bWorldTemplate } from './e2b-template.js';
 import { machineShape } from '../domain/computer.js';
 import { providerFeatures } from '../domain/computer-limits.js';
 import { launchWorldServices } from './services.js';
+import { setupCommand, setupPhase } from './setup-log.js';
 import { worldRepos, type World, type WorldHandle } from './types.js';
 
 export interface ProjectEnvironmentSelection {
@@ -88,7 +89,8 @@ export async function activateProjectRuntime(args: {
       warnings.push('environment build is not ready; setup ran live (build it in Project Settings → Environment for faster worlds)');
     const boot = bootCommands(selection.spec);
     for (const command of [...setup, ...boot]) {
-      const result = await world.exec('bash', ['-lc', command], { timeoutMs: 30 * 60_000 });
+      // Each a phase of the setup under way, with its output when it fails (setup-log.ts).
+      const result = await setupCommand(command, () => world.exec('bash', ['-lc', command], { timeoutMs: 30 * 60_000 }));
       if (result.code !== 0)
         warnings.push(`environment command "${command}" failed: ${(result.stderr || result.stdout).slice(-300)}`);
     }
@@ -110,6 +112,7 @@ export async function activateProjectRuntime(args: {
   const declarations = args.services ?? (await new ProjectServices(args.store).list(args.projectId));
   const perWorld = declarations.filter((service) => service.kind === 'per-world');
   if (perWorld.length) {
+    await setupPhase('services', perWorld.length === 1 ? 'Starting a service' : 'Starting services', perWorld.map((service) => service.name).join(', '));
     const resources = new Map((await args.store.listResourceAttachments(args.projectId))
       .map((resource) => [resource.id, resource]));
     const launched = await launchWorldServices(world, args.taskId, perWorld, resources);

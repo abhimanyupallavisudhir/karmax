@@ -4,7 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway/server.js';
-import { docPages, LANDING_TAGLINE, markdownPages, publicSite } from '../src/gateway/public-pages.js';
+import { docPages, fillPage, LANDING_TAGLINE, markdownPages, publicSite } from '../src/gateway/public-pages.js';
+import { resetModelsDevCatalog } from '../src/agent/models.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxBus } from '../src/contrib/bus.js';
@@ -70,17 +71,31 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const app = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'SoftwareApplication');
     expect(app.offers.map((offer: { name: string; price: string }) => `${offer.name} ${offer.price}`)).toEqual(['Free 0.00', 'Individual 9.00', 'Team 19.00']);
     // Readers that run no script get the content and a link to every public page.
-    expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>Do anything with agents\.<\/h1>/);
-    expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:02)</a>');
-    expect(page.body).toContain('<h2>How a task goes</h2>');
-    expect(page.body).toContain('<li><b>Review and approve</b>: Or leave the review to an agent.</li>');
-    expect(page.body).toContain('<h2>Build the autonomous company</h2>');
-    expect(page.body).toContain('<li>Dream, every night at 3:00</li>');
-    expect(page.body).not.toContain('no one has a moat');
+    expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>The best agent workspace for all your work\.<\/h1>/);
+    expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a>');
+    expect(page.body).toContain('<p><a href="/signup">Start free</a> · <a href="#built-with-tavya">See what’s built with it</a></p>');
+    expect(page.body).toContain('<p>Open source (AGPL-3.0) · Self-host or managed cloud</p>');
+    // What has been built with it, then where other agents stop, in the console's words.
+    expect(page.body).toContain('<h2 id="built-with-tavya">Built with tavya.io</h2>');
+    expect(page.body).toContain('<li><b><a href="https://indike.org/pramana">Pramāṇa</a></b>: ');
+    expect(page.body).toContain('<h2>Where other agents stop</h2>');
+    expect(page.body).toContain('<h3>Cross-model teams: Every model in one thread — checking each other’s work.</h3>');
+    expect(page.body).toContain('<li>Maintain the project’s Memory, every Monday</li>');
+    expect(page.body).toContain('<h2>Safe to hand over</h2>');
+    expect(page.body).toContain('<h2>Hand off the whole project.</h2>');
+    expect(page.body).toContain('<p><i>-tavya</i> (Sanskrit): that which is to be done.</p>');
+    for (const retired of ['How a task goes', 'Build the autonomous company', 'Just do things.', 'no one has a moat']) expect(page.body).not.toContain(retired);
     // Who makes it and where else it lives tell this tavya from the others of that name.
     const organization = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'Organization');
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
-    expect(organization.description).toContain('gives each task its own agent and computer');
+    // Its founder is a person with a face and profiles of their own: the profiles are theirs, not the product's.
+    expect(organization.founder).toEqual({ '@type': 'Person', '@id': `${base}/about#founder`, name: 'Abhimanyu Pallavi Sudhir', url: `${base}/about`,
+      image: `${base}/media/founder.jpg`, sameAs: ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir'] });
+    expect(organization.sameAs).not.toContain('https://x.com/abhimanyupasu/');
+    expect(page.body).not.toContain('youtube.com');
+    const portrait = await get('/media/founder.jpg');
+    expect([portrait.status, portrait.headers['content-type']]).toEqual([200, 'image/jpeg']);
+    expect(organization.description).toContain('Run Claude Code, Codex, and open models together.');
     // Inter downloads with the page, so the landing never paints a fallback face first.
     expect(page.body).toContain('<link rel="preload" href="/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin />');
     for (const cut of ['/media/tavya-launch.mp4', '/media/tavya-launch-portrait.mp4']) {
@@ -96,7 +111,10 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const { landing, compare } = publicSite(web);
     expect(page.body).toContain(`<h2>${compare.title}</h2>`);
     expect(page.body).toContain('<th><a href="/compare/claude-code">Claude Code</a></th>');
-    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>CLI only</td>');
+    // Three tones: yes, partly (a weaker form) and no, each with its label.
+    expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>no: CLI only</td>');
+    expect(page.body).toContain('<tr><th>Choose any model &amp; harness</th><td>yes</td><td>no: Claude only</td><td>no: OpenAI only</td><td>partly: fixed harness</td>');
+    expect(page.body).not.toContain('Bring your own cloud account');
     expect(page.body).toContain('<th colspan="7">Real-world agency</th>');
     expect(page.body).toContain('<tr><th>Payment cards with task budgets &amp; approval</th><td>yes</td><td>no</td>');
     expect(page.body).toContain('<a href="/compare">The comparison in full</a>');
@@ -122,7 +140,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(hub.body).not.toContain('{{comparison}}');
     expect(hub.body).toMatch(/<th[^>]*><a href="\/compare\/devin"[^>]*>Devin<\/a><\/th>/);
     expect(hub.body).toContain('Git hosts');
-    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | asks each time | ✕ | ✕ | ✕ |');
+    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | ✕ asks each time | ✕ | ✕ | ✕ |');
     expect((await get('/legal/security')).body).not.toMatch(/this draft/i);
     // Every comparison says where tavya is ahead, and where the other is.
     expect(hub.body).toMatch(/<h2[^>]*>Where tavya is ahead<\/h2>/);
@@ -135,7 +153,14 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const devin = await get('/compare/devin');
     expect([devin.status, title(devin.body), canonical(devin.body)]).toEqual([200, 'tavya vs Devin · tavya', `${base}/compare/devin`]);
     expect(title((await get('/about')).body)).toBe('About tavya · tavya');
-    expect((await get('/about')).body).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    const about = (await get('/about')).body;
+    expect(about).toContain(`<code class="md-inline">${base}/mcp</code>`);
+    // Who makes it: a face and the founder's own profiles.
+    expect(about).toContain(`<img src="${base}/media/founder.jpg" alt="Abhimanyu Pallavi Sudhir"`);
+    for (const profile of ['https://x.com/abhimanyupasu/', 'https://github.com/abhimanyupallavisudhir', 'https://www.lesswrong.com/users/abhimanyu-pallavi-sudhir']) {
+      expect(about).toContain(`href="${profile}"`);
+    }
+    expect(about).not.toContain('youtube.com');
     expect(title((await get('/changelog')).body)).toBe('Changelog · tavya');
     const missing = await get('/compare/no-such-product');
     expect([missing.status, missing.headers['x-robots-tag']]).toEqual([404, 'noindex']);
@@ -159,6 +184,17 @@ describe('public pages for search engines and link previews (hosted)', () => {
       expect(file.body.startsWith(`# ${doc.title}\n`), doc.path).toBe(true);
       expect(llms, doc.path).toContain(`(Markdown: ${base}${doc.path}.md)`);
     }
+    // The landing and Pricing have their Markdown too, listed with the rest.
+    for (const [source, of, heading] of [['/index.md', '/', /^# tavya: the best agent workspace/], ['/pricing.md', '/pricing', /^# Pricing\n/]] as const) {
+      const file = await get(source);
+      expect([file.status, file.headers['content-type'], file.headers.link], source).toEqual([200, 'text/markdown; charset=utf-8', `<${base}${of}>; rel="canonical"`]);
+      expect(file.body, source).toMatch(heading);
+      expect(file.body, source).not.toMatch(/\{\{\w+\}\}/);
+      expect(llms, source).toContain(`(Markdown: ${base}${source})`);
+    }
+    expect((await get('/index.md')).body).toContain('## Built with tavya.io');
+    expect((await get('/index.md')).body).toContain(`](${base}/compare/devin)`);
+    expect((await get('/pricing.md')).body).toContain('- Team: $19 a month + $5 per extra person.');
     // Only listed pages: an unknown .md is still not a page.
     expect((await get('/compare/no-such-product.md')).headers['content-type']).not.toBe('text/markdown; charset=utf-8');
   });
@@ -200,10 +236,12 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(title(privacy.body)).toMatch(/ · tavya$/);
     expect(canonical(privacy.body)).toBe(`${base}/legal/privacy`);
     expect(title((await get('/legal')).body)).toBe('Policies · tavya');
+    // The security policy points at how it is built (the policy's own text is versioned; the link is not part of it).
+    expect((await get('/legal/security')).body).toContain('<a href="/docs/security-architecture">Security architecture</a>');
   });
 
   it('answers a public URL that names nothing with a 404 the console still renders', async () => {
-    for (const pathname of ['/docs/no-such-page', '/legal/no-such-policy', '/legal/%E0%A4%A']) {
+    for (const pathname of ['/docs/no-such-page', '/use-cases/no-such-project', '/legal/no-such-policy', '/legal/%E0%A4%A']) {
       const page = await get(pathname);
       expect(page.status).toBe(404);
       expect(page.headers['x-robots-tag']).toBe('noindex');
@@ -245,7 +283,10 @@ describe('public pages for search engines and link previews (hosted)', () => {
     // A page says when it last changed, where that is known: a Markdown page from the site's list, a policy from its version.
     expect(sitemap.body).toMatch(new RegExp(`<loc>${base}/docs/cli</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
     expect(sitemap.body).toMatch(new RegExp(`<loc>${base}/legal/privacy</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
-    expect(sitemap.body).toContain(`<url><loc>${base}/</loc></url>`);
+    // The landing and Pricing are composed, not files: each is dated by the day its words last changed.
+    for (const composed of ['/', '/pricing'])
+      expect(sitemap.body, composed).toMatch(new RegExp(`<loc>${base}${composed}</loc><lastmod>\\d{4}-\\d{2}-\\d{2}</lastmod>`));
+    expect(urls).toEqual(expect.arrayContaining(['/docs/security-architecture', '/use-cases', '/use-cases/pramana', '/use-cases/oversight-arena', '/use-cases/launch-film']));
     // Every listed page is a real one.
     for (const url of urls) expect((await get(url)).status, url).toBe(200);
   });
@@ -274,7 +315,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
       expect(source.replace(/^# .+$/m, '').trim().split(/\n\s*\n/)[0]!.length, entry.file).toBeGreaterThan(60);
     }
     const listed = site.pages.map((entry) => entry.file).sort();
-    const files = ['docs', 'compare'].flatMap((dir) => fs.readdirSync(path.join(web, dir)).filter((name) => name.endsWith('.md')).map((name) => `${dir}/${name}`));
+    const files = ['docs', 'compare', 'use-cases'].flatMap((dir) => fs.readdirSync(path.join(web, dir)).filter((name) => name.endsWith('.md')).map((name) => `${dir}/${name}`));
     expect(listed).toEqual([...files, 'about.md', 'changelog.md', 'download.md'].sort());
     expect(new Set(site.pages.map((entry) => entry.path)).size).toBe(site.pages.length);
   });
@@ -293,5 +334,46 @@ describe('public pages on a self-hosted installation', () => {
     expect(landing.headers['x-robots-tag']).toBe('noindex');
     // Link previews still work for a link someone shares.
     expect(canonical(landing.body)).toBe(`${base}/`);
+  });
+});
+
+describe('pages that name the included model', () => {
+  it('fill {{includedModel}} with its name as a page is served, and a plain phrase where none is offered', () => {
+    expect(fillPage('Tasks start on {{includedModel}} at {{origin}}.', { origin: 'https://tavya.io', includedModel: 'DeepSeek V4.1 Flash' }))
+      .toBe('Tasks start on DeepSeek V4.1 Flash at https://tavya.io.');
+    const none = fillPage('Tasks start on {{includedModel}}.', { origin: '', siteName: 'Acme AI' });
+    expect(none).toBe('Tasks start on an AI model Acme AI runs for you.');
+    expect(none).not.toMatch(/undefined|included model/);
+  });
+
+  it('serve the docs naming the model the operator set, in every form a reader gets them', async () => {
+    const catalog = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ openrouter: { models: { 'deepseek/deepseek-v4.1-flash-1017': { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash 1017', tool_call: true } } } })); });
+    await new Promise<void>((resolve) => catalog.listen(0, '127.0.0.1', () => resolve()));
+    process.env.KARMAX_MODELS_DEV_URL = `http://127.0.0.1:${(catalog.address() as any).port}/api.json`;
+    resetModelsDevCatalog();
+    const store = await Store.create(':memory:', { hosted: true });
+    await store.kvSet('included-model:config', JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash-1017', effort: 'max', enabled: true }));
+    const gateway = await Gateway.create({
+      store, bus: new KarmaxBus(), tokens: new TokenAuthority(), contributions: new ContributionRegistry(),
+      overlays: new Overlays(), client: {} as any, api: {} as any, taskQueue: 'test', staticDir: web,
+      agentInfo: { provider: 'mock', reason: 'public pages test' }, worlds: new WorldRegistry(), githubApp: {} as any,
+      identity: { session: async () => null, connectOrganizationNames: () => {} } as any, hosted: true,
+    } as any);
+    const { url, close } = await gateway.listen(await findFreePortFrom(48_800));
+    try {
+      for (const pathname of ['/docs.md', '/docs/getting-started.md', '/docs', '/llms-full.txt']) {
+        const { body } = await raw(url, pathname);
+        expect(body, pathname).toContain('tasks start on DeepSeek V4.1 Flash 1017, paid from your compute');
+        expect(body, pathname).not.toMatch(/\{\{includedModel\}\}|included model/);
+      }
+      // Not offered (switched off): the docs say so plainly, never a stale name.
+      await store.kvSet('included-model:config', JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash-1017', enabled: false }));
+      expect((await raw(url, '/docs.md')).body).toContain('tasks start on an AI model tavya runs for you, paid from your compute');
+    } finally {
+      await close(); await store.close();
+      delete process.env.KARMAX_MODELS_DEV_URL; resetModelsDevCatalog();
+      await new Promise((resolve) => catalog.close(resolve));
+    }
   });
 });

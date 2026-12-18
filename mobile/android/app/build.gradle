@@ -75,12 +75,17 @@ dependencies {
     implementation project(':capacitor-android')
     // TavyaMessagingService extends the push plugin's FCM service.
     implementation "com.google.firebase:firebase-messaging:$firebaseMessagingVersion"
+    // Camera backup runs in WorkManager (CameraBackupWorker): with the app closed, after a reboot.
+    implementation "androidx.work:work-runtime:$androidxWorkVersion"
     testImplementation "junit:junit:$junitVersion"
     testImplementation "org.robolectric:robolectric:$robolectricVersion"
     testImplementation "androidx.test:core:$androidxTestCoreVersion"
     testImplementation "com.squareup.okhttp3:mockwebserver:$mockWebServerVersion"
+    testImplementation "androidx.work:work-testing:$androidxWorkVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    androidTestImplementation "androidx.test:rules:$androidxTestCoreVersion"
+    androidTestImplementation "com.squareup.okhttp3:mockwebserver:$mockWebServerVersion"
     implementation project(':capacitor-cordova-android-plugins')
 }
 

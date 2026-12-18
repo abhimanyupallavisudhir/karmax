@@ -8,16 +8,18 @@
 // each rendered (so the pictures can't silently rot). With it, every size:
 //   KARMAX_SHOTS=mobile/store/screenshots npx vitest run tests/store-screens.browser.test.ts
 // writes <dir>/{ios,android,desktop}/…, the feature graphic and contact-sheet.jpg,
-// and web/media/download/desktop-{light,dark}.webp (the /download page's picture).
+// web/media/download/desktop-{light,dark}.webp (the /download page's picture) and
+// desktop/store/screenshots/ (the Microsoft Store's pictures of the Windows app).
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import { hostedGateway, launchChromium, type HostedGateway } from './helpers/browser.js';
-import { DEMO, DEMO_FILES, DEMO_FOR_ME, seedDemoOrganization, type DemoOrganization } from './helpers/demo-organization.js';
+import { DEMO, DEMO_FOR_ME, seedDemoOrganization, type DemoOrganization } from './helpers/demo-organization.js';
+import { paintedAndStill, serveDemoFiles, webp } from './helpers/demo-console.js';
 
 // Page-side code below runs in the browser; the test project has no DOM types.
-declare const document: any, Image: any, requestAnimationFrame: (run: () => void) => void;
+declare const document: any;
 type HTMLElement = any;
 type HTMLTextAreaElement = any;
 
@@ -46,7 +48,7 @@ const CAPTIONS: Record<string, Record<Platform, [string, string]>> = {
   review: { ios: ['Review from anywhere', 'Confirm it, or ask for changes'], android: ['Review from anywhere', 'Confirm it, or ask for changes'] },
   share: { ios: ['Share to tavya', 'Links, photos and files into a task'], android: ['Share to tavya', 'Links, photos and files into a task'] },
   ask: { ios: ['“Hey Siri, ask tavya”', 'Or ask in the app'], android: ['Ask, hands-free', 'Your assistant, a tile or the widget'] },
-  offline: { ios: ['Available offline', 'Keep project files on your iPhone'], android: ['Available offline', 'Keep project files on your phone'] },
+  offline: { ios: ['Keep on this device', 'Project files on your iPhone'], android: ['Keep on this device', 'Project files on your phone'] },
 };
 const SCENES = Object.keys(CAPTIONS);
 
@@ -128,73 +130,21 @@ function fakeApp(platform: string) {
   w.Capacitor = { isNativePlatform: () => true, getPlatform: () => platform, isPluginAvailable: (name: string) => name in Plugins, Plugins };
 }
 
-/** The desktop app's bridge (desktop/src/preload.cjs), enough for the console's desktop branches. */
-function fakeDesktop() {
+/** The desktop app's bridge (desktop/src/preload.cjs), enough for the console's desktop branches; on Windows with its
+ * File Explorer plugin (desktop/src/plugins/explorer.cjs), no project in File Explorer yet. */
+function fakeDesktop(os: 'mac' | 'windows' | null) {
   const w = globalThis as any;
   const noop = async () => undefined;
   const listener = async () => ({ remove: noop });
-  const Plugins = {
-    TavyaDesktop: { show: noop, setBadge: noop, getHotkey: async () => ({ accelerator: 'Alt+Command+Space', registered: true }), setHotkey: noop,
-      getLaunchAtLogin: async () => ({ enabled: true }), setLaunchAtLogin: noop, getUpdateStatus: async () => ({ state: 'none', current: '1.0.0' }),
+  const Plugins: Record<string, unknown> = {
+    TavyaDesktop: { show: noop, setBadge: noop, getHotkey: async () => ({ accelerator: os === 'windows' ? 'Control+Alt+Space' : 'Alt+Command+Space', registered: true }),
+      setHotkey: noop, getLaunchAtLogin: async () => ({ enabled: true }), setLaunchAtLogin: noop, getUpdateStatus: async () => ({ state: 'none', current: '1.0.0' }),
       checkForUpdates: noop, installUpdate: noop, addListener: listener },
     TavyaSignIn: { open: noop, saveDeviceToken: noop, clearDeviceToken: noop, addListener: listener },
   };
+  if (os === 'windows') Plugins.TavyaExplorer = { status: async () => ({ available: true, place: 'File Explorer', domains: [] }), add: noop, remove: noop,
+    show: noop, signal: noop, removeAll: async () => ({ kept: [] }), reveal: noop, addListener: listener };
   w.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'electron', isPluginAvailable: (name: string) => name in Plugins, Plugins };
-}
-
-// ── the Research project's files (Files has no repository in this harness: served here, invented)
-const sha1 = async (text: string) => {
-  const { createHash } = await import('node:crypto');
-  const body = Buffer.from(text);
-  return createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${body.length}\0`), body])).digest('hex');
-};
-async function serveDemoFiles(context: BrowserContext, projectId: string) {
-  const versions: Record<string, string> = {};
-  for (const [file, text] of Object.entries(DEMO_FILES)) versions[file] = await sha1(text);
-  const source = { kind: 'repository', name: 'research', role: 'development', branch: 'main', commit: 'c0ffee'.padEnd(40, '0') };
-  const under = (folder: string) => Object.keys(DEMO_FILES).filter((file) => !folder || file.startsWith(`${folder}/`));
-  const revision = (folder: string) => under(folder).map((file) => versions[file]).join('').slice(0, 40);
-  const node = (relative: string) => {
-    const inRepo = relative.replace(/^research\/?/, '');
-    if (DEMO_FILES[inRepo] !== undefined) return { path: relative, kind: 'file', source, size: Buffer.byteLength(DEMO_FILES[inRepo]), version: versions[inRepo] };
-    const files = under(inRepo);
-    if (!files.length && inRepo) return null;
-    const entries = new Map<string, { name: string; kind: string; size?: number; mount?: string }>();
-    for (const file of files) {
-      const rest = file.slice(inRepo ? inRepo.length + 1 : 0);
-      const [head, ...tail] = rest.split('/');
-      entries.set(head!, tail.length ? { name: head!, kind: 'directory' } : { name: head!, kind: 'file', size: Buffer.byteLength(DEMO_FILES[file]!) });
-    }
-    if (!relative) return { path: '', kind: 'directory', source: { kind: 'project' }, entries: [{ name: 'research', kind: 'directory', mount: 'repository' }] };
-    const sorted = [...entries.values()].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1));
-    return { path: relative, kind: 'directory', source, entries: sorted, version: revision(inRepo) };
-  };
-  await context.route(`**/api/projects/${projectId}/files**`, async (route) => {
-    const url = new URL(route.request().url());
-    const relative = (url.searchParams.get('path') ?? '').replace(/^\/+|\/+$/g, '');
-    const inRepo = relative.replace(/^research\/?/, '');
-    if (url.pathname.endsWith('/files/views')) return route.fulfill({ json: { tasks: [], branches: [] } });
-    if (url.pathname.endsWith('/files/manifest')) {
-      const single = DEMO_FILES[inRepo] !== undefined;
-      const files = single ? [{ path: '', size: Buffer.byteLength(DEMO_FILES[inRepo]!), version: versions[inRepo]! }]
-        : under(inRepo).map((file) => ({ path: file.slice(inRepo ? inRepo.length + 1 : 0), size: Buffer.byteLength(DEMO_FILES[file]!), version: versions[file]! }));
-      return route.fulfill({ json: { path: relative, kind: single ? 'file' : 'directory', revision: single ? versions[inRepo] : revision(inRepo),
-        files, bytes: files.reduce((sum, file) => sum + file.size, 0) } });
-    }
-    if (url.pathname.endsWith('/files/raw')) {
-      if (DEMO_FILES[inRepo] === undefined) return route.fulfill({ status: 404, json: { error: 'Nothing there' } });
-      return route.fulfill({ body: DEMO_FILES[inRepo], contentType: 'text/plain; charset=utf-8', headers: { etag: `"${versions[inRepo]}"` } });
-    }
-    if (url.pathname.endsWith('/files')) {
-      const found = node(relative);
-      return found ? route.fulfill({ json: found }) : route.fulfill({ status: 404, json: { error: `Nothing at ${relative}` } });
-    }
-    return route.continue();
-  });
-  await context.route('**/api/offline-files/check', async (route) => {
-    const pins = (route.request().postDataJSON()?.pins ?? []) as unknown[];
-    return route.fulfill({ json: { checkedAt: Date.now(), results: pins.map(() => ({ status: 'current' })) } });
-  });
 }
 
 /** A context signed in as the demo organization's owner, looking like a reviewer's settled account. */
@@ -240,13 +190,6 @@ const settle = async (page: Page) => {
   }, DEMO_FOR_ME);
   await paintedAndStill(page);
 };
-const paintedAndStill = (page: Page) => page.evaluate(async () => {
-  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  type Running = { effect: { getComputedTiming(): { iterations?: number } } | null; finished: Promise<unknown> };
-  const animations: Running[] = (document as unknown as { getAnimations(): Running[] }).getAnimations();
-  const finite = animations.filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity);
-  await Promise.all(finite.map((animation) => animation.finished.catch(() => undefined)));
-});
 
 /** Each scene: get the page to it; the shot follows. */
 const scenes: Record<string, (page: Page, platform: Platform) => Promise<void>> = {
@@ -291,14 +234,14 @@ const scenes: Record<string, (page: Page, platform: Platform) => Promise<void>> 
       await page.goto(`${g.url}/${DEMO.slug}/research/files/${folder}`);
       const row = page.locator('#files-body .files-row', { hasText: name }).first();
       await row.click({ button: 'right' });
-      await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+      await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
       if (!name.includes('.')) {
         await page.locator('.offline-keep-dialog').waitFor();
         await page.keyboard.press('Control+Enter');
       }
       await row.locator('.offline-mark[data-state="current"]').waitFor();
     }
-    await page.goto(`${g.url}/${DEMO.slug}/research/files?offline`);
+    await page.goto(`${g.url}/${DEMO.slug}/research/files?device`);
     await page.locator('.offline-view .files-row', { hasText: 'Lisbon venue quote' }).waitFor();
     // On a phone the address and the pins' names are readable, not squeezed to a letter.
     expect(await page.evaluate(() => {
@@ -369,22 +312,22 @@ const DESKTOP_SCENES: Record<string, (page: Page) => Promise<void>> = {
   },
 };
 
-/** A PNG as WebP `width` pixels wide, encoded by the browser (no image tools needed). */
-async function webp(page: Page, png: Buffer, width: number, out: string) {
-  await page.setContent('<!doctype html><body></body>');
-  const data = await page.evaluate(async ({ source, width }) => {
-    const image = new Image();
-    image.src = source;
-    await image.decode();
-    const canvas = Object.assign(document.createElement('canvas'), { width, height: Math.round(image.height * width / image.width) });
-    const context = canvas.getContext('2d')!;
-    context.imageSmoothingQuality = 'high';
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/webp', 0.86).split(',')[1]!;
-  }, { source: `data:image/png;base64,${png.toString('base64')}`, width });
-  fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, Buffer.from(data, 'base64'));
-}
+/** The Windows app's Store scenes (after File Explorer's own picture, 1): For me, Files, Review, Ask. */
+const WINDOWS_SCENES: Record<string, (page: Page) => Promise<void>> = {
+  'for-me': DESKTOP_SCENES['for-me']!,
+  files: async (page) => {
+    await page.goto(`${g.url}/${DEMO.slug}/research/files/research`);
+    await page.locator('#files-body .files-row', { hasText: 'interviews' }).waitFor();
+    // The view picker offers File Explorer (checked, not shot: its menu would hide the files).
+    await page.locator('#files-view').click();
+    await page.locator('#files-view-menu .files-view-option', { hasText: 'Add to File Explorer' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#files-view-menu').waitFor({ state: 'detached' });
+  },
+  review: DESKTOP_SCENES.review!,
+  ask: DESKTOP_SCENES.ask!,
+};
+const WINDOWS_OUT = path.resolve('desktop/store/screenshots');
 
 /** Google Play's feature graphic (1024×500): the mark, the name, the line, and the app. */
 async function featureGraphic(page: Page, phone: Buffer, out: string) {
@@ -463,7 +406,7 @@ it('shoots every store scene from the demo organization', async () => {
     // The desktop app (the download page's picture, light and dark).
     const desktop: string[] = [];
     for (const dark of [false, true]) {
-      const { context, page, errors } = await demoContext({ width: 1200, height: 750, scale: 2, mobile: false, dark, init: [fakeDesktop, null] });
+      const { context, page, errors } = await demoContext({ width: 1200, height: 750, scale: 2, mobile: false, dark, init: [fakeDesktop, 'mac'] });
       try {
         for (const [index, [scene, go]] of Object.entries(DESKTOP_SCENES).entries()) {
           if (dark && scene !== 'for-me') continue;
@@ -481,8 +424,30 @@ it('shoots every store scene from the demo organization', async () => {
         expect(errors).toEqual([]);
       } finally { await context.close(); }
     }
+    // The Windows app for the Microsoft Store (desktop/store/screenshots, 1920×1080; File Explorer's own picture is
+    // tests/store-screens.windows.test.ts's): the same console at 1280×720 CSS pixels, painted at 150%.
+    const windows: string[] = [];
+    {
+      const { context, page, errors } = await demoContext({ width: 1280, height: 720, scale: 1.5, mobile: false, init: [fakeDesktop, 'windows'] });
+      try {
+        for (const [index, [scene, go]] of Object.entries(WINDOWS_SCENES).entries()) {
+          await go(page);
+          await settle(page);
+          const screen = await page.screenshot();
+          expect(screen.length, `windows ${scene}`).toBeGreaterThan(10_000);
+          if (!OUT) continue;
+          const out = path.join(WINDOWS_OUT, `${index + 2}-${scene}.png`);
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          fs.writeFileSync(out, screen);
+          expect(pngSize(out), `windows ${scene} is the Store's size`).toEqual({ width: 1920, height: 1080 });
+          windows.push(out);
+        }
+        expect(errors).toEqual([]);
+      } finally { await context.close(); }
+    }
     if (!OUT) return;
     made.push({ label: 'Desktop app (Mac, Linux) · 2400×1500', files: desktop });
+    made.push({ label: 'Windows app, Microsoft Store · 1920×1080', files: windows });
     const graphic = path.join(OUT, 'android', 'feature-graphic.png');
     await featureGraphic(composer, androidHome!, graphic);
     made.push({ label: 'Google Play feature graphic · 1024×500', files: [graphic] });

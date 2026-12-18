@@ -1,0 +1,42 @@
+{
+  "at": "2026-12-17T01:13:27.908Z",
+  "host": "8 vCPU, 8 GB",
+  "files": 100000,
+  "rows": 10000,
+  "bigGiB": 5,
+  "enumerate100k": {
+    "items": 100000,
+    "pages": 50,
+    "coldMs": 4068.4,
+    "slowestPageMs": 159.5,
+    "againMs": 2818.1,
+    "slowestPageAgainMs": 142.5,
+    "peakRssMb": 114.1,
+    "serverPageMs": [
+      1140.7,
+      28.2,
+      22.5,
+      20.5
+    ]
+  },
+  "apply10k": {
+    "writeMs": 10424.1,
+    "applied": 10000,
+    "relisted": 0,
+    "pullMs": 766.8,
+    "processMs": 795.3,
+    "peakRssMb": 9,
+    "nothingNewMs": 5.3
+  },
+  "open5g": {
+    "uploadMs": 129453,
+    "uploadMiBps": 39.6,
+    "first1MiBMs": 41,
+    "first1MiBAgainMs": 28.4,
+    "last1MiBMs": 43.4,
+    "range64MiBMs": 811.7,
+    "readMiBps": 78.8,
+    "wholeFileEstimateS": 64.9,
+    "peakRssMb": 6.1
+  }
+}

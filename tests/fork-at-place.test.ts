@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { currentSessionPoint, materializeForkAt, type TurnEnd } from '../src/agent/fork-at.js';
-import { hostAcpSessionFile, readHostAcpSession, validAcpExport } from '../src/agent/remote-acp.js';
+import { validAcpExport } from '../src/agent/remote-acp.js';
+import { legacySessionFile, saveSessionContent } from '../src/agent/session-store.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { hostHoldsSession } from '../src/agent/remote-process.js';
 import type { Message, Provider } from '../src/domain/types.js';
 
@@ -38,7 +40,7 @@ const SESSIONS = {
       { type: 'response_item', payload: { type: 'message', id: 'msg_2', role: 'user', content: [{ type: 'input_text', text: 'LATER' }] } },
       { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-2' } }].map((row, ordinal) => ({ ordinal, ...row }))) },
   opencode: { session: OPENCODE, end: 'msg_2336edd11001AAAAAAAAAAAAAA', said: 'msg_2336edd11001AAAAAAAAAAAAAA', newest: 'msg_2336ee570001BBBBBBBBBBBBBB',
-    write: () => hostAcpSessionFile('opencode', OPENCODE),
+    write: () => legacySessionFile('opencode', OPENCODE),
     content: JSON.stringify({ info: { id: OPENCODE, time: { created: 1 } }, messages: [
       { info: { id: 'msg_2336edd11001AAAAAAAAAAAAAA', role: 'assistant', sessionID: OPENCODE, time: { created: 2 } }, parts: [{ id: 'prt_2336edd11001AAAAAAAAAAAAAA', text: 'KEPT' }] },
       { info: { id: 'msg_2336ee570001BBBBBBBBBBBBBB', role: 'user', sessionID: OPENCODE, time: { created: 3 } }, parts: [{ id: 'prt_2336ee570001BBBBBBBBBBBBBB', text: 'LATER' }] }] }) },
@@ -70,7 +72,7 @@ describe.each(Object.keys(SESSIONS) as Name[])('%s', (provider) => {
       expect(made.session).not.toBe(from.session);
       let text: string;
       if (provider === 'opencode') {
-        const stored = readHostAcpSession('opencode', made.session)!;
+        const stored = readSessionCopy('opencode', made.session)!;
         expect(validAcpExport(stored, made.session)).toBe(true);
         text = stored.toString();
       } else {
@@ -94,8 +96,14 @@ describe.each(Object.keys(SESSIONS) as Name[])('%s', (provider) => {
     expect((await place(provider, { ...from, session: '99999999-9999-4999-8999-999999999999' })).made).toEqual({ reason: 'its history is not kept' });
   });
 
-  it("is where a turn ended only once the host's copy holds that turn", () => {
+  it("is where a turn ended only once the host's copy holds that turn", async () => {
     const from = source(provider);
+    if (provider === 'opencode') {
+      // A copy from before metas is never read for this (it is the whole
+      // session, read at every turn's end): no point until its next save.
+      expect(currentSessionPoint(provider, from.session, from.srcHome, from.said)).toBeUndefined();
+      await saveSessionContent('opencode', from.session, Buffer.from(from.content));
+    }
     expect(currentSessionPoint(provider, from.session, from.srcHome, from.said)).toBe(from.newest);
     expect(currentSessionPoint(provider, from.session, from.srcHome, 'said-in-a-turn-not-saved-yet')).toBeUndefined();
   });

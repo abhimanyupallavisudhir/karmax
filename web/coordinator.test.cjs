@@ -1,5 +1,5 @@
 // A permanent co-ordinator (wiki features/coordinator): the task form's last
-// row, after authorized agent — a checkbox and its check-in interval in hours.
+// row, after Authorizer — a checkbox and its check-in interval in hours.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -27,10 +27,10 @@ function context() {
   return ctx;
 }
 
-test('the row sits at the very bottom of the form, right after authorized agent', () => {
+test('the row sits at the very bottom of the form, right after Authorizer', () => {
   const avatar = app.indexOf('<section class="tf-section tf-avatar">');
   const coordinator = app.indexOf('<section class="tf-section tf-coordinator">');
-  assert.ok(avatar > 0 && coordinator > avatar, 'after the authorized agent row');
+  assert.ok(avatar > 0 && coordinator > avatar, 'after the Authorizer row');
   assert.match(app.slice(avatar, coordinator + 200), /tf-avatar[\s\S]*?\n\s*\$\{coordinatorSelectable\(fields\)[^\n]*\n\s*<\/div>\n\s*<aside class="tf-side">/,
     'nothing follows it in the main column');
 });
@@ -38,7 +38,7 @@ test('the row sits at the very bottom of the form, right after authorized agent'
 test('a checkbox, and when ticked its interval pre-filled with 24 hours', () => {
   const { coordinatorSectionHtml } = context();
   const off = coordinatorSectionHtml(undefined);
-  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Permanent co-ordinator<\/label><button class="info-dot" title="A task that never finishes: it runs its project or organization like a CEO[^"]* It lands its own changes/);
+  assert.match(off, /<input type="checkbox" class="toggle" id="tf-coordinator" > Runs as CEO<\/label><button class="info-dot" title="A task that never finishes: it runs its project or organization[^"]* It lands its own changes/);
   assert.match(off, /class="tf-coordinator-wake" hidden/);
   assert.match(off, /id="tf-coordinator-hours"[^>]*step="any"[^>]*value="24"/, 'decimals accepted, 24 by default');
   const on = coordinatorSectionHtml({ wakeHours: 1.5 });
@@ -46,7 +46,7 @@ test('a checkbox, and when ticked its interval pre-filled with 24 hours', () => 
   assert.match(on, /class="tf-coordinator-wake" >/);
   assert.match(on, /value="1.5"/);
   // No paragraph beside it: what it does is its tooltip.
-  assert.doesNotMatch(on.replace(/title="[^"]*"/g, ''), /CEO|critical/);
+  assert.doesNotMatch(on.replace(/title="[^"]*"/g, ''), /never finishes|critical|<p\b/);
 });
 
 test('reading the row: nothing unticked; the hours, decimals and commas included; 24 when blank', () => {
@@ -62,7 +62,7 @@ test('reading the row: nothing unticked; the hours, decimals and commas included
 
 test('a Long-running switch beside it: on by default for a co-ordinator, a tooltip and no paragraph', () => {
   const { coordinatorSectionHtml } = context();
-  assert.match(coordinatorSectionHtml(undefined), /<input type="checkbox" class="toggle" id="tf-long-running" > Long-running<\/label><button class="info-dot" title="A task whose agent works for days from Notes it keeps/);
+  assert.match(coordinatorSectionHtml(undefined), /<input type="checkbox" class="toggle" id="tf-long-running" > Long-running<\/label><button class="info-dot" title="A task whose agent works for days from its working memory/);
   assert.match(coordinatorSectionHtml({ wakeHours: 24 }), /id="tf-long-running" checked/);
   assert.doesNotMatch(coordinatorSectionHtml({ wakeHours: 24 }, false), /id="tf-long-running" checked/);
   assert.match(coordinatorSectionHtml(undefined, true), /id="tf-long-running" checked/);

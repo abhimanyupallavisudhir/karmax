@@ -40,6 +40,10 @@ const METRICS = {
     hoursToLand: { median: cmp(2.5, 4), p90: cmp(20, 22) } },
   reliability: { turnAttempts: cmp(300, 280), restarts: cmp(12, 5), restartRate: cmp(0.04, 0.018), setupFailures: cmp(3, 0),
     setupByCause: [{ cause: 'branch', label: 'The task’s branch does not exist', now: 3, prev: 0 }], resized: { memory: 4 }, stops: cmp(9, 2), stopsByStage: { do: 6, setup: 3 } },
+  setup: { runs: cmp(38, 30), unfinished: cmp(2, 0), minutes: { median: cmp(21.8, 3.1), p90: cmp(31, 5) }, machineHours: cmp(14.2, 1.8),
+    machineMinutesPerTask: cmp(21.3, 3.6), slowestPhase: { phase: 'data', label: 'Restoring project data', hours: 11.3, share: 0.82, minutesPerRun: 18.1 },
+    byPhase: [], byProject: [{ id: 'web', name: 'Storefront', runs: 30, medianMinutes: 22.2, p90Minutes: 31, machineHours: 13.5 },
+      { id: 'api', name: 'Backend', runs: 8, medianMinutes: 0.9, p90Minutes: 1.4, machineHours: 0.7 }] },
   ci: { failures: { infrastructure: cmp(1, 0), shared: cmp(2, 0), own: cmp(9, 12) }, reruns: cmp(3, 1), rerunsByReason: {},
     hoursWaitedOnTarget: { total: cmp(3, 0), median: 1 }, defaultBranchRedHours: cmp(5, 0),
     releaseRunsFailing: [],
@@ -49,7 +53,8 @@ const METRICS = {
   attention: {},
   daily: { from: '2026-11-20', series: { started: Array(14).fill(3), landed: days([1, 2, 0, 3, 2, 2, 1, 4, 5, 3, 6, 4, 5, 3]), failed: Array(14).fill(0),
     cancelled: Array(14).fill(0), restarts: [0, 0, 1, 0, 0, 0, 1, 2, 1, 3, 2, 1, 2, 1], setupFailures: Array(13).fill(0).concat(3), ciOwn: Array(14).fill(1),
-    ciShared: Array(14).fill(0), ciInfrastructure: Array(14).fill(0), costUsd: Array(14).fill(20) } },
+    ciShared: Array(14).fill(0), ciInfrastructure: Array(14).fill(0), setupHours: [0.2, 0.3, 0.2, 0.3, 0.2, 0.3, 0.3, 1.5, 2, 2.4, 2.1, 1.9, 2.2, 2.1],
+    costUsd: Array(14).fill(20) } },
   weekly: { from: '2026-10-09', series: {} },
   incidents: [{ id: 'i1', rule: 'masterRed', label: 'Default branch red', scope: 'web · CI', projectId: 'web', openedAt: '2026-12-03 10:00 UTC',
     summary: 'web · CI: CI has failed on the newest commit of the default branch for 3.0 h (https://github.com/acme/web/actions/runs/8)', examples: [] },
@@ -126,17 +131,29 @@ const METRICS = {
       ['Time to land', '2h 30m', '▼ 37% good', 'p90 20h'],
       ['Restarts', '4%', '▲ 122% bad', '12 of 300 turns'],
       ['Setup failures', '3', null, 'mostly branch missing'],
+      ['Setup time', '22m', '▲ 603% bad', 'p90 31m · data'],
       ['CI failures', '9', '▼ 25% good', '+2 shared, 1 infra'],
       ['Per landed task', '$10.00', '0%', '$300 in all'],
     ]);
     // Daily bars where there is something to show; none for a median.
-    assert.equal(await page.locator('.ops-kpi .ops-spark').count(), 7 - 1 - 1, 'every tile but Time to land and the empty Failed has its days');
+    assert.equal(await page.locator('.ops-kpi .ops-spark').count(), 8 - 1 - 1, 'every tile but Time to land and the empty Failed has its days');
+    // Setup time: machine time, where it went and the slowest projects, in its tooltip only.
+    assert.equal(await page.locator('.ops-kpi', { hasText: 'Setup time' }).getAttribute('title'),
+      'From asking for a computer to it being ready, waiting for a machine included. 14h 12m of machine time, 21m per task started. '
+      + 'Most of it: restoring project data (82%, 18m a run). Slowest: Storefront 22m, Backend 54s. 2 more failed or were stopped.');
+    if (process.env.OPERATIONS_SHOTS) await page.locator('.ops').screenshot({ path: path.join(process.env.OPERATIONS_SHOTS, 'operations-setup-light.png') });
     assert.ok(await page.locator('.ops-kpi .ops-spark rect').count() > 20);
     assert.match(await page.locator('.ops .att-title .info-dot').getAttribute('title'), /UTC day.*CEO is told; counted since 2026-11-03/);
 
     // A reader without payment:read: no spend tile.
     await page.evaluate(() => { window.metrics = () => ({ ...METRICS, cost: null }); return renderPage(); });
+    assert.equal(await page.locator('.ops-kpi').count(), 7);
+    // No setup run in the period: no setup tile.
+    await page.evaluate(() => { window.metrics = () => ({ ...METRICS, cost: null, setup: { ...METRICS.setup, runs: { now: 0, prev: 3, change: -1 }, machineHours: { now: 0, prev: 1, change: -1 } } }); return renderPage(); });
     assert.equal(await page.locator('.ops-kpi').count(), 6);
+    // A server from before setup time: none either.
+    await page.evaluate(() => { const { setup, ...rest } = METRICS; window.metrics = () => rest; return renderPage(); });
+    assert.equal(await page.locator('.ops-kpi').count(), 7);
     // Nothing happened: no section. A server without metrics: none either, the page as before.
     await page.evaluate(() => { const zero = { now: 0, prev: 0, change: null };
       window.metrics = () => ({ ...METRICS, incidents: [], ci: { ...METRICS.ci, redNow: [] }, tasks: { ...METRICS.tasks, started: zero, landed: zero, failed: zero },
@@ -152,6 +169,7 @@ const METRICS = {
     await page.waitForTimeout(150);
     const overflow = await page.evaluate(() => [...document.querySelectorAll('.ops *')].filter((el) => el.getBoundingClientRect().right > window.innerWidth + 1).map((el) => el.className));
     assert.deepEqual(overflow, []);
+    if (process.env.OPERATIONS_SHOTS) await page.locator('.ops').screenshot({ path: path.join(process.env.OPERATIONS_SHOTS, 'operations-setup-phone.png') });
     assert.deepEqual(errors, []);
     console.log('operations.browser: ok');
   } finally { await browser.close(); }

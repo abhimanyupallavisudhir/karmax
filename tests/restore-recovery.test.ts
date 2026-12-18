@@ -72,6 +72,7 @@ async function fixture(options: { materialize?: () => Promise<never> } = {}) {
   // is given when it is not handed the live one.
   const resources = {
     checkpoint: async () => [], ignoredInventory: async () => undefined, scrubSecrets: async () => {},
+    dataSizer: () => ({ parts: async () => undefined, pathBytes: async () => 0 }),
     materialize: options.materialize ?? (async (_project: string, _world: string, world: { handle: WorldHandle }) => world.handle),
     release: vi.fn(async (handle: WorldHandle, live?: unknown) => { if (!live) await worlds.open(handle).catch(() => undefined); }),
   };

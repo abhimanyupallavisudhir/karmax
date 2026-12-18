@@ -128,9 +128,10 @@ describe('holding back the irreversible capabilities', () => {
       const agent = await f.agentOf(task);
       const request = await f.api.requestPermission(agent, { capabilities: [capability], reason: `I need ${capability}.` });
       expect(request.status).toBe('needs_approval');
-      // Its person approves what they hold; what only the installation holds goes to who holds it.
+      // Its person approves what they hold — its Authorizer, by default its creator
+      // (wiki features/task-authorizer); what only the installation holds goes to who holds it.
       const installation = ['authorization:write', 'user:write'].includes(capability);
-      if (!installation) expect(request.audience).toEqual(['@creator']);
+      if (!installation) expect(request.audience).toEqual(['user:owner']);
       await f.api.resolvePermissionRequest(installation ? await f.human('root') : owner,
         { organizationId: f.organization.id, requestId: request.requestId!, action: 'approve' });
       const now = await taskAuthorityNow(f.store, f.authorization, (await f.store.getTask(task.id))!);

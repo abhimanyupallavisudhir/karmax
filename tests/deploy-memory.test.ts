@@ -28,11 +28,14 @@ describe('container memory caps', () => {
       'temporal-namespace': '${KARMAX_TEMPORAL_NAMESPACE_MEM_LIMIT:-512m}',
       app: '${KARMAX_APP_MEM_LIMIT:-4g}',
       caddy: '${KARMAX_CADDY_MEM_LIMIT:-512m}',
+      deriver: '${KARMAX_DERIVER_MEM_LIMIT:-2g}',
     });
     const hosted = services('compose.hosted.yml');
     expect([hosted.app?.mem_limit, hosted.caddy?.mem_limit]).toEqual(['${KARMAX_APP_MEM_LIMIT:-4g}', '${KARMAX_CADDY_MEM_LIMIT:-512m}']);
-    // No CPU limits anywhere: the app's concurrency derives from the host's cores.
-    for (const file of ['compose.turnkey.yml', 'compose.hosted.yml']) expect(read(file)).not.toMatch(/^\s+(cpus|cpu_quota|cpuset):/m);
+    // No CPU limits but the deriver's (its converters must never starve request handling, wiki ops/deriver):
+    // the app's concurrency derives from the host's cores.
+    for (const file of ['compose.turnkey.yml', 'compose.hosted.yml'])
+      for (const [name, service] of Object.entries(services(file))) expect([name, (service as Record<string, unknown>).cpus !== undefined]).toEqual([name, name === 'deriver']);
   });
 
   it('starts PostgreSQL through the sizing script the image installs', () => {

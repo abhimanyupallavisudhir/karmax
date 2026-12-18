@@ -162,6 +162,6 @@ export function computeNoticeEmail(organization: string, site: string, notice: {
   return {
     subject: `${organization} has used this month's ${site} credits`,
     text: `${organization} has used ${dollars(notice.usedMicros)} of its ${dollars(notice.creditMicros)} of ${site} credits this month. `
-      + `Tasks on ${site}'s computers and included models wait until there are more: ${add}.${renews}${disks}${manage}`,
+      + `Tasks on ${site}'s computers and AI models wait until there are more: ${add}.${renews}${disks}${manage}`,
   };
 }

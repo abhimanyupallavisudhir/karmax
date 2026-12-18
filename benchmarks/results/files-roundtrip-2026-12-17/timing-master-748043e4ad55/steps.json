@@ -1,0 +1,154 @@
+[
+  {
+    "name": "setup: administrator, organization (Team gift), mock agent, local E2B",
+    "status": "passed",
+    "ms": 412,
+    "startedAt": "2026-12-17T17:36:07.165Z",
+    "endedAt": "2026-12-17T17:36:07.577Z",
+    "detail": "organization org_mxruc3xf970f4da45a"
+  },
+  {
+    "name": "T1.0 project with writable data",
+    "status": "passed",
+    "ms": 215,
+    "startedAt": "2026-12-17T17:36:07.577Z",
+    "endedAt": "2026-12-17T17:36:07.792Z",
+    "detail": "project proj_mxruc430040778f701, data resource_mxruc484dec24c59ef"
+  },
+  {
+    "name": "T1.1 world writes 20000 small files + 3 medium + one 1200 MiB file",
+    "status": "passed",
+    "ms": 27975,
+    "startedAt": "2026-12-17T17:36:07.793Z",
+    "endedAt": "2026-12-17T17:36:35.768Z",
+    "detail": "task task_mxruc4ag5cad733100"
+  },
+  {
+    "name": "T1.2 world save",
+    "status": "passed",
+    "ms": 28819,
+    "startedAt": "2026-12-17T17:36:35.768Z",
+    "endedAt": "2026-12-17T17:37:04.587Z",
+    "detail": "28818 ms, 20005 files"
+  },
+  {
+    "name": "T1.3 a NEW task restores it",
+    "status": "passed",
+    "ms": 12630,
+    "startedAt": "2026-12-17T17:37:04.587Z",
+    "endedAt": "2026-12-17T17:37:17.217Z",
+    "detail": "6280 ms"
+  },
+  {
+    "name": "T1.4 one small edit through Files",
+    "status": "passed",
+    "ms": 10151,
+    "startedAt": "2026-12-17T17:37:17.218Z",
+    "endedAt": "2026-12-17T17:37:27.369Z",
+    "detail": "10151 ms"
+  },
+  {
+    "name": "T1.5 one-request upload of 400 MiB into data",
+    "status": "passed",
+    "ms": 16840,
+    "startedAt": "2026-12-17T17:37:27.369Z",
+    "endedAt": "2026-12-17T17:37:44.209Z",
+    "detail": "send 1135 ms, write 15704 ms"
+  },
+  {
+    "name": "T2.0 project with writable data",
+    "status": "passed",
+    "ms": 414,
+    "startedAt": "2026-12-17T17:37:44.210Z",
+    "endedAt": "2026-12-17T17:37:44.624Z",
+    "detail": "project proj_mxrue6o225146bc5dc, data resource_mxrue6xx95ab2e8397"
+  },
+  {
+    "name": "T2.1 world writes 20000 small files + 3 medium + one 1200 MiB file",
+    "status": "passed",
+    "ms": 27871,
+    "startedAt": "2026-12-17T17:37:44.624Z",
+    "endedAt": "2026-12-17T17:38:12.495Z",
+    "detail": "task task_mxrue72wc3b7bea888"
+  },
+  {
+    "name": "T2.2 world save",
+    "status": "passed",
+    "ms": 28655,
+    "startedAt": "2026-12-17T17:38:12.495Z",
+    "endedAt": "2026-12-17T17:38:41.150Z",
+    "detail": "28655 ms, 20005 files"
+  },
+  {
+    "name": "T2.3 a NEW task restores it",
+    "status": "passed",
+    "ms": 12555,
+    "startedAt": "2026-12-17T17:38:41.150Z",
+    "endedAt": "2026-12-17T17:38:53.705Z",
+    "detail": "6790 ms"
+  },
+  {
+    "name": "T2.4 one small edit through Files",
+    "status": "passed",
+    "ms": 12352,
+    "startedAt": "2026-12-17T17:38:53.706Z",
+    "endedAt": "2026-12-17T17:39:06.058Z",
+    "detail": "12352 ms"
+  },
+  {
+    "name": "T2.5 one-request upload of 400 MiB into data",
+    "status": "passed",
+    "ms": 18157,
+    "startedAt": "2026-12-17T17:39:06.058Z",
+    "endedAt": "2026-12-17T17:39:24.215Z",
+    "detail": "send 1381 ms, write 16775 ms"
+  },
+  {
+    "name": "T3.0 project with writable data",
+    "status": "passed",
+    "ms": 426,
+    "startedAt": "2026-12-17T17:39:24.215Z",
+    "endedAt": "2026-12-17T17:39:24.641Z",
+    "detail": "project proj_mxrugbtv15dcf58bca, data resource_mxrugc48afd82a6054"
+  },
+  {
+    "name": "T3.1 world writes 20000 small files + 3 medium + one 1200 MiB file",
+    "status": "passed",
+    "ms": 27840,
+    "startedAt": "2026-12-17T17:39:24.641Z",
+    "endedAt": "2026-12-17T17:39:52.481Z",
+    "detail": "task task_mxrugc82ea525b7df3"
+  },
+  {
+    "name": "T3.2 world save",
+    "status": "passed",
+    "ms": 29107,
+    "startedAt": "2026-12-17T17:39:52.481Z",
+    "endedAt": "2026-12-17T17:40:21.588Z",
+    "detail": "29107 ms, 20005 files"
+  },
+  {
+    "name": "T3.3 a NEW task restores it",
+    "status": "passed",
+    "ms": 12568,
+    "startedAt": "2026-12-17T17:40:21.589Z",
+    "endedAt": "2026-12-17T17:40:34.157Z",
+    "detail": "6510 ms"
+  },
+  {
+    "name": "T3.4 one small edit through Files",
+    "status": "passed",
+    "ms": 9806,
+    "startedAt": "2026-12-17T17:40:34.158Z",
+    "endedAt": "2026-12-17T17:40:43.964Z",
+    "detail": "9806 ms"
+  },
+  {
+    "name": "T3.5 one-request upload of 400 MiB into data",
+    "status": "passed",
+    "ms": 16617,
+    "startedAt": "2026-12-17T17:40:43.964Z",
+    "endedAt": "2026-12-17T17:41:00.581Z",
+    "detail": "send 1033 ms, write 15583 ms"
+  }
+]

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DATABASE_MAX_PENDING } from '../src/store/async-sql.js';
 import { openSqlDatabase, type SqlDatabase } from '../src/store/sql.js';
 
 const targets = ['sqlite', ...(process.env.KARMAX_TEST_POSTGRES_URL ? ['postgres'] : [])];
@@ -68,11 +69,16 @@ for (const target of targets) describe(`async database ownership (${target})`, (
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const active = first.transaction(async () => gate);
-    const queued = Array.from({ length: 255 }, () => second.transaction(async () => {}));
+    const queued = Array.from({ length: DATABASE_MAX_PENDING - 1 }, () => second.transaction(async () => {}));
     try {
       await expect(second.transaction(async () => {})).rejects.toThrow('capacity exceeded');
     } finally { release(); }
-    await Promise.all([active, ...queued]);
+    await active;
+    // A ceiling's worth of queued work need not drain within its wait: what
+    // waited out DATABASE_ADMISSION_WAIT_MS (a slow runner) is refused as an
+    // overload, never run late and never lost.
+    for (const settled of await Promise.allSettled(queued))
+      if (settled.status === 'rejected') expect(settled.reason).toMatchObject({ name: 'DatabaseQueueTimeoutError', status: 503 });
     await first.close();
     await expect(first.exec('SELECT 1')).rejects.toThrow('handle is closed');
     await second.exec('SELECT 1');

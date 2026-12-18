@@ -21,6 +21,7 @@ it.each([560, 980])('lays out approval requests in a %ipx conversation without c
     const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
     await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
     await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
     await page.addScriptTag({ content: app });
     await page.evaluate(() => (globalThis as any).eval(`
       Object.assign(S, { user: { id: 'user' }, organizationId: 'org',

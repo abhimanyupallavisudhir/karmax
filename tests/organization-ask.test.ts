@@ -218,17 +218,17 @@ describe('Ask, set to a quick task', () => {
   });
 });
 
-describe('CEOs: a permanent co-ordinator in every project, and the organizationâ€™s in its CEO project', () => {
+describe('CEOs: the organizationâ€™s in its CEO project; a projectâ€™s only once installed from the Task store', () => {
   const ceoOf = async (f: Awaited<ReturnType<typeof fixture>>, projectId: string) => (await projectCeo(f.store, projectId))!;
 
-  it('every new organization and project has one: a draft named for what it is, its role as its prompt', async () => {
+  it('every new organization has one: a draft named for what it is, its role as its prompt; a new project has none', async () => {
     const f = await fixture();
     const organization = await f.call('ana', 'POST', '/api/organizations', { name: 'Side' });
     expect(organization.status, JSON.stringify(organization.json)).toBe(200);
     const [ceoProject] = await f.coordinators(organization.json.id);
     expect(ceoProject!.name).toBe('CEO');
     const ceo = await ceoOf(f, ceoProject!.id);
-    expect(ceo).toMatchObject({ title: 'CEO (Organization Co-ordinator)', workflow: 'software-dev', projectId: ceoProject!.id });
+    expect(ceo).toMatchObject({ title: 'CEO', workflow: 'software-dev', projectId: ceoProject!.id });
     const organizationRole = coordinatorRolePrompt('organization');
     expect(ceo.params).toMatchObject({ draft: true, prompt: organizationRole, coordinator: { wakeHours: 24 },
       [ROLE_PROMPT_PARAM]: rolePromptMarkerFor(organizationRole) });
@@ -238,27 +238,28 @@ describe('CEOs: a permanent co-ordinator in every project, and the organizationâ
       profileAttenuated: true, attenuationAccepted: false, missingCredentialGrants: ['use-credential:*'] });
     expect((ceo.params._authorization as { capabilities: string[] }).capabilities).not.toContain('payment:write');
 
+    // A project's CEO comes from the Task store, when someone wants one (#1520).
     const shop = await f.call('ana', 'POST', `/api/organizations/${f.organization.id}/projects`, { name: 'Shop', config: {} });
     expect(shop.status, JSON.stringify(shop.json)).toBe(200);
-    const shopCeo = await ceoOf(f, shop.json.id);
-    expect(shopCeo).toMatchObject({ title: 'CEO (Project Co-ordinator)', params: { draft: true, prompt: coordinatorRolePrompt('project') } });
-    expect(shopCeo.params._authorization).toMatchObject({ level: 'maintainer', scope: 'projects', projectIds: [shop.json.id], attenuationAccepted: false });
+    expect(await projectCeo(f.store, shop.json.id)).toBeUndefined();
+    expect((await f.store.listTasks(shop.json.id)).filter((task) => task.params?.coordinator)).toEqual([]);
   });
 
-  it('boot gives everything from before its CEO, once; a cancelled one is replaced', async () => {
+  it('boot gives every organization from before its CEO project and CEO, once, and no project a CEO; a cancelled one is replaced', async () => {
     const f = await fixture();
     await ensureEveryCeo(f.deps);
     await ensureEveryCeo(f.deps);
     const [ceoProject] = await f.coordinators();
-    for (const [project, title] of [[f.site.id, ceoTitle('project')], [ceoProject!.id, ceoTitle('organization')]] as const) {
-      const tasks = (await f.store.listTasks(project)).filter((task) => task.params?.coordinator);
-      expect(tasks.map((task) => task.title)).toEqual([title]);
-      // For the organization's owner, who hears when it fails.
-      expect(tasks[0]!.createdBy).toEqual({ kind: 'user', userId: 'ana' });
-    }
-    const first = await ceoOf(f, f.site.id);
+    const tasks = (await f.store.listTasks(ceoProject!.id)).filter((task) => task.params?.coordinator);
+    expect(tasks.map((task) => task.title)).toEqual([ceoTitle('organization')]);
+    // For the organization's owner, who hears when it fails.
+    expect(tasks[0]!.createdBy).toEqual({ kind: 'user', userId: 'ana' });
+    expect((await f.store.listTasks(f.site.id)).filter((task) => task.params?.coordinator)).toEqual([]);
+    expect(await projectCeo(f.store, f.site.id)).toBeUndefined();
+    const first = await ceoOf(f, ceoProject!.id);
     await f.store.saveView(first.id, { taskId: first.id, title: first.title, stage: 'cancelled', status: 'cancelled', messages: [], state: {}, actions: [], prs: [] } as never);
-    const second = await ensureCeo(f.deps, f.site.id);
+    await ensureEveryCeo(f.deps);
+    const second = await ceoOf(f, ceoProject!.id);
     expect(second.id).not.toBe(first.id);
     expect(second.params).toMatchObject({ draft: true, coordinator: { wakeHours: 24 } });
     // Made at once from two places, it is still one.
@@ -270,6 +271,8 @@ describe('CEOs: a permanent co-ordinator in every project, and the organizationâ
   it('the organizationâ€™s lists lead with its CEO alone, and For me always has it, started or not; a projectâ€™s, with its own', async () => {
     const f = await fixture();
     await ensureEveryCeo(f.deps);
+    // Site installs its CEO from the Task store.
+    expect((await f.call('ana', 'POST', `/api/projects/${f.site.id}/task-store/ceo`, {})).status).toBe(201);
     const search = (scope: string, query: string) =>
       f.call('ana', 'GET', `/api/${scope}/search?q=${encodeURIComponent(query)}`);
     const titles = (listed: { json: { tasks: Array<{ title: string }> } }) => listed.json.tasks.map((task) => task.title);
@@ -297,7 +300,7 @@ describe('CEOs: a permanent co-ordinator in every project, and the organizationâ
 
     // The sidebar's numbers count only what came to wait.
     const counted = await f.call('ana', 'GET', `/api/${organization}/search?q=${encodeURIComponent('for:me -is:archived')}&countBy=project`);
-    expect(counted.json).toEqual({ total: 0, counts: {} });
+    expect(counted.json).toEqual({ total: 0, counts: {}, organizations: {} });
   });
 
   it('a CEO project still called Co-ordinator is renamed, and an autonomyâ€™s co-ordinator becomes its CEO', async () => {
@@ -311,7 +314,7 @@ describe('CEOs: a permanent co-ordinator in every project, and the organizationâ
     await f.store.kvSet(AUTONOMY_KEY(f.site.id), JSON.stringify({ scope: 'project', avatarTaskId: 'a', coordinatorTaskId: coordinator.id,
       wikiPage: { scope: 'project', path: 'autonomy' }, at: 1 }));
     const ceo = await ensureCeo(f.deps, f.site.id);
-    expect(ceo).toMatchObject({ id: coordinator.id, title: 'CEO (Project Co-ordinator)' });
+    expect(ceo).toMatchObject({ id: coordinator.id, title: 'Project CEO' });
     expect(await f.store.kvGet(CEO_KEY(f.site.id))).toBe(coordinator.id);
   });
 });
@@ -344,7 +347,7 @@ describe('Ask to the CEO', () => {
     // The default: nobody chose anything.
     const first = await f.ask('ana', 'Plan the launch');
     expect(first.status, JSON.stringify(first.json)).toBe(200);
-    expect(first.json).toMatchObject({ ceo: true, title: 'CEO (Organization Co-ordinator)', project: { name: 'CEO', coordinator: true } });
+    expect(first.json).toMatchObject({ ceo: true, title: 'CEO', project: { name: 'CEO', coordinator: true } });
     expect(first.json.awaitingApproval).toBeUndefined();
     const ceo = (await f.store.getTask(first.json.id))!;
     // Its prompt is its role, untouched: the Ask is never written into it.

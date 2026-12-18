@@ -5,6 +5,7 @@ import { VaultItems, releaseReferenceCopies } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION, ignoreTaskConnectionRequests } from '../integrations/connection-requests.js';
 import { tasksWithPendingRepositoryAccess, withdrawRepositoryAccessRequests } from '../integrations/repository-access.js';
 import { ELICITATION_PREFIX, openElicitations, type McpElicitation } from './mcp-elicitations.js';
+import { relayRequests, saveRelayBinding, withdrawRelayRequest } from './relays.js';
 
 /** Who ignored a request whose task settled. */
 export const TASK_SETTLED = 'system:task-settled';
@@ -37,6 +38,13 @@ export async function settleTaskRequests(store: Store, organizationId: string, t
     (await store.appendEvent({ taskId, type: 'authorization.approval-dismissed', ts: Date.now(), payload: { requestId: request.id } }));
   }
   (await ignoreTaskConnectionRequests(store, taskId, TASK_SETTLED));
+  // Browsing through a person's computer: its asks are withdrawn, and the computer it was bound to forgotten.
+  for (const request of await relayRequests(store, { taskId })) {
+    if (!(await withdrawRelayRequest(store, request.id, TASK_SETTLED, reason))) continue;
+    (await store.appendEvent({ taskId, type: 'relay.approval-resolved', ts: Date.now(),
+      payload: { requestId: request.id, ownerUserId: request.owner, action: 'withdraw', reason } }));
+  }
+  await saveRelayBinding(store, taskId, undefined);
   // Its copies of password-manager values, kept only to hide them from what it showed.
   (await releaseReferenceCopies(store, taskId));
   // An MCP server's open questions expire: no call is left to answer.
@@ -67,6 +75,7 @@ export async function tasksWithOpenRequests(store: Store): Promise<Set<string>> 
       if (OPEN_CONNECTION.includes(c.status) && !c.dismissed && c.taskId) tasks.add(c.taskId);
     } catch { /* an unreadable record is left alone */ }
   }
+  for (const request of await relayRequests(store)) if (request.status === 'pending' && !request.dismissed) tasks.add(request.taskId);
   return tasks;
 }
 
@@ -93,5 +102,7 @@ export async function openTaskRequests(store: Store, organizationId: string, tas
   open += (await store.listPaymentSpendRequests({ taskId }))
     .filter((request) => request.status === 'pending_approval' || request.status === 'needs_funding').length;
   open += await openElicitations(store, taskId);
+  // Browsing through a person's computer: an approval, or a step to turn it on (wiki features/browsing-relay).
+  open += (await relayRequests(store, { taskId })).filter((request) => request.status === 'pending' && !request.dismissed).length;
   return open;
 }

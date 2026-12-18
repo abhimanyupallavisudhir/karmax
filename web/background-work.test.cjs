@@ -20,10 +20,10 @@ test('RQ-11: a hidden tab holds the reads live messages ask for, and reads each 
   const reads = [];
   for (const name of ['task', 'counts', 'task', 'home', 'task']) ctx.automatic(name, () => reads.push(name));
   ctx.automatic('inbox', () => reads.push('inbox'));
-  assert.deepEqual(reads, ['inbox'], 'only the inbox is read out of sight: the title count, the notification');
+  assert.deepEqual(reads, ['counts', 'inbox'], 'only the inbox and For me\'s count are read out of sight: the title count, the notification');
   document.hidden = false;
   ctx.releaseHeldReads();
-  assert.deepEqual(reads, ['inbox', 'task', 'counts', 'home'], 'each held read once, the latest of its kind');
+  assert.deepEqual(reads, ['counts', 'inbox', 'task', 'home'], 'each held read once, the latest of its kind');
   ctx.releaseHeldReads();
   assert.equal(reads.length, 4);
   ctx.automatic('task', () => reads.push('task'));
@@ -35,7 +35,7 @@ test('a hidden tab applies every message, and reads at once only what asks for i
   let inboxReloads = 0;
   const notices = [];
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { meta: {}, inbox: [], tasks: [] }, document: { hidden: true }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {},
-    URLSearchParams, scheduleInboxReload: () => inboxReloads++, applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {},
+    URLSearchParams, scheduleInboxReload: () => inboxReloads++, applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, noteFinderChange: () => {},
     patchTaskListFromEvent: () => false, noteTriggerFired: () => false, isCrossProjectList: () => false, LIST_RELOAD_EVENTS: new Set(),
     scheduleTaskListReload: () => {}, liveOnlyEvent: () => false });
   vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('inboxEventChanges')}`, ctx); ctx.connectWs();

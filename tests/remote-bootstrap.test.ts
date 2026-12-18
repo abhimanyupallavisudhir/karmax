@@ -9,6 +9,7 @@ import { ensureRemoteBrowser, ensureRemoteNode, prewarmRemoteAgentHome, remoteAg
   spawnRemoteAgentProcess, syncRemoteAgentHome } from '../src/agent/remote-process.js';
 import { CodexHistoryError } from '../src/agent/codex-history.js';
 import { KARMAX_TOKEN_FILE, PLAYWRIGHT_VERSION } from '../src/autonomy/config-homes.js';
+import { DEFAULT_CDP_PORT } from '../src/autonomy/cdp-endpoint.js';
 import type { ExecResult, World } from '../src/world/types.js';
 import { prepareConnections } from '../src/mcp/connections/runtime.js';
 import { directorySandbox, freshCodexHome, newMeter, NO_LATENCY, sandboxRollout, stageBakedBrowser, stageBakedRuntime, stageRemoteRuntime,
@@ -34,13 +35,14 @@ function codexFixture(options: { growth?: number; latency?: SandboxLatency; conf
     const meter = newMeter();
     const world = directorySandbox(root, meter, { latency: options.latency ?? NO_LATENCY, growth: options.growth ?? 4096,
       ...(options.profile !== undefined ? { profile: options.profile } : {}) });
-    const connection = { execs: [] as string[], writes: [] as string[] };
+    const connection = { execs: [] as string[], writes: [] as string[], unavailable: [] as Array<[string, string | undefined]> };
     let agentMcp: unknown[] | undefined;
     if (options.tools) {
       prewarmRemoteAgentHome(world, 'codex', localHome, session, options.tools, 'task:do');
       await new Promise((resolve) => setTimeout(resolve, promptMs));
       const [execs, writes] = [meter.execs.length, meter.writes.length];
-      agentMcp = await prepareConnections(undefined, world, options.tools, 'project', 'task', () => {});
+      agentMcp = await prepareConnections(undefined, world, options.tools, 'project', 'task', () => {}, undefined,
+        { onUnavailable: (name, reason) => connection.unavailable.push([name, reason]) });
       connection.execs = meter.execs.slice(execs); connection.writes = meter.writes.slice(writes);
     }
     const result = await new CodexAdapter().runTurn({
@@ -459,10 +461,53 @@ it('LT-22 checks browser readiness once per turn, inside the bootstrap', async (
   expect(smokes(first)).toHaveLength(1);
   const later = await fixture.turn();
   // The bootstrap probed the marker, the executables and the launcher: nothing is left to ask or write.
-  expect(later.connection).toEqual({ execs: [], writes: [] });
+  expect(later.connection).toEqual({ execs: [], writes: [], unavailable: [] });
   expect(smokes(later)).toEqual([]);
   expect(later.execsAtModelStart).toBe(1);
   expect(later.launches[0]).toContain('mcp_servers.chrome-devtools.command');
+});
+
+// #1456 (2026-12-15): an agent's own Chrome on the browser tools' port failed seven turns. The launcher's
+// check that names it runs inside the bootstrap's browser probe, so a turn asks the sandbox nothing more.
+// The holder here does not even answer HTTP: any listener keeps Chrome from the port.
+it('LT-22 learns that another process holds the browser\'s port inside the bootstrap, and starts without it', async () => {
+  const fixture = codexFixture({ tools: BROWSER });
+  stageBakedBrowser(fixture.root);
+  const first = await fixture.turn();
+  expect(first.connection.unavailable).toEqual([]);
+  const holder = spawn(process.execPath, ['-e', `require('node:http').createServer(() => {}).listen(${DEFAULT_CDP_PORT}, '127.0.0.1', () => console.log('up'))`],
+    { env: { ...process.env, KARMAX_JOB: 'job-own-chrome' }, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const listening = await new Promise<boolean>((resolve) => { holder.stdout!.once('data', () => resolve(true)); holder.once('exit', () => resolve(false)); });
+    if (!listening) return; // the port is taken on this machine already
+    const later = await fixture.turn();
+    expect(later.connection.unavailable).toEqual([['chrome-devtools',
+      `port ${DEFAULT_CDP_PORT}, which your browser tools' browser uses, is held by your job job-own-chrome (node, pid ${holder.pid}): `
+      + 'stop it (stop_job) or start your own browser on another port']]);
+    expect(later.connection.execs).toEqual([]);
+    expect(later.execsAtModelStart).toBe(1);
+    expect(later.launches[0]).not.toContain('mcp_servers.chrome-devtools.command');
+  } finally { holder.kill('SIGKILL'); }
+});
+
+// The check must know tavya's own browser: kept alive from an earlier turn, it holds the port by design.
+it('LT-22 does not take tavya\'s own browser from an earlier turn for a blocker', async () => {
+  const fixture = codexFixture({ tools: BROWSER });
+  stageBakedBrowser(fixture.root);
+  await fixture.turn();
+  // Like every browser the launcher opens, it runs on the world's profile: only that makes a recorded pid tavya's.
+  const profile = path.join(fixture.root, '.karmax-injection/agent/browser-profile');
+  const own = spawn(process.execPath, ['-e', `require('node:http').createServer(() => {}).listen(${DEFAULT_CDP_PORT}, '127.0.0.1', () => console.log('up'))`,
+    '--', `--user-data-dir=${profile}`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const listening = await new Promise<boolean>((resolve) => { own.stdout!.once('data', () => resolve(true)); own.once('exit', () => resolve(false)); });
+    if (!listening) return; // the port is taken on this machine already
+    fs.mkdirSync(profile, { recursive: true });
+    fs.writeFileSync(path.join(profile, '.karmax-browser-owner.json'), JSON.stringify({ port: DEFAULT_CDP_PORT, pid: own.pid }));
+    const later = await fixture.turn();
+    expect(later.connection).toEqual({ execs: [], writes: [], unavailable: [] });
+    expect(later.launches[0]).toContain('mcp_servers.chrome-devtools.command');
+  } finally { own.kill('SIGKILL'); }
 });
 
 it('LT-22 runs a first turn\'s browser smoke test while the prompt is prepared', async () => {

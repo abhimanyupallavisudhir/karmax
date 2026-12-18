@@ -1,0 +1,206 @@
+{
+  "mode": "master",
+  "url": "https://roundtrip.invalid",
+  "startedAt": "2026-12-17T17:29:22.105Z",
+  "worldSaveMs": 30907,
+  "worldSaveSummary": {
+    "attachmentId": "resource_mxru3foha49d21ad24",
+    "added": 20005,
+    "modified": 0,
+    "deleted": 0,
+    "bytes": 1952561039,
+    "changedPaths": [
+      ".roundtrip/A.tsv",
+      "corpus/s00/b00/blob000.bin",
+      "corpus/s00/b00/blob001.bin",
+      "corpus/s00/b00/blob003.bin",
+      "corpus/s00/b00/blob004.bin",
+      "corpus/s00/b00/blob006.bin",
+      "corpus/s00/b00/blob010.bin",
+      "corpus/s00/b00/blob012.bin",
+      "corpus/s00/b00/blob014.bin",
+      "corpus/s00/b00/blob015.bin",
+      "corpus/s00/b00/blob016.bin",
+      "corpus/s00/b00/blob017.bin",
+      "corpus/s00/b00/blob018.bin",
+      "corpus/s00/b00/blob020.bin",
+      "corpus/s00/b00/blob027.bin",
+      "corpus/s00/b00/blob028.bin",
+      "corpus/s00/b00/blob031.bin",
+      "corpus/s00/b00/blob032.bin",
+      "corpus/s00/b00/blob035.bin",
+      "corpus/s00/b00/blob038.bin",
+      "corpus/s00/b00/blob039.bin",
+      "corpus/s00/b00/blob043.bin",
+      "corpus/s00/b00/blob047.bin",
+      "corpus/s00/b00/blob049.bin",
+      "corpus/s00/b00/doc002.json",
+      "corpus/s00/b00/doc005.json",
+      "corpus/s00/b00/doc007.json",
+      "corpus/s00/b00/doc008.json",
+      "corpus/s00/b00/doc009.json",
+      "corpus/s00/b00/doc011.json",
+      "corpus/s00/b00/doc013.json",
+      "corpus/s00/b00/doc019.json",
+      "corpus/s00/b00/doc021.json",
+      "corpus/s00/b00/doc022.json",
+      "corpus/s00/b00/doc023.json",
+      "corpus/s00/b00/doc024.json",
+      "corpus/s00/b00/doc025.json",
+      "corpus/s00/b00/doc026.json",
+      "corpus/s00/b00/doc029.json",
+      "corpus/s00/b00/doc030.json",
+      "corpus/s00/b00/doc033.json",
+      "corpus/s00/b00/doc034.json",
+      "corpus/s00/b00/doc036.json",
+      "corpus/s00/b00/doc037.json",
+      "corpus/s00/b00/doc040.json",
+      "corpus/s00/b00/doc041.json",
+      "corpus/s00/b00/doc042.json",
+      "corpus/s00/b00/doc044.json",
+      "corpus/s00/b00/doc045.json",
+      "corpus/s00/b00/doc046.json",
+      "corpus/s00/b00/doc048.json",
+      "corpus/s00/b01/blob000.bin",
+      "corpus/s00/b01/blob002.bin",
+      "corpus/s00/b01/blob007.bin",
+      "corpus/s00/b01/blob008.bin",
+      "corpus/s00/b01/blob010.bin",
+      "corpus/s00/b01/blob016.bin",
+      "corpus/s00/b01/blob017.bin",
+      "corpus/s00/b01/blob019.bin",
+      "corpus/s00/b01/blob020.bin",
+      "corpus/s00/b01/blob021.bin",
+      "corpus/s00/b01/blob024.bin",
+      "corpus/s00/b01/blob026.bin",
+      "corpus/s00/b01/blob027.bin",
+      "corpus/s00/b01/blob031.bin",
+      "corpus/s00/b01/blob032.bin",
+      "corpus/s00/b01/blob033.bin",
+      "corpus/s00/b01/blob037.bin",
+      "corpus/s00/b01/blob040.bin",
+      "corpus/s00/b01/blob041.bin",
+      "corpus/s00/b01/blob047.bin",
+      "corpus/s00/b01/doc001.json",
+      "corpus/s00/b01/doc003.json",
+      "corpus/s00/b01/doc004.json",
+      "corpus/s00/b01/doc005.json",
+      "corpus/s00/b01/doc006.json",
+      "corpus/s00/b01/doc009.json",
+      "corpus/s00/b01/doc011.json",
+      "corpus/s00/b01/doc012.json",
+      "corpus/s00/b01/doc013.json",
+      "corpus/s00/b01/doc014.json",
+      "corpus/s00/b01/doc015.json",
+      "corpus/s00/b01/doc018.json",
+      "corpus/s00/b01/doc022.json",
+      "corpus/s00/b01/doc023.json",
+      "corpus/s00/b01/doc025.json",
+      "corpus/s00/b01/doc028.json",
+      "corpus/s00/b01/doc029.json",
+      "corpus/s00/b01/doc030.json",
+      "corpus/s00/b01/doc034.json",
+      "corpus/s00/b01/doc035.json",
+      "corpus/s00/b01/doc036.json",
+      "corpus/s00/b01/doc038.json",
+      "corpus/s00/b01/doc039.json",
+      "corpus/s00/b01/doc042.json",
+      "corpus/s00/b01/doc043.json",
+      "corpus/s00/b01/doc044.json",
+      "corpus/s00/b01/doc045.json",
+      "corpus/s00/b01/doc046.json",
+      "corpus/s00/b01/doc048.json"
+    ]
+  },
+  "worldData": {
+    "files": 20004,
+    "rawBytes": 1950604347
+  },
+  "afterWorldSave": {
+    "repositoryObjects": 104,
+    "repositoryBytes": 1705149191,
+    "objectsWritten": 104,
+    "rawBytes": 1950604347,
+    "ratio": 0.874
+  },
+  "smallEditMs": 10644,
+  "midUpload": {
+    "bytes": 419430400,
+    "sendMs": 999,
+    "writeMs": 15572,
+    "totalMs": 16571,
+    "objectsWritten": 27,
+    "bytesWritten": 420752102
+  },
+  "bigUploadOnMaster": {
+    "refusedAfterMs": 1279,
+    "answer": "one-request upload → 413 {\"error\":\"Files over 512 MB can’t be uploaded here.\"}"
+  },
+  "prune": {
+    "reply": {
+      "deleted": 2,
+      "bytes": 1296085
+    },
+    "ms": 2997,
+    "before": {
+      "objects": 135,
+      "bytes": 2127198174
+    },
+    "after": {
+      "objects": 136,
+      "bytes": 2128275685
+    },
+    "note": "objects a prune deletes stay in the bucket for KARMAX_OBJECT_DELETE_DELAY_DAYS (30) as tombstones: the listing shows them until purged"
+  },
+  "resticVersion": "restic 0.19.1 compiled with go1.26.4 on linux/amd64",
+  "resticChecks": {
+    "after-prune": {
+      "exit": 0,
+      "ms": 10681,
+      "log": "restic-check-after-prune.txt"
+    }
+  },
+  "restore": {
+    "durationMs": 5070,
+    "setup": {
+      "pick": 109,
+      "start": 257,
+      "data": 5913
+    },
+    "files": 20007,
+    "bytes": 2371991470
+  },
+  "verify": {
+    "expected": 20006,
+    "found": 20006,
+    "bytes": 2370034778,
+    "missing": 0,
+    "extra": 0,
+    "mismatched": 0,
+    "deletedChecked": 0,
+    "deletedStillThere": 0,
+    "examples": []
+  },
+  "appMemory": {
+    "note": "app container: rss = sum of VmRSS of its processes; anon = cgroup memory.stat anon (bytes)",
+    "whole": {
+      "anon": 1617211392,
+      "rss": 1790554112
+    },
+    "bigUpload": {
+      "anon": 1408954368,
+      "rss": 1582362624
+    },
+    "worldSave": {
+      "anon": 1617211392,
+      "rss": 1790554112
+    },
+    "prune": {
+      "anon": 1446776832,
+      "rss": 1643507712
+    },
+    "samples": 268
+  },
+  "endedAt": "2026-12-17T17:31:42.974Z",
+  "verdict": "0 failed, 15 not run"
+}

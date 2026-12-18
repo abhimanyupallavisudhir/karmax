@@ -1,0 +1,94 @@
+{
+  "at": "2026-12-13T22:54:38.602Z",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "noise": 1000000,
+  "PostgreSQL": {
+    "noiseSeconds": 132.16,
+    "versionsSetupSeconds": 2.29,
+    "versionsFirstPage": {
+      "ms": 3.62,
+      "shown": 50
+    },
+    "versionsEveryPage": {
+      "ms": 40.32,
+      "pages": 21,
+      "shown": 700
+    },
+    "versionsPlan": "Limit  (cost=0.55..8.57 rows=1 width=240) (actual time=0.017..0.046 rows=100 loops=1)\n  ->  Index Scan Backward using idx_file_activity_file on file_activity  (cost=0.55..8.57 rows=1 width=240) (actual time=0.016..0.038 rows=100 loops=1)\n        Index Cond: ((\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text) AND (place = 'resource_drive'::text) AND (\"pathHash\" = 'a3ddfd492e683ba9e1505a2793fe5f19'::text) AND (at < '9007199254740991'::bigint))\nPlanning Time: 0.084 ms\nExecution Time: 0.062 ms",
+    "trashSetupSeconds": 117.7,
+    "trashFirstPage": {
+      "ms": 1.9,
+      "shown": 50
+    },
+    "trashPage100": {
+      "ms": 1.44,
+      "shown": 50
+    },
+    "trashPlan": "Limit  (cost=0.43..12838.96 rows=51 width=243) (actual time=0.018..0.075 rows=51 loops=1)\n  ->  Nested Loop Anti Join  (cost=0.43..93897.90 rows=373 width=243) (actual time=0.018..0.070 rows=51 loops=1)\n        Join Filter: (x.\"activityId\" = fa.id)\n        ->  Nested Loop Left Join  (cost=0.43..93893.24 rows=373 width=243) (actual time=0.017..0.051 rows=51 loops=1)\n              Join Filter: ((e.\"projectId\" = fa.\"projectId\") AND (e.place = fa.place))\n              Filter: ((e.\"upTo\" IS NULL) OR (fa.at > e.\"upTo\"))\n              ->  Index Scan Backward using idx_file_activity_deletes on file_activity fa  (cost=0.43..93873.83 rows=1109 width=243) (actual time=0.014..0.030 rows=51 loops=1)\n                    Index Cond: ((\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text) AND (op = 'delete'::text) AND (at > '1794610479356'::bigint))\n                    Filter: ((place = 'site'::text) OR ((place = 'resource_drive'::text) AND (hashed SubPlan 2)))\n                    SubPlan 2\n                      ->  Seq Scan on resource_revisions r  (cost=0.00..64.00 rows=1600 width=43) (never executed)\n              ->  Seq Scan on file_trash_emptied e  (cost=0.00..0.00 rows=1 width=72) (actual time=0.000..0.000 rows=0 loops=51)\n                    Filter: (\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text)\n        ->  Seq Scan on file_trash_exits x  (cost=0.00..0.00 rows=1 width=32) (actual time=0.000..0.000 rows=0 loops=51)\nPlanning Time: 0.182 ms\nExecution Time: 0.098 ms",
+    "trashCandidates100": 1.21,
+    "deleteForever1000": {
+      "ms": 24.42,
+      "readThem": 25.63,
+      "note": "the service call alone (who may, the candidates, the records, the audit row); readThem: reading those 1,000 from Trash first, 10 pages of 100"
+    },
+    "trashPlanPage100": "Limit  (cost=0.71..25684.52 rows=101 width=243) (actual time=23.350..23.573 rows=101 loops=1)\n  ->  Nested Loop Anti Join  (cost=0.71..94344.19 rows=371 width=243) (actual time=23.350..23.563 rows=101 loops=1)\n        ->  Nested Loop Left Join  (cost=0.43..93893.24 rows=373 width=243) (actual time=0.017..9.216 rows=10101 loops=1)\n              Join Filter: ((e.\"projectId\" = fa.\"projectId\") AND (e.place = fa.place))\n              Filter: ((e.\"upTo\" IS NULL) OR (fa.at > e.\"upTo\"))\n              ->  Index Scan Backward using idx_file_activity_deletes on file_activity fa  (cost=0.43..93873.83 rows=1109 width=243) (actual time=0.014..5.176 rows=10101 loops=1)\n                    Index Cond: ((\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text) AND (op = 'delete'::text) AND (at > '1794610479356'::bigint))\n                    Filter: ((place = 'site'::text) OR ((place = 'resource_drive'::text) AND (hashed SubPlan 2)))\n                    SubPlan 2\n                      ->  Seq Scan on resource_revisions r  (cost=0.00..64.00 rows=1600 width=43) (actual time=0.002..0.123 rows=1600 loops=1)\n              ->  Seq Scan on file_trash_emptied e  (cost=0.00..0.00 rows=1 width=72) (actual time=0.000..0.000 rows=0 loops=10101)\n                    Filter: (\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text)\n        ->  Index Only Scan using file_trash_exits_pkey on file_trash_exits x  (cost=0.28..1.21 rows=1 width=32) (actual time=0.001..0.001 rows=1 loops=10101)\n              Index Cond: (\"activityId\" = fa.id)\n              Heap Fetches: 10000\nPlanning Time: 0.197 ms\nExecution Time: 23.601 ms",
+    "trashFirstPageAfter10000Forever": 21.51,
+    "trashPlanAfter10000Forever": "Limit  (cost=0.71..12969.76 rows=51 width=243) (actual time=24.004..24.138 rows=51 loops=1)\n  ->  Nested Loop Anti Join  (cost=0.71..94344.19 rows=371 width=243) (actual time=24.003..24.132 rows=51 loops=1)\n        ->  Nested Loop Left Join  (cost=0.43..93893.24 rows=373 width=243) (actual time=0.015..9.243 rows=10051 loops=1)\n              Join Filter: ((e.\"projectId\" = fa.\"projectId\") AND (e.place = fa.place))\n              Filter: ((e.\"upTo\" IS NULL) OR (fa.at > e.\"upTo\"))\n              ->  Index Scan Backward using idx_file_activity_deletes on file_activity fa  (cost=0.43..93873.83 rows=1109 width=243) (actual time=0.012..5.071 rows=10051 loops=1)\n                    Index Cond: ((\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text) AND (op = 'delete'::text) AND (at > '1794610479356'::bigint))\n                    Filter: ((place = 'site'::text) OR ((place = 'resource_drive'::text) AND (hashed SubPlan 2)))\n                    SubPlan 2\n                      ->  Seq Scan on resource_revisions r  (cost=0.00..64.00 rows=1600 width=43) (actual time=0.001..0.121 rows=1600 loops=1)\n              ->  Seq Scan on file_trash_emptied e  (cost=0.00..0.00 rows=1 width=72) (actual time=0.000..0.000 rows=0 loops=10051)\n                    Filter: (\"projectId\" = 'proj_mxmfyc5h145f58d9be'::text)\n        ->  Index Only Scan using file_trash_exits_pkey on file_trash_exits x  (cost=0.28..1.21 rows=1 width=32) (actual time=0.001..0.001 rows=1 loops=10051)\n              Index Cond: (\"activityId\" = fa.id)\n              Heap Fetches: 10000\nPlanning Time: 0.200 ms\nExecution Time: 24.166 ms",
+    "emptyOnePlace": 1.64,
+    "trashFirstPageAfterEmpty": 13.21,
+    "undoEmpty": 1.91
+  },
+  "SQLite": {
+    "noiseSeconds": 119.68,
+    "versionsSetupSeconds": 0.5,
+    "versionsFirstPage": {
+      "ms": 1.36,
+      "shown": 50
+    },
+    "versionsEveryPage": {
+      "ms": 20.23,
+      "pages": 21,
+      "shown": 700
+    },
+    "versionsPlan": "SEARCH file_activity USING INDEX idx_file_activity_file (projectId=? AND place=? AND pathHash=? AND at<?)",
+    "trashSetupSeconds": 95.8,
+    "trashFirstPage": {
+      "ms": 0.61,
+      "shown": 50
+    },
+    "trashPage100": {
+      "ms": 0.43,
+      "shown": 50
+    },
+    "trashPlan": "SEARCH fa USING INDEX idx_file_activity_deletes (projectId=? AND op=? AND at>?)\nCORRELATED SCALAR SUBQUERY 1\nSEARCH x USING COVERING INDEX sqlite_autoindex_file_trash_exits_1 (activityId=?)\nCORRELATED SCALAR SUBQUERY 2\nSEARCH r USING INDEX sqlite_autoindex_resource_revisions_1 (id=?)\nSEARCH e USING INDEX sqlite_autoindex_file_trash_emptied_1 (projectId=? AND place=?) LEFT-JOIN",
+    "trashCandidates100": 0.64,
+    "deleteForever1000": {
+      "ms": 13.73,
+      "readThem": 8.43,
+      "note": "the service call alone (who may, the candidates, the records, the audit row); readThem: reading those 1,000 from Trash first, 10 pages of 100"
+    },
+    "trashPlanPage100": "SEARCH fa USING INDEX idx_file_activity_deletes (projectId=? AND op=? AND at>?)\nCORRELATED SCALAR SUBQUERY 1\nSEARCH x USING COVERING INDEX sqlite_autoindex_file_trash_exits_1 (activityId=?)\nCORRELATED SCALAR SUBQUERY 2\nSEARCH r USING INDEX sqlite_autoindex_resource_revisions_1 (id=?)\nSEARCH e USING INDEX sqlite_autoindex_file_trash_emptied_1 (projectId=? AND place=?) LEFT-JOIN",
+    "trashFirstPageAfter10000Forever": 3.98,
+    "trashPlanAfter10000Forever": "SEARCH fa USING INDEX idx_file_activity_deletes (projectId=? AND op=? AND at>?)\nCORRELATED SCALAR SUBQUERY 1\nSEARCH x USING COVERING INDEX sqlite_autoindex_file_trash_exits_1 (activityId=?)\nCORRELATED SCALAR SUBQUERY 2\nSEARCH r USING INDEX sqlite_autoindex_resource_revisions_1 (id=?)\nSEARCH e USING INDEX sqlite_autoindex_file_trash_emptied_1 (projectId=? AND place=?) LEFT-JOIN",
+    "emptyOnePlace": 0.24,
+    "trashFirstPageAfterEmpty": 3.96,
+    "undoEmpty": 0.25
+  },
+  "restore": {
+    "database": "PostgreSQL",
+    "setupSeconds": 9.09,
+    "restoreFolder10000_data": {
+      "ms": 237.27,
+      "deleteMs": 482.63,
+      "restoredFileReads": true
+    },
+    "restoreFolder10000_git": {
+      "ms": 1455.02,
+      "deleteMs": 1563.36,
+      "restoredFileReads": true
+    }
+  }
+}

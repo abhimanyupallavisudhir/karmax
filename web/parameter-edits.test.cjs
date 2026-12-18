@@ -40,7 +40,7 @@ async function main() {
     wireFollowUpTriggers: () => {}, coordinatorSelectable: () => false, conceptText: () => '', loadParamEffective() {},
     S: state, CSS: { escape: (x) => x }, sameJson, Object, structuredClone, AbortController, SAVE_STATE_TEXT, TERMINAL_STAGES: ['done', 'cancelled', 'failed'],
     document: { getElementById: (id) => elements[id] || null },
-    wireAgentFields() {}, taskRecord: () => record,
+    wireAgentFields() {}, taskRecord: () => record, flashAutoTipField() {},
     schemaFor: () => [{ name: 'target', label: 'Target', type: 'string', scopes: ['task'] }],
     api: (_path, options) => { requests.push(JSON.parse(options.body)); return new Promise((resolve) => { complete = resolve; }); },
     toast() {}, setTimeout() {}, refreshTask() {}, refreshTasks() {},

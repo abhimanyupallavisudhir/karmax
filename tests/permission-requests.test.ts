@@ -120,6 +120,22 @@ describe('agent permission approval requests', () => {
     await expect(service.withdraw('preq_missing', 'task-agent:task:do', 'x')).rejects.toThrow(/no permission request/);
   });
 
+  it('revoking one approval keeps what another still grants, held by that one\'s approver (#1215 with revokeGrant)', async () => {
+    const store = (await Store.create(':memory:'));
+    const requests = new PermissionRequests(store, 'org_personal');
+    const ask = (reason: string, capabilities: string[]) => requests.request({ taskId: 'task_1', projectId: 'project_1', role: 'do', capabilities,
+      audience: ['@creator'], recipients: ['alice', 'bob'], reason, requestedBy: 'task-agent:task_1:do' });
+    const first = await ask('Read the settings.', ['settings:read']);
+    await requests.resolve(first.id, { action: 'approve', by: 'user:alice' });
+    const second = await ask('Read and write the settings.', ['settings:read', 'settings:write']);
+    await requests.resolve(second.id, { action: 'approve', by: 'user:bob' });
+    expect(await requests.approvals('task_1', 'do')).toEqual([
+      { capability: 'settings:read', kind: 'permission', by: 'user:bob' }, { capability: 'settings:write', kind: 'permission', by: 'user:bob' }]);
+    // Bob's approval is taken back: settings:write goes; settings:read stays, now Alice's to hold.
+    await requests.revokeGrant(second.id, 'user:carol');
+    expect(await requests.approvals('task_1', 'do')).toEqual([{ capability: 'settings:read', kind: 'permission', by: 'user:alice' }]);
+  });
+
   it('rejects wildcard and unknown capability requests', async () => {
     const requests = new PermissionRequests((await Store.create(':memory:')), 'org_personal');
     const base = {

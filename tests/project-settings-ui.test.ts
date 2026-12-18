@@ -42,10 +42,10 @@ describe('Project settings', () => {
       /\/wiki(\/refs)?(\?|$)/.test(call.path) ? { toc: { children: [] }, unconditional: [], defaultBranch: 'main', branches: ['main'], tasks: [] }
         : emptySettings(call)) }).then(async (ui) => { await ui.run('boot()'); return ui; });
     const projectWiki = await wiki('/org/workspace/wiki');
-    expect(await heading(projectWiki)).toEqual(['Project wiki: Workspace', 'Workspace', mono]);
+    expect(await heading(projectWiki)).toEqual(['Project Memory: Workspace', 'Workspace', mono]);
     await projectWiki.close();
     const organizationWiki = await wiki('/org/wiki');
-    expect(await heading(organizationWiki)).toEqual(['Organization wiki: Organization', 'Organization', mono]);
+    expect(await heading(organizationWiki)).toEqual(['Organization Memory: Organization', 'Organization', mono]);
     await organizationWiki.close();
   });
 
@@ -212,7 +212,7 @@ describe('Project settings', () => {
     const ui = await settings({ path: '/org/settings' });
     const links = await ui.page.locator('.settings-layout a[href^="#settings-"]').evaluateAll((anchors) =>
       anchors.map((anchor) => [anchor.getAttribute('href'), anchor.textContent?.trim()]));
-    expect(links).toContainEqual(['#settings-code', 'Resources']);
+    expect(links).toContainEqual(['#settings-code', 'Infrastructure']);
     expect(links.map(([, label]) => label)).not.toContain('Data storage');
     const projects = ui.page.locator('section.settings-pane', { has: ui.page.locator('#settings-code') });
     expect(await projects.locator('.section-h', { hasText: 'Git & GitHub' }).count()).toBe(1);

@@ -61,6 +61,11 @@ export class FakeAws {
   private ids = 100;
   readonly root = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-aws-'));
   readonly home = path.join(this.root, 'home');
+  /** Where the boot script records the boot it finished (VmWorldProvider's `bootMarker`). */
+  readonly bootMarker = path.join(this.root, 'booted');
+  /** How long the boot script runs after sshd already answers, as on a restart:
+   * the machine's own sshd starts with the last boot's configuration, early. */
+  bootScriptMs = 0;
 
   constructor(readonly accessKeyId = 'AKIAFAKEFAKEFAKE1234', readonly secret = 'fake/secret+key') {}
 
@@ -313,10 +318,14 @@ export class FakeAws {
     const parsed = utils.parseKey(hostPrivate) as any;
     instance.launchTime = new Date().toISOString();
     instance.launches++;
+    // The root disk keeps the marker of the boot before (or none, if new).
+    if (fs.existsSync(this.bootMarker)) fs.writeFileSync(this.bootMarker, 'the-boot-before\n');
     instance.sshd = await startLocalSshd({ hostKey: { privateKey: hostPrivate, publicKey: `${parsed.type} ${parsed.getPublicSSH().toString('base64')}` },
       clientKey: { privateKey: '', publicKey: files.get('/etc/karmax/authorized_keys')!.trim() } });
     instance.state = 'running';
     this.linkHome(instance);
+    const finish = () => { if (instance.state === 'running') fs.writeFileSync(this.bootMarker, fs.readFileSync('/proc/sys/kernel/random/boot_id')); };
+    if (this.bootScriptMs) setTimeout(finish, this.bootScriptMs); else finish();
   }
 
   private async halt(instance: FakeInstance): Promise<void> {

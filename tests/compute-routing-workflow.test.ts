@@ -113,7 +113,9 @@ describe('a max price below every computer that fits (real Temporal, mock agent;
   it('stops for a person at once instead of waiting a day for a machine, and starts once the price is raised', async () => {
     const project = await h.store.createProject('Too cheap', { worldProvider: 'any' }, 'org_personal');
     const task = await h.store.createTask({ projectId: project.id, title: 'Too cheap', workflow: 'software-dev', workflowVersion: '1.30.0',
-      params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 1000 } } as any });
+      params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 1000 },
+        // Typed by a person: only a price someone set limits a task (pramana#231).
+        _maxPriceBy: { by: 'user:u1', label: 'Ann', at: 1 } } as any });
     const handle = await h.client.workflow.start('softwareDev', { taskQueue: TASK_QUEUE, workflowId: task.id,
       args: [{ taskId: task.id, projectId: project.id, title: 'Too cheap', prompt: '@review routed', base: 'main', target: 'main',
         project: { worldProvider: 'any', repos: [], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false } }] });

@@ -43,6 +43,7 @@ import { withTimeout } from '../util/timeout.js';
 import { briefed, messagesToDeliver } from './history.js';
 import { acpPromptBlocks } from './images.js';
 import { activityDetail, toolActivityDetail } from './activity.js';
+import { sessionSaveNotice } from './session-notice.js';
 import { createCustodyEnv, registerAgent, unregisterAgent, killAgent } from './custody.js';
 import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_NAMES, platformToolHandlers } from './tools.js';
 import { CONTROL_SERVER_NAME, CONTROL_SOCKET_ENV, CONTROL_TOKEN_ENV, CONTROL_TOOLS_ENV, controlMcpServerSpec, remoteControlBridge,
@@ -56,8 +57,10 @@ import type { World } from '../world/types.js';
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
+import { handsOverMidTurn } from '../domain/participants.js';
 import { KIMI_CODE_EFFORT, OPENCODE_REFUSED_EFFORT } from './effort.js';
 import { ModelRequestStalled, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
+import { AgentMadeNoProgress, lostResponsesMessage, ProviderKeepsFailing, withProviderTrace, type ProviderTrace } from './no-progress.js';
 import { ensureOpenCodeLoginFresh, OPENCODE_SANDBOX_REFRESH_MARGIN_MS, openCodeRefresher, staleOpenCodeEntries } from './opencode-logins.js';
 
 interface HarnessSpec {
@@ -220,6 +223,13 @@ function openCodeConfig(profile: AgentProfile, hasApiKey: boolean, systemPrompt:
     // an unattended Temporal activity with no user present to answer.
     permission: { '*': 'allow' },
     autoupdate: false,
+    // No filesystem snapshots (pramana#231): they feed only OpenCode's own
+    // undo and its per-message `summary.diffs`, which tavya never uses, and
+    // they are most of what a long session weighs (150 of its 274 MB were
+    // patches of generated files), besides a `git add` of the whole worktree
+    // at every step. Tool diffs, ACP diff content, tokens and costs do not
+    // depend on them. Wiki features/remote-acp-agents § Sessions.
+    snapshot: false,
     // OpenCode's documented agent configuration gives Karmax's role prompt real
     // system-prompt semantics and enforces the same iteration budget exposed by
     // AgentProfile.maxTurns. Both stay process-local in CONFIG_CONTENT.
@@ -704,6 +714,8 @@ export class AcpAdapter implements AgentAdapter {
           fs.chmodSync(stallDirectory, 0o700);
         }
         spec.env.KARMAX_OPENCODE_STALL_FILE = remoteTurn ? remoteTurn.stallFile : path.join(stallDirectory!, 'model-stall.json');
+        spec.env.KARMAX_OPENCODE_PROVIDER_FILE = remoteTurn ? remoteTurn.providerFile : path.join(stallDirectory!, 'model-provider.json');
+        if (input.stuckContext && input.stuckContext > 0) spec.env.KARMAX_OPENCODE_STUCK_CONTEXT = String(Math.round(input.stuckContext));
       }
       // Turn-local controls for a local harness (a sandbox's are made above).
       if (!remote) control = await startControlBridge(handlers);
@@ -724,7 +736,7 @@ export class AcpAdapter implements AgentAdapter {
       remoteEnv.PATH = `${remoteTurn!.home.runtimeBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
       remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: this.provider, agent: turnAgent(input, ctx), command: this.provider,
         args: spec.args, cwd, env: remoteEnv, home: remoteTurn!.home.absolute, relay: remoteTurn!.relay,
-        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), signal: ctx.signal });
+        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}), signal: ctx.signal });
       remoteProcess.on('error', () => {});
       const channel = multiplexAcpChannel(remoteProcess, (frame) => remoteBridge?.serve(frame, (reply) => channel.sendControl(reply)));
       child = remoteProcess;
@@ -781,18 +793,62 @@ export class AcpAdapter implements AgentAdapter {
       if (thought?.text) ctx.emitActivity({ id: thought.id, kind: 'reasoning', phase: 'completed', title: 'Reasoning', detail: thought.text });
       thought = undefined;
     };
+    /** The OpenCode guard's count of the requests its provider failed in this
+     * turn (opencode-stall-guard.mjs providerTrace), else undefined. */
+    const providerTrace = async (): Promise<ProviderTrace | undefined> => {
+      const file = this.provider === 'opencode' ? spec.env.KARMAX_OPENCODE_PROVIDER_FILE : undefined;
+      if (!file || !sessionId) return undefined;
+      try {
+        const text = remote ? (await runtimeWorld.exec('cat', ['--', file], { timeoutMs: 30_000 })).stdout : fs.readFileSync(file, 'utf8');
+        const record = JSON.parse(text) as Partial<ProviderTrace> & { sessionID?: string };
+        if (record.sessionID !== sessionId) return undefined;
+        return { drops: Number(record.drops) || 0, dropsSinceStep: Number(record.dropsSinceStep) || 0,
+          finished: Number(record.finished) || 0, context: Number(record.context) || 0,
+          ...(typeof record.error === 'string' && record.error ? { error: record.error } : {}) };
+      } catch { return undefined; }
+    };
+    // A thought followed by another thought, with no tool call or words
+    // between, is how a request the provider failed looks over ACP: OpenCode
+    // retries it and the model thinks again (so-arena#6). Such a thought is
+    // shown as dropped, which the no-progress guard does not count as an empty
+    // response; a response that ended with nothing is still counted.
+    let dropsSeen = 0;
+    const endThoughtBeforeThought = () => {
+      const ended = thought;
+      thought = undefined;
+      if (!ended?.text) return;
+      if (this.provider !== 'opencode') {
+        ctx.emitActivity({ id: ended.id, kind: 'reasoning', phase: 'completed', title: 'Reasoning', detail: ended.text });
+        return;
+      }
+      void providerTrace().then((trace) => {
+        const dropped = !!trace && trace.drops > dropsSeen;
+        if (trace) dropsSeen = Math.max(dropsSeen, trace.drops);
+        ctx.emitActivity(dropped
+          ? { id: ended.id, kind: 'reasoning', phase: 'failed', title: 'Dropped by the provider', detail: ended.text }
+          : { id: ended.id, kind: 'reasoning', phase: 'completed', title: 'Reasoning', detail: ended.text });
+      });
+    };
     const finalText = () => { endThought(); endMessage(); return messages.join('\n\n'); };
-    /** The stall guard's record of this session (opencode-stall-guard.mjs), as
-     * the turn's failure; undefined when it left none. */
-    const modelRequestStalled = async (): Promise<ModelRequestStalled | undefined> => {
+    /** The OpenCode guard's record of this session (opencode-stall-guard.mjs), as
+     * the turn's failure: a request left silent, or responses lost before
+     * anything ran (task #1337); undefined when it left none. */
+    const modelRequestStalled = async (): Promise<ModelRequestStalled | AgentMadeNoProgress | ProviderKeepsFailing | undefined> => {
       const file = this.provider === 'opencode' ? spec.env.KARMAX_OPENCODE_STALL_FILE : undefined;
       if (!file || !sessionId) return undefined;
-      let record: { sessionID?: unknown; message?: unknown } | undefined;
+      let record: { sessionID?: unknown; message?: unknown; kind?: unknown; responses?: unknown; finish?: unknown; outputTokens?: unknown; at?: unknown } | undefined;
       try {
         const text = remote ? (await runtimeWorld.exec('cat', ['--', file], { timeoutMs: 30_000 })).stdout : fs.readFileSync(file, 'utf8');
         record = JSON.parse(text);
       } catch { return undefined; }
       if (record?.sessionID !== sessionId) return undefined;
+      if (record.kind === 'stuck') {
+        const stuck = record as { drops?: unknown; context?: unknown; error?: unknown };
+        return new ProviderKeepsFailing(vendorName(credentialProvider(input.profile)), { drops: Number(stuck.drops) || 0, finished: 0,
+          context: Number(stuck.context) || 0, ...(typeof stuck.error === 'string' && stuck.error ? { error: stuck.error } : {}) });
+      }
+      if (record.kind === 'lost')
+        return new AgentMadeNoProgress(Number(record.responses) || 0, 0, lostResponsesMessage(record));
       const message = typeof record.message === 'string' ? record.message : '';
       const waited = Number(/after (\d+)\s*ms/i.exec(message)?.[1]) || openCodeTimeouts(openCodeModel(input.profile)).chunkTimeout;
       return new ModelRequestStalled(vendorName(credentialProvider(input.profile)), waited, message || undefined);
@@ -908,7 +964,7 @@ export class AcpAdapter implements AgentAdapter {
         const update = params.update;
         if (update.sessionUpdate === 'agent_thought_chunk') {
           const id = update.messageId ?? thought?.id ?? `acp-reasoning-${++items}`;
-          if (thought && thought.id !== id) endThought();
+          if (thought && thought.id !== id) endThoughtBeforeThought();
           thought ??= { id, text: '' };
           thought.text += textOf(update.content);
           return;
@@ -1066,12 +1122,15 @@ export class AcpAdapter implements AgentAdapter {
         // while the turn runs we watch for a queued follow-up; on a new one we send
         // session/cancel (the agent then returns stopReason 'cancelled') and return
         // cleanly. `delivered` is left unchanged, so the workflow loops back to Do
-        // and delivers the follow-up on the next turn.
+        // and delivers the follow-up on the next turn. Only a follow-up that calls
+        // this agent ends its turn — the rule by which the workflow starts its next
+        // one (callsAgent): a quiet notice ("Agent 0 stopped working") never does,
+        // or the turn would end with no next turn to carry on (so-arena#6).
         const followPoll = ctx.pullFollowUps
           ? setInterval(() => void (async () => {
               if (steered) return;
               try {
-                if ((await ctx.pullFollowUps!(delivered)).length) {
+                if ((await ctx.pullFollowUps!(delivered)).some((m) => handsOverMidTurn(m, ctx.participant))) {
                   steered = true;
                   if (sessionId) void agent.notify(methods.agent.session.cancel, { sessionId }).catch(() => undefined);
                 }
@@ -1160,9 +1219,12 @@ export class AcpAdapter implements AgentAdapter {
       // it produced; the retry resumes the session (task 348).
       if (remoteProcess?.lost) throw remoteProcess.lost;
       if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
-      if (error instanceof ModelRequestStalled) throw error;
+      // What the provider did to this turn's requests rides on what it throws:
+      // the activity tells a provider that keeps failing at one size apart.
+      const trace = this.provider === 'opencode' && !ctx.signal?.aborted ? await providerTrace() : undefined;
+      if (error instanceof ModelRequestStalled || error instanceof AgentMadeNoProgress) throw withProviderTrace(error, trace);
       const stalled = ctx.signal?.aborted ? undefined : await modelRequestStalled();
-      if (stalled) throw stalled;
+      if (stalled) throw withProviderTrace(stalled, trace);
       const detail = stderr.trim();
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof ProviderStreamError) {
@@ -1171,14 +1233,14 @@ export class AcpAdapter implements AgentAdapter {
         // it on the host and the session continues (opencode-logins.ts).
         const loginHome = remote && !input.resolvedAuth?.apiKey ? input.resolvedAuth?.configHome : undefined;
         if (loginHome && loginLapsing(this.provider, loginHome, OPENCODE_SANDBOX_REFRESH_MARGIN_MS))
-          throw new ProviderOutage(`${this.provider} ACP turn stopped: its subscription sign-in lapsed during the turn (${message}); `
-            + `${BRAND} renews it and continues`, { cause: error });
+          throw withProviderTrace(new ProviderOutage(`${this.provider} ACP turn stopped: its subscription sign-in lapsed during the turn (${message}); `
+            + `${BRAND} renews it and continues`, { cause: error }), trace);
         const failure = new ProviderStreamError(`${this.provider} ACP turn failed: ${message}`);
         // A sandbox controls the bytes of that answer: it may end this turn,
         // but only a host-side check may change a shared credential (AD-7).
-        throw remote ? new SandboxProviderFailure(failure) : failure;
+        throw withProviderTrace(remote ? new SandboxProviderFailure(failure) : failure, trace);
       }
-      throw new Error(`${this.provider} ACP turn failed: ${message}${detail ? `: ${detail.slice(-800)}` : ''}`, { cause: error });
+      throw withProviderTrace(new Error(`${this.provider} ACP turn failed: ${message}${detail ? `: ${detail.slice(-800)}` : ''}`, { cause: error }), trace);
     } finally {
       (await control?.close());
       remoteBridge?.close();
@@ -1193,9 +1255,7 @@ export class AcpAdapter implements AgentAdapter {
       // world can continue it — whatever this turn's outcome (remote-acp.ts).
       if (remoteTurn && sessionId && !remoteProcess?.lost) {
         const failure = await exportRemoteAcpSession(runtimeWorld, this.provider, remoteTurn.home, sessionId, { cwd, env: remoteEnv! });
-        if (failure) ctx.emitActivity({ id: 'acp-session-export', kind: 'status', phase: 'failed',
-          title: 'Could not save the agent session for a later turn',
-          ...(activityDetail(failure.message) ? { detail: activityDetail(failure.message) } : {}) });
+        if (failure) ctx.emitActivity({ id: 'acp-session-export', kind: 'status', ...sessionSaveNotice(failure) });
       }
       await release();
       // Only now: stopping a sandbox agent and exporting its session can take

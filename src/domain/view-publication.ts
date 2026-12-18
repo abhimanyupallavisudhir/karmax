@@ -67,7 +67,7 @@ export function conversationPage(conversation: ViewConversation, offset: number,
 
 export type ConversationPublisher = ((view: TaskView) => Promise<void>) & {
   /** How `messages` extends the last acknowledged snapshot, when it does. */
-  turnBase(messages: Message[], role: string): { base?: TurnConversationBase; messages: Message[] };
+  turnBase(messages: Message[], role: string, holder?: string): { base?: TurnConversationBase; messages: Message[] };
   /** The acknowledged snapshot's reference, if it is exactly this conversation. */
   acknowledges(view: ViewConversation): string | undefined;
   /** Adopt a snapshot acknowledged by an earlier run of the same task. */
@@ -200,11 +200,12 @@ export function conversationPublisher(
     previous = { key, reference, print };
   };
   return Object.assign(publish, {
-    turnBase(messages: Message[], role: string) {
+    turnBase(messages: Message[], role: string, holder: string = role) {
       const count = previous ? printedPrefix(printedTranscript(previous.print, role), messages.map(fingerprint)) : 0;
-      // A role runs one turn at a time: its next turn releases this base.
-      if (count && previous) turnBases.set(role, previous.reference);
-      else turnBases.delete(role);
+      // A holder (a role, or a concurrent agent) runs one turn at a time: its
+      // next turn releases this base.
+      if (count && previous) turnBases.set(holder, previous.reference);
+      else turnBases.delete(holder);
       return count && previous
         ? { base: { reference: previous.reference, role, count }, messages: messages.slice(count) }
         : { messages };
@@ -259,6 +260,7 @@ export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 
     // Only an ask that states its urgency carries one: the inbox keeps the
     // level an ask was raised at when a later tick says nothing.
     ...(view.waitingFor?.urgency ? { urgency: view.waitingFor.urgency } : {}),
+    ...(view.waitingFor?.kind === 'human' && view.waitingFor.headline ? { headline: view.waitingFor.headline } : {}),
     agentTurn: view.agentTurn?.state ?? null,
     agentRole: view.agentTurn?.role ?? null,
   };

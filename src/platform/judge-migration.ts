@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { beforeMemoryWording } from '../domain/memory-tools.js';
 import type { Store } from '../store/db.js';
 import type { TaskRecord } from '../domain/types.js';
 import { COMMON_SETTINGS_WORKFLOW } from '../domain/shared-settings.js';
@@ -8,7 +9,7 @@ import { JUDGE_AVATAR_ROLES, JUDGE_KEY, judgeAvatarPrompt, storedJudge, type Jud
 import { PLAIN_RESPONDER, agentOnlyRoute, judgeScopeOf, type JudgeRecord } from './judge.js';
 
 /**
- * The store authorized agent approves requests only (owner, 2026-12-02; wiki
+ * The store Authorizer approves requests only (owner, 2026-12-02; wiki
  * features/avatars § The judge). Until then its forks could also be a
  * project's Responder and Reviewer (its `answers` and `reviews` duties, and
  * every autonomous project's judge). This moves everything that forked it for
@@ -51,7 +52,8 @@ export interface JudgeMigrationReport {
 function currentPrompt(prompt: string, scope: JudgeScope): string | undefined {
   if (prompt === previousStorePrompt(scope)) return judgeAvatarPrompt(scope);
   const autonomy = autonomyAvatarPrompt(scope);
-  const previousAutonomy = autonomy.replace(AUTONOMY_NOW, AUTONOMY_BEFORE);
+  // As it read before Memory was named (this migration predates the name).
+  const previousAutonomy = beforeMemoryWording(autonomy).replace(AUTONOMY_NOW, AUTONOMY_BEFORE);
   return previousAutonomy !== autonomy && prompt === previousAutonomy ? autonomy : undefined;
 }
 const AUTONOMY_NOW = "you decide its agents' requests — for permissions, authorization, vault credentials, app connections —";
@@ -184,11 +186,11 @@ export async function retireJudgeRoutes(store: Store, log: (line: string) => voi
     await attempt(`record ${projectId}`, () => store.kvSet(JUDGE_KEY(projectId), JSON.stringify(rest)));
   }
 
-  for (const change of report.settings) log(`  • Authorized agent approves only: ${change.scopeKey} ${change.key} → ${change.restored ? 'its route before the authorized agent' : change.key === 'responder' ? 'agent' : 'agent Review'}`);
-  for (const change of report.tasks) log(`  • Authorized agent approves only: task ${change.taskId} ${change.key} → agent`);
-  for (const judge of report.judges.filter((entry) => entry.dormant)) log(`  • Authorized agent approves only: ${judge.taskId} did not approve requests, so it does nothing now`);
+  for (const change of report.settings) log(`  • Authorizer approves only: ${change.scopeKey} ${change.key} → ${change.restored ? 'its route before the Authorizer' : change.key === 'responder' ? 'agent' : 'agent Review'}`);
+  for (const change of report.tasks) log(`  • Authorizer approves only: task ${change.taskId} ${change.key} → agent`);
+  for (const judge of report.judges.filter((entry) => entry.dormant)) log(`  • Authorizer approves only: ${judge.taskId} did not approve requests, so it does nothing now`);
   if (report.failures.length) {
-    for (const failure of report.failures) log(`  • Authorized agent approves only: failed ${failure} (retried at the next boot)`);
+    for (const failure of report.failures) log(`  • Authorizer approves only: failed ${failure} (retried at the next boot)`);
     return report;
   }
   await store.kvSet(JUDGE_MIGRATION_KEY, JSON.stringify(report));

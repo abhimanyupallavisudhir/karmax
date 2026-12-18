@@ -217,7 +217,7 @@ export function elicitationFingerprint(input: { taskId: string; connectionId: st
 
 /**
  * Answering without the person (wiki features/mcp-elicitation § Who answers):
- * an account's answer policy may let the project's authorized agent decide a card, or
+ * an account's answer policy may let the project's Authorizer decide a card, or
  * approve it automatically. Some questions are the person's whatever the
  * policy: a page only they can visit (URL mode: a sign-in, a payment, a
  * consent), a secret (a password, a token, a card number), or personal data
@@ -236,7 +236,7 @@ export function personalProperty(name: string, prop: PropertySchema): boolean {
   return PERSONAL_WORDS.test(words(name, prop));
 }
 
-/** Why only the person may answer this, or undefined when an authorized agent or a policy may. */
+/** Why only the person may answer this, or undefined when an Authorizer or a policy may. */
 export function personOnly(request: Elicitation): { reason: PersonOnlyReason; fields?: string[] } | undefined {
   if (request.mode === 'url') return { reason: 'url' };
   const entries = Object.entries(request.requestedSchema.properties);

@@ -81,7 +81,7 @@ const HARNESS_BOOKKEEPING = new Set(['ToolSearch', 'TodoWrite', 'TaskCreate', 'T
 /** tavya's tools that end, ask from or record a turn rather than do its work. */
 export const HAND_OVER_TOOLS = new Set([
   'open_pr', 'pause', 'signal_completion', 'confirm_decision', 'raise_to_parent', 'wait_for_subtasks',
-  'escalate_to_human', 'escalate', 'update_status', 'update_todo', 'update_notes', 'create_review_info', 'notify',
+  'escalate_to_human', 'escalate', 'update_status', 'update_todo', 'update_working_memory', 'update_notes', 'create_review_info', 'notify',
 ]);
 
 /**

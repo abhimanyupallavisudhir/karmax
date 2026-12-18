@@ -1,5 +1,6 @@
 import type { Store } from '../store/db.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
+import { taskSenderLabel } from '../platform/task-ref.js';
 
 const SETTLED = ['done', 'cancelled', 'failed'];
 
@@ -60,11 +61,34 @@ export function makeChildActivities(store: Store) {
       const blocked = !!handoff && view?.status === 'blocked';
       const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed', ...(blocked ? [] : ['blocked'])].includes(view.status ?? '')
         && !view.state?.lifecycleReplacement;
-      const name = (record: typeof task, id: string) => `Task #${record?.num ?? id}`;
+      // Each named as the other reads it: `Task site#12` across projects (src/platform/task-ref.ts).
+      const name = async (record: typeof task, id: string, reader: typeof task) =>
+        record ? taskSenderLabel(store, record, reader?.projectId) : `Task ${id}`;
       const delivered = !handoff?.askId || !live || blocked || view?.agentTurn ? undefined
         : !!(await store.taskSnapshotAsync(reviewerTaskId))?.messages?.some((message) => message.id === handoff.askId);
-      return { live, reviewer: name(reviewer, reviewerTaskId), task: name(task, taskId),
+      return { live, reviewer: await name(reviewer, reviewerTaskId, task), task: await name(task, taskId, reviewer),
         ...(live && blocked ? { blocked: true } : {}), ...(delivered !== undefined ? { delivered } : {}) };
+    },
+    /** The agent above a top-level task that is not a person: the task whose
+     * agent created it (`createdBy` task-agent), and whether that task still
+     * works, so a message reaches its agent (as `liveReviewer`). Undefined when
+     * a person created it, or its creating task is gone. Its questions go
+     * there before any person (wiki features/collaboration-model § Questions). */
+    async creatorAgent(taskId: string) {
+      const task = await store.getTask(taskId);
+      const creator = task?.createdBy;
+      if (creator?.kind !== 'task-agent' || creator.taskId === taskId) return undefined;
+      const source = await store.getTask(creator.taskId);
+      if (!source) return undefined;
+      const view = source.lastView;
+      // Stopped on a failed turn still counts: it reads the question once retried.
+      const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed'].includes(view.status ?? '')
+        && !view.state?.lifecycleReplacement;
+      // Its main agent is asked: the one that works on and answers for that task
+      // (a token names its agent's role, not which called-in agent it was).
+      return { taskId: source.id, role: 'do', live,
+        creator: await taskSenderLabel(store, source, task?.projectId),
+        task: task ? await taskSenderLabel(store, task, source.projectId) : `Task ${taskId}` };
     },
     /** Which of these children's durable views have settled, and at what stage. */
     async settledChildTasks(parentTaskId: string, childTaskIds: string[]) {

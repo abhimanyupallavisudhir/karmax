@@ -173,11 +173,15 @@ export function writeDurably(file: string, data: string | Buffer, syncDir = true
   if (syncDir) syncDirectory(path.dirname(file));
 }
 export function syncDirectory(dir: string): void {
+  // POSIX makes a rename durable by syncing its folder; Windows refuses fsync on a folder (EPERM) and NTFS journals
+  // the rename itself, so there is nothing to sync there.
+  if (process.platform === 'win32') return;
   const fd = fs.openSync(dir, 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function syncFile(file: string): void {
-  const fd = fs.openSync(file, 'r');
+  // Windows flushes only a handle open for writing (FlushFileBuffers); POSIX syncs any.
+  const fd = fs.openSync(file, process.platform === 'win32' ? 'r+' : 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 const cannotWrite = (error: unknown) => ['EACCES', 'EPERM', 'EROFS'].includes((error as NodeJS.ErrnoException)?.code ?? '');

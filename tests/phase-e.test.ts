@@ -28,7 +28,7 @@ describe('reconcileTasks (settle lost workflows on restart)', () => {
     const p = await store.createProject('P', {});
     const live = await store.createTask({ projectId: p.id, title: 'Live', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'fixture' } });
     const done = await store.createTask({ projectId: p.id, title: 'Done', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'fixture' } });
-    const draft = await store.createTask({ projectId: p.id, title: 'Draft', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'fixture', draft: true } });
+    await store.createTask({ projectId: p.id, title: 'Draft', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'fixture', draft: true } });
     await store.saveView(done.id, { taskId: done.id, title: done.title, workflow: done.workflow,
       stage: 'done', status: 'done', messages: [], actions: [], state: {}, updatedAt: 1 });
     const sql: string[] = [];

@@ -418,7 +418,8 @@ describe('readiness and the default agent', () => {
     await saveModelGateway(f.store, f.broker, undefined, gatewayInput({ enabled: true, priceMultiplier: 0.3 }));
     const [viaGateway] = (await projectReadiness(deps, scope, [{ provider: 'claude', model: 'claude-opus-5-5' }])).agents;
     expect(viaGateway).toMatchObject({ ready: true, gateway: 'Company proxy' });
-    expect(viaGateway!.cost!).toBeCloseTo(opus!.cost! * 0.3, 0);
+    // At cost, a gateway pays no OpenRouter fee (#1484): 0.3 × list, less OpenRouter's 5.5%.
+    expect(viaGateway!.cost!).toBeCloseTo(opus!.cost! * 0.3 / 1.055, 0);
   });
 
   it('keeps the included model as the default of an organization without a login, though Claude could run on its credit', async () => {

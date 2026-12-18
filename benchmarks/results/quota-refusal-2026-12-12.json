@@ -1,0 +1,84 @@
+{
+  "at": "2026-12-12T16:21:52.126Z",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "results": [
+    {
+      "backend": "postgres",
+      "rows": 2000000,
+      "refusedOrganizationRows": 1600000,
+      "seedMs": 25638.22,
+      "fastPath": {
+        "usageReadMs": 1.93,
+        "quotaReadMs": 1.85,
+        "reserveAndReleaseMs": 4.25
+      },
+      "staleTotalsAcceptedMs": {
+        "median": 1104.69,
+        "samples": [
+          1073.58,
+          1115.3,
+          1150.67,
+          1104.69,
+          1082.98
+        ]
+      },
+      "trueRefusalMs": {
+        "median": 570.9,
+        "samples": [
+          552.98,
+          563.35,
+          570.9,
+          591.52,
+          590.2
+        ]
+      },
+      "servedRefusalMs": 10.86,
+      "burst": {
+        "refusals": 20,
+        "ms": 683.72,
+        "recounts": 1
+      },
+      "serverVersion": "16.16 (Debian 16.16-1.pgdg12+1)"
+    },
+    {
+      "backend": "sqlite",
+      "rows": 2000000,
+      "refusedOrganizationRows": 1600000,
+      "seedMs": 10193.57,
+      "fastPath": {
+        "usageReadMs": 0.4,
+        "quotaReadMs": 0.35,
+        "reserveAndReleaseMs": 0.48
+      },
+      "staleTotalsAcceptedMs": {
+        "median": 1335.17,
+        "samples": [
+          1345.55,
+          1335.17,
+          1358.19,
+          1295.03,
+          1298.6
+        ]
+      },
+      "trueRefusalMs": {
+        "median": 1024.58,
+        "samples": [
+          1044.41,
+          1032.93,
+          1009.26,
+          991.82,
+          1024.58
+        ]
+      },
+      "servedRefusalMs": 0.82,
+      "burst": {
+        "refusals": 20,
+        "ms": 1007.75,
+        "recounts": 1
+      }
+    }
+  ]
+}

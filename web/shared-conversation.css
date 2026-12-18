@@ -6,7 +6,7 @@
   background: var(--surface); border-bottom: 1px solid var(--line); }
 .shared-topbar .spacer { flex: 1; }
 .shared-topbar .brand { color: var(--ink); font-size: 14px; gap: 9px; min-width: 0; }
-.shared-topbar .brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-topbar .brand > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shared-topbar nav { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .shared-topbar nav .primary { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shared-home { color: var(--ink-2); font-size: 12px; }
@@ -30,3 +30,24 @@
   .shared-main { padding: 28px 14px 48px; }
   .shared-thread { gap: 22px; }
 }
+/* An upload-only link's drop box (web/shared-files.js dropBox): upload, progress, done; nothing of what is there. */
+.shared-drop { max-width: 560px; margin: 0 auto; padding-top: 32px; }
+.shared-drop-title { margin: 6px 0 18px; font-size: clamp(22px, 3.5vw, 30px); font-weight: 650; letter-spacing: -.03em; overflow-wrap: anywhere; }
+.shared-drop-zone { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 16px; border: 1.5px dashed var(--line-strong, var(--line));
+  border-radius: 14px; text-align: center; cursor: pointer; color: var(--ink-2); }
+.shared-drop-zone:hover, .shared-drop-zone.over, .shared-drop-zone:focus-visible { border-color: var(--accent); color: var(--ink); outline: none; }
+.shared-drop-icon { color: var(--accent); }
+.shared-drop-note { font-size: 12px; color: var(--ink-3); }
+.shared-drop-list { list-style: none; margin: 16px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.shared-drop-file { display: grid; grid-template-columns: 1fr auto auto; gap: 2px 12px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+.shared-drop-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-drop-size { color: var(--ink-3); font-size: 12px; }
+.shared-drop-cancel { border: 0; background: none; color: var(--ink-3); cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; }
+.shared-drop-cancel:hover, .shared-drop-cancel:focus-visible { color: var(--ink); }
+.shared-drop-cancel[hidden] { display: none; }
+.shared-drop-file.waiting .shared-drop-state { color: var(--ink-2, var(--ink-3)); }
+.shared-drop-file progress { grid-column: 1 / -1; width: 100%; height: 4px; accent-color: var(--accent); }
+.shared-drop-state { grid-column: 1 / -1; font-size: 12px; color: var(--ink-3); }
+.shared-drop-file.done .shared-drop-state { color: var(--ok, #2f9e44); }
+.shared-drop-file.done .shared-drop-state::before { content: '✓ '; }
+.shared-drop-file.failed .shared-drop-state { color: var(--warn, #d9480f); }
