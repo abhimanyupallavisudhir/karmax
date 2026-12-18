@@ -1,0 +1,119 @@
+# Files save latency — where the time goes (task #1579, 2026-12-18)
+
+`POST /api/projects/:id/files/changes` of one small text file into a data resource,
+before any change. Release 7c8e9026 (master 0015128aa).
+
+## How it was measured
+- **Every step timed in the code** (`src/util/phases.ts`): the gateway, Files' change
+  planner, the resource service, the restic engine, the native writer and its lock,
+  each repository object, **every S3 request** and **every database query**. A save
+  answers with a `Server-Timing` header and logs its steps when it takes over 1 s.
+- **Locally against an R2-like store**: PostgreSQL 16.16, versitygw (S3) behind
+  `scripts/latency-proxy.mjs`, which adds 50 ± 10 ms of round trip and R2's own
+  per-request service time as measured from tavya.io's app container (below), drawn
+  log-normally per request. 4,088 world checkpoints seeded, as production has.
+  `scripts/bench-files-save.ts --profile r2 --rtt 50 --jitter 10 --runs 60 --sizes 200,1500,8000,65536,1048576`
+  → `files-save-before-r2.json`. 8 vCPU, 8 GB.
+- **On tavya.io, read-only** (task #1580): R2 and PostgreSQL round trips from the app
+  container, the quota check's queries with `EXPLAIN ANALYZE`, sizes from write-time
+  tables. No project was written to on production for this report.
+
+## Production facts
+| | p50 | p95 |
+|---|---|---|
+| R2 PUT, 1 KB | ~750 ms | ~900 ms |
+| R2 DELETE | ~540 ms | ~670 ms |
+| R2 GET (whole object) | ~190 ms | ~280 ms |
+| R2 ranged GET | ~110 ms | ~160 ms |
+| R2 HEAD | ~155 ms | ~217 ms |
+| TCP / TLS to R2 | 10 ms / 50 ms | |
+| PostgreSQL query | 0.3–0.4 ms | |
+| Quota check (`retainedBytesIn`) | ~240 ms a call | 4 calls a save ≈ 1 s |
+
+The quota check is slow on production because two of its queries scan and parse the
+JSON manifest of **every** world checkpoint (4,088 rows, ~2 KB each): ~95 + ~138 ms
+each time, and a save checks the quota once per object it stores (4×).
+
+**Sizes tavya.io sees** (write-time tables, no scan): the activity log only started
+on 18 Dec, so sizes come from the search index's file entries: data files p50 64 KiB,
+p90 1.7 MB, p95 3.6 MB (84 % under 1 MiB); Git files p50 23 KB. A person's save holds
+one file at p90. So "a small edit" = one file of 0.2–64 KB; the benchmark covers
+200 B to 1 MiB.
+
+## Per-step times, an edit of an existing file (n = 40)
+Client: **p50 3.64 s, p95 3.98 s** (tavya.io: 2–5 s). Steps nest; "share" is of the
+whole request at p50.
+
+| Step | p50 ms | p95 ms | share |
+|---|---|---|---|
+| **R2 PUTs (4 objects in 3 sequential stages)** | **2,970** | **3,322** | **82 %** |
+| — packs (data + tree, in parallel) | 1,662 | 1,829 | 45 % |
+| — index file (after the packs) | 792 | 935 | 22 % |
+| — snapshot (after the index) | 822 | 908 | 22 % |
+| R2 GETs (8 a save) | 1,100 | 1,268 | 30 % |
+| — 6 ranged reads of trees this process wrote itself | 714 | 811 | 20 % |
+| — 2 reads of the current snapshot | 388 | 505 | 11 % |
+| Version check of the file (`expect`): reads trees | 550 | 658 | 15 % |
+| Lock (restic's protocol: write, wait 200 ms, re-read) | 336 | 418 | 9 % |
+| Database (160 queries) | 308 | 336 | 8 % |
+| Tree edit along the path | 244 | 300 | 7 % |
+| Revision row + activity log (one transaction) | 6 | 12 | 0.2 % |
+| Request handling (access, body, parse, shares, audit) | ~6 | ~12 | 0.2 % |
+
+(R2 GET time sits inside the version check, the base snapshot and the tree edit, so
+the rows overlap.) A new file (n = 13): p50 3.70 s, p95 4.29 s, the same steps.
+
+**The biggest share: R2 PUTs, ~82 %.** restic's format writes a save as packs → index
+→ snapshot, each stored before the next is written (so a crash never leaves an index
+naming a missing pack or a snapshot naming unindexed blobs, which makes `prune`
+refuse the repository). At R2's ~750 ms a PUT that is ≈ 2.25 s at p50 and ≈ 2.7 s at
+p95 **on its own**. Second: reading back from R2 what the process had just written
+(1.1 s + 0.55 s of the version check), which is pure waste.
+
+On production the database share is larger than here: the quota check alone costs
+~1 s a save (above), against ~0.1 s locally.
+
+## The first write in a new project (n = 5)
+Client: **p50 8.56 s, p95 9.39 s** (tavya.io: 10 s).
+
+| Step | p50 ms | p95 ms |
+|---|---|---|
+| Create the repository (`restic init` + a second, fast key: two restic processes, scrypt, 5 R2 PUTs) | 5,293 | 5,962 |
+| The save itself (as above) | 3,206 | 3,419 |
+
+## Can a small save be under 1 s p95 on tavya.io?
+**Not while the answer waits for R2 to store the save.** Three sequential PUT stages
+cost ≈ 2.7 s at p95; even all four objects in parallel (which gives up restic's crash
+ordering) is one PUT stage whose p95 is the slowest of four, ≈ 1.0–1.1 s, before
+anything else.
+
+What can be cut without touching any guarantee (estimates from the steps above):
+1. **Keep what a save wrote** (its trees and snapshot) in memory, so the next save and
+   the version check stop reading them back from R2: −1.1 to −1.6 s.
+2. **One quota check a save**, and a checkpoint total kept at write time instead of
+   parsing every checkpoint's manifest: −0.7 to −0.9 s on tavya.io.
+3. **The lock without restic's 200 ms wait**: lock records are database rows, so
+   "nothing else holds it, then write mine" can be one serialised database step; the
+   restic binary's own locks go through the same step. −0.2 to −0.3 s.
+4. **Create a new repository natively** (config and key written by tavya, no restic
+   process, no scrypt at restic's slow setting): first write −4 to −5 s.
+
+With 1–3 a small edit is ≈ 2.3 s p50 / ≈ 2.8 s p95: R2's three PUTs and little else.
+
+**To get under 1 s** the save has to become durable somewhere faster than R2 first:
+5. **Stage small objects in PostgreSQL** (option S): a save's pack(s), index and
+   snapshot under ~1 MiB are written as content in their `resource_repository_files`
+   rows (in the same order, each committed before the next), the version is recorded,
+   the answer is sent, and a background step copies them to R2 and clears the content.
+   The repository server and the native reader's whole-file reads already serve a row's
+   content when it has one (its ranged read needs the same check), so worlds, `restic check` and restores read them unchanged. Expected:
+   ≈ 0.15–0.3 s p95.
+   - Same format, a version per write, Trash, the activity log, quotas, Latest links:
+     unchanged.
+   - Trade-off: for the seconds until it is copied, a save lives only in PostgreSQL,
+     beside the revision row that names it (if the database is lost, both are lost
+     today too). If R2 is down, staged rows wait and are retried; past a cap (e.g.
+     256 MB staged) saves go back to waiting for R2.
+   - Limits: only tavya's managed storage (a customer's own S3 bucket keeps today's
+     path), and files over ~1 MiB still upload before the answer.
+</content>
