@@ -191,3 +191,82 @@ of 1.7M blobs; local disk store, as B1 measured it): a 10 KB write three folders
 rewritten, as before: 1.1 s); 300 parallel uploads → 2 versions; 2 GiB at 123 MiB/s;
 `restic check --read-data` ok on all 644 packs. A write's time does not grow with the
 resource: only with the folders on its path.
+
+## On tavya.io, after (release 8a51c667, 2026-12-18 ~21:20 UTC)
+
+#1579 merged in 568488a1 and reached tavya.io with 8a51c667 (`deploy/production` success
+21:16:50 UTC; readiness reports `revision` 8a51c667). Same throwaway project as the before run
+(`proj_mxt27x9jb308c6ae0b`, left for a person to delete), same script, same computer, saves one
+at a time 0.3 s apart, 200 B–64 KiB:
+
+- run 1: `scripts/measure-files-save-live.ts --project proj_mxt27x9jb308c6ae0b --runs 30 --label tavya-after`
+  → `files-save-tavya-after.json` (21:22 UTC, five minutes after the deploy);
+- run 2, the same three minutes later, with each save's steps kept (`samples`, new in the script)
+  → `files-save-tavya-after-2.json` (21:26 UTC).
+
+The first write in a new project was not re-measured on tavya.io (it happens once per project,
+and this task may not make projects): locally 8.56 → 2.20 s p50.
+
+### Before / after (client time from this task's computer)
+
+| Save | Before p50 / p95 | After, run 1 | After, run 2 |
+|---|---|---|---|
+| Edit of one small file (n = 30) | 5.03 / 6.14 s | **1.52 / 2.87 s** | 1.41 / 2.80 s |
+| A new file (n = 10) | 5.65 / 8.02 s | **1.84 / 3.67 s** | 1.30 / 2.10 s |
+| First write in a new project | 11.56 s (n = 1) | not measured here | (local: 8.56 → 2.20 s) |
+| Server time of an edit (`total`) | — | 1.15 / 2.53 s | 1.12 / 2.33 s |
+
+An edit is **3.3× faster at p50 and 2.1× at p95**. The client time is the server's plus
+~0.3–0.4 s of this computer's way to tavya.io (TLS, the upload).
+
+### Where an edit's time goes now (Server-Timing, ms; run 1 · run 2)
+
+| Step | Local before (n = 40) p50 / p95 | tavya.io after, p50 / p95 | share of server p50 |
+|---|---|---|---|
+| Whole request (`total`) | 3,640 / 3,980 (client) | 1,148 / 2,527 · 1,122 / 2,330 | 100 % |
+| **R2 stage: all of a version's files at once (`native.finish`)** | 2,970 / 3,322 (3 sequential stages) | **799 / 1,206 · 771 / 1,223** | **~70 %** |
+| — `repo.put.data` (data + tree packs) | 1,662 / 1,829 | 713 / 1,035 · 727 / 1,155 | in parallel |
+| — `repo.put.index` | 792 / 935 | 694 / 870 · 678 / 817 | in parallel |
+| — `repo.put.snapshots` | 822 / 908 | 714 / 923 · 700 / 1,038 | in parallel |
+| — waiting for index + snapshot after the packs (`flush.staged`) | — | 40 / 216 · 0 / 209 | |
+| — recording index, then snapshot rows (`repo.record.*`) | — | 7+5 / 129+283 · 5+4 / 28+26 | |
+| R2 GETs (reading back) | 1,100 / 1,268 | **0** (none) | 0 % |
+| Version check (`files.check-version`) | 550 / 658 | 6 / 17 · 7 / 47 | 0.5 % |
+| Lock (`native.lock`) | 336 / 418 | 7 / 28 · 7 / 25 | 0.6 % |
+| Revision row + activity log, one transaction (`data.revision`) | 6 / 12 | 28 / 128 · 17 / 144 | 2 % |
+| Usage row (`data.usage`) | — | 5 / 24 · 4 / 60 | 0.4 % |
+| Audit rows (`keep.audit` + `gw.audit`) | — | 4+4 / 22+12 · 2+2 / 19+14 | 0.6 % |
+| Access check (`gw.access`) | ~6 (all request handling) | 59 / 131 · 59 / 309 | 5 % |
+| Reading the request body (`gw.body`) | — | 48 / 137 · 45 / 125 | 4 % |
+| **Database: queries a save** | 160 (138 after) | **518** | |
+| — their summed time (`db`, includes waiting for a pool connection; overlaps the PUTs) | 308 / 336 | **543 / 2,135 · 520 / 1,671** | |
+| — transactions (`db.tx`, 11 a save) | — | 93 / 740 · 56 / 426 | |
+
+A new file has the same steps (run 1: total 1,488 / 3,108, `native.finish` 879 / 1,231,
+`db` 1,004 / 2,393; run 2: 1,012 / 1,801, 740 / 792, 455 / 1,326).
+
+**The biggest share: the one R2 round trip, ~0.78 s of ~1.13 s at p50 (~70 %).** It is one PUT
+stage now, as designed: the 3 objects upload at once (`s3.PUT` sums to ~1.9 s over 3 requests),
+the save waits for the slowest, and nothing is read back. Its p95 (1.2 s) is the slowest of three
+PUTs, as the local model predicted (1.0–1.1 s).
+
+### Is a small edit under 1 s p95 on tavya.io? No: 2.3–2.5 s on the server, 2.8–2.9 s at the client
+
+Even its p50 (1.12–1.15 s) is above 1 s. Two reasons:
+
+1. **The R2 PUT is the floor**: one PUT from the host is ~0.75 s p50 / ~0.9 s p95 and a save
+   waits for the slowest of three (0.77 s p50, 1.2 s p95 measured). Below that needs the save
+   durable before R2 has it — staging small objects in PostgreSQL (**option S**, still the CEO's
+   decision; expected ≈ 0.15–0.3 s p95 locally).
+2. **The tail on production is the database, not R2.** A save makes **518 queries** on tavya.io
+   against 138 locally, and their time includes waiting for a pool connection. In run 2's 30
+   edits (`samples`), every save over 1.5 s on the server had `db` ≥ 0.87 s (up to 2.3 s,
+   transactions up to 0.66 s), while its R2 stage stayed 0.75–0.93 s in four of six. Typical
+   saves: ~0.2–0.4 s outside the R2 stage. So option S alone would bring p50 to ~0.35–0.45 s but
+   leave a p95 of ~1–1.5 s; the query count (what makes 380 more queries a save on production
+   than locally is not yet known: Server-Timing counts queries per request, not per step) and
+   the pool's waits have to come down too.
+
+The quota check is no longer visible (`data.usage` 5 ms; the per-object quota reads are
+inside the R2 stage), and the lock, version check and read-backs are gone (≈ 2 s of the 3.6 s
+locally before).
