@@ -53,6 +53,7 @@ const WAITS = {
   'a request hold': { status: 'waiting', waitingFor: { kind: 'human', reason: 'request' } },
   'a stopped turn': { status: 'blocked', waitingFor: { kind: 'human', reason: 'error' } },
   'its Review': { stage: 'review', status: 'waiting', waitingFor: { kind: 'confirm' } },
+  'a person\'s Review': { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } },
   'a timer (#1566)': { status: 'waiting', waitingFor: { kind: 'timer', until: UNTIL } },
   'a job': { status: 'waiting', waitingFor: { kind: 'job', summary: 'render', until: UNTIL } },
   'its parent': { status: 'waiting', waitingFor: { kind: 'parent' } },
@@ -100,6 +101,10 @@ test('the label comes from open request records, never from an event count or an
   assert.equal(urgency(ctx.stageIndicator(asking, 't1')), 'critical');
   // A plain hold on a person that is really the request reads as it, once.
   assert.deepEqual(labels(ctx.viewStatusHtml({ ...asking, waitingFor: { kind: 'human' } })), ['Needs you: approval']);
+  // A person's Review says so (its gate's wait has no reason of its own), in the list and on the page.
+  const review = { taskId: 't1', stage: 'review', state: {}, status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+  assert.deepEqual(labels(ctx.viewStatusHtml(review)), ['Needs you: review']);
+  assert.deepEqual(labels(ctx.viewStatusHtml({ ...review, waitingFor: { ...review.waitingFor, summary: 'Pick a plan' } })), ['Needs you: Pick a plan']);
   // One source in the code too: rows and the header draw it through viewStatusHtml.
   assert.match(fn('taskRow'), /viewStatusHtml\(v, needs\)/);
   assert.match(fn('stageIndicator'), /taskLabel\(v\)/);

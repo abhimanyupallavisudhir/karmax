@@ -70,10 +70,13 @@ describe('gateway request scope for bare-id routes', () => {
         start: async () => ({}),
       },
     } as any;
-    const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, contentDir: home, worlds: new WorldRegistry() });
+    // One bus for both, fed every recorded event, as main.ts wires them: the API's task needs watch hears each request.
+    const bus = new KarmaxBus();
+    store.onEventRecorded((event) => bus.emit(event));
+    const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, contentDir: home, worlds: new WorldRegistry(), bus });
     gateway = (await Gateway.create({
       api, store, tokens,
-      bus: new KarmaxBus(),
+      bus,
       contributions: new ContributionRegistry(),
       overlays: new Overlays(),
       authorization: (await AuthorizationService.create(store)),
@@ -340,10 +343,10 @@ describe('gateway request scope for bare-id routes', () => {
     );
     expect(dismissed.status).toBe(200);
     expect(await dismissed.json()).toMatchObject({ status: 'pending', dismissed: { by: 'user:a' } });
-    // Dismissal silences the notification; the agent still waits on the decision.
+    // Dismissal ("Not now") takes it off the task's count and label (#1592); the agent still waits on its record.
     const afterDismissal = await (await fetch(viewUrl, { headers })).json();
     expect(afterDismissal).not.toHaveProperty('approvalRequests');
-    expect(afterDismissal).toMatchObject({ pendingDecisions: 1 });
+    expect(afterDismissal).not.toHaveProperty('pendingDecisions');
     expect((await new PermissionRequests(store, (await store.getProject(mine))!.organizationId!).requests({ taskId: task.id })))
       .toEqual([expect.objectContaining({ status: 'pending', dismissed: expect.any(Object) })]);
 
@@ -416,7 +419,7 @@ describe('gateway request scope for bare-id routes', () => {
     expect(await dismissed.json()).toMatchObject({ status: 'pending', dismissed: { by: 'user:a' } });
     const after = await (await fetch(viewUrl, { headers })).json();
     expect(after).not.toHaveProperty('approvalRequests');
-    expect(after).toMatchObject({ pendingDecisions: 1 });
+    expect(after).not.toHaveProperty('pendingDecisions');
     expect((await store.eventsOfType(task.id, 'credential.approval-dismissed'))).toHaveLength(1);
 
     // Done, it waits on nobody: nothing about it asks for approval any more.

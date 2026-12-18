@@ -47,25 +47,33 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     expect(events.some((e: any) => e.type === 'spend.requested' && e.payload.status === 'granted')).toBe(true);
   });
 
+  // A spend's one place to decide it is its Needs-you item (#1592): nothing is written into the review info.
+  const spendItem = async (taskId: string) => ((await get(`/api/tasks/${taskId}/status`)).items ?? [])
+    .find((item: any) => item.kind === 'spend');
+  const act = (item: any, label: string) => {
+    const action = item.actions.find((a: any) => a.label === label);
+    return fetch(`${base}${action.route.path}`, { method: action.route.method, headers: auth(), body: JSON.stringify(action.route.body ?? {}) }).then(J);
+  };
+
   it('surfaces needs_funding when the card is short', async () => {
     const t = await post(`/api/projects/${projectId}/tasks`, { workflow: 'just-do', params: { prompt: '@spend 600000 :: buy something expensive' } });
     const v = await poll(t.id, 'review');
-    expect(v.reviewInfo.summary).toMatch(/Funding needed/i);
-    const paymentAction = v.reviewInfo.actions.findIndex((action: any) =>
-      action.kind === 'payment' && action.operation === 'approve');
-    expect(paymentAction).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(v.reviewInfo ?? {})).not.toMatch(/Funding needed|"kind":"payment"/);
+    const item = await spendItem(t.id);
+    expect(item).toMatchObject({ section: 'you', done: false, mayDecide: true });
+    expect(item.title).toBe('Fund the card for $6,000.00');
+    expect(item.actions.map((a: any) => a.label)).toEqual(expect.arrayContaining(['Retry', 'Deny']));
     const events = await get(`/api/tasks/${t.id}/events?since=0`);
     expect(events.some((e: any) => e.type === 'spend.requested' && e.payload.status === 'needs_funding')).toBe(true);
     // funds unchanged (no charge on a non-granted spend)
     const cards = await get(`/api/cards?projectId=${projectId}`);
     expect(cards.find((c: any) => c.id === cardId).available).toBe(498000);
 
-    // The review action resolves the durable request, settles once, and retries
-    // the task. The retried request_spend observes that settlement instead of
-    // charging a second time.
+    // Its Retry resolves the durable request, settles once, and retries the task.
+    // The retried request_spend observes that settlement instead of charging a second time.
     await post(`/api/cards/${cardId}/fund`, { amount: 102000 });
-    const resolved = await post(`/api/tasks/${t.id}/review-action`, { index: paymentAction });
-    expect(resolved.result.status).toBe('granted');
+    const resolved = await act(item, 'Retry');
+    expect(resolved.status).toBe('granted');
     const after = await get(`/api/cards?projectId=${projectId}`);
     expect(after.find((c: any) => c.id === cardId).available).toBe(0);
   });
@@ -73,32 +81,35 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     await post(`/api/cards/${cardId}/fund`, { amount: 10000 });
     const t = await post(`/api/projects/${projectId}/tasks`, { workflow: 'just-do', params: {
       prompt: '@spend 1200 :: a domain\n@sleep 6000', paymentPolicy: { cardIds: [cardId], budget: 0 } } });
-    // The ask reaches the page as it is made: the open page re-reads on `review.updated`,
-    // and what it reads already carries the buttons (#960: they needed a reload).
+    // The ask reaches the page as it is made: its Needs-you item, with its buttons,
+    // and the task's label says so (#960: they needed a reload).
     let during: any;
     for (let i = 0; i < 80 && !during; i++) {
-      const v = await get(`/api/tasks/${t.id}`);
-      if (v.reviewInfo?.actions?.some((a: any) => a.kind === 'payment')) during = v;
+      const item = await spendItem(t.id);
+      if (item?.actions?.length) during = item;
       else await new Promise((r) => setTimeout(r, 100));
     }
     expect(during, 'the spend never showed while the turn ran').toBeTruthy();
-    expect(during.stage).toBe('do');
+    expect((await get(`/api/tasks/${t.id}`)).stage).toBe('do');
+    const needs = async () => (await get(`/api/tasks/${t.id}`)).needs?.kinds ?? [];
+    for (let i = 0; i < 50 && !(await needs()).includes('spend'); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(await needs()).toContain('spend');
     const asked = await get(`/api/tasks/${t.id}/events?since=0`);
-    const spendAt = asked.findIndex((e: any) => e.type === 'spend.requested');
-    expect(asked.slice(spendAt).some((e: any) => e.type === 'review.updated')).toBe(true);
-    const approve = during.reviewInfo.actions.findIndex((a: any) => a.kind === 'payment' && a.operation === 'approve');
     const seen = asked.at(-1).seq;
 
-    const first = await post(`/api/tasks/${t.id}/review-action`, { index: approve });
-    expect(first.result.status).toBe('granted');
+    const first = await act(during, 'Approve');
+    expect(first.status).toBe('granted');
     expect(first.resumed).toBe(true);
     // Every tab hears it, and what they read no longer asks (#960: approved twice).
     const after = await get(`/api/tasks/${t.id}/events?since=${seen}`);
-    expect(after.some((e: any) => e.type === 'review.updated')).toBe(true);
-    const settled = (await get(`/api/tasks/${t.id}`)).reviewInfo.actions.filter((a: any) => a.kind === 'payment');
-    expect(settled.map((a: any) => a.resolved)).toEqual(['approved', 'approved']);
+    expect(after.some((e: any) => e.type === 'spend.approval-resolved')).toBe(true);
+    const settled = await spendItem(t.id);
+    expect(settled).toMatchObject({ done: true });
+    expect(settled.actions ?? []).toEqual([]);
+    for (let i = 0; i < 50 && (await needs()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(await needs()).toEqual([]);
     // A second click (a stale page) changes nothing and tells the agent nothing.
-    const second = await post(`/api/tasks/${t.id}/review-action`, { index: approve });
+    const second = await act(during, 'Approve');
     expect(second).toMatchObject({ resumed: false, alreadyResolved: true });
     const told = async () => (JSON.stringify(await get(`/api/tasks/${t.id}/conversation`)).match(/is approved and ready/g) ?? []).length;
     // The agent hears it once its 6 s sleep ends, which a slow runner takes longer

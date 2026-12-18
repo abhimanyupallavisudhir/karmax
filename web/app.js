@@ -11027,7 +11027,9 @@ function taskLabel(view, needs = view?.needs) {
     authorization: ['Needs you: access', 'Needs an authorization you can grant'],
     merge: ['Needs you: merging', 'Waiting for you to merge'],
     ci: ['CI failed', 'CI failed and needs you'],
-  }[w.reason];
+    // A person's Review (software-dev's confirmation gate): no reason of its own.
+    review: ['Needs you: review', 'Waiting for your review'],
+  }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
   if (hold) [first.label, first.title] = hold;
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';

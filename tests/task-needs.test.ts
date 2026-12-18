@@ -34,7 +34,7 @@ async function fixture(open: StoreBackend['open']) {
     .filter((item) => item.taskId === taskId && item.kind === 'approval-requested');
   const needs = async (taskId = task.id) => (await store.taskNeedsFor([taskId])).get(taskId);
   const event = (taskId: string, type: string, payload: Record<string, unknown>) =>
-    store.appendEvent({ taskId, projectId: project.id, type, ts: Date.now(), payload });
+    store.appendEvent({ taskId, type, ts: Date.now(), payload });
   const deliveries = async (inboxId: string) => Number(((await (store as any).db.prepare('SELECT COUNT(*) AS n FROM delivery_outbox WHERE inboxId=?')
     .get(inboxId)) as { n: number | string }).n);
   return { store, organization, project, task, make, watch, changed, rows, needs, event, deliveries };
@@ -96,6 +96,23 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     expect(await f.deliveries(row!.id)).toBe(0);
     // The organization's lists read the same table.
     expect((await f.store.taskNeedsIn({ organizationId: f.organization.id })).has(f.task.id)).toBe(false);
+  });
+
+  it('a read waits for the needs being written for its tasks (read-your-writes)', async () => {
+    const f = await fixture(open);
+    const requests = new PermissionRequests(f.store, f.organization.id);
+    const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
+      audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To read it', requestedBy: 'user:owner' });
+    const event = { taskId: f.task.id, type: 'permission.approval-requested', payload: { requestId: request.id, recipients: ['reviewer'] } };
+    await f.event(f.task.id, event.type, event.payload);
+    f.watch.note(event);
+    await f.watch.settled([f.task.id]);
+    expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
+    await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    f.watch.note({ ...event, type: 'permission.approval-resolved' });
+    await f.watch.settled();
+    expect(await f.needs()).toBeUndefined();
+    await f.watch.settled(['task_nothing_running']);
   });
 
   it('a spend event of any kind makes the watch read the task again', () => {

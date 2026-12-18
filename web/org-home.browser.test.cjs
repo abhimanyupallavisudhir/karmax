@@ -78,7 +78,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.equal(await page.locator('#expand-task').innerText(), 'New task…', 'one New task field, which opens the form');
     assert.equal(await page.locator('#new-task-project').count(), 0, 'the form, not the field, picks the project');
     // #1592: a row says what its task waits for as its page's header does (taskLabel), never a second word for it.
-    assert.equal(await page.locator('[data-id="t1"] .task-state .status-label').first().innerText(), 'Needs you: an answer');
+    assert.equal(await page.locator('[data-id="t1"] .task-state .status-label').first().innerText(), 'Needs you: review', "a person's Review says so, as its header does");
     assert.equal(await page.locator('[data-id="t1"] .status.attention').count(), 0, 'its own ask is its status, not a reason chip');
     assert.equal(await page.locator('[data-id="t6"] .task-state .status-label').first().innerText(), 'Needs you: approval', 'an ask outranks a mention');
     assert.match(await page.locator('[data-id="t6"] .task-state').innerText(), /high/, 'its urgency, from its requests');

@@ -468,6 +468,12 @@ function fixture() {
       });
       await boot(phone);
       await phone.waitForFunction(() => window.todoTest.S.view?.todos);
+      // The wait's question is said by no agent message (question:wait), and the rail is
+      // folded away: the task opens on the Status tab at that item (revealSilentAsk).
+      await phone.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'status');
+      await phone.locator('#status-tab .todo-ov-item[data-todo-id="question:wait"]').waitFor();
+      await phone.locator('.tp-views [data-tasktab="checkin"]').click();
+      await phone.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'checkin');
       const peek = phone.locator('#status-peek');
       await peek.waitFor();
       assert.match(await peek.innerText(), /3 need you/);

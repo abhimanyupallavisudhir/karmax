@@ -308,7 +308,7 @@ ok(ordered.join(',') === 'm0,a1,u1,a2', 'sequence-numbered replies sort after th
 // and sessions without a native CLI/config home.
 eval(extractFn('avatarDecisionHtml'));
 global.approvalPillSlot = () => '';
-for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile', 'reviewInfoActionsHtml', 'reviewInfoFrameHtml']) eval(extractFn(fn));
+for (const fn of ['reviewActionBtn', 'isReviewTile', 'reviewTileKind', 'reviewTile', 'reviewInfoCaption', 'reviewInfoActionsHtml', 'reviewInfoFrameHtml']) eval(extractFn(fn));
 eval(extractFn('conversationReviewInfo'));
 eval(extractFn('conversationError'));
 globalThis.autoTipSlotHtml = () => ''; // automation-tips.browser.test.ts covers the tip itself

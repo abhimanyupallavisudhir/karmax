@@ -1896,12 +1896,9 @@ export class Gateway {
       .finally(() => { this.connectionSweep = undefined; });
   }
 
-  /** Read each organization request ledger once per response, not once per row.
-   * Task list projections must never hydrate every task's transcript again.
-   * `notify` leaves out decisions dismissed from the inbox; `pending` keeps them,
-   * because a dismissed decision still blocks its agent. */
-  /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records. */
+  /** What each task of an organization waits on from people: its task_needs rows (src/platform/task-needs.ts), read from the requests' records, once per response. */
   private async approvalCounts(organizationId: string): Promise<ApprovalCounts> {
+    await this.deps.api?.taskNeeds?.settled();
     return this.deps.store.taskNeedsIn({ organizationId });
   }
 
@@ -1914,8 +1911,12 @@ export class Gateway {
     counts?: ApprovalCounts): Promise<TaskView | undefined> {
     if (!view) return view;
     // One task's page: its own needs and its sub-tasks' and forks', by id.
-    counts ??= await this.deps.store.taskNeedsFor([taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
-      ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)]);
+    if (!counts) {
+      const ids = [taskId, ...[...(view.subTaskSummaries ?? []), ...(view.forkSummaries ?? []),
+        ...(view.forkSourceSummaries ?? [])].map((summary) => summary.id)];
+      await this.deps.api?.taskNeeds?.settled(ids);
+      counts = await this.deps.store.taskNeedsFor(ids);
+    }
     // A task that is done or cancelled waits on nobody (settleTaskRequests):
     // whatever it asked for is no longer an approval anyone owes it.
     const asking = (status?: string) => !SETTLES_REQUESTS.has(status ?? '');

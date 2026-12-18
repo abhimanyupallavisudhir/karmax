@@ -107,6 +107,16 @@ export class TaskNeedsWatch {
     return run;
   }
 
+  /**
+   * Resolves once the reads under way for `taskIds` (all of them when none are
+   * given) are written, so a page read right after a request is made or decided
+   * shows it: read-your-writes without making every event wait for its write.
+   */
+  async settled(taskIds?: Iterable<string>): Promise<void> {
+    const runs = taskIds ? [...taskIds].map((id) => this.running.get(id)).filter((run): run is Promise<void> => !!run) : [...this.running.values()];
+    if (runs.length) await Promise.allSettled(runs);
+  }
+
   /** Write one task's needs; returns how many approval rows it dropped. */
   async apply(taskId: string): Promise<{ changed: boolean; dropped: number; organizationId?: string }> {
     const { needs, scope } = await computeTaskNeeds(this.store, taskId);
