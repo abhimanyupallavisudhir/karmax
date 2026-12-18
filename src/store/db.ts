@@ -398,6 +398,8 @@ type EventRow = { seq: number; type: string; taskId: string; ts: number; payload
 const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
   ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
 
+/** A checkpoint's stored bytes: its write-time column, else (a row saved without it) its manifest's. */
+const CHECKPOINT_DELTA_BYTES = `COALESCE(deltaBytes, CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER), 0)`;
 /** How long a recount of an organization's repository totals serves later
  * refusals (Store.recountRepositoryUsage): a burst of refused uploads (restic
  * sends several at once and retries) costs one scan, not one each. */
@@ -1945,6 +1947,8 @@ export class Store {
     const sendCols = await this.db.prepare('PRAGMA table_info(push_sends)').all() as { name: string }[];
     for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER']] as const)
       if (!sendCols.some(column => column.name === name)) await this.db.exec(`ALTER TABLE push_sends ADD COLUMN ${name} ${type}`);
+    // What a checkpoint stores, kept at write time for the quota check (task #1579; down: revertCheckpointDelta).
+    await this.migrateCheckpointDelta();
     // The person's time zone, as their browser says (#1546: quiet hours are theirs).
     if (!preferenceCols.some(column => column.name === 'timeZone')) await this.db.exec('ALTER TABLE user_preferences ADD COLUMN timeZone TEXT');
     // To-do items got a title and a markdown body (wiki features/task-status):
@@ -10350,18 +10354,20 @@ export class Store {
         .get(organizationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
       // A checkpoint queued for deletion no longer counts: its object goes with
       // the next lifecycle sweep.
-      retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
+      // (deltaBytes and deltaLocation: the manifest's filesystemDelta, kept at write time: migrateCheckpointDelta.
+      // A row written without them — by a release before them, until the next boot fills them — is read from its manifest.)
+      retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(${CHECKPOINT_DELTA_BYTES}), 0) bytes
         FROM world_checkpoints WHERE projectId IN (SELECT id FROM projects WHERE organizationId=?)
-        AND json_extract(manifest, '$.filesystemDelta.storageLocationId') IS NULL
-        AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
+        AND deltaLocation IS NULL AND (deltaBytes IS NOT NULL OR json_extract(manifest, '$.filesystemDelta.storageLocationId') IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)`)
         .get(organizationId)) as any)?.bytes ?? 0);
     }
     // A chunked checkpoint's chunks are counted above; its manifest is counted
     // here, unless it is queued for deletion.
-    if (locationId != null) retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
-      FROM world_checkpoints WHERE json_extract(manifest, '$.filesystemDelta.storageLocationId')=?
-      AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
-      .get(locationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
+    if (locationId != null) retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(${CHECKPOINT_DELTA_BYTES}), 0) bytes
+      FROM world_checkpoints WHERE (deltaLocation=? OR (deltaBytes IS NULL AND json_extract(manifest, '$.filesystemDelta.storageLocationId')=?))
+      AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'checkpoint-gc:' || world_checkpoints.id)`)
+      .get(locationId, locationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
     return retainedBytes;
   }
 
@@ -10476,12 +10482,66 @@ export class Store {
   async recordRepositoryFile(file: { repository: string; attachmentId: string; organizationId: string; storageLocationId?: string;
     kind: string; name: string; bytes: number; content?: string }): Promise<void> {
     await this.db.transaction(async () => {
+      // Lock files of one repository are added one at a time (addRepositoryLockIf).
+      if (file.kind === 'locks') await this.db.lock(`repository-locks:${file.repository}`);
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
         (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.kind, file.name, file.bytes,
           file.content ?? null, Date.now())) as { changes?: number };
       if (Number(inserted?.changes ?? 0) > 0) await countRepositoryFile(this.db, file, 1);
     });
+  }
+
+  /**
+   * Add a lock file to a repository unless `conflicts`, shown every lock file
+   * it holds (its content, when kept, and when it was added), says one stops
+   * it: the check and the insert in one transaction, under the same lock as
+   * every other lock file's insert (recordRepositoryFile, which the
+   * repository server's uploads of restic's own locks go through). So no lock
+   * can be added between the check and this one (task #1579: the native
+   * writer's lock without restic's 200 ms wait, restic-native/lock.ts).
+   */
+  async addRepositoryLockIf(file: { repository: string; attachmentId: string; organizationId: string; storageLocationId?: string;
+    name: string; bytes: number; content: string },
+  conflicts: (locks: Array<{ name: string; content?: string; createdAt: number }>) => boolean): Promise<boolean> {
+    return this.db.transaction(async () => {
+      await this.db.lock(`repository-locks:${file.repository}`);
+      const held = (await this.db.prepare(`SELECT name, content, createdAt FROM resource_repository_files WHERE repository=? AND kind='locks'`)
+        .all(file.repository)) as Array<{ name: string; content: string | null; createdAt: number }>;
+      if (conflicts(held.map((row) => ({ name: row.name, createdAt: Number(row.createdAt), ...(row.content != null ? { content: row.content } : {}) })))) return false;
+      await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
+        (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, 'locks', ?, ?, ?, ?)`)
+        .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.name, file.bytes, file.content, Date.now());
+      return true;
+    });
+  }
+
+  /**
+   * Up (boot): each checkpoint's filesystemDelta bytes and storage location as
+   * columns, set when it is saved (saveWorldCheckpoint), so the quota check sums
+   * them by index instead of parsing every checkpoint's manifest (task #1579:
+   * ~240 ms a check on tavya.io, four checks a Files save). Rows a release
+   * without the columns saved (a rollback) are filled again at the next boot;
+   * the manifest stays the record and is never changed.
+   */
+  async migrateCheckpointDelta(): Promise<void> {
+    const columns = (await this.db.prepare('PRAGMA table_info(world_checkpoints)').all()) as { name: string }[];
+    if (!columns.some((column) => column.name === 'deltaBytes')) await this.db.exec('ALTER TABLE world_checkpoints ADD COLUMN deltaBytes INTEGER');
+    if (!columns.some((column) => column.name === 'deltaLocation')) await this.db.exec('ALTER TABLE world_checkpoints ADD COLUMN deltaLocation TEXT');
+    await this.db.prepare(`UPDATE world_checkpoints SET
+      deltaBytes=COALESCE(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER), 0),
+      deltaLocation=json_extract(manifest, '$.filesystemDelta.storageLocationId') WHERE deltaBytes IS NULL`).run();
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_checkpoints_delta_location ON world_checkpoints(deltaLocation)');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON world_checkpoints(projectId)');
+  }
+
+  /** Down: the columns and their indexes go; the manifests still hold everything they held. */
+  async revertCheckpointDelta(): Promise<void> {
+    await this.db.exec('DROP INDEX IF EXISTS idx_checkpoints_delta_location');
+    await this.db.exec('DROP INDEX IF EXISTS idx_checkpoints_project');
+    const columns = (await this.db.prepare('PRAGMA table_info(world_checkpoints)').all()) as { name: string }[];
+    for (const name of ['deltaBytes', 'deltaLocation'])
+      if (columns.some((column) => column.name === name)) await this.db.exec(`ALTER TABLE world_checkpoints DROP COLUMN ${name}`);
   }
 
   /** Up (boot): every resource's stored total, computed once from its file rows. */
@@ -10803,9 +10863,10 @@ export class Store {
       (await this.lockAttachment(attachmentId, 'key share'));
     (await this.lockStorageLocation(checkpoint.filesystemDelta?.storageLocationId));
 
-    (await this.db.prepare(`INSERT INTO world_checkpoints (id, worldId, generation, projectId, manifest, createdAt)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(checkpoint.id, checkpoint.worldId, checkpoint.generation,
-        checkpoint.projectId, JSON.stringify(checkpoint), checkpoint.createdAt));
+    (await this.db.prepare(`INSERT INTO world_checkpoints (id, worldId, generation, projectId, manifest, createdAt, deltaBytes, deltaLocation)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(checkpoint.id, checkpoint.worldId, checkpoint.generation,
+        checkpoint.projectId, JSON.stringify(checkpoint), checkpoint.createdAt,
+        Math.trunc(Number(checkpoint.filesystemDelta?.bytes ?? 0)) || 0, checkpoint.filesystemDelta?.storageLocationId ?? null));
     return checkpoint;
   
     });

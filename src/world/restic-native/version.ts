@@ -74,7 +74,8 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     const roots: string[] = [];
     const partNames = base?.parts ? Object.keys(base.parts) : [];
     for (const id of base?.snapshot ? [base.snapshot] : partNames.map((name) => base!.parts![name]!.snapshot)) {
-      const snapshot = await phase('native.base-snapshot', () => repository.snapshot(id));
+      // The current version's: there while it is current (forget keeps it, and a prune cannot run under this lock).
+      const snapshot = await phase('native.base-snapshot', () => repository.snapshot(id, { cached: true }));
       baseSnapshots.set(id, snapshot);
       roots.push(snapshot.tree);
     }

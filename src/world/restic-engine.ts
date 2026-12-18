@@ -21,6 +21,7 @@ import { ResourceKeptChangingError } from './resource-conflict.js';
 import { NativeRepository, abandoned, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
   type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
 import { NativeWriteUnavailable } from './native-write.js';
+import { newRepositoryFiles } from './restic-native/init.js';
 import type { Readable } from 'node:stream';
 import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
@@ -688,7 +689,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** The id of a snapshot's root tree. */
   snapshotTree(repository: Repository, snapshot: string): Promise<string> {
     return cached(snapshotTrees, `${repository.name}\n${snapshot}`, async () => {
-      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot)).tree);
+      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot, { cached: true })).tree);
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'snapshot', snapshot], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       const tree = JSON.parse(run.stdout).tree;
@@ -791,6 +792,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       new StoreBackend({ store: this.deps.store, repository: name, objects,
         write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
         unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
+        // Every lock file of a repository tavya serves is a row added under one database lock (Store.addRepositoryLockIf).
+        lockIfFree: (file, data, conflicts) => this.deps.store.addRepositoryLockIf({ ...place, name: file, bytes: data.length, content: data.toString('base64') },
+          (held) => conflicts(held.map((lock) => ({ name: lock.name, createdAt: lock.createdAt, ...(lock.content !== undefined ? { data: Buffer.from(lock.content, 'base64') } : {}) })))),
         // As the repository server removes a file: its row (and with it, its count in the usage totals), then its object.
         remove: async (kind, file) => {
           if (await this.deps.store.deleteRepositoryFile(name, kind, file)) await (await objects()).delete(repositoryObjectKey(name, kind, file));
@@ -1434,16 +1438,32 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
           // restic writes the config last: without one, whatever is there is
           // an init that stopped half-way.
           await this.removeRepository(attachment);
-          const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
-          if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
-          // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
-          await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          if (nativeReads()) await this.initNatively(attachment);
+          else {
+            const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
+            if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
+            // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
+            await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          }
         } finally { await this.deps.store.kvCompareAndSet(claimKey, mine, undefined); }
         continue;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     this.initialized.add(attachment.name);
+  }
+
+  /** Create the repository as `restic init` would, in-process (restic-native/init.ts): its one
+   * (fast) key, then its config, each stored as the repository server stores a file. The config
+   * goes last, as restic writes it: a repository without one is an init that stopped half-way. */
+  private async initNatively(repository: Repository): Promise<void> {
+    const { attachment, storageLocationId, name } = repository;
+    const objects = await this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    const { key, config } = await newRepositoryFiles(await repositoryPassword(this.deps.broker, attachment, true));
+    await storeRepositoryFile(this.deps.store, objects, { ...place, kind: 'keys', name: key.name }, key.body, { quota: false });
+    await this.deps.store.kvSet(`${FAST_KEY_PREFIX}${name}`, key.name);
+    await storeRepositoryFile(this.deps.store, objects, { ...place, kind: 'config', name: 'config' }, config, { quota: false });
   }
 
   /** Run a save holding its repository's save lease. restic deduplicates

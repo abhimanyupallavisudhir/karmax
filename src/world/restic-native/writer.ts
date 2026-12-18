@@ -7,7 +7,7 @@ import { blobWorkers, type ChunkSession } from './blob-workers.js';
 import { MIN_CHUNK } from './chunker.js';
 import { encrypt, sha256 } from './crypto.js';
 import { RepositoryIntegrityError, type BlobType, type PackedBlob } from './format.js';
-import { repositoryKey, type NativeRepository } from './repository.js';
+import { repositoryKey, type NativeRepository, type Snapshot } from './repository.js';
 import { writeBudget } from './write-budget.js';
 
 /**
@@ -198,7 +198,13 @@ export class RepositoryWriter {
   }
 
   /** A tree's id: its JSON, as restic saves trees (`{"nodes":[…]}` and a newline). */
-  saveTree(json: string): Promise<string> { return this.saveBlob('tree', Buffer.from(json, 'utf8')); }
+  async saveTree(json: string): Promise<string> {
+    const plaintext = Buffer.from(json, 'utf8');
+    const id = await this.saveBlob('tree', plaintext);
+    // Kept, so the next write on this version reads it from memory (repository.ts treeTexts).
+    this.repository.wroteTree(id, plaintext);
+    return id;
+  }
 
   /** Close every pack, wait for their uploads, and save the index listing
    * them (none when nothing was new). Every blob saved is then readable. */
@@ -226,6 +232,7 @@ export class RepositoryWriter {
     const data = unpackedFile(this.repository, value);
     const name = sha256(data);
     await this.store(kind, name, data, this.options.quota && kind !== 'locks');
+    if (kind === 'snapshots') this.repository.wroteSnapshot(name, value as Snapshot, data.length);
     return name;
   }
 
