@@ -8,14 +8,19 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ResourceAttachment, ResourceChangeSummary, ResourceRevision } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
+import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
-  type RepositoryAccess } from './resource-repository.js';
+  storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
+import { NativeRepository, abandoned, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
+  type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import type { Readable } from 'node:stream';
 import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
@@ -147,12 +152,7 @@ export function mtimeNs(text: unknown): bigint {
 export interface SnapshotEntry { name: string; type: 'dir' | 'file' | 'symlink' | 'other'; size?: number; linkTarget?: string; modifiedAt?: number;
   identity?: string; tree?: string }
 
-/** What a file holds, as restic stores it: a digest of its content blobs'
- * ids (each the SHA-256 of a chunk). The same bytes give the same identity in
- * every snapshot, whatever their metadata (wiki features/offline-files). */
-export function contentIdentity(content: readonly string[]): string {
-  return crypto.createHash('sha256').update(`restic-content\n${content.join('\n')}`).digest('hex').slice(0, 40);
-}
+export { contentIdentity } from './restic-native/identity.js';
 
 /** Trees and snapshots never change: read once per process, kept by id. */
 const TREE_CACHE = 4_000;
@@ -167,15 +167,35 @@ function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Prom
   cache.set(key, pending);
   return pending;
 }
+/** Forget every tree and snapshot read (tests compare the two readers). */
+export function forgetReads(): void { treeCache.clear(); snapshotTrees.clear(); nativeTrees.clear(); }
+
 /** restic's tree JSON as entries. */
 function treeEntries(stdout: string): SnapshotEntry[] {
-  const nodes = (JSON.parse(stdout).nodes ?? []) as Array<Record<string, any>>;
-  return nodes.map((node) => ({ name: String(node.name), type: node.type === 'dir' || node.type === 'file' || node.type === 'symlink' ? node.type : 'other',
-    ...(node.type === 'file' ? { size: Number(node.size ?? 0), identity: contentIdentity(Array.isArray(node.content) ? node.content : []) } : {}),
-    ...(node.type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
-    ...(node.type === 'symlink' && typeof node.linktarget === 'string' ? { linkTarget: node.linktarget } : {}),
-    ...(node.mtime ? { modifiedAt: Date.parse(node.mtime) } : {}) }));
+  return nodeEntries((JSON.parse(stdout).nodes ?? []) as TreeNode[]);
 }
+/** A tree's nodes as entries. */
+function nodeEntries(nodes: readonly TreeNode[]): SnapshotEntry[] {
+  return nodes.map((node) => {
+    const facts = factsOf(node);
+    return { name: String(node.name), type: facts.type,
+      ...(facts.type === 'file' ? { size: facts.size, identity: facts.identity } : {}),
+      ...(node.type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
+      ...(facts.linkTarget !== undefined ? { linkTarget: facts.linkTarget } : {}),
+      ...(facts.modifiedAt !== undefined ? { modifiedAt: facts.modifiedAt } : {}) };
+  });
+}
+/** The path segments of a folder or file relative to a snapshot's root. */
+function segmentsOf(relative: string): string[] {
+  return relative.split('/').filter(Boolean);
+}
+/** A file of a snapshot as `open` gives it: the bytes from `offset` on (a
+ * range asked for, when the reader can seek; else the whole file), and, when
+ * it can, `range` to read any other part without reading what is before it. */
+export interface OpenedSnapshotFile { stream: Readable; done: Promise<void>; stop: () => void; offset: number;
+  range?: (start: number, end: number) => Promise<OpenedSnapshotFile>;
+  /** Read natively: the file's content blobs (derived files keep a sample, to learn after a prune whether any version still holds them). */
+  content?: readonly string[] }
 export interface Repository { attachment: ResourceAttachment; storageLocationId?: string; name: string }
 
 export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[];
@@ -195,6 +215,8 @@ export interface ResticPlace {
   /** Save only these entries of the directory (an on-demand resource's part),
    * so the snapshot's root holds just them. */
   entries?: string[];
+  /** Paths inside it (relative to `path`) that are not saved: other places within the resource's folder. */
+  exclude?: string[];
 }
 
 export interface ResticRunOptions {
@@ -282,6 +304,8 @@ const SAVE_POLL_MS = 1_000;
  * a lock its holder died with, which the server expires (resource-repository.ts
  * `STALE_LOCK_MS`). Without it, any overlap failed the save with exit 11. */
 const SAVE_LOCK_WAIT = '1h';
+/** A Files write waits this long for a prune (restic's exclusive lock) to end. */
+const NATIVE_LOCK_WAIT_MS = 10 * 60_000;
 /** Upkeep gives way instead: it runs again within the hour. */
 const UPKEEP_LOCK_WAIT = '1m';
 /** A restic job that ended without recording how: the sandbox restarted, or
@@ -296,6 +320,8 @@ const HOST_CORES = Math.max(1, Math.min(2, Math.floor(os.cpus().length / 2)));
 
 export class ResticResources {
   private initialized = new Set<string>();
+  /** Repositories opened by the native reader (restic-native/), kept between reads. */
+  private readonly opened = new RepositoryPool();
 
   constructor(private deps: ResticDeps) {}
 
@@ -334,7 +360,8 @@ export class ResticResources {
     const superseded: string[] = [];
     let parent = options.parent;
     // Files its `.tavyamerge` says to skip are never saved (resource-policy.ts).
-    const exclude = place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path);
+    const exclude = [...(place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path)),
+      ...(place.exclude ?? []).map((relative) => exactPattern(path.posix.join(place.path, relative)))];
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
       let summary: ResticCapture & { changed: boolean };
       try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` }); }
@@ -638,6 +665,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * the root) of a snapshot, as `restic ls` gives one directory: the project
    * Files page. A path that is not a directory there lists nothing. */
   async entries(repository: Repository, snapshot: string, dir: string): Promise<SnapshotEntry[]> {
+    if (nativeReads()) {
+      return ((await this.treeAt(repository, snapshot, dir)) ?? []).map(({ identity: _identity, tree: _tree, ...entry }) => entry);
+    }
     const parent = `/${dir.replace(/^\/+|\/+$/g, '')}`.replace(/\/$/, '') || '/';
     const run = await this.onHost(repository, 'read', false, ['ls', '--json', '--no-lock', snapshot, parent], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'listing the resource');
@@ -657,6 +687,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** The id of a snapshot's root tree. */
   snapshotTree(repository: Repository, snapshot: string): Promise<string> {
     return cached(snapshotTrees, `${repository.name}\n${snapshot}`, async () => {
+      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot)).tree);
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'snapshot', snapshot], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       const tree = JSON.parse(run.stdout).tree;
@@ -665,23 +696,49 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     });
   }
 
-  /** What one tree holds (`restic cat blob`): each file with its content
-   * identity, each folder with its tree's id. A tree is immutable, so a new
-   * snapshot that left a folder alone costs nothing to read again. */
+  /** What changed between two stored versions in this repository (the file
+   * activity log, wiki planned/files-drive D2): only subtrees whose ids differ
+   * are read, so the cost follows what changed, not the resource's size. An
+   * on-demand version's parts together form its root. */
+  async diffVersions(repository: Repository, from: StoredRef | undefined, to: StoredRef): Promise<TreeChange[]> {
+    const roots = async (ref: StoredRef | undefined) => ref === undefined ? undefined : ref.snapshot ? this.snapshotTree(repository, ref.snapshot)
+      : Promise.all(Object.keys(ref.parts ?? {}).sort().map((name) => this.snapshotTree(repository, ref.parts![name]!.snapshot)));
+    const [before, after] = await Promise.all([roots(from), roots(to)]);
+    if (nativeReads()) return this.reading(async () => diffTrees(await this.native(repository), before, after));
+    // Through restic's listing: each entry as the tree node it came from.
+    return diffTrees({ tree: async (id) => (await this.tree(repository, id)).map((entry): TreeNode => ({ name: entry.name, type: entry.type,
+      ...(entry.tree ? { subtree: entry.tree } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}),
+      ...(entry.linkTarget !== undefined ? { linktarget: entry.linkTarget } : {}), ...(entry.identity ? { identity: entry.identity } : {}) } as TreeNode)) },
+    before, after);
+  }
+
+  /** What one tree holds: each file with its content identity, each folder
+   * with its tree's id. A tree is immutable, so a new snapshot that left a
+   * folder alone costs nothing to read again. */
   tree(repository: Repository, id: string): Promise<SnapshotEntry[]> {
     if (!/^[0-9a-f]{64}$/.test(id)) return Promise.reject(new Error('reading the resource failed: not a tree id'));
     return cached(treeCache, `${repository.name}\n${id}`, async () => {
+      if (nativeReads()) return this.reading(async () => nodeEntries(await (await this.native(repository)).tree(id)));
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'blob', id], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       return treeEntries(run.stdout);
     }) as Promise<SnapshotEntry[]>;
   }
 
-  /** What the folder `dir` of a snapshot holds (`restic cat tree`, one run
-   * however deep), as `tree` gives it; none when nothing (or a file) is there. */
+  /** What the folder `dir` of a snapshot holds, as `tree` gives it; none when
+   * nothing (or a file) is there. Natively, the trees on the way down (kept
+   * by id); else one `restic cat tree` however deep. */
   treeAt(repository: Repository, snapshot: string, dir: string): Promise<SnapshotEntry[] | undefined> {
     const at = dir.replace(/^\/+|\/+$/g, '');
     return cached(treeCache, `${repository.name}\n${snapshot}\n${at}`, async () => {
+      if (nativeReads()) {
+        const root = await this.snapshotTree(repository, snapshot);
+        return this.reading(async () => {
+          const reader = await this.native(repository);
+          const tree = await reader.subtree(root, segmentsOf(at));
+          return tree === undefined ? undefined : nodeEntries(await reader.tree(tree));
+        });
+      }
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'tree', at ? `${snapshot}:/${at}` : snapshot], { key: 'host' });
       if (run.code !== 0) {
         if (/: not (?:a directory|found)\s*$/m.test(run.stderr)) return undefined;
@@ -691,17 +748,142 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     }) as Promise<SnapshotEntry[] | undefined>;
   }
 
-  /** One file of a snapshot, streamed as it is decrypted (`restic dump`).
-   * `done` rejects if restic fails, even after some bytes were read. */
-  async open(repository: Repository, snapshot: string, file: string): Promise<{ stream: import('node:stream').Readable; done: Promise<void>; stop: () => void }> {
+  /** One file of a snapshot, streamed as it is decrypted. `done` rejects if
+   * the read fails, even after some bytes were read. Natively, only the blobs
+   * covering `range` (inclusive offsets) are read, and the result can read any
+   * other range the same way (`range`); through restic (`restic dump`) the
+   * stream always starts at the file's first byte (`offset` 0). */
+  async open(repository: Repository, snapshot: string, file: string, range?: { start: number; end: number }): Promise<OpenedSnapshotFile> {
+    if (nativeReads()) {
+      const root = await this.snapshotTree(repository, snapshot);
+      const node = await this.reading(async () => (await this.native(repository)).node(root, segmentsOf(file)));
+      if (node?.type !== 'file') throw new Error('reading the resource failed: no such file in this version');
+      const reader = await this.native(repository);
+      const content = Array.isArray(node.content) ? node.content : [];
+      const opened = (part?: { start: number; end: number }): OpenedSnapshotFile => {
+        const read = reader.stream(content, part ?? {});
+        return { ...read, done: read.done.catch((error) => { throw readFailure(error); }), offset: part?.start ?? 0,
+          range: async (start, end) => opened({ start, end }), content };
+      };
+      return opened(range);
+    }
     const env = { ...await this.env(repository, await this.deps.endpoints.host(), 'read', false),
       ...(this.deps.cacheDir ? { RESTIC_CACHE_DIR: this.deps.cacheDir } : {}), GOMAXPROCS: String(HOST_CORES) };
     const run = streamHostRestic([...(this.deps.cacheDir ? [] : ['--no-cache']), 'dump', '--no-lock', snapshot, `/${file.replace(/^\/+/, '')}`], env);
-    return { stream: run.stdout, stop: run.stop,
+    return { stream: run.stdout, stop: run.stop, offset: 0,
       done: run.done.then((result) => {
         this.trimCache();
         if (result.code !== 0) throw resticFailure(result, 'reading the resource');
       }) };
+  }
+
+  /** The repository, read in-process (restic-native/): opened once with its
+   * fast key, then kept with its index (RepositoryPool). The native writer
+   * adds files to it as the repository server adds a world's: checked against
+   * the quota, recorded in `resource_repository_files`, its object's write
+   * pending until then (storeRepositoryFile). */
+  native(repository: Repository): Promise<NativeRepository> {
+    const { attachment, storageLocationId, name } = repository;
+    const objects = () => this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    return this.opened.get(name, async () => NativeRepository.open(
+      new StoreBackend({ store: this.deps.store, repository: name, objects,
+        write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
+        // As the repository server removes a file: its row (and with it, its count in the usage totals), then its object.
+        remove: async (kind, file) => {
+          if (await this.deps.store.deleteRepositoryFile(name, kind, file)) await (await objects()).delete(repositoryObjectKey(name, kind, file));
+        } }),
+      await repositoryPassword(this.deps.broker, attachment), { keyHint: await this.fastKey(repository) }));
+  }
+
+  /**
+   * A new version of a resource, written natively (wiki planned/files-drive
+   * D1): `batches` of changes applied to `base` (a version saved in this
+   * repository), holding the repository's save lease as every save does, and
+   * restic's lock beside it. Only what the changes add is stored; only the
+   * trees on their way are new. Kept in parts when `partOf` says which part a
+   * top-level entry is (an on-demand resource). Each batch is applied whole or
+   * refused (its result says why); nothing names the snapshots it wrote until
+   * a revision does (`fresh`: discard them if none will).
+   */
+  async writeFiles(repository: Repository, base: (StoredRef & { files?: number; bytes?: number }) | undefined, batches: FileEdit[][],
+    options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
+    // The escape hatch: no caller writes natively with it, whatever path it came by (a change falls back to restic).
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
+    await this.ensureRepository(repository);
+    return this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
+      const native = await this.native(repository);
+      return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
+        ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
+      batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
+        schedulePrune: () => this.schedulePrune(repository) });
+    });
+  }
+
+  /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
+  private async schedulePrune(repository: Repository): Promise<void> {
+    await this.deps.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
+  }
+
+  /**
+   * One part of a resumable upload (wiki features/project-files § Resumable
+   * uploads), stored as it arrives: `source`'s bytes, after the bytes the
+   * last part left uncut (`tail`, a blob), are cut by restic's chunker with
+   * this repository's polynomial and their new blobs packed and indexed,
+   * under restic's shared lock but not the save lease (a part may take
+   * minutes; versions and world saves go on meanwhile). When `final` says
+   * the bytes so far are not the whole file, those after the last cut are
+   * stored as one blob, the next part's `tail`.
+   *
+   * Still under the lock, an **anchor**: a snapshot (tagged `tavya-upload`,
+   * `upload:<id>`) naming every blob the upload stored so far, so a prune
+   * keeps them whenever it runs; no version names it, and upkeep leaves it
+   * alone while its upload is open (forget). Its tree holds one folder per
+   * part (`part-000000`, written once, holding that part's blobs as one
+   * file: the anchor grows by a node per part, not by every blob again) and
+   * the uncut bytes as `tail`. `parts` are the earlier parts' folders.
+   */
+  async storeUploadPart(repository: Repository, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean, options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number;
+      tree?: string; anchor: string; added: number }> {
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
+    await this.ensureRepository(repository);
+    const native = await this.native(repository);
+    const lock = await lockRepository(native, { waitMs: NATIVE_LOCK_WAIT_MS }, () => native.refreshIndex({ fresh: true }));
+    const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
+    try {
+      const carried = upload.tail ? await native.blob(upload.tail, 'data') : undefined;
+      const stream = (async function* () { if (carried?.length) yield carried; yield* source; })();
+      const saved = await writer.saveFile(stream, { final });
+      const rest = saved.tail?.length ? await writer.saveBlob('data', saved.tail) : undefined;
+      const at = new Date().toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z');
+      const file = (name: string, content: string[], size: number) => ({ name, type: 'file', mode: 420, mtime: at, atime: at, ctime: at,
+        uid: 0, gid: 0, ...(size ? { size } : {}), links: 1, content });
+      // This part's blobs, as a folder of their own; the anchor lists the folders.
+      const tree = saved.content.length
+        ? await writer.saveTree(treeJson([file('part', saved.content, saved.size - (saved.tail?.length ?? 0))])) : undefined;
+      const folders = [...upload.parts, ...(tree ? [tree] : [])].map((subtree, index) => ({ name: `part-${String(index).padStart(6, '0')}`,
+        type: 'dir', mode: 2147484141, mtime: at, atime: at, ctime: at, uid: 0, gid: 0, content: null, subtree }));
+      const root = await writer.saveTree(treeJson([...folders, ...(rest ? [file('tail', [rest], saved.tail!.length)] : [])]));
+      await writer.flush();
+      const anchor = await writer.saveUnpacked('snapshots', { time: at, tree: root, paths: ['/'], hostname: 'tavya', username: 'tavya',
+        tags: ['tavya-upload', `upload:${upload.id}`], program_version: 'tavya (restic format, written natively)' });
+      lock.check();
+      return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
+        ...(tree ? { tree } : {}), anchor, added: writer.stats.dataAddedPacked };
+    } catch (error) {
+      // A client that went away or stopped sending, the quota, the storage: what the part stored goes, and a prune takes the rest.
+      await abandoned(writer, error, () => this.schedulePrune(repository));
+      throw error;
+    } finally { await lock.release(); }
+  }
+
+  /** A native read whose failure says only that reading failed, and why in
+   * terms that name nothing of the repository's keys or contents. */
+  private async reading<T>(read: () => Promise<T>): Promise<T> {
+    try { return await read(); }
+    catch (error) { throw readFailure(error); }
   }
 
   /** Split a snapshot of a whole resource into parts, one per top-level
@@ -1041,7 +1223,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * that merely made a snapshot it no longer needs {@link discard}s it. */
   async forget(attachment: Repository, snapshots: string[]): Promise<number> {
     const present = new Set((await this.deps.store.listRepositoryFiles(attachment.name, 'snapshots')).map((file) => file.name));
-    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot));
+    // An upload's anchor keeps its blobs from a prune while it is open: never forgotten then (storeUploadPart).
+    const anchors = await uploadAnchors(this.deps.store.db, attachment.name);
+    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot) && !anchors.has(snapshot));
     if (!gone.length) return 0;
     const run = await this.onHost(attachment, 'admin', false, ['forget', '--json', '--retry-lock', UPKEEP_LOCK_WAIT, ...gone], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'forgetting resource versions');
@@ -1226,6 +1410,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       await this.deps.store.deleteRepositoryFile(repository.name, file.kind, file.name);
     }
     this.initialized.delete(repository.name);
+    this.opened.evict(repository.name);
     await this.deps.store.kvDelete(`restic-prune:${repository.name}`);
     await this.deps.store.kvDelete(`${FAST_KEY_PREFIX}${repository.name}`);
   }
@@ -1642,6 +1827,11 @@ function chunks<T>(items: T[], size: number): T[][] {
   return out;
 }
 
+/** A restic `--exclude` matching exactly the absolute path `file` (glob characters escaped). */
+function exactPattern(file: string): string {
+  return file.replace(/[\\*?[]/g, (c) => `\\${c}`);
+}
+
 function patternList(files: string[]): string {
   return files.map((file) => `/${includePattern(file)}\n`).join('');
 }
@@ -1678,3 +1868,11 @@ function progressOf(line: string): ResticProgress | undefined {
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, `'\\''`)}'`; }
+
+/** A native read's failure as the restic path words it ("reading the
+ * resource failed: …"), with only the reader's own wording after it. */
+function readFailure(error: unknown): Error {
+  if (error instanceof Error && error.message.startsWith('reading the resource failed')) return error;
+  const known = error instanceof Error && ['RepositoryIntegrityError', 'RepositoryKeyError', 'RepositoryFileMissing'].includes(error.name);
+  return new Error(`reading the resource failed: ${known ? (error as Error).message : 'the repository could not be read'}`, { cause: error });
+}

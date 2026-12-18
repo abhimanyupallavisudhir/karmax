@@ -92,6 +92,9 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
     expect(agent(v, 'agent-1').state).toBe('waiting');
     // Agent 1's job ends first: it alone is resumed; the main agent's pause goes on.
     await expect.poll(async () => said(await view(handle), 'agent-1').length, { timeout: 30_000 }).toBe(2);
+    // Its reply shows before its turn has wrapped up (the task reads as working
+    // until then), so the main agent's wait is back a moment later.
+    await expect.poll(async () => (await view(handle)).waitingFor?.summary, { timeout: 10_000 }).toBe('build');
     v = await view(handle);
     expect(said(v, 'agent-1')[1].text).toContain('(Resumed: your job has finished.)');
     expect(said(v, 'do')).toHaveLength(mainTurns);
@@ -263,6 +266,8 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
       await expect.poll(async () => (await view(parent)).messages.some((m: any) => m.text.includes('needs_info: Agent 1 asks: Which region?')), { timeout: 30_000 }).toBe(true);
       await parent.signal('followUp', { id: 'p-answer', role: 'user', ts: Date.now(), text: `@respond comment ${childId} :: eu-west` });
       await expect.poll(async () => said(await child.query('view'), 'agent-1').some((m: any) => m.text.includes('heard last: eu-west')), { timeout: 30_000 }).toBe(true);
+      // The child's main agent is shown waiting again once Agent 1's turn has wrapped up.
+      await expect.poll(async () => ((await child.query('view')) as any).waitingFor?.kind, { timeout: 10_000 }).toBe('timer');
       const answered: any = await child.query('view');
       expect(answered.messages.find((m: any) => m.text === 'eu-west')).toMatchObject({ role: 'user', to: ['agent:agent-1'] });
       // Not the child's main agent, still on its own pause. While Agent 1

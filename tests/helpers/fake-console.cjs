@@ -9,7 +9,7 @@ const path = require('node:path');
 const { chromium } = require('playwright');
 
 const WEB = path.join(__dirname, '..', '..', 'web');
-const ASSETS = new Set(['/app.js', '/release-check.js', '/styles.css', '/markdown.js', '/file-view.js', '/offline-files.js', '/site.js', '/task-title.js', '/recipients.js', '/totp-qr.js', '/register-service-worker.js', '/vendor/highlight.min.js', '/selection-share.js', '/vendor/modern-screenshot.min.js']);
+const ASSETS = new Set(['/app.js', '/release-check.js', '/styles.css', '/markdown.js', '/file-view.js', '/offline-files.js', '/resumable-upload.js', '/site.js', '/task-title.js', '/recipients.js', '/totp-qr.js', '/register-service-worker.js', '/vendor/highlight.min.js', '/selection-share.js', '/vendor/modern-screenshot.min.js']);
 // Binary files the gateway serves beside the console (the brand mark is the default look's).
 const BINARY = { '/brand/icon-192.png': ['brand/diamond/icon-192.png', 'image/png'], '/fonts/inter/InterVariable.woff2': ['fonts/inter/InterVariable.woff2', 'font/woff2'],
   '/fonts/inter/InterVariable-Italic.woff2': ['fonts/inter/InterVariable-Italic.woff2', 'font/woff2'] };

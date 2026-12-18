@@ -1,0 +1,91 @@
+{
+  "rows": 1000000,
+  "links": 50000,
+  "clients": 200000,
+  "runs": 201,
+  "limits": {
+    "link": {
+      "files": 10000,
+      "bytes": 107374182400,
+      "windowMs": 86400000
+    },
+    "client": {
+      "files": 1000,
+      "bytes": 26843545600,
+      "windowMs": 3600000
+    }
+  },
+  "host": "8 vCPU, 8 GB",
+  "at": "2026-12-14T09:31:37.927Z",
+  "sqlite": {
+    "filled": {
+      "rows": 1000000,
+      "seconds": 67.8
+    },
+    "timings": {
+      "A new file through a link: its usage and its address's (a typical link)": {
+        "median": 0.196,
+        "p95": 0.268
+      },
+      "The same for the hot link (10,000 files today) and the hot address (1,000 this hour)": {
+        "median": 3.086,
+        "p95": 3.311
+      },
+      "Refused: when the hot link may take files again (its window read)": {
+        "median": 16.884,
+        "p95": 22.118
+      },
+      "Refused: when the hot address may again": {
+        "median": 1.906,
+        "p95": 3.001
+      },
+      "Record one file (with the day-old trim)": {
+        "median": 0.157,
+        "p95": 0.249
+      }
+    },
+    "plans": {
+      "Usage of a link (link, createdAt; its open uploads by principal)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_link (link=? AND createdAt>?)\nSCALAR SUBQUERY 1\nSEARCH u USING INDEX idx_resumable_uploads_principal (principal=?)\nSEARCH l USING INDEX sqlite_autoindex_file_link_uploads_1 (id=?)",
+      "Usage of an address (client, createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_client (client=? AND createdAt>?)\nSCALAR SUBQUERY 1\nSEARCH l USING INDEX idx_file_link_uploads_client (client=? AND createdAt>?)\nSEARCH u USING INDEX sqlite_autoindex_resumable_uploads_1 (id=?)",
+      "When free again (link, createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_link (link=? AND createdAt>?)",
+      "When free again: the link's open uploads (principal; then by id)": "SEARCH u USING INDEX idx_resumable_uploads_principal (principal=?)\nSEARCH l USING INDEX sqlite_autoindex_file_link_uploads_1 (id=?)",
+      "Trim (createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_created (createdAt<?)"
+    }
+  },
+  "postgres": {
+    "version": "15.20 (Debian 15.20-0+deb12u1)",
+    "filled": {
+      "rows": 1000000,
+      "seconds": 54.4
+    },
+    "timings": {
+      "A new file through a link: its usage and its address's (a typical link)": {
+        "median": 1.409,
+        "p95": 2.041
+      },
+      "The same for the hot link (10,000 files today) and the hot address (1,000 this hour)": {
+        "median": 9.158,
+        "p95": 10.704
+      },
+      "Refused: when the hot link may take files again (its window read)": {
+        "median": 30.4,
+        "p95": 35.83
+      },
+      "Refused: when the hot address may again": {
+        "median": 5.233,
+        "p95": 7.382
+      },
+      "Record one file (with the day-old trim)": {
+        "median": 0.9,
+        "p95": 1.243
+      }
+    },
+    "plans": {
+      "Usage of a link (link, createdAt; its open uploads by principal)": "Aggregate (actual time=5.155..5.159 rows=1 loops=1)\n  Buffers: shared hit=2195\n  InitPlan 1 (returns $1)\n    ->  Aggregate (actual time=2.832..2.834 rows=1 loops=1)\n          Buffers: shared hit=2023\n          ->  Nested Loop (actual time=0.062..2.784 rows=500 loops=1)\n                Buffers: shared hit=2023\n                ->  Bitmap Heap Scan on resumable_uploads u (actual time=0.047..0.305 rows=500 loops=1)\n                      Recheck Cond: (principal = 'link:hot'::text)\n                      Filter: ((COALESCE(\"busyUntil\", '0'::bigint) <= '1797240769177'::bigint) AND (\"updatedAt\" <= '1797240169177'::bigint))\n                      Rows Removed by Filter: 500\n                      Heap Blocks: exact=21\n                      Buffers: shared hit=23\n                      ->  Bitmap Index Scan on idx_resumable_uploads_principal (actual time=0.038..0.039 rows=1000 loops=1)\n                            Index Cond: (principal = 'link:hot'::text)\n                            Buffers: shared hit=2\n                ->  Index Scan using file_link_uploads_pkey on file_link_uploads l (actual time=0.005..0.005 rows=1 loops=500)\n                      Index Cond: (id = u.id)\n                      Filter: (\"createdAt\" >= '1797154369177'::bigint)\n                      Buffers: shared hit=2000\n  ->  Bitmap Heap Scan on file_link_uploads (actual time=0.556..1.513 rows=10000 loops=1)\n        Recheck Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797154369177'::bigint))\n        Heap Blocks: exact=119\n        Buffers: shared hit=172\n        ->  Bitmap Index Scan on idx_file_link_uploads_link (actual time=0.540..0.540 rows=10000 loops=1)\n              Index Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797154369177'::bigint))\n              Buffers: shared hit=53\nPlanning:\n  Buffers: shared hit=29",
+      "Usage of an address (client, createdAt)": "Aggregate (actual time=4.150..4.153 rows=1 loops=1)\n  Buffers: shared hit=3038\n  InitPlan 1 (returns $1)\n    ->  Aggregate (actual time=3.889..3.890 rows=1 loops=1)\n          Buffers: shared hit=3019\n          ->  Nested Loop (actual time=3.886..3.887 rows=0 loops=1)\n                Buffers: shared hit=3019\n                ->  Bitmap Heap Scan on file_link_uploads l (actual time=0.051..0.161 rows=1000 loops=1)\n                      Recheck Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797237169177'::bigint))\n                      Heap Blocks: exact=13\n                      Buffers: shared hit=19\n                      ->  Bitmap Index Scan on idx_file_link_uploads_client (actual time=0.049..0.049 rows=1000 loops=1)\n                            Index Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797237169177'::bigint))\n                            Buffers: shared hit=6\n                ->  Index Scan using resumable_uploads_pkey on resumable_uploads u (actual time=0.003..0.003 rows=0 loops=1000)\n                      Index Cond: (id = l.id)\n                      Filter: ((COALESCE(\"busyUntil\", '0'::bigint) <= '1797240769177'::bigint) AND (\"updatedAt\" <= '1797240169177'::bigint))\n                      Buffers: shared hit=3000\n  ->  Bitmap Heap Scan on file_link_uploads (actual time=0.080..0.172 rows=1000 loops=1)\n        Recheck Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797237169177'::bigint))\n        Heap Blocks: exact=13\n        Buffers: shared hit=19\n        ->  Bitmap Index Scan on idx_file_link_uploads_client (actual time=0.074..0.074 rows=1000 loops=1)\n              Index Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797237169177'::bigint))\n              Buffers: shared hit=6\nPlanning:\n  Buffers: shared hit=17",
+      "When free again (link, createdAt)": "Limit (actual time=3.456..4.492 rows=10000 loops=1)\n  Buffers: shared hit=172\n  ->  Sort (actual time=3.455..3.861 rows=10000 loops=1)\n        Sort Key: \"createdAt\"\n        Sort Method: quicksort  Memory: 1166kB\n        Buffers: shared hit=172\n        ->  Bitmap Heap Scan on file_link_uploads (actual time=0.552..1.980 rows=10000 loops=1)\n              Recheck Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797154369177'::bigint))\n              Heap Blocks: exact=119\n              Buffers: shared hit=172\n              ->  Bitmap Index Scan on idx_file_link_uploads_link (actual time=0.536..0.536 rows=10000 loops=1)\n                    Index Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797154369177'::bigint))\n                    Buffers: shared hit=53\nPlanning:\n  Buffers: shared hit=6",
+      "When free again: the link's open uploads (principal; then by id)": "Gather (actual time=6.007..12.987 rows=1000 loops=1)\n  Workers Planned: 1\n  Workers Launched: 1\n  Buffers: shared hit=5042\n  ->  Nested Loop (actual time=2.929..6.451 rows=500 loops=2)\n        Buffers: shared hit=5042\n        ->  Parallel Seq Scan on resumable_uploads u (actual time=2.872..2.992 rows=500 loops=2)\n              Filter: (principal = 'link:hot'::text)\n              Rows Removed by Filter: 25000\n              Buffers: shared hit=1041\n        ->  Index Scan using file_link_uploads_pkey on file_link_uploads l (actual time=0.006..0.006 rows=1 loops=1000)\n              Index Cond: (id = u.id)\n              Filter: (\"createdAt\" >= '1797154369177'::bigint)\n              Buffers: shared hit=4001\nPlanning:\n  Buffers: shared hit=23",
+      "Trim (createdAt)": "Delete on file_link_uploads (actual time=0.006..0.006 rows=0 loops=1)\n  Buffers: shared hit=3\n  ->  Index Scan using idx_file_link_uploads_created on file_link_uploads (actual time=0.004..0.004 rows=0 loops=1)\n        Index Cond: (\"createdAt\" < '1797154369177'::bigint)\n        Buffers: shared hit=3\nPlanning:\n  Buffers: shared hit=6"
+    }
+  }
+}

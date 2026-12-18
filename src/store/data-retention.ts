@@ -19,7 +19,7 @@ export type ReadQuery = (sql: string) => Promise<Array<Record<string, unknown>>>
 /** Something that keeps a version. `id`: the lease's id or the kv key, for
  * the holds a finished task can release. */
 export interface VersionHolder {
-  kind: 'current' | 'lease' | 'checkpoint' | 'baseline' | 'pull-request' | 'delivery';
+  kind: 'current' | 'lease' | 'checkpoint' | 'baseline' | 'pull-request' | 'delivery' | 'link';
   revisionId: string;
   id?: string;
 }
@@ -28,8 +28,10 @@ const parse = (value: unknown): any => { try { return JSON.parse(String(value));
 
 /** Everything that can still read a version: an attachment's current version,
  * an unreleased lease, a retained world checkpoint, a park's baseline, the
- * data a pull request will publish, or a delivery waiting for its parent. */
-export async function loadVersionHolders(query: ReadQuery): Promise<VersionHolder[]> {
+ * data a pull request will publish, a delivery waiting for its parent, or a
+ * Snapshot link (Share this version) that pinned it, until the link is
+ * deleted or expires (`now`). */
+export async function loadVersionHolders(query: ReadQuery, now = Date.now()): Promise<VersionHolder[]> {
   const holders: VersionHolder[] = [];
   const hold = (kind: VersionHolder['kind'], revisionId: unknown, id?: string) => {
     if (revisionId) holders.push({ kind, revisionId: String(revisionId), ...(id ? { id } : {}) });
@@ -50,6 +52,10 @@ export async function loadVersionHolders(query: ReadQuery): Promise<VersionHolde
     const delivery = parse(row.v);
     hold('delivery', delivery?.revisionId); hold('delivery', delivery?.baseRevisionId);
   }
+  // A whole number of milliseconds, inlined: the read takes no parameters.
+  for (const row of await query(`SELECT id, pins FROM file_links WHERE kind = 'snapshot' AND endedAt IS NULL AND pins IS NOT NULL
+      AND (expiresAt IS NULL OR expiresAt > ${Math.floor(now)})`))
+    for (const revisionId of Object.values((parse(row.pins)?.data ?? {}) as Record<string, unknown>)) hold('link', revisionId, String(row.id));
   return holders;
 }
 
@@ -235,7 +241,7 @@ export interface DataRetentionPreview {
 export async function previewDataRetention(query: ReadQuery, revisionRow: (row: Record<string, unknown>) => ResourceRevision,
   cutoffs: { now: number; endedBefore: number; replacedBefore: number; capturesBefore: number },
   options: { release?: (hold: FinishedHold) => boolean; keep?: Iterable<string> } = {}): Promise<DataRetentionPreview> {
-  const holders = await loadVersionHolders(query);
+  const holders = await loadVersionHolders(query, cutoffs.now);
   const delivered = await loadDelivered(query);
 
   const rows = (await query(`SELECT r.*, a.currentRevisionId AS currentId, a.organizationId AS organizationId, a.projectId AS projectId,

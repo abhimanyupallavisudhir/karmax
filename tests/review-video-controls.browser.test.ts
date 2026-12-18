@@ -169,7 +169,7 @@ for (const size of [{ width: 1440, height: 900 }, { width: 1366, height: 657 }, 
     const { page, errors, context } = await openConsole(browser, { viewport: size, ...(phone ? { isMobile: true, hasTouch: true } : {}) });
     cleanups.push(() => context.close());
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     await page.goto(page.url().replace(/\/files$/, `/files/site/film/${PORTRAIT}`));
     const player = page.locator('.files-file video');
     await player.waitFor();

@@ -1,5 +1,6 @@
 // Launch at login, off until the person turns it on (tray menu or Profile).
-// A Mac uses the system's login items (SMAppService); Linux has no API for it,
+// A Mac uses the system's login items (SMAppService), Windows the Run key
+// (Electron's login item settings, started with --hidden); Linux has no API for it,
 // so the app writes an XDG autostart entry (~/.config/autostart), which GNOME,
 // KDE, Xfce and the rest read. Started at login, the app waits in the tray.
 'use strict';
@@ -44,6 +45,14 @@ function createLaunchAtLogin(app, { platform = process.platform, env = process.e
       get: () => app.getLoginItemSettings().openAtLogin === true,
       set: (enabled) => { app.setLoginItemSettings({ openAtLogin: !!enabled }); return app.getLoginItemSettings().openAtLogin === true; },
       openedAtLogin: () => app.getLoginItemSettings().wasOpenedAtLogin === true || process.argv.includes(HIDDEN_FLAG),
+    };
+  }
+  if (platform === 'win32') {
+    const options = { args: [HIDDEN_FLAG] };
+    return {
+      get: () => app.getLoginItemSettings(options).openAtLogin === true,
+      set: (enabled) => { app.setLoginItemSettings({ openAtLogin: !!enabled, ...options }); return app.getLoginItemSettings(options).openAtLogin === true; },
+      openedAtLogin: () => process.argv.includes(HIDDEN_FLAG),
     };
   }
   const file = autostartFile(env);

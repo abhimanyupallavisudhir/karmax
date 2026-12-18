@@ -43,6 +43,12 @@ export class ArtifactUrls {
     return { taskId: claims.t, path: claims.p, ...(claims.a ? { artifact: claims.a } : {}), expiresAt: claims.e };
   }
 
+  /** An HMAC of `message` for another `purpose` (Files' version ids), under the same vault-held key: a domain-separated use, no second secret. */
+  async seal(purpose: string, message: string): Promise<string> {
+    if (!/^[a-z][a-z-]*$/.test(purpose) || purpose === 'review-artifact') throw new Error('a seal names its own purpose');
+    return crypto.createHmac('sha256', await this.secret()).update(`${purpose}\0${message}`).digest('base64url');
+  }
+
   private sign(key: Buffer, body: string): string {
     return crypto.createHmac('sha256', key).update(`review-artifact\0${body}`).digest('base64url');
   }

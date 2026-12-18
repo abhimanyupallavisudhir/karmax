@@ -109,6 +109,7 @@ import {
   WorldHandleRef,
   ResourceAttachment,
   ResourceRevision,
+  FileActivityInput,
   ResourceLease,
   ResourceCandidate,
   StorageLocation,
@@ -169,7 +170,21 @@ import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from 
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, POSTGRES_JSON_FUNCTION, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
+import { FILE_ACTIVITY_TABLE_NAMES, activityFeed, activityHead, changedUnder, deletePlaceFileRows, insertFileActivity, loggedVersions, migrateFileActivity, versionSeq, type FeedCursor } from './file-activity.js';
+import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
+import { DAV_TABLE_NAMES, migrateDav } from './dav.js';
+import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
+import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
+import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
+import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch, migrateTextQueue } from './file-search.js';
+import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
+import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } from './file-imports.js';
+import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
+import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
+import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
+  checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
+  managedRepositoryBytesByProject } from './repository-usage.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -344,6 +359,7 @@ export const STORE_LOCK_ORDER = [
   'world:<worldId>', 'execution:<id>',
   'vault:<orgId>', // an organization's vault item index, credential requests and connector outbox
   'vault-keyring:<scope>', // creating or shredding a vault scope's keyring (vault-database.ts)
+  'dav-locks:<projectId>', // one project's WebDAV locks (src/store/dav.ts)
   'kv:<key>', 'wiki:<orgId>:<path>', 'permission-requests:<orgId>:<taskId>', 'service-connections:<orgId>:<taskId>', // one value rewritten from its previous value
 ] as const;
 // Row locks follow every advisory key. A refresh write-back (refresh-lease.ts)
@@ -359,7 +375,7 @@ export const STORE_LOCK_ORDER = [
 // the write takes it only when it found no keyring row, so holds none of it.
 
 /** Advisory lock namespaces registering in-flight seqs per table (PostgreSQL); see migrate(). */
-const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340 } as const;
+const SEQ_KEYS = { events: 1802661240, audit_log: 1802661340, file_activity_batches: 1802661440 } as const;
 
 /** What the retention sweep leaves of a revoked human delegation: nothing of
  * the person or what they allowed, only its task's id (`{"taskId":…}`; `{}` for
@@ -374,6 +390,19 @@ const purgedDelegation = (json: string): boolean => {
 type EventRow = { seq: number; type: string; taskId: string; ts: number; payload: string };
 const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
   ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
+
+/** How long a recount of an organization's repository totals serves later
+ * refusals (Store.recountRepositoryUsage): a burst of refused uploads (restic
+ * sends several at once and retries) costs one scan, not one each. */
+export const RECOUNT_SERVES_MS = 5_000;
+
+/** A quota check that would refuse on the running totals alone (Store.refusingOnlyWhenExact). */
+class OverByTotals extends Error {
+  constructor() { super('the storage totals say this does not fit; recount before refusing'); }
+}
+
+/** A person as the store knows them from sign-in: `emailVerified` once they proved they read that address. */
+export interface PersonName { id: string; name: string; email?: string; emailVerified?: boolean }
 
 /** A pool's row (wiki features/approval-budgets). `granted` is a person's: what they
  * were given in all (left = granted − live draws); null on an agent's row, whose pool
@@ -481,7 +510,7 @@ export class Store {
   private get forKeyShare(): string { return this.db.dialect === 'postgres' ? ' FOR KEY SHARE' : ''; }
    db!: SqlDatabase;
    hosted!: boolean;
-  private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
+  private userNames?: () => Array<PersonName> | Promise<Array<PersonName>>;
   /** The channels this installation delivers (main.ts: the dispatcher's adapters).
    * Unset (tests, scripts): every channel a person turned on is taken to deliver. */
   deliveryChannels?: ReadonlySet<DeliveryChannel>;
@@ -1744,6 +1773,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_subscription_billing_requests_org
         ON subscription_billing_requests(organizationId, createdAt);
     `));
+    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN). Before
+    // the seq defaults below: its batches' seq is one of them.
+    await migrateFileActivity(this.db, this);
     if (this.db.dialect === 'postgres') {
       await this.db.exec('CREATE INDEX IF NOT EXISTS idx_kv_key_c ON kv (k COLLATE "C")');
       // A seq (events, audit_log) is handed out at insert but becomes visible
@@ -1798,8 +1830,30 @@ export class Store {
     await this.migrateJsonChecks();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
+    await migrateFileShares(this.db, this);
+    // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
+    await this.db.exec(FILE_TRASH_TABLES);
+    // Search in Files: the name index and file texts (wiki planned/files-drive D10; derived, down: FILE_SEARCH_DOWN).
+    await migrateFileSearch(this.db);
+    // Resumable uploads in progress (wiki features/project-files § Resumable uploads; down: FILE_UPLOAD_DOWN).
+    await this.db.exec(FILE_UPLOAD_TABLES);
+    // Thumbnails, previews and other files derived at write time (wiki planned/files-drive D10; down: DERIVE_DOWN).
+    await this.db.exec(DERIVE_TABLES);
+    // Search's texts on that queue, one queue for every extractor (C5b; down: revertTextQueue, which recreates file_text_jobs).
+    await migrateTextQueue(this.db);
+    // Imports from Google Drive and Dropbox (wiki features/project-files § Imports; down: FILE_IMPORT_DOWN).
+    await this.db.exec(FILE_IMPORT_TABLES);
+    // Versions that added files, waiting to be told as file.added events (wiki planned/files-drive Automations; down: FILE_EVENT_DOWN).
+    await this.db.exec(FILE_EVENT_TABLES);
+    // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
+    await this.db.exec(LINK_UPLOAD_TABLES);
+    // WebDAV's locks and dead properties (wiki features/project-files § WebDAV; down: DAV_DOWN).
+    await migrateDav(this.db);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
+    // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
+    await this.migrateRepositoryUsage();
     await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:auto-computer-size'))) {
       await this.autoSizeStoredDefaults();
@@ -2836,6 +2890,12 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
+      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      await deleteProjectFileUploads(this.db, id);
+      await deleteProjectLinkUploads(this.db, id);
+      await deleteProjectFileImports(this.db, id);
+      await deleteProjectSearchRows(this.db, [id]);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -2903,8 +2963,15 @@ export class Store {
    * gateway connects the two stores after both have run their own schema
    * migrations, giving every organization write the same cross-store guard.
    */
-  connectUserNames(lookup: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>): void {
+  connectUserNames(lookup: () => Array<PersonName> | Promise<Array<PersonName>>): void {
     this.userNames = lookup;
+  }
+
+  /** A person by id or by email address (case-insensitive): who a file is shared with. */
+  async findPerson(by: { id?: string; email?: string }): Promise<PersonName | undefined> {
+    const email = by.email?.trim().toLowerCase();
+    return ((await this.userNames?.()) ?? []).find((user) => (by.id !== undefined && user.id === by.id)
+      || (email !== undefined && String(user.email ?? '').toLowerCase() === email));
   }
 
   /** A person's current display name, for labelling what they said. */
@@ -3620,6 +3687,13 @@ export class Store {
       task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
       task_status_seen: (await rowsFor(this.db, 'task_status_seen', 'taskId', taskIds)),
       task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
+      // Files' own history and bookmarks (wiki planned/files-drive D2, D8); opened files are a person's, not the organization's.
+      file_activity: (await rowsFor(this.db, 'file_activity', 'projectId', projectIds)),
+      file_bookmarks: (await rowsFor(this.db, 'file_bookmarks', 'projectId', projectIds)),
+      // Who files are shared with (links are secrets, left out like other credentials).
+      file_grants: (await rowsFor(this.db, 'file_grants', 'projectId', projectIds)),
+      file_trash_exits: (await rowsFor(this.db, 'file_trash_exits', 'projectId', projectIds)),
+      file_trash_emptied: (await rowsFor(this.db, 'file_trash_emptied', 'projectId', projectIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3943,6 +4017,12 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
+      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES, ...DAV_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const projectId of projectIds) { await deleteProjectFileUploads(this.db, projectId); await deleteProjectLinkUploads(this.db, projectId); await deleteProjectFileImports(this.db, projectId); }
+      await deleteProjectSearchRows(this.db, projectIds);
+      // Its derived files' records; their objects are then unreferenced, and the reconciliation removes them.
+      await deleteOrganizationDerivatives(this.db, organizationId);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -4000,6 +4080,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM world_provider_connections WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM resource_snapshot_chunks WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM resource_repository_files WHERE organizationId=?').run(organizationId));
+      (await this.db.prepare('DELETE FROM resource_repository_usage WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM hosted_repositories WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM storage_upload_reservations WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM storage_locations WHERE organizationId=?').run(organizationId));
@@ -8851,8 +8932,6 @@ export class Store {
       (await exact.run(`credpolicy:project:${projectId}`));
       (await exact.run(`avatars:project:${projectId}`));
       (await exact.run(`conversation-sharing:project:${projectId}`));
-      for (const share of await this.kvEntries(`file-share-index:${projectId}:`)) await exact.run(`file-share:${share.value}`);
-      await this.kvDeletePrefix(`file-share-index:${projectId}:`);
       await this.kvDeletePrefix(`wfpin:${projectId}:`);
     }
     for (const taskId of taskIds) {
@@ -9145,6 +9224,35 @@ export class Store {
    * `karmax_seq_watermark` reads them.) -1 while an allocation is
    * mid-registration: nothing new is visible yet. SQLite commits in seq order. */
   async eventWatermark(): Promise<number> { return this.seqWatermark('events'); }
+
+  /** The file activity log after `cursor`, in the order it was committed (wiki planned/files-drive P4-2: sync clients). */
+  async fileActivityFeed(projectId: string, cursor: FeedCursor, limit: number) {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) return { rows: [], next: cursor, more: false };
+    return activityFeed(this.db, projectId, cursor, limit, final);
+  }
+
+  /** Where a new reader of the file activity log starts: the newest committed batch (0: none yet). */
+  async fileActivityHead(): Promise<number> {
+    const final = await this.seqWatermark('file_activity_batches');
+    if (final < 0) throw new Error('The file activity log is busy: try again.');
+    return activityHead(this.db, final);
+  }
+
+  /** Whether the file activity log holds a change of `place` at or under `path` after `seq` (a sync client's folder delete). */
+  async fileActivityChangedUnder(projectId: string, place: string, path: string, seq: number): Promise<boolean> {
+    return changedUnder(this.db, projectId, place, path, seq);
+  }
+
+  /** Where a version's rows sit in the file activity log (their seq), if it logged any. */
+  async fileActivityVersionSeq(projectId: string, place: string, version: string): Promise<number | undefined> {
+    return versionSeq(this.db, projectId, place, version);
+  }
+
+  /** Which of a place's `versions` the file activity log holds. */
+  async fileActivityLogged(projectId: string, place: string, versions: readonly string[]): Promise<Set<string>> {
+    return loggedVersions(this.db, projectId, place, versions);
+  }
 
   /** The same watermark for a table whose rows are paged by `seq > cursor`. */
   private async seqWatermark(table: keyof typeof SEQ_KEYS): Promise<number> {
@@ -9772,6 +9880,10 @@ export class Store {
     try {
       (await this.db.prepare('DELETE FROM resource_leases WHERE attachmentId=?').run(id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE attachmentId=?').run(id));
+      (await deletePlaceFileRows(this.db, value.projectId, id));
+      (await deletePlaceSearchRows(this.db, value.projectId, id));
+      (await deletePlaceTrashRows(this.db, value.projectId, id));
+      (await deletePlaceImportRows(this.db, id));
       (await this.db.prepare('DELETE FROM resource_attachments WHERE id=?').run(id));
       (await this.db.exec('COMMIT'));
       return value;
@@ -9937,16 +10049,37 @@ export class Store {
 
   /** Record a revision and make it current in one step: when the baseline moved
    * (or the attachment is gone), nothing is recorded. */
-  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>,
-    expectedRevisionId: string | undefined): Promise<ResourceRevision> {
+  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>, expectedRevisionId: string | undefined, activity?: FileActivityInput): Promise<ResourceRevision> {
     return this.db.transaction(async () => {
       const revision = (await this.saveResourceRevision(input));
       (await this.promoteResourceRevision(input.attachmentId, revision.id, expectedRevisionId));
+      if (activity) (await this.recordFileActivity(revision, expectedRevisionId, activity));
       return revision;
     });
   }
 
-  async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string): Promise<ResourceAttachment> {
+  /** The file changes a new version made, in its transaction (the file activity log, wiki planned/files-drive D2). */
+  private async recordFileActivity(revision: ResourceRevision, previousRevisionId: string | undefined, activity: FileActivityInput): Promise<void> {
+    const attachment = (await this.getResourceAttachment(revision.attachmentId));
+    if (!attachment) return;
+    const actor = validActor(activity.actor) ? activity.actor : revision.createdByTaskId ? `task:${revision.createdByTaskId}` : undefined;
+    if (!actor) throw new Error('file activity needs who made the change (user:<id> or task:<id>)');
+    const changes = foldChanges(activity.changes.flatMap((change) => {
+      const path = normalActivityPath(change.path);
+      const fromPath = change.fromPath === undefined ? undefined : normalActivityPath(change.fromPath);
+      return path === undefined || (change.fromPath !== undefined && fromPath === undefined) ? []
+        : [{ ...change, path, ...(fromPath !== undefined ? { fromPath } : {}) }];
+    }));
+    if (changes.length) (await insertFileActivity(this.db, { projectId: attachment.projectId, place: attachment.id, version: revision.id,
+      ...(previousRevisionId ? { previousVersion: previousRevisionId } : {}), at: revision.createdAt, actor,
+      via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), ...(activity.changes.length > FILE_ACTIVITY_ROWS_MAX ? { folded: true } : {}), changes }));
+    // What it restored from Trash leaves Trash with it (wiki planned/files-drive D4).
+    if (activity.restores?.length) (await leaveTrash(this.db, activity.restores.map((restored) => ({ activityId: restored.id, projectId: attachment.projectId,
+      place: attachment.id, how: 'restored' as const, version: revision.id, path: restored.path, at: revision.createdAt, actor }))));
+  }
+
+  /** Make a revision current if the current one is still `expectedRevisionId`; `activity`: what it changed, recorded with it (D2). */
+  async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string, activity?: FileActivityInput): Promise<ResourceAttachment> {
     return this.db.transaction(async () => {
 
     // Deleting an unreferenced revision holds the attachment too.
@@ -9960,6 +10093,7 @@ export class Store {
       : (await this.db.prepare('UPDATE resource_attachments SET currentRevisionId=?, updatedAt=? WHERE id=? AND currentRevisionId=?')
         .run(revisionId, now, attachmentId, expectedRevisionId));
     if (!Number(result.changes)) throw new Error('resource baseline changed before publish; review the newer revision and retry');
+    if (activity) (await this.recordFileActivity(revision, expectedRevisionId, activity));
     return (await this.getResourceAttachment(attachmentId))!;
   
     });
@@ -10064,37 +10198,109 @@ export class Store {
   async storageLocationUsage(locationId: string): Promise<StorageLocationUsage> {
     const location = (await this.getStorageLocation(locationId));
     if (!location) throw new Error('storage location not found');
+    const retainedBytes = await this.retainedBytesIn(location.organizationId, locationId, location.kind === 'managed');
+    const quotaBytes = (await this.storageLocationQuotaBytes(location));
+    return { locationId, retainedBytes, quotaBytes,
+      ...(quotaBytes == null ? {} : { availableBytes: Math.max(0, quotaBytes - retainedBytes) }) };
+  }
+
+  /**
+   * A location's usage for a decision that refuses (or deletes) when
+   * `over(usage)`: the running totals, which can only be stale for a day
+   * (wiki features/managed-storage § Usage totals). When they say over, the
+   * organization's totals are recounted from their file rows first
+   * (recountRepositoryUsage) and the usage read again, so a stale total never
+   * refuses: only the exact one can. The fast path is unchanged.
+   */
+  async storageLocationUsageForQuota(locationId: string, over: (usage: StorageLocationUsage) => boolean): Promise<StorageLocationUsage> {
+    const usage = await this.storageLocationUsage(locationId);
+    if (!over(usage)) return usage;
+    await this.recountRepositoryUsage((await this.getStorageLocation(locationId))!.organizationId);
+    return this.storageLocationUsage(locationId);
+  }
+
+  /** Whether `bytes` more fit the organization's managed storage (no location yet, or no limit: yes), on exact totals. */
+  async managedStorageFits(organizationId: string, bytes: number): Promise<boolean> {
+    const location = (await this.listStorageLocations(organizationId)).find((candidate) => candidate.kind === 'managed');
+    const fits = (usage: StorageLocationUsage) => usage.availableBytes === undefined || usage.availableBytes >= bytes;
+    return !location || fits(await this.storageLocationUsageForQuota(location.id, (usage) => !fits(usage)));
+  }
+
+  /** Recounts that refusals of the same organization share: running, or finished within RECOUNT_SERVES_MS. */
+  private usageRecounts = new Map<string, { done: Promise<void>; at?: number }>();
+
+  /**
+   * Recount one organization's repository totals from its file rows and
+   * correct any that drifted, each under its row's lock: the daily repair
+   * (checkRepositoryUsage), scoped to that organization. A refusal arriving
+   * while one runs, or within RECOUNT_SERVES_MS after, is served by it: the
+   * totals were exact then and every write since kept them. Inside a
+   * transaction it runs in it (and its corrections commit or roll back with it).
+   */
+  async recountRepositoryUsage(organizationId: string): Promise<void> {
+    if (this.db.inTransaction()) { await checkRepositoryUsage(this.db, { repair: true, organizationId }); return; }
+    const now = Date.now();
+    const recent = this.usageRecounts.get(organizationId);
+    if (recent && (recent.at === undefined || now - recent.at < RECOUNT_SERVES_MS)) return recent.done;
+    for (const [id, entry] of this.usageRecounts) if (entry.at !== undefined && now - entry.at >= RECOUNT_SERVES_MS) this.usageRecounts.delete(id);
+    const entry: { done: Promise<void>; at?: number } = { done: Promise.resolve() };
+    entry.done = checkRepositoryUsage(this.db, { repair: true, organizationId }).then(
+      () => { entry.at = Date.now(); },
+      (error) => { this.usageRecounts.delete(organizationId); throw error; });
+    this.usageRecounts.set(organizationId, entry);
+    return entry.done;
+  }
+
+  /** A write whose quota check, inside its own transaction, reads the running
+   * totals: `write(false)` throws OverByTotals where it would refuse; then the
+   * organization is recounted (outside that transaction, so the correction
+   * stands either way) and `write(true)` decides on the exact totals. */
+  private async refusingOnlyWhenExact<T>(organizationId: string, write: (recounted: boolean) => Promise<T>): Promise<T> {
+    try { return await write(false); }
+    catch (error) { if (!(error instanceof OverByTotals)) throw error; }
+    await this.recountRepositoryUsage(organizationId);
+    return write(true);
+  }
+
+  /** What the organization's managed storage holds against its limit, also
+   * before its location row exists (it is made on first use; a read never
+   * makes it): then what it holds was recorded without a location. */
+  async managedStorageUsage(organizationId: string): Promise<{ retainedBytes: number; quotaBytes?: number }> {
+    const managed = (await this.listStorageLocations(organizationId)).find((location) => location.kind === 'managed');
+    if (managed) return this.storageLocationUsage(managed.id);
+    const quotaBytes = this.hosted ? (await this.organizationEntitlements(organizationId)).storageQuotaBytes ?? undefined : undefined;
+    return { retainedBytes: await this.retainedBytesIn(organizationId, null, true), ...(quotaBytes == null ? {} : { quotaBytes }) };
+  }
+
+  /** Bytes stored in one location of an organization (`null`: managed storage without a location row). */
+  private async retainedBytesIn(organizationId: string, locationId: string | null, managed: boolean): Promise<number> {
     let retainedBytes = Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_snapshot_chunks WHERE organizationId=? AND storageLocationId=?`)
-      .get(location.organizationId, locationId)) as any)?.bytes ?? 0);
-    // Resource repositories: every file but the locks restic keeps while it works.
-    retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_repository_files WHERE organizationId=? AND kind<>'locks'
-      AND (storageLocationId=? OR (storageLocationId IS NULL AND ?=1))`)
-      .get(location.organizationId, locationId, location.kind === 'managed' ? 1 : 0)) as { bytes?: number } | undefined)?.bytes ?? 0);
-    if (location.kind === 'managed') {
+      FROM resource_snapshot_chunks WHERE organizationId=? AND ${locationId == null ? 'storageLocationId IS NULL' : 'storageLocationId=?'}`)
+      .get(...[organizationId, ...(locationId == null ? [] : [locationId])])) as any)?.bytes ?? 0);
+    // Resource repositories: every file but the locks restic keeps while it
+    // works, from their running totals (a few rows, not one per file).
+    retainedBytes += await locationRepositoryBytes(this.db, organizationId, locationId ?? '', managed);
+    if (managed) {
       retainedBytes += Number(((await this.db.prepare('SELECT COALESCE(SUM(bytes), 0) bytes FROM promoted_artifacts WHERE organizationId=?')
-        .get(location.organizationId)) as any)?.bytes ?? 0);
+        .get(organizationId)) as any)?.bytes ?? 0);
       // Repositories tavya hosts (world/hosted-git.ts): their stored packs.
       retainedBytes += Number(((await this.db.prepare('SELECT COALESCE(SUM(bytes), 0) bytes FROM hosted_repositories WHERE organizationId=?')
-        .get(location.organizationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
+        .get(organizationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
       // A checkpoint queued for deletion no longer counts: its object goes with
       // the next lifecycle sweep.
       retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
         FROM world_checkpoints WHERE projectId IN (SELECT id FROM projects WHERE organizationId=?)
         AND json_extract(manifest, '$.filesystemDelta.storageLocationId') IS NULL
         AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
-        .get(location.organizationId)) as any)?.bytes ?? 0);
+        .get(organizationId)) as any)?.bytes ?? 0);
     }
     // A chunked checkpoint's chunks are counted above; its manifest is counted
     // here, unless it is queued for deletion.
-    retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
+    if (locationId != null) retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
       FROM world_checkpoints WHERE json_extract(manifest, '$.filesystemDelta.storageLocationId')=?
       AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
       .get(locationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
-    const quotaBytes = (await this.storageLocationQuotaBytes(location));
-    return { locationId, retainedBytes, quotaBytes,
-      ...(quotaBytes == null ? {} : { availableBytes: Math.max(0, quotaBytes - retainedBytes) }) };
+    return retainedBytes;
   }
 
   async backfillManagedStorageLocation(organizationId: string, locationId: string): Promise<void> {
@@ -10111,7 +10317,7 @@ export class Store {
    * because a world that cannot checkpoint cannot park (it keeps running). */
   async reserveStorageUpload(uploadId: string, organizationId: string, storageLocationId: string,
     bytes: number, expiresAt: number, options: { enforceQuota?: boolean } = {}): Promise<void> {
-    return this.db.transaction(async () => {
+    return this.refusingOnlyWhenExact(organizationId, (recounted) => this.db.transaction(async () => {
 
     if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('invalid storage upload reservation');
     // Usage plus pending reservations is checked against the quota under the
@@ -10125,15 +10331,17 @@ export class Store {
       const total = retained + Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
         FROM storage_upload_reservations WHERE storageLocationId=? AND uploadId<>?`)
         .get(storageLocationId, uploadId)) as any)?.bytes ?? 0) + bytes;
-      if (options.enforceQuota !== false && quotaBytes != null && total > quotaBytes)
+      if (options.enforceQuota !== false && quotaBytes != null && total > quotaBytes) {
+        if (!recounted) throw new OverByTotals();
         throw new Error(`managed upload quota exceeded (${total} retained or pending bytes, ${quotaBytes} byte limit)`);
+      }
       (await this.db.prepare(`INSERT INTO storage_upload_reservations (uploadId, organizationId, storageLocationId, bytes, expiresAt)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(uploadId) DO UPDATE SET bytes=excluded.bytes, expiresAt=excluded.expiresAt`)
         .run(uploadId, organizationId, storageLocationId, bytes, expiresAt));
       (await this.db.exec('COMMIT'));
-    } catch (error) { (await this.db.exec('ROLLBACK')); throw error; }
+    } catch (error) { if (!(error instanceof OverByTotals)) (await this.db.exec('ROLLBACK')); throw error; }
   
-    });
+    }));
   }
 
   async releaseStorageUpload(uploadId: string): Promise<void> {
@@ -10146,7 +10354,7 @@ export class Store {
 
   async retainResourceChunks(organizationId: string, chunks: Array<{ id: string; bytes: number }>, storageLocationId?: string,
     options: { enforceQuota?: boolean } = {}): Promise<void> {
-    return this.db.transaction(async () => {
+    return this.refusingOnlyWhenExact(organizationId, (recounted) => this.db.transaction(async () => {
 
     const insert = this.db.prepare(`INSERT INTO resource_snapshot_chunks (organizationId, chunkId, storageLocationId, refs, bytes)
       VALUES (?, ?, ?, 1, ?) ON CONFLICT(organizationId, chunkId) DO UPDATE SET refs=resource_snapshot_chunks.refs+1`);
@@ -10164,8 +10372,10 @@ export class Store {
         // The same total the quota is shown against: chunks, and for managed
         // storage also artifacts and checkpoints.
         const { retainedBytes: used, quotaBytes } = (await this.storageLocationUsage(storageLocationId));
-        if (quotaBytes != null && used + newBytes > quotaBytes)
+        if (quotaBytes != null && used + newBytes > quotaBytes) {
+          if (!recounted) throw new OverByTotals();
           throw new Error(`managed storage quota exceeded (${used + newBytes} bytes requested, ${quotaBytes} byte limit)`);
+        }
       }
       // A capture retains a reused baseline chunk without writing it again, so
       // a delete of that chunk still pending since its release must not purge it.
@@ -10176,9 +10386,9 @@ export class Store {
       }
       (await this.db.exec('COMMIT'));
     }
-    catch (error) { (await this.db.exec('ROLLBACK')); throw error; }
+    catch (error) { if (!(error instanceof OverByTotals)) (await this.db.exec('ROLLBACK')); throw error; }
   
-    });
+    }));
   }
 
   /** A resource repository's file, as its server recorded it (world/resource-repository.ts). */
@@ -10200,12 +10410,50 @@ export class Store {
       .all(attachmentId)) as Array<{ repository: string; kind: string; name: string }>;
   }
 
+  /** Record a repository file and, in the same transaction, add it to its resource's stored total (a retried upload of the same file adds nothing). */
   async recordRepositoryFile(file: { repository: string; attachmentId: string; organizationId: string; storageLocationId?: string;
     kind: string; name: string; bytes: number; content?: string }): Promise<void> {
-    (await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
-      (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.kind, file.name, file.bytes,
-        file.content ?? null, Date.now()));
+    await this.db.transaction(async () => {
+      const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
+        (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.kind, file.name, file.bytes,
+          file.content ?? null, Date.now())) as { changes?: number };
+      if (Number(inserted?.changes ?? 0) > 0) await countRepositoryFile(this.db, file, 1);
+    });
+  }
+
+  /** Up (boot): every resource's stored total, computed once from its file rows. */
+  async migrateRepositoryUsage(force = false): Promise<void> {
+    await this.db.exec(REPOSITORY_USAGE_TABLES);
+    await this.db.transaction(async () => {
+      await this.db.lock('store-migration');
+      if (!force && await this.kvGet(REPOSITORY_USAGE_MARKER)) return;
+      await computeRepositoryUsage(this.db);
+      await this.kvSet(REPOSITORY_USAGE_MARKER, String(Date.now()));
+    });
+  }
+
+  /** Down: drop the totals and their marker; the next up (boot) computes them again. */
+  async revertRepositoryUsage(): Promise<void> {
+    await this.db.transaction(async () => {
+      await this.db.lock('store-migration');
+      await dropRepositoryUsage(this.db);
+      await this.kvDelete(REPOSITORY_USAGE_MARKER);
+    });
+  }
+
+  /** Every resource repository's stored bytes in the organization's managed storage, from the running totals. */
+  async managedRepositoryBytes(organizationId: string): Promise<number> {
+    const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
+      .get(organizationId)) as { id?: string } | undefined)?.id ?? '';
+    return locationRepositoryBytes(this.db, organizationId, managed, true);
+  }
+
+  /** Each project's stored data in the organization's managed storage, from the running totals. */
+  async managedRepositoryBytesByProject(organizationId: string): Promise<Map<string, number>> {
+    const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
+      .get(organizationId)) as { id?: string } | undefined)?.id ?? null;
+    return managedRepositoryBytesByProject(this.db, organizationId, managed);
   }
 
   /** Every restic repository that was created (has its config). */
@@ -10273,15 +10521,20 @@ export class Store {
    * refreshes a live lock every 5 minutes and counts one 30 minutes old as
    * stale, yet still refuses to work beside it until `restic unlock`. */
   async expireRepositoryLocks(repository: string, before: number): Promise<number> {
+    // Locks never count toward the totals.
     const result = (await this.db.prepare("DELETE FROM resource_repository_files WHERE repository=? AND kind='locks' AND createdAt < ?")
       .run(repository, before)) as { changes?: number };
     return Number(result?.changes ?? 0);
   }
 
   async deleteRepositoryFile(repository: string, kind: string, name: string): Promise<boolean> {
-    const result = (await this.db.prepare('DELETE FROM resource_repository_files WHERE repository=? AND kind=? AND name=?')
-      .run(repository, kind, name)) as { changes?: number };
-    return Number(result?.changes ?? 0) > 0;
+    return this.db.transaction(async () => {
+      const removed = (await this.db.prepare(`DELETE FROM resource_repository_files WHERE repository=? AND kind=? AND name=?
+        RETURNING attachmentId, organizationId, storageLocationId, kind, bytes`).get(repository, kind, name)) as
+        { attachmentId: string; organizationId: string; storageLocationId: string | null; kind: string; bytes: number } | undefined;
+      if (removed) await countRepositoryFile(this.db, removed, -1);
+      return Boolean(removed);
+    });
   }
 
   async releaseResourceChunks(organizationId: string, chunkIds: string[]): Promise<string[]> {
@@ -10664,7 +10917,7 @@ export class Store {
       // Targeted checks, not referencedResourceRevisionIds(): this runs once per deletion.
       const attachment = (await this.getResourceAttachment(revision.attachmentId));
       const current = attachment?.currentRevisionId === id;
-      if ((current && !options.allowCurrent) || (await this.resourceRevisionReferencedBesidesCurrent(id))) return undefined;
+      if ((current && !options.allowCurrent) || (await this.resourceRevisionReferencedBesidesCurrent(id, attachment?.projectId))) return undefined;
       if (current) (await this.db.prepare('UPDATE resource_attachments SET currentRevisionId=NULL, updatedAt=? WHERE id=? AND currentRevisionId=?')
         .run(Date.now(), revision.attachmentId, id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE id=?').run(id));
@@ -10672,8 +10925,11 @@ export class Store {
     });
   }
 
-  private async resourceRevisionReferencedBesidesCurrent(id: string): Promise<boolean> {
+  private async resourceRevisionReferencedBesidesCurrent(id: string, projectId: string | undefined): Promise<boolean> {
     if ((await this.db.prepare("SELECT 1 FROM resource_leases WHERE state<>'released' AND revisionId=?").get(id))) return true;
+    // A Snapshot link (Share this version) of the project pinned it, unexpired: its project's links (idx_file_links_project).
+    if (projectId && (await this.db.prepare(`SELECT 1 FROM file_links WHERE projectId=? AND kind='snapshot' AND endedAt IS NULL
+      AND (expiresAt IS NULL OR expiresAt > ?) AND pins LIKE ?`).get(projectId, Date.now(), `%"${id}"%`))) return true;
     if ((await this.db.prepare('SELECT 1 FROM world_checkpoints WHERE manifest LIKE ?').get(`%"revisionId":"${id}"%`))) return true;
     if ((await this.kvEntries('resource-checkpoint:')).some((entry) => entry.value.includes(`"revisionId":"${id}"`))) return true;
     if ((await this.kvEntries('resource-pull-request:')).some((entry) => entry.value.includes(`"${id}"`))) return true;
@@ -10717,18 +10973,13 @@ export class Store {
       .map((row) => ({ ...row, bytes: Number(row.bytes), createdAt: Number(row.createdAt), expiresAt: row.expiresAt == null ? undefined : Number(row.expiresAt) }));
     const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
       .get(organizationId)) as { id?: string } | undefined)?.id ?? null;
-    const repositoryBytes = new Map(((await this.db.prepare(`SELECT attachmentId, COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_repository_files WHERE organizationId=? AND kind<>'locks'
-        AND (storageLocationId=? OR storageLocationId IS NULL) GROUP BY attachmentId`)
-      .all(organizationId, managed)) as Array<{ attachmentId: string; bytes: number }>)
-      .map((row) => [String(row.attachmentId), Number(row.bytes)] as const));
+    const repositoryBytes = await managedRepositoryBytesByAttachment(this.db, organizationId, managed);
     return { attachments, repositoryBytes, revisions, checkpoints: checkpoints.filter((checkpoint) => !queued.has(checkpoint.id)), artifacts };
   }
 
   /** What one resource's repository stores, every version deduplicated. */
   async resourceStoredBytes(attachmentId: string): Promise<number> {
-    return Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes FROM resource_repository_files
-      WHERE attachmentId=? AND kind<>'locks'`).get(attachmentId)) as { bytes?: number } | undefined)?.bytes ?? 0);
+    return attachmentRepositoryBytes(this.db, attachmentId);
   }
 
   /** When an organization's managed storage first exceeded its quota, and which
@@ -13102,6 +13353,31 @@ export class Store {
     });
   }
 
+  /**
+   * Record events whose key names one occurrence for good (a file added in a
+   * version: src/domain/file-events.ts): each new key is one event, and one
+   * recorded before is left as it is — not counted, not offered again. Many
+   * at once, in multi-row inserts. Answers the events that are new.
+   */
+  async recordProjectEventsOnce(inputs: readonly ProjectEventRecord[]): Promise<ProjectEvent[]> {
+    const created: ProjectEvent[] = [];
+    for (let start = 0; start < inputs.length; start += 400) {
+      const slice = inputs.slice(start, start + 400);
+      const params: unknown[] = [];
+      for (const input of slice) {
+        const receivedAt = input.receivedAt ?? Date.now();
+        params.push(newId('pev'), input.organizationId, input.projectId, input.source, input.type, input.key, input.subject ?? null, input.occurredAt,
+          receivedAt, JSON.stringify(input.payload), input.origin, input.hops, 1, receivedAt, input.actsAs ?? null);
+      }
+      const rows = await this.db.transaction(() => this.db.prepare(`INSERT INTO project_events
+        (id, organizationId, projectId, source, type, eventKey, subject, occurredAt, receivedAt, payload, origin, hops, count, lastSeenAt, actsAs)
+        VALUES ${slice.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(', ')}
+        ON CONFLICT (projectId, source, eventKey) DO NOTHING RETURNING *`).all(...params));
+      created.push(...rows.map(projectEventFromRow));
+    }
+    return created;
+  }
+
   async getProjectEvent(id: string): Promise<ProjectEvent | undefined> {
     const row = await this.db.prepare('SELECT * FROM project_events WHERE id=?').get(id);
     return row ? projectEventFromRow(row) : undefined;
@@ -14101,6 +14377,7 @@ export class Store {
     (await this.migrateSavedViews(true));
     (await this.migrateSharedSettings(true));
     (await this.migrateSettingsOwnedConfig(true));
+    (await this.migrateRepositoryUsage(true));
   
     });
   }
@@ -14115,7 +14392,7 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES, ...REPOSITORY_USAGE_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,

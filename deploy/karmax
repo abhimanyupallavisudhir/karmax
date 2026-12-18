@@ -30,7 +30,11 @@ note() { echo "• $*"; }
 # database for ~15 s (tavya-error d035db8d7325aeb6, 2026-11-17; wiki
 # incidents/lessons). Without attestations an unchanged image keeps its ID.
 # (Compose 5.3's per-service `provenance: false` does not reach the bake build.)
+# The deriver (thumbnails and previews, wiki ops/deriver) runs where
+# .turnkey.env says KARMAX_DERIVER=on: its Compose profile.
 dc() {
+  COMPOSE_PROFILES=${COMPOSE_PROFILES:-$([ "$(env_value KARMAX_DERIVER)" = on ] && echo deriver || true)} \
+  KARMAX_DERIVER_SOURCE=$(deriver_source) \
   BUILDX_NO_DEFAULT_ATTESTATIONS=1 \
   KARMAX_CADDYFILE_SHA256=$(sha256sum "$DEPLOY_DIR/Caddyfile" 2>/dev/null | cut -d' ' -f1) \
   KARMAX_REVISION=$(git -C "$ROOT_DIR" rev-parse --verify -q HEAD 2>/dev/null || true) \
@@ -128,6 +132,8 @@ prune_release_images() {
 # the previous revision from source, so neither is needed once the update is up.
 prune_build_cache() {
   docker image prune -f >/dev/null || true
+  # A deriver no longer run here (turned off, or rolled back to a commit without one): its image goes too.
+  has_service deriver || docker image rm "$(deriver_image)" >/dev/null 2>&1 || true
   docker builder prune -f --max-used-space 8gb >/dev/null 2>&1 \
     || docker builder prune -f --keep-storage 8gb >/dev/null 2>&1 \
     || docker builder prune -f --filter until=72h >/dev/null || true
@@ -211,9 +217,30 @@ ensure_secrets() (
 # are pinned and not re-pulled, and builds carry no attestations (dc), so an
 # unchanged image keeps its ID and its container is not recreated.
 build_images() {
-  if [ "${1:-}" = --pull ]; then dc build --pull app && dc build postgresql caddy
-  else dc build app postgresql caddy
+  if [ "${1:-}" = --pull ]; then dc build --pull app && dc build postgresql caddy || return
+  else dc build app postgresql caddy || return
   fi
+  build_deriver
+}
+
+# The deriver's image (deploy/Deriver.Dockerfile): built here, only when what it
+# is made of changed — its image is labelled with the hash of the Dockerfile and
+# the converter host, and a matching label builds nothing, so its container is
+# never recreated by an update that did not change it, whatever the build cache
+# kept. Nothing when the checkout has no deriver service or it is not turned on
+# (a rollback to an older commit, a self-host that did not opt in).
+deriver_image() { printf '%s-deriver\n' "${COMPOSE_PROJECT_NAME:-karmax}"; }
+deriver_source() {
+  cat "$DEPLOY_DIR/Deriver.Dockerfile" "$ROOT_DIR/src/world/derive/converter-host.mjs" 2>/dev/null | sha256sum | cut -c1-16
+}
+has_service() { dc config --services 2>/dev/null | grep -qx "$1"; }
+build_deriver() {
+  has_service deriver || return 0
+  want=$(deriver_source)
+  have=$(docker image inspect --format '{{ index .Config.Labels "karmax.deriver-source" }}' "$(deriver_image)" 2>/dev/null || true)
+  [ "$want" != "$have" ] || return 0
+  note 'Building the deriver image (converters for thumbnails and previews)…'
+  dc build deriver
 }
 
 # A release image is the app image CI built once for a commit, named by digest
@@ -237,7 +264,7 @@ check_release_image() {
   built_from=$(image_revision "$1")
   [ "$built_from" = "$2" ] || die "release image $1 was built from ${built_from:-an unknown commit}, not $2"
 }
-use_release_image() { docker tag "$1" "$(app_image)" && dc build postgresql caddy; }
+use_release_image() { docker tag "$1" "$(app_image)" && dc build postgresql caddy && build_deriver; }
 # The image `up` runs: the recorded release image while it is this checkout's
 # commit, so restarting an instance never swaps tested bytes for a local build.
 recorded_release_image() {
@@ -1434,6 +1461,7 @@ Usage: ./deploy/karmax COMMAND
   doctor                       Validate configuration, containers, DNS, and HTTPS
   status                       Show service health
   logs [SERVICE]               Follow logs (app by default)
+  restart SERVICE              Restart one service in place (e.g. deriver)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
   prune-images                 Remove release images older than the running and rollback ones
@@ -1474,6 +1502,7 @@ case "$command" in
   doctor) cmd_doctor "$@" ;;
   status) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc ps ;;
   logs) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc logs -f --tail=200 "${1:-app}" ;;
+  restart) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; [ -n "${1:-}" ] || die 'usage: restart SERVICE'; dc restart "$1" ;;
   backup) cmd_backup "$@" ;;
   prune-backups) prune_backups ;;
   prune-images) need_docker; prune_release_images ;;

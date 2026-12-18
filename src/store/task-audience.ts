@@ -50,6 +50,26 @@ function* taskMetadata(id: string): Read<AudienceTask | undefined> {
     lastView: row.lastView ? JSON.parse(row.lastView) : undefined } : undefined;
 }
 
+/**
+ * The person a task acts for: its creator, followed back through the tasks
+ * (and authorized agents, which are tasks) whose agents created it, to a
+ * person (`@creator`'s walk). Nothing when the chain ends elsewhere: a task
+ * that is gone, a team, or a loop.
+ */
+export function* taskPerson(taskOrId: AudienceTask | string): Read<string | undefined> {
+  let candidate = typeof taskOrId === 'string' ? yield* taskMetadata(taskOrId) : taskOrId;
+  const visited = new Set<string>();
+  while (candidate && !visited.has(candidate.id)) {
+    visited.add(candidate.id);
+    const creator: TaskRecord['createdBy'] = candidate.createdBy;
+    if (creator?.kind === 'user') return creator.userId;
+    // An Avatar is a task: its creator is the creator's creator.
+    candidate = creator?.kind === 'task-agent' ? yield* taskMetadata(creator.taskId)
+      : creator?.kind === 'avatar' ? yield* taskMetadata(creator.avatarId) : undefined;
+  }
+  return undefined;
+}
+
 export function* humanAudience(taskOrId: AudienceTask | string, requested?: string[]): Read<string[]> {
   const task = typeof taskOrId === 'string' ? yield* taskMetadata(taskOrId) : taskOrId;
   if (!task) return [];
@@ -60,18 +80,9 @@ export function* humanAudience(taskOrId: AudienceTask | string, requested?: stri
   const users = new Set<string>();
   for (const selector of audience) {
     if (selector === '@creator') {
-      const before = users.size;
-      let candidate: AudienceTask | undefined = task;
-      const visited = new Set<string>();
-      while (candidate && !visited.has(candidate.id)) {
-        visited.add(candidate.id);
-        const creator: TaskRecord['createdBy'] = candidate.createdBy;
-        if (creator?.kind === 'user') { users.add(creator.userId); break; }
-        // An Avatar is a task: its creator is the creator's creator.
-        candidate = creator?.kind === 'task-agent' ? yield* taskMetadata(creator.taskId)
-          : creator?.kind === 'avatar' ? yield* taskMetadata(creator.avatarId) : undefined;
-      }
-      if (users.size === before) for (const member of yield* organizationMembers(project.organizationId))
+      const person = yield* taskPerson(task);
+      if (person) users.add(person);
+      else for (const member of yield* organizationMembers(project.organizationId))
         if (member.role === 'owner') users.add(member.userId);
     } else if (selector === '@all' || selector === '@owners') {
       for (const member of yield* organizationMembers(project.organizationId))

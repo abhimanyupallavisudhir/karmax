@@ -4,6 +4,7 @@ import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
+import { IMPORT_FILES, importFilesRequest } from './import-files-tool.js';
 import { KarmaxApi, CapabilityError } from './api.js';
 import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, PLATFORM_API_CATALOG } from './catalog.js';
 import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provider, type Urgency } from '../domain/types.js';
@@ -21,6 +22,7 @@ import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVe
 import { type FormerMemoryTool, MEMORY_PATH_DESCRIPTION, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, formerNameDescription } from '../domain/memory-tools.js';
 import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { READ_PROJECT_FILES, readProjectFilesRoute } from '../domain/project-file-ref.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { historyTime } from './task-history.js';
 
@@ -134,6 +136,7 @@ export interface PlatformOps {
   importTaskBranch(sourceTaskId: string, attempt?: number): Promise<unknown>;
   listTaskFiles(task: string, a: { path?: string; attempt?: number }): Promise<unknown>;
   readTaskFile(task: string, a: { path: string; attempt?: number; offset?: number; limit?: number }): Promise<unknown>;
+  readProjectFiles(a: { project_id: string; path: string; offset?: number; length?: number; recursive?: boolean; extracted?: boolean; encoding?: 'base64' }): Promise<unknown>;
   searchTaskFiles(task: string, a: { query: string; path?: string; attempt?: number }): Promise<unknown>;
   searchHistory(a: { task?: string; query: string; kind?: 'message' | 'step'; limit?: number }): Promise<unknown>;
   readHistory(a: { task?: string; around?: string; before?: number; after?: number; from?: string; to?: string; last?: number;
@@ -238,6 +241,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     importTaskBranch: (sourceTaskId, attempt) => api.importTaskBranch(getToken(), sourceTaskId, attempt !== undefined ? { attempt } : {}),
     listTaskFiles: (task, a) => api.listTaskFiles(getToken(), task, a),
     readTaskFile: (task, a) => api.readTaskFile(getToken(), task, a),
+    readProjectFiles: async () => { throw new Error('reading project files requires the gateway-backed platform MCP'); },
     searchTaskFiles: (task, a) => api.searchTaskFiles(getToken(), task, a),
     searchHistory: ({ task, ...a }) => api.searchTaskHistory(getToken(), task ?? '', a),
     readHistory: ({ task, from, to, ...a }) => api.readTaskHistory(getToken(), task ?? '',
@@ -387,6 +391,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     importTaskBranch: (sourceTaskId, attempt) => req('/api/agent/git/import', { method: 'POST', body: JSON.stringify({ sourceTaskId, attempt }) }),
     listTaskFiles: (task, a) => req(taskFilesRoute(task, taskFilesQuery(a, ['path', 'attempt']))),
     readTaskFile: (task, a) => req(taskFilesRoute(task, `/read${taskFilesQuery(a, ['path', 'attempt', 'offset', 'limit'])}`)),
+    readProjectFiles: (a) => req(readProjectFilesRoute(a)),
     searchTaskFiles: (task, a) => req(taskFilesRoute(task, `/search${taskFilesQuery({ q: a.query, path: a.path, attempt: a.attempt }, ['q', 'path', 'attempt'])}`)),
     searchHistory: ({ task, query, ...a }) => req(historyRoute(task, '/search', { q: query, ...a })),
     readHistory: ({ task, ...a }) => req(historyRoute(task, '', a)),
@@ -935,6 +940,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       offset: z.number().int().positive().optional().describe('First line to read (1-based); for files over 256 KB.'),
       limit: z.number().int().positive().optional().describe('How many lines.') },
   }, async (a) => wrap(async () => taskFileToolAnswer('read', await ops.readTaskFile(a.task, a))));
+  server.registerTool('read_project_files', {
+    description: READ_PROJECT_FILES,
+    inputSchema: { project_id: z.string().describe('The project (its id).'),
+      path: z.string().describe('A file or folder, from the project\'s Files root; "" for the root.'),
+      offset: z.number().int().nonnegative().optional().describe('Where to start: a byte of a file, a character of extracted text, an entry of a folder (default 0).'),
+      length: z.number().int().positive().optional().describe('How much: bytes (default 64 KiB, at most 256 KiB), characters, or entries (default 200, at most 1,000).'),
+      recursive: z.boolean().optional().describe('A folder: list every file under it, not just its entries.'),
+      extracted: z.boolean().optional().describe('A file: the text extracted from it (PDF, Office, OCR) instead of its bytes.'),
+      encoding: z.enum(['base64']).optional().describe('A file that is not text: its bytes as base64.') },
+  }, async (a) => wrap(async () => (await ops.readProjectFiles(a))));
   server.registerTool('list_task_files', {
     description: LIST_TASK_FILES,
     inputSchema: { task: z.string().describe(TASK_FILES_TASK), path: z.string().optional().describe('The folder; omit for the world root.'),
@@ -969,6 +984,15 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'Fetch the latest upstream base/target branch into refs/remotes/origin without placing Git credentials in this world. Returns refreshed refs plus per-repository skipped/errors diagnostics for any partial failure.',
     inputSchema: { branch: z.string().optional() },
   }, async (a) => wrap(async () => (await ops.refreshUpstream(a.branch))));
+  server.registerTool('import_files', {
+    description: IMPORT_FILES,
+    inputSchema: { action: z.enum(['accounts', 'folders', 'start', 'status', 'list', 'cancel', 'resume']), projectId: z.string(),
+      connection: z.string().optional().describe('The account (from accounts).'), folder: z.string().optional().describe('A folder id of the account (from folders); omitted: its top.'),
+      to: z.string().optional().describe('start: the Files folder it lands in; omitted: the project top level.'), import: z.string().optional().describe('The import (from start or list).') },
+  }, async (a) => wrap(async () => {
+    const [method, path, body] = importFilesRequest(a);
+    return ops.platformRequest(method, path, body);
+  }));
   server.registerTool('verify_resource_revision', {
     description: 'Read and decrypt an exact historical project resource snapshot on the server. Requires project:settings:read for projectId. Returns validated root digest/totals and bounded per-file SHA256/byte evidence; no keys, object refs or plaintext. Reads at most 1000 files and 256 MiB per page (default 100 files). Follow nextOffset on the same revision; status complete means the entire tree was byte-verified in this call, partial covers only returned files, failed means unreadable/corrupt storage or invalid offset. A byte-limit with no progress requires another verification facility for that oversized file. Does not change the resource head or leases.',
     inputSchema: { projectId: z.string(), resourceId: z.string(), revisionId: z.string(),

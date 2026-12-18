@@ -1,0 +1,76 @@
+{
+  "what": "tavya in File Explorer (desktop/sync/windows, the Cloud Files layer over the desktop sync engine): tavya-files bench on GitHub Actions' Windows runner",
+  "task": "#1550 (F4)",
+  "run": "https://github.com/abhimanyupallavisudhir/karmax/actions/runs/50055235496",
+  "commit": "06e136049 (listing and download code identical to the branch's final state)",
+  "machine": "windows-2025 runner, 4 vCPU, Windows 10.0.26100.34034",
+  "remote": "the engine's in-memory tavya (tavya_sync::memory): measures what Windows and the layer add; the server's share is files-sync-engine-2026-12-17.json (Linux, real gateway)",
+  "command": "tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder %USERPROFILE%\\tavya-bench",
+  "withRealtimeScan": {
+    "list": {
+      "files": 100000,
+      "firstOpenMs": 88724,
+      "againMs": 86,
+      "split": {
+        "engineMs": 8432,
+        "placeholdersMs": 80195,
+        "of_which_indexMs": 659
+      }
+    },
+    "apply": {
+      "rows": 10000,
+      "signalToPlaceholdersMs": 5946
+    },
+    "open": {
+      "sizeGiB": 5,
+      "first1MiBMs": 49.6,
+      "last1MiBMs": 77.5,
+      "range64MiBMs": 1763,
+      "readMiBps": 36.3,
+      "wholeFileEstimateS": 141,
+      "onDiskAfterMiB": 73
+    },
+    "providerPeakMiB": 172
+  },
+  "withoutRealtimeScan": {
+    "list": {
+      "files": 100000,
+      "firstOpenMs": 81872,
+      "againMs": 81,
+      "split": {
+        "engineMs": 8300,
+        "placeholdersMs": 73484,
+        "of_which_indexMs": 741
+      }
+    },
+    "apply": {
+      "rows": 10000,
+      "signalToPlaceholdersMs": 4765
+    },
+    "open": {
+      "sizeGiB": 5,
+      "first1MiBMs": 105.7,
+      "last1MiBMs": 3.3,
+      "range64MiBMs": 1416,
+      "readMiBps": 45.2,
+      "wholeFileEstimateS": 113,
+      "onDiskAfterMiB": 77
+    },
+    "providerPeakMiB": 176
+  },
+  "earlierRuns": {
+    "note": "same machine type, earlier code; first listing varies 54-89 s between runners, placeholders being ~90% of it",
+    "50048977389 (before in-flight read-ahead clipping)": {
+      "firstOpenMs": 67138,
+      "placeholdersMs": 54186,
+      "range64MiBMs": 4443,
+      "readMiBps": 14.4
+    },
+    "50044652884 (read-ahead only inside the optional range)": {
+      "firstOpenMs": 59910,
+      "placeholdersMs": 55200,
+      "range64MiBMs": 3150,
+      "readMiBps": 20.3
+    }
+  }
+}

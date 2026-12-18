@@ -1,0 +1,112 @@
+{
+  "rows": 1000000,
+  "projects": 2000,
+  "organizations": 200,
+  "people": 100000,
+  "runs": 201,
+  "host": "8 vCPU, 8 GB",
+  "at": "2026-12-13T22:17:41.779Z",
+  "sqlite": {
+    "filled": {
+      "rows": 1000000,
+      "seconds": 71.3
+    },
+    "timings": {
+      "A member’s Files request (two capability checks; no share lookup)": {
+        "median": 0.191,
+        "p95": 0.271
+      },
+      "Someone holding only shares (50 here, 5,000 in all): checks + grants + fences + organization": {
+        "median": 0.645,
+        "p95": 0.798
+      },
+      "The share part alone (fileShareRoots)": {
+        "median": 0.31,
+        "p95": 0.456
+      },
+      "The grants read alone (granteeProjectGrants)": {
+        "median": 0.1,
+        "p95": 0.133
+      },
+      "Someone with neither: refused after one empty read": {
+        "median": 0.342,
+        "p95": 0.421
+      },
+      "Shared with me, first page (50 of 5,000)": {
+        "median": 0.222,
+        "p95": 0.278
+      },
+      "Shared with me, next page": {
+        "median": 0.225,
+        "p95": 0.272
+      },
+      "A rename through Files (hold + carry), project of 509 grants": {
+        "median": 76.548,
+        "p95": 82.855
+      },
+      "Share a path with one person (upsert)": {
+        "median": 0.186,
+        "p95": 0.357
+      }
+    },
+    "plans": {
+      "Hot path: a person’s grants in a project (grantee, projectId)": "SEARCH file_grants USING INDEX idx_file_grants_grantee (grantee=? AND projectId=?)",
+      "Shared with me (grantee, createdAt)": "SEARCH file_grants USING INDEX idx_file_grants_shared (grantee=?)",
+      "Shared with me, next page (row-value cursor)": "SEARCH file_grants USING INDEX idx_file_grants_shared (grantee=? AND createdAt<?)",
+      "A move holds a project’s shares at a path: the project’s live grants (projectId prefix)": "SEARCH file_grants USING INDEX idx_file_grants_live (projectId=?)",
+      "Who a path is shared with (projectId, pathHash)": "SEARCH file_grants USING INDEX idx_file_grants_live (projectId=? AND pathHash=?)\nUSE TEMP B-TREE FOR ORDER BY"
+    }
+  },
+  "postgres": {
+    "version": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "filled": {
+      "rows": 1000000,
+      "seconds": 41
+    },
+    "timings": {
+      "A member’s Files request (two capability checks; no share lookup)": {
+        "median": 0.75,
+        "p95": 1.366
+      },
+      "Someone holding only shares (50 here, 5,000 in all): checks + grants + fences + organization": {
+        "median": 2.536,
+        "p95": 3.75
+      },
+      "The share part alone (fileShareRoots)": {
+        "median": 1.539,
+        "p95": 2.073
+      },
+      "The grants read alone (granteeProjectGrants)": {
+        "median": 0.277,
+        "p95": 0.355
+      },
+      "Someone with neither: refused after one empty read": {
+        "median": 1.553,
+        "p95": 2.08
+      },
+      "Shared with me, first page (50 of 5,000)": {
+        "median": 0.567,
+        "p95": 0.772
+      },
+      "Shared with me, next page": {
+        "median": 0.623,
+        "p95": 0.806
+      },
+      "A rename through Files (hold + carry), project of 489 grants": {
+        "median": 53.342,
+        "p95": 57.731
+      },
+      "Share a path with one person (upsert)": {
+        "median": 1.291,
+        "p95": 1.598
+      }
+    },
+    "plans": {
+      "Hot path: a person’s grants in a project (grantee, projectId)": "Index Scan using idx_file_grants_grantee on file_grants (actual time=0.017..0.028 rows=50 loops=1)\n  Index Cond: ((grantee = 'user:heavy'::text) AND (\"projectId\" = 'proj_mxmeopmm56de3813a6'::text))\n  Filter: ((\"endedAt\" IS NULL) AND ((\"expiresAt\" IS NULL) OR (\"expiresAt\" > '1797200405411'::bigint)))\n  Buffers: shared hit=4 read=1\nPlanning:\n  Buffers: shared hit=1",
+      "Shared with me (grantee, createdAt)": "Limit (actual time=0.012..0.046 rows=51 loops=1)\n  Buffers: shared hit=4 read=4\n  ->  Index Scan Backward using idx_file_grants_shared on file_grants (actual time=0.012..0.041 rows=51 loops=1)\n        Index Cond: (grantee = 'user:heavy'::text)\n        Filter: ((\"endedAt\" IS NULL) AND ((\"expiresAt\" IS NULL) OR (\"expiresAt\" > '1797200405412'::bigint)))\n        Rows Removed by Filter: 5\n        Buffers: shared hit=4 read=4\nPlanning:\n  Buffers: shared hit=1",
+      "Shared with me, next page (row-value cursor)": "Limit (actual time=0.016..0.039 rows=51 loops=1)\n  Buffers: shared hit=4 read=1\n  ->  Index Scan Backward using idx_file_grants_shared on file_grants (actual time=0.015..0.034 rows=51 loops=1)\n        Index Cond: ((grantee = 'user:heavy'::text) AND (\"createdAt\" <= '6895'::bigint) AND (ROW(\"createdAt\", id) < ROW('6895'::bigint, 'fg_ed9Ow540-4oC22tu'::text)))\n        Filter: ((\"endedAt\" IS NULL) AND ((\"expiresAt\" IS NULL) OR (\"expiresAt\" > '1797200405412'::bigint)))\n        Rows Removed by Filter: 6\n        Buffers: shared hit=4 read=1\nPlanning:\n  Buffers: shared hit=1",
+      "A move holds a project’s shares at a path: the project’s live grants (projectId prefix)": "Bitmap Heap Scan on file_grants (actual time=0.133..0.583 rows=489 loops=1)\n  Recheck Cond: ((\"projectId\" = 'proj_0'::text) AND (\"endedAt\" IS NULL))\n  Heap Blocks: exact=489\n  Buffers: shared hit=496\n  ->  Bitmap Index Scan on idx_file_grants_live (actual time=0.069..0.069 rows=489 loops=1)\n        Index Cond: (\"projectId\" = 'proj_0'::text)\n        Buffers: shared hit=7\nPlanning:\n  Buffers: shared hit=1",
+      "Who a path is shared with (projectId, pathHash)": "Limit (actual time=0.013..0.014 rows=1 loops=1)\n  Buffers: shared hit=4\n  ->  Sort (actual time=0.012..0.013 rows=1 loops=1)\n        Sort Key: \"createdAt\"\n        Sort Method: quicksort  Memory: 25kB\n        Buffers: shared hit=4\n        ->  Index Scan using idx_file_grants_live on file_grants (actual time=0.008..0.008 rows=1 loops=1)\n              Index Cond: ((\"projectId\" = 'proj_mxmeopmm56de3813a6'::text) AND (\"pathHash\" = 'ee741a9b91d48d632e68e09bd60ae456'::text))\n              Buffers: shared hit=4\nPlanning:\n  Buffers: shared hit=1"
+    }
+  }
+}

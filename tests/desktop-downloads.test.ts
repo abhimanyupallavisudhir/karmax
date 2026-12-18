@@ -12,7 +12,7 @@ const release = (tag: string, names: string[], extra: Record<string, unknown> = 
   ({ tag_name: tag, draft: false, prerelease: false, published_at: '2026-11-28T10:00:00Z', assets: names.map((name) => asset(tag, name)), ...extra });
 const files = (version: string) => [`tavya-${version}-universal.dmg`, `tavya-${version}-universal-mac.zip`, `tavya-${version}-universal-mac.zip.blockmap`,
   `tavya-${version}-x86_64.AppImage`, `tavya-${version}-arm64.AppImage`, `tavya_${version}_amd64.deb`, `tavya_${version}_arm64.deb`,
-  'latest-mac.yml', 'latest-linux.yml', 'latest-linux-arm64.yml'];
+  `tavya-${version}-setup-x64.exe`, `tavya-${version}-setup-x64.exe.blockmap`, 'latest-mac.yml', 'latest-linux.yml', 'latest-linux-arm64.yml', 'latest.yml'];
 const LIST = [
   release('cli-v1.9.0', ['tavya-linux-x64']),
   release('desktop-v1.3.0-beta.1', files('1.3.0-beta.1'), { prerelease: true }),
@@ -45,11 +45,14 @@ describe('DesktopReleases', () => {
     expect(releases.resolve('tavya-linux-x64.deb')).toMatch(/tavya_1\.1\.0_amd64\.deb$/);
     expect(releases.resolve('tavya-linux-arm64.deb')).toMatch(/tavya_1\.1\.0_arm64\.deb$/);
     expect(releases.resolve('latest-mac.yml')).toBe('https://github.com/o/r/releases/download/desktop-v1.1.0/latest-mac.yml');
+    // Windows: the installer by its stable name, and the feed its updater reads (latest.yml).
+    expect(releases.resolve('tavya-windows-x64.exe')).toMatch(/desktop-v1\.1\.0\/tavya-1\.1\.0-setup-x64\.exe$/);
+    expect(releases.resolve('latest.yml')).toBe('https://github.com/o/r/releases/download/desktop-v1.1.0/latest.yml');
     // An older version's file (electron-updater's differential download reads the old blockmap).
     expect(releases.resolve('tavya-1.0.0-universal-mac.zip.blockmap')).toMatch(/desktop-v1\.0\.0\/tavya-1\.0\.0-universal-mac\.zip\.blockmap$/);
     expect(releases.resolve('tavya-1.2.0-universal.dmg')).toBeNull();
     expect(releases.resolve('tavya-linux-x64')).toBeNull();
-    expect(Object.keys(DESKTOP_ALIASES).sort()).toEqual(['tavya-linux-arm64.AppImage', 'tavya-linux-arm64.deb', 'tavya-linux-x64.AppImage', 'tavya-linux-x64.deb', 'tavya-mac.dmg']);
+    expect(Object.keys(DESKTOP_ALIASES).sort()).toEqual(['tavya-linux-arm64.AppImage', 'tavya-linux-arm64.deb', 'tavya-linux-x64.AppImage', 'tavya-linux-x64.deb', 'tavya-mac.dmg', 'tavya-windows-x64.exe']);
   });
 
   it('caches, asks GitHub once for concurrent requests, and keeps the last answer when GitHub fails', async () => {
@@ -117,6 +120,7 @@ describe('serveDesktopDownload', () => {
         'tavya-linux-arm64.AppImage': { name: 'tavya-1.1.0-arm64.AppImage', size: 100 },
         'tavya-linux-x64.deb': { name: 'tavya_1.1.0_amd64.deb', size: 100 },
         'tavya-linux-arm64.deb': { name: 'tavya_1.1.0_arm64.deb', size: 100 },
+        'tavya-windows-x64.exe': { name: 'tavya-1.1.0-setup-x64.exe', size: 100 },
       },
     });
   });

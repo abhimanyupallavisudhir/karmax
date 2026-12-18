@@ -28,8 +28,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends age bash ca-certificates curl dumb-init gh git gnupg openssh-client python3 ripgrep util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /bin/bash karmax \
-    && mkdir -p /app /var/lib/karmax \
-    && chown -R karmax:karmax /var/lib/karmax
+    && mkdir -p /app /var/lib/karmax /run/derive \
+    && chown -R karmax:karmax /var/lib/karmax /run/derive \
+    && chmod 700 /run/derive
 
 WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules

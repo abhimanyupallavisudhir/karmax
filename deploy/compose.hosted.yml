@@ -27,6 +27,8 @@ services:
       KARMAX_HOST: 0.0.0.0
       KARMAX_PORT: 4505
       KARMAX_HOME: /var/lib/karmax
+      # The deriver's socket (below), when it runs; its directory holds sockets only.
+      KARMAX_DERIVE_SOCKET: ${KARMAX_DERIVER:+/run/derive/host.sock}
       # PostgreSQL-backed production cells isolate workflow work from HTTP.
       KARMAX_WORKER_MODE: ${KARMAX_WORKER_MODE:-process}
       # Empty uses the release's public prebuilt image; org/project choices win.
@@ -79,8 +81,44 @@ services:
       - s3_secret_key
     volumes:
       - karmax_data:/var/lib/karmax
+      - derive:/run/derive
     ports: ["127.0.0.1:4505:4505"]
     stop_grace_period: 60s
+
+  # Thumbnails and previews (wiki ops/deriver; features/project-files): the
+  # converters parse untrusted uploads, so they run here — no network, no
+  # secrets, no data, a read-only root. It shares one directory with the app,
+  # holding sockets only: its own, and per job the app's socket serving that
+  # file's bytes; the outputs come back on the request's connection. Each
+  # job works in its own scratch volume, which nothing else mounts. Opt in
+  # with KARMAX_DERIVER=on in .turnkey.env (tavya.io and staging do): it is
+  # the `deriver` profile, which deploy/karmax turns on; without it Files
+  # shows each kind's icon. deploy/karmax builds its image on the host only
+  # when deploy/Deriver.Dockerfile or the converter host changed.
+  deriver:
+    profiles: [deriver]
+    build:
+      context: ..
+      dockerfile: deploy/Deriver.Dockerfile
+      args: { KARMAX_DERIVER_SOURCE: "${KARMAX_DERIVER_SOURCE:-}" }
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    cpus: ${KARMAX_DERIVER_CPUS:-2}
+    mem_limit: ${KARMAX_DERIVER_MEM_LIMIT:-2g}
+    logging: *bounded-logs
+    environment:
+      KARMAX_DERIVE_SOCKET: /run/derive/host.sock
+      KARMAX_DERIVE_SCRATCH: /var/lib/deriver/scratch
+      KARMAX_DERIVE_CONCURRENCY: 2
+    volumes:
+      - derive:/run/derive
+      - derive_scratch:/var/lib/deriver/scratch
 
   caddy:
     build:
@@ -132,6 +170,8 @@ secrets:
   cloudflare_dns_api_token: { file: ./.secrets/cloudflare_dns_api_token }
 
 volumes:
+  derive:
+  derive_scratch:
   karmax_data:
   caddy_data:
   caddy_config:

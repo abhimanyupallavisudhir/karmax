@@ -44,7 +44,7 @@ import { probeConnection } from '../mcp/connections/probe.js';
 import { McpConnections, validateMcpSelection } from '../mcp/connections/store.js';
 import { registrySearch } from '../mcp/connections/registry.js';
 import { beginOAuth, finishOAuth, mcpClientMetadata, MCP_CLIENT_METADATA_PATH } from '../mcp/connections/oauth.js';
-import { AppGrants, isAppBearer, sessionCapabilities, type AppGrant } from '../auth/app-grants.js';
+import { AppGrants, grantCapabilities, isAppBearer, sessionCapabilities, type AppGrant, type AppGrantCeiling } from '../auth/app-grants.js';
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
@@ -57,6 +57,8 @@ import { sharingPolicy, SHARING_OFF, currentShare, createShare, revokeShare, pub
 import { PUBLIC_HEADERS, PublicReads } from './public-read.js';
 import { PublicView } from '../platform/public-view.js';
 import http from 'node:http';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ServiceConnections, ConnectionError, OTHER_ROUTES, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
@@ -129,12 +131,39 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { FilesSearch } from '../platform/files-search.js';
+import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
+import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
+import { CONTENT_INDEXING } from '../domain/file-search.js';
+import { FilesActivity, SyncCursorError, parseFeedCursor, type FilesAccess, type FilesCaller, type PlaceInfo } from '../platform/files-activity.js';
+import { Derivations, type DerivedVariant } from '../platform/derivations.js';
+import { FilesVersions, VersionsCursorError } from '../platform/files-versions.js';
+import { activityActor } from '../domain/file-activity.js';
+import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } from '../platform/file-imports.js';
+import { connectionProvider } from '../domain/file-imports.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { filesTopLevelData } from '../world/data-disk.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, listingPageOf, pageListing, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
-import { createFileShare, FILE_LINKS_OFF, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
+import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { RESUMABLE_OFF, ResumableUploads, UploadError } from '../world/resumable-uploads.js';
+import { LinkUploads, linkActor } from './link-uploads.js';
+import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
+import type { FileUploadRow } from '../store/file-uploads.js';
+import type { FileEdit } from '../world/restic-native/index.js';
+import { nativeReads } from '../world/restic-native/index.js';
+import { FILE_LINKS_OFF, LinkUnavailable, createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
+import { ShareCreators } from '../platform/file-share-creators.js';
+import { followLink, type FollowDeps } from '../platform/file-link-follow.js';
+import { deleteFileLink, fileLinksAt, DEFAULT_FILE_LINK_KIND, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
+import { moveFileBookmarks } from '../store/file-activity.js';
+import { FileShares } from '../platform/file-shares.js';
+import { filesOnlyRoute } from '../platform/files-only.js';
+import { WebDav } from './webdav.js';
+import { DAV_PREFIX } from '../domain/dav.js';
+import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
+import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, type ShareRoot } from '../domain/file-shares.js';
 import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
   PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
   runningPreview, SHARED_APP_FRAMING, SHARED_LEASE_CREATOR, SHARED_PREVIEW_PAGE_CSP, sharedPreviewHtml, type SharedPreviewState, taskReviewShares,
@@ -283,6 +312,14 @@ export interface GatewayDeps {
   checkpoints?: import('../world/checkpoint.js').WorldCheckpointService;
   /** The project Files reader (wiki features/project-files); built lazily when absent (tests). */
   projectFiles?: ProjectFiles;
+  /** Thumbnails and previews (wiki features/project-files § Thumbnails and previews); main.ts runs its worker. */
+  derivations?: import('../platform/derivations.js').Derivations;
+  /** Imports from Google Drive and Dropbox (wiki features/project-files § Imports): where the providers are and its tuning (tests). */
+  fileImports?: { endpoints?: Partial<import('../integrations/file-import-providers.js').ProviderEndpoints>;
+    limits?: Partial<typeof import('../platform/file-imports.js').IMPORT_LIMITS>; accounts?: import('../platform/file-imports.js').ImportAccounts;
+    limiter?: import('../integrations/file-import-providers.js').RateLimiter;
+    /** Run imports in this gateway (default: yes). */
+    run?: boolean };
   subscriptions?: import('../billing/subscriptions.js').SubscriptionBillingService;
   /** Auto top-up of managed compute (wiki features/managed-compute § Auto top-up). */
   computeTopUps?: import('../billing/compute-topups.js').ComputeTopUps;
@@ -450,6 +487,10 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
+  // The storage meter (wiki features/project-files § Storage meter): the total
+  // for organization:read (as Plan & billing), each project's data for
+  // project:read on it; both decided in the handler, as metrics' projects are.
+  if (/^\/api\/organizations\/[^/]+\/storage-usage$/.test(p) && read) return 'none';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/.test(p)) return 'subscription:gift';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
@@ -601,7 +642,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // read, whatever the method; saving one is a settings write (or a task edit).
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
-  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/read|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/sync$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -614,8 +656,31 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
   if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
+  // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
+  // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
+  if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Imports from Google Drive and Dropbox (wiki features/project-files § Imports): reading Files is the route's right; seeing
+  // imports needs project:settings:read, starting or stopping one project:settings:write and an account the caller may use, decided there.
+  if (/^\/api\/projects\/[^/]+\/files\/imports(?:\/[^/]+(?:\/cancel|\/resume)?)?$/.test(p)) return 'repository:read';
+  // Automations watching Files' folders (file.added triggers; wiki features/project-files § Automations): the tasks are what
+  // is read, so the project's tasks are the route's right; folders the caller may not read are left out in the handler.
+  if (/^\/api\/projects\/[^/]+\/files\/automations$/.test(p) && read) return 'task:read';
+  // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
+  // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
+  if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/bookmarks$/.test(p)) return 'repository:read';
+  if (/^\/api\/organizations\/[^/]+\/files\/recent$/.test(p) && read) return 'organization:read';
+  // Search in Files (wiki planned/files-drive D10): reading Files is the route's right; what is searched (data with
+  // project:settings:read, shares only inside them) is decided in the service. Its setting is a project setting.
+  if (/^\/api\/projects\/[^/]+\/files\/search$/.test(p) && read) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/search\/settings$/.test(p)) return read ? 'repository:read' : 'project:settings:write';
+  if (/^\/api\/organizations\/[^/]+\/files\/search$/.test(p) && read) return 'organization:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
+  // Sharing with people: making, changing and ending a share is the same capability as links (wiki features/project-files § Sharing).
+  if (/^\/api\/projects\/[^/]+\/file-shares\/people(?:\/[^/]+)?$/.test(p)) return 'project:files:share';
+  // What is shared with the caller by name, from every organization: a person's own, decided in the handler.
+  if (/^\/api\/files\/shared-with-me(?:\/[^/]+)?$/.test(p) && (read || p === '/api/files/shared-with-me/claim')) return 'none';
   // Public links to a task's Review attachments and live previews (wiki features/share-review-info):
   // whoever reads the task sees them; making or revoking one is sharing the task (a preview also needs running it, checked inside).
   if (/^\/api\/tasks\/[^/]+\/review-shares$/.test(p)) return read ? 'task:read' : 'task:conversation:share';
@@ -716,6 +781,28 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   if (ab.length !== bb.length) return false;
   return crypto.timingSafeEqual(ab, bb);
 }
+
+/** A link's expiry as given: a future time (ms since 1970, or ISO 8601). */
+function linkExpiry(value: unknown): number {
+  const at = typeof value === 'string' ? Date.parse(value) : Number(value);
+  if (!Number.isFinite(at)) throw new Error('expiresAt must be a time (ms since 1970, or ISO 8601), or null for none');
+  if (at <= Date.now()) throw new Error('expiresAt must be in the future');
+  return Math.floor(at);
+}
+
+/** Files routes someone holding only shares in a project may use (each decides per path). */
+const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
+
+/** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
+export const BODY_IDLE_MS = 2 * 60_000;
+/** Routes whose body may take as long as it keeps arriving: a WebDAV PUT of a large file over a home connection, Files' uploads (a resumable part). */
+const LONG_BODY_ROUTE = /^(?:\/dav(?:\/|$)|\/api\/projects\/[^/]+\/files\/uploads(?:\/|$))/;
+/** How long a request's whole body may take (Node's own default, 5 minutes), or undefined on {@link LONG_BODY_ROUTE}s. */
+export function bodyDeadlineMs(pathname: string): number | undefined {
+  return LONG_BODY_ROUTE.test(pathname) ? undefined : 5 * 60_000;
+}
+const requestHasBody = (req: http.IncomingMessage): boolean =>
+  req.headers['transfer-encoding'] !== undefined || (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0');
 
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
@@ -1004,6 +1091,7 @@ const EXPLANATIONS_OFF = 'Explanations are turned off';
 
 const USER_CAPS = ['*'];
 const PREVIEW_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+export { parseUploadMetadata } from './tus.js';
 const MAX_PREVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_TERMINAL_TICKETS_PER_SESSION = 8;
 /** How long a preview link's check holds (its server still running, the link still live). */
@@ -1017,7 +1105,9 @@ const PREVIEW_REQUEST_HEADERS = new Set([
 type RouteDecision =
   | { required?: undefined; allowed: true; scope: { projectId?: string; taskId?: string; organizationId?: string } }
   | { required: string; allowed: boolean; scope: { projectId?: string; taskId?: string; organizationId?: string };
-    checked: Awaited<ReturnType<TokenAuthority['check']>> };
+    checked: Awaited<ReturnType<TokenAuthority['check']>>;
+    /** Allowed by a file share, not the capability (wiki features/project-files § Sharing). */
+    shared?: boolean };
 
 /** What a task agent would ask for with `request_permission` to get past a
  * refusal: the missing capability, or the project its scope lacks. People
@@ -1218,7 +1308,9 @@ export class Gateway {
     const organizationId = scope.organizationId ?? (scope.projectId ? await store.projectOrganizationAsync(scope.projectId) : undefined);
     if (!organizationId) return !scope.projectId;
     if (!(await store.getOrganization(organizationId))) return false;
-    if (userId && await store.organizationMembership(organizationId, userId)) return true;
+    // Who the caller is: a session's person, else the person a token of theirs names (a personal token without a session).
+    const person = userId ?? (record.kind === 'human' && record.principal.startsWith('user:') ? record.principal.slice(5) : undefined);
+    if (person && await store.organizationMembership(organizationId, person)) return true;
     if (record.taskId && record.taskId !== '*') {
       const taskProject = await store.taskProjectIdAsync(record.taskId);
       if (taskProject && await store.projectOrganizationAsync(taskProject) === organizationId) return true;
@@ -1303,7 +1395,8 @@ export class Gateway {
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
-      bearerValid: async (token) => isAppBearer(token) ? !!(await this.appGrantAuth(token)) : !!(await deps.tokens.verify(token)),
+      bearerValid: async (token) => isAppBearer(token) ? await this.appGrantAuth(token).then((session) => !!session && !session.appGrant?.ceiling?.files)
+        : !!(await deps.tokens.verify(token)),
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
@@ -1724,6 +1817,15 @@ export class Gateway {
   private githubWebhookSweep?: Promise<void>;
   private githubEventsIngest?: GithubEvents;
   private connectionTimer?: ReturnType<typeof setInterval>;
+  private filesSearchDiscovery?: ReturnType<typeof setTimeout>;
+  /** Every project's places noted for search's indexer (a walk each where the index has not seen it), then again every 6 hours. */
+  private async discoverFilesToIndex(): Promise<void> {
+    if (this.closing) return;
+    try { await this.filesSearch().indexer.discover(await this.deps.store.listProjects()); }
+    catch (error) { console.warn(`[file search] discovery: ${error instanceof Error ? error.message : String(error)}`); }
+    this.filesSearchDiscovery = setTimeout(() => { void this.discoverFilesToIndex(); }, 6 * 3_600_000);
+    this.filesSearchDiscovery.unref();
+  }
   private connectionSweep?: Promise<void>;
   private connections(): ServiceConnections | undefined {
     if (!this.deps.serviceConnections && this.deps.broker) {
@@ -2183,8 +2285,21 @@ export class Gateway {
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       this.responses.set(req, res);
+      // A body that stops arriving for BODY_IDLE_MS ends (its socket closed). One that keeps arriving has 5 minutes in all,
+      // as Node's own requestTimeout gave it, except on WebDAV and Files' uploads, where it may take as long as it needs.
+      if (requestHasBody(req)) {
+        req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+        const deadline = bodyDeadlineMs((req.url ?? '/').split('?')[0]!);
+        const whole = deadline === undefined ? undefined : setTimeout(() => { if (!req.complete) req.destroy(); }, deadline);
+        whole?.unref();
+        req.once('end', () => { req.setTimeout(0); if (whole) clearTimeout(whole); });
+        req.once('close', () => { if (whole) clearTimeout(whole); });
+      }
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
     }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
+    // Node's whole-request limit is the server's, for every route; it is ours instead (above), per route: off where a large body
+    // may take long (bodyDeadlineMs), 5 minutes elsewhere. Headers keep their 60 s.
+    server.requestTimeout = 0;
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2317,6 +2432,12 @@ export class Gateway {
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
     this.siteAnalytics.start();
+    // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
+    this.filesSearch().indexer.start();
+    // Imports from Google Drive and Dropbox go on with nobody watching, and after a restart (wiki features/project-files § Imports).
+    if (this.deps.resources && this.deps.fileImports?.run !== false) this.fileImports().run();
+    this.filesSearchDiscovery = setTimeout(() => { void this.discoverFilesToIndex(); }, Number(process.env.KARMAX_FILE_INDEX_DISCOVER_MS ?? 5 * 60_000));
+    this.filesSearchDiscovery.unref();
     (await this.enqueueGitPassBackstop());
     this.gitPassAutoSyncTimer = new AsyncInterval(() => this.enqueueGitPassBackstop(), GIT_PASS_AUTO_SYNC_BACKSTOP_MS);
     this.gitPassAutoSyncTimer.unref();
@@ -2328,6 +2449,9 @@ export class Gateway {
           this.closing = true;
           while (this.wikiWork.size) await Promise.allSettled([...this.wikiWork]);
           await this.siteAnalytics.stop();
+          if (this.filesSearchDiscovery) clearTimeout(this.filesSearchDiscovery);
+          await this.filesSearchService?.indexer.stop();
+          await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
@@ -2682,20 +2806,35 @@ export class Gateway {
     const sharedFilesPage = p.match(/^\/share\/files\/([A-Za-z0-9_-]+)(?:\/.*)?$/);
     if (sharedFilesPage) {
       // A project file's link, or a task's Review attachment's (wiki features/share-review-info): one page.
-      const share = req.method === 'GET' ? await publicFileShare(this.deps.store, sharedFilesPage[1]!)
-        ?? await this.sharedAttachmentPage(sharedFilesPage[1]!) : undefined;
+      let unavailable = false;
+      const share = req.method === 'GET' ? await publicFileLink(this.deps.store, sharedFilesPage[1]!, Date.now(), this.publicLinkChecks())
+        .catch((error) => { if (error instanceof LinkUnavailable) { unavailable = true; return undefined; } throw error; })
+        ?? (unavailable ? undefined : await this.sharedAttachmentPage(sharedFilesPage[1]!)) : undefined;
       const signedIn = !!(await this.identitySession(req).catch(() => null));
-      res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
+      res.writeHead(share ? 200 : unavailable ? 503 : 404, { 'content-type': 'text/html; charset=utf-8', ...(unavailable ? { 'retry-after': '5' } : {}),
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
         'content-security-policy': SHARED_FILES_CONTENT_SECURITY_POLICY });
-      return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn,
+      return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn, unavailable,
         skin: skinOf(await this.deps.store.getSettings('global', 'appearance')) }));
     }
     const sharedFiles = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)(\/raw)?$/);
     if (sharedFiles && (req.method === 'GET' || req.method === 'HEAD')) return this.serveSharedFiles(req, res, url, sharedFiles[1]!, !!sharedFiles[2]);
+    // An upload-only link's drop box (no sign-in; never overwriting what is there): a file of any size in resumable parts (tus),
+    // or a small one in one request (wiki features/project-files § Sharing; src/gateway/link-uploads.ts).
+    const sharedUpload = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)\/uploads$/);
+    if (sharedUpload && req.method === 'OPTIONS') return LinkUploads.options(res);
+    if (sharedUpload && req.method === 'POST')
+      return req.headers['tus-resumable'] !== undefined ? this.linkUploads().create(req, res, sharedUpload[1]!) : this.linkUploads().drop(req, res, url, sharedUpload[1]!);
+    if (sharedUpload) { req.resume(); res.writeHead(405, { allow: 'POST, OPTIONS', 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: 'Nothing here can be read.' })); }
+    const sharedUploadPart = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)\/uploads\/([A-Za-z0-9_-]+)$/);
+    if (sharedUploadPart && (req.method === 'HEAD' || req.method === 'PATCH' || req.method === 'DELETE'))
+      return this.linkUploads().request(req, res, req.method, sharedUploadPart[1]!, sharedUploadPart[2]!);
+    if (sharedUploadPart) { req.resume(); return this.json(res, 404, { error: 'Nothing there' }); }
     // Public organizations and projects (wiki features/public-projects): their own
     // routes, which never read a session; the rest of /api/ is unchanged for them.
     if (await this.publicReads().handle(req, res, url)) return;
+    // WebDAV over Files (wiki features/project-files § WebDAV): mounts in Finder, Explorer, rclone and Linux file managers.
+    if (p === DAV_PREFIX || p.startsWith(`${DAV_PREFIX}/`)) return this.webdav().handle(req, res, url);
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -3408,7 +3547,7 @@ export class Gateway {
 
     // Authorization is independent of actor type. Personal self-service routes
     // below require the same verified account subject for browsers and delegates.
-    const decision = await this.routeDecision(token, authRecord, session, method, p, url, requestedScope);
+    const decision = await this.routeDecision(token, authRecord, session, method, p, url, requestedScope, req);
     const required = decision.required;
     // A request that wrote says so to the pages that show what it addressed
     // (change-notices.ts): once it has answered, so a re-read finds the write.
@@ -3452,6 +3591,11 @@ export class Gateway {
       this.requestGuards.set(req, async () => {
         if ((await store.getProject(requestedScope.projectId!))?.organizationId !== originalOrganization)
           throw new ProjectTransferError('Project moved while this request was being prepared. Reload and retry.');
+        // A share is read anew (its expiry or revocation may have come meanwhile).
+        if (decision.required && decision.shared) {
+          if (!(await this.filesAccess(token, requestedScope.projectId!)).read) throw new CapabilityError('Access changed. Reload and retry.');
+          return;
+        }
         const checked = await this.authz.check(token, required, requestedScope);
         if (!checked.ok) throw new CapabilityError(checked.reason ?? 'Access changed. Reload and retry.');
       });
@@ -3498,11 +3642,19 @@ export class Gateway {
         const key = `conversation-sharing:${organization ? 'organization' : 'project'}:${id}`;
         if (method === 'PUT') {
           const body = await this.body(req);
-          if (organization ? typeof body.enabled !== 'boolean' : !['inherit', 'disabled'].includes(body.value))
+          // An organization: public links (`enabled`) and sharing files with people outside it (`outside`), either or both.
+          if (organization ? (body.enabled !== undefined && typeof body.enabled !== 'boolean') || (body.outside !== undefined && typeof body.outside !== 'boolean')
+            || (body.enabled === undefined && body.outside === undefined) : !['inherit', 'disabled'].includes(body.value))
             return this.json(res, 400, { error: 'invalid sharing setting' });
-          (await store.kvSet(key, organization ? (body.enabled ? 'enabled' : 'disabled') : body.value));
+          if (!organization) (await store.kvSet(key, body.value));
+          if (organization && body.enabled !== undefined) (await store.kvSet(key, body.enabled ? 'enabled' : 'disabled'));
+          if (organization && body.outside !== undefined) {
+            await setOutsideSharing(store, id!, body.outside);
+            await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.share.outside', `organization:${id}`, { allowed: body.outside });
+          }
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
-        return this.json(res, 200, { ...(organization ? { enabled: (await store.kvGet(key)) === 'enabled' } : (await sharingPolicy(store, id!))),
+        return this.json(res, 200, { ...(organization ? { enabled: (await store.kvGet(key)) === 'enabled', outside: await outsideSharingAllowed(store, id!) }
+          : (await sharingPolicy(store, id!))),
           canManage: (await this.authz.check(token, organization ? 'organization:edit' : 'project:settings:write', requestedScope)).ok });
       }
       // Early access (wiki features/early-access): the stage of each feature
@@ -4473,6 +4625,22 @@ export class Gateway {
       }
       const organizationMatch = p.match(/^\/api\/organizations\/([^/]+)$/);
       if (organizationMatch && method === 'GET') return this.json(res, 200, (await store.getOrganization(organizationMatch[1]!)) ?? null);
+      const storageUsageMatch = p.match(/^\/api\/organizations\/([^/]+)\/storage-usage$/);
+      if (storageUsageMatch && method === 'GET') {
+        const organizationId = storageUsageMatch[1]!;
+        const { storageUsageView, StorageUsageNotFound } = await import('../platform/storage-usage.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        try {
+          return this.json(res, 200, await storageUsageView(store, organizationId, {
+            seeTotal: await this.authz.can(token, 'organization:read', { organizationId }),
+            readable: async (projectId) => await this.authz.can(token, 'project:read', { projectId, organizationId }),
+            ...(url.searchParams.get('project') ? { projectId: url.searchParams.get('project')! } : {}),
+          }));
+        } catch (error) {
+          if (error instanceof StorageUsageNotFound) return this.json(res, 404, { error: error.message });
+          throw error;
+        }
+      }
       const organizationEntitlementsMatch = p.match(/^\/api\/organizations\/([^/]+)\/entitlements$/);
       if (organizationEntitlementsMatch && method === 'GET') {
         const organizationId = organizationEntitlementsMatch[1]!;
@@ -5283,6 +5451,14 @@ export class Gateway {
         const { project } = await store.ensureOrganizationCoordinatorProject(organizationId);
         await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
         const images = Array.isArray(b.images) ? b.images : undefined, files = Array.isArray(b.files) ? b.files : undefined;
+        // An Ask about files (Files' Ask about this…) reads them as its person may: always a task of their own, never the CEO,
+        // whose wider authority could answer what the files' share does not let them see.
+        let projectFiles: ProjectFileRef[] | undefined;
+        try { projectFiles = await this.resolveProjectFiles(req, b.projectFiles, organizationId); }
+        catch (error) {
+          if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
+          throw error;
+        }
         // Watching starts before the question is sent, so only a reply to it counts.
         const replies = waitMs > 0 ? await this.watchReplies(organizationId) : undefined;
         // Only a quick task's reply is the answer: a CEO may be mid-turn on another
@@ -5292,13 +5468,13 @@ export class Gateway {
           return this.json(res, 200, { ...asked, ...extra, ...(reply ? { reply } : {}) });
         };
         try {
-          if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
+          if (!projectFiles && askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
             const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
             // Someone the CEO holds more than asks a quick task of their own instead.
             if (ceo) return await answer(ceo, { project, ceo: true });
           }
           const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
-            ...(images ? { images } : {}), ...(files ? { files } : {}),
+            ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}),
             params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
           return await answer(task, { project });
         } finally { replies?.close(); }
@@ -5522,7 +5698,7 @@ export class Gateway {
       if (organizationArtifacts && method === 'GET') {
         const projects = await store.listOrganizationProjects(organizationArtifacts[1]!);
         res.setHeader('cache-control', 'private, no-cache');
-        return this.json(res, 200, { artifacts: await this.artifactGallery(token, projects.map((project) => project.id)) });
+        return this.json(res, 200, { artifacts: await this.artifactGallery(token, projects.map((project) => project.id), this.filesCaller({ apiToken: token }, callerIdentity)) });
       }
       const usage = p.match(/^\/api\/organizations\/([^/]+)\/usage$/);
       if (usage && method === 'GET') {
@@ -6006,7 +6182,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
+        const inOrganization = url.searchParams.get('organization');
+        const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -6594,6 +6772,9 @@ export class Gateway {
           // the resource grants itself their use (AU-40).
           if (b.credentialHandles !== undefined)
             return this.json(res, 400, { error: 'a resource\'s credential is set by sending its secret, not a vault handle' });
+          // Saved part by part, it never takes the repositories beside it (wiki features/project-files); whole, it would.
+          if (b.onDemand === false && filesTopLevelData(resource))
+            return this.json(res, 400, { error: 'the project\'s top-level files are always fetched on demand' });
           try {
             let secretUpdate: { handle: string; value: string } | undefined;
             let source = b.source && typeof b.source === 'object' ? withReservedSource(b.source, resource.source) : undefined;
@@ -6757,7 +6938,7 @@ export class Gateway {
           for (const resource of (await store.listResourceAttachments(task.projectId))) {
             if (proposed.has(resource.id) || !reviewedResource(resource)) continue;
             try {
-              const summary = await this.deps.resources.summarize(task.id, resource.id);
+              const summary = await this.holdingTaskWorld(task.id, () => this.deps.resources!.summarize(task.id, resource.id));
               if (changesToPublish(summary)) summaries.push({ resource: redactResource(resource), summary });
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);
@@ -6805,7 +6986,7 @@ export class Gateway {
       if (taskResourcePromote && method === 'POST') {
         if (!this.deps.resources) return this.json(res, 503, { error: 'project resources are unavailable' });
         try {
-          const promoted = await this.deps.resources.promote(taskResourcePromote[1]!, taskResourcePromote[2]!);
+          const promoted = await this.holdingTaskWorld(taskResourcePromote[1]!, () => this.deps.resources!.promote(taskResourcePromote[1]!, taskResourcePromote[2]!));
           return this.json(res, 200, { ...promoted, attachment: redactResource(promoted.attachment),
             revision: redactResourceRevision(promoted.revision) });
         }
@@ -6815,7 +6996,7 @@ export class Gateway {
       if (taskResourceDiscard && method === 'POST') {
         if (!this.deps.resources) return this.json(res, 503, { error: 'project resources are unavailable' });
         try {
-          await this.deps.resources.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!);
+          await this.holdingTaskWorld(taskResourceDiscard[1]!, () => this.deps.resources!.discard(taskResourceDiscard[1]!, taskResourceDiscard[2]!));
           return this.json(res, 200, { discarded: true });
         } catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
       }
@@ -6961,51 +7142,196 @@ export class Gateway {
         return this.json(res, 200, { projectId: task.projectId, taskId: task.id, ...(task.num != null ? { num: task.num } : {}),
           key: await attemptKey(store, task), path: relative });
       }
-      // Public links to a snapshot of a file or folder (wiki features/project-files).
+      // Sharing a file or folder (wiki features/project-files § Sharing, planned/files-drive D11): with people
+      // (grants of the permission engine) and by public link (Latest, Snapshot, Upload only), each with an optional expiry.
+      const filePeople = p.match(/^\/api\/projects\/([^/]+)\/file-shares\/people(?:\/([^/]+))?$/);
+      if (filePeople) {
+        const projectId = filePeople[1]!;
+        const project = await store.getProject(projectId);
+        if (!project) return this.json(res, 404, { error: 'project not found' });
+        const shares = this.fileSharesService(req);
+        const actor = actorPrincipal(callerIdentity.actor);
+        try {
+          if (!filePeople[2] && method === 'POST') {
+            const body = await this.body(req);
+            const target = await this.shareTarget(session.apiToken, projectId, typeof body.path === 'string' ? body.path : '', body.access === 'write' ? 'write' : 'read');
+            if ('error' in target) return this.json(res, target.status, { error: target.error });
+            const result = await shares.share({ projectId, organizationId: project.organizationId!, path: target.path, kind: target.kind, people: body.people,
+              access: body.access, expiresAt: body.expiresAt, data: target.data, createdBy: actor });
+            await this.deps.authorization?.audit(actor, 'files.share.people', `project:${projectId}`,
+              { path: target.path, access: body.access, people: result.people.map((person) => person.grantee), ...(body.expiresAt ? { expiresAt: body.expiresAt } : {}) });
+            await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+            return this.json(res, 200, result);
+          }
+          const grantId = filePeople[2] ? decodeURIComponent(filePeople[2]) : '';
+          const grant = grantId ? await shares.grant(projectId, grantId) : undefined;
+          if (!grant) return this.json(res, 404, { error: 'No such share' });
+          if (method === 'PATCH') {
+            const body = await this.body(req);
+            // Raising view to edit gives more: the sharer must be able to change it themself.
+            if (body.access === 'write' && grant.access !== 'write') {
+              const target = await this.shareTarget(session.apiToken, projectId, grant.path, 'write');
+              if ('error' in target) return this.json(res, target.status, { error: target.error });
+            }
+            const view = await shares.update(projectId, grantId, { ...(body.access !== undefined ? { access: body.access } : {}),
+              ...(Object.hasOwn(body, 'expiresAt') ? { expiresAt: body.expiresAt } : {}) });
+            await this.deps.authorization?.audit(actor, 'files.share.change', `project:${projectId}`, { path: grant.path, grantee: grant.grantee,
+              ...(body.access !== undefined ? { access: body.access } : {}), ...(Object.hasOwn(body, 'expiresAt') ? { expiresAt: body.expiresAt } : {}) });
+            await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+            return this.json(res, 200, view);
+          }
+          if (method === 'DELETE') {
+            await shares.revoke(projectId, grantId);
+            await this.deps.authorization?.audit(actor, 'files.share.unshare', `project:${projectId}`, { path: grant.path, grantee: grant.grantee });
+            await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+            return this.json(res, 200, { removed: true });
+          }
+          return this.json(res, 405, { error: 'POST /api/projects/:id/file-shares/people {path, people, access, expiresAt?}; PATCH|DELETE …/people/:shareId' });
+        } catch (error) {
+          return this.json(res, (error as { status?: number }).status ?? 502, { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       const fileShares = p.match(/^\/api\/projects\/([^/]+)\/file-shares$/);
       if (fileShares) {
         const projectId = fileShares[1]!;
         const project = await store.getProject(projectId);
         if (!project) return this.json(res, 404, { error: 'project not found' });
         const scope = { projectId, organizationId: project.organizationId };
-        const shareUrl = (share: FileShare) => `/share/files/${share.id}`;
+        const actor = actorPrincipal(callerIdentity.actor);
+        // A link's URL is its secret: only for who may share (an upload link's, only for who may make one: it writes data).
+        // Anyone who reads Files sees that a link exists, its kind and expiry.
+        let urlRights: Promise<{ share: boolean; upload: boolean }> | undefined;
+        const linkOut = async (link: FileLink): Promise<Omit<ReturnType<typeof fileLinkView>, 'url'> & { url?: string }> => {
+          const rights = await (urlRights ??= (async () => {
+            const share = (await this.authz.check(token, 'project:files:share', scope)).ok;
+            return { share, upload: share && (await this.authz.check(token, 'project:settings:write', scope)).ok };
+          })());
+          const { url: secret, ...rest } = fileLinkView(link);
+          return (link.kind === 'upload' ? rights.upload : rights.share) ? { ...rest, url: secret } : rest;
+        };
         if (method === 'GET' && !url.searchParams.has('path')) {
-          return this.json(res, 200, { shares: (await projectFileShares(store, projectId)).map((share) => ({ path: share.path, kind: share.kind,
-            url: shareUrl(share), createdAt: share.createdAt })) });
+          const links = await projectFileLinks(store.db, projectId);
+          const shown = await Promise.all(links.map(linkOut));
+          return this.json(res, 200, {
+            // `shares`: the snapshot links, as before link kinds.
+            shares: links.flatMap((link, i) => link.kind === 'snapshot' ? [{ path: link.path, kind: link.nodeKind, ...('url' in shown[i]! ? { url: shown[i]!.url } : {}), createdAt: link.createdAt }] : []),
+            links: shown,
+            people: await Promise.all((await projectFileGrants(store.db, projectId)).map((grant) => this.fileSharesService(req).viewOf(grant))),
+          });
         }
         let filePath: string;
         try { filePath = splitPath(url.searchParams.get('path') ?? '').join('/'); }
         catch (error) { return this.json(res, 404, { error: error instanceof Error ? error.message : String(error) }); }
+        const kindParam = url.searchParams.get('kind');
         const policy = await sharingPolicy(store, projectId);
-        if (method === 'DELETE') {
-          await revokeFileShare(store, projectId, filePath);
-          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.share.revoke', `project:${projectId}`, { path: filePath });
-          return this.json(res, 200, { revoked: true });
+        if (method === 'DELETE' || method === 'PATCH') {
+          const kind = (kindParam ?? DEFAULT_FILE_LINK_KIND) as FileLinkKind;
+          if (!FILE_LINK_KINDS.includes(kind)) return this.json(res, 400, { error: 'kind is latest, snapshot or upload' });
+          if (method === 'DELETE') {
+            await deleteFileLink(store.db, projectId, filePath, kind);
+            await this.deps.authorization?.audit(actor, 'files.share.revoke', `project:${projectId}`, { path: filePath, kind });
+            return this.json(res, 200, { revoked: true });
+          }
+          const body = await this.body(req);
+          let expiresAt: number | null;
+          try { expiresAt = body.expiresAt === null || body.expiresAt === undefined ? null : linkExpiry(body.expiresAt); }
+          catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
+          const link = await updateFileLink(store.db, projectId, filePath, kind, { expiresAt });
+          if (!link) return this.json(res, 404, { error: 'No such link' });
+          await this.deps.authorization?.audit(actor, 'files.share.change', `project:${projectId}`, { path: filePath, kind, expiresAt });
+          return this.json(res, 200, await linkOut(link));
         }
-        let share = await currentFileShare(store, projectId, filePath);
         if (method === 'POST') {
           if (!policy.effective) throw new FeatureOffError(FILE_LINKS_OFF);
+          const body = await this.body(req).catch(() => ({}) as Record<string, unknown>);
+          // Without a kind: Latest, as Drive's Get link (wiki features/project-files § Sharing).
+          const kind = (body.kind ?? kindParam ?? DEFAULT_FILE_LINK_KIND) as FileLinkKind;
+          if (!FILE_LINK_KINDS.includes(kind)) return this.json(res, 400, { error: 'kind is latest, snapshot or upload' });
+          let expiresAt: number | undefined;
+          try { expiresAt = body.expiresAt === null || body.expiresAt === undefined ? undefined : linkExpiry(body.expiresAt); }
+          catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
           const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
           try {
-            share = await createFileShare(store, projectId, filePath, actorPrincipal(callerIdentity.actor), async () => {
-              const { pins, node } = await this.projectFiles().snapshot(projectId, filePath, { data });
-              return { pins, kind: node.kind };
-            });
+            if (kind === 'upload') {
+              // A drop box writes data only: never a commit to a repository from someone nobody knows.
+              const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
+              if (!located || located.info.kind !== 'data' || located.info.shape !== 'directory')
+                return this.json(res, 400, { error: 'Upload only links go to a folder of the project’s data (Files at the top level, or a data folder).' });
+              if (!(await this.authz.check(token, 'project:settings:write', scope)).ok)
+                return this.json(res, 403, { error: 'An upload link adds data: it needs project settings access (project:settings:write).' });
+              const node = await this.projectFiles().stat(projectId, filePath, { data: true, view: { kind: 'default' } });
+              if (node.kind !== 'directory') return this.json(res, 400, { error: 'Upload only links go to a folder.' });
+            }
+            await createFileLinkFor(store, { projectId, path: filePath, kind, createdBy: actor, ...(expiresAt !== undefined ? { expiresAt } : {}), data,
+              read: async () => {
+                if (kind === 'snapshot') { const { pins, node } = await this.projectFiles().snapshot(projectId, filePath, { data }); return { pins, kind: node.kind }; }
+                const node = await this.projectFiles().stat(projectId, filePath, { data, view: { kind: 'default' } });
+                return { kind: node.kind };
+              } });
           } catch (error) {
             // An error that names its own status (links switched off meanwhile: 409) is answered as such.
             if (errorStatus(error, 0)) throw error;
             const message = error instanceof Error ? error.message : String(error);
             return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
           }
-          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.share.create', `project:${projectId}`, { path: filePath });
+          await this.deps.authorization?.audit(actor, 'files.share.create', `project:${projectId}`, { path: filePath, kind, ...(expiresAt ? { expiresAt } : {}) });
         } else if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
         // Where to turn links on, for the dialog, when they are off.
         const settings = policy.effective ? null : !policy.organization
           ? { scope: 'organization', id: project.organizationId!, canManage: (await this.authz.check(token,
             'organization:edit', { organizationId: project.organizationId })).ok }
           : { scope: 'project', id: projectId, canManage: (await this.authz.check(token, 'project:settings:write', scope)).ok };
-        return this.json(res, 200, { enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
-          settings, url: share ? shareUrl(share) : null, createdAt: share?.createdAt ?? null, kind: share?.kind ?? null });
+        const links = await fileLinksAt(store.db, projectId, filePath);
+        const main = links.find((link) => link.kind === DEFAULT_FILE_LINK_KIND);
+        const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
+        // Repositories and data inside it that a Can edit share of it leaves read-only (it changes only the place it is made in:
+        // shareEditPlace). Data is named only to whoever reads it.
+        const readOnlyInside = await this.placesInside(projectId, filePath, (await this.authz.check(token, 'project:settings:read', scope)).ok);
+        return this.json(res, 200, { path: filePath, enabled: policy.effective, canShare: (await this.authz.check(token, 'project:files:share', scope)).ok,
+          ...(readOnlyInside.length ? { readOnlyInside } : {}),
+          outside: await outsideSharingAllowed(store, project.organizationId!), settings,
+          // Where an upload-only link can go: a data folder (not a file in one).
+          uploadable: located?.info.kind === 'data' && located.info.shape === 'directory'
+            && (await this.projectFiles().stat(projectId, filePath, { data: true, view: { kind: 'default' } }).catch(() => undefined))?.kind === 'directory',
+          people: await this.fileSharesService(req).people(projectId, filePath), links: await Promise.all(links.map(linkOut)),
+          // The link a POST without a kind makes (Latest), as before link kinds: its URL, when made, and what the path is.
+          url: main ? (await linkOut(main)).url ?? null : null, createdAt: main?.createdAt ?? null, kind: main?.nodeKind ?? null });
+      }
+      // What is shared with me by name, from every organization (wiki planned/files-drive D7, D11): a section of the Files page.
+      const sharedOne = p.match(/^\/api\/files\/shared-with-me\/([^/]+)$/);
+      if ((p === '/api/files/shared-with-me' || sharedOne || p === '/api/files/shared-with-me/claim') && (method === 'GET' || p === '/api/files/shared-with-me/claim')) {
+        const userId = callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId
+          : (await this.deps.tokens.verify(session.apiToken))?.humanSubject?.userId;
+        if (!userId) return this.json(res, 403, { error: 'Only people have a Shared with me.' });
+        res.setHeader('cache-control', 'private, no-cache');
+        // A narrower session (an app grant with limits; an agent's or any other bearer that is not a person's own sign-in)
+        // lists only the shares it reaches (fileShareRoots), and claims none.
+        const narrow = !!session.appGrant?.ceiling || callerIdentity.actor.kind !== 'interactive-human';
+        const reaches = async (entry: { id: string; projectId: string; organizationId: string }) => {
+          if (!narrow) return true;
+          const scoped = await this.auth(req, entry.projectId, entry.organizationId).catch(() => undefined);
+          const principal = scoped && await this.authz.principal(scoped.apiToken);
+          return !!principal && (await fileShareRoots(this.authz, principal, entry.projectId)).some((root) => root.id === entry.id);
+        };
+        // An invite's link (POST {token}), opened signed in: what was shared with that address becomes the caller's.
+        if (p === '/api/files/shared-with-me/claim') {
+          if (method !== 'POST') return this.json(res, 405, { error: 'POST {token}' });
+          if (narrow) return this.json(res, 403, { error: 'Open the invite’s link in the console, signed in.' });
+          const item = await this.fileSharesService(req).claimByLink(userId, (await this.body(req)).token);
+          if (!item) return this.json(res, 404, { error: 'This invite was already used, or it is no longer shared.' });
+          await this.deps.authorization?.audit(`user:${userId}`, 'files.share.claim', `project:${item.projectId}`, { share: item.id });
+          return this.json(res, 200, { shared: item });
+        }
+        if (sharedOne) {
+          const item = await this.fileSharesService(req).sharedItem(userId, decodeURIComponent(sharedOne[1]!));
+          return item && await reaches(item) ? this.json(res, 200, item) : this.json(res, 404, { error: 'This is no longer shared with you.' });
+        }
+        const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+        const page = await this.fileSharesService(req).sharedWithMe(userId, { ...(limit ? { limit } : {}),
+          ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) });
+        const shown = [];
+        for (const entry of page.shared) if (await reaches(entry)) shown.push(entry);
+        return this.json(res, 200, { ...page, shared: shown });
       }
       // Public links to a task's Review attachments and live previews (wiki features/share-review-info).
       const reviewShares = p.match(/^\/api\/tasks\/([^/]+)\/review-shares$/);
@@ -7089,39 +7415,70 @@ export class Gateway {
         const projectId = projectArtifacts[1]!;
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
         res.setHeader('cache-control', 'private, no-cache');
-        return this.json(res, 200, { artifacts: await this.artifactGallery(session.apiToken, [projectId]) });
+        return this.json(res, 200, { artifacts: await this.artifactGallery(session.apiToken, [projectId], this.filesCaller(session, callerIdentity)) });
       }
       // Changing Files (wiki features/project-files): bytes are staged first
       // (one upload per file, streamed), then one batch of changes names them.
+      // A request with `Tus-Resumable` speaks tus 1.0 instead (§ Resumable
+      // uploads): a big file into data, in parts, resumed after a drop.
       const fileUploads = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads$/);
-      if (fileUploads && method === 'POST') {
+      if (fileUploads && (method === 'POST' || method === 'GET' || method === 'OPTIONS')) {
         const projectId = fileUploads[1]!;
+        if (method === 'OPTIONS') { res.writeHead(204, TUS_OPTIONS); return void res.end(); }
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        if (method === 'GET') {
+          const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+          res.setHeader('cache-control', 'no-store');
+          return this.json(res, 200, { uploads: await this.resumableUploads().list(principal, projectId) });
+        }
+        const shared = (await this.filesAccess(session.apiToken, projectId, req)).roots;
+        if (shared && !shared.some((root) => root.access === 'write')) return this.json(res, 403, { error: 'This is shared with you to view, not to change.' });
+        if (req.headers['tus-resumable'] !== undefined) return this.createResumableUpload(req, res, url, projectId, session, callerIdentity);
         try { return this.json(res, 200, await this.stageFileUpload(req, projectId, session.apiToken)); }
         catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
       const fileUpload = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads\/([^/]+)$/);
-      if (fileUpload && method === 'DELETE') {
-        const upload = this.fileUploads.get(decodeURIComponent(fileUpload[2]!));
+      // tus 1.0's X-HTTP-Method-Override: a part sent as POST by an HTTP stack that can't send PATCH
+      // (the phone apps' camera backup on HttpURLConnection, wiki features/project-files § Camera backup).
+      if (fileUpload && method === 'POST' && String(req.headers['x-http-method-override'] ?? '').toUpperCase() !== 'PATCH')
+        return this.json(res, 405, { error: 'A part is sent as PATCH (or POST with X-HTTP-Method-Override: PATCH).' });
+      const uploadMethod = fileUpload && method === 'POST' ? 'PATCH' : method;
+      if (fileUpload && (uploadMethod === 'HEAD' || uploadMethod === 'PATCH' || uploadMethod === 'DELETE')) {
+        const projectId = fileUpload[1]!, id = decodeURIComponent(fileUpload[2]!);
         const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
-        if (upload && upload.projectId === fileUpload[1] && upload.principal === principal) this.dropFileUpload(decodeURIComponent(fileUpload[2]!));
-        res.writeHead(204);
-        return void res.end();
+        // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
+        const staged = this.fileUploads.get(id);
+        if (method === 'DELETE' && staged) {
+          if (staged.projectId === projectId && staged.principal === principal) this.dropFileUpload(id);
+          res.writeHead(204);
+          return void res.end();
+        }
+        // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
+        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        return this.resumableUploadRequest(req, res, uploadMethod, projectId, id, writes ? principal : '');
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
       if (filePlan && method === 'POST') {
         const projectId = filePlan[1]!;
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
-        const view = await this.filesView(session.apiToken, projectId, url);
+        const shared = (await this.filesAccess(session.apiToken, projectId, req)).roots;
+        const view = shared ? this.sharedFilesView(url) : await this.filesView(session.apiToken, projectId, url);
         if ('error' in view) return this.json(res, view.status, { error: view.error });
         const body = await this.body(req, 4 * 1024 * 1024);
         const items = (Array.isArray(body.items) ? body.items : []).slice(0, CHANGE_LIMITS.files)
           .filter((item: any) => typeof item?.path === 'string').map((item: any) => ({ path: String(item.path), size: Number(item.size) || 0 }));
+        if (shared && items.some((item: { path: string }) => { try { return !shareWrites(shared, splitPath(item.path), true); } catch { return true; } }))
+          return this.json(res, 404, { error: OUTSIDE_SHARE });
+        // Never offers what files/changes would refuse: secrets on the one predicate its `maySecret` uses.
+        const secrets = view.kind !== 'task' && await this.mayKeepSecrets(session, projectId, !!shared);
+        if (shared) {
+          try { return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items, { secrets }), canKeep: false, canKeepSecrets: secrets }); }
+          catch (error) { return this.json(res, error instanceof FileNotFoundError ? 404 : 403, { error: OUTSIDE_SHARE }); }
+        }
         try {
-          return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items),
-            canKeep: view.kind !== 'task' && (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+          return this.json(res, 200, { items: await this.fileChanges().plan(projectId, view, items, { secrets }),
+            canKeep: view.kind !== 'task' && (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok, canKeepSecrets: secrets });
         } catch (error) {
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502,
             { error: error instanceof Error ? error.message : String(error) });
@@ -7131,18 +7488,28 @@ export class Gateway {
       if (fileChanges && method === 'POST') {
         const projectId = fileChanges[1]!;
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
-        const view = await this.filesView(session.apiToken, projectId, url);
+        const shared = (await this.filesAccess(session.apiToken, projectId, req)).roots;
+        const view = shared ? this.sharedFilesView(url) : await this.filesView(session.apiToken, projectId, url);
         if ('error' in view) return this.json(res, view.status, { error: view.error });
         const body = await this.body(req, 16 * 1024 * 1024);
+        if (shared) {
+          // A change is a write: a project move in progress holds it, as it holds members' (the read check above let it in).
+          const record = await this.deps.tokens.verify(session.apiToken);
+          const fence = record && await this.deps.tokens.scopeRefusal(record, 'project:settings:write', { projectId });
+          if (fence) return this.json(res, 409, { error: fence.reason });
+          const refusal = await this.sharedChangesRefusal(projectId, shared, Array.isArray(body.changes) ? body.changes : []);
+          if (refusal) return this.json(res, refusal.status, { error: refusal.error });
+        }
         const changes: FileChange[] = [];
         const used: string[] = [];
+        const resumable: FileUploadRow[] = [];
         const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-text-'));
         try {
           const list = Array.isArray(body.changes) ? body.changes : [];
           if (!list.length || list.length > CHANGE_LIMITS.changes) return this.json(res, 400, { error: `changes must list 1 to ${CHANGE_LIMITS.changes} changes` });
           const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
           for (const raw of list) {
-            const change = await this.fileChange(raw, projectId, session, scratch, changes.length, used, principal);
+            const change = await this.fileChange(raw, projectId, session, scratch, changes.length, used, principal, resumable);
             if ('error' in change) return this.json(res, change.status, { error: change.error });
             changes.push(change);
           }
@@ -7155,22 +7522,53 @@ export class Gateway {
           if (merging && (list.length !== 1 || changes[0]!.op !== 'write' || typeof (changes[0] as { expect?: unknown }).expect !== 'string' || !origin || view.kind === 'task'))
             return this.json(res, 400, { error: 'merge is one write of the default or a branch view, with expect: the version it started from, and merge: {device?, at?, tz?}' });
           const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
-          const applyOptions = {
+          // Through shares, every path was checked above (sharedChangesRefusal): Can edit writes there, to Git or data alike,
+          // as far as the caller's token reaches (an app grant's level) and while its write fence holds (a project move).
+          const sharedWrite = async (capability: Capability) => {
+            const record = await this.deps.tokens.verify(session.apiToken);
+            return !!record && allows(shareReach(record), capability) && !(await this.deps.tokens.scopeRefusal(record, capability, { projectId }));
+          };
+          // Secrets on the one predicate files/plan offers them by (mayKeepSecrets).
+          const maySecret = () => this.mayKeepSecrets(session, projectId, !!shared);
+          const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write'), maySecret } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
-            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
-          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor));
+            mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok, maySecret };
+          // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
+          const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
+          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
-          const result = origin
-            ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-            : await changer.apply(projectId, view, changes, author, applyOptions);
+          // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
+          // held (opening nothing) while the change runs, so a failure in between never leaves one at a path its file left.
+          const followed = origin ? [] : await this.sharedPathChanges(projectId, view, changes);
+          const hold = followed.length ? crypto.randomBytes(9).toString('base64url') : undefined;
+          if (hold) await holdFileShares(store.db, projectId, followed.map((change) => change.op === 'move' ? change.from : change.path), hold, Date.now());
+          let result: Awaited<ReturnType<typeof changer.apply>>;
+          try {
+            result = origin
+              ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
+              : await changer.apply(projectId, view, changes, author, { ...applyOptions, via });
+          } catch (error) {
+            if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
+              .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
+            throw error;
+          }
+          // A batch may have made a place (the top level's data): the places Files' log and shares locate paths in are read anew.
+          this.filesActivity().forgetLayout(projectId);
+          // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
+          // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
+          try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
+          finally { if (hold) await this.followSharedPaths(projectId, hold, followed); }
+          // Resumable uploads written are used up (their blobs are the version's now).
+          for (const upload of resumable) await this.deps.resources?.usedUpload(upload).catch(() => undefined);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
             { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
               ...('merge' in result ? { merge: result.merge } : {}) });
-          return this.json(res, 200, result);
+          // Through shares, what data resources changed is not named (a resource is the project's, above what was shared).
+          return this.json(res, 200, shared ? { commits: result.commits, ...('merge' in result ? { merge: result.merge } : {}) } : result);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409
-            : error instanceof FileAccessError || error instanceof ResourceTooLargeError ? 403 : 502, { error: message });
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409 : error instanceof StorageQuotaError ? 507
+            : error instanceof FileAccessError || error instanceof ResourceTooLargeError ? 403 : error instanceof UploadError ? error.status : 502, { error: message });
         } finally {
           fs.rmSync(scratch, { recursive: true, force: true });
           for (const id of used) this.dropFileUpload(id);
@@ -7183,19 +7581,34 @@ export class Gateway {
         const pins = Array.isArray(body.pins) ? body.pins : undefined;
         if (!pins || pins.length > OFFLINE_CHECK_MAX) return this.json(res, 400, { error: `pins must list up to ${OFFLINE_CHECK_MAX} pins` });
         const access = new Map<string, Promise<{ read: boolean; data: boolean } | undefined>>();
+        // What is kept of something shared with the caller: checked within its shares (wiki features/project-files § Sharing).
+        const sharedRoots = new Map<string, ShareRoot[]>();
         const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, (async () => {
-          if (!(await store.getProject(projectId))) return undefined;
+          const project = await store.getProject(projectId);
+          if (!project) return undefined;
           const [read, data] = await Promise.all([this.authz.check(session.apiToken, 'repository:read', { projectId }),
             this.authz.check(session.apiToken, 'project:settings:read', { projectId })]);
-          return { read: read.ok, data: data.ok };
+          if (read.ok) return { read: true, data: data.ok };
+          // Shares are judged with the caller's session as it stands in that project (its token is minted per project).
+          const scoped = await this.auth(req, projectId, project.organizationId);
+          const roots = scoped ? (await this.filesAccess(scoped.apiToken, projectId)).roots : undefined;
+          if (roots) { sharedRoots.set(projectId, roots); return { read: true, data: true }; }
+          return { read: false, data: false };
         })()).get(projectId)!;
         const checkedAt = Date.now();
-        const results = await checkOfflinePins(pins, { access: accessTo, revision: (pin, data) => this.projectFiles().revision(pin.projectId, pin.path,
-          { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } }) });
+        const results = await checkOfflinePins(pins, { access: accessTo, revision: async (pin, data) => {
+          const roots = sharedRoots.get(pin.projectId);
+          if (roots) {
+            const segments = (() => { try { return splitPath(pin.path); } catch { return undefined; } })();
+            if (pin.branch || !segments || !shareReads(roots, segments)) throw new FileNotFoundError(OUTSIDE_SHARE);
+            data = shareReadsData(roots, segments);
+          }
+          return this.projectFiles().revision(pin.projectId, pin.path, { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } });
+        } });
         res.setHeader('cache-control', 'private, no-store');
         return this.json(res, 200, { checkedAt, results });
       }
-      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest)?$/);
+      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/read|\/views|\/manifest)?$/);
       if (projectFiles && (method === 'GET' || method === 'HEAD')) {
         const projectId = projectFiles[1]!;
         if (projectFiles[2] === '/views') {
@@ -7208,6 +7621,10 @@ export class Gateway {
           res.setHeader('cache-control', 'private, no-cache');
           return this.json(res, 200, Array.isArray(repositories) ? { repositories, tasks } : { repositories: [], tasks, error: repositories.error });
         }
+        // Someone holding only shares: those files and folders, nothing else (wiki features/project-files § Sharing).
+        const shared = await this.filesAccess(session.apiToken, projectId, req);
+        if (shared.roots) return this.serveFilesThroughShares(req, res, url, projectId, shared.roots, projectFiles[2] as '/raw' | '/read' | '/manifest' | undefined,
+          this.filesCaller(session, callerIdentity, req));
         const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
         let relative = url.searchParams.get('path') ?? '';
         const view = await this.filesView(session.apiToken, projectId, url);
@@ -7219,17 +7636,25 @@ export class Gateway {
         }
         try {
           if (!projectFiles[2]) {
+            const page = listingPageOf(url.searchParams);
+            if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = await this.projectFiles().stat(projectId, relative, { data, view });
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
-            return this.json(res, 200, { ...node, ...(named ? { view: { ...node.view, ...named } } : {}),
-              writable: await this.filesWritable(session, projectId, view, node) });
+            // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
+            const marks = view.kind === 'default' ? await this.filesActivity().bookmarkState(this.filesCaller(session, callerIdentity), projectId, relative,
+              node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined) : undefined;
+            return this.json(res, 200, { ...await this.withDerived(projectId, node, url), ...(named ? { view: { ...node.view, ...named } } : {}),
+              writable: await this.filesWritable(session, projectId, view, node),
+              ...(marks ? { bookmarked: marks.bookmarked, mayBookmark: marks.mayBookmark, ...(marks.inside?.length ? { bookmarkedEntries: marks.inside } : {}) } : {}) });
           }
           if (projectFiles[2] === '/manifest') {
             res.setHeader('cache-control', 'private, no-cache');
             return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
           }
+          if (projectFiles[2] === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view });
+          if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
           return await this.projectFiles().open(projectId, relative, { data, view },
             (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
         } catch (error) {
@@ -7237,6 +7662,277 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Automations watching folders (wiki features/project-files § Automations): Files' marks and their tooltips.
+      const filesAutomations = p.match(/^\/api\/projects\/([^/]+)\/files\/automations$/);
+      if (filesAutomations && method === 'GET') {
+        const projectId = filesAutomations[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesActivity();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        const access = await caller.access(projectId);
+        const automations = [];
+        for (const automation of await api.fileAutomations(session.apiToken, projectId)) {
+          const located = automation.folder ? await service.locate(projectId, automation.folder).catch(() => undefined) : undefined;
+          // A folder above every place (the project's top level) is the project's Files; one inside a place is read as Files reads it.
+          const readable = located ? await service.readable(caller, projectId, located.info, located.inside) : access.read && !access.roots;
+          if (readable) automations.push(automation);
+        }
+        res.setHeader('cache-control', 'private, no-cache');
+        // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
+        const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
+        return this.json(res, 200, { automations, mayAutomate });
+      }
+      // The activity log read forward from a cursor, with the project's places: what sync clients apply (wiki planned/files-drive P4-2).
+      const filesSync = p.match(/^\/api\/projects\/([^/]+)\/files\/sync$/);
+      if (filesSync) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/projects/:id/files/sync?cursor=&limit=' });
+        const projectId = filesSync[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 5_000)) return this.json(res, 400, { error: 'limit must be a whole number from 1 to 5000' });
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await this.filesActivity().syncFeed(this.filesCaller(session, callerIdentity, req), projectId,
+            { ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}), ...(limit !== undefined ? { limit } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof SyncCursorError) return this.json(res, error.expired ? 410 : 400, { error: message, ...(error.expired ? { code: 'cursor_expired' } : {}) });
+          if (error instanceof FileNotFoundError) return this.json(res, 404, { error: 'Nothing here' });
+          // Anything else is the server's: logged here, never told (it may name what the caller can't see).
+          console.error(`files/sync ${projectId}:`, error);
+          return this.json(res, 502, { error: 'Couldn’t read the project’s changes: try again.' });
+        }
+      }
+      // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
+      const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);
+      const fileMarks = p.match(/^\/api\/projects\/([^/]+)\/bookmarks$/);
+      if (filesLog || fileMarks) {
+        const service = this.filesActivity();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        try {
+          if (fileMarks) {
+            const projectId = fileMarks[1]!;
+            if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+            if (method === 'GET') {
+              res.setHeader('cache-control', 'private, no-cache');
+              return this.json(res, 200, { bookmarks: await service.bookmarks(caller, projectId, { check: url.searchParams.get('check') !== '0' }) });
+            }
+            const body = method === 'POST' || method === 'DELETE' ? await this.body(req).catch(() => ({})) : {};
+            const where = typeof body.path === 'string' ? body.path : url.searchParams.get('path');
+            if (body.kind !== undefined && body.kind !== 'file') return this.json(res, 400, { error: 'kind must be file: messages are bookmarked at /api/tasks/:id/bookmarks' });
+            if (typeof where !== 'string' || !where.trim()) return this.json(res, 400, { error: 'path must name a file or folder in Files' });
+            if (method === 'POST') {
+              const result = await service.bookmark(caller, projectId, where);
+              if (result.created) await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+              return this.json(res, result.created ? 201 : 200, result);
+            }
+            if (method === 'DELETE') {
+              const removed = await service.unbookmark(caller, projectId, where);
+              if (removed) await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+              return this.json(res, 200, { removed });
+            }
+            return this.json(res, 405, { error: 'GET|POST|DELETE /api/projects/:id/bookmarks {kind: file, path}' });
+          }
+          const [, scope, scopeId, what] = filesLog!;
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          if (what === 'recent' && method === 'GET') {
+            const projectIds = scope === 'projects' ? [scopeId!]
+              : (await store.listOrganizationProjects(scopeId!)).map((project) => project.id);
+            if (scope === 'projects' && !(await store.getProject(scopeId!))) return this.json(res, 404, { error: 'project not found' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.recent(caller, projectIds, { ...(limit ? { limit } : {}),
+              ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) }));
+          }
+          if (scope !== 'projects') return this.json(res, 404, { error: 'not found' });
+          const projectId = scopeId!;
+          if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+          if (what === 'activity' && method === 'GET') {
+            res.setHeader('cache-control', 'private, no-cache');
+            const before = Number(url.searchParams.get('before') || 0) || undefined;
+            return this.json(res, 200, await service.history(caller, projectId, { ...(url.searchParams.get('path') ? { path: url.searchParams.get('path')! } : {}),
+              ...(before ? { before } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (what === 'opens' && method === 'POST') {
+            const body = await this.body(req);
+            if (typeof body.path !== 'string' || !body.path.trim()) return this.json(res, 400, { error: 'path must name a file in Files' });
+            await service.opened(caller, projectId, body.path);
+            return this.json(res, 200, { ok: true });
+          }
+          return this.json(res, 405, { error: 'GET /api/projects/:id/files/activity?path=, POST /api/projects/:id/files/opens {path}, GET /api/{projects,organizations}/:id/files/recent' });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
+            : (error as { status?: number })?.status === 409 ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Search in Files (wiki planned/files-drive D10; features/project-files § Search).
+      const filesSearch = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/search(\/settings)?$/);
+      if (filesSearch) {
+        const [, scope, scopeId, settings] = filesSearch;
+        const service = this.filesSearch();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        try {
+          if (scope === 'projects' && !(await store.getProject(scopeId!))) return this.json(res, 404, { error: 'project not found' });
+          if (settings) {
+            if (scope !== 'projects') return this.json(res, 404, { error: 'not found' });
+            if (method === 'PUT' || method === 'PATCH') {
+              const body = await this.body(req);
+              if (!CONTENT_INDEXING.includes(body.contents)) return this.json(res, 400, { error: 'contents must be auto, on or off' });
+              await service.setContents(scopeId!, body.contents);
+              await this.deps.store.appendAudit({ principalId: caller.principal, action: 'files.search.contents', scopeKey: `project:${scopeId}`, detail: { contents: body.contents } });
+              return this.json(res, 200, await service.status(scopeId!));
+            }
+            if (method !== 'GET') return this.json(res, 405, { error: 'GET|PUT /api/projects/:id/files/search/settings {contents: auto | on | off}' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.status(scopeId!));
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/{projects,organizations}/:id/files/search?q=&path=&limit=&after=' });
+          const q = url.searchParams.get('q') ?? '';
+          if (q.length > 1000) return this.json(res, 400, { error: 'Search is too long' });
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const after = url.searchParams.get('after') ?? undefined;
+          let organizationId: string, projectIds: string[];
+          if (scope === 'projects') {
+            organizationId = (await store.getProject(scopeId!))?.organizationId ?? 'org_personal';
+            projectIds = [scopeId!];
+          } else {
+            if (!(await store.getOrganization(scopeId!))) return this.json(res, 404, { error: 'organization not found' });
+            organizationId = scopeId!;
+            projectIds = (await store.listOrganizationProjects(scopeId!)).map((project) => project.id);
+          }
+          const where = scope === 'projects' ? url.searchParams.get('path') : null;
+          res.setHeader('cache-control', 'private, no-cache');
+          return this.json(res, 200, await service.search(caller, projectIds, { query: q, organizationId, ...(where ? { scope: where } : {}),
+            ...(limit ? { limit } : {}), ...(after ? { after } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
+        }
+      }
+      // Imports from Google Drive and Dropbox (wiki features/project-files § Imports): started, watched and stopped by
+      // whoever may change the project's data, from an account they may use (a person's own; what a task may use).
+      const filesImports = p.match(/^\/api\/projects\/([^/]+)\/files\/imports(?:\/([^/]+)(?:\/(cancel|resume))?)?$/);
+      if (filesImports) {
+        const [, projectId, which, verb] = filesImports;
+        const project = await store.getProject(projectId!);
+        if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
+        const may = async (capability: Capability) => (await this.authz.check(session.apiToken, capability, { projectId })).ok;
+        const caller = this.importCaller(callerIdentity);
+        res.setHeader('cache-control', 'private, no-cache');
+        try {
+          const service = this.fileImports();
+          if (!which && method === 'GET') {
+            if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
+            return this.json(res, 200, { imports: await service.list(projectId!, { active: url.searchParams.get('active') === '1',
+              limit: Math.min(100, Number(url.searchParams.get('limit') || 0) || 20) }, caller.principal) });
+          }
+          if (which && which !== 'accounts' && which !== 'folders' && !verb && method === 'GET') {
+            if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
+            const found = await service.get(projectId!, which, caller.principal);
+            return found ? this.json(res, 200, found) : this.json(res, 404, { error: 'No such import in this project.' });
+          }
+          // Stopping one: its starter (even one who since lost the right: stopping reads nothing), or whoever manages the project's data
+          // (project:settings:write), a safety valve when the starter is gone.
+          if (which && verb === 'cancel' && method === 'POST' && (await service.row(projectId!, which))?.principal === caller.principal) {
+            const view = await service.cancel(projectId!, which, caller.principal);
+            await this.deps.authorization?.audit(caller.principal, 'files.import.cancel', `project:${projectId}`, { import: which });
+            return this.json(res, 200, view);
+          }
+          if (!(await may('project:settings:write'))) return this.json(res, 403, { error: verb === 'cancel'
+            ? 'Only whoever started an import, or someone who manages this project’s data (project:settings:write), can stop it.'
+            : 'Importing into a project’s files needs project:settings:write (who may change its data).' });
+          if (!which && method === 'POST') {
+            const body = await this.body(req);
+            if (typeof body.connection !== 'string' || !body.connection) return this.json(res, 400, { error: 'connection must name a Google Drive or Dropbox account (from files/imports/accounts)' });
+            if (body.source !== undefined && typeof body.source !== 'string') return this.json(res, 400, { error: 'source must be a folder id (from files/imports/folders)' });
+            if (body.to !== undefined && typeof body.to !== 'string') return this.json(res, 400, { error: 'to must be a Files folder path' });
+            const started = await service.start(project.organizationId, projectId!, caller, { connection: body.connection, ...(body.source ? { source: body.source } : {}),
+              ...(body.to ? { to: body.to } : {}) });
+            await this.deps.authorization?.audit(caller.principal, 'files.import.start', `project:${projectId}`,
+              { import: started.id, connection: started.connectionId, provider: started.provider, destination: started.destination });
+            return this.json(res, 201, started);
+          }
+          if (which === 'accounts' && !verb && method === 'GET')
+            return this.json(res, 200, { accounts: await service.accounts(project.organizationId, projectId!, caller) });
+          if (which === 'folders' && !verb && method === 'GET') {
+            const connection = url.searchParams.get('connection');
+            if (!connection) return this.json(res, 400, { error: 'connection must name an account (from files/imports/accounts)' });
+            return this.json(res, 200, await service.folders(project.organizationId, projectId!, caller, connection,
+              url.searchParams.get('folder') ?? undefined, url.searchParams.get('page') ?? undefined));
+          }
+          if (which && verb && method === 'POST') {
+            // Resuming reads the starter's account again: only they (or their task) may. Stopping: its starter (above) or whoever manages the data.
+            const row = await service.row(projectId!, which);
+            if (row && verb === 'resume' && row.principal !== caller.principal)
+              return this.json(res, 403, { error: 'Only whoever started an import can resume it (it reads their account). Start your own instead.' });
+            const view = verb === 'cancel' ? await service.cancel(projectId!, which, caller.principal) : await service.resume(projectId!, which, caller.principal);
+            if (!view) return this.json(res, 404, { error: 'No such import in this project.' });
+            await this.deps.authorization?.audit(caller.principal, `files.import.${verb}`, `project:${projectId}`, { import: which });
+            return this.json(res, 200, view);
+          }
+          return this.json(res, 405, { error: 'GET|POST files/imports, GET files/imports/accounts | folders?connection=&folder= | :import, POST files/imports/:import/cancel | resume' });
+        } catch (error) {
+          if (error instanceof ImportRefusal) return this.json(res, error.status, { error: error.message, ...(error.reconnect ? { reconnect: error.reconnect } : {}) });
+          throw error;
+        }
+      }
+      // Versions and Trash (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash).
+      const filesTime = p.match(/^\/api\/projects\/([^/]+)\/files\/(versions|versions\/raw|versions\/restore|trash|trash\/restore|trash\/delete|trash\/undelete|trash\/empty|trash\/empty\/undo)$/);
+      if (filesTime) {
+        const [, projectId, what] = filesTime;
+        if (!(await store.getProject(projectId!))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesVersions();
+        const caller = this.filesCaller(session, callerIdentity);
+        const read = method === 'GET' || method === 'HEAD';
+        try {
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const cursor = url.searchParams.get('cursor') ?? undefined;
+          if (what === 'versions' && read) {
+            const where = url.searchParams.get('path');
+            if (!where) return this.json(res, 400, { error: 'path must name a file in Files' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.versions(caller, projectId!, where, { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (what === 'versions/raw' && read) {
+            const where = url.searchParams.get('path'), id = url.searchParams.get('id');
+            if (!where || !id) return this.json(res, 400, { error: 'path and id (a version\'s, from files/versions) are needed' });
+            return await service.openVersion(caller, projectId!, where, id, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
+          }
+          if (what === 'trash' && read) {
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.trash(caller, projectId!, { ...(url.searchParams.get('place') ? { place: url.searchParams.get('place')! } : {}),
+              ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (method !== 'POST') return this.json(res, 405, { error: 'GET files/versions?path= | files/versions/raw?path=&id= | files/trash?place=; POST files/versions/restore {path, id} | files/trash/{restore,delete,undelete} {ids} | files/trash/empty {place?} | files/trash/empty/undo {undo}' });
+          const body = await this.body(req);
+          let answer: unknown;
+          if (what === 'versions/restore') {
+            if (typeof body.path !== 'string' || typeof body.id !== 'string') return this.json(res, 400, { error: 'path (the file in Files) and id (a version\'s, from files/versions) are needed' });
+            answer = await service.restoreVersion(caller, projectId!, body.path, body.id, await this.commitAuthor(session));
+          } else if (what === 'trash/empty') {
+            answer = await service.empty(caller, projectId!, typeof body.place === 'string' ? { place: body.place } : {});
+          } else if (what === 'trash/empty/undo') {
+            if (typeof body.undo !== 'string') return this.json(res, 400, { error: 'undo must be what Empty trash answered' });
+            answer = await service.undoEmpty(caller, projectId!, body.undo);
+          } else {
+            const ids = Array.isArray(body.ids) ? body.ids : undefined;
+            if (!ids) return this.json(res, 400, { error: 'ids must list Trash items (their id from files/trash)' });
+            if (what === 'trash/restore') {
+              const restored = await service.restore(caller, projectId!, ids, await this.commitAuthor(session));
+              // Nothing came back because the organization's storage is full: 507, as every refusal for room.
+              if (!restored.restored.length && restored.failed.some((item) => item.storageFull)) return this.json(res, 507, restored);
+              answer = restored;
+            } else answer = what === 'trash/delete' ? await service.deleteForever(caller, projectId!, ids) : await service.undelete(caller, projectId!, ids);
+          }
+          // The `files` change notice follows (FILES_ROUTES in change-notices.ts).
+          return this.json(res, 200, answer);
+        } catch (error) {
+          if (res.headersSent) return void res.destroy();
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof StorageQuotaError ? 507 : error instanceof FileAccessError ? 403
+            : error instanceof FileConflictError ? 409 : error instanceof VersionsCursorError ? 400 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -7420,6 +8116,18 @@ export class Gateway {
           // them, so no request names someone else (createTask takes it only as
           // a platform-internal argument).
           const b = await this.body(req);
+          // Files the task is about, read as its caller may (wiki features/project-files § Ask and tasks on files).
+          const given = b.projectFiles ?? b.params?.projectFiles;
+          if (given !== undefined) {
+            try {
+              const projectFiles = await this.resolveProjectFiles(req, given, (await store.getProject(projectId))?.organizationId);
+              if (b.params && typeof b.params === 'object') delete b.params.projectFiles;
+              if (projectFiles) b.projectFiles = projectFiles; else delete b.projectFiles;
+            } catch (error) {
+              if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
+              throw error;
+            }
+          }
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
           const task = await api.createTask(token, { projectId, ...b }, receivedAt);
@@ -14467,6 +15175,7 @@ export class Gateway {
   }
 
   private projectFilesService?: ProjectFiles;
+  private filesActivityService?: FilesActivity;
   private projectFiles(): ProjectFiles {
     return this.projectFilesService ??= this.deps.projectFiles ?? new ProjectFiles({ store: this.deps.store, workspaces: this.workspaces(),
       resources: this.deps.resources, gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
@@ -14478,16 +15187,26 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+  private async artifactGallery(token: string, projectIds: string[], caller: FilesCaller): Promise<GalleryEntry[]> {
     const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
-      if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return [];
+      // Files and folders people bookmarked (wiki planned/files-drive D8): whoever reads them, live at their path.
+      // Read live below, only those the first page shows.
+      const bookmarked = projectFileBookmarkGallery(await this.filesActivity().bookmarks(caller, projectId, { check: false }).catch(() => []));
+      if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return bookmarked;
       const repository = (await this.authz.check(token, 'repository:read', { projectId })).ok;
       // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
       const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
         projectBookmarkGallery(this.deps.store, projectId)]);
-      return [...files, ...messages];
+      return [...files, ...messages, ...bookmarked];
     }));
-    return galleries.flat().sort((a, b) => b.at - a.at);
+    const gallery = galleries.flat().sort((a, b) => b.at - a.at);
+    const shown = shownFileBookmarks(gallery);
+    const found = await this.filesActivity().checkBookmarks(caller, shown).catch(() => []);
+    found.forEach((state, i) => {
+      if (state.gone) shown[i]!.gone = true;
+      else if (state.size !== undefined) shown[i]!.bytes = state.size;
+    });
+    return gallery;
   }
 
   /** Store secret entries for a project: a stored one at the same place is
@@ -14523,19 +15242,45 @@ export class Gateway {
   }
 
   /** The project's data and secrets as the Files page changes them (FileKeeping). */
-  private fileKeeping(principal: () => string): FileKeeping | undefined {
+  private fileKeeping(principal: () => string, via: FileChangeVia = 'files'): FileKeeping | undefined {
     const resources = this.deps.resources, store = this.deps.store;
     if (!resources || !this.deps.broker) return undefined;
     return {
       version: async (id) => (await store.getResourceAttachment(id))?.currentRevisionId ?? undefined,
+      change: async (id, ops, via) => {
+        const attachment = await store.getResourceAttachment(id);
+        if (!attachment) throw new FileNotFoundError('That data is gone.');
+        // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
+        const actor = activityActor(principal());
+        const { revisionId, changes } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+          : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
+            : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
+        { ...(actor ? { actor } : {}), via });
+        await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
+          detail: { resourceId: id, revisionId, via: 'files' } });
+        // What each written file is now (its content identity), for the caller to keep as the version it holds.
+        const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
+        const versions: Record<string, string> = {};
+        for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
+        // Where the version's rows sit in the log: a sync client knows which rows it reads are older than its change.
+        const seq = await store.fileActivityVersionSeq(attachment.projectId, id, revisionId);
+        return { versions, revision: revisionId, ...(seq !== undefined ? { seq } : {}) };
+      },
+      changedSince: async (id, inside, seq) => {
+        const attachment = await store.getResourceAttachment(id);
+        return !attachment || store.fileActivityChangedUnder(attachment.projectId, id, inside, seq);
+      },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
         const attachment = await store.getResourceAttachment(id);
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         if ((attachment.currentRevisionId ?? undefined) !== base) throw new FileConflictError(`${attachment.name} changed meanwhile: try again.`);
-        const revision = await resources.importDirectory(id, source);
+        // The file activity log's rows come with the version (wiki planned/files-drive D2).
+        const actor = activityActor(principal());
+        const revision = await resources.importDirectory(id, source, actor ? { actor, via } : undefined);
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId: revision.id, via: 'files' } });
+        return { revision: revision.id };
       },
       create: async (projectId, place, shape, source) => {
         const project = await store.getProject(projectId);
@@ -14549,11 +15294,59 @@ export class Gateway {
           target: { kind: 'path', path: place.path, repository: place.repository }, access: 'write', isolation: 'fork',
           source: shape === 'file' ? { shape: 'file' } : {}, credentialHandles: [],
           storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review' });
-        try { await resources.importDirectory(id, source); }
+        const actor = activityActor(principal());
+        try { await resources.importDirectory(id, source, actor ? { actor, via } : undefined); }
         catch (error) { await store.deleteResourceAttachment(id); throw error; }
         await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
           detail: { resourceId: id, driver: 'volume@1', via: 'files' } });
         return name;
+      },
+      // Data a resumable upload of a large file in a repository's folder goes into (wiki features/project-files §
+      // Resumable uploads): made with no version; given up before it got one, it goes (ProjectResourceService.discardUpload).
+      prepare: async (projectId, place, shape) => {
+        const project = await store.getProject(projectId);
+        if (!project?.organizationId) throw new FileNotFoundError('project not found');
+        const taken = new Set((await store.listResourceAttachments(projectId, true)).map((resource) => resource.name));
+        const base = path.posix.basename(place.path) || 'data';
+        let name = base;
+        for (let n = 2; taken.has(name); n++) name = `${base}-${n}`;
+        const id = newId('resource');
+        await store.createResourceAttachment({ id, organizationId: project.organizationId, projectId, name, driver: 'volume@1',
+          target: { kind: 'path', path: place.path, repository: place.repository }, access: 'write', isolation: 'fork',
+          source: { ...(shape === 'file' ? { shape: 'file' } : {}), madeForUpload: true }, credentialHandles: [],
+          storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review' });
+        await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
+          detail: { resourceId: id, driver: 'volume@1', via: 'files', upload: true } });
+        return { id, name };
+      },
+      // The project's top-level data (wiki features/project-files): one per project, even when two first uploads race,
+      // on this host or another. A claim in kv makes one of them the maker; a claim older than a minute is a maker that died.
+      topLevel: async (projectId) => {
+        const key = `files-top-level:${projectId}`;
+        for (let attempt = 0; ; attempt++) {
+          const top = (await store.listResourceAttachments(projectId, true)).find(topLevelResource);
+          if (top) return { segments: [], id: top.id, name: top.name, shape: 'directory' as const };
+          const claim = JSON.stringify({ at: Date.now(), by: newId('claim') });
+          if (await store.kvClaim(key, claim)) {
+            try {
+              const project = await store.getProject(projectId);
+              if (!project?.organizationId) throw new FileNotFoundError('project not found');
+              const id = newId('resource');
+              const made = await store.createResourceAttachment({ id, organizationId: project.organizationId, projectId, name: 'Files', driver: 'volume@1',
+                target: { kind: 'path', path: '.' }, access: 'write', isolation: 'fork', source: { topLevel: true }, credentialHandles: [],
+                storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review', onDemand: true });
+              await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
+                detail: { resourceId: id, driver: 'volume@1', via: 'files', topLevel: true } });
+              return { segments: [], id: made.id, name: made.name, shape: 'directory' as const };
+            } finally { await store.kvCompareAndSet(key, claim, undefined).catch(() => false); }
+          }
+          const held = await store.kvGet(key);
+          let at = 0;
+          try { at = Number(JSON.parse(held ?? '{}').at) || 0; } catch { /* unreadable: stale */ }
+          if (held !== undefined && Date.now() - at > 60_000) await store.kvCompareAndSet(key, held, undefined).catch(() => false);
+          if (attempt >= 300) throw new FileConflictError('The project’s top-level files are being made: try again.');
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
       },
       secret: async (projectId, place, source) => {
         const project = await store.getProject(projectId);
@@ -14574,8 +15367,527 @@ export class Gateway {
     };
   }
 
-  private fileChanges(principal = () => 'system'): ProjectFileChanges {
-    return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal),
+  /** Files' activity log, Recent and bookmarks (wiki planned/files-drive D2, D7, D8). */
+  private derivationsService?: Derivations;
+  /** Thumbnails and previews: main.ts's (it runs the worker), else one that only reads what was made. */
+  private derivations(): Derivations {
+    return this.derivationsService ??= this.deps.derivations ?? new Derivations({ store: this.deps.store, ...(this.deps.objects ? { objects: this.deps.objects } : {}),
+      files: this.projectFiles(), activity: this.filesActivity() });
+  }
+
+  /**
+   * `?derived=1` on a folder: each file's thumbnail state beside its entry
+   * (`entry.derived`), read from what was made at write time — never the
+   * files themselves. Another answer is left as it is.
+   */
+  private async withDerived<T extends FileNode>(projectId: string, node: T, url: URL): Promise<T & { thumbnails?: true }> {
+    if (url.searchParams.get('derived') !== '1' || node.kind !== 'directory' || !node.entries?.length) return node;
+    // `thumbnails`: this server makes them (a converter host), so a tile may ask for one not made yet.
+    const made = this.derivations().thumbnails ? { thumbnails: true as const } : {};
+    const states = await this.derivations().listing(projectId, node.entries).catch(() => undefined);
+    if (!states?.size) return { ...node, ...made };
+    return { ...node, ...made, entries: node.entries.map((entry) => states.has(entry.name) ? { ...entry, derived: states.get(entry.name) } : entry) };
+  }
+
+  /**
+   * `…/raw?path=&derived=thumb|preview`: a file's thumbnail or preview, for a
+   * caller who can read the file there (`read`, decided by the route as for
+   * its bytes). None yet → 404 with `state` (`pending`, `none`, `failed`), and
+   * a file nobody derived is queued, so a later look finds it.
+   */
+  private async sendDerived(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, filePath: string, read: FileReadOptions): Promise<void> {
+    const variant = url.searchParams.get('derived') as DerivedVariant;
+    const node = await this.projectFiles().stat(projectId, filePath, read);
+    if (node.kind !== 'file') throw new FileNotFoundError(filePath);
+    const result = await this.derivations().object(projectId, filePath, node, variant);
+    if ('missing' in result) {
+      res.setHeader('cache-control', 'private, no-store');
+      return this.json(res, 404, { error: result.missing === 'pending' ? 'Preview not ready yet' : 'No preview', state: result.missing });
+    }
+    const { key, type, bytes } = result.found;
+    const etag = `"${key.split('/').slice(-2).join('/')}"`;
+    // Immutable for its content: the console's URL names the content (`v`), and a changed file gets a new one.
+    const headers = { ...artifactHeaders(type, `${path.posix.basename(filePath)}.${type === 'application/pdf' ? 'pdf' : type === 'image/jpeg' ? 'jpg' : 'webp'}`),
+      'cache-control': url.searchParams.has('v') ? 'private, max-age=604800, immutable' : 'private, no-cache', etag };
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers).end(); return; }
+    if (!this.deps.objects) throw new FileNotFoundError(filePath);
+    const data = await this.deps.objects.get(key);
+    res.writeHead(200, { ...headers, 'content-length': String(data.length || bytes) });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
+  private filesActivity(): FilesActivity {
+    return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
+      git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  /** Imports from Google Drive and Dropbox (wiki features/project-files § Imports). */
+  private fileImportsService?: FileImports;
+  fileImports(): FileImports {
+    const resources = this.deps.resources;
+    if (!resources) throw new ImportRefusal('Imports into data aren’t available on this server.', 501);
+    const store = this.deps.store;
+    return this.fileImportsService ??= new FileImports({
+      store,
+      accounts: this.deps.fileImports?.accounts ?? this.importAccounts(),
+      target: async (projectId, destination, caller) => {
+        // The escape hatch (KARMAX_RESTIC_NATIVE=0): an import writes natively only (one under way waits, FileImports.storageError).
+        if (!nativeReads()) throw new ImportRefusal('Imports are off on this server for now: try again later.', 503);
+        try {
+          const place = await this.fileChanges(() => caller.principal).uploadTarget(projectId, { kind: 'default' }, `${destination}/.import`,
+            { keep: 'data', dataFolder: destination }, { data: true, mayKeep: async () => true });
+          return { attachmentId: place.attachmentId, inside: place.inside.split('/').slice(0, -1).join('/') };
+        } catch (error) {
+          // Only data takes an import: a place that holds no files of its own (a one-repository project's top level) says where to choose.
+          if (error instanceof FileAccessError) throw new ImportRefusal(error.message === LARGE_FILES_IN_DATA
+            ? 'Choose a folder to import into: this one can’t hold files of its own.' : error.message, 403);
+          if (error instanceof FileNotFoundError) throw new ImportRefusal(error.message, 404);
+          throw error;
+        }
+      },
+      entries: async (projectId, filesPath) => {
+        let node: FileNode;
+        try { node = await this.projectFiles().stat(projectId, filesPath, { data: true, view: { kind: 'default' } }); }
+        catch (error) { if (error instanceof FileNotFoundError) return new Map(); throw error; }
+        return new Map((node.kind === 'directory' ? node.entries ?? [] : []).map((entry) => [entry.name, {
+          kind: entry.kind === 'directory' ? 'directory' as const : entry.kind === 'file' ? 'file' as const : 'other' as const,
+          ...(entryContent.get(entry)?.kind === 'data' ? { contentId: entryContent.get(entry)!.id } : {}) }]));
+      },
+      write: async (row, edits) => {
+        // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2), as an import's.
+        const { revisionId, changes } = await resources.changeFiles(row.attachmentId, edits, { ...(row.actor ? { actor: row.actor } : {}), via: 'import' });
+        await store.appendAudit({ principalId: row.principal, action: 'resource:revision', scopeKey: `project:${row.projectId}`,
+          detail: { resourceId: row.attachmentId, revisionId, via: 'import', import: row.id } });
+        return { changes };
+      },
+      uploads: () => this.resumableUploads(),
+      usedUpload: (upload) => resources.usedUpload(upload),
+      hasRoom: async (row) => {
+        const place = await resources.uploadPlace(row.attachmentId);
+        if (!place.storageLocationId) return true;
+        const usage = await store.storageLocationUsageForQuota(place.storageLocationId, (usage) => usage.quotaBytes != null && usage.retainedBytes >= usage.quotaBytes);
+        return usage.quotaBytes == null || usage.retainedBytes < usage.quotaBytes;
+      },
+      // Judged again as it runs (wiki features/project-files § Imports): whoever started it (a task: the person it acts for) may still
+      // change the project's data, and the folder it imports into is still the data it writes.
+      recheck: async (row) => {
+        let person = row.principal;
+        const task = /^task:(.+)$/.exec(row.principal)?.[1];
+        if (task) {
+          if (!(await store.taskMetadataAsync(task))) throw new ImportRefusal('The task that started it is gone.', 403);
+          const user = await store.taskPersonUserId(task);
+          if (!user) throw new ImportRefusal('The task that started it acts for nobody now.', 403);
+          person = `user:${user}`;
+        }
+        if (this.deps.authorization) {
+          const caps = await this.deps.authorization.capabilitiesAsync(person, row.projectId, row.organizationId);
+          if (!allows(caps, 'project:settings:write')) throw new ImportRefusal('Whoever started it may no longer change this project’s data.', 403);
+        }
+        const top = (await store.listResourceAttachments(row.projectId, true)).find(topLevelResource);
+        const at = await this.fileChanges(() => row.principal).locate(row.projectId, `${row.destination}/.import`,
+          top ? { segments: [], id: top.id, name: top.name, shape: 'directory' } : undefined);
+        // Only a definite answer stops it: a storage or database error is thrown, and the check runs again next time.
+        if (!at || at.attachmentId !== row.attachmentId || at.inside.split('/').slice(0, -1).join('/') !== row.inside)
+          throw new ImportRefusal('The folder it imports into was removed or moved in Settings.', 404);
+      },
+      changed: (projectId) => this.filesChanged([projectId]),
+      ...(this.deps.fileImports?.endpoints ? { endpoints: this.deps.fileImports.endpoints } : {}),
+      ...(this.deps.fileImports?.limits ? { limits: this.deps.fileImports.limits } : {}),
+      ...(this.deps.fileImports?.limiter ? { limiter: this.deps.fileImports.limiter } : {}),
+    });
+  }
+
+  /** The Drive and Dropbox accounts an import reads, through app connections: a person's own (and the project's), or what a task may use. */
+  private importAccounts(): ImportAccounts {
+    const as = (principal: string, projectId: string) => {
+      const user = /^user:(.+)$/.exec(principal)?.[1], task = /^task:(.+)$/.exec(principal)?.[1];
+      if (user) return { userId: user, projectId };
+      if (task) return { taskId: task, projectId };
+      throw new ImportRefusal('Only a person or a task’s agent imports files.', 403);
+    };
+    const refusal = (error: unknown, connectionId: string) => error instanceof ConnectionError
+      ? new ImportRefusal(error.message, error.status === 409 ? 409 : error.status === 404 ? 404 : error.status >= 500 ? 502 : 403, error.status === 409 ? connectionId : undefined)
+      : error;
+    return {
+      list: async (organizationId, projectId, principal) => {
+        const service = this.connections();
+        if (!service) return [];
+        const found = await service.builtinAccounts(organizationId, as(principal, projectId), (c) => !!connectionProvider(c)).catch(() => []);
+        return found.map((one) => ({ connectionId: one.id, provider: connectionProvider(one.account)!, label: one.label, status: one.status,
+          ...(one.project ? { project: true } : {}) }));
+      },
+      open: async (organizationId, projectId, principal, connectionId) => {
+        const service = this.connections();
+        if (!service) throw new ImportRefusal('App connections aren’t available on this server.', 503);
+        const who = as(principal, projectId);
+        let first: Awaited<ReturnType<ServiceConnections['builtinToken']>>;
+        try { first = await service.builtinToken(organizationId, connectionId, who); }
+        catch (error) { throw refusal(error, connectionId); }
+        const provider = connectionProvider(first.account);
+        if (!provider) throw new ImportRefusal(`${first.account.label} is not a Google Drive or Dropbox account.`, 400);
+        let cached = { token: first.token, at: Date.now() };
+        return {
+          provider, label: first.account.label,
+          // Judged anew (and the token read again) every few minutes, and at once after the provider refused it.
+          token: async (fresh) => {
+            if (!fresh && Date.now() - cached.at < 4 * 60_000) return cached.token;
+            let next: Awaited<ReturnType<ServiceConnections['builtinToken']>>;
+            try { next = await service.builtinToken(organizationId, connectionId, who); }
+            catch (error) { throw refusal(error, connectionId); }
+            cached = { token: next.token, at: Date.now() };
+            return next.token;
+          },
+        };
+      },
+    };
+  }
+
+  /** Who acts on an import: a person (user:<id>) or a task's agent (task:<id>). */
+  private importCaller(identity: { actor: Parameters<typeof actorPrincipal>[0] }): ImportCaller {
+    const principal = actorPrincipal(identity.actor);
+    const actor = activityActor(principal);
+    return { principal: actor ?? principal, ...(actor ? { actor } : {}) };
+  }
+
+  private filesSearchService?: FilesSearch;
+  /** Search in Files and its indexer (wiki planned/files-drive D10). */
+  private filesSearch(): FilesSearch {
+    return this.filesSearchService ??= new FilesSearch({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
+      ...(this.deps.resources ? { restic: this.deps.resources.restic } : {}),
+      git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  /** Each request's answers to `filesAccess`, so its gate and its handler ask the engine once. */
+  private readonly requestFilesAccess = new WeakMap<object, Map<string, Promise<FilesAccess>>>();
+
+  /**
+   * What the bearer may read in a project's Files: all of it (repository:read;
+   * data with project:settings:read), or — holding only shares (the permission
+   * engine's `file-share` rule) — those files and folders and nothing else.
+   * Members are decided by their capabilities alone: the share lookup runs
+   * only for someone without repository:read (benchmarks/file-shares.ts).
+   */
+  private filesAccess(token: string, projectId: string, request?: object): Promise<FilesAccess> {
+    const known = request ? this.requestFilesAccess.get(request) ?? this.requestFilesAccess.set(request, new Map()).get(request)! : undefined;
+    const cached = known?.get(projectId);
+    if (cached) return cached;
+    const answer = (async (): Promise<FilesAccess> => {
+      const [read, data] = await Promise.all([this.authz.check(token, 'repository:read', { projectId }),
+        this.authz.check(token, 'project:settings:read', { projectId })]);
+      if (read.ok) return { read: true, data: data.ok };
+      const principal = await this.authz.principal(token);
+      const roots = principal ? await fileShareRoots(this.authz, principal, projectId) : [];
+      return roots.length ? { read: true, data: false, roots } : { read: false, data: false };
+    })();
+    known?.set(projectId, answer);
+    return answer;
+  }
+
+  /** Whether a task's agent fenced away from a project reaches shares there through its task's attached files. */
+  private async attachedShares(token: string, projectId: string): Promise<boolean> {
+    const principal = await this.authz.principal(token);
+    return principal?.kind === 'task-agent' && (await fileShareRoots(this.authz, principal, projectId)).length > 0;
+  }
+
+  private filesVersionsService?: FilesVersions;
+  /** Files' Versions and Trash (wiki planned/files-drive D3, D4). */
+  private filesVersions(): FilesVersions {
+    return this.filesVersionsService ??= new FilesVersions({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
+      ...(this.deps.resources ? { resources: this.deps.resources } : {}), changes: () => this.fileChanges(),
+      recordCommits: (projectId, commits, principal) => this.recordFilesCommits(projectId, commits, activityActor(principal), 'files'),
+      seal: (purpose, message) => this.artifactUrls.seal(purpose, message) });
+  }
+
+  /** What a request's caller may read and change in a project's Files, asked of the permission engine once per project. */
+  private filesCaller(session: { apiToken: string }, identity: { actor: Parameters<typeof actorPrincipal>[0] }, request?: object): FilesCaller {
+    const access = new Map<string, Promise<FilesAccess>>();
+    const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, this.filesAccess(session.apiToken, projectId, request)).get(projectId)!;
+    return {
+      principal: actorPrincipal(identity.actor),
+      access: accessTo,
+      mayWrite: async (projectId, place, filesPath) => {
+        const roots = (await accessTo(projectId)).roots;
+        // Through shares, as a change there is decided (sharedChangesRefusal): inside a Can edit share made at or inside its place, never the shared item itself.
+        if (roots) return filesPath !== undefined && this.shareChangesPlace(projectId, roots, splitPath(filesPath), place, false);
+        return (await this.authz.check(session.apiToken, place.kind === 'data' ? 'project:settings:write' : `merge-into:${place.branch}`, { projectId })).ok;
+      },
+    };
+  }
+
+  /**
+   * The moves and deletes of a batch that change what the default view holds
+   * (where shares and links are): all of them in the default view; in a
+   * branch view, those in data or in a repository whose default branch it is.
+   * A task's view, a paste from another view and changes made outside Files
+   * (an agent's commit, a world's save) are not followed.
+   */
+  private async sharedPathChanges(projectId: string, view: FileView, changes: readonly FileChange[]): Promise<PathChange[]> {
+    if (view.kind === 'task') return [];
+    const normal = (value: string) => splitPath(value).join('/');
+    const out: PathChange[] = [];
+    for (const change of changes) {
+      const candidate: PathChange | undefined = change.op === 'move' && !change.fromView ? { op: 'move', from: normal(change.from), to: normal(change.to) }
+        : change.op === 'delete' ? { op: 'delete', path: normal(change.path) } : undefined;
+      if (!candidate) continue;
+      if (view.kind === 'branch') {
+        const located = await this.filesActivity().locate(projectId, candidate.op === 'move' ? candidate.from : candidate.path).catch(() => undefined);
+        if (!located || (located.info.kind !== 'data' && located.info.branch !== view.name)) continue;
+      }
+      out.push(candidate);
+    }
+    return out;
+  }
+
+  /** A batch applied: what it held follows its moves and ends at its deletes, and bookmarks follow its moves, in one transaction. */
+  private async followSharedPaths(projectId: string, hold: string, changes: readonly PathChange[]): Promise<void> {
+    const places = await Promise.all(changes.map(async (change) => change.op !== 'move' ? undefined
+      : Promise.all([this.filesActivity().locate(projectId, change.from).catch(() => undefined), this.filesActivity().locate(projectId, change.to).catch(() => undefined)])));
+    // A delete names its Trash item (Files' Versions and Trash restores what it ended: FilesVersions.restore).
+    const named = await Promise.all(changes.map(async (change): Promise<PathChange> => {
+      if (change.op !== 'delete') return change;
+      const located = await this.filesActivity().locate(projectId, change.path).catch(() => undefined);
+      const trash = located && await latestDeletion(this.deps.store.db, projectId, located.info.place, located.inside);
+      return trash ? { ...change, trash } : change;
+    }));
+    await this.deps.store.db.transaction(async () => {
+      await releaseFileShares(this.deps.store.db, projectId, hold, named, Date.now());
+      for (const located of places) {
+        const [from, to] = located ?? [];
+        if (from && to) await moveFileBookmarks(this.deps.store.db, projectId, { place: from.info.place, path: from.inside }, { place: to.info.place, path: to.inside });
+      }
+    });
+  }
+
+  /** The view someone holding only shares sees: the default one; any other is outside what was shared. */
+  private sharedFilesView(url: URL): FileView | { error: string; status: number } {
+    return ['task', 'branch', 'from', 'cited'].some((name) => url.searchParams.has(name)) ? { error: OUTSIDE_SHARE, status: 404 } : { kind: 'default' };
+  }
+
+  /**
+   * The place a Can edit share made at `segments` changes: the repository or
+   * data folder it is made in (the one at or above it), never another one
+   * inside it. The one answer both sides ask: who may make such a share
+   * (shareTarget: the sharer must change that place themselves) and what it
+   * then lets its holder change (shareChangesPlace, shareChangesInside), so the
+   * two never drift apart. At the project's root that is its top-level data,
+   * if it has some (no repository is checked out at the root: each sits in its
+   * own folder).
+   */
+  private async shareEditPlace(projectId: string, segments: readonly string[]): Promise<PlaceInfo | undefined> {
+    return (await this.filesActivity().locate(projectId, segments.join('/')).catch(() => undefined))?.info;
+  }
+
+  /** The kinds of place lying strictly inside `filesPath` (repositories; data when `data`): what a Can edit share of it leaves read-only. */
+  private async placesInside(projectId: string, filesPath: string, data: boolean): Promise<Array<'repository' | 'data'>> {
+    let segments: string[];
+    try { segments = splitPath(filesPath); } catch { return []; }
+    const layout = await this.filesActivity().layout(projectId).catch(() => undefined);
+    if (!layout) return [];
+    const inside = (place: { segments: string[] }) => place.segments.length > segments.length && segments.every((part, i) => place.segments[i] === part);
+    return [...(layout.checkouts.some(inside) ? ['repository' as const] : []), ...(data && layout.mounts.some(inside) ? ['data' as const] : [])];
+  }
+
+  /** Whether a Can edit share's sharer could still change `place` themselves — what making it asked of them (`merge-into:<branch>`,
+   * `project:settings:write`), read with their access on this request (fileShareRoots): a share passes on only what its sharer holds now. */
+  private static sharerChanges(root: ShareRoot, place: PlaceInfo): boolean {
+    if (!root.sharerHolds) return true;
+    return allows(root.sharerHolds as Capability[], (place.kind === 'repository' ? `merge-into:${place.branch}` : 'project:settings:write') as Capability);
+  }
+
+  /** Whether two places are the same repository or data. */
+  private static samePlaceInfo(a: PlaceInfo | undefined, b: PlaceInfo | undefined): boolean {
+    return !!a && !!b && a.kind === b.kind && a.place === b.place;
+  }
+
+  /** Whether a Can edit share covering `segments` lets the caller change it there: in the place it was made in
+   * (`shareEditPlace`), strictly inside a shared folder, or a shared file's content — never the shared item itself. */
+  private async shareChangesPlace(projectId: string, roots: readonly ShareRoot[], segments: string[], place: PlaceInfo | undefined, content: boolean): Promise<boolean> {
+    if (!place) return false;
+    for (const root of coveringRoots(roots, segments)) {
+      if (root.access !== 'write' || !(root.kind === 'folder' ? segments.length > root.segments.length : content && segments.length === root.segments.length)) continue;
+      if (Gateway.sharerChanges(root, place) && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+    }
+    return false;
+  }
+
+  /** Whether a folder shown at `segments` takes new files through a Can edit share of a folder at or above it, made in its place. */
+  private async shareChangesInside(projectId: string, roots: readonly ShareRoot[], segments: string[], place: PlaceInfo | undefined): Promise<boolean> {
+    if (!place) return false;
+    for (const root of coveringRoots(roots, segments))
+      if (root.access === 'write' && root.kind === 'folder' && Gateway.sharerChanges(root, place) && Gateway.samePlaceInfo(await this.shareEditPlace(projectId, root.segments), place)) return true;
+    return false;
+  }
+
+  /**
+   * A batch of changes made through shares: every path inside them (else
+   * "nothing here", as for a path that does not exist), every change allowed by
+   * a Can edit share (content of a shared file; anything strictly inside a
+   * shared folder), nothing copied from another view or kept as data/secret.
+   */
+  private async sharedChangesRefusal(projectId: string, roots: readonly ShareRoot[], list: any[]): Promise<{ status: number; error: string } | undefined> {
+    const outside = { status: 404, error: OUTSIDE_SHARE };
+    const readOnly = { status: 403, error: 'Shared with you, you can change what is inside a folder shared to edit, and the content of a file shared to edit — not the shared item itself, nor anything shared only to view.' };
+    const segmentsOf = (value: unknown) => { try { return typeof value === 'string' && value.trim() ? splitPath(value) : undefined; } catch { return undefined; } };
+    for (const raw of list) {
+      const op = raw?.op;
+      if (raw?.fromTask !== undefined || raw?.fromBranch !== undefined || raw?.fromDefault) return outside;
+      if (raw?.keep !== undefined) return { status: 400, error: 'keep is not for files shared with you: they are kept where they are.' };
+      const targets = op === 'copy' || op === 'move' ? [raw.from, raw.to] : [raw?.path];
+      const split = targets.map(segmentsOf);
+      if (split.some((segments) => !segments || !shareReads(roots, segments))) return outside;
+      const placeOfPath = async (segments: string[]) => (await this.filesActivity().locate(projectId, segments.join('/')).catch(() => undefined))?.info;
+      if (op === 'write' || op === 'mkdir' || op === 'delete') {
+        if (!(await this.shareChangesPlace(projectId, roots, split[0]!, await placeOfPath(split[0]!), op === 'write'))) return readOnly;
+      } else if (op === 'move') {
+        for (const segments of split) if (!(await this.shareChangesPlace(projectId, roots, segments!, await placeOfPath(segments!), false))) return readOnly;
+      } else if (op === 'copy') {
+        const from = await placeOfPath(split[0]!);
+        if (from?.kind === 'data' && !shareReadsData(roots, split[0]!)) return outside;
+        if (!(await this.shareChangesPlace(projectId, roots, split[1]!, await placeOfPath(split[1]!), false))) return readOnly;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * `GET /api/projects/:id/files[/raw|/manifest]` for someone holding only
+   * shares (wiki features/project-files § Sharing): what is inside them, read
+   * as members read it; anything else, an ancestor included, answers exactly
+   * as a path that does not exist. The default view only; a data resource's
+   * id is not given.
+   */
+  private async serveFilesThroughShares(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, roots: ShareRoot[],
+    kind: '/raw' | '/read' | '/manifest' | undefined, caller: FilesCaller): Promise<void> {
+    const view = this.sharedFilesView(url);
+    if ('error' in view) return this.json(res, view.status, { error: view.error });
+    let segments: string[];
+    try { segments = splitPath(url.searchParams.get('path') ?? ''); } catch { return this.json(res, 404, { error: OUTSIDE_SHARE }); }
+    if (!shareReads(roots, segments)) return this.json(res, 404, { error: OUTSIDE_SHARE });
+    const relative = segments.join('/');
+    const data = shareReadsData(roots, segments);
+    // Data no share of theirs reaches (its sharer could not, or no longer can, read data) is as nothing, as readable() answers.
+    if (!data && (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info.kind === 'data')
+      return this.json(res, 404, { error: OUTSIDE_SHARE });
+    try {
+      if (!kind) {
+        const page = listingPageOf(url.searchParams);
+        if ('error' in page) return this.json(res, 400, { error: page.error });
+        res.setHeader('cache-control', 'private, no-cache');
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view, page }), page);
+        const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
+        const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
+        const writable = placeWrites && (node.kind === 'directory'
+          ? await this.shareChangesInside(projectId, roots, segments, place)
+          : await this.shareChangesPlace(projectId, roots, segments, place, true));
+        const marks = await this.filesActivity().bookmarkState(caller, projectId, relative,
+          node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined);
+        const { view: _view, source, ...rest } = await this.withDerived(projectId, node, url);
+        return this.json(res, 200, { ...rest,
+          source: source.kind === 'data' ? { kind: 'data', id: '', name: '', access: source.access } : source.kind === 'repository' ? source : { kind: 'project' },
+          writable, ...(marks ? { bookmarked: marks.bookmarked, mayBookmark: marks.mayBookmark, ...(marks.inside?.length ? { bookmarkedEntries: marks.inside } : {}) } : {}) });
+      }
+      if (kind === '/manifest') {
+        res.setHeader('cache-control', 'private, no-cache');
+        return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
+      }
+      // A data resource's id is not given through shares (as GET files leaves it out).
+      if (kind === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view }, true);
+      if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
+      return await this.projectFiles().open(projectId, relative, { data, view }, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
+    } catch (error) {
+      if (res.headersSent) return void res.destroy();
+      const message = error instanceof Error ? error.message : String(error);
+      return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : error instanceof ManifestTooLargeError ? 413 : 502,
+        { error: error instanceof FileNotFoundError || error instanceof FileAccessError || error instanceof ManifestTooLargeError ? message : 'Couldn’t read this right now.' });
+    }
+  }
+
+  /** What a public link is judged by on every serve: its creator's reach now (review 4a), and where a Latest link's file is (4b). */
+  private publicLinkChecks() {
+    return { creators: this.shareCreators(), follow: (link: FileLink) => followLink(this.linkFollowDeps(), link) };
+  }
+
+  private linkFollow?: FollowDeps;
+  private linkFollowDeps(): FollowDeps {
+    return this.linkFollow ??= { db: this.deps.store.db, kv: this.deps.store,
+      locate: (projectId, filesPath) => this.filesActivity().locate(projectId, filesPath),
+      // A version of one place, read alone: a data revision, or a repository's commit.
+      presentAt: async (projectId, info, filesPath, version, nodeKind) => {
+        const sshUrl = info.kind === 'repository' ? (await this.filesActivity().layout(projectId)).checkouts.find((checkout) => checkout.name === info.place)?.sshUrl : undefined;
+        if (info.kind === 'repository' && !sshUrl) return 'unknown';
+        const pins = info.kind === 'data' ? { repositories: {}, data: { [info.place]: version } } : { repositories: { [sshUrl!]: version }, data: {} };
+        try { return (await this.projectFiles().stat(projectId, filesPath, { data: true, pins })).kind === nodeKind ? 'there' : 'missing'; }
+        catch (error) { return error instanceof FileNotFoundError ? 'missing' : 'unknown'; }
+      } };
+  }
+
+  /** Whether a share's creator still reads what it shares (review 4a): judged on every serve. */
+  private shareCreatorsService?: ShareCreators;
+  private shareCreators(): ShareCreators {
+    return this.shareCreatorsService ??= new ShareCreators({ store: this.deps.store, ...(this.deps.authorization ? { authorization: this.deps.authorization } : {}),
+      inData: async (projectId, filesPath) => (await this.filesActivity().locate(projectId, filesPath))?.info.kind === 'data' });
+  }
+
+  /** Sharing files with people, with the invite email for someone without an account. */
+  private fileSharesService(req: http.IncomingMessage): FileShares {
+    return new FileShares({ store: this.deps.store, creators: this.shareCreators(),
+      invite: async ({ to, path: sharedPath, kind, sharedBy, organizationName, claim }) => {
+      if (!this.deps.email || !(await this.deps.email.configured())) return false;
+      const siteName = await this.siteName;
+      const name = sharedPath.split('/').filter(Boolean).pop() || 'files';
+      // The link holds the secret that claims it (as an organization invitation's does): opened signed in, it is theirs.
+      const link = `${this.publicUrl(req)}/invite?share=${encodeURIComponent(claim)}&email=${encodeURIComponent(to)}`;
+      const what = `${kind === 'folder' ? 'the folder' : ''} “${name}”`.trim();
+      const { emailHtml } = await import('../auth/identity.js');
+      try {
+        await this.deps.email.send({ to, subject: `${sharedBy} shared ${what} with you on ${siteName}`,
+          text: `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}.\n\nOpen this link, then sign in or create an account, to open it — it will be under Shared with me in Files. The link is yours: don't forward it.\n\n${link}\n\nIf you weren't expecting this, you can ignore it.`,
+          html: emailHtml(`${sharedBy} shared ${what} with you`, `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}. Open the link, then sign in or create an account, to open it: it will be under Shared with me in Files. The link is yours: don't forward it.`,
+            'Open in ' + siteName, link, `If you weren't expecting this, you can ignore it.`, siteName) });
+        return true;
+      } catch (error) { console.error('[file share] invite email failed:', error instanceof Error ? error.message : error); return false; }
+    } });
+  }
+
+  /**
+   * What may be shared at `raw`, by the caller: a file or folder that is
+   * there, that they can read (data: project:settings:read) — and, to share it
+   * Can edit, that they can change (data: project:settings:write; a
+   * repository: merge-into its branch). Nobody gives more than they hold.
+   */
+  private async shareTarget(token: string, projectId: string, raw: string, access: 'read' | 'write')
+    : Promise<{ path: string; kind: 'file' | 'folder'; data: boolean } | { error: string; status: number }> {
+    let filePath: string;
+    try { filePath = splitPath(raw).join('/'); } catch (error) { return { error: error instanceof Error ? error.message : String(error), status: 404 }; }
+    const scope = { projectId };
+    const data = (await this.authz.check(token, 'project:settings:read', scope)).ok;
+    const located = await this.filesActivity().locate(projectId, filePath).catch(() => undefined);
+    if (located?.info.kind === 'data' && !data) return { error: 'Sharing data needs access to project settings (project:settings:read).', status: 403 };
+    // What a Can edit share there changes is what the sharer must change themselves (shareEditPlace: the same answer its holder gets).
+    const edits = access === 'write' ? await this.shareEditPlace(projectId, splitPath(filePath)) : undefined;
+    let node: FileNode;
+    try { node = await this.projectFiles().stat(projectId, filePath, { data, view: { kind: 'default' } }); }
+    catch (error) { return { error: error instanceof Error ? error.message : String(error), status: error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502 }; }
+    if (node.kind !== 'file' && node.kind !== 'directory') return { error: 'Share a file or a folder.', status: 400 };
+    if (access === 'write') {
+      // A place's own right (a repository's branch, data); with no place at all (the root of a project without top-level data) it
+      // changes nothing yet, and asks what the top-level data it may come to hold will: project:settings:write.
+      const capability = edits?.kind === 'repository' ? `merge-into:${edits.branch}` : 'project:settings:write';
+      if (!(await this.authz.check(token, capability, scope)).ok)
+        return { error: `Sharing this to edit needs permission to change it yourself (${capability}).`, status: 403 };
+    }
+    return { path: filePath, kind: node.kind === 'directory' ? 'folder' : 'file', data };
+  }
+
+  /** Commits the Files page pushed, into the activity log from each one's own diff. */
+  private async recordFilesCommits(projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>,
+    actor: string | undefined, via: FileChangeVia): Promise<void> {
+    if (!actor || !commits.length) return;
+    await this.filesActivity().recordCommits(projectId, commits, actor, via);
+  }
+
+  private fileChanges(principal = () => 'system', via: FileChangeVia = 'files'): ProjectFileChanges {
+    return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal, via),
       gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       // Writing wakes a parked world (a person is at work in it); the idle sweep parks it again.
       openWorld: async (taskId, handle) => {
@@ -14588,12 +15900,115 @@ export class Gateway {
       } });
   }
 
+  /** Resumable uploads (wiki features/project-files § Resumable uploads): their state is the database's and the repository's, none of it this process's. */
+  private resumable?: ResumableUploads;
+  private resumableUploads(): ResumableUploads {
+    if (!this.deps.resources) throw new UploadError('Uploads into data aren’t available on this server.', 501);
+    return this.resumable ??= new ResumableUploads({ store: this.deps.store, storage: this.deps.resources });
+  }
+
+  /** `POST …/files/uploads` with `Tus-Resumable`: a new resumable upload
+   * (tus creation). `Upload-Length` is the file's size; `Upload-Metadata`
+   * says where it goes (`path`; `keep data` and `dataFolder` for a file kept
+   * as data in a repository's folder) and anything else to keep with it. */
+  private async createResumableUpload(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, session: Session,
+    callerIdentity: { actor: Parameters<typeof actorPrincipal>[0] }): Promise<void> {
+    const tus = { 'tus-resumable': '1.0.0', 'cache-control': 'no-store' };
+    const refuse = (status: number, error: string) => { res.writeHead(status, { ...tus, 'content-type': 'application/json' }); res.end(JSON.stringify({ error })); };
+    if (req.headers['tus-resumable'] !== '1.0.0') { res.writeHead(412, { ...tus, 'tus-version': '1.0.0' }); return void res.end(); }
+    req.resume();
+    const length = uploadLength(req.headers['upload-length']);
+    if (length === undefined) return refuse(400, 'Upload-Length must say the file’s size in bytes.');
+    const metadata = parseUploadMetadata(req.headers['upload-metadata']);
+    if (!metadata) return refuse(400, 'Upload-Metadata must be key base64value pairs, separated by commas.');
+    if (!metadata.path?.trim()) return refuse(400, 'Upload-Metadata must say where the file goes: path.');
+    const view = await this.filesView(session.apiToken, projectId, url);
+    if ('error' in view) return refuse(view.status, view.error);
+    const project = await this.deps.store.getProject(projectId);
+    if (!project?.organizationId) return refuse(404, 'project not found');
+    const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+    try {
+      const place = await this.fileChanges(() => actorPrincipal(callerIdentity.actor)).uploadTarget(projectId, view, metadata.path,
+        { ...(metadata.keep === 'data' ? { keep: 'data' as const } : {}), ...(metadata.dataFolder ? { dataFolder: metadata.dataFolder } : {}) },
+        { data: true, mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+      let upload;
+      try {
+        upload = await this.resumableUploads().create({ organizationId: project.organizationId, projectId, principal, attachmentId: place.attachmentId,
+          madeAttachment: Boolean(place.made), path: splitPath(metadata.path).join('/'), view, size: Number(length), metadata });
+      } catch (error) {
+        if (place.made) await this.deps.resources?.deleteAttachment(place.attachmentId).catch(() => undefined);
+        throw error;
+      }
+      await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.upload.create', `project:${projectId}`,
+        { upload: upload.id, path: upload.path, size: upload.size, data: place.name });
+      res.writeHead(201, { ...tus, location: `/api/projects/${encodeURIComponent(projectId)}/files/uploads/${upload.id}`, 'upload-offset': '0',
+        'upload-expires': new Date(upload.expiresAt).toUTCString(), 'content-type': 'application/json' });
+      res.end(JSON.stringify({ upload: upload.id, offset: 0, size: upload.size, expiresAt: upload.expiresAt, data: place.name }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      refuse(error instanceof UploadError ? error.status : error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
+        : error instanceof FileConflictError ? 409 : 502, message);
+    }
+  }
+
+  /** `HEAD` (its offset), `PATCH` (a part at that offset) or `DELETE` (given up) of one resumable upload: its uploader's alone. */
+  private async resumableUploadRequest(req: http.IncomingMessage, res: http.ServerResponse, method: string, projectId: string, id: string,
+    principal: string): Promise<void> {
+    const declared = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : undefined;
+    const answer = tusAnswer(req, res, method);
+    try {
+      const uploads = this.resumableUploads();
+      if (method === 'HEAD') {
+        const upload = await uploads.get(id, principal, projectId);
+        if (!upload) return answer(404, {});
+        return answer(200, { 'upload-offset': String(upload.received), 'upload-length': String(upload.size),
+          'upload-expires': new Date(upload.expiresAt).toUTCString(), 'upload-metadata': uploadMetadataHeader(upload.metadata) });
+      }
+      if (method === 'DELETE') {
+        await uploads.terminate(id, principal, projectId);
+        return answer(204, {});
+      }
+      if (req.headers['content-type'] !== 'application/offset+octet-stream') return answer(415, {}, 'A part is sent as application/offset+octet-stream.');
+      const offset = req.headers['upload-offset'];
+      if (typeof offset !== 'string' || !/^\d{1,16}$/.test(offset)) return answer(400, {}, 'Upload-Offset must say where this part starts.');
+      if (declared !== undefined && !Number.isSafeInteger(declared)) return answer(400, {}, 'Content-Length is not a size.');
+      // A part that stops arriving ends there: what came is kept.
+      req.setTimeout(UPLOAD_STALL_MS, () => req.destroy());
+      const upload = await uploads.receive(id, principal, projectId, Number(offset), req, declared);
+      return answer(204, { 'upload-offset': String(upload.received), 'upload-expires': new Date(upload.expiresAt).toUTCString() });
+    } catch (error) {
+      if (!(error instanceof UploadError)) throw error;
+      // A request read to its end is destroyed too (autoDestroy): only a gone response has no one to answer.
+      if (res.headersSent || res.destroyed) return void res.end();
+      return answer(error.status, error.offset !== undefined ? { 'upload-offset': String(error.offset) } : {}, error.message);
+    }
+  }
+
+  /** Resource work a request does in a task's world (Review's inspection, a
+   * promote, a discard): the world is held for all of it, as a turn holds it,
+   * so nothing parks it meanwhile (every park asks `hasActiveAccess`), and a
+   * parked one is woken through admission, as artifacts, terminals and
+   * previews open it. Before, nothing stopped a park from pausing the
+   * sandbox under a running save. */
+  private async holdingTaskWorld<T>(taskId: string, work: () => Promise<T>): Promise<T> {
+    const handle = (await this.deps.store.currentWorld(taskId)) as WorldHandle | undefined;
+    if (!handle) return work();
+    if (!this.deps.worldAccess || !this.deps.resources) {
+      const release = await this.deps.worlds.holdAccess(handle.id);
+      try { return await work(); } finally { release(); }
+    }
+    const access = await this.deps.worldAccess.open(taskId, handle);
+    try {
+      return await this.deps.resources.openingWith(async (opened) => opened.id === access.handle.id ? access.world : this.deps.worlds.open(opened), work);
+    } finally { await access.release(); }
+  }
+
   /** Bytes staged for a batch of changes, by upload id: one person's, for an hour. */
   private readonly fileUploads = new Map<string, { file: string; projectId: string; principal: string; size: number; timer: NodeJS.Timeout }>();
 
   /** `POST …/files/uploads`: the request body, streamed to a file on this host. */
-  private async stageFileUpload(req: http.IncomingMessage, projectId: string, token: string): Promise<{ upload: string; size: number }> {
-    const principal = (await this.deps.tokens.verify(token))?.principal ?? '';
+  private async stageFileUpload(req: AsyncIterable<Uint8Array>, projectId: string, token: string, as?: string): Promise<{ upload: string; size: number }> {
+    const principal = as ?? (await this.deps.tokens.verify(token))?.principal ?? '';
     const own = [...this.fileUploads.values()].filter((upload) => upload.principal === principal);
     if (own.length >= CHANGE_LIMITS.files || own.reduce((sum, upload) => sum + upload.size, 0) > CHANGE_LIMITS.bytes)
       throw Object.assign(new Error('Too many uploads waiting: send the changes that use them first.'), { status: 429 });
@@ -14636,10 +16051,23 @@ export class Gateway {
     fs.rmSync(upload.file, { force: true });
   }
 
+  /**
+   * Whether a caller may keep uploads as the project's secrets — what
+   * files/changes' `keep: secret` takes (ApplyOptions.maySecret) and what
+   * files/plan offers, one predicate so the two never drift: never through
+   * shares, never with a Files-only token (src/platform/files-only.ts: it
+   * changes files, not secrets), else whoever may change the project's
+   * settings (project:settings:write).
+   */
+  private async mayKeepSecrets(session: Session, projectId: string, shared: boolean): Promise<boolean> {
+    if (shared || session.appGrant?.ceiling?.files) return false;
+    return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+  }
+
   /** One change of a batch as the request gave it: `write` takes an `upload`
    * id (or `text`), a paste from another view names it (`fromTask`/`fromBranch`/`fromDefault`). */
-  private async fileChange(raw: any, projectId: string, session: Session, scratch: string, index: number, used: string[], principal: string)
-    : Promise<FileChange | { error: string; status: number }> {
+  private async fileChange(raw: any, projectId: string, session: Session, scratch: string, index: number, used: string[], principal: string,
+    resumable: FileUploadRow[] = []): Promise<FileChange | { error: string; status: number }> {
     const op = raw?.op;
     const named = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
     if (op === 'write') {
@@ -14654,6 +16082,17 @@ export class Gateway {
         fs.writeFileSync(source, raw.text);
         return { op, path: where, source, ...keeping };
       }
+      // A complete resumable upload: its bytes are blobs of the data it was made for, written there as they are.
+      if (typeof raw.upload === 'string' && !this.fileUploads.has(raw.upload) && this.deps.resources) {
+        try {
+          const done = await this.resumableUploads().complete(raw.upload, principal, projectId);
+          resumable.push(done.upload);
+          return { op, path: where, source: '', stored: { attachmentId: done.upload.attachmentId, content: done.content, size: done.upload.size }, ...keeping };
+        } catch (error) {
+          if (error instanceof UploadError) return { error: error.message, status: error.status };
+          throw error;
+        }
+      }
       const upload = typeof raw.upload === 'string' ? this.fileUploads.get(raw.upload) : undefined;
       if (!upload || upload.projectId !== projectId || upload.principal !== principal)
         return { error: 'That upload is gone: upload the file again.', status: 400 };
@@ -14662,7 +16101,15 @@ export class Gateway {
     }
     if (op === 'mkdir' || op === 'delete') {
       const where = named(raw.path);
-      return where ? { op, path: where } : { error: `${op} needs a path`, status: 400 };
+      if (!where) return { error: `${op} needs a path`, status: 400 };
+      if (op === 'delete' && (raw.expect !== undefined || raw.seen !== undefined)) {
+        if (raw.expect !== undefined && (typeof raw.expect !== 'string' || !raw.expect)) return { error: 'A delete’s expect is the version of the file it deletes.', status: 400 };
+        // A sync client's folder delete: the cursor of the log it read to (GET …/files/sync); nothing inside logged since.
+        const seen = raw.seen === undefined ? undefined : typeof raw.seen === 'string' ? parseFeedCursor(raw.seen) : undefined;
+        if (raw.seen !== undefined && !seen) return { error: 'A delete’s seen is a cursor from …/files/sync.', status: 400 };
+        return { op, path: where, ...(raw.expect !== undefined ? { expect: raw.expect as string } : {}), ...(seen ? { seen: seen.id ? seen.seq - 1 : seen.seq } : {}) }; // mid-version: all of it counts as unseen
+      }
+      return { op, path: where };
     }
     if (op === 'copy' || op === 'move') {
       const from = named(raw.from), to = named(raw.to);
@@ -14695,6 +16142,11 @@ export class Gateway {
     }
     // Data shows its current version in every view: changing it is a settings write.
     if (node.source.kind === 'data') return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+    // A top level that can hold files of its own takes them from whoever may add data in Settings (wiki features/project-files).
+    if (!node.path && node.kind === 'directory') {
+      const places = await this.projectFiles().writePlaces(projectId, view).catch(() => undefined);
+      if (places?.kind === 'branch' && topLevelOpen(places)) return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+    }
     if (node.source.kind !== 'repository') return false;
     // A branch view writes only to repositories that have that branch.
     if (view.kind === 'branch' && node.source.branch !== view.name) return false;
@@ -14740,13 +16192,10 @@ export class Gateway {
     return this.projectFiles().citedPath(task.projectId, task.id, cited, data);
   }
 
-  /** `GET /api/shared-files/:share[/raw]?path=`: a public link's snapshot,
-   * `path` relative to what was shared. Paths and sources are given relative
-   * to it too, so nothing outside the shared path is named. */
-  /** A Review attachment's link as the shared-files page draws it: one file, named by itself. */
-  private async sharedAttachmentPage(id: string): Promise<Pick<FileShare, 'id' | 'path' | 'kind' | 'createdAt'> | undefined> {
+  /** A Review attachment's link as the shared-files page draws it: one file, named by itself, a saved copy. */
+  private async sharedAttachmentPage(id: string): Promise<Pick<FileLink, 'id' | 'path' | 'kind' | 'nodeKind' | 'createdAt'> | undefined> {
     const share = await publicReviewShare(this.deps.store, id);
-    return share?.kind === 'file' ? { id: share.id, path: share.name ?? 'Attachment', kind: 'file', createdAt: share.createdAt } : undefined;
+    return share?.kind === 'file' ? { id: share.id, path: share.name ?? 'Attachment', kind: 'snapshot', nodeKind: 'file', createdAt: share.createdAt } : undefined;
   }
 
   /** `GET /api/shared-files/:share[/raw]` for a Review attachment's link: the saved copy it pinned. */
@@ -14765,48 +16214,168 @@ export class Gateway {
       { download: url.searchParams.has('download'), cache: 'private, no-cache', publicLink: true });
   }
 
+  /** `GET /api/shared-files/:share[/raw]?path=`: a public link — its
+   * snapshot, or (Latest) what is there now — with `path` relative to what was
+   * shared. Paths and sources are given relative to it too, so nothing outside
+   * the shared path is named. An upload-only link says only what it is. */
   private async serveSharedFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, raw: boolean): Promise<void> {
-    const share = await publicFileShare(this.deps.store, id);
+    let share: FileLink | undefined;
+    try { share = await publicFileLink(this.deps.store, id, Date.now(), this.publicLinkChecks()); }
+    catch (error) {
+      if (!(error instanceof LinkUnavailable)) throw error;
+      res.setHeader('retry-after', '5');
+      return this.json(res, 503, { error: error.message });
+    }
     if (!share) {
       const attachment = await publicReviewShare(this.deps.store, id);
       if (attachment?.kind === 'file') return this.serveSharedAttachment(req, res, url, attachment, raw);
-      return this.json(res, 404, { error: 'This link was revoked, or sharing was turned off.' });
+      return this.json(res, 404, { error: 'This link expired or was revoked, or sharing was turned off.' });
+    }
+    res.setHeader('cache-control', 'private, no-cache');
+    res.setHeader('x-robots-tag', 'noindex, nofollow');
+    const rootName = share.path.split('/').filter(Boolean).pop() || 'Files';
+    if (share.kind === 'upload') {
+      if (raw || url.searchParams.get('path')) return this.json(res, 404, { error: 'Nothing there' });
+      return this.json(res, 200, { shared: { kind: 'upload', name: rootName, createdAt: share.createdAt } });
     }
     let inside: string[];
     try { inside = splitPath(url.searchParams.get('path') ?? ''); }
-    catch (error) { return this.json(res, 404, { error: error instanceof Error ? error.message : String(error) }); }
-    if (share.kind !== 'directory' && inside.length) return this.json(res, 404, { error: 'Nothing there' });
+    catch { return this.json(res, 404, { error: 'Nothing there' }); }
+    const directory = share.nodeKind === 'directory';
+    if (!directory && inside.length) return this.json(res, 404, { error: 'Nothing there' });
     const root = splitPath(share.path);
     const full = [...root, ...inside].join('/');
+    // A snapshot reads its pinned versions; Latest the default view now.
+    // Data only while the link shows it (its creator still reads the project's data: publicFileLink).
+    const read = share.kind === 'snapshot' ? { data: share.data, pins: share.pins ?? { repositories: {}, data: {} } } : { data: share.data, view: { kind: 'default' } as const };
     const relative = (node: FileNode): FileNode => {
       const { source } = node;
       // A shared file is named by its own name; inside a shared folder, by its path there.
-      return { ...node, path: share.kind === 'directory' ? inside.join('/') : root.at(-1) ?? '',
-        source: source.kind === 'data' ? { kind: 'data', id: '', name: source.name, access: source.access }
+      const { view: _view, ...rest } = node;
+      return { ...rest, path: directory ? inside.join('/') : root.at(-1) ?? '',
+        source: source.kind === 'data' ? { kind: 'data', id: '', name: source.name, access: 'read' }
           : source.kind === 'repository' ? { ...source } : { kind: 'project' } };
     };
     try {
       if (!raw) {
-        res.setHeader('cache-control', 'private, no-cache');
-        res.setHeader('x-robots-tag', 'noindex, nofollow');
-        const node = relative(await this.projectFiles().stat(share.projectId, full, { data: true, pins: share.pins }));
-        return this.json(res, 200, { ...node, shared: { kind: share.kind, createdAt: share.createdAt } });
+        const node = relative(await this.withDerived(share.projectId, await this.projectFiles().stat(share.projectId, full, read), url));
+        return this.json(res, 200, { ...node, shared: { kind: share.nodeKind, link: share.kind, createdAt: share.createdAt,
+          ...(share.expiresAt !== undefined ? { expiresAt: share.expiresAt } : {}) } });
       }
-      return await this.projectFiles().open(share.projectId, full, { data: true, pins: share.pins },
+      if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, share.projectId, full, read);
+      return await this.projectFiles().open(share.projectId, full, read,
         (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download'), true));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
-      const message = error instanceof Error ? error.message : String(error);
-      // Nothing about the project's own layout or failures beyond this link.
-      return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502,
-        { error: error instanceof FileNotFoundError ? 'Nothing there' : error instanceof FileAccessError ? message : 'Couldn’t read this file right now.' });
+      // Nothing about the project's own layout or failures beyond this link: data its creator no longer reads is as nothing.
+      return this.json(res, error instanceof FileNotFoundError || error instanceof FileAccessError ? 404 : 502,
+        { error: error instanceof FileNotFoundError || error instanceof FileAccessError ? 'Nothing there' : 'Couldn’t read this file right now.' });
     }
+  }
+
+  /** Upload-only links' drop box: the link its only authority (src/gateway/link-uploads.ts). */
+  private linkUploadsService?: LinkUploads;
+  private linkUploads(): LinkUploads {
+    const view = { kind: 'default' } as const;
+    return this.linkUploadsService ??= new LinkUploads({
+      store: this.deps.store,
+      creators: this.shareCreators(),
+      uploads: () => this.resumableUploads(),
+      target: async (link, where) => {
+        try { return await this.fileChanges(() => linkActor(link)).uploadTarget(link.projectId, view, where, {}, { data: true, mayKeep: async () => true }); }
+        catch (error) {
+          // Native writes turned off: the drop page sends files in one request instead.
+          if ((error instanceof FileAccessError && error.message === RESUMABLE_UNAVAILABLE) || (error instanceof UploadError && error.message === RESUMABLE_OFF))
+            throw new UploadError(error.message, 501);
+          throw error;
+        }
+      },
+      names: async (link) => {
+        const folder = await this.projectFiles().stat(link.projectId, link.path, { data: true, view }).catch(() => undefined);
+        return folder?.kind === 'directory' ? new Set((folder.entries ?? []).map((entry) => entry.name)) : undefined;
+      },
+      identity: async (link, where) => {
+        const node = await this.projectFiles().stat(link.projectId, where, { data: true, view }).catch(() => undefined);
+        return node?.kind === 'file' ? node.version : undefined;
+      },
+      write: async (link, where, source, actor) => {
+        const change: FileChange = 'file' in source ? { op: 'write', path: where, source: source.file, expect: null }
+          : { op: 'write', path: where, source: '', stored: source.stored, expect: null };
+        await this.fileChanges(() => actor, 'files').apply(link.projectId, view, [change], { name: 'Upload link', email: `upload-link@${BRAND}.invalid` },
+          { data: true, mayCommit: async () => false, mayKeep: async () => true });
+      },
+      stage: async (req, link, actor) => {
+        const staged = await this.stageFileUpload(req, link.projectId, '', actor);
+        return { file: this.fileUploads.get(staged.upload)!.file, size: staged.size, drop: () => this.dropFileUpload(staged.upload) };
+      },
+      landed: async (link, actor, name, size) => {
+        await this.deps.store.appendAudit({ principalId: actor, action: 'files.share.upload', scopeKey: `project:${link.projectId}`,
+          detail: { path: link.path, name, size } });
+        await this.filesChanged([link.projectId]);
+      },
+      used: async (upload) => { await this.deps.resources?.usedUpload(upload); },
+    });
+  }
+
+  /** `GET /api/projects/:id/files/read`: Files as JSON for agents (wiki features/project-files § Ask and tasks on files), read as `read` lets the caller. */
+  private async sendFilesRead(res: http.ServerResponse, url: URL, projectId: string, relative: string, read: FileReadOptions, shared = false): Promise<void> {
+    let query: FilesReadQuery;
+    try { query = filesReadQuery(url.searchParams); } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
+    res.setHeader('cache-control', 'private, no-store');
+    try {
+      return this.json(res, 200, await (this.filesReadService ??= new FilesRead({ store: this.deps.store, files: this.projectFiles() }))
+        .read(projectId, relative, read, query, { shared }));
+    }
+    catch (error) {
+      if (!(error instanceof FilesReadError)) throw error;
+      return this.json(res, 400, { error: error.message });
+    }
+  }
+  private filesReadService?: FilesRead;
+
+  /**
+   * A request's file references, checked for its caller (wiki features/project-files
+   * § Ask and tasks on files): each must be a file or folder they can read — a
+   * member's, or inside a share of theirs — else 404 naming only what they gave.
+   * Filled in: its kind, place and version (a data resource's id and version only
+   * for members, as Files shows them).
+   */
+  private async resolveProjectFiles(req: http.IncomingMessage, value: unknown, organizationId: string | undefined): Promise<ProjectFileRef[] | undefined> {
+    const refs = parseProjectFileRefs(value);
+    if (!refs) return undefined;
+    const resolved: ProjectFileRef[] = [];
+    for (const ref of refs) {
+      const missing = new ProjectFileRefsError(`Nothing you can read at “${ref.path || '/'}”`);
+      // The caller as that project's Files would see them (a person's session is minted per organization: a share elsewhere is theirs too).
+      const token = (await this.auth(req, ref.projectId).catch(() => undefined))?.apiToken;
+      if (!token) throw missing;
+      const access = await this.filesAccess(token, ref.projectId);
+      if (!access.read || (access.roots && !shareReads(access.roots, splitPath(ref.path)))) throw missing;
+      const data = access.roots ? shareReadsData(access.roots, splitPath(ref.path)) : access.data;
+      let node: FileNode;
+      try { node = await this.projectFiles().stat(ref.projectId, ref.path, { data, view: { kind: 'default' } }); }
+      catch (error) {
+        if (error instanceof FileNotFoundError || error instanceof FileAccessError || /project not found/.test(String((error as Error)?.message))) throw missing;
+        throw error;
+      }
+      // A task's agent is bound to its organization: it could not read another organization's files (fileShareRoots).
+      if ((await this.deps.store.projectOrganizationAsync(ref.projectId)) !== organizationId)
+        throw new ProjectFileRefsError(`“${ref.path || '/'}” is in another organization: an agent here can't read it. Ask or start the task there.`);
+      const source = node.source;
+      const place = source.kind === 'repository' ? { place: source.name, version: source.commit }
+        : source.kind === 'data' && !access.roots ? { place: source.id, ...(source.revisionId ? { version: source.revisionId } : {}) } : {};
+      resolved.push({ projectId: ref.projectId, path: ref.path, kind: node.kind === 'directory' ? 'folder' : 'file', ...place });
+    }
+    return resolved;
   }
 
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean,
     publicLink = false, headers: Record<string, string> = {}): Promise<void> {
+    // A read that fails to start (its source removed meanwhile) rejects `done`
+    // before it is awaited below, once the stream ends: never an unhandled rejection.
+    file.done.catch(() => {});
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
     if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag, ...headers }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
@@ -14821,10 +16390,14 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
+    // A range only of the version the client holds (If-Range, compared
+    // strongly; no Last-Modified is sent, so a date never matches): else the whole file.
     // One range as the artifact routes read it: any satisfiable range is a 206,
     // `bytes=0-` too (Safari and Chrome's media stack treat a 200 to a range as a
     // server that cannot seek); none, several or junk is the whole file.
-    const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
+    const ifRange = req.headers['if-range'];
+    const ranged = ifRange === undefined || (etag !== undefined && String(ifRange).trim() === etag);
+    const range = ranged && file.size ? requestedRange(req.headers.range, file.size) : undefined;
     if (range === null) {
       file.stop(); file.done.catch(() => {});
       res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes', ...headers }).end();
@@ -14841,24 +16414,42 @@ export class Gateway {
         ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}), ...headers });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
     };
+    // A file that can be read from any byte (data read natively) is read from
+    // `start`: a seek near the end of a large video reads only what it covers.
+    // The content type of a non-media file still comes from its first bytes.
+    let source: { stream: Readable; done: Promise<void>; stop: () => void } = file;
     let offset = 0;
-    // The response closing early (a client gone) stops the read; the request's
-    // own 'close' only means its body was read.
-    res.on('close', () => { if (!res.writableFinished) file.stop(); });
+    // The response closing early (a client gone, a player seeking elsewhere)
+    // stops the read and abandons its store reads; the request's own 'close'
+    // only means its body was read.
+    res.on('close', () => { if (!res.writableFinished) source.stop(); });
+    if (file.range && (partial || req.method === 'HEAD')) {
+      file.stop(); file.done.catch(() => {});
+      try {
+        writeHead(media || !file.size ? Buffer.alloc(0) : await firstBytes(await file.range(0, Math.min(8191, file.size - 1))));
+        if (req.method === 'HEAD') return;
+        source = await file.range(start, end);
+        offset = start;
+        if (res.destroyed) return void source.stop();
+      } catch (error) {
+        if (!headWritten) return void this.json(res, 502, { error: error instanceof Error ? error.message : String(error) });
+        return void res.destroy();
+      }
+    }
     await new Promise<void>((resolve) => {
-      file.stream.on('data', (chunk: Buffer) => {
+      source.stream.on('data', (chunk: Buffer) => {
         if (!headWritten) writeHead(chunk.subarray(0, 8192));
         if (req.method === 'HEAD' || res.destroyed) return;
         const from = Math.max(0, start - offset), to = Math.min(chunk.length, end + 1 - offset);
         offset += chunk.length;
-        if (to > from && !res.write(chunk.subarray(from, to))) { file.stream.pause(); res.once('drain', () => file.stream.resume()); }
-        if (offset > end) file.stop();
+        if (to > from && !res.write(chunk.subarray(from, to))) { source.stream.pause(); res.once('drain', () => source.stream.resume()); }
+        if (offset > end) source.stop();
       });
-      file.stream.on('end', resolve);
-      file.stream.on('error', resolve);
-      file.stream.on('close', resolve);
+      source.stream.on('end', resolve);
+      source.stream.on('error', resolve);
+      source.stream.on('close', resolve);
     });
-    try { await file.done; }
+    try { await source.done; }
     catch (error) {
       // Stopped on purpose (a range served, a client gone) is not a failure.
       if (offset <= end && !res.destroyed && !req.destroyed) {
@@ -15108,7 +16699,12 @@ export class Gateway {
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
       : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
     // An app grant's bearer (CLI login, MCP client, personal token) acts as its person.
-    if (h?.startsWith('Bearer ') && isAppBearer(sid)) return this.appGrantAuth(sid, projectId, organizationId);
+    if (h?.startsWith('Bearer ') && isAppBearer(sid)) {
+      const granted = await this.appGrantAuth(sid, projectId, organizationId);
+      // A Files-only token (an app password, a desktop app's) opens Files and WebDAV, and is no credential anywhere else.
+      if (granted?.appGrant?.ceiling?.files && !filesOnlyRoute(req.method ?? 'GET', new URL(req.url ?? '/', 'http://gateway.invalid').pathname)) return undefined;
+      return granted;
+    }
     if (sid) {
       const legacy = this.sessions.get(sid);
       if (legacy) {
@@ -15129,7 +16725,9 @@ export class Gateway {
     if (resolvedOrganizationId && !(await this.ssoAdmits(identity.user.id, identity.user.email, resolvedOrganizationId)))
       return undefined;
     const caps = await this.deps.authorization?.capabilitiesAsync(principal, projectId, resolvedOrganizationId) ?? [];
-    const apiToken = await this.principalToken(identity.session.id, identity.user.id, caps, projectId, resolvedOrganizationId);
+    // A person's own browser session reaches everything shared with them (features/permission-engine § File shares).
+    const apiToken = await this.principalToken(identity.session.id, identity.user.id, caps, projectId, resolvedOrganizationId, FILE_SHARE_REACH);
+    if (identity.user.emailVerified) await this.claimSharedFiles(identity.session.id, identity.user.id, identity.user.email);
     return { user: identity.user.name, userId: identity.user.id, email: identity.user.email, apiToken,
       identitySessionId: identity.session.id };
   }
@@ -15149,8 +16747,21 @@ export class Gateway {
     if (resolvedOrganizationId && !(await this.ssoAdmits(user.id, user.email, resolvedOrganizationId))) return undefined;
     const session: Session = { user: user.name, userId: user.id, email: user.email, apiToken: '', identitySessionId: grant.id, appGrant: grant };
     const caps = await this.personCaps(session, projectId, resolvedOrganizationId);
-    session.apiToken = await this.principalToken(grant.id, user.id, caps, projectId, resolvedOrganizationId);
+    session.apiToken = await this.principalToken(grant.id, user.id, caps, projectId, resolvedOrganizationId,
+      await this.grantShareReach(grant.ceiling, projectId, resolvedOrganizationId));
     return session;
+  }
+
+  /**
+   * How far an app grant reaches into files shared with its person (wiki
+   * features/permission-engine § File shares): what Files needs to view and
+   * edit (`FILE_SHARE_REACH`), limited as the grant limits the person's own
+   * capabilities — its level, explicit cap, projects and organization.
+   */
+  private async grantShareReach(ceiling: AppGrantCeiling | undefined, projectId?: string, organizationId?: string): Promise<Capability[]> {
+    if (!ceiling) return FILE_SHARE_REACH;
+    const level = ceiling.level ? (await this.deps.authorization?.profile(ceiling.level, projectId, organizationId))?.capabilities : undefined;
+    return grantCapabilities(ceiling, FILE_SHARE_REACH, { ...(projectId ? { projectId } : {}), ...(organizationId ? { organizationId } : {}) }, level);
   }
 
   /**
@@ -15171,8 +16782,28 @@ export class Gateway {
 
   /** Mint (or reuse) the short-lived principal token for a browser session or
    * app grant in one scope; a change in capabilities mints a fresh one. */
-  private async principalToken(sessionId: string, userId: string, caps: Capability[], projectId?: string, organizationId?: string): Promise<string> {
-    const fingerprint = JSON.stringify(caps.slice().sort());
+  /** Sign-ins whose email's shared files were already claimed (this process). */
+  private readonly claimedShares = new Set<string>();
+
+  /**
+   * What was shared with this person's email address before they had an
+   * account becomes theirs, once per sign-in (wiki features/project-files §
+   * Sharing) — called only for an address they verified; an unverified one
+   * claims through the invite's link instead (`claimByLink`).
+   */
+  private async claimSharedFiles(sessionId: string, userId: string, email: string | undefined): Promise<void> {
+    if (!email || this.claimedShares.has(sessionId)) return;
+    if (this.claimedShares.size > 10_000) this.claimedShares.clear();
+    this.claimedShares.add(sessionId);
+    await new FileShares({ store: this.deps.store }).claim(userId, email, true).catch((error) => {
+      this.claimedShares.delete(sessionId);
+      console.warn('[file share] claiming shares by email failed:', error instanceof Error ? error.message : error);
+    });
+  }
+
+  private async principalToken(sessionId: string, userId: string, caps: Capability[], projectId?: string, organizationId?: string,
+    shares?: Capability[]): Promise<string> {
+    const fingerprint = JSON.stringify([caps.slice().sort(), shares?.slice().sort() ?? null]);
     const cacheKey = `${sessionId}:${organizationId ?? 'global'}:${projectId ?? '*'}`;
     let cached = this.identityTokens.get(cacheKey);
     if (!cached || cached.fingerprint !== fingerprint || !(await this.deps.tokens.verify(cached.apiToken))) {
@@ -15189,7 +16820,7 @@ export class Gateway {
       }
       const ttl = 10 * 60_000;
       cached = { apiToken: (await this.deps.tokens.mintPrincipal(`user:${userId}`, caps, projectId, ttl,
-        organizationId, sessionId)).token, fingerprint, expiresAt: now + ttl, userId };
+        organizationId, sessionId, shares ? { shares } : {})).token, fingerprint, expiresAt: now + ttl, userId };
       this.identityTokens.set(cacheKey, cached);
     }
     return cached.apiToken;
@@ -15536,7 +17167,7 @@ export class Gateway {
    * making the request, so the two cannot disagree.
    */
   private async routeDecision(token: string, authRecord: ScopedToken, session: Session, method: string, p: string, url: URL,
-    requestedScope: { projectId?: string; taskId?: string; organizationId?: string }): Promise<RouteDecision> {
+    requestedScope: { projectId?: string; taskId?: string; organizationId?: string }, decisionRequest?: object): Promise<RouteDecision> {
     const required = capabilityForRequest(method, p, url);
     if (!required) return { allowed: true, scope: requestedScope };
     // These endpoints operate on the authenticated calling task. Collaboration
@@ -15562,7 +17193,16 @@ export class Gateway {
       method === 'POST' || (await __asyncCollections.some((await this.deps.store.listOrganizations(session.userId)), async (organization) =>
         allows((await this.personCaps(session, undefined, organization.id)), required)))
     );
-    return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed };
+    // Someone holding only shares in this project uses the Files routes members use, each deciding per path
+    // (wiki features/project-files § Sharing): the permission engine's `file-share` rule, asked only after the capability failed.
+    // A token fenced away from the project (scoped to other projects) is asked only of the shares themselves: a task's agent
+    // reaches its person's shares where its task's files are attached (`fileShareRoots`, which keeps every other fence,
+    // its organization's included) — never through the capability check, which a fence alone decides here.
+    const sharedRoute = !checked.ok && required === 'repository:read' && !!scope.projectId && SHARED_FILES_ROUTE.test(p);
+    const sharedAllowed = sharedRoute && (checked.missing === 'repository:read'
+      ? (await this.filesAccess(token, scope.projectId!, decisionRequest)).read
+      : !checked.missing && await this.attachedShares(token, scope.projectId!));
+    return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed || sharedAllowed, ...(sharedAllowed ? { shared: true } : {}) };
   }
 
   /** The 403 message for a refused `routeDecision`. */
@@ -15797,6 +17437,39 @@ export class Gateway {
     const checked = await this.authz.check(token, capability, scope);
     if (checked.ok) return undefined;
     return `${checked.reason ?? `missing capability ${capability}`}${checked.missing ? (await this.capabilityHint(checked.missing, checked.record, scope)) : ''}`;
+  }
+
+  private webdavService?: WebDav;
+  /** WebDAV: a protocol adapter over Files' own routes, called as the caller through this gateway's front door (src/gateway/webdav.ts). */
+  private webdav(): WebDav {
+    return this.webdavService ??= new WebDav({ db: this.deps.store.db, clientAddress: (req) => this.clientAddress(req),
+      authenticate: async (token, req) => {
+        // Only the token: never a cookie, so no web page can make a mounted drive act.
+        const bare = { headers: { authorization: `Bearer ${token}`, 'user-agent': req.headers['user-agent'] }, url: req.url, method: req.method, socket: req.socket } as unknown as http.IncomingMessage;
+        const session = await this.auth(bare).catch(() => undefined);
+        const record = session && await this.deps.tokens.verify(session.apiToken);
+        return record ? { principal: session!.userId ? `user:${session!.userId}` : record.principal } : undefined;
+      },
+      call: async (token, method, target, init = {}) => {
+        if (!this.loopbackUrl) throw new Error('the gateway is not listening yet');
+        const headers = { ...init.headers, authorization: `Bearer ${token}`, 'x-karmax-loopback': this.loopbackSecret };
+        if (init.body === undefined || typeof init.body === 'string')
+          return fetch(new URL(target, this.loopbackUrl), { method, redirect: 'manual', headers, ...(init.signal ? { signal: init.signal } : {}),
+            ...(init.body !== undefined ? { body: init.body } : {}) });
+        // A body streamed from the client (a PUT): piped, so it is read only as fast as Files takes it (fetch's web stream would buffer it).
+        const body = init.body;
+        return new Promise<Response>((resolve, reject) => {
+          const out = http.request(new URL(target, this.loopbackUrl), { method, headers, ...(init.signal ? { signal: init.signal } : {}) }, (answer) => {
+            const chunks: Buffer[] = [];
+            answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+            answer.on('end', () => resolve(new Response(answer.statusCode === 204 ? null : Buffer.concat(chunks), { status: answer.statusCode ?? 502,
+              headers: Object.entries(answer.headers).flatMap(([name, value]) => value === undefined ? [] : (Array.isArray(value) ? value : [value]).map((one) => [name, one] as [string, string])) })));
+            answer.on('error', reject);
+          });
+          out.on('error', reject);
+          pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
+        });
+      } });
   }
 
   /** Make `method path` as the caller of `req` (its session cookie or bearer),
@@ -16073,12 +17746,14 @@ function isWorldGone(error: unknown): boolean {
 const INERT_MEDIA = /^(?:image\/(?:png|jpeg|gif|webp|avif)|application\/pdf|video\/(?:mp4|webm|quicktime)|audio\/(?:mpeg|mp4|wav|ogg|flac)|text\/(?:plain|csv)|application\/json)(?:;|$)/i;
 const ACTIVE_DOCUMENT_MEDIA = /^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:;|$)/i;
 export function untrustedContentHeaders(mediaType: string, filename: string): Record<string, string> {
-  const name = filename.replace(/["\\\r\n]/g, '_');
+  // An ASCII name for every client, and the real one (RFC 6266 `filename*`) where it is not ASCII: a header can't carry `€` or `日本`.
+  const name = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_');
+  const exact = name === filename ? '' : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
   const inert = INERT_MEDIA.test(mediaType);
   const active = ACTIVE_DOCUMENT_MEDIA.test(mediaType);
   return {
     'content-type': inert || active ? mediaType : 'application/octet-stream',
-    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"`,
+    'content-disposition': `${inert || active ? 'inline' : 'attachment'}; filename="${name}"${exact}`,
     'content-security-policy': active
       ? "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; form-action 'none'"
       : "sandbox; default-src 'none'",
@@ -16088,6 +17763,12 @@ export function untrustedContentHeaders(mediaType: string, filename: string): Re
 
 /** {@link untrustedContentHeaders}, saved to disk instead of shown when `download`
  *  (a cross-origin `<a download>` is ignored by browsers, so the server must say it). */
+/** `derived=thumb|preview` on a file's raw route: its thumbnail or preview instead of its bytes. */
+function isDerivedVariant(url: URL): boolean {
+  const variant = url.searchParams.get('derived');
+  return variant === 'thumb' || variant === 'preview';
+}
+
 export function artifactHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
   const headers = untrustedContentHeaders(mediaType, filename);
   return download ? { ...headers, 'content-disposition': headers['content-disposition']!.replace(/^inline/, 'attachment') } : headers;
@@ -16249,6 +17930,12 @@ async function projectRepositoryNames(project: Project, store: Store): Promise<s
  * (`web/.env`, as the console shows places), else the only one. A pinned
  * location stays put when a project gains a second repository (an unpinned
  * one would move from that checkout to the workspace root). */
+/** A project's top-level data: a folder resource at the root of its world (wiki features/project-files). */
+function topLevelResource(resource: ResourceAttachment): boolean {
+  return resource.target.kind === 'path' && resource.target.repository === undefined && !resource.target.path.replace(/^\.\/?/, '').replace(/\/+$/, '')
+    && resource.source.shape !== 'file';
+}
+
 function anchorLocation(location: WorldLocation, repositories: string[]): WorldLocation {
   if (location.repository !== undefined) return location;
   const normalized = location.path.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -16315,7 +18002,7 @@ function redactResource(resource: ResourceAttachment): Omit<ResourceAttachment, 
 /** Source keys that carry a resource's provenance and authority: which vault
  * item it projects, and whether it is a task's staged candidate. Only the
  * server sets them; a request keeps whatever is stored. */
-const RESERVED_SOURCE_KEYS = ['vaultItemId', 'vaultField', 'vaultItemLabel', 'vaultItemType', 'candidate', 'createdByTaskId'];
+const RESERVED_SOURCE_KEYS = ['vaultItemId', 'vaultField', 'vaultItemLabel', 'vaultItemType', 'candidate', 'createdByTaskId', 'topLevel'];
 
 function withReservedSource(requested: Record<string, unknown>, stored: Record<string, unknown>): Record<string, unknown> {
   const source = Object.fromEntries(Object.entries(requested).filter(([key]) => !RESERVED_SOURCE_KEYS.includes(key)));
@@ -16478,4 +18165,12 @@ function computerQuery(query: URLSearchParams): Record<string, unknown> | undefi
   else if (network === 'allowlist') out.network = { unrestricted: false };
   else if (network === 'full') out.network = { unrestricted: true };
   return Object.keys(out).length ? out : undefined;
+}
+
+/** The bytes of a (short) read, to tell text from binary. */
+async function firstBytes(read: { stream: Readable; done: Promise<void> }): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of read.stream) chunks.push(Buffer.from(chunk));
+  await read.done;
+  return Buffer.concat(chunks);
 }

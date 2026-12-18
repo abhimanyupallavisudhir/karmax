@@ -91,6 +91,18 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
   const task = await request('POST', `/api/projects/${project.id}/tasks`, { title: 'Write the report', workflow: 'software-dev',
     prompt: '@say First draft is in.\n@pause 120' });
   const view = () => request('GET', `/api/tasks/${task.id}`);
+  // The task's log has stopped growing: its turn's last events (review.built and the views after it, which can
+  // come after it shows as waiting) are out, so what a page reads after this is what it missed, not what happens next.
+  const settled = async () => {
+    let seen = -1;
+    for (;;) {
+      const events = await request('GET', `/api/tasks/${task.id}/events`);
+      const last = Number((Array.isArray(events) ? events : events.events).at(-1)?.seq ?? 0);
+      if (last === seen) return;
+      seen = last;
+      await A.page.waitForTimeout(1_500);
+    }
+  };
   const say = (text: string) => request('POST', `/api/tasks/${task.id}/signal`, { signal: 'followUp', role: 'do', text });
   const taskUrl = `${app.url}/personal/website/tasks/${task.num}`;
   const within = { timeout: 60_000 };
@@ -174,6 +186,7 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
     const { items } = await request('GET', `/api/tasks/${task.id}/todos`);
     await request('PATCH', `/api/tasks/${task.id}/todos/${items.find((item: any) => item.title === 'Proofread the summary').id}`, { done: true });
     await expect.poll(async () => { const v = await view(); return v.status === 'waiting' && JSON.stringify(v).includes('Shipped.'); }, within).toBe(true);
+    await settled();
     // The gateway's log has passed all of it (it polls every 500 ms).
     await A.page.waitForTimeout(1_000);
   });

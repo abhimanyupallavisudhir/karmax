@@ -44,11 +44,42 @@ it('browses repositories, the wiki and mounted data with an address bar, and sho
 
   await step('the Files tab lists the repositories and the wiki', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     expect(await page.locator('.tab.active').innerText()).toBe('Files');
-    expect(await rows()).toEqual(['site', 'site-wiki']);
+    expect(await rows()).toEqual(['Memory', 'site']); // sorted by what shows: the wiki's row says Memory
     await shoot('root');
-    expect(await page.locator('.files-row', { hasText: 'site-wiki' }).locator('.files-badge').innerText()).toBe('memory');
+  });
+
+  await step('the wiki is "Memory" wherever a person reads it; its storage name stays in the URL only', async () => {
+    const wiki = page.locator('.files-row[data-name="site-wiki"]');
+    expect(await wiki.locator('.files-badge').count()).toBe(0);
+    expect(await wiki.innerText()).not.toContain('site-wiki');
+    // Typing and filtering go by what shows.
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('me');
+    expect(await page.evaluate(() => document.activeElement?.closest?.('.files-row')?.dataset.name)).toBe('site-wiki');
+    await page.keyboard.press('/');
+    await page.locator('#files-filter-input').fill('memory');
+    expect(await page.locator('#files-body .files-row:not([hidden])').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name))).toEqual(['site-wiki']);
+    await page.keyboard.press('Escape');
+    // Inside: the crumb and the page title say Memory.
+    await wiki.locator('.files-link').click();
+    await page.waitForURL(/\/files\/site-wiki$/);
+    await page.locator('.files-row', { hasText: 'SPEC.md' }).waitFor();
+    expect(await page.locator('#files-address').innerText()).toMatch(/\bMemory$/);
+    expect(await page.locator('#files-address').innerText()).not.toContain('site-wiki');
+    expect(await page.title()).toMatch(/^Memory · /);
+    // Straight into a page of it (no listing on the way): its source says where the wiki is.
+    await page.goto(`${f.server.url}/personal/site-builder/files/site-wiki/SPEC.md`);
+    await page.locator('.files-rendered h1', { hasText: 'Spec' }).waitFor();
+    await page.waitForFunction(() => /\bMemory\s*\/\s*SPEC\.md$/.test(document.querySelector('#files-address')?.textContent?.replace(/\s+/g, ' ').trim() || ''));
+    // In a grid, too.
+    await page.goto(`${f.server.url}/projects/site-builder/files`);
+    await wiki.waitFor();
+    await page.locator('#files-layout [data-layout="grid"]').click();
+    await page.locator('.files-tile[data-name="site-wiki"] .files-name', { hasText: /^Memory$/ }).waitFor();
+    await page.locator('#files-layout [data-layout="list"]').click();
+    await page.locator('.files-row:not(.files-tile)[data-name="site-wiki"]').waitFor();
   });
 
   await step('a repository shows its branch and the data mounted inside it', async () => {
@@ -141,7 +172,7 @@ it('browses repositories, the wiki and mounted data with an address bar, and sho
     await page.keyboard.press('g');
     await page.keyboard.press('f');
     await page.waitForURL(/\/files$/);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
   });
   expect(errors).toEqual([]);
 }, 120_000);
@@ -152,7 +183,7 @@ it('fits a phone', async () => {
   cleanups.push(() => context.close());
   await step('a file on a phone scrolls inside its view, not the page', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     await page.goto(page.url().replace(/\/files$/, '/files/site/src/server.ts'));
     await page.locator('.files-code .hljs-keyword').first().waitFor();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -171,7 +202,7 @@ it('shows image thumbnails, and shares a folder as a public snapshot anyone can 
 
   await step('an image in a folder is its own icon', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     await page.goto(page.url().replace(/\/files$/, '/files/site/assets'));
     await page.locator('.files-row', { hasText: 'logo.svg' }).locator('.files-icon.has-thumb').waitFor();
     await shoot(page, 'thumbnails');
@@ -183,8 +214,8 @@ it('shows image thumbnails, and shares a folder as a public snapshot anyone can 
     await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
     await page.locator('#files-share:not([hidden])').click();
     const dialog = page.locator('.files-share-dialog');
-    await dialog.locator('[data-create]').click();
-    link = await dialog.locator('[data-link]').inputValue();
+    await dialog.locator('[data-new-link="snapshot"]').click();
+    link = await dialog.locator('[data-kind="snapshot"] [data-link]').inputValue();
     expect(link).toMatch(new RegExp(`^${f.server.url}/share/files/[A-Za-z0-9_-]{43}$`));
     await page.waitForFunction(() => !document.querySelector('.action-pending, .action-succeeded'));
     await shoot(page, 'share-dialog');
@@ -215,8 +246,8 @@ it('shows image thumbnails, and shares a folder as a public snapshot anyone can 
 
   await step('Stop sharing ends the link', async () => {
     await page.locator('#files-share').click();
-    await page.locator('.files-share-dialog [data-revoke]').click();
-    await page.locator('.files-share-dialog [data-create]').waitFor();
+    await page.locator('.files-share-dialog [data-kind="snapshot"] [data-link-menu]').selectOption('stop');
+    await page.locator('.files-share-dialog [data-new-link="snapshot"]').waitFor();
     expect((await fetch(link)).status).toBe(404);
   });
   expect(errors).toEqual([]);
@@ -253,7 +284,7 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
 
   await step('a Markdown file shows the image beside it', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     await page.goto(page.url().replace(/\/files$/, '/files/site/docs/guide.md'));
     await page.waitForFunction(() => document.querySelector('.files-rendered img')?.naturalWidth === 120);
   });
@@ -264,7 +295,8 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
     await page.locator('#files-view').click();
     const menu = page.locator('#files-view-menu');
     await menu.locator('[role="option"]', { hasText: 'redesign' }).waitFor();
-    expect(await menu.locator('.files-view-group').allInnerTexts()).toEqual(['DEFAULT', 'TASKS', 'BRANCHES']);
+    // Trash sits in the picker too, beside Kept on this device (wiki planned/files-drive D4, D7).
+    expect(await menu.locator('.files-view-group').allInnerTexts()).toEqual(['DEFAULT', 'TASKS', 'BRANCHES', 'THIS PROJECT']);
     await shoot('view-picker');
     await page.keyboard.type('redes');
     await page.keyboard.press('Enter');
@@ -393,7 +425,7 @@ it('meets WCAG 2.2 AA on a folder, a code file and a rendered Markdown file, lig
   const axe = fs.readFileSync(createRequire(import.meta.url).resolve('axe-core/axe.min.js'), 'utf8');
   const violations: string[] = [];
   await page.goto(`${f.server.url}/projects/site-builder/files`);
-  await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+  await page.locator('.files-row[data-name="site-wiki"]').waitFor();
   const base = page.url();
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });

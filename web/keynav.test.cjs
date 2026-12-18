@@ -185,11 +185,46 @@ const shiftedCmds = [{ id: 'nav.global', keys: parseKeybinding('g S') }];
 ok(isBareModifier('Shift'), 'Shift keydown between g and S is skipped, so the g prefix survives');
 ok(chordCandidates(shiftedCmds, [ev('g')], ev('S', { shiftKey: true })).map((c) => c.id).join() === 'nav.global', 'g then Shift+S resolves once the Shift event is ignored');
 
+// ── named keys and Shift (Files: Shift+↓ selects as you go, Shift+Space toggles a row) ──
+ok(JSON.stringify(parseKeybinding('Space')) === JSON.stringify([{ key: ' ' }]), 'Space names the space bar');
+ok(JSON.stringify(parseKeybinding('shift+Space')) === JSON.stringify([{ key: ' ', shift: true }]), 'shift+Space parses');
+ok(stepMatches(parseKeybinding('Space')[0], ev(' ')) && !stepMatches(parseKeybinding('Space')[0], ev(' ', { shiftKey: true })), 'Space is not Shift+Space');
+ok(stepMatches(parseKeybinding('shift+Space')[0], ev(' ', { shiftKey: true })) && !stepMatches(parseKeybinding('shift+Space')[0], ev(' ')), 'Shift+Space needs Shift');
+ok(!stepMatches(parseKeybinding('ArrowDown')[0], ev('ArrowDown', { shiftKey: true })), 'a plain arrow is not Shift+arrow');
+ok(stepMatches(parseKeybinding('shift+End')[0], ev('End', { shiftKey: true })), 'Shift+End matches');
+ok(stepMatches(parseKeybinding('alt+ArrowLeft')[0], ev('ArrowLeft', { altKey: true })) && !stepMatches(parseKeybinding('ArrowLeft')[0], ev('ArrowLeft', { altKey: true })), 'Alt+← is its own key');
+ok(stepMatches({ key: '?' }, ev('?', { shiftKey: true })), 'a shifted character still ignores Shift (? is Shift+/)');
+
+// ── typing a name in a folder (Files' type-ahead) ──
+eval(extractFn('typeAheadPick'));
+const rows = ['data', 'docs', 'src', 'link-to-app', 'logo.bin', 'README.md'];
+ok(typeAheadPick(rows, 're') === 5, 'a prefix finds the first name it starts, whatever the case');
+ok(typeAheadPick(rows, 'l') === 3 && typeAheadPick(rows, 'll') === 4 && typeAheadPick(rows, 'lll') === 3, 'the same letter again goes on to the next name it starts, round');
+ok(typeAheadPick(rows, 'lo') === 4, 'two letters narrow it');
+ok(typeAheadPick(rows, 'g') === -1 && typeAheadPick(rows, 'xyz') === -1, 'nothing starts with it: -1 (the key keeps its shortcut)');
+ok(typeAheadPick(['my file', 'my-file'], 'my ') === 0, 'a space is part of a name');
+// Linear: a 20k-photo camera folder must not freeze the page (#1342's review: the first version copied an array per match).
+const big = Array.from({ length: 100_000 }, (_, i) => `img_${i}.jpg`);
+for (const [query, want] of [['i', 0], ['img_99999', 99_999], ['ii', 1], ['iii', 2], ['x', -1]]) {
+  const started = performance.now();
+  const got = typeAheadPick(big, query);
+  const took = performance.now() - started;
+  ok(got === want, `100k names, “${query}” → ${want} (got ${got})`);
+  ok(took < 50, `100k names, “${query}” answers in under 50 ms (took ${took.toFixed(1)} ms)`);
+}
+
+// ── one registry: every Files key the console binds, the server declares ──
+const hostFiles = [...src.matchAll(/\{ id: '(files\.[A-Za-z.]+)', title: '[^']*', key: /g)].map((m) => m[1]);
+ok(hostFiles.length >= 20, 'the Files keys are host commands');
+for (const id of hostFiles)
+  ok(registry.includes(`{ id: '${id}',`), `${id} is in CORE_COMMANDS too`);
+
 // ── fmtKeys ──
 ok(fmtKeys('meta+k') === 'Ctrl+k', 'meta renders as Ctrl+ on non-mac');
 ok(fmtKeys('meta+shift+F') === 'Ctrl+⇧F', 'a three-key chord renders in full');
 ok(fmtKeys('g t') === 'g t', 'chords keep their spacing');
 ok(fmtKeys('Escape') === 'Esc' && fmtKeys('ArrowDown') === '↓', 'named keys get glyphs');
+ok(fmtKeys('shift+Space') === '⇧Space' && fmtKeys('PageDown') === 'PgDn' && fmtKeys('Home') === 'Home' && fmtKeys('Delete') === 'Del' && fmtKeys('alt+ArrowLeft') === 'Alt+←', 'Files keys read as they are printed on keys');
 setPlatform('MacIntel');
 ok(fmtKeys('meta+k') === '⌘k', 'meta renders as ⌘ on mac');
 
@@ -244,7 +279,8 @@ ok(openTaskFormSource.includes("activeFormToken !== formToken || !root.querySele
 global.S = { selected: 'one', view: {}, tab: 'tasks' };
 global.HOST_COMMANDS = [];
 // The numbered families read the page; this model page has neither views nor tools.
-global.viewCommands = global.toolbarCommands = global.templateCommands = () => [];
+global.viewCommands = global.toolbarCommands = global.templateCommands = global.filesMoveCommands = () => [];
+global.filesTypeAhead = () => false;
 global.showChordHints = () => 0;
 global.hideChordHints = () => {};
 global.inRail = () => false;

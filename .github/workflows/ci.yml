@@ -78,7 +78,7 @@ jobs:
       # Report every shard's failures, not just the first one's.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
     services:
       postgres:
         image: postgres:16
@@ -165,6 +165,56 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gopass-1.16.1"
           tar -xzf "$RUNNER_TEMP/gopass-1.16.1.tar.gz" -C "$RUNNER_TEMP/gopass-1.16.1" gopass
           GOPASS_BIN="$RUNNER_TEMP/gopass-1.16.1/gopass" npx vitest run tests/git-pass-interop.test.ts
+
+      # WebDAV interoperability (tests/webdav-interop.test.ts, wiki features/project-files § WebDAV):
+      # the litmus suite (0.13, built here) and rclone (v1.69.1, mount through FUSE), one extra run of
+      # that file on one shard (elsewhere it finds no tools and says it skipped). ~1 minute.
+      - if: matrix.shard == 2
+        uses: ./.github/actions/pinned-download
+        with:
+          url: http://www.webdav.org/neon/litmus/litmus-0.13.tar.gz
+          sha256: 09d615958121706444db67e09c40df5f753ccf1fa14846fdeb439298aa9ac3ff
+          path: ${{ runner.temp }}/litmus.tar.gz
+      - if: matrix.shard == 2
+        uses: ./.github/actions/pinned-download
+        with:
+          url: https://downloads.rclone.org/v1.69.1/rclone-v1.69.1-linux-amd64.zip
+          sha256: 231841f8d8029ae6cfca932b601b3b50d0e2c3c2cb9da3166293f1c3eae7d79c
+          path: ${{ runner.temp }}/rclone.zip
+      - name: WebDAV interoperability (litmus, rclone)
+        if: matrix.shard == 2
+        run: |
+          .github/actions/apt-sources/retry.sh sudo apt-get install -y --no-install-recommends libexpat1-dev fuse3
+          tar -xzf "$RUNNER_TEMP/litmus.tar.gz" -C "$RUNNER_TEMP"
+          # litmus 0.13 probes with undeclared calls (`socket();`), an error since GCC 14: build it as GNU C17
+          # with those errors back to warnings, as its era's compilers did.
+          cd "$RUNNER_TEMP/litmus-0.13"
+          if ! CFLAGS="-O2 -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types" \
+            ./configure --quiet; then tail -n 40 config.log; exit 1; fi
+          make -s
+          cd "$GITHUB_WORKSPACE"
+          unzip -q -o "$RUNNER_TEMP/rclone.zip" -d "$RUNNER_TEMP"
+          KARMAX_LITMUS="$RUNNER_TEMP/litmus-0.13/litmus" KARMAX_RCLONE="$RUNNER_TEMP/rclone-v1.69.1-linux-amd64/rclone" \
+            WEBDAV_INTEROP_REPORT="$RUNNER_TEMP/webdav-interop.json" npx vitest run tests/webdav-interop.test.ts
+          cat "$RUNNER_TEMP/webdav-interop.json"
+
+      # The desktop sync engine (desktop/sync; wiki features/project-files § Desktop sync (macOS)) against this
+      # commit's server: Files' routes are its contract, so every change runs it, on one shard (elsewhere the file
+      # finds no engine and says it skipped). The runner has cargo; ~1 minute with the cache, ~3 cold.
+      - if: matrix.shard == 3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-ci-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-ci-
+      - name: The sync engine against this server
+        if: matrix.shard == 3
+        run: |
+          (cd desktop/sync && cargo build --locked --release -p tavya-sync-cli)
+          TAVYA_SYNC_CLI="$GITHUB_WORKSPACE/desktop/sync/target/release/tavya-sync" npx vitest run tests/files-sync-engine.test.ts
 
       # Authenticated pulls (node:22, node:22-slim in the Docker suites) avoid
       # Docker Hub's anonymous rate limit. Fork pull requests get no secrets,

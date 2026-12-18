@@ -49,6 +49,7 @@ function strays(text: string): string[] {
   const scrubbed = text
     .replace(/[\w.-]+-wiki(?:-[\w]+)?\b/g, '')            // krmax-wiki-8362c77d, project-wiki
     .replace(/organization:wiki:write/g, '')
+    .replace(/\bkind: data \| repository \| wiki\b/g, '') // a place kind the sync feed sends: the value keeps its old name
     .replace(/\bwikiContext\b/g, '')
     .replace(/\btasks\/<num>\/notes(?:-agent-N)?\b|\btasks\/[\w<>]+\/notes(?:-agent-\d+)?\b/g, ''); // the page's stored path
   for (const m of scrubbed.matchAll(/.{0,40}\bwikis?\b.{0,40}/gi)) out.push(m[0]);

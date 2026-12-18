@@ -184,6 +184,19 @@ const site = globalThis.KarmaxSite;
     await macPage.locator('.download-hero', { hasText: 'Coming soon' }).waitFor();
     assert.equal(await macPage.locator('#download-this').count(), 0, 'before the first release, no dead button');
     assert.equal(await macPage.locator('.store-badge').count(), 0, 'no stores without links');
+    // Windows: its installer by the stable name; a release without one (the releases before Windows) is coming soon.
+    const windows = await browser.newContext({ serviceWorkers: 'block', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' });
+    await fakeConsole(windows, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) { if (p === '/api/launch') return { policyVersion: '1', policies, pricingCatalog: [] }; } });
+    let windowsFiles = {};
+    await windows.route('http://console.test/download/desktop/latest.json', (route) => route.fulfill({ json: { version: '1.2.0', files: windowsFiles } }));
+    const windowsPage = await windows.newPage();
+    await windowsPage.goto('http://console.test/download');
+    await windowsPage.locator('.download-hero', { hasText: 'Coming soon' }).waitFor();
+    windowsFiles = { 'tavya-windows-x64.exe': { name: 'tavya-1.3.0-setup-x64.exe', size: 1 } };
+    await windowsPage.goto('http://console.test/download');
+    await windowsPage.locator('#download-this', { hasText: 'Download for Windows' }).waitFor();
+    assert.equal(await windowsPage.locator('#download-this').getAttribute('href'), '/download/desktop/tavya-windows-x64.exe');
+    await windows.close();
     await mac.close();
 
     // An unknown docs page falls back to the first one.

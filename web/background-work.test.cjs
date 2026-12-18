@@ -35,7 +35,7 @@ test('a hidden tab applies every message, and reads at once only what asks for i
   let inboxReloads = 0;
   const notices = [];
   const ctx = vm.createContext({ noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { meta: {}, inbox: [], tasks: [] }, document: { hidden: true }, location: { protocol: 'http:', host: 'test' }, WebSocket: function () {},
-    URLSearchParams, scheduleInboxReload: () => inboxReloads++, applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {},
+    URLSearchParams, scheduleInboxReload: () => inboxReloads++, applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, noteFinderChange: () => {},
     patchTaskListFromEvent: () => false, noteTriggerFired: () => false, isCrossProjectList: () => false, LIST_RELOAD_EVENTS: new Set(),
     scheduleTaskListReload: () => {}, liveOnlyEvent: () => false });
   vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('inboxEventChanges')}`, ctx); ctx.connectWs();

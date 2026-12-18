@@ -250,7 +250,7 @@ describe('paid-launch policies', () => {
     expect(text).toContain('your Authorizer (an agent you set up to decide for you) answers these requests and the sites’ instead, except buying and paying, which always ask you');
     expect(text).toContain('tavya keeps a list of what it decided for you');
     expect(text).not.toContain('only sites you allow');
-    expect(POLICY_VERSION).toBe('2026-12-17.1');
+    expect(privacy.version).toBe(POLICY_VERSION);
   });
 
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
@@ -277,6 +277,21 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
+  it('says what camera backup reads and sends, only when it is turned on (2026-12-14.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Phone apps')!;
+    const phones = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(phones).toContain('Camera backup: only when you turn it on');
+    expect(phones).toContain('the originals of new photos and videos');
+    expect(phones).toContain('in the background');
+    expect(phones).toContain('Deleting a photo on the phone does not delete it from tavya');
+    expect(phones).not.toContain('do not read your contacts, location or photos');
+    expect(phones).toContain('read your photos only for Camera backup');
+    // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
+    // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
+    expect(POLICY_VERSION).toBe('2026-12-18.1');
+  });
+
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
     const privacy = policyDocument('privacy')!;
     const section = (heading: string) => {
@@ -284,7 +299,10 @@ describe('paid-launch policies', () => {
       return [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     };
     const phones = section('Phone apps');
-    expect(phones).toContain('Available offline');
+    expect(phones).toContain('Keep on this device');
+    // The cache of opened files (2026-12-09.1): said, and tavya is not told of it either.
+    expect(phones).toContain('Files you open in Files are also kept there, as a cache');
+    expect(phones).toContain('which files you keep or have opened');
     expect(phones).toContain('never included in the phone’s backups');
     expect(phones).toContain('deleted when you sign out');
     expect(phones).toContain('tavya is not told which files you keep');
@@ -294,7 +312,8 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('the computer’s keychain');
     expect(desktop).toContain('GitHub');
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
-    expect(desktop).toContain('Available offline');
+    expect(desktop).toContain('Keep on this device');
+    expect(desktop).toContain('a cache of files you open in Files');
     expect(desktop).not.toContain('read-only');
     // Browsing through the person's computer (2026-12-03.1): what it does, and what tavya keeps of it.
     expect(desktop).toContain('so the sites they visit see your computer’s IP address');

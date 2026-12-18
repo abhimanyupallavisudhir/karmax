@@ -96,13 +96,13 @@ export class DeferredDeleteObjectStore implements ObjectStore {
    * one whose own record never follows (the process died in between, or a
    * caller failed after writing) is found and deleted once its grace period
    * has passed (`ObjectReconciler.resolvePendingWrites`). */
-  async put(key: string, data: Buffer, contentType?: string): Promise<void> {
+  async put(key: string, data: Buffer, contentType?: string, options?: { signal?: AbortSignal }): Promise<void> {
     await this.store.recordPendingObjectWrite(key, this.now());
     // Tombstones are rare, so look before taking the transaction. A purge in
     // progress has not dropped its row yet, so this still sees it and waits.
     if (await this.store.objectTombstone(key))
       await this.store.transaction(() => this.store.deleteObjectTombstone(key));
-    await this.inner.put(key, data, contentType);
+    await this.inner.put(key, data, contentType, options);
   }
 
   get(key: string): Promise<Buffer> { return this.inner.get(key); }

@@ -118,11 +118,7 @@ export async function createExecutionServices(input: {
     .catch((error) => console.warn(`[conversation-exports] backfill failed: ${error instanceof Error ? error.message : String(error)}`));
   // Repositories tavya hosts: served by the gateway, credentials minted here too.
   const hostedGit = new HostedGit({ store, objects: objectStore, broker, cacheDir: path.join(p.home, 'cache', 'hosted-git'),
-    storageAvailable: async (organizationId, bytes) => {
-      const location = (await store.listStorageLocations(organizationId)).find((candidate) => candidate.kind === 'managed');
-      const available = location ? (await store.storageLocationUsage(location.id)).availableBytes : undefined;
-      return available === undefined || available >= bytes;
-    } });
+    storageAvailable: (organizationId, bytes) => store.managedStorageFits(organizationId, bytes) });
   registerHostedGit(hostedGit);
   const snapshotEngine = new ObjectSnapshotEngine(objectStore, broker, storageLocations);
   // Remote sandboxes reach the resource repositories at the public URL.

@@ -381,6 +381,35 @@ async function main() {
   const projectFiles = new ProjectFiles({ store, workspaces: new WorkspaceService(store, resources, handoffs), resources, checkpoints,
     gitCredential: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }),
     openWorld: async (taskId, handle) => { const access = await worldAccess.open(taskId, handle, { wake: false }); return { world: access.world, release: () => access.release(false) }; } });
+  // The owner's public links become Latest, once (after migrateFileShares, which Store.create ran; wiki features/project-files
+  // § Sharing). It reads Files (GitHub, data), so it runs beside the boot rather than holding it; undo: revertLinksToLatest.
+  {
+    const { convertOwnerLinksToLatest, filesPathCheck } = await import('./platform/file-links-latest.js');
+    void convertOwnerLinksToLatest({ store, check: filesPathCheck(store, projectFiles), log: (line) => console.log(`  • ${line}`) })
+      .catch((error: unknown) => console.warn(`[file links] the owner's links to Latest: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
+  // Latest links follow their file through moves the activity log saw (src/platform/file-link-follow.ts): the log's old moves get
+  // their old path hashed and indexed, in batches beside the boot (Latest links answer as unknown until it is done); once.
+  {
+    const { backfillFromPathHash } = await import('./store/file-activity.js');
+    void backfillFromPathHash(store.db, store, { pauseMs: 5 })
+      .then((done) => { if (done) console.log(`  • file activity: moves' old paths indexed (${done.moves} of ${done.rows} rows, ${(done.ms / 1000).toFixed(1)} s)`); })
+      .catch((error: unknown) => console.warn(`[file activity] indexing moves' old paths: ${error instanceof Error ? error.message : String(error)}; again at the next boot`));
+  }
+  // Thumbnails and previews, made at write time (wiki features/project-files § Thumbnails and previews; ops/deriver):
+  // the queue's worker here, the converters in the deriver container (KARMAX_DERIVE_SOCKET) or, off hosted, KARMAX_DERIVE=local.
+  const { Derivations } = await import('./platform/derivations.js');
+  const { Converters } = await import('./world/derive/converters.js');
+  const { FilesActivity } = await import('./platform/files-activity.js');
+  const deriveLog = (line: string) => console.warn(`[derive] ${line}`);
+  const converters = Converters.fromEnv(process.env, { hosted: deployment.hosted, log: deriveLog });
+  const filesActivity = new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
+  const derivations = new Derivations({ store, objects: objectStore, files: projectFiles, converters, log: deriveLog,
+    activity: filesActivity,
+    concurrency: Math.max(1, Number(process.env.KARMAX_DERIVE_CONCURRENCY) || 2) });
+  resources.derivedFiles = derivations;
+  derivations.start();
+  if (!converters) console.log('  • Thumbnails: no converters here (set KARMAX_DERIVE_SOCKET for a deriver); files show their icons');
   // Web Push needs nothing configured: the VAPID key is made on first use and kept in the vault.
   const pushKeys = vaultVapidKeys(broker);
   // The phone apps' native push needs the installation's Firebase key (Installation → Phone apps; wiki features/phone-apps).
@@ -535,6 +564,7 @@ async function main() {
     hostedGit,
     histories,
     projectFiles,
+    derivations,
     subscriptions: subscriptionBilling,
     computeTopUps,
     paidLaunchSettings,
@@ -1011,9 +1041,15 @@ async function main() {
       },
     }),
     announce: (event, runId, how) => chatReplies.announce(event, runId, how),
+    // file.added reaches a run only if whoever set it up may read the file (wiki features/project-files § Automations).
+    mayReadFile: (task, event) => api.fileEventReadable(task, event),
     log: (m) => console.log('  • ' + m),
   });
   api.setTriggerArmer(triggerScheduler);
+  // Versions that added files become file.added events, off the write's hot path (src/platform/file-events.ts).
+  const { FileEvents } = await import('./platform/file-events.js');
+  const fileEvents = new FileEvents({ store, places: filesActivity, watchers: triggerScheduler, pollMs: 1_000,
+    log: (m) => console.warn('  • ' + m) });
   startupJobs.push(async () => {
     if (shuttingDown) return;
     // Error reports (wiki features/error-reports): the fixer saved before bugs
@@ -1023,6 +1059,7 @@ async function main() {
     await upgradeErrorFixer(store, async () => undefined).then((upgraded) => { if (upgraded) console.log('  • error reports: the fixer now keeps one task per bug'); })
       .catch((error) => console.warn('  • error reports: could not upgrade the fixer:', error instanceof Error ? error.message : String(error)));
     await triggerScheduler.start();
+    fileEvents.start();
     await recordDeploy(store).then((event) => { if (event) triggerScheduler.projectEventRecorded(event); })
       .catch((error) => console.warn('  • could not record this deploy:', error instanceof Error ? error.message : String(error)));
   });
@@ -1153,7 +1190,8 @@ async function main() {
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
-      triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
+      triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
+      derivations.stop().finally(() => converters?.close()),
     ]);
     await step(entitlementQueues.stop());
     projectGithubAccess.stop();

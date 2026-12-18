@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: plain HTTP is allowed, as `server.cleartext` (a development console on the
+     local network, capacitor.config.ts) and the instrumented tests' stand-in tavya on loopback
+     (CameraBackupDeviceTest) need. A network security config replaces android:usesCleartextTraffic,
+     so this keeps debug builds as permissive as before. Release builds have none: Android's default. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

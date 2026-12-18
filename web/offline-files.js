@@ -1,9 +1,18 @@
-// Offline files, read-only (wiki features/offline-files): the one sync engine
+// Keep on this device (wiki features/offline-files): the one sync engine
 // every app shell runs (phones and desktop alike), behind the console's
 // Files UI. It keeps the person's pins and what it knows of them in
 // IndexedDB; the bytes are the native TavyaOfflineFiles plugin's, stored by
 // their SHA-256 (two pins sharing a file store it once) and downloaded
 // natively, never through the bridge as base64.
+//
+// Two kinds of copy share that one store and one limit:
+//   - a pin ("Keep on this device"): kept, and kept current; never evicted;
+//   - a cached file: one the person opened in Files, at the version opened.
+//     Checked by version (never shown as current once tavya has newer), not
+//     fetched again when it changes, and evicted least recently used first
+//     when a pin, another cached file or a lower limit needs the room. Files
+//     over a share of the limit (CACHE_SHARE) or over CACHE_MAX_FILE, and task
+//     views, are not cached.
 //
 // A pin is (project, view: default or `branch:<name>`, path, file or folder).
 // The server never learns what is pinned: one POST /api/offline-files/check
@@ -43,18 +52,29 @@
   const READ_CHUNK = MiB;
   /** Default limit: phones keep less than computers. */
   const DEFAULT_LIMIT = { phone: 2 * GiB, desktop: 10 * GiB };
+  /** A cached file may take at most this share of the limit (one video must not empty the cache)… */
+  const CACHE_SHARE = 0.1;
+  /** …and at most this much: the plugin downloads an opened file a second time (the viewer's bytes
+   * never reach it), so on a phone's data plan only what people reopen (photos, documents, PDFs,
+   * code) is worth it. Bigger files are kept by choosing Keep on this device. */
+  const CACHE_MAX_FILE = 25 * MiB;
 
   // ── where pins live ───────────────────────────────────────────────────────
-  // IndexedDB `tavya-offline`: `pins` (by id) and `meta` (owner, limit, checkedAt).
+  // IndexedDB `tavya-offline`: `pins` (by id), `meta` (owner, limit,
+  // checkedAt), `edits` (the outbox, version 2) and `cache` (cached files by
+  // id, version 3). Each version only adds stores, so an older database opens
+  // with everything it held.
+  const DB_VERSION = 3;
   function idbStore(name = 'tavya-offline') {
     let opened = null;
     const open = () => opened ||= new Promise((resolve, reject) => {
-      const request = indexedDB.open(name, 2);
+      const request = indexedDB.open(name, DB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains('pins')) db.createObjectStore('pins', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
         if (!db.objectStoreNames.contains('edits')) db.createObjectStore('edits', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('cache')) db.createObjectStore('cache', { keyPath: 'id' });
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => { opened = null; reject(request.error); };
@@ -77,8 +97,11 @@
       deletePin: (id) => run('pins', 'readwrite', (store) => store.delete(id)),
       getMeta: (key) => run('meta', 'readonly', (store) => store.get(key)),
       putMeta: (key, value) => run('meta', 'readwrite', (store) => store.put(value, key)),
+      allCached: () => run('cache', 'readonly', (store) => store.getAll()),
+      putCached: (entries) => run('cache', 'readwrite', (store) => { for (const entry of entries) store.put(entry); }),
+      deleteCached: (ids) => run('cache', 'readwrite', (store) => { for (const id of ids) store.delete(id); }),
       // The outbox is not cleared with the pins: only an upload or a Discard removes an edit.
-      clear: async () => { await run('pins', 'readwrite', (store) => store.clear()); await run('meta', 'readwrite', (store) => store.clear()); },
+      clear: async () => { for (const kind of ['pins', 'meta', 'cache']) await run(kind, 'readwrite', (store) => store.clear()); },
       allEdits: () => run('edits', 'readonly', (store) => store.getAll()),
       putEdit: (edit) => run('edits', 'readwrite', (store) => { store.put(edit); }),
       deleteEdit: (id) => run('edits', 'readwrite', (store) => store.delete(id)),
@@ -87,7 +110,7 @@
 
   /** The same, in memory (tests). */
   function memoryStore() {
-    const pins = new Map(), meta = new Map(), edits = new Map();
+    const pins = new Map(), meta = new Map(), edits = new Map(), cache = new Map();
     const copy = (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
     return {
       allEdits: async () => [...edits.values()].map(copy),
@@ -98,7 +121,10 @@
       deletePin: async (id) => { pins.delete(id); },
       getMeta: async (key) => copy(meta.get(key)),
       putMeta: async (key, value) => { meta.set(key, copy(value)); },
-      clear: async () => { pins.clear(); meta.clear(); },
+      allCached: async () => [...cache.values()].map(copy),
+      putCached: async (list) => { for (const entry of list) cache.set(entry.id, copy(entry)); },
+      deleteCached: async (ids) => { for (const id of ids) cache.delete(id); },
+      clear: async () => { pins.clear(); meta.clear(); cache.clear(); },
     };
   }
 
@@ -124,8 +150,10 @@
    * Error with `status` (the console's api()). `origin`: the console's own,
    * for the URLs the plugin downloads.
    */
-  function create({ plugin, request, origin, store = idbStore(), now = () => Date.now(), kind = 'phone', device = () => '', told = () => {} } = {}) {
+  function create({ plugin, request, origin, store = idbStore(), now = () => Date.now(), kind = 'phone', device = () => '', told = () => {}, cacheShare = CACHE_SHARE } = {}) {
     let pins = null;
+    /** Cached files: pin-shaped (kind 'file', one file at path '') so reading them is reading a pin. */
+    let cache = [];
     let loading = null;
     let running = null, again = false;
     const updating = new Set();
@@ -136,9 +164,11 @@
     let edits = [];
     let owner = null;
     const load = () => pins ? Promise.resolve(pins) : (loading ||= (async () => {
-      const [list, checkedAt, known] = await Promise.all([store.allPins(), store.getMeta('checkedAt'), store.getMeta('owner')]);
+      const [list, checkedAt, known, cached] = await Promise.all([store.allPins(), store.getMeta('checkedAt'), store.getMeta('owner'),
+        store.allCached ? store.allCached().catch(() => []) : []]);
       owner ||= known || null;
       edits = await loadEdits();
+      cache = (cached || []).filter((entry) => entry?.files?.[0]?.hash);
       pins = (list || []).map((pin) => ({ ...pin, state: pin.state === 'updating' ? 'stale' : pin.state }));
       state.checkedAt = checkedAt || 0;
       return pins;
@@ -166,21 +196,24 @@
 
     const limit = async () => (await store.getMeta('limit')) || DEFAULT_LIMIT[kind] || DEFAULT_LIMIT.phone;
 
-    // Every file each pin holds or is fetching, by version: what is on the device.
+    // Every file each pin (and cached file) holds or is fetching, by version: what is on the device.
     const fileLists = (pin) => [pin.files || [], pin.pending?.files || []];
+    const holders = () => [...pins, ...cache];
     function knownVersions() {
       const known = new Map();
-      for (const pin of pins) for (const list of fileLists(pin)) for (const file of list) if (file.hash) known.set(file.version, { hash: file.hash, size: file.size });
+      for (const pin of holders()) for (const list of fileLists(pin)) for (const file of list) if (file.hash) known.set(file.version, { hash: file.hash, size: file.size });
       return known;
     }
-    /** Bytes the pins' copies take: each stored file once. */
-    function usedBytes() {
+    /** Bytes these copies take: each stored file once. */
+    function bytesOf(list) {
       const seen = new Map();
-      for (const pin of pins) for (const list of fileLists(pin)) for (const file of list) if (file.hash) seen.set(file.hash, file.size);
+      for (const pin of list) for (const files of fileLists(pin)) for (const file of files) if (file.hash) seen.set(file.hash, file.size);
       let total = 0;
       for (const size of seen.values()) total += size;
       return total;
     }
+    const usedBytes = () => bytesOf(holders());
+    const pinnedBytes = () => bytesOf(pins);
 
     function manifestPath(projectId, view, path) {
       const branch = branchOf(view);
@@ -203,8 +236,9 @@
       let needs = 0;
       for (const size of fresh.values()) needs += size;
       const [cap, listed] = await Promise.all([limit(), plugin.list().catch(() => null)]);
-      let room = Math.max(0, cap - usedBytes());
-      if (typeof listed?.free === 'number') room = Math.min(room, Math.max(0, listed.free));
+      // Cached files give way to a pin: only what pins keep is taken.
+      let room = Math.max(0, cap - pinnedBytes());
+      if (typeof listed?.free === 'number') room = Math.min(room, Math.max(0, listed.free) + usedBytes() - pinnedBytes());
       const fits = needs <= room;
       return { manifest, needs, room, fits, message: fits ? '' : `Needs ${formatBytes(needs)} · ${formatBytes(room)} free` };
     }
@@ -220,8 +254,13 @@
         pending: { revision: ready.manifest.revision, kind: ready.manifest.kind, files: ready.manifest.files.map((file) => ({ ...file, hash: null })) },
         ...(ready.manifest.kind === 'file' && ready.manifest.files[0]?.data ? { data: true } : {}),
         state: 'stale', reason: null, checkedAt: at, pinnedAt: at, ...info };
+      // What the device already holds (cached files too) is not fetched again; a cached file the pin now keeps gives way.
+      const known = knownVersions();
+      for (const file of record.pending.files) if (known.has(file.version)) file.hash = known.get(file.version).hash;
       pins = pins.filter((other) => other.id !== id).concat(record);
       await save([record]);
+      const kept = cache.filter((entry) => covering(entry.projectId, entry.view, entry.path));
+      if (kept.length) { cache = cache.filter((entry) => !kept.includes(entry)); await store.deleteCached?.(kept.map((entry) => entry.id)); }
       emit();
       await runExclusive(() => downloadAll());
       return pins.find((other) => other.id === id);
@@ -238,14 +277,28 @@
     }
 
     // ── checking and downloading ────────────────────────────────────────────
-    /** One sync at a time; asked for while one runs, another follows it. */
+    /** One sync at a time; asked for while one runs, another follows it.
+     * Cache jobs (`queued`) wait their turn in the same line, so eviction and
+     * `collect` never race a download. */
+    const jobs = [];
     function runExclusive(job) {
       if (running) { again = true; return running; }
       running = (async () => {
-        try { await job(); while (again) { again = false; await syncOnce(); } }
-        finally { running = null; }
+        try {
+          await job();
+          while (again || jobs.length) {
+            while (jobs.length) await jobs.shift()();
+            if (again) { again = false; await syncOnce(); }
+          }
+        } finally { running = null; }
       })();
       return running;
+    }
+    function queued(job) {
+      return new Promise((resolve, reject) => {
+        jobs.push(() => job().then(resolve, reject));
+        if (!running) runExclusive(async () => {});
+      });
     }
     function sync() { return plugin ? runExclusive(syncOnce) : Promise.resolve(); }
 
@@ -258,14 +311,18 @@
       if (listed) {
         const present = new Set((listed.files || []).map((file) => file.hash));
         for (const pin of pins) for (const list of fileLists(pin)) for (const file of list) if (file.hash && !present.has(file.hash)) file.hash = null;
+        // A cached file the OS cleared is simply no longer cached.
+        await dropCached(cache.filter((entry) => !present.has(entry.files[0].hash)));
       }
-      if (pins.length) {
+      // A limit lowered meanwhile: cached files give way.
+      await makeRoom(0);
+      if (pins.length || cache.length) {
         let answers = [];
         try {
-          for (let at = 0; at < pins.length; at += CHECK_BATCH) {
-            const batch = pins.slice(at, at + CHECK_BATCH);
-            const answer = await request('/api/offline-files/check', { method: 'POST', body: JSON.stringify({ pins: batch.map((pin) => ({ projectId: pin.projectId,
-              path: pin.path, ...(branchOf(pin.view) ? { branch: branchOf(pin.view) } : {}), revision: pin.pending?.revision ?? pin.revision ?? '' })) }) });
+          const places = [...pins, ...cache];
+          for (let at = 0; at < places.length; at += CHECK_BATCH) {
+            const batch = places.slice(at, at + CHECK_BATCH);
+            const answer = await request('/api/offline-files/check', { method: 'POST', body: JSON.stringify({ pins: batch.map(checkOf) }) });
             answers = answers.concat(answer.results.map((result, index) => ({ pin: batch[index], result, checkedAt: answer.checkedAt })));
           }
           state.offline = false;
@@ -277,6 +334,9 @@
           emit();
           return;
         }
+        const cachedAnswers = answers.filter((answer) => answer.pin.cached);
+        answers = answers.filter((answer) => !answer.pin.cached);
+        await noteCacheChecks(cachedAnswers);
         const removed = [];
         for (const { pin, result, checkedAt } of answers) {
           pin.checkedAt = checkedAt;
@@ -306,7 +366,7 @@
           pins = pins.filter((pin) => !removed.includes(pin));
           for (const pin of removed) await store.deletePin(pin.id);
         }
-        state.checkedAt = Math.max(state.checkedAt, ...answers.map((answer) => answer.checkedAt || 0));
+        state.checkedAt = Math.max(state.checkedAt, ...answers.concat(cachedAnswers).map((answer) => answer.checkedAt || 0));
         await store.putMeta('checkedAt', state.checkedAt);
         await save(pins);
         emit();
@@ -323,9 +383,6 @@
     }
 
     async function downloadAll() {
-      const cap = await limit();
-      const listed = await plugin.list().catch(() => null);
-      let free = typeof listed?.free === 'number' ? listed.free : Infinity;
       for (const pin of pins) {
         if (!needsBytes(pin)) continue;
         // A copy that lost files is fetched again as it was.
@@ -336,7 +393,8 @@
         for (const file of pin.pending.files) if (!file.hash) wanted.set(file.version, file);
         let needs = 0;
         for (const file of wanted.values()) needs += file.size;
-        if (usedBytes() + needs > cap || needs > free) { pin.state = 'stale'; pin.reason = 'limit'; await save([pin]); emit(); continue; }
+        // Cached files give way first; pins never do.
+        if (!(await makeRoom(needs))) { pin.state = 'stale'; pin.reason = 'limit'; await save([pin]); emit(); continue; }
         pin.state = 'updating';
         pin.reason = null;
         updating.add(pin.id);
@@ -354,7 +412,6 @@
           emit();
           continue;
         }
-        free -= needs;
         pin.files = pin.pending.files;
         pin.revision = pin.pending.revision;
         pin.kind = pin.pending.kind || pin.kind;
@@ -387,14 +444,133 @@
       return failure;
     }
 
-    /** Remove bytes no pin holds any more. */
+    /** Remove bytes no pin or cached file holds any more. */
     async function collect() {
       const listed = await plugin.list().catch(() => null);
       if (!listed) return;
       const referenced = new Set();
-      for (const pin of pins) for (const list of fileLists(pin)) for (const file of list) if (file.hash) referenced.add(file.hash);
+      for (const pin of holders()) for (const list of fileLists(pin)) for (const file of list) if (file.hash) referenced.add(file.hash);
       const unused = (listed.files || []).map((file) => file.hash).filter((hash) => !referenced.has(hash));
       if (unused.length) await plugin.remove({ hashes: unused });
+    }
+
+    // ── the cache of opened files ───────────────────────────────────────────
+    const cacheBound = async () => Math.min(Math.floor((await limit()) * cacheShare), CACHE_MAX_FILE);
+    function checkOf(place) {
+      return { projectId: place.projectId, path: place.path, ...(branchOf(place.view) ? { branch: branchOf(place.view) } : {}),
+        revision: place.cached ? place.files[0].version : place.pending?.revision ?? place.revision ?? '' };
+    }
+    async function dropCached(list) {
+      if (!list.length) return;
+      cache = cache.filter((entry) => !list.includes(entry));
+      await store.deleteCached?.(list.map((entry) => entry.id));
+    }
+    /** Evict cached files, least recently used first, until `needs` more bytes
+     * fit under the limit and on the disk. Pins are never evicted. Whether it fits. */
+    async function makeRoom(needs) {
+      const cap = await limit();
+      const listed = await plugin.list().catch(() => null);
+      let free = typeof listed?.free === 'number' ? listed.free : Infinity;
+      const order = [...cache].sort((a, b) => (a.lastUsed || 0) - (b.lastUsed || 0));
+      const evicted = [];
+      while ((usedBytes() + needs > cap || needs > free) && order.length) {
+        const before = usedBytes();
+        const victim = order.shift();
+        cache = cache.filter((entry) => entry !== victim);
+        evicted.push(victim);
+        free += before - usedBytes();
+      }
+      if (evicted.length) { await store.deleteCached?.(evicted.map((entry) => entry.id)); await collect(); emit(); }
+      return usedBytes() + needs <= cap && needs <= free;
+    }
+    /** What a check said of cached files: their state; access lost removes the copy. */
+    async function noteCacheChecks(answers) {
+      const lost = [];
+      for (const { pin: entry, result, checkedAt } of answers) {
+        if (result.status === 'forbidden') { lost.push(entry); continue; }
+        if (result.status === 'error') continue;
+        entry.checkedAt = checkedAt;
+        entry.state = result.status === 'missing' ? 'gone' : result.status === 'changed' ? 'stale' : 'current';
+      }
+      await dropCached(lost);
+      if (answers.length) await store.putCached?.(answers.map((answer) => answer.pin).filter((entry) => !lost.includes(entry)));
+    }
+
+    /** A file was opened in Files (online, so `version` is tavya's now): keep
+     * its bytes in the cache, or note it was used again. `info`: name,
+     * projectName, organizationId. Answers {cached} | {skipped: view | kept |
+     * large | space} | {failed: code}. */
+    async function cacheOpened({ projectId, view = '', path, version, size, data = false, info = {} }) {
+      if (!plugin) return { skipped: 'unavailable' };
+      view = view || '';
+      if (view && !view.startsWith('branch:')) return { skipped: 'view' };
+      if (typeof version !== 'string' || !version || !(Number(size) >= 0)) return { skipped: 'unknown' };
+      await load();
+      if (covering(projectId, view, path)) return { skipped: 'kept' };
+      if (Number(size) > await cacheBound()) return { skipped: 'large' };
+      return queued(async () => {
+        const id = pinId(projectId, view, path);
+        const at = now();
+        const have = cache.find((entry) => entry.id === id);
+        if (covering(projectId, view, path)) return { skipped: 'kept' };
+        if (have && have.files[0].version === version) {
+          Object.assign(have, { lastUsed: at, state: 'current', checkedAt: at });
+          await store.putCached?.([have]);
+          emit();
+          return { cached: have };
+        }
+        let hash = knownVersions().get(version)?.hash || null;
+        if (!hash) {
+          // The older copy stays (out of date) until the new one is whole; it may give way like any other.
+          if (have) { Object.assign(have, { lastUsed: at, state: 'stale', checkedAt: at }); await store.putCached?.([have]); }
+          if (!(await makeRoom(Number(size)))) return { skipped: 'space' };
+          const file = { path: '', version, size: Number(size) };
+          try { hash = (await plugin.download({ url: rawUrl({ projectId, view, path }, file), version, size: Number(size), ...(data ? {} : { blob: version }) })).hash; }
+          catch (error) {
+            if (error?.code === 'network') state.offline = true;
+            return { failed: error?.code || 'failed' };
+          }
+        }
+        const entry = { id, projectId, view, path: parts(path).join('/'), kind: 'file', cached: true, ...(data ? { data: true } : {}),
+          files: [{ path: '', size: Number(size), version, hash, ...(data ? { data: true } : {}) }],
+          state: 'current', reason: null, checkedAt: at, lastUsed: at, cachedAt: at,
+          name: info.name || parts(path).pop() || '', projectName: info.projectName || have?.projectName || '', organizationId: info.organizationId || have?.organizationId || '' };
+        cache = cache.filter((other) => other.id !== id).concat(entry);
+        await store.putCached?.([entry]);
+        await collect();
+        emit();
+        return { cached: entry };
+      });
+    }
+    /** Ask tavya whether a cached copy is still its version (before showing it online). */
+    async function checkCached(id) {
+      await load();
+      const entry = cache.find((other) => other.id === id);
+      if (!entry) return { status: 'missing' };
+      let answer;
+      try { answer = await request('/api/offline-files/check', { method: 'POST', body: JSON.stringify({ pins: [checkOf(entry)] }) }); }
+      catch (error) { if (unreachable(error)) state.offline = true; emit(); return { offline: unreachable(error), status: entry.state }; }
+      state.offline = false;
+      await noteCacheChecks([{ pin: entry, result: answer.results[0], checkedAt: answer.checkedAt }]);
+      if (!cache.includes(entry)) await queued(collect);
+      emit();
+      return { status: answer.results[0].status };
+    }
+    /** Opened from this device: the most recently used. */
+    async function useCached(id) {
+      const entry = cache.find((other) => other.id === id);
+      if (!entry) return;
+      entry.lastUsed = now();
+      await store.putCached?.([entry]);
+    }
+    /** Forget cached files (all, or `ids`) and free their bytes; pins stay. */
+    function clearCache(ids = null) {
+      return queued(async () => {
+        await load();
+        await dropCached(ids ? cache.filter((entry) => ids.includes(entry.id)) : [...cache]);
+        await collect();
+        emit();
+      });
     }
 
     // ── the outbox: edits made offline ──────────────────────────────────────
@@ -534,6 +710,7 @@
     /** Forget every pin and its bytes (signing out, another account). */
     async function wipe() {
       pins = [];
+      cache = [];
       // Edits stay (theirs alone): an expired session must never cost an edit.
       owner = null;
       updating.clear();
@@ -556,11 +733,17 @@
 
     async function usage() {
       await load();
-      return { used: usedBytes(), limit: await limit() };
+      const used = usedBytes(), pinned = pinnedBytes();
+      return { used, pinned, cached: used - pinned, limit: await limit() };
     }
 
     return {
       available: !!plugin, load, prepare, pin, unpin, sync, wipe, ensureOwner, usage, covering, node, bytes,
+      cacheOpened, checkCached, useCached, clearCache,
+      /** Cached files, the most recently used first. */
+      cached: () => [...cache].sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0)),
+      cachedEntry: (id) => cache.find((entry) => entry.id === id) || null,
+      cachedFor: (projectId, view, path) => cache.find((entry) => entry.id === pinId(projectId, view, path)) || null,
       saveEdit, editFor, saveEditCopy, discardEdit: dropEdit, edits: () => edits.filter(mine),
       openEdit: (id, name) => plugin.openEdit({ id, name }), canOpenEdit: () => typeof plugin?.openEdit === 'function',
       setLimit: async (bytes) => { await store.putMeta('limit', bytes); emit(); again = true; return sync(); },
@@ -576,5 +759,5 @@
     };
   }
 
-  globalThis.KarmaxOffline = { create, idbStore, memoryStore, pinId, branchOf, formatBytes, unreachable, DEFAULT_LIMIT };
+  globalThis.KarmaxOffline = { create, idbStore, memoryStore, pinId, branchOf, formatBytes, unreachable, DEFAULT_LIMIT, CACHE_SHARE, CACHE_MAX_FILE, DB_VERSION };
 })();

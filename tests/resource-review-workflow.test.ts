@@ -138,4 +138,41 @@ describe.each(storeBackends)('Review lists only the resources a task changed ($n
     await next.handle.signal('cancel');
     await next.handle.result().catch(() => undefined);
   }, 360_000);
+
+  // A request that inspects or publishes a task's data works in its world, so it
+  // holds the world as a turn does: nothing parks it meanwhile (every park asks
+  // hasActiveAccess). Before, a park could pause the sandbox under a running save.
+  it('a request that inspects or publishes a task\'s data holds its world while it works there', async () => {
+    const f = await fixture('held');
+    const t = await f.run('holder', ['@write weights/model.bin ::weights v3']);
+    const world = (await h.store.currentWorld(t.task.id))!;
+    const held: boolean[] = [];
+    const open = h.worlds.open.bind(h.worlds);
+    h.worlds.open = (async (handle: any, options?: any) => {
+      const opened = await open(handle, options);
+      if (handle.id !== world.id) return opened;
+      const exec = opened.exec.bind(opened);
+      opened.exec = (async (...args: Parameters<typeof exec>) => {
+        held.push(await h.worlds.hasActiveAccess(world.id));
+        return exec(...args);
+      }) as typeof exec;
+      return opened;
+    }) as typeof h.worlds.open;
+    try {
+      const session: any = await fetch(`${gateway.url}/api/session`).then((r) => r.json());
+      const call = (method: string, route: string) => fetch(`${gateway.url}${route}`, { method, headers: { authorization: `Bearer ${session.token}` } });
+      expect((await call('GET', `/api/tasks/${t.task.id}/resources`)).status).toBe(200);
+      const inspected = held.length;
+      expect(inspected).toBeGreaterThan(0);
+      const promoted = await call('POST', `/api/tasks/${t.task.id}/resources/${f.weights.id}/promote`);
+      expect(promoted.status).toBe(200);
+      expect(held.length).toBeGreaterThan(inspected);
+      expect(held.every(Boolean)).toBe(true);
+      expect(await h.worlds.hasActiveAccess(world.id)).toBe(false);
+    } finally {
+      h.worlds.open = open;
+      await t.handle.signal('cancel');
+      await t.handle.result().catch(() => undefined);
+    }
+  }, 240_000);
 });

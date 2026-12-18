@@ -1,3 +1,4 @@
+import { IMPORT_FILES, importFilesRequest } from '../platform/import-files-tool.js';
 import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
@@ -31,6 +32,7 @@ import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_M
 import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
+import { READ_PROJECT_FILES, READ_PROJECT_FILES_PARAMETERS, readProjectFilesRoute } from '../domain/project-file-ref.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
@@ -376,6 +378,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
+    name: 'read_project_files',
+    description: READ_PROJECT_FILES,
+    parameters: READ_PROJECT_FILES_PARAMETERS as unknown as ToolSchema['parameters'],
+  },
+  {
     name: 'list_task_files',
     description: LIST_TASK_FILES,
     parameters: {
@@ -573,6 +580,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
       },
       required: [],
+    },
+  },
+  {
+    name: 'import_files',
+    description: IMPORT_FILES,
+    parameters: {
+      type: 'object', properties: {
+        action: { type: 'string', enum: ['accounts', 'folders', 'start', 'status', 'list', 'cancel', 'resume'] }, project_id: { type: 'string' },
+        connection: { type: 'string' }, folder: { type: 'string' }, to: { type: 'string' }, import: { type: 'string' },
+      }, required: ['action', 'project_id'],
     },
   },
   {
@@ -1835,6 +1852,9 @@ export function platformToolHandlers(
     async read_task_file(args) {
       return taskFileToolAnswer('read', await platformRequest('GET', taskFilesRoute(args?.task, `/read${taskFilesQuery(args, ['path', 'attempt', 'offset', 'limit'])}`)));
     },
+    async read_project_files(args) {
+      return JSON.stringify(await platformRequest('GET', readProjectFilesRoute(args ?? {})));
+    },
     async list_task_files(args) {
       return taskFileToolAnswer('list', await platformRequest('GET', taskFilesRoute(args?.task, taskFilesQuery(args, ['path', 'attempt']))));
     },
@@ -1931,6 +1951,12 @@ export function platformToolHandlers(
         id: args?.id, type: args?.type, label: args?.label, domains: args?.domains,
         username: args?.username, envVar: args?.env_var, secrets: args?.secrets,
       }));
+    },
+    async import_files(args) {
+      const [method, requestPath, body] = importFilesRequest({ action: args?.action, projectId: String(args?.project_id ?? ''),
+        ...(args?.connection ? { connection: String(args.connection) } : {}), ...(args?.folder ? { folder: String(args.folder) } : {}),
+        ...(args?.to ? { to: String(args.to) } : {}), ...(args?.import ? { import: String(args.import) } : {}) });
+      return JSON.stringify(await platformRequest(method, requestPath, body));
     },
     async verify_resource_revision(args) {
       const projectId = encodeURIComponent(String(args?.project_id ?? ''));

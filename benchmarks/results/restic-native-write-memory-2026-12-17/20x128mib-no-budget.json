@@ -1,0 +1,18 @@
+{
+  "writers": 20,
+  "sizeMiB": 128,
+  "perConnectionMiBps": 13,
+  "linkMiBps": 60,
+  "budgetCapMiB": 1000000,
+  "budgetPeakMiB": 1499,
+  "mostUploadingMiB": 1474,
+  "idleRssMiB": 82,
+  "peakRssMiB": 2393,
+  "rssGrowthMiB": 2312,
+  "idleArrayBuffersMiB": 0,
+  "peakArrayBuffersMiB": 1565,
+  "seconds": 47.6,
+  "totalMiBps": 54,
+  "node": "v22.16.0",
+  "cpus": 8
+}

@@ -916,6 +916,11 @@ export interface ResourceRevision {
   createdByTaskId?: string;
   createdAt: number;
 }
+/** One file change of a new data version (wiki planned/files-drive D2): paths relative to the resource's root. */
+export interface FileActivityChange { path: string; op: 'add' | 'change' | 'delete' | 'move'; fromPath?: string; kind?: 'file' | 'folder' | 'link'; contentId?: string; size?: number }
+/** Who made a version, how, and what it changed: written with the revision, in its transaction.
+ * `restores`: the Trash items (their deletions' activity ids, and where each landed) this version brings back (C1): out of Trash in the same transaction. */
+export interface FileActivityInput { changes: FileActivityChange[]; actor?: string; via?: 'files' | 'task' | 'offline' | 'import' | 'sync'; restores?: Array<{ id: string; path: string }> }
 
 /** Organization-owned object-storage placement. Credentials are deliberately
  * absent from the returned configuration and live only behind credentialHandle. */
@@ -1455,6 +1460,9 @@ export interface TaskParams {
    * wiki references written inline in the prompt/follow-ups.
    */
   wikiContext?: string[];
+  /** Files and folders of Files this task is about (src/domain/project-file-ref.ts): attached from Files' Ask about this… /
+   * Start a task with it…, the API, or a file landing (D2). The agent is told and reads them; on-demand data parts holding them are fetched. */
+  projectFiles?: import('./project-file-ref.js').ProjectFileRef[];
   base?: string;
   target?: string;
   /** role -> profile id overrides. */

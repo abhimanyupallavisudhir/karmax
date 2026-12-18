@@ -197,11 +197,15 @@ const ICON = {
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
   // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  // An automation watching a folder (a file landing there starts a task).
+  bolt: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
   bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
   attach: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.4-9.4a4 4 0 0 1 5.7 5.7l-9.5 9.5a2 2 0 0 1-2.8-2.8l8.8-8.8"/></svg>',
   // A row's Delete: shown on the row you point at, like Archive.
+  // Camera backup (Files' view picker, This device).
+  camera: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
   trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>',
   // Sidebar tree vocabulary: a plain chevron folds a folder (rotated 90° when
   // open) and a box marks a project — the container of its tasks, repositories,
@@ -816,8 +820,8 @@ function attemptFromQuery(query) {
 }
 
 function filesViewFromQuery(query) {
-  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('offline') ? 'offline'
-    : query.get('from') ? `from:${query.get('from')}` : '';
+  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('device') || query.has('offline') ? 'offline'
+    : query.has('trash') ? 'trash' : query.get('from') ? `from:${query.get('from')}` : '';
 }
 
 // Which branch the project wiki shows is part of the page, so it lives in the
@@ -843,6 +847,13 @@ function wikiRoute(pid, view = '', entry = '') {
 // On the organization's Files page the same place is /<org>/files/<project>/<path>.
 function filesRoute(pid, filePath = '', view = pid === filesProjectId() ? S.filesView || '' : '') {
   const parts = String(filePath).split('/').filter(Boolean);
+  // Inside something shared with you, a place is named from the share down.
+  const shared = S.tab === 'orgfiles' && S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  if (shared && shared.projectId === pid) {
+    const root = FV.parts(shared.path);
+    if (root.every((part, i) => parts[i] === part))
+      return `${orgFilesRoute()}/${SHARED_FILES_SEGMENT}/${encodeURIComponent(shared.id)}${parts.slice(root.length).map((part) => `/${encodeURIComponent(part)}`).join('')}`;
+  }
   const base = S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(projectSlug(projectById(pid)))}` : projectRoute(pid, 'files');
   return `${base}${parts.length ? `/${parts.map(encodeURIComponent).join('/')}` : ''}${filesViewQuery(view, '?')}`;
 }
@@ -852,7 +863,10 @@ function orgFilesRoute(org = currentOrg()) { return globalRoute('orgfiles', org)
 function filesProjectId() { return S.tab === 'orgfiles' ? S.filesProjectId || null : S.projectId; }
 function isFilesTab(tab = S.tab) { return tab === 'files' || tab === 'orgfiles'; }
 function filesViewQuery(view, lead = '&') {
-  if (view === 'offline') return `${lead}offline`;
+  // What this device keeps: `?device` (`?offline`, its first name, still opens it).
+  if (view === 'offline') return `${lead}device`;
+  // The project's Trash (the view picker; wiki features/project-files § Versions and Trash).
+  if (view === 'trash') return `${lead}trash`;
   const [kind, ...rest] = String(view || '').split(':');
   const value = rest.join(':');
   return (kind === 'task' || kind === 'branch' || kind === 'from') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
@@ -1090,6 +1104,20 @@ async function applyRoute() {
     if (r.tab === 'orgfiles') {
       // A project's folder: its files, as on its own Files tab.
       const [slug, ...rest] = String(r.filesPath || '').split('/').filter(Boolean);
+      // Something shared with you (/<org>/files/~shared/<share>/<inside>): its own files, from the share down.
+      S.filesShareId = slug === SHARED_FILES_SEGMENT && rest[0] ? rest[0] : null;
+      if (S.filesShareId) {
+        const entry = sharedFilesEntry(S.filesShareId);
+        S.filesShareInside = rest.slice(1).join('/');
+        S.filesFrom = S.tab === 'orgfiles' && entry && entry.projectId === S.filesProjectId ? S.filesPath : null;
+        S.filesProjectId = entry?.projectId || null;
+        S.filesPath = entry ? FV.join(entry.path, S.filesShareInside) : '';
+        S.filesView = '';
+        S.tab = r.tab;
+        renderRail();
+        renderMain();
+        return;
+      }
       const project = slug ? projectBySlug(slug, S.organizationId) : null;
       if (slug && !project) { toast('Project not found', true); return go(orgFilesRoute(), { replace: true }); }
       const pid = project?.id || null;
@@ -2837,6 +2865,8 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
       // sees (and can remove) what's inlined by default; [[ adds more.
       return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
         tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a Memory page.',
+        // Files picked in Files (Start a task with it…): the task is about them.
+        inner: '<div class="img-chips attachment-chips file-ref-chips" id="tf-project-files" role="list" aria-label="Files this task is about" hidden></div>',
         after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Memory pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add Memory context" placeholder="type [[ to attach a Memory page, label, or folder"></textarea></div>` })}</div>`;
     return `<div class="form-row" data-row="${esc(f.name)}">${label}${ta}</div>`;
   }
@@ -6854,7 +6884,8 @@ async function boot() {
   // re-runs and accepts it once authenticated) and tell the sign-in / sign-up
   // card that a pending invitation is waiting, so a brand-new invitee knows to
   // create an account — with the address the invite was sent to.
-  S.pendingInvite = location.pathname === '/invite' && !!new URLSearchParams(location.search).get('token');
+  S.pendingInvite = location.pathname === '/invite' && (new URLSearchParams(location.search).get('token') ? 'organization'
+    : new URLSearchParams(location.search).get('share') ? 'share' : false);
   if (sessionSignedOut(session)) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
@@ -6884,12 +6915,20 @@ async function boot() {
   forgetOldDrafts();
   wireNativeApp().catch(() => {});
   startOfflineFiles(S.user).catch(() => {});
+  startCameraBackup(S.user).catch(() => {});
   if (location.pathname === '/mcp-callback') return finishMcpCallback();
   if (location.pathname === '/device') return renderDeviceApproval();
   if (location.pathname === '/link/chat') return renderChatLink();
   if (location.pathname === '/oauth/consent') return renderOAuthConsent();
   const route = parseRoute(location.pathname);
   if (route.name === 'invite') {
+    // A share's invite (wiki features/project-files § Sharing): its link, opened signed in, makes what was shared yours.
+    const shareToken = new URLSearchParams(location.search).get('share');
+    if (shareToken) {
+      try { S.claimedShare = (await api('/api/files/shared-with-me/claim', { method: 'POST', body: JSON.stringify({ token: shareToken }) })).shared; }
+      catch (error) { S.inviteNotice = error.message; }
+      history.replaceState({ kx: 1 }, '', '/organization');
+    }
     const invitationToken = new URLSearchParams(location.search).get('token');
     if (invitationToken) {
       try {
@@ -6948,6 +6987,12 @@ async function boot() {
   if (session.gitOnboarding && parseRoute(currentPath()).name === 'home')
     history.replaceState({ kx: 1 }, '', profileRoute());
   if (S.inviteWelcome && organizationById(S.inviteWelcome)) history.replaceState({ kx: 1 }, '', homeRoute(organizationById(S.inviteWelcome)));
+  // A share's invite just claimed: open it, from the share down, as Shared with me does.
+  if (S.claimedShare) {
+    rememberSharedFiles([S.claimedShare]);
+    history.replaceState({ kx: 1 }, '', sharedFilesRoute(S.claimedShare));
+    S.claimedShare = null;
+  }
   const projectScope = S.projectId
     ? `?projectId=${encodeURIComponent(S.projectId)}`
     : S.organizationId ? `?organizationId=${encodeURIComponent(S.organizationId)}` : '';
@@ -7966,7 +8011,7 @@ function connectWs() {
     // Out of sight, every message is applied as if seen; the reads they ask
     // for wait until someone looks (automatic), but the inbox's: a
     // notification matters most when they are elsewhere.
-    if (ev.type === 'changed') { noteOfflineFilesChange(ev); applyChangeNotice(ev); return; }
+    if (ev.type === 'changed') { noteOfflineFilesChange(ev); noteFinderChange(ev); applyChangeNotice(ev); return; }
     // Streamed text chunks are the live bubble's, not activity (LT-5).
     if (S.tab === 'activity' && !liveOnlyEvent(ev.type) && (!ev.projectId || ev.projectId === S.projectId)) {
       S.activity.unshift(ev);
@@ -8374,7 +8419,7 @@ function consolePageTitle() {
     const name = projectById(task?.projectId)?.name || project;
     return [task?.title || 'Task', task?.num != null ? `${name || ''} #${task.num}`.trim() : name];
   }
-  const fileName = String(S.filesPath || '').split('/').filter(Boolean).pop();
+  const fileName = String(filesShownPath(filesProjectId(), S.filesPath || '')).split('/').filter(Boolean).pop();
   return {
     home: [org], inbox: ['For me'], insights: ['Insights', org], orgwiki: ['Memory', org], organization: ['Settings', org],
     orgfiles: [fileName || projectById(S.filesProjectId)?.name || 'Files', S.filesProjectId ? projectById(S.filesProjectId)?.name : org],
@@ -9339,7 +9384,7 @@ function renderMain() {
   else if (S.tab === 'installation') content = installationView();
   else if (S.tab === 'wiki') content = wikiView(proj);
   else if (S.tab === 'files') content = filesView(proj);
-  else if (S.tab === 'orgfiles') content = S.filesProjectId ? filesView(projectById(S.filesProjectId)) : orgFilesView();
+  else if (S.tab === 'orgfiles') content = S.filesShareId ? sharedFilesPageHtml() : S.filesProjectId ? filesView(projectById(S.filesProjectId)) : orgFilesView();
   else if (S.tab === 'orgwiki') content = wikiView(null);
   else if (S.tab === 'profile') content = profileView();
   else if (S.tab === 'settings') content = settingsView(proj);
@@ -9357,7 +9402,7 @@ function renderMain() {
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
-  if (S.tab === 'orgfiles') { if (S.filesProjectId) wireFilesView(projectById(S.filesProjectId)); else wireOrgFilesView(); }
+  if (S.tab === 'orgfiles') { if (S.filesShareId) wireSharedFilesPage(); else if (S.filesProjectId) wireFilesView(projectById(S.filesProjectId)); else wireOrgFilesView(); }
   if (S.tab === 'orgwiki') wireWikiView(null);
   if (S.tab === 'settings') wireSettingsView(proj);
   if (S.tab === 'global') wireGlobalSettings();
@@ -11619,6 +11664,7 @@ function storedDraft(key) {
   try { stored = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null'); } catch { /* private mode */ }
   const refs = (list) => (Array.isArray(list) ? list.filter((ref) => ref && typeof ref.id === 'string') : []);
   return { text: typeof stored?.text === 'string' ? stored.text : '', images: refs(stored?.images), files: refs(stored?.files),
+    projectFiles: Array.isArray(stored?.projectFiles) ? stored.projectFiles.filter((ref) => ref && typeof ref.projectId === 'string' && typeof ref.path === 'string') : [],
     projectId: typeof stored?.projectId === 'string' ? stored.projectId : null };
 }
 /** The draft of a message box: `{ text, images, files, projectId }`, one object per key, its lists filled in place. */
@@ -11627,10 +11673,11 @@ function messageDraft(key) {
   return S.messageDrafts[key];
 }
 function saveMessageDraft(key) {
-  const { text, images, files, projectId } = messageDraft(key);
+  const { text, images, files, projectFiles, projectId } = messageDraft(key);
   try {
-    if (text || images.length || files.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
-      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectId ? { projectId } : {}), at: Date.now() }));
+    if (text || images.length || files.length || projectFiles.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
+      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectFiles.length ? { projectFiles } : {}),
+      ...(projectId ? { projectId } : {}), at: Date.now() }));
     else localStorage.removeItem(draftStoreKey(key));
   } catch { /* private mode or full: kept for this page */ }
 }
@@ -11644,6 +11691,7 @@ function clearMessageDraft(key) {
   draft.text = '';
   draft.images.length = 0;
   draft.files.length = 0;
+  draft.projectFiles.length = 0;
   saveMessageDraft(key);
 }
 /** Drafts typed in another tab are read afresh; old ones go, and a sign-out takes this person's. */
@@ -11675,6 +11723,7 @@ if (typeof window !== 'undefined') window.addEventListener('storage', (event) =>
   draft.projectId = fresh.projectId;
   draft.images.splice(0, draft.images.length, ...fresh.images);
   draft.files.splice(0, draft.files.length, ...fresh.files);
+  draft.projectFiles.splice(0, draft.projectFiles.length, ...fresh.projectFiles);
 });
 
 // "Ask tavya" (wiki features/computerless-tasks § Ask): what you write goes where
@@ -11688,12 +11737,14 @@ if (typeof window !== 'undefined') window.addEventListener('storage', (event) =>
 // uploaded to, so an Ask with attachments goes where they are.
 // `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
 // `share`: `{ text, files }` shared to the app (Share to tavya's Ask), added to the draft.
-function askTavya({ listen = false, share = null } = {}) {
+// `projectFiles`: files and folders picked in Files (Ask about this…), attached as references.
+function askTavya({ listen = false, share = null, projectFiles = null } = {}) {
   // Opened again (a second gesture while it is open): the open one stays.
   const open = document.querySelector('dialog.ask-dialog[open]');
   if (open) {
     if (listen && S.dictation?.key !== 'ask') toggleDictation('ask');
     if (share) addToAsk(open, share);
+    if (projectFiles?.length) open._addFileRefs?.(projectFiles);
     return;
   }
   const organizationId = S.organizationId;
@@ -11713,6 +11764,7 @@ function askTavya({ listen = false, share = null } = {}) {
     field: `<textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
       placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>`,
     mic: 'ask',
+    inner: `<div class="img-chips attachment-chips file-ref-chips" role="list" aria-label="Files to ask about" hidden></div>`,
     buttons: `<span class="ask-where">${policyTip(ASK_CEO_TIP)}</span><button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button>`,
   })}</form>`;
   const form = dialog.querySelector('form');
@@ -11720,6 +11772,13 @@ function askTavya({ listen = false, share = null } = {}) {
   const button = dialog.querySelector('button[value="submit"]');
   input.value = draft.text;
   input.addEventListener('input', () => setMessageDraft(draftKey, input.value));
+  // Files picked in Files: chips; asking about them is always a task of your own, which reads them as you may.
+  const refChips = dialog.querySelector('.file-ref-chips');
+  const paintRefs = () => paintFileRefChips(refChips, draft.projectFiles, () => saveMessageDraft(draftKey));
+  dialog._addFileRefs = (refs) => { addFileRefs(draft.projectFiles, refs); saveMessageDraft(draftKey); paintRefs(); input.focus(); };
+  if (projectFiles?.length) addFileRefs(draft.projectFiles, projectFiles);
+  saveMessageDraft(draftKey);
+  paintRefs();
   route.then((where) => {
     if (where.target === 'task') dialog.querySelector('.ask-where').innerHTML = policyTip(NO_COMPUTER_TIP);
   }).catch(() => {});
@@ -11737,20 +11796,21 @@ function askTavya({ listen = false, share = null } = {}) {
     let asked = false;
     try {
       const { images, files } = await composedMessage(text, draft.images, draft.files);
+      const projectFiles = draft.projectFiles.length ? draft.projectFiles.map(({ projectId, path, kind }) => ({ projectId, path, kind })) : null;
       const where = await route;
       // Kept from an earlier Ask's route (the CEO project not made yet, or access changed), attachments decide.
       const home = (images || files) && draft.projectId;
       const projectId = home || where.projectId;
       const created = where.canAsk && (!home || home === where.ceoProjectId)
         ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
-          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}) }) })
+          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
         : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
-          workflow: NEW_TASK_WORKFLOW, ownAuthority: true,
+          workflow: NEW_TASK_WORKFLOW, ownAuthority: true, ...(projectFiles ? { projectFiles } : {}),
           params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
       asked = true;
       // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
       if (draft.text.trim() === text) clearMessageDraft(draftKey);
-      else { draft.images.length = 0; draft.files.length = 0; saveMessageDraft(draftKey); }
+      else { draft.images.length = 0; draft.files.length = 0; draft.projectFiles.length = 0; saveMessageDraft(draftKey); }
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
@@ -12246,7 +12306,7 @@ function triggersSection(values, selfId, { followUp = false } = {}) {
 }
 
 // ── event trigger: type, conditions, and what a repeat does ─────────────────
-const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['in', 'is one of']];
+const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['glob', 'is like'], ['in', 'is one of']];
 
 function eventConditionHtml(path = '', op = 'eq', value = '') {
   return `<div class="ev-cond"><input class="ev-path" list="ev-paths" placeholder="label.name" value="${esc(path)}" aria-label="Field" autocomplete="off" spellcheck="false">
@@ -12260,6 +12320,7 @@ function eventConditionParts(expected) {
   if (expected && typeof expected === 'object') {
     if ('contains' in expected) return ['contains', expected.contains];
     if ('matches' in expected) return ['matches', expected.matches];
+    if ('glob' in expected) return ['glob', expected.glob];
     if ('in' in expected) return ['in', (expected.in || []).join(', ')];
   }
   return ['eq', expected === null ? 'null' : String(expected ?? '')];
@@ -13347,6 +13408,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   // Prompt attachments are form-local handles; their bytes are already durable.
   const formImages = Array.isArray(values.images) ? [...values.images] : [];
+  const formRefs = Array.isArray(values.projectFiles) ? values.projectFiles.filter((ref) => ref?.projectId && typeof ref.path === 'string').map((ref) => ({ ...ref })) : [];
   const formFiles = Array.isArray(values.files) ? [...values.files] : [];
   // Repaint chips and (unless first paint) auto-save — attaching a file fires no
   // 'input' event, so the debounced auto-save wouldn't otherwise pick it up.
@@ -13362,6 +13424,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     .querySelectorAll('textarea, input[type="text"], input:not([type])')
     .forEach((el) => !el.closest('.message-composer') && wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
   wireAttachmentPicker($('#tf-files'), () => formImages, () => formFiles, () => paintFormChips(true), () => projectId);
+  // Files picked in Files (wiki features/project-files § Ask and tasks on files): chips, ✕ takes one off.
+  paintFileRefChips($('#tf-project-files'), formRefs, () => autoSaveSoon());
   // The prompt's "wiki context" bottom row: seed with the task's tokens, or the
   // defaults so the user can see (and remove) what's inlined by default.
   const contextValue = $('#tf-context');
@@ -13486,6 +13550,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (paymentPolicy) body.paymentPolicy = paymentPolicy;
     if (formImages.length) body.images = [...formImages];
     if (formFiles.length) body.files = [...formFiles];
+    if (formRefs.length) body.projectFiles = formRefs.map((ref) => ({ ...ref }));
     // Triggers + repeatable are generic (workflow-agnostic) params, not part of the
     // manifest schema, so they're collected separately and merged onto params —
     // this way they ride through auto-save, draft, and queue like the prompt does.
@@ -13528,7 +13593,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const hasContent = ({ body, notes, title }) => {
     // Wiki context alone (default or edited) isn't "content" worth a draft — it
     // rides along once there's a real prompt/command. Exclude it from the scan.
-    const { wikiContext: _wc, paymentPolicy: _paymentPolicy, ...rest } = body;
+    // Nor files picked in Files alone: Start a task with it… then closed without a word leaves nothing.
+    const { wikiContext: _wc, paymentPolicy: _paymentPolicy, projectFiles: _projectFiles, ...rest } = body;
     return notes.trim() !== '' || !!title ||
       hasPolicy() ||
       formImages.length > 0 ||
@@ -16805,11 +16871,12 @@ function middleCutHtml(name) {
 // On a desktop it is a card with every tool in the row; on a phone a
 // full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
 // closes it.
-async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, share }) {
+// `onClose(item)` gets the item shown last (Files focuses its row); `spaceCloses`: Space closes it too (a preview, as Quick Look).
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, share, onClose, spaceCloses }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
-  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (←)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→)">${ICON.next}</button></span>` : '';
+  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (← or k)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→ or j)">${ICON.next}</button></span>` : '';
   dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}
     <div class="artifact-reader-heading"><h2 id="artifact-reader-title"><button type="button" class="artifact-reader-name" aria-expanded="false"></button></h2>${gallery ? '<span class="artifact-reader-count"></span>' : ''}</div>
     ${steps}<button type="button" class="icon-btn artifact-reader-more" aria-label="More" title="More" aria-expanded="false" aria-controls="artifact-reader-tools">${ICON.more}</button>
@@ -16994,13 +17061,17 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   }, { passive: true });
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
-    if (gallery && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
-      && !event.target.closest?.('video, audio, input, textarea, select, iframe')) {
+    const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+    const free = !event.target?.closest?.('video, audio, input, textarea, select, iframe');
+    // ← → (and j k, as on a Files page) step; Space closes a preview.
+    const stepBy = { ArrowLeft: -1, ArrowRight: 1, k: -1, j: 1 }[event.key];
+    if (gallery && plain && free && stepBy) {
       event.preventDefault();
       event.stopPropagation();
-      step(event.key === 'ArrowLeft' ? -1 : 1);
+      step(stepBy);
       return;
     }
+    if (spaceCloses && plain && free && event.key === ' ') { event.preventDefault(); event.stopPropagation(); dialog.close(); return; }
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
@@ -17013,7 +17084,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     stopMedia();
     backEntry.release();
     dialog.remove();
-    if (!leaving && previousFocus?.isConnected) previousFocus.focus();
+    if (leaving) return;
+    if (onClose) onClose(current);
+    else if (previousFocus?.isConnected) previousFocus.focus();
   }, { once: true });
   // An image sizes the card: show it decoded rather than as a strip that then
   // grows; one slow to arrive shows the card first, so the click still answers.
@@ -17813,7 +17886,7 @@ function approvePullRequestButton(row, cls = 'btn sm') {
 // each one's newest pull request is, linked, approved right in its row when it
 // is a pull request of its own. The task's own proposal has one approval for
 // all its branches: Confirm PR.
-// A checkout as people name it: the project wiki's is "Wiki", whatever its folder.
+// A checkout as people name it: the project wiki's is "Memory", whatever its folder.
 function checkoutLabel(v, name) {
   return name && name === v?.worldWiki ? `<b title="${esc(name)}">Memory</b>` : `<b>${esc(name)}</b>`;
 }
@@ -19727,7 +19800,7 @@ function taskLinkHref(href, writer) {
   const url = new URL(inApp, location.origin);
   const route = parseRoute(`${url.pathname}${url.search}`);
   if (route.name !== 'project' || (route.tab !== 'wiki' && route.tab !== 'files')) return href;
-  if (['task', 'branch', 'from', 'offline'].some((name) => url.searchParams.has(name))) return href;
+  if (['task', 'branch', 'from', 'offline', 'device', 'trash'].some((name) => url.searchParams.has(name))) return href;
   // A task's branch is in its own project; a number means a task only there.
   const project = projectBySlug(route.slug, organizationBySlug(route.org)?.id);
   if (writer.projectId ? project?.id !== writer.projectId : /^\d+$/.test(writer.key)) return href;
@@ -27726,7 +27799,28 @@ function filesApi(pid, filePath, raw = false, download = false, view = S.filesVi
   const url = `/api/projects/${encodeURIComponent(pid)}/files${raw ? '/raw' : ''}?path=${encodeURIComponent(filePath)}${filesViewQuery(view)}${download ? '&download=1' : ''}`;
   return S.publicView ? apiUrl(url) : url;
 }
-function filesState() { return (S.files ||= { cache: new Map(), sharing: new Map(), views: new Map(), artifacts: new Map() }); }
+function filesState() { return (S.files ||= { cache: new Map(), sharing: new Map(), views: new Map(), artifacts: new Map(), wikiAt: new Map() }); }
+// Where a project's wiki sits in its Files (its storage folder): shown as "Memory"
+// wherever a person reads a path (crumbs, the page title, a viewer's header); the URL keeps it.
+function filesWikiAt(pid) { return pid ? filesState().wikiAt.get(pid) ?? null : null; }
+function learnFilesWiki(pid, node) {
+  if (!pid || !node) return;
+  const wiki = Array.isArray(node.entries) ? node.entries.find((entry) => entry.mount === 'wiki') : undefined;
+  if (wiki) filesState().wikiAt.set(pid, FV.join(node.path, wiki.name));
+  else if (node.source?.kind === 'repository' && node.source.role === 'project-wiki') {
+    const parts = FV.parts(node.path), at = parts.indexOf(node.source.name);
+    if (at >= 0) filesState().wikiAt.set(pid, parts.slice(0, at + 1).join('/'));
+  }
+}
+function filesShownPath(pid, path) {
+  const wiki = filesWikiAt(pid);
+  return wiki && (path === wiki || path.startsWith(`${wiki}/`)) ? `Memory${path.slice(wiki.length)}` : path;
+}
+// Put "Memory" on the crumb of the wiki's folder (known once a listing or the file said where it is).
+function labelFilesCrumbs(pid) {
+  const wiki = filesWikiAt(pid);
+  if (wiki) document.querySelectorAll(`#files-address .files-crumb[data-path="${CSS.escape(wiki)}"]`).forEach((crumb) => { crumb.textContent = 'Memory'; });
+}
 function filesPageShows(pid, filePath, view = S.filesView) {
   const page = $('#files-page');
   return !!page && page.dataset.scope === (S.tab === 'orgfiles' ? 'org' : 'project') && page.dataset.project === (pid || '')
@@ -27734,14 +27828,72 @@ function filesPageShows(pid, filePath, view = S.filesView) {
 }
 // One folder up: within the project, else (on the organization's page) its list of projects.
 function filesUpRoute(pid, filePath) {
+  const shared = S.tab === 'orgfiles' && S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  if (shared && shared.projectId === pid && FV.parts(filePath).length <= FV.parts(shared.path).length) return orgFilesRoute();
   if (FV.parts(filePath).length) return filesRoute(pid, FV.parent(filePath));
   return S.tab === 'orgfiles' && pid ? orgFilesRoute() : null;
 }
+// ── Storage meter (wiki features/project-files § Storage meter) ─────────────
+// The organization's stored bytes against its limit: a small bar at the end of
+// the Files bar, linking to Plan & billing (where 100 GB packs are added), the
+// rest in its tooltip. GET …/storage-usage reads write-time totals, so it is
+// cheap; the last answer shows at once and a fresh one replaces it. The slot
+// stays empty until an answer comes and when none does (no spinner that could
+// stay). Without the organization's total (organization:read, as on Plan &
+// billing) there is no bar: only the projects' sizes the caller may read.
+const STORAGE_USAGE = new Map(); // organizationId → the last answer
+function storageUsageCached(organizationId) { return STORAGE_USAGE.get(organizationId) || null; }
+function storageMeterSlotHtml(organizationId) {
+  const usage = storageUsageCached(organizationId);
+  return `<span class="files-usage-slot" id="files-usage" data-org="${esc(organizationId || '')}">${usage?.organization ? storageMeterHtml(usage.organization, organizationId) : ''}</span>`;
+}
+// What the bar's tooltip says: the figure, what happens near and at the limit
+// (the existing over-quota rules), what counts, and where the click goes.
+function storageMeterTip(total) {
+  const used = formatBytes(total.usedBytes);
+  if (total.quotaBytes == null) return `${used} stored: project data (every version, stored once), saved task workspaces and review files.`;
+  const limit = formatBytes(total.quotaBytes);
+  const lines = [`Storage: ${used} of ${limit}`];
+  if (total.state === 'full') {
+    lines.push(total.overQuota
+      ? `Full: adding data is paused. Free some space or add a 100 GB pack by ${new Date(total.overQuota.deleteAt).toLocaleDateString()}. After that, stored data is deleted, older versions first, until it fits.`
+      : 'Full: adding data is paused. Free some space, or add a 100 GB pack.');
+  } else if (total.state === 'near') lines.push(`Nearly full: at ${limit}, adding data pauses.`);
+  lines.push(`Counts project data (every version, stored once) ${formatBytes(total.dataBytes)}, and saved task workspaces and review files ${formatBytes(total.otherBytes)}.`);
+  lines.push('Click for Plan & billing, where 100 GB packs are added.');
+  return lines.join('\n');
+}
+function storageMeterHtml(total, organizationId) {
+  const tip = storageMeterTip(total);
+  const text = total.quotaBytes == null ? `<b>${esc(formatBytes(total.usedBytes))}</b>`
+    : `<b>${esc(formatBytes(total.usedBytes))}</b> <span class="files-usage-of">of ${esc(formatBytes(total.quotaBytes))}</span>`;
+  const body = `${planMeter(total.usedBytes, total.quotaBytes)}<span class="files-usage-text">${text}</span>`;
+  const state = ` ${esc(total.state || 'ok')}`;
+  // On a private installation without a limit there are no packs to add: the figure alone.
+  if (total.quotaBytes == null) return `<span class="files-usage${state}" title="${esc(tip)}">${body}</span>`;
+  const org = organizationById(organizationId) || currentOrg();
+  return `<a class="files-usage${state}" data-spa href="${esc(`${globalRoute('organization', org)}#settings-plan`)}" title="${esc(tip)}" aria-label="${esc(tip)}">${body}</a>`;
+}
+async function loadStorageMeter(organizationId, projectId) {
+  if (!organizationId) return null;
+  let usage;
+  try { usage = await api(`/api/organizations/${encodeURIComponent(organizationId)}/storage-usage${projectId ? `?project=${encodeURIComponent(projectId)}` : ''}`); }
+  catch { return null; }
+  // A project's answer narrows the projects, not the total: keep every size the last full answer had.
+  const before = storageUsageCached(organizationId);
+  if (!usage || typeof usage !== 'object') return null;
+  const merged = projectId && before ? { ...usage, projects: [...(before.projects || []).filter((p) => p.projectId !== projectId), ...(usage.projects || [])] } : usage;
+  STORAGE_USAGE.set(organizationId, merged);
+  const slot = $('#files-usage');
+  if (slot && slot.dataset.org === organizationId) slot.innerHTML = usage.organization ? storageMeterHtml(usage.organization, organizationId) : '';
+  return merged;
+}
+
 // Going up is the address bar's crumbs (or Backspace): no separate Up button.
-function filesBarHtml({ pid, view, crumbs, tools = '' }) {
+function filesBarHtml({ pid, view, crumbs, tools = '', search = false }) {
   return `<div class="files-bar">
       ${pid && !S.publicView ? `<button type="button" class="files-view-button" id="files-view" aria-haspopup="listbox" title="Show another branch, or a task’s files">${filesViewLabelHtml(pid, view)}</button>` : ''}
-      <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${crumbs}</div>
+      <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${search ? filesSearchButtonHtml() : ''}${crumbs}</div>
       ${tools}
     </div>`;
 }
@@ -27749,28 +27901,46 @@ function filesBarHtml({ pid, view, crumbs, tools = '' }) {
 function filesView(proj) {
   if (!proj) return '<div class="empty">No project.</div>';
   if (S.filesView === 'offline') return offlineViewHtml({ pid: proj.id });
+  if (S.filesView === 'trash') return trashViewHtml(proj);
   const filePath = S.filesPath || '';
   const parts = FV.parts(filePath);
   const sharing = filesState().sharing.get(proj.id);
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
-      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>` })}
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
 function filesCrumbsHtml(proj, parts) {
+  // Something shared with you: the organization's page, Shared with me, then the shared file or folder down.
+  if (proj.sharedEntry) {
+    const entry = proj.sharedEntry, root = FV.parts(entry.path);
+    const crumbs = [`<a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}">${esc(orgSlug(currentOrg()))}</a>`,
+      `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(`${orgFilesRoute()}#files-shared`)}">Shared with me</a>`];
+    if (!root.length) crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id, ''))}"${parts.length ? '' : ' aria-current="page"'}>${esc(entry.projectName)}</a>`);
+    parts.slice(root.length ? root.length - 1 : 0).forEach((part, i, shown) => {
+      const where = parts.slice(0, (root.length ? root.length : 1) + i).join('/');
+      crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa data-path="${esc(where)}" href="${esc(filesRoute(proj.id, where))}"${i === shown.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`);
+    });
+    return `<nav class="files-crumbs" aria-label="Path">${crumbs.join('')}</nav>`;
+  }
   // On the organization's page the path starts at the organization, then the project's folder.
   const crumbs = S.tab === 'orgfiles'
     ? [`<a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}">${esc(orgSlug(currentOrg()))}</a>`,
       `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id))}"${parts.length ? '' : ' aria-current="page"'}>${esc(projectSlug(proj))}</a>`]
     : [`<a class="files-crumb files-crumb-root" data-spa href="${esc(filesRoute(proj.id))}">${esc(projectSlug(proj))}</a>`];
   // (Each crumb keeps the view: filesRoute carries it.)
-  parts.forEach((part, i) => crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id, parts.slice(0, i + 1).join('/')))}"${i === parts.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`));
+  const wiki = filesWikiAt(proj.id);
+  parts.forEach((part, i) => {
+    const where = parts.slice(0, i + 1).join('/');
+    crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa data-path="${esc(where)}" href="${esc(filesRoute(proj.id, where))}"${i === parts.length - 1 ? ' aria-current="page"' : ''}>${esc(where === wiki ? 'Memory' : part)}</a>`);
+  });
   return `<nav class="files-crumbs" aria-label="Path">${crumbs.join('')}</nav>`;
 }
 
@@ -27780,26 +27950,58 @@ function orgFilesProjects() {
 }
 
 // The organization's Files: a folder per project, and every project's artifacts.
-const ORG_FILES_TITLE = '<h1 class="page-title files-title">Organization files</h1>';
+const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>` })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${connectDriveButtonHtml()}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
-    ${artifactGalleryShellHtml()}
+    ${filesRecentShellHtml()}${filesSharedShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
 }
 
+// `/` (or this) narrows the folder shown to the names holding what you type.
+function filesFilterButtonHtml(hidden = true) {
+  return `<button type="button" class="btn sm icon" id="files-filter-open" data-shortcut="files.filter" title="${esc(commandHint('Filter this folder', 'files.filter'))}" aria-label="Filter this folder"${hidden ? ' hidden' : ''}>
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7.5V19l-4-2v-4.5Z"/></svg></button>`;
+}
 function wireOrgFilesView() {
   const bar = $('#files-address');
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
+  bar?.addEventListener('click', filesAddressClick);
+  $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(currentOrg()));
   installFilesKeys();
-  const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
-  FV.render($('#files-body'), node, {
-    href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
-    raw: () => '', from: S.filesFrom, emptyRoot: 'This organization has no projects yet.',
-  });
+  // A folder per project. Size is its stored data, from the storage meter's
+  // write-time totals (once they answer); Modified stays empty: nothing
+  // records a project's last change cheaply, and this page never scans.
+  const projects = orgFilesProjects();
+  const sized = (usage) => {
+    const bytes = new Map((usage?.projects || []).map((entry) => [entry.projectId, entry.bytes]));
+    return projects.map((p) => ({ name: projectSlug(p), kind: 'directory', ...(bytes.get(p.id) > 0 ? { size: bytes.get(p.id), sized: true } : {}) }));
+  };
+  const node = { path: '', kind: 'directory', entries: sized(storageUsageCached(S.organizationId)) };
+  const draw = (from, focusSort) => {
+    const body = $('#files-body');
+    FV.render(body, node, {
+      href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
+      raw: () => '', from: filesFocusWanted(body, '', from), keys: false, emptyRoot: 'This organization has no projects yet.', sort: filesSortPref(),
+      onSort: (key) => { chooseFilesSort(key); draw(filesFocusedRow()?.dataset.name ?? null, key); },
+    });
+    if (filesKeyState.filter?.place === filesFocusPlace('')) openFilesFilter({ focus: false });
+    showFilesJump();
+    filesRoveInto(body);
+    if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+  };
+  if (filesKeyState.jump?.place !== filesFocusPlace('')) filesKeyState.jump = null;
+  draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
+  loadFilesRecent({ organizationId: S.organizationId });
+  loadFilesShared();
+  loadStorageMeter(S.organizationId).then((usage) => {
+    if (!usage || S.tab !== 'orgfiles' || S.filesProjectId || S.filesShareId || !$('#files-body')) return;
+    node.entries = sized(usage);
+    draw(filesFocusedRow()?.dataset.name ?? null);
+  });
 }
 
 // The address bar becomes a text field: Enter goes there, Esc (or leaving it) puts the breadcrumbs back.
@@ -27863,6 +28065,7 @@ function editFilesAddress() {
   suggest();
 }
 
+const FILES_READ_TIMEOUT_MS = 30_000;
 // A place's node, from this tab's cache while fresh, else from the server.
 // Folders and file facts only: bytes come from `/raw`.
 async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = {}) {
@@ -27870,7 +28073,14 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
-  const node = await api(filesApi(pid, filePath, false, false, view));
+  // `derived=1`: each picture's, PDF's, video's and document's thumbnail state (and a photo's EXIF date) beside its entry.
+  // A listing that never answers ends in its error and Try again, never a "Loading…" for ever
+  // (a cold 100,000-file folder takes ~1–4 s).
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), FILES_READ_TIMEOUT_MS);
+  const node = await api(`${filesApi(pid, filePath, false, false, view)}&derived=1`, { signal: late.signal }).catch((error) => {
+    throw late.signal.aborted ? new Error('This folder took too long to load. Try again.') : error;
+  }).finally(() => clearTimeout(timer));
   // A running task's files change under you: never kept.
   if (node.view?.mode === 'live') return node;
   if (state.cache.size >= 300) state.cache.delete(state.cache.keys().next().value);
@@ -27878,41 +28088,48 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   return node;
 }
 
-// Backspace goes up a folder wherever the focus is on the Files page (not in a field or dialog).
+// The Files keys are registry commands (files.*); each folder remembers the row you were on.
 function installFilesKeys() {
   if (installFilesKeys.done) return;
   installFilesKeys.done = true;
-  document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Backspace' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
-    const page = $('#files-page');
-    if (!(isFilesTab() || S.tab === 'offline') || !page || document.querySelector('dialog[open], .files-menu')) return;
-    if (event.target.closest?.('input, textarea, select, [contenteditable], dialog, .modal-overlay')) return;
-    if (page.dataset.view === 'offline') { if (offlineUp()) event.preventDefault(); return; }
-    const up = filesUpRoute(page.dataset.project, page.dataset.path);
-    if (!up) return;
-    event.preventDefault();
-    go(up);
-  });
+  document.addEventListener('focusin', rememberFilesFocus);
+  document.addEventListener('pointerdown', filesJumpLeave, { capture: true });
+  document.addEventListener('focusout', filesJumpLeave, { capture: true });
 }
 
 async function wireFilesView(proj) {
   if (!proj) return;
   if (S.filesView === 'offline') return wireOfflineView();
+  if (S.filesView === 'trash') return wireTrashView(proj);
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
-  // A long path keeps its last names in view.
-  if (bar) bar.scrollLeft = bar.scrollWidth;
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
+  // A long path keeps its last names in view, also when the tools beside it load and narrow the bar.
+  if (bar) {
+    bar.scrollLeft = bar.scrollWidth;
+    const keepEnd = new ResizeObserver(() => {
+      if (!bar.isConnected) return keepEnd.disconnect();
+      if (!bar.classList.contains('editing') && !bar.classList.contains('searching')) bar.scrollLeft = bar.scrollWidth;
+    });
+    keepEnd.observe(bar);
+  }
+  bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
+  $('#files-drive')?.addEventListener('click', () => openConnectDrive(organizationById(projectById(pid)?.organizationId) || currentOrg(), projectById(pid)));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
   const tab = S.tab;
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
   if ($('#files-artifacts')) loadArtifactGallery({ projectId: pid });
+  if ($('#files-recent')) loadFilesRecent({ projectId: pid });
+  if (!proj.sharedEntry) {
+    loadStorageMeter(proj.organizationId, pid);
+    offerInterruptedUploads(pid);
+  }
   // Whether you may share here: asked once per project, then the button shows.
   const sharing = filesState().sharing;
-  if (!sharing.has(pid)) {
+  if (!proj.sharedEntry && !sharing.has(pid)) {
     sharing.set(pid, null);
     api(`/api/projects/${encodeURIComponent(pid)}/file-shares?path=`).then((state) => {
       sharing.set(pid, { canShare: !!state.canShare });
@@ -27926,9 +28143,11 @@ async function wireFilesView(proj) {
   try { node = await filesLoad(pid, filePath); }
   catch (error) {
     if (!shows()) return;
-    // Out of reach, and this device keeps it: its copy.
-    const held = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles()?.covering(pid, S.filesView || '', filePath) : null;
-    if (held) { S.offlineAt = { pin: held.pin.id, sub: held.sub }; return go(filesRoute(pid, '', 'offline')); }
+    // Out of reach, and this device keeps it (or opened it before): its copy.
+    const reach = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles() : null;
+    const held = reach?.covering(pid, S.filesView || '', filePath);
+    const cached = held ? null : reach?.cachedFor(pid, S.filesView || '', filePath);
+    if (held || cached) { S.offlineAt = held ? { pin: held.pin.id, sub: held.sub } : { pin: `cache:${cached.id}`, sub: '' }; return go(filesRoute(pid, '', 'offline')); }
     $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error.message))}</span>
       <button class="btn sm" id="files-retry">Try again</button></div>`;
     $('#files-retry')?.addEventListener('click', () => { filesState().cache.clear(); $('#files-page').dataset.path = '\u0000'; renderMain(); });
@@ -27936,6 +28155,12 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
+  watchFilesImports(pid);
+  // A name typed in a folder ends when you open something (or go elsewhere).
+  if (filesKeyState.jump?.place !== filesFocusPlace(node.path)) filesKeyState.jump = null;
+  learnFilesWiki(pid, node);
+  labelFilesCrumbs(pid);
+  syncDocumentTitle();
   const paintSource = () => { $('#files-source').innerHTML = FV.sourceHtml(node.source) + filesToDefaultHtml(pid, node); };
   paintSource();
   // The way back names the default branch: the picker's list knows it.
@@ -27946,6 +28171,17 @@ async function wireFilesView(proj) {
   if (viewButton) viewButton.innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
+  wireFilesLayout(pid, node);
+  const filter = $('#files-filter-open');
+  if (filter) filter.hidden = node.kind !== 'directory';
+  if (node.kind === 'directory') {
+    drawFilesListing(pid, node, from, shows);
+    wireFileManager(pid, node);
+    paintOfflineState();
+    paintFilesBookmarks();
+    fillFilesDates(pid, node, shows);
+    return;
+  }
   FV.render($('#files-body'), node, {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
     from, emptyRoot: 'This project has no repositories or data yet.', shows,
@@ -27957,6 +28193,141 @@ async function wireFilesView(proj) {
   });
   wireFileManager(pid, node);
   paintOfflineState();
+  paintFilesBookmarks();
+  if (node.kind === 'file') { cacheOpenedFile(pid, node); noteFileOpened(pid, node); }
+}
+
+// ── Files: columns, sort and views (wiki features/project-files § Columns, sort and views) ──
+// A folder shows as a list (Name · Modified · Size; a header click sorts by it,
+// again reverses; folders stay first), a grid of tiles, or Photos (its images
+// and videos by day; a click opens the viewer, ← → step through them). The
+// sort is one choice per person, the view one per folder: both on this device.
+const FILES_SORT_KEY = 'tavya-files-sort';
+const FILES_LAYOUT_KEY = 'tavya-files-layout';
+const FILES_LAYOUTS_KEPT = 300;
+const FILES_LAYOUTS = [
+  ['list', 'List', 'List: name, modified and size; click a column to sort',
+    '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'],
+  ['grid', 'Grid', 'Grid: a tile per file and folder, with pictures',
+    '<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>'],
+  ['photos', 'Photos', 'Photos: only pictures and videos, newest first, by day',
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/>'],
+];
+function readFilesPref(key, fallback) {
+  try { const value = JSON.parse(localStorage.getItem(key) || 'null'); return value && typeof value === 'object' ? value : fallback; } catch { return fallback; }
+}
+function writeFilesPref(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode: this page only */ } }
+function filesSortPref() {
+  const sort = readFilesPref(FILES_SORT_KEY, null);
+  return sort && ['name', 'modified', 'size'].includes(sort.key) && (sort.dir === 1 || sort.dir === -1) ? sort : { key: 'name', dir: 1 };
+}
+// The same column again reverses it; another starts in its natural direction.
+function chooseFilesSort(key) {
+  const now = filesSortPref();
+  writeFilesPref(FILES_SORT_KEY, now.key === key ? { key, dir: -now.dir } : { key, dir: FV.firstDir(key) });
+}
+function filesLayoutFor(pid, filePath) {
+  const layout = pid ? readFilesPref(FILES_LAYOUT_KEY, {})[`${pid}:${filePath || ''}`] : null;
+  return layout === 'grid' || layout === 'photos' ? layout : 'list';
+}
+// Kept per folder, newest last; the oldest choices go past FILES_LAYOUTS_KEPT. List is the default and keeps nothing.
+function setFilesLayout(pid, filePath, layout) {
+  const kept = readFilesPref(FILES_LAYOUT_KEY, {});
+  const key = `${pid}:${filePath || ''}`;
+  delete kept[key];
+  if (layout !== 'list') kept[key] = layout;
+  const keys = Object.keys(kept);
+  for (const old of keys.slice(0, Math.max(0, keys.length - FILES_LAYOUTS_KEPT))) delete kept[old];
+  writeFilesPref(FILES_LAYOUT_KEY, kept);
+}
+function filesLayoutHtml(layout) {
+  return `<div class="segmented sm files-layout" id="files-layout" role="group" aria-label="View" hidden>${FILES_LAYOUTS.map(([id, label, hint, icon]) =>
+    `<button type="button" data-layout="${id}" aria-pressed="${layout === id}" aria-label="${label}" title="${esc(hint)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg></button>`).join('')}</div>`;
+}
+// The control shows for a folder; choosing re-draws it in place.
+function wireFilesLayout(pid, node) {
+  const control = $('#files-layout');
+  if (!control) return;
+  control.hidden = node.kind !== 'directory';
+  control.querySelectorAll('[data-layout]').forEach((button) => button.addEventListener('click', () => {
+    setFilesLayout(pid, node.path, button.dataset.layout);
+    control.querySelectorAll('[data-layout]').forEach((other) => other.setAttribute('aria-pressed', String(other === button)));
+    if (S.filesNode === node) redrawFilesListing(pid, node);
+  }));
+}
+// Draw a folder in its view and sort; `from` (a name) gets the focus.
+function drawFilesListing(pid, node, from = null, shows = () => true) {
+  const body = $('#files-body');
+  if (!body) return;
+  const layout = filesLayoutFor(pid, node.path);
+  body.dataset.layout = layout;
+  FV.render(body, node, {
+    href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
+    from: filesFocusWanted(body, node.path, from), keys: false, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
+    onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
+    onRows: (rows) => { if (S.filesNode === node) paintFilesRows(rows); },
+    onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
+  });
+  // A filter typed here stays through a re-draw.
+  if (filesKeyState.filter?.place === filesFocusPlace(node.path)) openFilesFilter({ focus: false });
+  showFilesJump();
+  filesRoveInto(body);
+}
+// The list's one tab stop after a draw: the focused row, else the first that shows.
+function filesRoveInto(body) {
+  filesKeyState.roving = null;
+  filesRove(document.activeElement?.closest?.('#files-body .files-link') || body.querySelector('.files-row:not([hidden]) .files-link'));
+}
+// Another sort or view of the folder shown: its rows again, with the selection, menus and marks.
+function redrawFilesListing(pid, node, focusSort = null) {
+  const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
+  drawFilesListing(pid, node, focused);
+  wireFilesRows();
+  paintFilesSelection();
+  paintOfflineState();
+  paintFilesBookmarks();
+  if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+}
+// A long Git history's dates come after the names (node.modifiedPending): ask
+// again, backing off, and fill them in; after the last try what is known stays.
+const FILES_DATE_RETRIES_MS = [800, 1500, 3000, 6000, 12000];
+function fillFilesDates(pid, node, shows, delays = FILES_DATE_RETRIES_MS) {
+  if (!node.modifiedPending || !delays.length) return;
+  setTimeout(async () => {
+    const current = () => shows() && S.filesNode === node;
+    if (!current()) return;
+    let next;
+    try { next = await filesLoad(pid, node.path, { fresh: true }); } catch { return fillFilesDates(pid, node, shows, delays.slice(1)); }
+    if (!current()) return;
+    const dates = new Map((next.entries || []).map((entry) => [entry.name, entry.modified]));
+    let changed = false;
+    for (const entry of node.entries || []) {
+      const at = dates.get(entry.name);
+      if (at !== undefined && at !== entry.modified) { entry.modified = at; changed = true; }
+    }
+    if (next.modifiedPending) node.modifiedPending = true; else delete node.modifiedPending;
+    // Not while you type in the listing or a menu is open: the next try (or a re-draw) shows them.
+    const busy = document.querySelector('.files-menu') || document.activeElement?.closest?.('#files-body input, #files-body textarea');
+    if (changed && !busy) redrawFilesListing(pid, node);
+    fillFilesDates(pid, node, shows, delays.slice(1));
+  }, delays[0]);
+}
+
+// The viewer over the folder's photos and videos, from `name`: ← and → step through them.
+async function openFilesPhotos(pid, node, name) {
+  const photos = FV.photoEntries(node.entries);
+  const at = Math.max(0, photos.findIndex((entry) => entry.name === name));
+  const load = async (i) => {
+    const entry = photos[i];
+    const where = FV.join(node.path, entry.name);
+    // A HEIC photo opens as the JPEG made of it at write time.
+    const url = /\.(?:heic|heif|hif)$/i.test(entry.name) ? `${filesApi(pid, where, true)}&derived=preview` : filesApi(pid, where, true);
+    return { name: entry.name, path: filesShownPath(pid, where), url, view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
+      links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
+  };
+  const first = await load(at);
+  // Closing it leaves the focus on the photo shown last.
+  return showArtifactViewer({ ...first, onClose: (shown) => filesFocusName(shown.name), ...(photos.length > 1 ? { gallery: { order: photos.map((_, i) => i), at, load } } : {}) });
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -27979,6 +28350,8 @@ const FM_ICON = (() => {
     edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
     more: svg('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
     terminal: svg('<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>'),
+    folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
+    file: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/>'),
   };
 })();
 
@@ -28003,15 +28376,23 @@ function filesTargets() {
   if (!node) return [];
   if (node.kind !== 'directory') return node.path ? [{ path: node.path, kind: node.kind }] : [];
   const sel = filesSelection();
+  // A big folder draws only the rows near the screen: what is selected comes from its entries.
+  const view = filesListingView();
+  if (view) {
+    let chosen = sel.dir === node.path && sel.names.size ? view.shown.filter((entry) => sel.names.has(entry.name)) : [];
+    const focused = filesFocusedRow();
+    if (!chosen.length && focused) chosen = [view.shown[Number(focused.dataset.i)]].filter(Boolean);
+    return chosen.map((entry) => ({ path: FV.join(node.path, entry.name), kind: entry.kind, mount: entry.mount || '' }));
+  }
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let chosen = sel.dir === node.path ? rows.filter((row) => sel.names.has(row.dataset.name)) : [];
   if (!chosen.length) { const focused = document.activeElement?.closest?.('#files-body .files-row'); if (focused) chosen = [focused]; }
   return chosen.map((row) => ({ path: FV.join(node.path, row.dataset.name), kind: row.dataset.kind, mount: row.dataset.mount || '' }));
 }
-// Draw the selection (and what is cut) on the rows.
-function paintFilesSelection() {
+// Draw the selection (and what is cut) on the rows (those drawn, or `rows` just drawn).
+function paintFilesSelection(rows = document.querySelectorAll('#files-body .files-row')) {
   const node = S.filesNode, sel = filesSelection(), clip = filesClip();
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+  rows.forEach((row) => {
     const where = FV.join(node?.path || '', row.dataset.name);
     const selected = sel.dir === node?.path && sel.names.has(row.dataset.name);
     row.classList.toggle('selected', selected);
@@ -28021,12 +28402,14 @@ function paintFilesSelection() {
     else if (!selected) said?.remove();
     row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === filesShownView() && clip.paths.includes(where)));
   });
+  // Trash's bar says what is picked.
+  if (node?.trash) paintTrashTools(filesProjectId());
 }
 function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
   if (sel.dir !== node.path) { sel.dir = node.path; sel.names = new Set(); sel.anchor = null; }
   if (range && sel.anchor) {
-    const names = [...document.querySelectorAll('#files-body .files-row')].map((row) => row.dataset.name);
+    const names = filesShownNames();
     const [a, b] = [names.indexOf(sel.anchor), names.indexOf(name)].sort((x, y) => x - y);
     if (a >= 0 && b >= 0) { if (!toggle) sel.names = new Set(); names.slice(a, b + 1).forEach((n) => sel.names.add(n)); }
   } else if (toggle) { if (sel.names.has(name)) sel.names.delete(name); else sel.names.add(name); sel.anchor = name; }
@@ -28102,6 +28485,7 @@ async function pasteFiles(pid) {
     changes.push({ op: clip.cut ? 'move' : 'copy', from, to: FV.join(dir, name), ...(clip.view !== view ? filesFromView(clip.view) : {}) });
   }
   if (!changes.length) return;
+  filesFocusAfter(FV.parts(changes[0].to).pop(), dir);
   try {
     await applyFileChanges(pid, changes, clip.cut ? 'Moved' : 'Pasted', { busy: clip.cut ? 'Moving…' : 'Pasting…' });
     if (clip.cut) setFilesClip(null);
@@ -28115,6 +28499,13 @@ async function deleteFilesTargets(pid) {
   // A branch keeps what a commit removed; a task's world does not.
   if (!confirm(`Delete ${what}?${filesShownView().startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
   const node = S.filesNode;
+  // The focus goes on to the next row, else the one before.
+  if (node.kind === 'directory') {
+    const names = filesShownNames(), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
+    const at = names.map((name, i) => (gone.has(name) ? i : -1)).filter((i) => i >= 0);
+    filesFocusAfter(names.slice((at.at(-1) ?? -1) + 1).find((name) => !gone.has(name))
+      ?? names.slice(0, at[0] ?? 0).reverse().find((name) => !gone.has(name)), node.path);
+  }
   try {
     await applyFileChanges(pid, targets.map((target) => ({ op: 'delete', path: target.path })), 'Deleted', { refresh: node.kind === 'directory', busy: 'Deleting…' });
     clearFilesSelection();
@@ -28132,6 +28523,7 @@ async function renameFilesTarget(pid) {
   if (name.includes('/')) return toast('A name can’t contain “/”', true);
   const to = FV.join(FV.parent(target.path), name);
   const folder = node.kind === 'directory';
+  if (folder) filesFocusAfter(name, node.path);
   try {
     await applyFileChanges(pid, [{ op: 'move', from: target.path, to }], 'Renamed', { refresh: folder, busy: 'Renaming…' });
     if (!folder) { filesState().cache.clear(); go(filesRoute(pid, to)); }
@@ -28146,7 +28538,7 @@ async function newFilesItem(pid, folder) {
   if (name.includes('/') && folder) return toast('A name can’t contain “/”', true);
   const where = FV.join(node.path, name);
   try {
-    if (folder) return await applyFileChanges(pid, [{ op: 'mkdir', path: where }], 'Created', { busy: 'Creating…' });
+    if (folder) { filesFocusAfter(FV.parts(where).pop(), FV.parent(where)); return await applyFileChanges(pid, [{ op: 'mkdir', path: where }], 'Created', { busy: 'Creating…' }); }
     await applyFileChanges(pid, [{ op: 'write', path: where, text: '', expect: null }], 'Created', { refresh: false, busy: 'Creating…' });
     filesState().cache.clear();
     S.filesEditOnOpen = where;
@@ -28159,9 +28551,11 @@ async function newFilesItem(pid, folder) {
 // it appears the instant something starts, outlives re-renders and moving
 // around the console, fills as bytes leave, and ends with what landed (or what
 // didn't, by name). While one works, leaving the page asks first.
+const FILES_TRAY_PAUSE = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/></svg>';
+const FILES_TRAY_RESUME = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
 const FILES_TRAY_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 const filesTrays = new Set();
-function filesTray(title, { cancel } = {}) {
+function filesTray(title, { cancel, background = false } = {}) {
   let stack = document.getElementById('files-trays');
   if (!stack) {
     stack = document.createElement('div');
@@ -28202,13 +28596,56 @@ function filesTray(title, { cancel } = {}) {
       $t('.files-tray-title').textContent = text;
       $t('.files-tray-bar')?.remove();
       $t('.files-tray-detail').textContent = why;
+      // An item may carry why it was left out, on hover or tap.
+      $t('.files-tray-files')?.remove();
       if (items.length) $t('.files-tray-detail').insertAdjacentHTML('afterend',
-        `<ul class="files-tray-list">${items.map((name) => `<li title="${esc(name)}">${esc(name)}</li>`).join('')}</ul>`);
+        `<ul class="files-tray-list">${items.map((item) => typeof item === 'string' ? `<li title="${esc(item)}">${esc(item)}</li>`
+          : `<li><span title="${esc(item.name)}">${esc(item.name)}</span>${item.tip ? policyTip(item.tip) : ''}</li>`).join('')}</ul>`);
       const close = $t('.files-tray-close');
       close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss';
       if (!failed) setTimeout(() => box.remove(), 3500);
     },
     remove() { ended = true; filesTrays.delete(tray); box.remove(); },
+    // Nothing moving: no bar.
+    still() { $t('.files-tray-bar')?.remove(); box.classList.remove('working'); return tray; },
+    // A button beside the title (e.g. Resume…).
+    action(label, handler, tip = '') {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'btn sm files-tray-action'; button.textContent = label;
+      if (tip) button.title = tip;
+      button.addEventListener('click', handler);
+      $t('.files-tray-close').before(button);
+      return tray;
+    },
+    // A big file's own row (a resumable upload): its progress, its state, and pause/resume.
+    file(name) {
+      let list = $t('.files-tray-files');
+      if (!list) { $t('.files-tray-detail').insertAdjacentHTML('afterend', '<ul class="files-tray-files"></ul>'); list = $t('.files-tray-files'); }
+      const li = document.createElement('li');
+      li.className = 'files-tray-file';
+      li.innerHTML = `<span class="files-tray-file-name"></span><span class="files-tray-file-state"></span>
+        <button type="button" class="files-tray-file-pause" aria-label="Pause" title="Pause">${FILES_TRAY_PAUSE}</button>
+        <span class="files-tray-file-bar" role="progressbar" aria-label="Progress"><span></span></span>`;
+      li.querySelector('.files-tray-file-name').textContent = name;
+      li.querySelector('.files-tray-file-name').title = name;
+      list.appendChild(li);
+      let fraction = 0, state = '';
+      const show = () => {
+        li.querySelector('.files-tray-file-state').textContent = state === 'paused' ? 'Paused' : state === 'offline' ? 'Offline'
+          : state === 'retrying' ? 'Reconnecting…' : `${Math.floor(fraction * 100)}%`;
+        li.classList.toggle('waiting', !!state);
+      };
+      const row = {
+        progress(value) { fraction = Math.max(0, Math.min(1, value)); li.querySelector('.files-tray-file-bar').setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
+          li.querySelector('.files-tray-file-bar > span').style.width = `${(fraction * 100).toFixed(1)}%`; show(); return row; },
+        state(value) { state = value || ''; show(); return row; },
+        paused(on) { const button = li.querySelector('.files-tray-file-pause'); button.innerHTML = on ? FILES_TRAY_RESUME : FILES_TRAY_PAUSE;
+          button.title = on ? 'Resume' : 'Pause'; button.setAttribute('aria-label', button.title); return row; },
+        onToggle(handler) { li.querySelector('.files-tray-file-pause').addEventListener('click', handler); return row; },
+        done() { li.remove(); if (list && !list.children.length) list.remove(); },
+      };
+      return row.progress(0);
+    },
   };
   $t('.files-tray-close').addEventListener('click', () => {
     if (ended) return box.remove();
@@ -28218,8 +28655,9 @@ function filesTray(title, { cancel } = {}) {
     tray.remove();
   });
   if (!cancel) $t('.files-tray-close').hidden = true;
-  filesTrays.add(tray);
-  installFilesLeaveGuard();
+  // Work the server does (an import) goes on when the page closes: no reason to ask before leaving.
+  if (!background) { filesTrays.add(tray); installFilesLeaveGuard(); }
+  tray.box = box;
   return tray.title(title);
 }
 // A tray that shows only if the work takes long enough to notice.
@@ -28237,6 +28675,247 @@ function installFilesLeaveGuard() {
     event.preventDefault();
     event.returnValue = '';
   });
+}
+
+// ── imports from Google Drive and Dropbox (wiki features/project-files § Imports) ──
+// Import from… (the New and Upload menus) picks an account and a folder there;
+// the server copies it here file by file and goes on with this page closed. Its
+// progress shows in a Files tray for as long as it runs, on any page of the
+// console, read from the server (so it comes back after a reload).
+const IMPORT_PROVIDERS = [
+  { id: 'google-drive', name: 'Google Drive', toolkit: 'googledrive', top: 'My Drive' },
+  { id: 'dropbox', name: 'Dropbox', toolkit: 'dropbox', top: 'Dropbox' },
+];
+const IMPORT_FOLDER_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+const IMPORT_TIP = 'Copies the folder here, with everything in it. Google Docs, Sheets and Slides become Word, Excel and PowerPoint files. It keeps going if you close this page; importing the same folder again only brings what changed.';
+function filesImportMenuItems(pid) {
+  // Into a folder of the project's own files (a task's world takes no imports).
+  if (filesShownView().startsWith('task:') || !S.filesNode?.writable || S.filesNode.kind !== 'directory') return [];
+  return ['-', { label: 'Import from…', run: () => openFilesImport(pid, S.filesNode.path) }];
+}
+async function openFilesImport(pid, folder) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'mcp-dialog files-import';
+  dialog.setAttribute('aria-label', 'Import from');
+  dialog.innerHTML = `<div class="mcp-dialog-header"><h2>Import from ${policyTip(IMPORT_TIP)}</h2>
+      <button type="button" class="btn sm files-import-close" aria-label="Close">✕</button></div>
+    <div class="files-import-sources" role="radiogroup" aria-label="Where from">${IMPORT_PROVIDERS.map((provider) =>
+      `<button type="button" class="chip files-import-source" role="radio" aria-checked="false" data-provider="${provider.id}">${esc(provider.name)}</button>`).join('')}</div>
+    <div class="files-import-body" aria-live="polite"></div>
+    <p class="files-import-message" role="status"></p>
+    <div class="mcp-form-actions"><span class="files-import-into" title="${esc(folder || 'The project’s top level')}">Into ${esc(FV.parts(folder).pop() || 'the top level')}</span>
+      <button type="button" class="btn primary files-import-go" disabled>Import</button></div>`;
+  document.body.appendChild(dialog);
+  dialog.addEventListener('keydown', (event) => event.stopPropagation());
+  dialog.querySelector('.files-import-close').onclick = () => dialog.close();
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  const body = dialog.querySelector('.files-import-body');
+  const go = dialog.querySelector('.files-import-go');
+  const message = (text) => { dialog.querySelector('.files-import-message').textContent = text || ''; };
+  // Where the picker is: the account, and the folders opened down to here.
+  const at = { provider: null, connection: null, trail: [], accounts: [] };
+  const loadAccounts = async () => {
+    try { at.accounts = (await api(`${base}/accounts`)).accounts || []; }
+    catch (error) { at.accounts = []; message(plainError(error.message)); }
+  };
+  const paintFolders = async () => {
+    const provider = IMPORT_PROVIDERS.find((one) => one.id === at.provider);
+    const here = at.trail.at(-1);
+    go.disabled = true;
+    go.textContent = `Import ${here ? `“${here.name}”` : provider.top}`;
+    body.innerHTML = `<nav class="files-import-crumbs" aria-label="Folder"><button type="button" class="link-btn" data-crumb="-1">${esc(provider.top)}</button>${
+      at.trail.map((one, i) => ` › <button type="button" class="link-btn" data-crumb="${i}">${esc(one.name)}</button>`).join('')}</nav>
+      <ul class="files-import-folders" aria-busy="true"><li class="files-import-empty">Loading…</li></ul>`;
+    body.querySelectorAll('[data-crumb]').forEach((crumb) => crumb.addEventListener('click', () => { at.trail = at.trail.slice(0, Number(crumb.dataset.crumb) + 1); void paintFolders(); }));
+    const list = body.querySelector('.files-import-folders');
+    try {
+      const query = new URLSearchParams({ connection: at.connection, ...(here ? { folder: here.id } : {}) });
+      const found = await api(`${base}/folders?${query}`);
+      if (!dialog.isConnected || at.trail.at(-1) !== here) return;
+      list.innerHTML = (found.folders || []).map((one) => `<li><button type="button" class="files-import-folder" data-id="${esc(one.id)}">${IMPORT_FOLDER_ICON}<span>${esc(one.name)}</span></button></li>`).join('')
+        || '<li class="files-import-empty">No folders in here</li>';
+      list.querySelectorAll('.files-import-folder').forEach((button) => button.addEventListener('click', () => {
+        at.trail.push({ id: button.dataset.id, name: button.textContent.trim() }); void paintFolders();
+      }));
+      go.disabled = false;
+    } catch (error) {
+      list.innerHTML = '';
+      message(plainError(error.message));
+      if (error.reconnect) offerConnect(provider, at.accounts.find((one) => one.connectionId === error.reconnect));
+    } finally { list.removeAttribute('aria-busy'); }
+  };
+  // No account (or one to sign in again): the Connect flow Settings uses.
+  const offerConnect = (provider, existing) => {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'btn sm'; button.textContent = existing ? 'Reconnect' : `Connect ${provider.name}`;
+    button.onclick = async () => {
+      const project = S.projects.find((one) => one.id === pid);
+      await openConnectorEditor(`?organizationId=${encodeURIComponent(project?.organizationId || S.organizationId)}&projectId=${encodeURIComponent(pid)}`,
+        async () => {}, { slug: provider.toolkit, name: provider.name }, existing?.connectionId ? { id: existing.connectionId, label: existing.label, ownerId: undefined, projectIds: [] } : undefined);
+      if (dialog.isConnected) { message(''); await loadAccounts(); await choose(provider.id); }
+    };
+    body.appendChild(button);
+  };
+  const choose = async (providerId) => {
+    at.provider = providerId; at.trail = []; message('');
+    dialog.querySelectorAll('.files-import-source').forEach((chip) => {
+      const on = chip.dataset.provider === providerId;
+      chip.classList.toggle('on', on); chip.setAttribute('aria-checked', String(on));
+    });
+    const provider = IMPORT_PROVIDERS.find((one) => one.id === providerId);
+    const mine = at.accounts.filter((one) => one.provider === providerId);
+    go.disabled = true;
+    body.innerHTML = '';
+    if (!mine.length) { body.innerHTML = `<p class="task-sub">No ${esc(provider.name)} account connected.</p>`; return offerConnect(provider); }
+    at.connection = (mine.find((one) => one.connectionId === at.connection) || mine[0]).connectionId;
+    const account = mine.find((one) => one.connectionId === at.connection);
+    if (account.status !== 'active') { body.innerHTML = `<p class="task-sub">${esc(account.label)} needs signing in again.</p>`; return offerConnect(provider, account); }
+    if (mine.length > 1) {
+      const pick = document.createElement('select');
+      pick.className = 'files-import-account'; pick.setAttribute('aria-label', 'Account');
+      pick.innerHTML = mine.map((one) => `<option value="${esc(one.connectionId)}"${one.connectionId === at.connection ? ' selected' : ''}>${esc(one.label)}${one.project ? ' (project)' : ''}</option>`).join('');
+      pick.onchange = () => { at.connection = pick.value; at.trail = []; void paintFolders(); };
+      dialog.querySelector('.files-import-sources').after(pick);
+    }
+    await paintFolders();
+  };
+  dialog.querySelectorAll('.files-import-source').forEach((chip) => chip.addEventListener('click', () => {
+    dialog.querySelector('.files-import-account')?.remove(); void choose(chip.dataset.provider);
+  }));
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const started = await api(base, { method: 'POST', body: JSON.stringify({ connection: at.connection,
+        ...(at.trail.length ? { source: at.trail.at(-1).id } : {}), ...(folder ? { to: folder } : {}) }) });
+      dialog.close();
+      showFilesImport(pid, started);
+      watchFilesImports(pid, true);
+    } catch (error) { message(plainError(error.message)); go.disabled = false; }
+  };
+  await loadAccounts();
+  if (!dialog.isConnected) return;
+  const first = IMPORT_PROVIDERS.find((provider) => at.accounts.some((one) => one.provider === provider.id)) || IMPORT_PROVIDERS[0];
+  await choose(first.id);
+}
+
+// The trays of imports, by id; a project's imports are read again every few seconds while one runs.
+const filesImportTrays = new Map();
+const filesImportWatch = { timers: new Map(), seen: new Map(), fails: new Map() };
+function importProgressText(one) {
+  const files = `${one.files.done.toLocaleString()} of ${one.files.found.toLocaleString()}${one.walking ? '+' : ''} files`;
+  return one.bytes.found ? `${files} · ${formatBytes(one.bytes.done)} of ${formatBytes(one.bytes.found)}` : files;
+}
+// The folder shown re-reads when an import's first files land in it (or below
+// it) and when the import ends — not at every batch, which would keep moving
+// the rows under the person.
+const filesImportLanded = new Map();
+function filesImportLandedHere(pid, one) {
+  const landed = one.files.done - one.files.skipped;
+  const before = filesImportLanded.get(one.id) || 0;
+  const over = !['queued', 'running', 'paused'].includes(one.state);
+  if (over) filesImportLanded.delete(one.id); else filesImportLanded.set(one.id, Math.max(before, landed));
+  if (!landed || (before && !over)) return;
+  const page = $('#files-page');
+  const shown = page?.dataset.path ?? '\u0000';
+  if (!page || page.dataset.project !== pid || page.dataset.view || S.filesView) return;
+  if (shown === FV.parent(one.destination) || shown === one.destination || shown.startsWith(`${one.destination}/`)) refreshFilesPage();
+}
+function showFilesImport(pid, one) {
+  filesImportLandedHere(pid, one);
+  const provider = IMPORT_PROVIDERS.find((p) => p.id === one.provider)?.name || 'the cloud';
+  let tray = filesImportTrays.get(one.id);
+  if (!tray && !['queued', 'running', 'paused'].includes(one.state)) return;
+  if (!tray) {
+    tray = filesTray(`Importing from ${provider}`, { background: true, cancel: () => {
+      // × stops it; what came over stays (a tray that is not stopped just hides).
+      if (!confirm(`Stop importing “${one.source.name}”? What’s already here stays.`)) { filesImportTrays.delete(one.id); return; }
+      api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}/cancel`, { method: 'POST', body: '{}' })
+        .then(() => toast('Import stopped'), (error) => toast(plainError(error.message)));
+      filesImportTrays.delete(one.id);
+    } });
+    tray.box.dataset.import = one.id;
+    tray.box.querySelector('.files-tray-close').title = 'Stop or hide';
+    tray.pid = pid;
+    filesImportTrays.set(one.id, tray);
+  }
+  tray.box.querySelector('.files-tray-action')?.remove();
+  if (one.state === 'paused' || (one.state === 'running' && one.reason)) {
+    tray.title(one.reason === 'limited' ? `Importing from ${provider}` : `Import paused`).still();
+    tray.box.querySelector('.files-tray-detail').textContent = one.message || '';
+    tray.box.querySelector('.files-tray-detail').title = one.message || '';
+    // Reconnect and Resume are the starter's: the account is theirs (others see no connection).
+    if (!one.connectionId) return;
+    if (one.reason === 'reconnect') tray.action('Reconnect', () => openFilesImport(pid, FV.parent(one.destination)));
+    else if (one.reason === 'quota') tray.action('Resume', () => api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}/resume`, { method: 'POST', body: '{}' })
+      .then(() => watchFilesImports(pid, true), (error) => toast(plainError(error.message))), 'Look again for room now');
+    return;
+  }
+  if (one.state === 'queued' || one.state === 'running') {
+    if (!tray.box.querySelector('.files-tray-bar')) tray.box.querySelector('.files-tray-head').insertAdjacentHTML('afterend',
+      '<div class="files-tray-bar" role="progressbar" aria-label="Progress"><span></span></div>');
+    tray.box.classList.add('working');
+    tray.title(`Importing from ${provider}`);
+    const known = !one.walking && one.files.found > 0;
+    const fraction = known ? (one.bytes.found ? one.bytes.done / one.bytes.found : one.files.done / one.files.found) : null;
+    tray.progress(fraction, importProgressText(one));
+    return;
+  }
+  // Over: what landed, and what was left out (and why), until dismissed.
+  filesImportTrays.delete(one.id);
+  const done = one.files.done - one.files.skipped;
+  const title = one.state === 'done' ? `Imported ${done.toLocaleString()} ${done === 1 ? 'file' : 'files'} from ${provider}`
+    : one.state === 'cancelled' ? 'Import stopped' : 'Import stopped: something went wrong';
+  const folders = one.folders?.failed || 0;
+  const why = [one.files.skipped ? `${one.files.skipped.toLocaleString()} already here` : '', one.files.failed ? `${one.files.failed.toLocaleString()} not imported` : '',
+    folders ? `${folders.toLocaleString()} ${folders === 1 ? 'folder' : 'folders'} not readable` : '',
+    one.state === 'failed' ? one.message || '' : ''].filter(Boolean).join(' · ');
+  if (!one.files.failed && !folders) return tray.end(title, { failed: one.state === 'failed', why });
+  api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}`).then((found) => {
+    tray.end(title, { failed: true, why, items: (found.errors || []).map((error) => ({ name: error.path, tip: error.error })) });
+  }, () => tray.end(title, { failed: true, why }));
+}
+async function watchFilesImports(pid, soon = false) {
+  if (!pid || (filesImportWatch.timers.has(pid) && !soon)) return;
+  clearTimeout(filesImportWatch.timers.get(pid));
+  // Looked at most every 30 s while nothing runs; every 2 s while one does.
+  const last = filesImportWatch.seen.get(pid) || 0;
+  if (!soon && Date.now() - last < 30_000) return;
+  filesImportWatch.seen.set(pid, Date.now());
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
+  let imports = [];
+  // A refusal or a "not there" is an answer, final: what it covers leaves the tray, and nothing is asked again. Only the network or the server failing is retried.
+  const final = (error) => error?.status === 403 || error?.status === 404;
+  const drop = (id, tray) => { tray.remove(); filesImportTrays.delete(id); };
+  try {
+    // Every import still going, however old; and each one a tray shows that has ended since (to say how it ended).
+    imports = (await api(`${base}?active=1&limit=100`)).imports || [];
+    for (const [id, tray] of filesImportTrays) {
+      if (tray.pid !== pid || imports.some((one) => one.id === id)) continue;
+      const found = await api(`${base}/${encodeURIComponent(id)}`).catch((error) => (final(error) ? null : Promise.reject(error)));
+      if (found?.import) imports.push(found.import);
+      else drop(id, tray);
+    }
+    filesImportWatch.fails.delete(pid);
+  } catch (error) {
+    if (final(error)) {
+      for (const [id, tray] of filesImportTrays) if (tray.pid === pid) drop(id, tray);
+      filesImportWatch.fails.delete(pid); filesImportWatch.timers.delete(pid);
+      return;
+    }
+    // Not answered: asked again, less and less often; a tray says it can't tell rather than look as if it moves.
+    const fails = (filesImportWatch.fails.get(pid) || 0) + 1;
+    filesImportWatch.fails.set(pid, fails);
+    if (fails >= 3) for (const tray of filesImportTrays.values()) if (tray.pid === pid && tray.box.classList.contains('working')) tray.progress(null, 'Can’t reach tavya: trying again…');
+    filesImportWatch.timers.set(pid, setTimeout(() => { filesImportWatch.timers.delete(pid); watchFilesImports(pid, true); }, Math.min(60_000, 2_000 * 2 ** fails)));
+    return;
+  }
+  const ours = imports.filter((one) => ['queued', 'running', 'paused'].includes(one.state) || filesImportTrays.has(one.id));
+  for (const one of ours) showFilesImport(pid, one);
+  const running = ours.some((one) => one.state === 'queued' || one.state === 'running');
+  if (!running && !ours.some((one) => one.state === 'paused')) { filesImportWatch.timers.delete(pid); return; }
+  filesImportWatch.timers.set(pid, setTimeout(() => { filesImportWatch.timers.delete(pid); watchFilesImports(pid, true); }, running ? 2_000 : 15_000));
 }
 
 // ── uploads: files and folders, from a picker, a drop or a paste ──
@@ -28265,8 +28944,133 @@ function stageFileUpload(pid, file, onProgress, signal) {
     xhr.send(file);
   });
 }
+// One request takes a file up to this (CHANGE_LIMITS.file): bigger ones go into data, in parts.
+const GIT_UPLOAD_MAX = 512 * 1024 * 1024;
+const LARGE_FILES_TIP = 'Large files belong in data: upload it again and choose Data (a repository takes files of up to 512 MB).';
+function dropFileUpload(pid, upload) {
+  fetch(`/api/projects/${encodeURIComponent(pid)}/files/uploads/${encodeURIComponent(decodeURIComponent(upload))}`,
+    { method: 'DELETE', headers: { 'tus-resumable': '1.0.0', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}) } }).catch(() => {});
+}
 // Whether the browser can still read a chosen file (Chrome refuses one changed since).
 const fileReadable = (file) => file.slice(0, 1).arrayBuffer().then(() => true, () => false);
+
+// ── resumable uploads: a big file into data, in parts (tus 1.0) ──
+// web/resumable-upload.js sends the parts (the drop page of upload-only links
+// uses it too). A page that went away remembers what it started
+// (localStorage), so choosing the same file for the same place again resumes
+// it (wiki features/project-files § Resumable uploads). Small files keep the
+// one request: faster below its MIN (16 MiB).
+// Read when used, never while this file loads: a page or test that loads app.js alone still gets the rest of it.
+const resumableEngine = () => globalThis.KarmaxResumable;
+const RESUMABLE_STORE = 'tavya.resumableUploads.v1';
+function resumableWanted(item, view) {
+  if (String(view || '').startsWith('task:') || item.file.size < resumableEngine().MIN) return false;
+  return item.keep === 'data' || (!!item.plan?.fixed && item.plan.keep === 'data');
+}
+const resumableRecords = () => resumableEngine().records(RESUMABLE_STORE).all();
+const rememberResumable = (record) => resumableEngine().records(RESUMABLE_STORE).remember(record);
+const forgetResumable = (key) => resumableEngine().records(RESUMABLE_STORE).forget(key);
+// The same file (name, size, modified) for the same place.
+function resumableKey(pid, view, where, file) { return [pid, view || '', where, file.size, file.lastModified, file.name].join('\n'); }
+// One tus request, signed in.
+function tusRequest(method, url, options = {}) {
+  return resumableEngine().request(method, url, { ...options, headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
+    ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...options.headers } });
+}
+// Uploads a page left unfinished (a reload, a closed tab), offered once per page
+// and project: choosing the same files again resumes them from what the server
+// has; closing the offer gives them up. Those the server no longer has are forgotten.
+const resumableSending = new Set();
+const resumableOffered = new Set();
+async function offerInterruptedUploads(pid) {
+  if (resumableOffered.has(pid)) return;
+  resumableOffered.add(pid);
+  let records = resumableRecords().filter((record) => record.pid === pid && !resumableSending.has(record.key));
+  if (!records.length) return;
+  let open;
+  try { open = new Set(((await api(`/api/projects/${encodeURIComponent(pid)}/files/uploads`)).uploads || []).map((upload) => upload.upload)); }
+  catch { resumableOffered.delete(pid); return; }
+  const idOf = (record) => decodeURIComponent(String(record.location).split('/').pop());
+  for (const record of records) if (!open.has(idOf(record))) forgetResumable(record.key);
+  records = records.filter((record) => open.has(idOf(record)) && !resumableSending.has(record.key));
+  if (!records.length) return;
+  const what = records.length === 1 ? records[0].name : `${records.length} uploads`;
+  const tray = filesTray(`${what} didn’t finish`, { cancel: () => {
+    for (const record of records) { forgetResumable(record.key); dropFileUpload(pid, idOf(record)); }
+  } });
+  tray.progress(null, records.length === 1 ? 'Choose it again to resume' : records.map((record) => record.name).join(', '));
+  tray.still();
+  tray.action('Resume…', () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.addEventListener('change', () => {
+      const chosen = [...input.files];
+      const pairs = records.map((record) => ({ record, file: chosen.find((file) => file.name === record.name && file.size === record.size
+        && file.lastModified === record.lastModified) })).filter((pair) => pair.file);
+      if (!pairs.length) return toast('Those aren’t the files that were uploading.', true);
+      tray.remove();
+      resumeUploads(pid, pairs);
+    });
+    input.click();
+  }, 'Choose the same files again: they go on from where they stopped');
+}
+async function resumeUploads(pid, pairs) {
+  const controller = new AbortController();
+  const tray = filesTray(`Uploading ${pairs.length === 1 ? pairs[0].record.name : `${pairs.length} files`}`, { cancel: () => controller.abort() });
+  const total = pairs.reduce((sum, pair) => sum + pair.file.size, 0);
+  const sent = new Map();
+  const paint = () => tray.progress(total ? [...sent.values()].reduce((a, b) => a + b, 0) / total : null,
+    `${FV.formatBytes([...sent.values()].reduce((a, b) => a + b, 0))} of ${FV.formatBytes(total)}`);
+  const done = [], failed = [];
+  await Promise.all(pairs.map(async ({ record, file }) => {
+    const row = tray.file(record.name);
+    const control = {};
+    row.onToggle(() => { control.paused = !control.paused; if (control.paused) control.stopPart?.(); else control.resume?.(); row.paused(control.paused); });
+    resumableSending.add(record.key);
+    try {
+      const upload = await sendResumable(pid, record.view, { file, keep: record.keep, dataFolder: record.dataFolder, plan: { keep: 'data', fixed: record.fixed } },
+        record.path, { signal: controller.signal, control, onProgress: (at) => { sent.set(record, at); row.progress(at / file.size); paint(); }, onState: (state) => row.state(state) });
+      done.push({ record, upload });
+    } catch (error) { if (!error.cancelled) failed.push({ record, why: plainError(error.message) }); }
+    finally { row.done(); resumableSending.delete(record.key); }
+  }));
+  if (controller.signal.aborted) { for (const { record } of pairs) { forgetResumable(record.key); dropFileUpload(pid, record.location.split('/').pop()); } return; }
+  const views = [...new Set(done.map(({ record }) => record.view))];
+  try {
+    for (const view of views) {
+      const mine = done.filter(({ record }) => record.view === view);
+      tray.title(`Saving ${mine.length === 1 ? mine[0].record.name : `${mine.length} files`}…`).progress(null);
+      await applyFileChanges(pid, mine.map(({ record, upload }) => ({ op: 'write', path: record.path, upload })), null, { view, refresh: false, quiet: true });
+      for (const { record } of mine) forgetResumable(record.key);
+    }
+  } catch (error) { failed.push(...done.map(({ record }) => ({ record, why: plainError(error.message) }))); done.length = 0; }
+  if (done.length) refreshFilesPage();
+  if (failed.length) tray.end(done.length ? `Uploaded ${done.length} · ${failed.length} left out` : 'Couldn’t upload', { failed: true,
+    items: failed.map(({ record }) => record.path), why: failed[0].why });
+  else tray.end(`Uploaded ${done.length === 1 ? done[0].record.name : `${done.length} files`}`);
+}
+// Send `item` to `where` (its path in Files) as a resumable upload; the upload's
+// id once the server has every byte (resumableEngine().send: pause, retries, progress).
+async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress, onState, control, retryMs } = {}) {
+  const file = item.file;
+  const key = resumableKey(pid, view, where, file);
+  return resumableEngine().send({ file, request, signal, onProgress, onState, control, retryMs, isReadable: fileReadable,
+    location: resumableRecords().find((record) => record.key === key)?.location || null,
+    gone: () => forgetResumable(key),
+    create: async (abort) => {
+      const fields = { path: where, filename: file.name, lastModified: file.lastModified,
+        ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
+      const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
+        { headers: { 'upload-length': String(file.size), 'upload-metadata': resumableEngine().metadataHeader(fields) }, signal: abort });
+      if (made.status !== 201) throw resumableEngine().refused(made);
+      const location = made.header('location');
+      // Remembered until a change writes it (the caller forgets it then): a failed write resumes as a finished upload.
+      rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size: file.size, lastModified: file.lastModified,
+        keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
+      return { location, answer: made };
+    } });
+}
 
 // An upload of any size goes in rounds: each round's files are staged, then
 // saved as one batch (one commit, one data version), so what waits on the
@@ -28322,13 +29126,16 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   const staged = new Map();
   let what = 'files';
   let landed = 0;
+  let first = null;
   // Where it goes is fixed now: moving to another view meanwhile must not move the upload.
   const view = filesShownView();
+  let items = [];
   try {
-    let items = await itemsOrPromise;
+    items = await itemsOrPromise;
     if (tray.cancelled) return;
     if (!items?.length) return tray.remove();
     const top = [...new Set(items.map((item) => FV.parts(item.rel)[0]))];
+    first = top[0];
     what = top.length === 1 ? top[0] : `${items.length.toLocaleString()} files`;
     tray.title(`Preparing ${what}…`);
     const replacing = top.filter((name) => filesNamesHere().has(name));
@@ -28336,18 +29143,19 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     // In a branch view, what is not for Git (secrets, large or ignored files, big folders) is asked about first.
     if (!view.startsWith('task:')) {
       const plans = [];
-      let canKeep = false;
+      let canKeep = false, canKeepSecrets = false;
       for (let at = 0; at < items.length; at += UPLOAD_ROUND.files) {
         const planned = await api(`/api/projects/${encodeURIComponent(pid)}/files/plan${filesViewQuery(view, '?')}`,
           { method: 'POST', body: JSON.stringify({ items: items.slice(at, at + UPLOAD_ROUND.files).map((item) => ({ path: FV.join(dir, item.rel), size: item.file.size })) }) });
         plans.push(...(planned.items || []));
         canKeep = !!planned.canKeep;
+        canKeepSecrets = !!planned.canKeepSecrets;
         if (tray.cancelled) return;
       }
       const byPath = new Map(plans.map((plan) => [plan.path, plan]));
       items = recommendLargeFolders(items.map((item) => ({ ...item, plan: byPath.get(FV.join(dir, item.rel)) || { keep: 'git' } })));
-      if (items.some((item) => item.plan.keep !== 'git' && !item.plan.fixed)) {
-        items = await chooseUploadPlaces(dir, items, canKeep);
+      if (items.some((item) => (item.plan.keep !== 'git' && !item.plan.fixed) || item.plan.secret)) {
+        items = await chooseUploadPlaces(dir, items, canKeep, canKeepSecrets);
         if (!items?.length) return tray.remove();
       }
     }
@@ -28368,6 +29176,37 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      // A big file into data: in parts, resumable (its own row: progress, pause).
+      if (resumableWanted(item, view)) {
+        const row = tray.file(FV.parts(item.rel).pop());
+        const control = {};
+        row.onToggle(() => {
+          control.paused = !control.paused;
+          if (control.paused) control.stopPart?.(); else control.resume?.();
+          row.paused(control.paused);
+        });
+        const key = resumableKey(pid, view, FV.join(dir, item.rel), item.file);
+        resumableSending.add(key);
+        try {
+          const upload = await sendResumable(pid, view, item, FV.join(dir, item.rel), { signal: controller.signal, control,
+            onProgress: (at) => { sent.set(item, at); row.progress(at / item.file.size); paint(); }, onState: (state) => row.state(state) });
+          staged.set(item, { upload, resumable: true });
+          sent.set(item, item.file.size);
+        } catch (error) {
+          if (error.cancelled) throw error;
+          sent.set(item, 0);
+          if (error.unreadable) unreadable.push(item);
+          else refused.push({ item, why: plainError(error.message) });
+        } finally { row.done(); resumableSending.delete(key); }
+        going.delete(item); paint();
+        return;
+      }
+      // A repository keeps its one-request limit: large files belong in data.
+      if (item.file.size > GIT_UPLOAD_MAX) {
+        refused.push({ item, why: 'Too large for Git', tip: LARGE_FILES_TIP });
+        going.delete(item); paint();
+        return;
+      }
       let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -28421,9 +29260,10 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
       const result = await applyFileChanges(pid, changes, null, { view, refresh: false, quiet: true });
       kept ||= fileChangesSummary(result);
       for (const item of ready) if (item.keep === 'data' && item.dataFolder) made.add(item.dataFolder);
+      for (const item of ready) if (resumableWanted(item, view)) forgetResumable(resumableKey(pid, view, FV.join(dir, item.rel), item.file));
       landed += ready.length;
     }
-    const missed = [...names(unreadable), ...refused.map(({ item }) => FV.join(dir, item.rel))];
+    const missed = [...names(unreadable), ...refused.map(({ item, tip }) => tip ? { name: FV.join(dir, item.rel), tip } : FV.join(dir, item.rel))];
     const missedWhy = unreadable.length
       ? `${unreadable.length === 1 ? 'It' : 'They'} changed or moved after you chose ${unreadable.length === 1 ? 'it' : 'them'}. Choose ${unreadable.length === 1 ? 'it' : 'them'} again to upload.`
       : refused[0]?.why || '';
@@ -28437,10 +29277,16 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     // What earlier rounds saved stays: say so, so the rest can follow.
     tray.end(landed ? `Uploaded ${landed.toLocaleString()} files, then stopped` : `Couldn’t upload ${what}`, { failed: true, why });
   } finally {
-    if (landed) refreshFilesPage();
-    for (const { upload } of staged.values())
-      fetch(`/api/projects/${encodeURIComponent(pid)}/files/uploads/${encodeURIComponent(upload)}`,
-        { method: 'DELETE', headers: S.token ? { authorization: `Bearer ${S.token}` } : {} }).catch(() => {});
+    // What came in has the focus.
+    if (landed) { filesFocusAfter(first, dir); refreshFilesPage(); }
+    // A resumable upload is kept unless the person cancelled: the same file resumes it, sent or not.
+    for (const { upload, resumable } of staged.values())
+      if (!resumable || controller.signal.aborted) dropFileUpload(pid, upload);
+    if (controller.signal.aborted) for (const record of resumableRecords().filter((record) => record.pid === pid && record.view === (view || '')
+      && (items || []).some((item) => resumableKey(pid, view, FV.join(dir, item.rel), item.file) === record.key))) {
+      forgetResumable(record.key);
+      dropFileUpload(pid, record.location.split('/').pop());
+    }
   }
 }
 // Where each upload goes, as tavya recommends: Git, data, or a secret. A
@@ -28452,23 +29298,27 @@ function uploadRows(dir, items) {
   const rows = [], folders = new Map();
   for (const item of items) {
     const parts = FV.parts(item.rel);
-    if (parts.length > 1 && item.plan.keep !== 'secret') {
+    if (parts.length > 1 && item.plan.keep !== 'secret' && !item.plan.secret) {
       const name = parts[0];
       let row = folders.get(name);
-      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git' }; folders.set(name, row); rows.push(row); }
+      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git', fixed: true }; folders.set(name, row); rows.push(row); }
       row.items.push(item); row.size += item.file.size;
+      row.fixed &&= !!item.plan.fixed;
       if (item.plan.keep === 'data' && row.keep !== 'data') { row.keep = 'data'; row.why = item.plan.why; }
-    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed });
+    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed,
+      // Inside data a file that looks like credentials starts left out: never uploaded unasked.
+      ...(item.plan.secret ? { secret: true } : {}) });
   }
   return rows;
 }
-function chooseUploadPlaces(dir, items, canKeep) {
+function chooseUploadPlaces(dir, items, canKeep, canKeepSecrets = canKeep) {
   return new Promise((resolve) => {
     const rows = uploadRows(dir, items);
     for (const row of rows) {
       row.recommended = row.keep;
       // Nothing secret may reach Git: without settings access a secret is left out.
       if (!canKeep && row.keep !== 'git' && !row.fixed) { row.keep = row.keep === 'secret' ? 'skip' : 'git'; }
+      if (row.secret) row.keep = 'skip';
     }
     const dialog = document.createElement('dialog');
     dialog.className = 'modal-card files-upload-dialog';
@@ -28480,9 +29330,9 @@ function chooseUploadPlaces(dir, items, canKeep) {
       return `<li class="files-upload-row${row.keep === 'skip' ? ' skipped' : ''}" data-i="${i}">
         <span class="files-icon">${row.folder ? FV.ICONS.directory : FV.ICONS.file}</span>
         <span class="files-upload-name"><span class="files-name" title="${esc(FV.join(dir, row.name))}">${esc(row.name)}${row.folder ? '/' : ''}</span>
-          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${row.recommended !== 'git' && row.why ? ` · ${esc(row.why)}` : ''}</span></span>
+          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${(row.recommended !== 'git' && row.why && !row.fixed) || row.secret ? ` · ${esc(row.why)}` : ''}</span></span>
         <span class="segmented sm files-upload-keep" role="radiogroup" aria-label="Keep ${esc(row.name)} in">${choices.map((keep) => {
-          const disabled = keep !== 'git' && !canKeep && !row.fixed;
+          const disabled = keep !== 'git' && !row.fixed && (!canKeep || (keep === 'secret' && !canKeepSecrets));
           return `<button type="button" role="radio" data-keep="${keep}" aria-checked="${row.keep === keep}" aria-pressed="${row.keep === keep}"${disabled ? ' disabled' : ''}
             title="${esc(disabled ? noAccess : `${KEEP_TIPS[keep]}${keep === row.recommended ? ' (recommended)' : ''}`)}">${KEEP_LABELS[keep]}${keep === row.recommended ? '<span class="files-upload-rec" aria-hidden="true"></span>' : ''}</button>`;
         }).join('')}</span>
@@ -28504,7 +29354,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       if (!row) { if (event.target.closest('.files-upload-cancel')) dialog.close(); return; }
       const choice = event.target.closest('[data-keep]:not(:disabled)');
       if (choice) { row.keep = choice.dataset.keep; paint(); dialog.querySelector(`.files-upload-row[data-i="${rows.indexOf(row)}"] [data-keep="${row.keep}"]`)?.focus(); }
-      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep ? row.recommended : 'git') : 'skip'; paint(); }
+      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep || row.fixed ? row.recommended : 'git') : 'skip'; paint(); }
     });
     dialog.addEventListener('keydown', (event) => event.stopPropagation());
     dialog.addEventListener('close', () => {
@@ -28602,46 +29452,65 @@ function openFilesMenu(at, items, { onClose, className = '' } = {}) {
   setTimeout(() => menu.isConnected && document.addEventListener('pointerdown', menu.outside, true), 0);
   buttons[0]?.focus();
 }
-const FILES_KEYS = { cut: `${modKeyLabel()}X`, copy: `${modKeyLabel()}C`, paste: `${modKeyLabel()}V`, del: 'Del', rename: 'F2' };
-function modKeyLabel() { return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? '⌘' : 'Ctrl+'; }
+// A menu item's keys: the registry's binding for its command.
+function commandKeys(id) {
+  const declared = (S.contributions?.commands || []).find((command) => command.id === id);
+  const binding = declared ? declared.keybinding : HOST_COMMANDS.find((command) => command.id === id)?.key;
+  return binding ? fmtKeys(binding) : '';
+}
 // What can be done to the targets (a row's menu, the open file's ⋯).
 function filesItemMenu(pid) {
+  if (S.filesNode?.trash) return trashMenu(pid);
   const node = S.filesNode, targets = filesTargets();
   const mounted = targets.some((target) => target.mount);
   const writable = !!node?.writable;
   return [
     ...(targets.length === 1 && targets[0].kind !== 'directory' && node.kind === 'directory' ? [{ label: 'Open', run: () => go(filesRoute(pid, targets[0].path)) }] : []),
-    { label: 'Cut', keys: FILES_KEYS.cut, disabled: !writable || mounted, run: () => copyFilesTargets(true) },
-    { label: 'Copy', keys: FILES_KEYS.copy, run: () => copyFilesTargets(false) },
-    ...(node.kind === 'directory' ? [{ label: 'Paste', keys: FILES_KEYS.paste, disabled: !writable || !filesClip(), run: () => pasteFiles(pid) }] : []),
+    { label: 'Cut', keys: commandKeys('files.cut'), disabled: !writable || mounted, run: () => copyFilesTargets(true) },
+    { label: 'Copy', keys: commandKeys('files.copy'), run: () => copyFilesTargets(false) },
+    ...(node.kind === 'directory' ? [{ label: 'Paste', keys: commandKeys('files.paste'), disabled: !writable || !filesClip(), run: () => pasteFiles(pid) }] : []),
     '-',
-    { label: 'Rename', keys: FILES_KEYS.rename, disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
-    { label: 'Delete', keys: FILES_KEYS.del, disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    { label: 'Rename', keys: commandKeys('files.rename'), disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
+    { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    ...((bookmark, versions) => [...bookmark, ...(versions.length && !bookmark.length ? ['-'] : []), ...versions])(filesBookmarkItem(pid), filesVersionsItem(pid)),
+    ...filesAgentItems(pid, filesShownView() ? [] : targets.filter((target) => target.kind === 'file' || target.kind === 'directory')),
+    ...filesAutomateItem(pid),
     ...offlineMenuItems(pid),
   ];
 }
 function filesFolderMenu(pid) {
   return [
-    { label: 'New file', keys: 'T', run: () => newFilesItem(pid, false) },
-    { label: 'New folder', keys: 'F', run: () => newFilesItem(pid, true) },
-    { label: 'Upload files', keys: 'U', run: () => pickFilesToUpload(pid, false) },
+    { label: 'New file', keys: commandKeys('files.newFile'), run: () => newFilesItem(pid, false) },
+    { label: 'New folder', keys: commandKeys('files.newFolder'), run: () => newFilesItem(pid, true) },
+    { label: 'Upload files', keys: commandKeys('files.upload'), run: () => pickFilesToUpload(pid, false) },
     { label: 'Upload a folder', run: () => pickFilesToUpload(pid, true) },
+    ...filesImportMenuItems(pid),
     '-',
-    { label: 'Paste', keys: FILES_KEYS.paste, disabled: !filesClip(), run: () => pasteFiles(pid) },
+    { label: 'Paste', keys: commandKeys('files.paste'), disabled: !filesClip(), run: () => pasteFiles(pid) },
+    // The folder itself (wiki features/project-files § Ask and tasks on files).
+    ...(S.filesNode?.path && !filesShownView() ? filesAgentItems(pid, [{ path: S.filesNode.path, kind: 'directory' }]) : []),
   ];
+}
+
+// Upload: files or a folder, from the menu under its button.
+function openFilesUploadMenu(pid) {
+  const at = $('#files-upload');
+  if (!at) return pickFilesToUpload(pid, false);
+  openFilesMenu(at, [{ label: 'Files', run: () => pickFilesToUpload(pid, false) }, { label: 'A folder', run: () => pickFilesToUpload(pid, true) },
+    ...filesImportMenuItems(pid)]);
 }
 
 // ── the page's tools and rows ──
 function filesActionsHtml(node) {
   const view = filesShownView();
   const folder = node.kind === 'directory' && node.writable;
-  const tool = (id, label, icon, shortcut, keys) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(label)} (${keys})" aria-label="${esc(label)}">${icon}</button>`;
+  const tool = (id, label, icon, shortcut) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(commandHint(label, shortcut))}" aria-label="${esc(label)}">${icon}</button>`;
   const terminal = view.startsWith('task:') && node.writable;
-  return `${folder ? tool('files-new-file', 'New file', FM_ICON.newFile, 'files.newFile', 'T') + tool('files-new-folder', 'New folder', FM_ICON.newFolder, 'files.newFolder', 'F')
-      + tool('files-upload', 'Upload', FM_ICON.upload, 'files.upload', 'U') : ''}
+  return `${folder ? tool('files-new-file', 'New file', FM_ICON.newFile, 'files.newFile') + tool('files-new-folder', 'New folder', FM_ICON.newFolder, 'files.newFolder')
+      + tool('files-upload', 'Upload', FM_ICON.upload, 'files.upload') : ''}
     ${node.kind !== 'directory' && node.path ? `<button type="button" class="btn sm icon" id="files-more" title="More" aria-label="More" aria-haspopup="menu">${FM_ICON.more}</button>` : ''}
     ${terminal ? `<button type="button" class="btn sm icon${S.filesTermOpen ? ' active' : ''}" id="files-terminal" data-shortcut="files.terminal" aria-pressed="${!!S.filesTermOpen}"
-      title="Terminal (Ctrl+\`)" aria-label="Terminal">${FM_ICON.terminal}</button>` : ''}`;
+      title="${esc(commandHint('Terminal', 'files.terminal'))}" aria-label="Terminal">${FM_ICON.terminal}</button>` : ''}`;
 }
 
 function wireFileManager(pid, node) {
@@ -28649,23 +29518,22 @@ function wireFileManager(pid, node) {
   if (actions) actions.innerHTML = filesActionsHtml(node);
   $('#files-new-file')?.addEventListener('click', () => newFilesItem(pid, false));
   $('#files-new-folder')?.addEventListener('click', () => newFilesItem(pid, true));
-  $('#files-upload')?.addEventListener('click', (event) => openFilesMenu(event.currentTarget, [
-    { label: 'Files', run: () => pickFilesToUpload(pid, false) }, { label: 'A folder', run: () => pickFilesToUpload(pid, true) }]));
+  $('#files-upload')?.addEventListener('click', () => openFilesUploadMenu(pid));
   $('#files-more')?.addEventListener('click', (event) => openFilesMenu(event.currentTarget, filesItemMenu(pid)));
   $('#files-terminal')?.addEventListener('click', () => toggleFilesTerminal());
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  const list = body.querySelector('.files-list');
+  wireFilesRows();
   paintFilesSelection();
+  // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
+  if (body.dataset.managed) return;
+  body.dataset.managed = '1';
   // ⌘/Ctrl-click toggles a row, Shift-click selects a range; a plain click opens it.
-  list?.addEventListener('click', (event) => {
+  body.addEventListener('click', (event) => {
     const row = event.target.closest('.files-row');
     if (!row || event.target.closest('.files-more')) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey) { event.preventDefault(); selectFilesRow(row.dataset.name, { toggle: event.metaKey || event.ctrlKey, range: event.shiftKey }); }
-  });
-  body.querySelectorAll('.files-row').forEach((row) => {
-    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
   body.addEventListener('click', (event) => {
     const more = event.target.closest('.files-more');
@@ -28683,7 +29551,9 @@ function wireFileManager(pid, node) {
       return openFilesMenu({ x: event.clientX, y: event.clientY }, filesItemMenu(pid));
     }
     clearFilesSelection();
-    if (node.writable) openFilesMenu({ x: event.clientX, y: event.clientY }, filesFolderMenu(pid));
+    // A folder you may only read (a share to view) still offers Ask about this… and Start a task with it….
+    const items = node.writable ? filesFolderMenu(pid) : node.path && !filesShownView() ? filesAgentItems(pid, [{ path: node.path, kind: 'directory' }]).slice(1) : [];
+    if (items.length) openFilesMenu({ x: event.clientX, y: event.clientY }, items);
   });
   if (!node.writable) return;
   // Drop files or folders here (onto a folder's row: into it).
@@ -28701,39 +29571,477 @@ function wireFileManager(pid, node) {
   });
 }
 
-// Keys and the clipboard on the Files page (not while typing, in a dialog or the terminal).
+// Each row's (or tile's) ⋯.
+function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  rows.forEach((row) => {
+    if (row.querySelector('.files-more')) return;
+    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
+  });
+}
+
+// ── Files: the keyboard (wiki features/project-files § Keyboard) ──
+// Every key is a registry command (HOST_COMMANDS `files.*`, and the moves in
+// allCommands' grammar), so the ? panel, the chord hints and the tooltips name
+// it. Typing a name in the list jumps to it (filesTypeAhead, before dispatch).
+const FILES_FOCUS_KEPT = 300;
+// jump: the name typed in the list ({ place, name }); toArtifacts: g a is on its way there.
+const filesKeyState = { focus: new Map(), next: null, filter: null, jump: null, toArtifacts: null, erasing: false, roving: null };
+
+// Not while typing, in a dialog, a menu or the terminal.
+function filesKeyTarget(el) {
+  return !el?.closest?.('input, textarea, select, [contenteditable], .term-screen, #files-editor, #files-term');
+}
+function filesKeysHere(offline = false) {
+  if (!(isFilesTab() || (offline && S.tab === 'offline')) || !$('#files-page')) return false;
+  if (filesCovered() || $('#overlay-root')?.childElementCount || $('#modal-root')?.childElementCount) return false;
+  return filesKeyTarget(document.activeElement);
+}
+// A dialog, a menu or a modal is open over the page. They are all children of
+// <body>: looking there, not through the document, keeps a key cheap beside a
+// folder of tens of thousands of rows (each command asks, every keydown).
+function filesCovered() {
+  for (const el of document.body.children) {
+    if ((el.tagName === 'DIALOG' && el.open) || el.classList.contains('files-menu') || el.classList.contains('modal-overlay')) return true;
+  }
+  return false;
+}
+// Keys and the clipboard on the Files page, for a place the manager knows.
 function filesKeysApply(event) {
-  if (!isFilesTab() || !$('#files-page') || !S.filesNode || document.querySelector('dialog[open], .files-menu')) return false;
-  if ($('#overlay-root')?.childElementCount || $('#modal-root')?.childElementCount) return false;
-  const t = event.target;
-  if (t?.closest?.('input, textarea, select, [contenteditable], .term-screen, #files-editor')) return false;
+  return !!S.filesNode && filesKeysHere() && filesKeyTarget(event.target);
+}
+// The folder's rows, when one shows.
+function filesListing() {
+  const body = $('#files-body');
+  return body?.querySelector('.files-list') ? body : null;
+}
+// The rows that show (a filter hides the rest), as links, in order.
+function filesRows() { return [...($('#files-body')?.querySelectorAll('.files-row:not([hidden])') || [])]; }
+function filesRowLinks() { return filesRows().map((row) => row.querySelector('.files-link')); }
+// The folder's listing (web/file-view.js listingOf): every entry shown, in
+// order, though a big folder draws only the rows near the screen. null for a
+// list drawn otherwise (Trash), which the rows themselves describe.
+function filesListingView() { return FV.listingOf($('#files-body')); }
+function filesShownNames() {
+  const view = filesListingView();
+  return view ? view.shown.map((entry) => entry.name) : filesRows().map((row) => row.dataset.name);
+}
+// The first row's link (drawn for it if need be).
+function filesFirstLink() { const view = filesListingView(); return view ? view.reveal(0) : filesRowLinks()[0]; }
+// Rows a big folder just drew: the selection, a ⋯, the bookmark and offline marks.
+function paintFilesRows(rows) {
+  wireFilesRows(rows);
+  paintFilesSelection(rows);
+  paintOfflineRows(rows);
+  paintFilesBookmarkRows(rows);
+  paintFilesAutomationRows(rows);
+}
+// Tiles (Grid or Photos): what the listing was drawn as.
+function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
+function filesFocusedRow() { return document.activeElement?.closest?.('#files-body .files-row') || null; }
+const filesRowName = (link) => link.closest('.files-row').dataset.name;
+// The arrows and Home/End move in the listing when it has the focus, nothing
+// has, or a button of the page's bar does (just chose Grid: ↓ goes into it).
+function filesInListing() {
+  const listing = filesListing(), active = document.activeElement;
+  return !!listing && filesKeysHere() && (!active || active === document.body || listing.contains(active) || !!active.closest?.('.files-bar'));
+}
+function filesFocusLink(link) {
+  if (!link) return;
+  link.focus({ focusVisible: true });
+  link.scrollIntoView?.({ block: 'nearest' });
+}
+function filesFocusName(name) {
+  const view = filesListingView();
+  if (view) return filesFocusLink(view.reveal(view.indexOf(name)));
+  filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name));
+}
+function filesHasSelection() { const sel = filesSelection(); return !!S.filesNode && sel.dir === S.filesNode.path && sel.names.size > 0; }
+
+// Move the focus (`dir`: see FV.moveTarget); with Shift, the selection follows from its anchor.
+function filesMove(dir, extend = false) {
+  const from = filesFocusedRow();
+  const view = filesListingView(), page = Math.max(200, innerHeight * 0.85);
+  // A folder's listing knows its layout: the move is arithmetic, then that row is drawn.
+  const target = view ? view.reveal(view.move(from ? Number(from.dataset.i) : -1, dir, page)) : filesNearMove(from, dir) || (() => {
+    const links = filesRowLinks();
+    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), page);
+  })();
+  if (!target) return;
+  if (extend && S.filesNode?.kind === 'directory') {
+    const sel = filesSelection();
+    if (sel.dir !== S.filesNode.path || !sel.names.size || !sel.anchor) { sel.dir = S.filesNode.path; sel.names = new Set(); sel.anchor = from?.dataset.name ?? filesRowName(target); }
+    selectFilesRow(filesRowName(target), { range: true });
+  }
+  filesFocusLink(target);
+}
+
+// A step to a neighbouring row of a list (or Home/End) without gathering every
+// row: a key stays cheap in a folder of tens of thousands. null: work it out in full.
+function filesNearMove(from, dir) {
+  if (filesTiled()) return null;
+  const list = $('#files-body .files-list');
+  if (!list) return null;
+  const shown = (row) => row && !row.hidden;
+  let row = null;
+  if (dir === 'home') { row = list.firstElementChild; while (row && !shown(row)) row = row.nextElementSibling; }
+  else if (dir === 'end') { row = list.lastElementChild; while (row && !shown(row)) row = row.previousElementSibling; }
+  else if (from && ['next', 'down', 'prev', 'up'].includes(dir)) {
+    const forward = dir === 'next' || dir === 'down';
+    row = from;
+    do row = forward ? row.nextElementSibling : row.previousElementSibling; while (row && !shown(row));
+    row ||= from; // at an end: stay
+  }
+  return row?.querySelector('.files-link') || null;
+}
+
+// A name's first match among the rows, from what was typed (case aside); the
+// same letter again goes on to the next name it starts. -1: nothing starts so.
+// Linear in the names: a camera folder holds tens of thousands.
+function typeAheadPick(names, query) {
+  const q = String(query).toLowerCase();
+  const starts = (name, prefix) => String(name).toLowerCase().startsWith(prefix);
+  const exact = names.findIndex((name) => starts(name, q));
+  if (exact >= 0 || q.length < 2 || [...q].some((ch) => ch !== q[0])) return exact;
+  let count = 0;
+  for (const name of names) if (starts(name, q[0])) count++;
+  if (!count) return -1;
+  let skip = (q.length - 1) % count;
+  return names.findIndex((name) => starts(name, q[0]) && skip-- === 0);
+}
+// What a row is called where a person sees it ("Memory" for the wiki's folder).
+const filesRowLabel = (row) => row.dataset.label || row.dataset.name;
+// Typing in the file list (a row has the focus): true when the key was taken.
+// Owner 2026-12-12: a typed name has no timeout. It shows in a chip at the top
+// of the list ("Jump: rep") and stays until Esc, a click, the focus leaving the
+// list or another folder. The rule depends only on whether a name shows, never
+// on the folder's names: with none, lowercase letters, digits and punctuation
+// start one, while Shift+letters and Space are commands at once; with one,
+// every printable key but / and ? types on (Shift+T is a T), Backspace edits
+// it, ↑ ↓ ↵ act on the row and keep it. Shift+Space always selects.
+function filesTypeAhead(e) {
+  if (isBareModifier(e.key)) return false;
+  const name = filesJumpName();
+  if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey && filesFocusedRow() && filesKeysHere()) {
+    if (name) { e.preventDefault(); filesKeyState.erasing = true; filesTypeName(name.slice(0, -1)); return true; }
+    // Held down past the name's last letter: never on up a folder.
+    if (e.repeat && filesKeyState.erasing) { e.preventDefault(); return true; }
+    filesKeyState.erasing = false;
+    return false;
+  }
+  filesKeyState.erasing = false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) return false;
+  if (e.key === '/' || e.key === '?') return false;
+  if (e.key === ' ' && (e.shiftKey || !name)) return false;
+  if (!name && /\p{Lu}/u.test(e.key)) return false;
+  e.preventDefault();
+  filesTypeName(name + e.key);
   return true;
 }
+// The name shown in this folder ('' for none).
+function filesJumpName() {
+  const jump = filesKeyState.jump;
+  return jump && jump.place === filesFocusPlace() ? jump.name : '';
+}
+// Show `query` and go to the first row it starts (nothing moves when none does).
+function filesTypeName(query) {
+  filesKeyState.jump = query ? { place: filesFocusPlace(), name: query } : null;
+  let at = 0;
+  if (query) {
+    const view = filesListingView();
+    if (view) {
+      at = typeAheadPick(view.names(), query);
+      if (at >= 0) filesFocusLink(view.reveal(at));
+    } else {
+      const rows = filesRows();
+      at = typeAheadPick(rows.map(filesRowLabel), query);
+      if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+    }
+  }
+  // The chip changes after the move: changed before it, the move's scroll would lay out a huge folder again.
+  showFilesJump();
+  $('#files-jump')?.classList.toggle('miss', at < 0);
+}
+function clearFilesJump() {
+  if (!filesKeyState.jump) return;
+  filesKeyState.jump = null;
+  showFilesJump();
+}
+// The chip at the top of the list: kept through a re-draw of the same folder.
+function showFilesJump() {
+  const name = filesJumpName();
+  let chip = $('#files-jump');
+  if (!name) { chip?.parentElement?.remove(); return; }
+  if (!chip) {
+    const body = $('#files-body');
+    if (!body) return;
+    body.insertAdjacentHTML('beforebegin', `<div class="files-jump-pin"><div class="files-jump" id="files-jump" role="status" title="Esc clears"><span class="files-jump-k">Jump:</span> <span class="files-jump-q"></span></div></div>`);
+    chip = $('#files-jump');
+  }
+  chip.querySelector('.files-jump-q').textContent = name;
+}
+// A click anywhere, or the focus leaving the list (to the page, a field, a dialog or the window's edge), drops the name.
+function filesJumpLeave(e) {
+  if (!filesKeyState.jump) return;
+  if (e.type === 'focusout' && (!e.target?.closest?.('#files-body') || e.relatedTarget?.closest?.('#files-body'))) return;
+  clearFilesJump();
+}
+
+// Where the focus goes when a folder is drawn: what a change made or left next,
+// else the folder you came up from, else the row you were on here last.
+function filesFocusPlace(path) {
+  const page = $('#files-page');
+  return page ? [page.dataset.scope, page.dataset.project, page.dataset.view, path ?? page.dataset.path].join('\n') : '';
+}
+function filesFocusAfter(name, path) { if (name) filesKeyState.next = { place: filesFocusPlace(path), name }; }
+function filesFocusWanted(body, path, from) {
+  const place = filesFocusPlace(path);
+  const next = filesKeyState.next?.place === place ? filesKeyState.next.name : null;
+  if (next) filesKeyState.next = null;
+  const active = document.activeElement;
+  // Never taken from a field, the terminal or a dialog that has it.
+  if (active && active !== document.body && !body.contains(active)) return null;
+  return next || from || filesKeyState.focus.get(place) || null;
+}
+// One row link is in the Tab order (the one you were on): Tab and Shift+Tab leave the list.
+function filesRove(link) {
+  if (!link || filesKeyState.roving === link) return;
+  if (filesKeyState.roving?.isConnected) filesKeyState.roving.tabIndex = -1;
+  link.tabIndex = 0;
+  filesKeyState.roving = link;
+}
+function rememberFilesFocus(event) {
+  const row = event.target.closest?.('#files-body .files-row');
+  if (!row) return;
+  filesRove(event.target.closest('.files-link'));
+  const place = filesFocusPlace(), kept = filesKeyState.focus;
+  kept.delete(place);
+  kept.set(place, row.dataset.name);
+  if (kept.size > FILES_FOCUS_KEPT) kept.delete(kept.keys().next().value);
+}
+
+// Up a folder (Backspace, ←, Esc from a file): the folder you left keeps the focus.
+function filesUpTarget() {
+  const page = $('#files-page');
+  if (!page) return null;
+  if (page.dataset.view === 'offline') return offlineState().pin ? 'offline' : null;
+  if (page.dataset.view === 'trash') return null;
+  return filesUpRoute(page.dataset.project, page.dataset.path);
+}
+// Where Up goes, as a place (a registry command's href: a tapped Shift opens it in a new tab).
+function filesUpHref() {
+  const up = filesUpTarget();
+  return up && up !== 'offline' ? up : null;
+}
+function filesGoUp() {
+  const up = filesUpTarget();
+  if (up === 'offline') offlineUp();
+  else if (up) go(up);
+}
+function filesFileShown() { return filesKeysHere() && !!S.filesNode && S.filesNode.kind !== 'directory' && !$('#files-editor'); }
+// ← and → step through files only where the file shown does not use them: never
+// in a PDF, a video or the editor, nor with the focus in something that scrolls sideways.
+function filesStepKeysFree() {
+  const body = $('#files-body');
+  if (!filesFileShown() || !body || body.querySelector('.files-pdf, video, audio')) return false;
+  const active = document.activeElement;
+  return !active || active === document.body || !body.contains(active) || !scrollsSideways(active, body);
+}
+// The next or previous file of the open file's folder, as the folder shows them (round).
+async function filesStepFile(delta) {
+  const node = S.filesNode, pid = filesProjectId();
+  if (!node || node.kind === 'directory' || !pid) return;
+  const dir = FV.parent(node.path), name = FV.parts(node.path).pop();
+  let folder;
+  try { folder = await filesLoad(pid, dir); } catch (error) { return filesFail(error); }
+  if (S.filesNode !== node || folder?.kind !== 'directory') return;
+  const entries = filesLayoutFor(pid, dir) === 'photos' ? FV.photoEntries(folder.entries) : FV.sortEntries(folder.entries || [], filesSortPref());
+  const files = entries.filter((entry) => entry.kind !== 'directory');
+  const at = files.findIndex((entry) => entry.name === name);
+  if (at < 0 || files.length < 2) return;
+  // Stepping is not a journey: Back still leaves the viewer.
+  go(filesRoute(pid, FV.join(dir, files[(at + delta + files.length) % files.length].name)), { replace: true });
+}
+
+// Space: the focused file in the viewer, over the folder's files as shown; ← → step,
+// Space or Esc closes it onto the file shown last.
+const FILES_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024;
+async function openFilesPreview(pid, node, name) {
+  const view = filesListingView();
+  const files = view ? view.shown.filter((entry) => entry.kind === 'file').map((entry) => entry.name)
+    : filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file').map((row) => row.dataset.name);
+  const at = files.indexOf(name);
+  if (at < 0) return;
+  const sizes = new Map((node.entries || []).map((entry) => [entry.name, entry.size]));
+  const load = async (i) => {
+    const entry = { name: files[i], kind: 'file', size: sizes.get(files[i]) };
+    const where = FV.join(node.path, entry.name);
+    const url = filesApi(pid, where, true);
+    const item = { name: entry.name, path: filesShownPath(pid, where), url, links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
+    if (FV.isPhoto(entry)) return { ...item, view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image' };
+    if (/\.pdf$/i.test(entry.name)) return { ...item, view: 'pdf' };
+    if (/\.(?:mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i.test(entry.name)) return { ...item, view: 'audio' };
+    if ((entry.size ?? 0) > FILES_PREVIEW_TEXT_BYTES) return { ...item, view: null };
+    const res = await fetch(url, { headers: S.token ? { authorization: `Bearer ${S.token}` } : {} });
+    if (!res.ok) throw new Error(FV.statusText(res.status));
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // A NUL near the start: not text.
+    if (bytes.subarray(0, 8192).includes(0)) return { ...item, view: null };
+    return { ...item, view: /\.(?:md|markdown)$/i.test(entry.name) ? 'markdown' : 'text', text: new TextDecoder().decode(bytes) };
+  };
+  const first = await load(at);
+  return showArtifactViewer({ ...first, spaceCloses: true, onClose: (shown) => filesFocusName(shown.name),
+    ...(files.length > 1 ? { gallery: { order: files.map((_, i) => i), at, load } } : {}) });
+}
+
+// `/`: the folder's rows narrowed to the names holding what is typed.
+// (Searching inside files, when it comes, offers itself from here: filesFind.)
+function openFilesFilter({ focus = true } = {}) {
+  const body = filesListing();
+  if (!body) return;
+  let box = $('#files-filter');
+  if (!box) {
+    body.insertAdjacentHTML('beforebegin', `<div class="files-filter" id="files-filter" role="search">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="files-filter-input" type="search" placeholder="Filter this folder" aria-label="Filter this folder by name" title="Names holding this. ↓ goes to them; Esc shows everything." autocomplete="off" spellcheck="false">
+      <span class="files-filter-count" id="files-filter-count" aria-live="polite"></span>
+      <button type="button" class="icon-btn files-filter-close" id="files-filter-close" title="Show everything (Esc)" aria-label="Clear the filter">${ICON.dismiss}</button></div>`);
+    box = $('#files-filter');
+    const input = box.querySelector('input');
+    input.value = filesKeyState.filter?.place === filesFocusPlace() ? filesKeyState.filter.query : '';
+    input.addEventListener('input', () => { filesKeyState.filter = { place: filesFocusPlace(), query: input.value }; filesFind(input.value); });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeFilesFilter(); }
+      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesFirstLink()); }
+    });
+    box.querySelector('#files-filter-close').addEventListener('click', () => closeFilesFilter());
+  }
+  filesFind(box.querySelector('input').value);
+  if (focus) { box.querySelector('input').focus(); box.querySelector('input').select(); }
+}
+function closeFilesFilter() {
+  const had = filesFocusedRow()?.dataset.name;
+  filesKeyState.filter = null;
+  $('#files-filter')?.remove();
+  filesFind('');
+  const view = filesListingView();
+  if (view) {
+    const at = [had, filesKeyState.focus.get(filesFocusPlace())].map((name) => (name == null ? -1 : view.indexOf(name))).find((i) => i >= 0);
+    return filesFocusLink(view.reveal(at ?? 0));
+  }
+  const links = filesRowLinks();
+  filesFocusLink(links.find((link) => filesRowName(link) === had) || links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
+}
+// Show the rows whose names hold `query` (case aside); a day of Photos with none goes too.
+function filesFind(query) {
+  const q = String(query || '').trim().toLowerCase();
+  // A folder's listing narrows its entries and draws those near the screen.
+  const view = filesListingView();
+  if (view) {
+    const shown = view.filter(q);
+    // What a filter hides is not selected: a Delete acts only on what shows.
+    const sel = filesSelection();
+    if (q && sel.names.size) {
+      const before = sel.names.size;
+      for (const name of [...sel.names]) if (view.indexOf(name) < 0) sel.names.delete(name);
+      if (sel.names.size !== before) paintFilesSelection();
+    }
+    const count = $('#files-filter-count');
+    if (count) count.textContent = q ? `${shown} of ${view.all.length}` : '';
+    if (!filesKeyState.roving?.isConnected) filesRove(filesRows()[0]?.querySelector('.files-link'));
+    return shown;
+  }
+  const rows = [...document.querySelectorAll('#files-body .files-row')];
+  let shown = 0;
+  for (const row of rows) {
+    const hide = !!q && !filesRowLabel(row).toLowerCase().includes(q);
+    if (row.hidden !== hide) row.hidden = hide;
+    if (!hide) shown++;
+  }
+  document.querySelectorAll('#files-body .files-day').forEach((day) => { day.hidden = !day.querySelector('.files-row:not([hidden])'); });
+  // What a filter hides is not selected: a Delete acts only on what shows.
+  const sel = filesSelection();
+  if (q && sel.names.size && rows.some((row) => row.hidden && sel.names.has(row.dataset.name))) {
+    for (const row of rows) if (row.hidden) sel.names.delete(row.dataset.name);
+    paintFilesSelection();
+  }
+  const count = $('#files-filter-count');
+  if (count) count.textContent = q ? `${shown} of ${rows.length}` : '';
+  // The list's tab stop is a row that shows.
+  if (filesKeyState.roving?.closest('.files-row')?.hidden) filesRove(filesRows()[0]?.querySelector('.files-link'));
+  return shown;
+}
+
+// `g a`: the Files page's Artifacts (the project's, or the organization's).
+function filesArtifactsHref() { return S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''); }
+function goFilesArtifacts() {
+  const page = $('#files-page');
+  filesKeyState.toArtifacts = true;
+  if (page && !page.dataset.path && !page.dataset.view && $('#files-artifacts')) return jumpToFilesArtifacts();
+  go(filesArtifactsHref());
+}
+function jumpToFilesArtifacts() {
+  const section = $('#files-artifacts');
+  if (!filesKeyState.toArtifacts || !section?.dataset.loaded) return;
+  filesKeyState.toArtifacts = null;
+  if (section.hidden) return toast('No artifacts here yet');
+  section.scrollIntoView({ block: 'start' });
+  section.querySelector('.gallery-tile')?.focus({ focusVisible: true });
+}
+
+function selectAllFiles() {
+  const sel = filesSelection();
+  sel.dir = S.filesNode.path;
+  sel.names = new Set(filesShownNames());
+  paintFilesSelection();
+}
+function openFilesRowMenu() {
+  const pid = filesProjectId(), row = filesFocusedRow();
+  if (row) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); openFilesMenu(row, filesItemMenu(pid)); }
+  else if (S.filesNode?.writable && S.filesNode.kind === 'directory') openFilesMenu($('#files-actions') || document.body, filesFolderMenu(pid));
+}
+
+// The moves (interaction grammar, like the task list's j/k): host-owned, in
+// allCommands; the ? panel sums them up in a row each.
+function filesMoveCommands() {
+  const here = filesInListing();
+  const grid = here && filesTiled();
+  const row = here ? filesFocusedRow() : null;
+  const out = [];
+  // A move shows itself (the focus goes there): no echo of its key, which would also cost a layout beside a huge folder.
+  const move = (id, key, title, dir, available = here) => {
+    out.push({ id: `files.move.${id}`, title, keybinding: key, group: 'Files', palette: false, help: false, echo: false, available, run: () => filesMove(dir) });
+    out.push({ id: `files.extend.${id}`, title: `Select to ${title.toLowerCase()}`, keybinding: `shift+${key}`, group: 'Files', palette: false, help: false, echo: false, available, run: () => filesMove(dir, true) });
+  };
+  move('down', 'ArrowDown', 'Down', 'down');
+  move('up', 'ArrowUp', 'Up', 'up');
+  move('home', 'Home', 'First', 'home');
+  move('end', 'End', 'Last', 'end');
+  move('pageDown', 'PageDown', 'A screen down', 'pageDown');
+  move('pageUp', 'PageUp', 'A screen up', 'pageUp');
+  // Tiles go sideways; in a list → goes into a folder and ← goes up.
+  move('right', 'ArrowRight', 'Next', 'next', grid);
+  move('left', 'ArrowLeft', 'Previous', 'prev', grid);
+  out.push({ id: 'files.into', title: 'Open the folder', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false,
+    available: here && !grid && row?.dataset.kind === 'directory', href: () => row?.querySelector('.files-link')?.getAttribute('href') || null,
+    run: () => row.querySelector('.files-link').click() });
+  out.push({ id: 'files.out', title: 'Up a folder', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false,
+    available: here && !grid && !!filesUpTarget(), href: filesUpHref, run: filesGoUp });
+  // A file: → and ← step where it does not use them.
+  const step = filesStepKeysFree();
+  out.push({ id: 'files.nextFile.arrow', title: 'Next file', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(1) });
+  out.push({ id: 'files.prevFile.arrow', title: 'Previous file', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(-1) });
+  out.push({ id: 'files.delete.mac', title: 'Delete', keybinding: 'meta+Backspace', group: 'Files', palette: false, help: false,
+    available: filesKeysHere() && !!S.filesNode?.writable, run: () => deleteFilesTargets(filesProjectId()) });
+  out.push({ id: 'files.deleteForever.mac', title: 'Delete forever', keybinding: 'meta+Backspace', group: 'Files', palette: false, help: false,
+    available: filesTrashHere() && trashTargets().some((item) => item.mayChange), run: () => deleteTrashForever(filesProjectId()) });
+  for (const [id, key] of [['files.menu.key', 'ContextMenu'], ['files.menu.shift', 'shift+F10']])
+    out.push({ id, title: 'Menu', keybinding: key, group: 'Files', palette: false, help: false, available: filesKeysHere() && !!S.filesNode, run: openFilesRowMenu });
+  return out;
+}
+
 function installFileManagerKeys() {
   if (installFileManagerKeys.done) return;
   installFileManagerKeys.done = true;
-  document.addEventListener('keydown', (event) => {
-    if (event.defaultPrevented || !filesKeysApply(event)) return;
-    const pid = filesProjectId(), mod = event.metaKey || event.ctrlKey;
-    const row = event.target.closest?.('#files-body .files-row');
-    if ((event.key === 'Delete' || (event.key === 'Backspace' && event.metaKey)) && !event.altKey) { event.preventDefault(); deleteFilesTargets(pid); return; }
-    if (event.key === 'F2') { event.preventDefault(); renameFilesTarget(pid); return; }
-    if (mod && event.key.toLowerCase() === 'a' && S.filesNode.kind === 'directory' && !event.shiftKey) {
-      event.preventDefault();
-      const sel = filesSelection();
-      sel.dir = S.filesNode.path;
-      sel.names = new Set([...document.querySelectorAll('#files-body .files-row')].map((r) => r.dataset.name));
-      paintFilesSelection();
-      return;
-    }
-    if (event.key === ' ' && row && !mod) { event.preventDefault(); selectFilesRow(row.dataset.name, { toggle: true }); return; }
-    if (event.key === 'Escape' && filesSelection().names.size) clearFilesSelection();
-    if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
-      event.preventDefault();
-      if (row) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); openFilesMenu(row, filesItemMenu(pid)); }
-      else if (S.filesNode.writable && S.filesNode.kind === 'directory') openFilesMenu($('#files-actions') || document.body, filesFolderMenu(pid));
-    }
-  });
   const textSelected = () => !!window.getSelection?.()?.toString();
   document.addEventListener('copy', (event) => { if (filesKeysApply(event) && !textSelected() && copyFilesTargets(false, event)) event.preventDefault(); });
   document.addEventListener('cut', (event) => { if (filesKeysApply(event) && !textSelected() && copyFilesTargets(true, event)) event.preventDefault(); });
@@ -28747,7 +30055,7 @@ function installFileManagerKeys() {
 
 // ── editing a text file ──
 function filesEditButtonHtml() {
-  return `<button type="button" class="btn sm icon" id="files-edit" data-shortcut="files.edit" title="Edit (E)" aria-label="Edit">${FM_ICON.edit}</button>`;
+  return `<button type="button" class="btn sm icon" id="files-edit" data-shortcut="files.edit" title="${esc(commandHint('Edit', 'files.edit'))}" aria-label="Edit">${FM_ICON.edit}</button>`;
 }
 function wireFilesEditButton(pid, node, body, text) {
   S.filesText = { path: node.path, text };
@@ -28762,7 +30070,7 @@ function openFilesEditor(pid, node, text, offline = null) {
   body.innerHTML = `<div class="files-file files-editor" id="files-editor">
     <div class="files-file-head"><span class="files-file-name">${esc(name)}</span><span class="files-file-meta" id="files-edit-state"></span><span class="files-spacer"></span>
       <button type="button" class="btn sm" id="files-edit-cancel" title="Cancel (Esc)">Cancel</button>
-      <button type="button" class="btn sm primary" id="files-edit-save" data-submit title="Save (${modKeyLabel()}S)">Save</button></div>
+      <button type="button" class="btn sm primary" id="files-edit-save" data-submit title="Save (${esc(fmtKeys('meta+s'))})">Save</button></div>
     <textarea class="files-edit-area" id="files-edit-area" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Contents of ${esc(name)}"></textarea></div>`;
   const area = body.querySelector('#files-edit-area');
   area.value = text;
@@ -28870,11 +30178,12 @@ function toggleFilesTerminal() {
 // unfinished tasks attach now, and what done ones left (a file in a
 // repository as it is there now; gone once deleted there). Newest first;
 // opening one steps through them all in the Review viewer.
+// The server reads the bookmarked files of this first page live (artifact-gallery.ts GALLERY_FIRST_PAGE).
 const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${conceptTip('artifact', 'Bookmarked messages are here too.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title" data-shortcut="files.artifacts">Artifacts ${conceptTip('artifact', 'Bookmarked messages, files and folders are here too.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -28896,11 +30205,26 @@ async function loadArtifactGallery(scope) {
   const section = $('#files-artifacts');
   if (!section) return;
   let items;
-  try { items = await artifactGallery(scope); } catch { return; }
-  if (!section.isConnected || !items.length) return;
+  try { items = await artifactGallery(scope); } catch { items = []; }
+  if (!section.isConnected) return;
+  // `g a` waits for this answer: the first tile, or "none yet".
+  section.dataset.loaded = '1';
+  if (!items.length) return jumpToFilesArtifacts();
   const grid = section.querySelector('#files-gallery');
   section.hidden = false;
   const across = !!scope.organizationId;
+  const all = items;
+  // All · Bookmarked · From tasks, when there are both.
+  const bookmarked = (item) => item.kind === 'message' || item.kind === 'file';
+  if (all.some(bookmarked) && !all.every(bookmarked) && !section.querySelector('.files-artifacts-chips')) {
+    grid.insertAdjacentHTML('beforebegin', `<div class="files-artifacts-chips" role="group" aria-label="Show">${[['all', 'All'], ['bookmarked', 'Bookmarked'], ['tasks', 'From tasks']]
+      .map(([id, label]) => `<button type="button" class="files-show-chip" data-show="${id}" aria-pressed="${id === 'all'}">${label}</button>`).join('')}</div>`);
+    section.querySelectorAll('.files-artifacts-chips [data-show]').forEach((chip) => chip.addEventListener('click', () => {
+      section.querySelectorAll('.files-artifacts-chips [data-show]').forEach((other) => other.setAttribute('aria-pressed', String(other === chip)));
+      items = chip.dataset.show === 'all' ? all : all.filter((item) => bookmarked(item) === (chip.dataset.show === 'bookmarked'));
+      grid.innerHTML = ''; shown = 0; more();
+    }));
+  }
   let shown = 0;
   const more = () => {
     const next = items.slice(shown, shown === 0 ? ARTIFACT_GALLERY_FIRST : items.length);
@@ -28912,8 +30236,12 @@ async function loadArtifactGallery(scope) {
     grid.querySelectorAll('.gallery-tile:not([data-wired])').forEach((tile) => {
       tile.dataset.wired = '1';
       tile.addEventListener('click', async () => {
+        const item = items[Number(tile.dataset.i)];
+        if (!viewableGalleryItem(item)) return openGalleryFileBookmark(item);
         tile.disabled = true;
-        try { await openArtifactGallery(items, Number(tile.dataset.i)); }
+        // The viewer steps through what it can show: bookmarked folders and gone files are not in its order.
+        const viewable = items.filter(viewableGalleryItem);
+        try { await openArtifactGallery(viewable, viewable.indexOf(item)); }
         catch (error) { toast(plainError(error.message), true); }
         finally { if (tile.isConnected) tile.disabled = false; }
       });
@@ -28921,10 +30249,12 @@ async function loadArtifactGallery(scope) {
     loadArtifactThumbnails(grid, items);
   };
   more();
+  jumpToFilesArtifacts();
 }
 
 function artifactGalleryTile(item, i, across) {
   if (item.kind === 'message') return artifactMessageTile(item, i, across);
+  if (item.kind === 'file') return artifactFileTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -28950,6 +30280,36 @@ function artifactMessageTile(item, i, across) {
     <span class="review-tile-label">${esc(said)}</span>
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
 }
+// A bookmarked file or folder (wiki planned/files-drive D8): what its path
+// holds now, a picture's thumbnail, and its folder; dimmed once nothing is there.
+function artifactFileTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const kind = item.folder ? 'folder' : reviewTileKind(item.name);
+  const media = item.folder ? `<span class="review-tile-media review-tile-file gallery-file-folder" aria-hidden="true">${FV.ICONS.directory}</span>`
+    : !item.gone && (kind === 'image' || kind === 'video') ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
+      : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
+  const folder = FV.parent(item.path);
+  const where = [across ? projectSlug(project) : '', folder === filesWikiAt(item.projectId) ? 'Memory' : folder.split('/').join(' / ')].filter(Boolean).join(' / ');
+  const hint = [item.path, item.gone ? 'Nothing at this path now' : '', item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-file${item.gone ? ' gallery-gone' : ''}" role="listitem" data-i="${i}" title="${esc(hint)}">
+    ${media}<span class="review-tile-label"><span class="gallery-file-mark">${ICON.bookmark}</span>${esc(item.name)}${item.gone ? ' <span class="gallery-gone-label">· gone</span>' : ''}</span>
+    <span class="gallery-tile-meta">${esc(where)}</span></button>`;
+}
+// What a bookmarked file's tile does: open the viewer, go to the folder, or — gone — say so and offer to remove it.
+function viewableGalleryItem(item) { return !(item.kind === 'file' && (item.folder || item.gone)); }
+function openGalleryFileBookmark(item) {
+  if (item.folder && !item.gone) return go(filesRoute(item.projectId, item.path, ''));
+  toast(`Nothing at ${item.path} now`, false, { label: 'Remove bookmark', fn: async () => {
+    try {
+      await fetchApi(`/api/projects/${encodeURIComponent(item.projectId)}/bookmarks`, { method: 'DELETE', body: JSON.stringify({ kind: 'file', path: item.path }) });
+      filesState().artifacts.clear();
+      const section = $('#files-artifacts');
+      if (section) { section.querySelector('#files-gallery').innerHTML = ''; section.querySelector('.files-artifacts-chips')?.remove(); section.querySelector('.files-artifacts-more')?.remove();
+        loadArtifactGallery(S.tab === 'orgfiles' && !S.filesProjectId ? { organizationId: S.organizationId } : { projectId: item.projectId }); }
+    } catch (error) { toast(plainError(error.message), true); }
+  } });
+}
+
 // Where a bookmarked message is said: its task's readable address, at that message.
 function bookmarkedMessageHref(item) {
   return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
@@ -29031,6 +30391,7 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
+  if (item.kind === 'file') return viewerLinkHtml(filesRoute(item.projectId, item.path, ''), ICON.files, 'Show in Files', item.path);
   const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
@@ -29043,14 +30404,533 @@ function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
   return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
 }
 
-// ── Files: available offline (wiki features/offline-files) ──
+// ── Files: Search (wiki planned/files-drive D10; features/project-files § Search) ──
+// The address bar's search mode (⇧S, or its magnifier): type to search this
+// folder, the project or every project of the organization you may read. The
+// results take the listing's place (name, folder, modified, size; a content
+// match says its words, the match marked) and open where they are; Esc puts
+// the folder back. The server reads its write-time name index (never a scan).
+const FILES_SEARCH_TIMEOUT_MS = 15_000;
+const FILES_SEARCH_PAGE = 30;
+const FILES_SEARCH_TIP = 'Finds files by name, then by the words inside text files (where the project indexes them). Exact names first, the most recently changed first.';
+const FILES_SEARCH_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+const FILES_SEARCH_SCOPES = { folder: 'This folder', project: 'Project', org: 'All projects' };
+const FILES_SEARCH_SCOPE_TIPS = { folder: 'This folder and everything in it', project: 'Everything in this project', org: 'Every project of the organization you can open' };
+
+// The bar's magnifier opens search; anywhere else but a folder's name types a path.
+// Delegated: the crumbs (with the magnifier) are put back as HTML after typing a path.
+function filesAddressClick(event) {
+  if (event.target.closest('#files-search-open')) return openFilesSearch();
+  if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress();
+}
+function filesSearchButtonHtml() {
+  return `<button type="button" class="files-search-open" id="files-search-open" data-shortcut="files.search" title="${esc(commandHint('Search files', 'files.search'))}" aria-label="Search files">${FILES_SEARCH_ICON}</button>`;
+}
+
+// Where a search can look from the page shown: its folder, its project, the organization.
+function filesSearchScopes() {
+  const page = $('#files-page');
+  if (!page) return [];
+  const pid = page.dataset.project, path = page.dataset.path || '';
+  const org = currentOrg();
+  if (!pid) return org ? ['org'] : [];
+  if (projectById(pid)?.sharedEntry || S.filesShareId) return path ? ['folder'] : [];
+  return [...(path ? ['folder'] : []), 'project', ...(org && projectById(pid)?.organizationId === org.id ? ['org'] : [])];
+}
+function filesSearching() { return !!$('#files-search'); }
+
+// The bar becomes the search field; the listing gives way to the results.
+function openFilesSearch() {
+  const bar = $('#files-address');
+  const page = $('#files-page');
+  if (!bar || !page) return;
+  if (filesSearching()) return $('#files-search-input')?.focus();
+  const scopes = filesSearchScopes();
+  if (!scopes.length) return;
+  const crumbs = bar.innerHTML;
+  const remembered = S.filesSearchScope && scopes.includes(S.filesSearchScope) ? S.filesSearchScope : scopes[0];
+  const state = { q: '', scope: remembered, seq: 0, rows: [], next: null, loading: false, error: '', answer: null, page: page.dataset.path || '', pid: page.dataset.project };
+  bar.classList.add('searching');
+  bar.innerHTML = `<span class="files-search-glass" aria-hidden="true">${FILES_SEARCH_ICON}</span>
+    <input id="files-search-input" class="files-search-input" type="search" autocomplete="off" spellcheck="false" aria-label="Search files" aria-controls="files-search">
+    ${scopes.length > 1 ? `<span class="files-search-scopes" role="radiogroup" aria-label="Where to search">${scopes.map((scope) =>
+      `<button type="button" class="files-search-scope" role="radio" data-scope="${scope}" aria-checked="${scope === state.scope}" title="${esc(FILES_SEARCH_SCOPE_TIPS[scope])}">${esc(FILES_SEARCH_SCOPES[scope])}</button>`).join('')}</span>` : ''}
+    ${policyTip(FILES_SEARCH_TIP)}`;
+  const input = bar.querySelector('input');
+  const body = $('#files-body');
+  body.hidden = true;
+  // The root's sections and the listing's tools give way while results show (styles: .files-page.searching).
+  page.classList.add('searching');
+  body.insertAdjacentHTML('beforebegin', '<div class="files-search" id="files-search" role="region" aria-label="Search results" aria-live="polite"></div>');
+  const box = $('#files-search');
+  const placeholder = () => { input.placeholder = state.scope === 'folder' ? `Search in ${FV.parts(state.page).at(-1) || 'this folder'}` : state.scope === 'org' ? `Search ${orgSlug(currentOrg())}` : `Search ${projectSlug(projectById(state.pid))}`; };
+  placeholder();
+  const close = ({ focus = true } = {}) => {
+    if (!box.isConnected) return;
+    box.remove();
+    body.hidden = false;
+    page.classList.remove('searching');
+    bar.classList.remove('searching');
+    bar.innerHTML = crumbs;
+    if (!focus) return;
+    const links = filesRowLinks();
+    if (links[0]) filesFocusLink(links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
+    else bar.focus?.();
+  };
+  state.close = close;
+  S.filesSearchState = state;
+  let timer = 0;
+  const run = (more = false) => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    state.q = q;
+    const seq = ++state.seq;
+    if (!q) { state.rows = []; state.next = null; state.error = ''; state.loading = false; state.answer = null; return drawFilesSearch(box, state); }
+    state.loading = true; state.error = '';
+    if (!more) drawFilesSearch(box, state);
+    const scope = state.scope;
+    const route = scope === 'org' ? `/api/organizations/${encodeURIComponent(currentOrg().id)}/files/search`
+      : `/api/projects/${encodeURIComponent(state.pid)}/files/search`;
+    const where = scope === 'folder' ? `&path=${encodeURIComponent(state.page)}` : '';
+    fetchApi(`${route}?q=${encodeURIComponent(q)}${where}&limit=${FILES_SEARCH_PAGE}${more && state.next ? `&after=${encodeURIComponent(state.next)}` : ''}`, { timeoutMs: FILES_SEARCH_TIMEOUT_MS })
+      .then((answer) => {
+        if (seq !== state.seq || !box.isConnected) return;
+        state.rows = more ? [...state.rows, ...answer.results] : answer.results;
+        state.next = answer.next || null;
+        state.answer = answer;
+        state.loading = false;
+        drawFilesSearch(box, state, { keepFocus: more });
+      }, (error) => {
+        if (seq !== state.seq || !box.isConnected) return;
+        state.loading = false;
+        state.error = error?.name === 'TimeoutError' ? 'Search took too long.' : plainError(error?.message || 'Search failed.');
+        drawFilesSearch(box, state);
+      });
+  };
+  state.run = run;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => run(), 160); });
+  input.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Escape') { event.preventDefault(); if (input.value) { input.value = ''; run(); } else close(); }
+    else if (event.key === 'ArrowDown') { event.preventDefault(); box.querySelector('.files-search-row')?.focus(); }
+    else if (event.key === 'Enter') { event.preventDefault(); clearTimeout(timer); const first = box.querySelector('.files-search-row'); if (first && !state.loading && state.q === input.value.trim()) first.click(); else run(); }
+  });
+  bar.querySelectorAll('.files-search-scope').forEach((button) => button.addEventListener('click', () => {
+    state.scope = button.dataset.scope;
+    S.filesSearchScope = state.scope;
+    bar.querySelectorAll('.files-search-scope').forEach((other) => other.setAttribute('aria-checked', String(other === button)));
+    placeholder();
+    run();
+    input.focus();
+  }));
+  // ↑ ↓ Home End move through the results, ↵ opens, Esc goes back to the field; a letter types there.
+  box.addEventListener('keydown', (event) => {
+    const rows = [...box.querySelectorAll('.files-search-row')];
+    const at = rows.indexOf(document.activeElement);
+    if (at < 0 && !event.target.closest?.('.files-search-more')) return;
+    const to = (i) => { event.preventDefault(); event.stopPropagation(); (i < 0 ? input : rows[Math.min(rows.length - 1, i)])?.focus(); };
+    if (event.key === 'ArrowDown') return to(at + 1);
+    if (event.key === 'ArrowUp') return to(at - 1);
+    if (event.key === 'Home') return to(0);
+    if (event.key === 'End') return to(rows.length - 1);
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); return input.focus(); }
+    if (event.key === 'Enter' && at >= 0) { event.preventDefault(); event.stopPropagation(); return rows[at].click(); }
+    if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) { event.stopPropagation(); input.focus(); }
+  });
+  drawFilesSearch(box, state);
+  input.focus();
+}
+
+// Where a result opens: its place in Files (a folder's listing, a file's viewer), on the page it was found from.
+function filesSearchHref(row) {
+  const project = projectById(row.projectId);
+  const parts = FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('');
+  if (S.filesShareId && row.projectId === filesProjectId()) return filesRoute(row.projectId, row.path, '');
+  if (S.tab === 'orgfiles' && project) return `${orgFilesRoute()}/${encodeURIComponent(projectSlug(project))}${parts}`;
+  return project ? `${projectRoute(row.projectId, 'files')}${parts}` : '#';
+}
+
+// `text` with what the query matched marked (case aside; the first place only).
+function filesSearchMarked(text, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const at = q ? String(text).toLowerCase().indexOf(q) : -1;
+  if (at < 0) return esc(text);
+  return `${esc(text.slice(0, at))}<mark>${esc(text.slice(at, at + q.length))}</mark>${esc(text.slice(at + q.length))}`;
+}
+
+function filesSearchRowHtml(row, state) {
+  const across = state.scope === 'org';
+  const project = projectById(row.projectId);
+  const wiki = filesWikiAt(row.projectId);
+  const folder = row.folder === wiki ? 'Memory' : row.folder.split('/').join(' / ');
+  const where = [across && project ? projectSlug(project) : '', folder].filter(Boolean).join(' / ');
+  const icon = row.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file;
+  // Words read from a picture or a scan (OCR) may be misread: said in the tooltip, never in the row.
+  const recognized = row.recognized ? 'Found in text read from the picture' : '';
+  const snippet = row.snippet?.length ? `<span class="files-search-snippet"${recognized ? ` data-recognized title="${esc(recognized)}"` : ''}>${row.snippet.map((part) => part.match ? `<mark>${esc(part.text)}</mark>` : esc(part.text)).join('')}</span>` : '';
+  const hint = [row.path, recognized, row.modified ? new Date(row.modified).toLocaleString() : '', row.size != null && row.kind !== 'folder' ? FV.formatBytes(row.size) : ''].filter(Boolean).join('\n');
+  return `<a class="files-search-row${snippet ? ' has-snippet' : ''}" role="listitem" data-spa href="${esc(filesSearchHref(row))}" title="${esc(hint)}" data-path="${esc(row.path)}" data-match="${esc(row.match)}">
+    <span class="files-recent-icon" aria-hidden="true">${icon}</span>
+    <span class="files-search-main"><span class="files-recent-name"><span class="files-recent-file">${filesSearchMarked(row.name, row.match === 'path' || row.match === 'content' ? '' : state.q)}</span>${where ? `<span class="files-recent-where">${row.match === 'path' ? filesSearchMarked(where, state.q.split('/')[0]) : esc(where)}</span>` : ''}</span>${snippet}</span>
+    <span class="files-recent-when">${row.modified ? esc(FV.formatModified(row.modified)) : ''}</span>
+    <span class="files-recent-size">${row.size != null && row.kind !== 'folder' ? esc(FV.formatBytes(row.size)) : ''}</span></a>`;
+}
+
+function drawFilesSearch(box, state, { keepFocus = false } = {}) {
+  if (!box.isConnected) return;
+  const answer = state.answer;
+  const note = (text, tip) => `<div class="files-search-note muted">${esc(text)}${tip ? ` ${policyTip(tip)}` : ''}</div>`;
+  const indexing = answer?.indexing?.length ? note(`Still indexing ${answer.indexing.map((place) => place.path.split('/').at(-1) || 'files').join(', ')} — some files may be missing.`,
+    `${answer.indexing.reduce((n, place) => n + (place.files || 0), 0).toLocaleString()} files indexed so far. Files that existed before search came are read once; new ones are found as they are written.`) : '';
+  let list;
+  if (!state.q) list = `<div class="files-status muted">Type to search ${state.scope === 'folder' ? 'this folder' : state.scope === 'org' ? 'every project' : 'this project'}.</div>`;
+  else if (state.error) list = `<div class="files-status error">${esc(state.error)} <button type="button" class="btn sm ghost" id="files-search-retry">Try again</button></div>`;
+  else if (state.loading && !state.rows.length) list = '<div class="files-status muted" role="status" aria-busy="true">Searching…</div>';
+  else if (!state.rows.length) list = `<div class="files-status muted">No files match “${esc(state.q)}”.${answer && !answer.contents ? ` ${policyTip('Only names were searched: this project indexes names only (project settings → Data → Search inside files).')}` : ''}</div>`;
+  else list = state.rows.map((row) => filesSearchRowHtml(row, state)).join('');
+  const more = state.next && !state.error ? `<button type="button" class="btn sm ghost files-search-more" id="files-search-more"${state.loading ? ' disabled' : ''}>${state.loading ? 'Loading…' : 'Show more'}</button>` : '';
+  const partial = answer?.partial && state.rows.length ? note('Showing the newest of many matches.', 'So many files match that only the most recently changed are ranked. Type more to narrow it.') : '';
+  const focused = keepFocus && box.contains(document.activeElement) ? document.activeElement.dataset?.path : null;
+  box.innerHTML = `${indexing}<div class="files-recent-list files-search-list" role="list">${list}</div>${partial}${more}`;
+  box.querySelector('#files-search-retry')?.addEventListener('click', () => state.run());
+  box.querySelector('#files-search-more')?.addEventListener('click', () => state.run(true));
+  if (focused) [...box.querySelectorAll('.files-search-row')].find((row) => row.dataset.path === focused)?.focus();
+}
+
+// ── Files: Recent and bookmarks (wiki planned/files-drive D7, D8; features/project-files § Recent, Bookmarks) ──
+// Recent is a section of the Files root (the organization's: every project you
+// may read; a project's: its own), above Artifacts: the files you opened or
+// changed, newest first, each once. Five rows, then Show all reads on in pages.
+// The server reads only the activity log and your opens (never a scan).
+const RECENT_FIRST = 5;
+const RECENT_PAGE = 50;
+const RECENT_TIMEOUT_MS = 15_000;
+
+function filesRecentShellHtml() {
+  return `<section class="files-recent" id="files-recent" aria-labelledby="files-recent-title">
+    <div class="files-section-head"><h2 class="files-artifacts-title" id="files-recent-title">Recent ${policyTip('Files you opened or changed lately, newest first. Only you see your Recent.')}</h2>
+      <button type="button" class="btn sm ghost files-recent-all" id="files-recent-all" hidden>Show all</button></div>
+    <div class="files-recent-list" id="files-recent-list" role="list"><div class="files-status muted" role="status" aria-busy="true">Loading…</div></div>
+  </section>`;
+}
+
+// Whoever looks: Recent says "you" for what they did.
+function filesMe() { const id = typeof S.user === 'object' ? S.user?.id : S.user; return id ? `user:${id}` : ''; }
+
+function filesRecentRowHtml(row, across) {
+  const project = projectById(row.projectId);
+  const folder = FV.parent(row.path);
+  const shownFolder = folder === filesWikiAt(row.projectId) ? 'Memory' : folder.split('/').join(' / ');
+  const where = [across && project ? projectSlug(project) : '', shownFolder].filter(Boolean).join(' / ');
+  // Its newest moment: your own touch, or a later change by someone else.
+  const theirs = row.modified && row.modified > row.at && row.by && row.by !== filesMe();
+  const when = FV.formatModified(theirs ? row.modified : row.at);
+  const who = theirs ? row.byLabel || 'someone' : 'you';
+  const hint = [`${row.did === 'opened' ? 'You opened it' : 'You changed it'} ${new Date(row.at).toLocaleString()}`,
+    row.modified && row.by && row.by !== filesMe() ? `Changed by ${row.byLabel || 'someone'} ${new Date(row.modified).toLocaleString()}` : ''].filter(Boolean).join('\n');
+  const view = projectById(row.projectId) ? (S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(projectSlug(project))}${FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('')}`
+    : projectRoute(row.projectId, 'files') + FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('')) : '#';
+  return `<a class="files-recent-row" role="listitem" data-spa href="${esc(view)}" title="${esc(hint)}" data-path="${esc(row.path)}">
+    <span class="files-recent-icon" aria-hidden="true">${FV.ICONS.file}</span>
+    <span class="files-recent-name"><span class="files-recent-file">${esc(row.name)}</span>${where ? `<span class="files-recent-where">${esc(where)}</span>` : ''}</span>
+    <span class="files-recent-when">${esc(when)} · ${esc(who)}</span>
+    <span class="files-recent-size">${row.size != null ? esc(FV.formatBytes(row.size)) : ''}</span></a>`;
+}
+
+// Read the first rows; a read that fails or takes too long ends in words and Try again, never in "Loading…" for ever.
+async function loadFilesRecent(scope) {
+  const section = $('#files-recent');
+  if (!section) return;
+  const list = section.querySelector('#files-recent-list');
+  const all = section.querySelector('#files-recent-all');
+  const across = !!scope.organizationId;
+  const base = scope.organizationId ? `/api/organizations/${encodeURIComponent(scope.organizationId)}` : `/api/projects/${encodeURIComponent(scope.projectId)}`;
+  const read = (limit, after) => fetchApi(`${base}/files/recent?limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`, { timeoutMs: RECENT_TIMEOUT_MS });
+  let rows = [], next = null;
+  const draw = () => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.removeAttribute('aria-busy');
+    list.innerHTML = rows.length ? rows.map((row) => filesRecentRowHtml(row, across)).join('')
+      : '<div class="files-status muted files-recent-empty">Nothing yet</div>';
+    list.querySelector('.files-recent-more')?.remove();
+    if (section.dataset.all === '1' && next) list.insertAdjacentHTML('beforeend', '<button type="button" class="btn sm files-recent-more">Show more</button>');
+    list.querySelector('.files-recent-more')?.addEventListener('click', (event) => more(event.currentTarget));
+    all.hidden = section.dataset.all === '1' || !next;
+  };
+  const failed = (error) => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.innerHTML = `<div class="files-status error" role="alert"><span>${esc(error?.name === 'TimeoutError' ? 'Recent is taking too long.' : plainError(error?.message || 'Couldn’t load Recent.'))}</span>
+      <button type="button" class="btn sm" id="files-recent-retry">Try again</button></div>`;
+    list.querySelector('#files-recent-retry')?.addEventListener('click', () => {
+      list.innerHTML = '<div class="files-status muted" role="status" aria-busy="true">Loading…</div>';
+      loadFilesRecent(scope);
+    });
+  };
+  const more = async (button) => {
+    if (button) { button.disabled = true; button.textContent = 'Loading…'; }
+    try { const page = await read(RECENT_PAGE, next); rows = [...rows, ...(page.recent || [])]; next = page.next || null; draw(); }
+    catch (error) { if (button?.isConnected) { button.disabled = false; button.textContent = 'Show more'; } toast(plainError(error.message), true); }
+  };
+  all.onclick = () => { section.dataset.all = '1'; all.hidden = true; more(null); };
+  try { const page = await read(RECENT_FIRST); rows = page.recent || []; next = page.next || null; draw(); }
+  catch (error) { failed(error); }
+}
+
+// ── Files: Shared with me (wiki features/project-files § Sharing, planned/files-drive D7, D11) ──
+// A section of the organization's Files page: files and folders shared with
+// you by name, from any organization, newest first. One opens on its own:
+// /<org>/files/~shared/<share>/<inside>, its crumbs starting at the share
+// (nothing above it is yours to see); reads go through the project's own
+// Files API, which answers for what is shared and nothing else.
+const SHARED_FILES_SEGMENT = '~shared';
+function sharedFilesEntry(id) { return filesState().shared?.get(id) || null; }
+function rememberSharedFiles(entries) {
+  const known = filesState().shared ||= new Map();
+  for (const entry of entries) known.set(entry.id, entry);
+}
+function sharedFilesRoute(entry) { return `${orgFilesRoute()}/${SHARED_FILES_SEGMENT}/${encodeURIComponent(entry.id)}`; }
+function sharedFilesProject(entry) { return { id: entry.projectId, name: entry.projectName, organizationId: entry.organizationId, sharedEntry: entry }; }
+function sharedAccessText(entry) {
+  return `${entry.access === 'write' ? 'Can edit' : 'Can view'}${entry.expiresAt ? ` · until ${new Date(entry.expiresAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}`;
+}
+
+function filesSharedShellHtml() {
+  return `<section class="files-recent files-shared" id="files-shared" aria-labelledby="files-shared-title">
+    <div class="files-section-head"><h2 class="files-artifacts-title" id="files-shared-title">Shared with me ${policyTip('Files and folders people shared with you by name, from any organization. Only you see this list.')}</h2>
+      <button type="button" class="btn sm ghost files-recent-all" id="files-shared-all" hidden>Show all</button></div>
+    <div class="files-recent-list" id="files-shared-list" role="list"><div class="files-status muted" role="status" aria-busy="true">Loading…</div></div>
+  </section>`;
+}
+
+function filesSharedRowHtml(entry) {
+  const where = [entry.organizationId !== S.organizationId ? entry.organizationName : '', entry.projectName].filter(Boolean).join(' / ');
+  const hint = [`Shared by ${entry.sharedByLabel || 'someone'} ${new Date(entry.sharedAt).toLocaleString()}`, sharedAccessText(entry)].join('\n');
+  return `<a class="files-recent-row" role="listitem" data-spa href="${esc(sharedFilesRoute(entry))}" title="${esc(hint)}" data-share="${esc(entry.id)}">
+    <span class="files-recent-icon" aria-hidden="true">${entry.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file}</span>
+    <span class="files-recent-name"><span class="files-recent-file">${esc(entry.name)}</span>${where ? `<span class="files-recent-where">${esc(where)}</span>` : ''}</span>
+    <span class="files-recent-when">${esc(entry.sharedByLabel || 'someone')} · ${esc(sharedAccessText(entry))}</span>
+    <span class="files-recent-size"></span></a>`;
+}
+
+// As Recent: the first rows, Show all for the rest; a slow or failed read ends in words and Try again.
+async function loadFilesShared() {
+  const section = $('#files-shared');
+  if (!section) return;
+  const list = section.querySelector('#files-shared-list');
+  const all = section.querySelector('#files-shared-all');
+  const read = (limit, after) => fetchApi(`/api/files/shared-with-me?limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`, { timeoutMs: RECENT_TIMEOUT_MS });
+  let rows = [], next = null;
+  const draw = () => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    rememberSharedFiles(rows);
+    list.removeAttribute('aria-busy');
+    list.innerHTML = rows.length ? rows.map(filesSharedRowHtml).join('') : '<div class="files-status muted files-recent-empty">Nothing yet</div>';
+    if (section.dataset.all === '1' && next) list.insertAdjacentHTML('beforeend', '<button type="button" class="btn sm files-recent-more">Show more</button>');
+    list.querySelector('.files-recent-more')?.addEventListener('click', (event) => more(event.currentTarget));
+    all.hidden = section.dataset.all === '1' || !next;
+    if (location.hash === '#files-shared') section.scrollIntoView({ block: 'start' });
+  };
+  const failed = (error) => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.innerHTML = `<div class="files-status error" role="alert"><span>${esc(error?.name === 'TimeoutError' ? 'Shared with me is taking too long.' : plainError(error?.message || 'Couldn’t load what is shared with you.'))}</span>
+      <button type="button" class="btn sm" id="files-shared-retry">Try again</button></div>`;
+    list.querySelector('#files-shared-retry')?.addEventListener('click', () => {
+      list.innerHTML = '<div class="files-status muted" role="status" aria-busy="true">Loading…</div>';
+      loadFilesShared();
+    });
+  };
+  const more = async (button) => {
+    if (button) { button.disabled = true; button.textContent = 'Loading…'; }
+    try { const page = await read(RECENT_PAGE, next); rows = [...rows, ...(page.shared || [])]; next = page.next || null; draw(); }
+    catch (error) { if (button?.isConnected) { button.disabled = false; button.textContent = 'Show more'; } toast(plainError(error.message), true); }
+  };
+  all.onclick = () => { section.dataset.all = '1'; all.hidden = true; more(null); };
+  try { const page = await read(RECENT_FIRST); rows = page.shared || []; next = page.next || null; draw(); }
+  catch (error) { failed(error); }
+}
+
+// One share open: its entry first (known from the list, else asked for), then its files as any project's.
+function sharedFilesPageHtml() {
+  const entry = sharedFilesEntry(S.filesShareId);
+  if (entry) return filesView(sharedFilesProject(entry));
+  return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">${ORG_FILES_TITLE}
+    <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div></div>`;
+}
+async function wireSharedFilesPage() {
+  const id = S.filesShareId;
+  const entry = sharedFilesEntry(id);
+  if (entry) return wireFilesView(sharedFilesProject(entry));
+  try {
+    const found = await fetchApi(`/api/files/shared-with-me/${encodeURIComponent(id)}`, { timeoutMs: RECENT_TIMEOUT_MS });
+    rememberSharedFiles([found]);
+    if (S.tab !== 'orgfiles' || S.filesShareId !== id) return;
+    S.filesProjectId = found.projectId;
+    S.filesPath = FV.join(found.path, S.filesShareInside || '');
+    renderMain();
+  } catch (error) {
+    if (S.tab !== 'orgfiles' || S.filesShareId !== id || !$('#files-body')) return;
+    $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error?.message || 'This is no longer shared with you.'))}</span>
+      <a class="btn sm" data-spa href="${esc(orgFilesRoute())}">Files</a></div>`;
+  }
+}
+
+// A file opened in Files (the default view): into your Recent, once a minute at most per file.
+function noteFileOpened(pid, node) {
+  // A public view has no Recent (and writes nothing).
+  if (node.kind !== 'file' || filesShownView() || !node.path || S.publicView) return;
+  const opened = filesState().opened ||= new Map();
+  const key = `${pid}\n${node.path}`;
+  if (Date.now() - (opened.get(key) || 0) < 60_000) return;
+  opened.set(key, Date.now());
+  if (opened.size > 500) opened.delete(opened.keys().next().value);
+  fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/opens`, { method: 'POST', body: JSON.stringify({ path: node.path }) }).catch(() => opened.delete(key));
+}
+
+// Bookmarks (D8): a file or folder bookmarked for everyone in the project, as
+// messages are. Marked in listings; toggled from a row's ⋯ or right-click, the
+// bar's bookmark button, or ⇧B; listed in Artifacts. Only the default view: a
+// bookmark names a place in the project, not a task's copy of it.
+function filesBookmarkFor(target) {
+  const node = S.filesNode;
+  if (!node || filesShownView() || !target) return null;
+  if (node.kind === 'directory' && target.path !== node.path) {
+    const name = FV.parts(target.path).pop();
+    // At the project's root every row is its own place (a repository, data): the server decides.
+    return { bookmarked: (node.bookmarkedEntries || []).includes(name), may: !!node.mayBookmark || !node.path };
+  }
+  return { bookmarked: !!node.bookmarked, may: !!node.mayBookmark };
+}
+// What ⇧B and the bar act on: the one row picked in a folder, else the file or folder open.
+function filesBookmarkTarget() {
+  const node = S.filesNode;
+  if (!node || filesShownView()) return null;
+  const targets = node.kind === 'directory' && document.activeElement?.closest?.('#files-body') ? filesTargets() : [];
+  if (targets.length > 1) return null;
+  const target = targets[0] || (node.path ? { path: node.path, kind: node.kind } : null);
+  const state = target && filesBookmarkFor(target);
+  return state?.may ? { ...target, ...state } : null;
+}
+function filesBookmarkItem(pid) {
+  const targets = filesTargets();
+  if (targets.length !== 1 || filesShownView()) return [];
+  const state = filesBookmarkFor(targets[0]);
+  if (!state || (!state.may && !state.bookmarked)) return [];
+  return ['-', { label: 'Bookmark', checked: state.bookmarked, keys: commandKeys('files.bookmark'), disabled: !state.may,
+    title: 'Everyone in the project sees it in Artifacts', run: () => toggleFilesBookmark(pid, targets[0], !state.bookmarked) }];
+}
+async function toggleFilesBookmark(pid, target, on) {
+  const node = S.filesNode;
+  try {
+    await fetchApi(`/api/projects/${encodeURIComponent(pid)}/bookmarks`, { method: on ? 'POST' : 'DELETE', body: JSON.stringify({ kind: 'file', path: target.path }) });
+  } catch (error) { return toast(plainError(error.message), true); }
+  filesState().artifacts.clear();
+  filesState().cache.clear();
+  if (S.filesNode !== node) return;
+  if (node.kind === 'directory' && target.path !== node.path) {
+    const name = FV.parts(target.path).pop();
+    const marked = new Set(node.bookmarkedEntries || []);
+    if (on) marked.add(name); else marked.delete(name);
+    node.bookmarkedEntries = [...marked];
+  } else node.bookmarked = on;
+  paintFilesBookmarks();
+}
+function filesBookmarkButtonHtml(node) {
+  if (filesShownView() || !node?.path || !(node.mayBookmark || node.bookmarked)) return '';
+  const label = node.bookmarked ? 'Remove bookmark' : 'Bookmark';
+  return `<button type="button" class="btn sm icon files-bookmark${node.bookmarked ? ' active' : ''}" id="files-bookmark" data-shortcut="files.bookmark" aria-pressed="${!!node.bookmarked}"
+    title="${esc(node.mayBookmark ? commandHint(`${label} (everyone in the project sees it)`, 'files.bookmark') : 'Bookmarked')}" aria-label="${esc(label)}"${node.mayBookmark ? '' : ' disabled'}>${ICON.bookmark}</button>`;
+}
+// Bookmarked rows: those drawn (or `rows` just drawn).
+function paintFilesBookmarkRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const node = S.filesNode;
+  if (!node || !isFilesTab()) return;
+  const marked = new Set(filesShownView() ? [] : node.bookmarkedEntries || []);
+  rows.forEach((row) => {
+    const has = marked.has(row.dataset.name);
+    const mark = row.querySelector('.bookmark-mark');
+    if (has && !mark) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="bookmark-mark" title="Bookmarked" role="img" aria-label="Bookmarked">${ICON.bookmark}</span>`);
+    if (!has) mark?.remove();
+  });
+}
+// The marks: bookmarked rows, and the bar's button for what is open.
+function paintFilesBookmarks() {
+  const node = S.filesNode;
+  if (!node || !isFilesTab()) return;
+  paintFilesBookmarkRows();
+  paintFilesAutomationRows();
+  const button = $('#files-bookmark');
+  const html = filesBookmarkButtonHtml(node);
+  if (button) { if (html) button.outerHTML = html; else button.remove(); }
+  else if (html) $('#files-actions')?.insertAdjacentHTML('beforeend', html);
+  $('#files-bookmark')?.addEventListener('click', () => toggleFilesBookmark(filesProjectId(), { path: node.path, kind: node.kind }, !node.bookmarked));
+}
+
+// ── Files: automations watching folders (wiki features/project-files § Automations) ──
+// A folder's ⋯ → Automate… opens the task form with a `file.added` trigger for
+// it (every file that lands anywhere inside it starts a run, which gets the
+// file); folders an armed task watches show a mark whose tooltip names them.
+// Offered only to who may start tasks in the project (never a share's guest).
+// Read again when a listing is drawn a few seconds later: an automation just saved shows when its folder is next seen.
+const FILES_AUTOMATIONS_MS = 5_000;
+function filesAutomations(pid) {
+  // A public view reads only /api/public (features/public-projects): no automations there.
+  if (!pid || filesShownView() || S.publicView) return null;
+  const known = (filesState().automations ||= new Map());
+  const entry = known.get(pid);
+  if (entry && (entry.loading || Date.now() - entry.at < FILES_AUTOMATIONS_MS)) return entry.value;
+  const next = { at: Date.now(), value: entry?.value ?? null, loading: true };
+  known.set(pid, next);
+  fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/automations`, { timeoutMs: 15_000 })
+    .then((answer) => { next.value = { list: answer?.automations || [], may: !!answer?.mayAutomate }; })
+    .catch(() => { next.value = { list: [], may: false }; })
+    .finally(() => { next.loading = false; next.at = Date.now(); if (filesProjectId() === pid && isFilesTab()) paintFilesAutomationRows(); });
+  return next.value;
+}
+const automationLabel = (automation) => `${automation.num != null ? `#${automation.num} ` : ''}${automation.title}${automation.pattern ? ` (${automation.pattern})` : ''}`;
+function paintFilesAutomationRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const node = S.filesNode, pid = filesProjectId();
+  if (!node || node.kind !== 'directory' || !isFilesTab()) return;
+  const watched = new Map();
+  for (const automation of filesAutomations(pid)?.list || []) {
+    if (!automation.folder || FV.parent(automation.folder) !== (node.path || '')) continue;
+    const name = FV.parts(automation.folder).pop();
+    watched.set(name, [...(watched.get(name) || []), automation]);
+  }
+  rows.forEach((row) => {
+    const on = row.classList.contains('kind-directory') ? watched.get(row.dataset.name) : undefined;
+    row.querySelector('.automation-mark')?.remove();
+    if (!on) return;
+    const tip = `When a file lands here: ${on.map(automationLabel).join(' · ')}`;
+    row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="automation-mark" title="${esc(tip)}" role="img" aria-label="${esc(tip)}">${ICON.bolt}</span>`);
+  });
+}
+function filesAutomateItem(pid) {
+  const targets = filesTargets();
+  if (targets.length !== 1 || targets[0].kind !== 'directory' || !filesAutomations(pid)?.may) return [];
+  return [{ label: 'Automate…', title: 'Run a task each time a file lands in this folder', run: () => automateFilesFolder(pid, targets[0].path) }];
+}
+// The task form, filled in: a repeatable task started by each file that lands in the folder (src/domain/file-events.ts fileAutomationTrigger).
+function automateFilesFolder(pid, folder) {
+  const where = FV.parts(folder).join('/');
+  const trigger = { kind: 'event', type: 'file.added', source: 'files', where: { path: { glob: where ? `${where}/**` : '**' } } };
+  filesState().automations?.delete(pid);
+  openTaskForm('software-dev', null, '', { repeatable: true, triggers: [trigger] }, { projectId: pid });
+}
+
+// ── Files: Keep on this device (wiki features/offline-files) ──
 // In the phone and desktop apps (a shell with the TavyaOfflineFiles plugin):
-// "Available offline" in a row's ⋯ and right-click menus keeps a file or a
-// folder of the default or a branch view on this device. web/offline-files.js
-// is the one engine (pins in IndexedDB, bytes by the plugin); this is its UI:
-// marks on pinned rows, the Offline view (pins, the meter and the limit), the
-// offline shell the app opens into without a network, and its triggers (start,
-// coming back, `online`, a `files` change notice, every 15 minutes).
+// "Keep on this device" in a row's ⋯ and right-click menus keeps a file or a
+// folder of the default or a branch view on this device, current; and every
+// file opened in Files is cached there until the space is needed.
+// web/offline-files.js is the one engine (pins and cached files in IndexedDB,
+// bytes by the plugin); this is its UI: marks on kept rows, the device view
+// (kept, then Recently opened; the meter and the limit), the offline shell the
+// app opens into without a network, and its triggers (start, coming back,
+// `online`, a `files` change notice, every 15 minutes).
 const OFFLINE_SYNC_MS = 15 * 60_000;
 const OFFLINE_LIMITS = [1, 2, 5, 10, 20, 50].map((gb) => gb * 1024 ** 3);
 function offlineFiles() {
@@ -29100,13 +30980,94 @@ function offlineSync() {
 // A project's files changed on tavya: its pins are checked again (once, for a burst of notices).
 function noteOfflineFilesChange(notice) {
   const engine = offlineFiles();
-  if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
+  if (!engine || notice.area !== 'files' || ![...engine.pins(), ...engine.cached()].some((pin) => pin.projectId === notice.projectId)) return;
   clearTimeout(noteOfflineFilesChange.timer);
   noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
+// ── Files: tavya in Finder / File Explorer (wiki features/project-files § Desktop sync (macOS), (Windows)) ──
+// The Mac app shows a project in Finder (Locations) through its File Provider extension, the Windows app in File
+// Explorer (its navigation pane) through Cloud Files: files download when opened, and the system's own Keep
+// Downloaded / Always keep on this device keeps them here. Each project signs in with its own Files-only token (366
+// days, renewed a month before it ends), minted here and handed to the app (the keychain / Credential Manager);
+// Remove and sign-out revoke it. Both apps' plugins (TavyaFinder, TavyaExplorer) answer the same calls; the choice
+// lives in the view picker.
+function finderSync() { return nativePlugin('TavyaFinder') || nativePlugin('TavyaExplorer'); }
+// Where it shows, and what this computer is called, in the choices' words.
+function syncPlace() { return nativePlugin('TavyaFinder') ? 'Finder' : 'File Explorer'; }
+function syncComputer() { return nativePlugin('TavyaFinder') ? 'Mac' : 'PC'; }
+function finderTip() { return `See this project’s files in ${syncPlace()}. They download when you open them.`; }
+async function finderStatus(fresh = false) {
+  const plugin = finderSync();
+  if (!plugin) return null;
+  if (!fresh && finderStatus.cached && Date.now() - finderStatus.cached.at < 30_000) return finderStatus.cached.value;
+  const value = await plugin.status().catch(() => null);
+  finderStatus.cached = { at: Date.now(), value };
+  if (value?.available) void renewFinderTokens(value.domains);
+  return value;
+}
+// A token made for one project's Files only, for this computer's Finder / File Explorer.
+async function finderToken(pid) {
+  const project = projectById(pid);
+  return api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `${syncPlace()} · ${project?.name || pid}`, expiresInDays: 366, files: true, projectIds: [pid] }) });
+}
+async function addToFinder(pid) {
+  const plugin = finderSync();
+  if (!plugin) return;
+  try {
+    const minted = await finderToken(pid);
+    await plugin.add({ projectId: pid, name: projectById(pid)?.name || pid, token: minted.token, expiresAt: minted.expiresAt });
+    finderStatus.cached = null;
+    toast(`In ${syncPlace()}`, false, { label: 'Show', fn: () => showInFinder(pid) });
+  } catch (error) { toast(error.message || String(error), true); }
+}
+async function showInFinder(pid) {
+  try { await finderSync()?.show({ projectId: pid }); } catch (error) { toast(plainError(error.message || String(error)), true); }
+}
+async function removeFromFinder(pid) {
+  try {
+    const done = await finderSync()?.remove({ projectId: pid });
+    finderStatus.cached = null;
+    // Edits not yet in tavya were moved to a folder on this computer, never deleted.
+    if (done?.kept) toast(`Removed from ${syncPlace()} · edits kept on this ${syncComputer()}`, false, { label: 'Show', fn: () => finderSync()?.reveal({ path: done.kept }).catch(() => {}) });
+    else toast(`Removed from ${syncPlace()}`);
+  } catch (error) { toast(error.message || String(error), true); }
+}
+// A month before a project's token ends, a new one replaces it (the app revokes the old).
+async function renewFinderTokens(domains) {
+  if (renewFinderTokens.running) return;
+  renewFinderTokens.running = true;
+  try {
+    for (const domain of domains || []) {
+      if (!domain.expiresAt || domain.expiresAt - Date.now() > 30 * 86_400_000 || !projectById(domain.projectId)) continue;
+      const minted = await finderToken(domain.projectId).catch(() => null);
+      if (minted) await finderSync()?.add({ projectId: domain.projectId, name: domain.name, token: minted.token, expiresAt: minted.expiresAt }).catch(() => {});
+    }
+  } finally { renewFinderTokens.running = false; }
+}
+// Files changed in a project shown there: it reads tavya's log now (the app also asks every minute).
+function noteFinderChange(notice) {
+  if (notice.area !== 'files' || !finderSync() || !notice.projectId) return;
+  const shown = finderStatus.cached?.value?.domains || [];
+  if (shown.some((domain) => domain.projectId === notice.projectId)) void finderSync().signal({ projectId: notice.projectId }).catch(() => {});
+}
+// The view picker's entries for this project: Add to …, or Show in … (with what stops it syncing, if anything:
+// a full storage, lost write access) and Remove from ….
+async function finderViewOptions(pid) {
+  const status = await finderStatus();
+  if (!status?.available) return [];
+  const place = syncPlace(), keys = place === 'Finder' ? 'finder mac' : 'file explorer windows pc';
+  const domain = status.domains.find((entry) => entry.projectId === pid);
+  const problem = domain?.problem ? ` <span class="sync-problem" title="${esc(domain.problem)}" aria-label="${esc(domain.problem)}">⚠</span>` : '';
+  return domain
+    ? [{ group: 'This device', value: 'finder:show', search: `${keys} show open sync`, html: `<span title="${esc(domain.problem || finderTip())}">Show in ${place}</span>${problem}` },
+      { group: 'This device', value: 'finder:remove', search: `${keys} remove stop sync`, html: `<span title="Takes it out of ${place}. Edits not yet in tavya stay on this ${syncComputer()}.">Remove from ${place}</span>` }]
+    : [{ group: 'This device', value: 'finder:add', search: `${keys} add sync drive desktop`, html: `<span title="${esc(finderTip())}">Add to ${place}</span>` }];
+}
+
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OFFLINE_REASONS = { limit: 'over this device’s limit', offline: 'offline', failed: 'couldn’t download' };
+const KEEP_TIP = 'Always keep a copy here, kept up to date. Files you open are kept until space is needed.';
 function offlineClock(at) {
   if (!at) return 'never';
   const date = new Date(at);
@@ -29122,8 +31083,9 @@ function offlineMarkTitle(pin) {
   const state = offlineMarkState(pin);
   if (state === 'updating') return 'Updating…';
   if (state === 'gone') return 'Not on tavya any more';
-  if (state === 'stale') return `Out of date${pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
-  return `Available offline · checked ${offlineClock(pin.checkedAt)}`;
+  // A cached file is not fetched again when it changes: out of date means newer on tavya.
+  if (state === 'stale') return `Out of date${pin.cached ? ': newer on tavya' : pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
+  return `${pin.cached ? 'Opened recently' : 'Kept on this device'} · checked ${offlineClock(pin.checkedAt)}`;
 }
 function offlineMarkHtml(pin) {
   return `<span class="offline-mark" data-state="${offlineMarkState(pin)}" title="${esc(offlineMarkTitle(pin))}" role="img" aria-label="${esc(offlineMarkTitle(pin))}">${OFFLINE_ICON}</span>`;
@@ -29131,6 +31093,21 @@ function offlineMarkHtml(pin) {
 // Views that can be kept: the default and branches (a task's world is ephemeral).
 function offlineViewable(view = S.filesView || '') { return !view || view.startsWith('branch:'); }
 
+// Kept rows (and edits waiting) among those drawn, or `rows` just drawn.
+function paintOfflineRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const engine = offlineFiles(), page = $('#files-page');
+  if (!engine || !page || !(isFilesTab() || S.tab === 'offline') || page.dataset.view === 'offline') return;
+  const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
+  if (!pid || !offlineViewable(view)) return;
+  rows.forEach((row) => {
+    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
+    const at = FV.join(here, row.dataset.name);
+    const held = engine.covering(pid, view, at);
+    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
+    const edit = engine.editFor(pid, view, at);
+    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+  });
+}
 // The marks on the Files page: pinned rows, and the place itself when a pin holds it.
 function paintOfflineState() {
   const engine = offlineFiles();
@@ -29140,14 +31117,7 @@ function paintOfflineState() {
   if (page.dataset.view === 'offline') return paintOfflineView();
   const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
   if (!pid || !offlineViewable(view)) return;
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
-    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
-    const at = FV.join(here, row.dataset.name);
-    const held = engine.covering(pid, view, at);
-    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
-    const edit = engine.editFor(pid, view, at);
-    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
-  });
+  paintOfflineRows();
   const source = $('#files-source');
   source?.querySelector('.offline-mark')?.remove();
   const held = engine.covering(pid, view, here);
@@ -29212,7 +31182,7 @@ async function offlineEditAction(act, edit, opens) {
   else if (isFilesTab()) refreshFilesPage();
 }
 
-// ⋯ and right-click: keep the targets offline, or stop.
+// ⋯ and right-click: keep the targets on this device, or stop.
 function offlineMenuItems(pid) {
   const engine = offlineFiles();
   const view = S.filesView || '';
@@ -29220,15 +31190,25 @@ function offlineMenuItems(pid) {
   if (!engine || !offlineViewable(view) || targets.length !== 1 || !['file', 'directory'].includes(targets[0].kind)) return [];
   const [target] = targets;
   const held = engine.covering(pid, view, target.path);
-  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : null;
+  const cached = held || target.kind !== 'file' ? null : engine.cachedFor(pid, view, target.path);
+  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : cached ? engine.node(cached, '') : null;
   return ['-',
     held && !held.exact
-      ? { label: 'Available offline', checked: true, disabled: true, title: 'In a folder kept offline', run: () => {} }
-      : { label: 'Available offline', checked: !!held, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
+      ? { label: 'Keep on this device', checked: true, disabled: true, title: 'In a folder kept on this device', run: () => {} }
+      : { label: 'Keep on this device', checked: !!held, title: KEEP_TIP, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
     ...(file?.hash && engine.open ? [{ label: 'Open in…', run: () => openOfflineExternally(file, target.path) }] : [])];
 }
+// A file opened in Files (in the apps): into this device's cache, in the background.
+function cacheOpenedFile(pid, node) {
+  const engine = offlineFiles();
+  const view = S.filesView || '';
+  if (!engine || !offlineViewable(view) || !node.version || typeof node.size !== 'number') return;
+  const proj = projectById(pid);
+  engine.cacheOpened({ projectId: pid, view, path: node.path, version: node.version, size: node.size, data: node.source?.kind === 'data',
+    info: { name: FV.parts(node.path).pop() || '', projectName: proj?.name || '', organizationId: proj?.organizationId || '' } }).catch(() => {});
+}
 
-// Keep a place offline: a folder first says what it takes (and refuses past the limit).
+// Keep a place on this device: a folder first says what it takes (and refuses past the limit).
 async function keepOffline(pid, view, target) {
   const engine = offlineFiles();
   const name = FV.parts(target.path).pop() || projectSlug(projectById(pid));
@@ -29247,10 +31227,10 @@ function confirmKeepOffline(name, prepared) {
     dialog.className = 'modal-card offline-keep-dialog';
     dialog.setAttribute('aria-labelledby', 'offline-keep-title');
     const count = prepared.manifest.files.length;
-    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> offline?</h2>
+    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> on this device?</h2>
       <p class="offline-keep-meta">${count.toLocaleString()} file${count === 1 ? '' : 's'} · ${esc(FV.formatBytes(prepared.manifest.bytes))}</p>
       ${prepared.fits ? '' : `<p class="offline-keep-refused" role="alert">${esc(prepared.message)}</p>`}
-      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep offline</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
+      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
     document.body.appendChild(dialog);
     const done = (value) => { dialog.close(); dialog.remove(); resolve(value); };
     dialog.querySelector('[data-keep]').addEventListener('click', () => done(true));
@@ -29266,10 +31246,222 @@ async function openOfflineExternally(file, filePath) {
   catch (error) { toast(plainError(error?.message || 'Couldn’t open it'), true); }
 }
 
-// ── the Offline view: what this device keeps (online in Files' view picker; offline, the whole app) ──
-// Pins first; inside one, its files as they were last downloaded, shown from
-// this device's copies. Where it is lives in S.offlineAt ({pin, sub}), not the URL.
+// ── Files: Camera backup (wiki features/project-files § Camera backup) ──
+// In the phone apps (a shell with the TavyaCameraBackup plugin): new photos and
+// videos go to a project chosen on this device, into Camera/<YYYY>/<MM>/ at its
+// top level. The apps do the work natively (WorkManager on Android; PhotoKit,
+// BGProcessingTask and a background URLSession on iOS), app open or not; this is
+// its setting and status line: a row in Files' view picker (This device), and a
+// small dialog. Settings stay on the device; another person signing in here
+// turns it off and forgets this device's record.
+const CAMERA_LINES = {
+  off: 'Off', done: 'Up to date', 'waiting:wifi': 'Waiting for Wi-Fi', 'waiting:offline': 'Waiting for a connection',
+  'stopped:storage-full': 'Storage full', 'stopped:signed-out': 'Signed out', 'stopped:no-permission': 'No permission',
+  'stopped:no-photos': 'No access to photos', 'stopped:phone-full': 'Phone storage full', 'stopped:other-account': 'Another account',
+};
+const CAMERA_TIPS = {
+  'storage-full': 'Your organization’s storage is full. Backup goes on by itself once there is room.',
+  'signed-out': 'Sign in to tavya on this phone to go on.',
+  'no-permission': 'You can no longer add files to this project. Choose another, or ask for access.',
+  'no-photos': 'Allow tavya to see your photos in your phone’s Settings.',
+  'phone-full': 'This phone needs some free space to read a photo out. Backup goes on when there is room.',
+  wifi: 'Turn off Wi-Fi only to use mobile data.',
+  'other-account': 'Someone else signed in on this phone since it was turned on. It goes on when its owner signs in again.',
+};
+function cameraBackup() { return nativePlugin('TavyaCameraBackup'); }
+// The status line and its tooltip, from the plugin's state.
+function cameraBackupLine(state) {
+  const status = state?.enabled ? state.status || {} : { state: 'off' };
+  const reason = status.reason || '';
+  let text = CAMERA_LINES[`${status.state}:${reason}`] || CAMERA_LINES[status.state];
+  if (status.state === 'uploading' || (status.state === 'idle' && status.total)) text = `Backing up ${Math.min(status.done || 0, status.total || 0).toLocaleString()} of ${(status.total || 0).toLocaleString()}`;
+  if (!text) text = status.state === 'stopped' ? 'Stopped' : 'Up to date';
+  const tip = [CAMERA_TIPS[reason], status.state === 'stopped' && status.next ? `Looks again at ${offlineClock(status.next)}.` : '',
+    status.detail && status.state === 'stopped' && reason !== 'signed-out' ? status.detail : '',
+    status.skipped ? `${status.skipped.toLocaleString()} couldn’t be backed up: tavya refused them three times.` : '',
+    status.unread ? `${status.unread.toLocaleString()} couldn’t be read on this phone (an original in iCloud that didn’t download?): tried again later.` : '',
+    state?.enabled && state.access === 'limited' ? 'Only the photos you chose.' : '',
+    state?.enabled && status.at && status.state === 'done' ? `Checked ${offlineClock(status.at)}.` : ''].filter(Boolean).join(' ');
+  const tone = status.state === 'stopped' ? 'stopped' : status.state === 'uploading' ? 'busy' : status.state === 'done' ? 'done' : '';
+  return { text, tip, tone };
+}
+async function cameraBackupState(options = {}) {
+  const plugin = cameraBackup();
+  if (!plugin) return null;
+  try { S.cameraBackup = await plugin.state(options); } catch { /* the last one known stays */ }
+  return S.cameraBackup || null;
+}
+// At sign-in: the plugin's events, and a backup another person set up here is turned off and forgotten.
+async function startCameraBackup(user) {
+  const plugin = cameraBackup();
+  if (!plugin || !user) return;
+  if (!startCameraBackup.wired) {
+    startCameraBackup.wired = true;
+    plugin.addListener?.('state', (state) => { S.cameraBackup = state; paintCameraBackup(); });
+  }
+  const state = await cameraBackupState();
+  const id = typeof user === 'object' ? user.id : user;
+  if (state?.owner && id && state.owner !== id) S.cameraBackup = await plugin.reset().catch(() => state);
+  // Its owner signed in (again): the app's runs go on under this sign-in (they stop under anyone else's).
+  else if (state?.enabled && state.owner && state.owner === id) S.cameraBackup = await plugin.configure({ owner: id }).catch(() => state);
+}
+// Projects this person can add top-level files to (their Files top level is data they may write), 4 at a time, each bounded.
+async function cameraBackupProjects() {
+  const projects = (S.projects || []).filter((p) => p.organizationId === S.organizationId && !p.coordinator && !p.archived);
+  const out = [];
+  let next = 0;
+  const one = async () => {
+    for (let i = next++; i < projects.length; i = next++) {
+      try {
+        const root = await api(`/api/projects/${encodeURIComponent(projects[i].id)}/files?path=`, { signal: AbortSignal.timeout(10_000) });
+        if (root?.writable && root.source?.kind !== 'repository') out.push(projects[i]);
+      } catch { /* not this one */ }
+    }
+  };
+  await Promise.all([one(), one(), one(), one()]);
+  return projects.filter((p) => out.includes(p));
+}
+function paintCameraBackup() {
+  const dialog = $('#camera-backup');
+  if (dialog) paintCameraBackupDialog(dialog);
+  const note = $('#files-view-menu [data-camera-note]');
+  if (note) note.textContent = cameraBackupLine(S.cameraBackup).text;
+}
+function paintCameraBackupDialog(dialog) {
+  const state = S.cameraBackup || {};
+  const line = cameraBackupLine(state);
+  dialog.querySelector('[data-camera="enabled"]').checked = !!state.enabled;
+  dialog.querySelector('[data-camera="wifiOnly"]').checked = state.wifiOnly !== false;
+  dialog.querySelector('[data-camera="videos"]').checked = state.videos !== false;
+  dialog.querySelector('[data-camera="cameraOnly"]').checked = state.cameraOnly !== false;
+  dialog.querySelector('[data-camera-folders]').hidden = !state.folders;
+  dialog.querySelector('.camera-options').hidden = !state.enabled;
+  const status = dialog.querySelector('.camera-status');
+  status.className = `camera-status ${line.tone}`;
+  status.querySelector('[data-camera-line]').textContent = line.text;
+  const tip = status.querySelector('.info-dot');
+  tip.hidden = !line.tip;
+  tip.title = line.tip;
+  tip.setAttribute('aria-label', line.tip || line.text);
+  const reason = state.enabled && state.status?.state === 'stopped' ? state.status.reason : '';
+  const action = dialog.querySelector('[data-camera-action]');
+  const actions = { 'no-photos': ['Open Settings', 'openSettings'], 'storage-full': ['Try now', 'runNow'], 'no-permission': ['Try now', 'runNow'],
+    'phone-full': ['Try now', 'runNow'] };
+  const [label, method] = actions[reason] || (state.enabled && state.access === 'limited' ? ['Choose photos…', 'chooseMore'] : []);
+  action.hidden = !label;
+  action.textContent = label || '';
+  action.dataset.method = method || '';
+}
+async function openCameraBackup() {
+  const plugin = cameraBackup();
+  if (!plugin || $('#camera-backup')) return;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'camera-backup';
+  dialog.className = 'modal-card camera-backup-dialog';
+  dialog.setAttribute('aria-labelledby', 'camera-backup-title');
+  dialog.innerHTML = `<div class="camera-head"><h2 id="camera-backup-title">Camera backup</h2>
+      <label class="switch" title="New photos and videos go to a project you choose">
+        <input type="checkbox" role="switch" data-camera="enabled" aria-label="Camera backup"></label></div>
+    <label class="camera-row"><span>Project ${policyTip('Into Camera/<year>/<month> at its top level. Remembered on this phone only.')}</span>
+      <select data-camera="project" aria-label="Project"><option value="">Loading…</option></select></label>
+    <div class="camera-options" hidden>
+      <label class="camera-row switch"><span>Wi-Fi only</span><input type="checkbox" role="switch" data-camera="wifiOnly"></label>
+      <label class="camera-row switch"><span>Videos</span><input type="checkbox" role="switch" data-camera="videos"></label>
+      <label class="camera-row switch" data-camera-folders hidden><span>Camera only ${policyTip('Photos and videos in the camera’s folder (DCIM). Off: every folder, screenshots, downloads and messaging apps too.')}</span>
+        <input type="checkbox" role="switch" data-camera="cameraOnly"></label>
+    </div>
+    <div class="camera-first" hidden></div>
+    <p class="camera-status" role="status"><span class="camera-dot" aria-hidden="true"></span><span data-camera-line></span>
+      <button type="button" class="info-dot" hidden>ⓘ</button><span class="label-row-fill"></span>
+      <button type="button" class="btn sm" data-camera-action hidden></button></p>
+    <div class="camera-actions"><button class="btn" type="button" data-close>Done</button></div>`;
+  document.body.appendChild(dialog);
+  const close = () => { dialog.close(); dialog.remove(); };
+  dialog.querySelector('[data-close]').addEventListener('click', close);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) close(); });
+  dialog.showModal();
+  await cameraBackupState();
+  if (!dialog.isConnected) return;
+  paintCameraBackupDialog(dialog);
+  const select = dialog.querySelector('[data-camera="project"]');
+  // The project already chosen on this phone, else the one Files shows (if it takes files), else an explicit choice:
+  // the first project in a list is never picked for the person.
+  const projects = cameraBackupProjects().then((list) => {
+    const current = filesProjectId() || S.projectId;
+    const chosen = S.cameraBackup?.projectId || (list.some((p) => p.id === current) ? current : '');
+    const options = list.map((p) => `<option value="${esc(p.id)}"${p.id === chosen ? ' selected' : ''}>${esc(p.name)}</option>`);
+    if (chosen && !list.some((p) => p.id === chosen)) options.unshift(`<option value="${esc(chosen)}" selected>${esc(S.cameraBackup?.projectName || chosen)}</option>`);
+    if (options.length && !chosen) options.unshift('<option value="" selected disabled>Choose a project</option>');
+    select.innerHTML = options.join('') || '<option value="">No project you can add files to</option>';
+    select.disabled = !list.length && !chosen;
+    return list;
+  }, () => { select.innerHTML = '<option value="">Couldn’t load projects</option>'; return []; });
+  const configure = async (changes) => {
+    try { S.cameraBackup = await plugin.configure(changes); } catch (error) { toast(plainError(error?.message || 'Couldn’t change it'), true); }
+    paintCameraBackup();
+  };
+  select.addEventListener('change', () => {
+    const project = projectById(select.value);
+    if (project && S.cameraBackup?.enabled) configure({ projectId: project.id, projectName: project.name, organizationId: project.organizationId });
+  });
+  for (const name of ['wifiOnly', 'videos', 'cameraOnly']) dialog.querySelector(`[data-camera="${name}"]`).addEventListener('change', (event) => configure({ [name]: event.target.checked }));
+  dialog.querySelector('[data-camera-action]').addEventListener('click', async (event) => {
+    const method = event.currentTarget.dataset.method;
+    if (method) S.cameraBackup = await plugin[method]().catch(() => S.cameraBackup) || S.cameraBackup;
+    paintCameraBackup();
+  });
+  const toggle = dialog.querySelector('[data-camera="enabled"]');
+  toggle.addEventListener('change', async () => {
+    if (!toggle.checked) return configure({ enabled: false });
+    toggle.checked = false;
+    const list = await projects;
+    const project = projectById(select.value);
+    if (!project) {
+      if (!list.length) return toast('There is no project here you can add files to.', true);
+      toast('Choose a project first.', true);
+      return select.focus();
+    }
+    let state = await plugin.requestAccess().catch(() => null);
+    if (!state || state.access === 'denied' || state.access === 'undetermined') {
+      S.cameraBackup = state || S.cameraBackup;
+      return toast('Allow tavya to see your photos to back them up.', true, { label: 'Settings', fn: () => plugin.openSettings() });
+    }
+    // First run: the photos already here, or only new ones from now.
+    const since = await cameraBackupFirstRun(dialog, state.photos);
+    if (since === null) return;
+    await configure({ enabled: true, projectId: project.id, projectName: project.name, organizationId: project.organizationId,
+      owner: S.user?.id ?? null, since });
+  });
+}
+// "Back up the 1,204 photos already here?" — All (since 0) or Only new (since now); null when closed.
+function cameraBackupFirstRun(dialog, count) {
+  const box = dialog.querySelector('.camera-first');
+  return new Promise((resolve) => {
+    box.hidden = false;
+    box.innerHTML = `<p>Back up the ${Number.isFinite(count) ? `${count.toLocaleString()} ` : ''}photos already here?</p>
+      <div class="camera-first-actions"><button class="btn primary sm" type="button" data-all>All</button>
+      <button class="btn sm" type="button" data-new title="Only photos and videos taken from now on">Only new</button></div>`;
+    const done = (value) => { box.hidden = true; box.innerHTML = ''; resolve(value); };
+    box.querySelector('[data-all]').addEventListener('click', () => done(0));
+    box.querySelector('[data-new]').addEventListener('click', () => done(Date.now()));
+    box.querySelector('[data-all]').focus();
+    dialog.addEventListener('close', () => done(null), { once: true });
+  });
+}
+
+// ── the device view: what this device keeps (online in Files' view picker; offline, the whole app) ──
+// Kept places first; inside one, its files as they were last downloaded, shown
+// from this device's copies. Then, folded, Recently opened: the cache, newest
+// first, each checked with tavya before it is shown online. Where it is lives
+// in S.offlineAt ({pin: a pin's id or `cache:<id>`, sub}), not the URL.
 function offlineState() { return (S.offlineAt ||= { pin: null, sub: '' }); }
+// The pin or cached file a device-view key names.
+function offlinePlace(engine, key) {
+  if (!key) return null;
+  return String(key).startsWith('cache:') ? engine.cachedEntry(String(key).slice(6)) : engine.get(key);
+}
+const OFFLINE_CHECK_MS = 8_000;
 function offlinePinName(pin) { return pin.name || FV.parts(pin.path).pop() || pin.projectName || 'project'; }
 function offlinePinMeta(pin) {
   const branch = KarmaxOffline.branchOf(pin.view);
@@ -29290,7 +31482,7 @@ function offlineViewHtml({ shell = false, pid = null } = {}) {
 }
 async function wireOfflineView({ shell = false } = {}) {
   const engine = offlineFiles();
-  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept offline in the tavya apps.</div>'; return; }
+  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept on your device in the tavya apps.</div>'; return; }
   const pid = $('#files-page')?.dataset.project;
   if (pid) $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   installFilesKeys();
@@ -29306,15 +31498,14 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
   // An edit no pin holds any more (let go, or a cleared WebView): shown on its own.
   const loose = String(at.pin || '').startsWith('edit:') ? engine.edits().find((edit) => `edit:${edit.id}` === at.pin) : null;
   if (loose) return paintLooseEdit(body, loose);
-  const shown = at.pin ? engine.get(at.pin) : null;
-  if (!shown || engine.node(shown, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
-  const pin = at.pin ? engine.get(at.pin) : null;
+  const pin = offlinePlace(engine, at.pin);
+  if (!pin || engine.node(pin, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
   if (at.pin && !pin) { at.pin = null; at.sub = ''; }
   const crumbs = $('#offline-crumbs');
   const segments = pin ? FV.parts(at.sub) : [];
   if (crumbs) crumbs.innerHTML = [`<a class="files-crumb files-crumb-root" href="#" data-offline-go="" ${pin ? '' : 'aria-current="page"'} title="What this device keeps">This device</a>`,
-    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
-    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
+    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(at.pin)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
+    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(at.pin)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
   crumbs?.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => {
     event.preventDefault();
     const [id, sub = ''] = link.dataset.offlineGo.split('\n');
@@ -29328,10 +31519,12 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     const edits = engine.edits();
     const loose = edits.filter((edit) => !engine.covering(edit.projectId, edit.view, edit.path));
     const editsIn = (p) => edits.filter((edit) => engine.covering(edit.projectId, edit.view, edit.path)?.pin.id === p.id);
-    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+    const cached = engine.cached();
+    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}\n${
+      cached.map((entry) => `${entry.id}:${entry.state}:${entry.lastUsed}`).join(',')}`;
     if (body.dataset.shows === shows) return;
     body.dataset.shows = shows;
-    body.innerHTML = pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
+    body.innerHTML = (pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
         <a class="files-link" href="#" data-offline-go="edit:${esc(edit.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
           <span class="files-name">${esc(edit.name)}</span><span class="offline-pin-meta">${esc([edit.projectName, FV.parts(edit.path).slice(0, -1).join('/'), KarmaxOffline.branchOf(edit.view) && `branch ${KarmaxOffline.branchOf(edit.view)}`].filter(Boolean).join(' · '))}</span>${offlineEditChipHtml(edit)}</a>
         <span class="files-size">${esc(FV.formatBytes(new Blob([edit.content]).size))}</span></li>`).join('')}${pins.map((p) => `<li class="files-row kind-${p.kind === 'directory' ? 'directory' : 'file'}" data-pin="${esc(p.id)}" data-name="${esc(offlinePinName(p))}">
@@ -29339,63 +31532,116 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
           <span class="files-name">${esc(offlinePinName(p))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(p))}</span>${offlineMarkHtml(p)}${editsIn(p).length ? offlineEditChipHtml(editsIn(p)[0]) : ''}</a>
         <span class="files-size">${esc(FV.formatBytes(offlinePinSize(p)))}</span>
         <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(p))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul>`
-      : `<div class="files-status muted">${shell ? 'You’re offline. Files you keep offline show here.' : 'Nothing yet. Choose Available offline in a file’s or folder’s ⋯ menu.'}</div>`;
+      : `<div class="files-status muted">${shell ? 'You’re offline. Files kept on this device show here.' : 'Nothing kept yet. Choose Keep on this device in a file’s or folder’s ⋯ menu.'}</div>`)
+      + (cached.length ? offlineRecentHtml(cached, { open: S.offlineRecentOpen ?? (shell && !pins.length) }) : '');
     body.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); offlineGo(link.dataset.offlineGo.split('\n')[0], ''); }));
+    const recent = body.querySelector('.offline-recent');
+    recent?.addEventListener('toggle', () => { S.offlineRecentOpen = recent.open; });
+    recent?.querySelector('.offline-clear')?.addEventListener('click', async (event) => {
+      // In the summary: clears, never folds.
+      event.preventDefault();
+      event.stopPropagation();
+      const { cached: bytes } = await engine.usage();
+      try { await engine.clearCache(); toast(`Cleared ${FV.formatBytes(bytes)}`); } catch (error) { filesFail(error); }
+    });
     const menu = (row, at) => {
-      const p = engine.get(row.dataset.pin || '');
+      const entry = row.dataset.cache ? engine.cachedEntry(row.dataset.cache) : null;
+      const p = entry || engine.get(row.dataset.pin || '');
       if (!p) return;
       const file = p.kind === 'file' ? engine.node(p, '') : null;
+      const online = !shell && projectById(p.projectId);
       openFilesMenu(at, [
-        ...(!shell && projectById(p.projectId) ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
+        ...(online ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
         ...(file?.hash ? [{ label: 'Open in…', run: () => openOfflineExternally(file, p.path) }] : []),
-        { label: 'Remove from this device', run: () => engine.unpin(p.id) },
+        ...(entry && online ? [{ label: 'Keep on this device', checked: false, title: KEEP_TIP, run: () => keepOffline(p.projectId, p.view, { path: p.path, kind: 'file' }) }] : []),
+        { label: 'Remove from this device', run: () => entry ? engine.clearCache([entry.id]) : engine.unpin(p.id) },
       ]);
     };
     body.querySelectorAll('.files-more').forEach((button) => button.addEventListener('click', () => menu(button.closest('.files-row'), button)));
-    body.querySelector('.files-list')?.addEventListener('contextmenu', (event) => {
+    body.querySelectorAll('.files-list').forEach((list) => list.addEventListener('contextmenu', (event) => {
       const row = event.target.closest('.files-row');
       if (!row) return;
       event.preventDefault();
       menu(row, { x: event.clientX, y: event.clientY });
-    });
-    wireOfflineListKeys(body);
-    return;
-  }
-  const node = engine.node(pin, at.sub);
-  const key = `${pin.id}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
-  if (body.dataset.shows === key) return;
-  body.dataset.shows = key;
-  if (!node) { body.innerHTML = `<div class="files-status muted">Nothing here on this device.</div>`; return; }
-  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span></div>`;
-  if (node.kind === 'directory') {
-    body.innerHTML = `${status}<div id="offline-listing"></div>`;
-    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
-    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
-      const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
-      if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
-    });
-    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
-      event.preventDefault();
-      offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
     }));
     wireOfflineListKeys(body);
     return;
   }
-  await showOfflineFile(body, pin, node, status);
+  // A cached file is asked about first online: never shown as current once tavya has a newer one.
+  if (pin.cached && !shell && at.checked !== at.pin) return checkCachedBeforeShowing(engine, body, at.pin, pin);
+  const node = engine.node(pin, at.sub);
+  const key = `${at.pin}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${pin.checkedAt}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+  if (body.dataset.shows === key) return;
+  body.dataset.shows = key;
+  if (!node) { body.innerHTML = `<div class="files-status muted">Nothing here on this device.</div>`; return; }
+  const newer = pin.cached && !shell && offlineMarkState(pin) === 'stale' && projectById(pin.projectId);
+  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span>${newer
+    ? '<button type="button" class="btn sm" id="offline-show" title="Open the newer version">Show on tavya</button>' : ''}</div>`;
+  if (node.kind === 'directory') {
+    body.innerHTML = `${status}<div id="offline-listing"></div>`;
+    // Rows as they are drawn (a big folder draws those near the screen) get their edit chips; one click handler opens any.
+    const chips = (rows) => rows.forEach((row) => {
+      const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
+      if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+    });
+    const listing = body.querySelector('#offline-listing');
+    FV.render(listing, { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true, onRows: chips });
+    chips([...listing.querySelectorAll('.files-row')]);
+    listing.addEventListener('click', (event) => {
+      const link = event.target.closest('.files-link');
+      if (!link) return;
+      event.preventDefault();
+      offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
+    });
+    return;
+  }
+  await showOfflineFile(body, pin, node, status, at.pin);
+  body.querySelector('#offline-show')?.addEventListener('click', () => { S.offlineAt = null; go(filesRoute(pin.projectId, pin.path, pin.view)); });
+}
+// Recently opened: the cache, folded under what is kept, newest first; Clear cache in its heading.
+function offlineRecentHtml(cached, { open }) {
+  const total = cached.reduce((sum, entry) => sum + (entry.files[0]?.size || 0), 0);
+  return `<details class="offline-recent"${open ? ' open' : ''}><summary><span class="offline-recent-title">Recently opened</span>
+      <span class="offline-recent-count" title="${esc(`${cached.length} file${cached.length === 1 ? '' : 's'} · ${FV.formatBytes(total)}`)}">${cached.length}</span><span class="files-spacer"></span>
+      <button type="button" class="btn sm offline-clear" title="Remove recently opened files from this device. Kept files stay.">Clear cache</button></summary>
+    <ul class="files-list" role="list">${cached.map((entry) => `<li class="files-row kind-file" data-cache="${esc(entry.id)}" data-name="${esc(offlinePinName(entry))}">
+      <a class="files-link" href="#" data-offline-go="cache:${esc(entry.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
+        <span class="files-name">${esc(offlinePinName(entry))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(entry))}</span>${offlineMarkState(entry) === 'current' ? '' : offlineMarkHtml(entry)}</a>
+      <span class="files-size">${esc(FV.formatBytes(entry.files[0]?.size || 0))}</span>
+      <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(entry))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul></details>`;
+}
+// Online, a cached file is checked with tavya first (a bounded wait): current, out of date, gone, or no answer.
+function checkCachedBeforeShowing(engine, body, key, entry) {
+  const at = offlineState();
+  if (body.dataset.shows === `checking\n${key}`) return;
+  body.dataset.shows = `checking\n${key}`;
+  body.innerHTML = '<div class="files-status" role="status" aria-busy="true">Checking…</div>';
+  const timeout = new Promise((resolve) => setTimeout(() => resolve({ offline: true }), OFFLINE_CHECK_MS));
+  Promise.race([engine.checkCached(entry.id), timeout]).catch(() => ({ offline: true })).then((answer) => {
+    if (offlineState() !== at || at.pin !== key) return;
+    at.checked = key;
+    if (answer?.status === 'forbidden') { toast('You can’t read this any more', true); at.pin = null; }
+    delete body.dataset.shows;
+    paintOfflineView();
+  });
 }
 function wireOfflineListKeys(body) {
-  const links = [...body.querySelectorAll('.files-link')];
-  body.querySelector('.files-list')?.addEventListener('keydown', (event) => {
+  body.querySelectorAll('.files-list').forEach((list) => list.addEventListener('keydown', (event) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     event.preventDefault();
+    // Rows of a folded group can't take the focus.
+    const links = [...body.querySelectorAll('.files-link')].filter((link) => link.offsetParent);
     const at = links.indexOf(document.activeElement);
     links[Math.max(0, Math.min(links.length - 1, at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
-  });
+  }));
 }
 function offlineGo(pinId, sub = '') {
   const at = offlineState();
   at.pin = pinId || null;
   at.sub = pinId ? sub : '';
+  // Opened again: asked about again (online), and the most recently used.
+  at.checked = null;
+  if (String(pinId || '').startsWith('cache:')) offlineFiles()?.useCached(pinId.slice(6)).catch(() => {});
   const body = $('#files-body');
   if (body) delete body.dataset.shows;
   paintOfflineView();
@@ -29408,9 +31654,9 @@ function offlineUp() {
   return true;
 }
 // A file from this device's copy, in the Files viewer; "Open in…" hands it to the OS.
-async function showOfflineFile(body, pin, node, status) {
+async function showOfflineFile(body, pin, node, status, key = pin.id) {
   const engine = offlineFiles();
-  const shows = () => body.isConnected && offlineState().pin === pin.id && body.dataset.shows?.startsWith(`${pin.id}\n${offlineState().sub}\n`);
+  const shows = () => body.isConnected && offlineState().pin === key && body.dataset.shows?.startsWith(`${key}\n${offlineState().sub}\n`);
   // An edit waiting to upload is what this device shows of the file.
   const edit = engine.editFor(pin.projectId, pin.view, node.path);
   let bytes;
@@ -29487,11 +31733,13 @@ async function paintOfflineMeter(shell) {
     meter.innerHTML = `<span class="offline-pill" title="Shows what this device keeps. Reconnects by itself.">Offline · checked ${esc(checkedAt ? fmtAgo(checkedAt) : 'never')}</span>`;
     return;
   }
-  const { used, limit } = await engine.usage();
+  const { used, pinned, cached, limit } = await engine.usage();
   const options = [...new Set([...OFFLINE_LIMITS, limit])].sort((a, b) => a - b);
-  meter.innerHTML = `<span class="offline-meter-bar" aria-hidden="true"><span style="width:${Math.min(100, Math.round(used / limit * 100))}%"></span></span>
-    <span>${esc(FV.formatBytes(used))} of</span>
-    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for offline files">${options.map((bytes) =>
+  const share = (bytes) => Math.min(100, Math.round(bytes / limit * 1000) / 10);
+  const tip = `Kept: ${FV.formatBytes(pinned)} · Recently opened: ${FV.formatBytes(cached)}, cleared first when space is needed`;
+  meter.innerHTML = `<span class="offline-meter-used" title="${esc(tip)}"><span class="offline-meter-bar" aria-hidden="true"><span class="kept" style="width:${share(pinned)}%"></span><span class="cached" style="width:${Math.min(share(cached), 100 - share(pinned))}%"></span></span>
+    <span>${esc(FV.formatBytes(used))} of</span></span>
+    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for kept and recently opened files">${options.map((bytes) =>
       `<option value="${bytes}"${bytes === limit ? ' selected' : ''}>${esc(FV.formatBytes(bytes))}</option>`).join('')}</select>`;
   meter.querySelector('#offline-limit').addEventListener('change', (event) => engine.setLimit(Number(event.target.value)).catch(() => {}));
 }
@@ -29534,6 +31782,339 @@ function filesShownView(view = S.filesView || '') {
   return shown?.kind === 'task' && shown.key ? `task:${shown.key}` : '';
 }
 
+// ── Files: Versions and Trash ──
+// (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash.)
+// Versions: a file's earlier versions (data: what tavya still keeps; Git: its
+// commits), each downloadable and restorable as the newest. Trash: what was
+// deleted in this project in the last 30 days, restorable where it was.
+const TRASH_TIP = 'Restore puts an item back where it was. Deleted items stay here 30 days. Settings → Infrastructure → Data storage → Delete older, or a year over the storage limit, empties it sooner.';
+const DELETE_FOREVER_TIP = 'Gone from Trash now; from storage within 30 days';
+const VERSIONS_TIP = { data: 'Earlier versions stay 30 days after they were replaced. Restore makes one the newest again; nothing is lost. Settings → Infrastructure → Data storage → Delete older removes them sooner.',
+  repository: 'Every commit that changed this file. Restore commits that version as the newest.' };
+
+// Who did it, as a row says it: you, a person's name, a task's number.
+function filesWho(entry) { return entry.mine ? 'you' : entry.byLabel || (String(entry.by || '').startsWith('task:') ? 'a task' : ''); }
+function filesWhen(at) { return FV.formatModified(at); }
+
+// What Versions acts on: the one file picked in a folder, else the file open (the default view only).
+function filesVersionsTarget() {
+  const node = S.filesNode;
+  if (!node || node.trash || filesShownView()) return null;
+  if (node.kind === 'file') return node.path ? { path: node.path, source: node.source?.kind } : null;
+  const targets = filesTargets();
+  if (targets.length !== 1 || targets[0].kind !== 'file' || targets[0].mount) return null;
+  return { path: targets[0].path };
+}
+function filesVersionsItem(pid) {
+  const target = filesVersionsTarget();
+  return target ? [{ label: 'Versions…', keys: commandKeys('files.versions'), title: 'Earlier versions of this file', run: () => openFilesVersions(pid, target.path) }] : [];
+}
+
+// ── Files: Ask about this… and Start a task with it… ──
+// (wiki features/project-files § Ask and tasks on files.) What is picked — the
+// selection, else the focused row, else the file or folder open — goes to Ask or
+// the task form as references ({projectId, path, kind}); the agent reads them
+// as far as the person may (a share only inside it). The default view only.
+// The organization a project of Files is in: a share's (from its entry) or one of yours.
+function filesOrganizationOf(pid) {
+  const entry = S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  return entry?.projectId === pid ? entry.organizationId : projectById(pid)?.organizationId;
+}
+function filesAgentTargets() {
+  const node = S.filesNode;
+  if (!node || node.trash || filesShownView() || $('#files-page')?.dataset.view === 'offline') return [];
+  // Another organization's files (shared with you): an agent of yours, bound to your organization, could not read them.
+  const where = filesOrganizationOf(filesProjectId());
+  if (where && S.organizationId && where !== S.organizationId) return [];
+  const picked = node.kind === 'directory' ? filesTargets() : [];
+  const targets = picked.length ? picked : node.path ? [{ path: node.path, kind: node.kind }] : [];
+  return targets.filter((target) => target.kind === 'file' || target.kind === 'directory');
+}
+function fileRefsOf(pid, targets) {
+  return targets.map((target) => ({ projectId: pid, path: target.path, kind: target.kind === 'directory' ? 'folder' : 'file' }));
+}
+function filesAgentItems(pid, targets = filesAgentTargets()) {
+  const where = filesOrganizationOf(pid);
+  if (!targets.length || (where && S.organizationId && where !== S.organizationId)) return [];
+  const many = targets.length > 1;
+  return ['-',
+    { label: many ? 'Ask about these…' : 'Ask about this…', keys: commandKeys('files.ask'), title: FILE_REFS_TIP,
+      run: () => askTavya({ projectFiles: fileRefsOf(pid, targets) }) },
+    { label: many ? 'Start a task with them…' : 'Start a task with it…', keys: commandKeys('files.newTask'), title: 'A new task about these files, with only them fetched',
+      run: () => startTaskWithFiles(pid, fileRefsOf(pid, targets)) }];
+}
+// The task form, about these files, in their project — or, for files shared with you
+// from a project you are not in, one of yours.
+function startTaskWithFiles(pid, refs) {
+  const open = (projectId) => openTaskForm(NEW_TASK_WORKFLOW, undefined, '', { projectFiles: refs }, { projectId });
+  if (projectById(pid) && !S.filesShareId) return open(pid);
+  return withNewTaskProject(open);
+}
+const FILE_REFS_TIP = 'The agent reads these as you can: no more than you may see';
+// Files attached to an Ask or a task, as chips: the name, its path on hover, ✕ removes it.
+function paintFileRefChips(container, refs, onChange) {
+  if (!container) return;
+  container.innerHTML = refs.map((ref, i) => {
+    const name = FV.parts(ref.path).pop() || projectById(ref.projectId)?.name || 'Files';
+    const where = [projectById(ref.projectId)?.name, ref.path].filter(Boolean).join(' / ');
+    return `<span class="file-chip file-ref-chip" data-ref-path="${esc(ref.path)}" title="${esc(where || name)}"><span class="file-chip-icon" aria-hidden="true">${ref.kind === 'folder' ? FM_ICON.folder : FM_ICON.file}</span><span class="file-chip-name">${esc(name)}</span><button type="button" class="file-chip-x" data-ref-i="${i}" title="Remove ${esc(name)}" aria-label="Remove ${esc(name)}">✕</button></span>`;
+  }).join('');
+  container.hidden = !refs.length;
+  container.querySelectorAll('[data-ref-i]').forEach((button) => button.addEventListener('click', () => {
+    refs.splice(Number(button.dataset.refI), 1);
+    paintFileRefChips(container, refs, onChange);
+    onChange?.();
+  }));
+}
+// Add references to a list, each once.
+function addFileRefs(list, refs) {
+  for (const ref of refs || []) if (!list.some((had) => had.projectId === ref.projectId && had.path === ref.path)) list.push(ref);
+}
+
+async function openFilesVersions(pid, filePath) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/versions`;
+  const name = FV.parts(filePath).pop() || filePath;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-versions-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-versions-title');
+  let versions = [], next = null, error = '', loading = true, busy = false, kind = 'data';
+  const raw = (version, download) => `${base}/raw?path=${encodeURIComponent(filePath)}&id=${encodeURIComponent(version.id)}${download ? '&download=1' : ''}`;
+  const draw = (focusIndex) => {
+    dialog.innerHTML = `<header class="files-versions-head"><h2 id="files-versions-title">Versions · <span class="files-versions-name">${esc(name)}</span></h2>
+        ${policyTip(VERSIONS_TIP[kind] || VERSIONS_TIP.data)}<span class="files-spacer"></span></header>
+      <ul class="files-versions" role="list" aria-label="Versions">${versions.map((version, i) => `<li class="files-version${version.current ? ' current' : ''}" tabindex="${i === (focusIndex ?? 0) ? 0 : -1}" data-i="${i}">
+          <div class="files-version-text"><div><b><time datetime="${esc(new Date(version.at).toISOString())}" title="${esc(new Date(version.at).toLocaleString())}">${esc(filesWhen(version.at))}</time></b>${filesWho(version) ? ` · ${esc(filesWho(version))}` : ''}${version.path !== filePath ? ` · <span title="${esc(version.path)}">as ${esc(FV.parts(version.path).pop())}</span>` : ''}</div>
+            <div class="files-version-meta">${[version.size !== undefined ? FV.formatBytes(version.size) : '', version.note ? `“${version.note}”` : ''].filter(Boolean).map(esc).join(' · ')}</div></div>
+          ${version.current ? '<span class="files-version-current">Current</span>' : `<span class="files-version-actions">
+            <button type="button" class="btn sm" data-restore="${i}"${busy ? ' disabled' : ''}>Restore</button>
+            <a class="btn sm" data-download href="${esc(raw(version, true))}" download>Download</a></span>`}</li>`).join('')}</ul>
+      ${loading ? '<div class="files-status" role="status" aria-busy="true">Loading…</div>' : ''}
+      ${error ? `<div class="files-status err" role="alert">${esc(error)} <button type="button" class="btn sm" data-retry>Try again</button></div>` : ''}
+      ${!loading && !error && !versions.length ? `<div class="files-status muted">No earlier versions yet. ${policyTip('Versions start with changes made after this feature arrived. Earlier whole versions of this data are kept: see Settings → Infrastructure → Data storage.')}</div>` : ''}
+      <footer class="files-versions-foot">${next && !loading ? '<button type="button" class="btn sm" data-more>Show more</button>' : ''}<span class="files-spacer"></span>
+        <button type="button" class="btn" data-close>Close</button></footer>`;
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+    dialog.querySelector('[data-more]')?.addEventListener('click', () => load(true));
+    dialog.querySelector('[data-retry]')?.addEventListener('click', () => load(versions.length > 0));
+    dialog.querySelectorAll('[data-restore]').forEach((button) => button.addEventListener('click', () => restore(Number(button.dataset.restore))));
+    if (focusIndex !== undefined) dialog.querySelector(`.files-version[data-i="${focusIndex}"]`)?.focus();
+  };
+  // Loading always ends: an answer, an error, or 15 s.
+  const load = async (more = false) => {
+    loading = true; error = ''; draw();
+    try {
+      const answer = await api(`${base}?path=${encodeURIComponent(filePath)}${more && next ? `&cursor=${encodeURIComponent(next)}` : ''}`, { timeoutMs: 15_000 });
+      versions = more ? [...versions, ...answer.versions] : answer.versions;
+      next = answer.next || null;
+    } catch (failure) { error = plainError(failure?.name === 'TimeoutError' ? 'Versions took too long to load.' : failure.message); }
+    loading = false;
+    draw(more ? versions.length - 1 : 0);
+  };
+  const restore = async (i) => {
+    const version = versions[i], current = versions.find((one) => one.current);
+    if (!version || busy) return;
+    busy = true; draw(i);
+    try {
+      const done = await fetchApi(`${base}/restore`, { method: 'POST', body: JSON.stringify({ path: filePath, id: version.id }) });
+      // Undo: what was current goes back to being the newest.
+      toast(`Restored the version of ${filesWhen(version.at)}`, false, current ? { label: 'Undo', fn: async () => {
+        try { await fetchApi(`${base}/restore`, { method: 'POST', body: JSON.stringify({ path: done.path || filePath, id: current.id }) }); toast('Undone'); refreshFilesPage(); }
+        catch (failure) { toast(plainError(failure.message), true); }
+      } } : undefined);
+      // Done: the panel closes so the toast (and its Undo) can be reached; the page shows the file as it is now.
+      busy = false;
+      dialog.close();
+      filesState().cache.clear();
+      refreshFilesPage();
+    } catch (failure) { busy = false; draw(i); toast(plainError(failure.message), true); }
+  };
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); return; }
+    const rows = [...dialog.querySelectorAll('.files-version')];
+    const at = rows.indexOf(document.activeElement?.closest?.('.files-version'));
+    const step = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity }[event.key];
+    if (step === undefined || !rows.length || event.target.closest('button, a') && (event.key === 'Home' || event.key === 'End')) return;
+    event.preventDefault();
+    const to = Math.max(0, Math.min(rows.length - 1, step === -Infinity ? 0 : step === Infinity ? rows.length - 1 : at + step));
+    rows.forEach((row, i) => { row.tabIndex = i === to ? 0 : -1; });
+    rows[to].focus();
+  });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  // Where it lives decides what its versions are (data: kept versions; a repository: commits).
+  kind = S.filesNode?.source?.kind === 'repository' ? 'repository' : 'data';
+  dialog.showModal();
+  await load();
+}
+
+// ── Trash (the view picker's Trash; `?trash`) ──
+function trashState() { return (S.filesTrash ||= { items: [], next: null, pid: null, loading: false, error: '' }); }
+function trashViewHtml(proj) {
+  const scope = S.tab === 'orgfiles' ? 'org' : 'project';
+  return `<div class="files-page trash-view" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="" data-view="trash">
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view: 'trash',
+      crumbs: `<nav class="files-crumbs" aria-label="Path"><span class="files-crumb" aria-current="page">${ICON.trash} Trash · ${esc(proj.name)}</span></nav>${policyTip(TRASH_TIP)}`,
+      tools: `<span class="files-actions" id="files-actions"></span>${storageMeterSlotHtml(proj.organizationId)}` })}
+    <div class="files-body" id="files-body" data-managed="1"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
+  </div>`;
+}
+// A row's key in the selection: its name (what typing jumps to), then its id (names repeat in Trash).
+const trashKey = (item) => `${item.name}/${item.id}`;
+const trashIdOf = (key) => String(key).slice(String(key).lastIndexOf('/') + 1);
+function trashTargets() {
+  const sel = filesSelection(), items = trashState().items;
+  let keys = sel.dir === '\u0000trash' ? [...sel.names] : [];
+  if (!keys.length) { const row = filesFocusedRow(); if (row) keys = [row.dataset.name]; }
+  const ids = new Set(keys.map(trashIdOf));
+  return items.filter((item) => ids.has(item.id));
+}
+async function wireTrashView(proj) {
+  const pid = proj.id;
+  // The list's keys and selection work on a stand-in folder: nothing in it opens, writes or previews.
+  S.filesNode = { kind: 'directory', path: '\u0000trash', trash: true, writable: false, entries: [] };
+  $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  installFilesKeys();
+  const body = $('#files-body');
+  body.addEventListener('click', (event) => {
+    const row = event.target.closest('.files-row');
+    if (!row) return;
+    if (event.target.closest('.files-more')) {
+      if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name);
+      return openFilesMenu(event.target.closest('.files-more'), trashMenu(pid));
+    }
+    // A click picks (⌘/Ctrl adds, Shift extends); Enter on a row opens its menu.
+    if (event.detail === 0) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); return openFilesMenu(row, trashMenu(pid)); }
+    selectFilesRow(row.dataset.name, { toggle: event.metaKey || event.ctrlKey, range: event.shiftKey });
+  });
+  body.addEventListener('contextmenu', (event) => {
+    const row = event.target.closest('.files-row');
+    if (!row) return;
+    event.preventDefault();
+    if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name);
+    openFilesMenu({ x: event.clientX, y: event.clientY }, trashMenu(pid));
+  });
+  await loadTrash(pid);
+}
+async function loadTrash(pid, more = false) {
+  const state = trashState();
+  if (state.pid !== pid) Object.assign(state, { items: [], next: null, pid, error: '' });
+  state.loading = true; state.error = '';
+  if (!more) paintTrash(pid);
+  try {
+    const answer = await api(`/api/projects/${encodeURIComponent(pid)}/files/trash${more && state.next ? `?cursor=${encodeURIComponent(state.next)}` : ''}`, { timeoutMs: 15_000 });
+    state.items = more ? [...state.items, ...answer.items] : answer.items;
+    state.next = answer.next || null;
+  } catch (failure) { state.error = plainError(failure?.name === 'TimeoutError' ? 'Trash took too long to load.' : failure.message); }
+  state.loading = false;
+  paintTrash(pid);
+}
+function paintTrash(pid) {
+  const body = $('#files-body'), state = trashState();
+  if (!body || $('#files-page')?.dataset.view !== 'trash') return;
+  const focused = filesFocusedRow()?.dataset.name;
+  const icon = (item) => item.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file;
+  const rows = state.items.map((item) => `<li class="files-row kind-${item.kind === 'folder' ? 'directory' : 'file'} trash-row" data-name="${esc(trashKey(item))}" data-kind="trash">
+      <button type="button" class="files-link" title="${esc(item.path)}"><span class="files-icon">${icon(item)}</span><span class="files-name">${esc(item.name)}</span>
+        <span class="files-where" title="Was in ${esc(item.folder || 'the top level')}">· ${esc(FV.parts(item.folder).pop() || projectById(pid)?.name || '')}</span></button>
+      <span class="files-modified"><time datetime="${esc(new Date(item.deletedAt).toISOString())}" title="${esc(new Date(item.deletedAt).toLocaleString())}">${esc(filesWhen(item.deletedAt))}</time>${filesWho(item) ? ` · ${esc(filesWho(item))}` : ''}</span>
+      <span class="files-size">${item.size !== undefined ? esc(FV.formatBytes(item.size)) : ''}</span>
+      <button type="button" class="files-more" title="More" aria-label="More for ${esc(item.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('');
+  body.innerHTML = state.items.length
+    ? `<div class="files-head"><span class="files-col files-col-name">Name</span><span class="files-col files-col-modified sorted">Deleted <span class="files-sort-arrow" aria-hidden="true">↓</span></span><span class="files-col files-col-size">Size</span></div>
+      <ul class="files-list" role="list" aria-label="Trash">${rows}</ul>
+      ${state.next ? `<div class="files-more-row"><button type="button" class="btn sm" data-trash-more${state.loading ? ' disabled' : ''}>${state.loading ? 'Loading…' : 'Show more'}</button></div>` : ''}`
+    : state.loading ? '<div class="files-status" role="status" aria-busy="true">Loading…</div>'
+      : state.error ? '' : '<div class="files-status muted">Trash is empty</div>';
+  if (state.error) body.insertAdjacentHTML('beforeend', `<div class="files-status err" role="alert">${esc(state.error)} <button type="button" class="btn sm" data-trash-retry>Try again</button></div>`);
+  body.querySelector('[data-trash-more]')?.addEventListener('click', () => loadTrash(pid, true));
+  body.querySelector('[data-trash-retry]')?.addEventListener('click', () => loadTrash(pid, state.items.length > 0));
+  paintFilesSelection();
+  if (focused) body.querySelector(`.files-row[data-name="${CSS.escape(focused)}"] .files-link`)?.focus({ focusVisible: true });
+  paintTrashTools(pid);
+}
+// The bar: Restore and Delete forever for what is picked; Empty trash when nothing is.
+function paintTrashTools(pid) {
+  const actions = $('#files-actions');
+  if (!actions || $('#files-page')?.dataset.view !== 'trash') return;
+  const sel = filesSelection(), state = trashState();
+  const picked = sel.dir === '\u0000trash' ? sel.names.size : 0;
+  const may = state.items.some((item) => item.mayChange);
+  actions.innerHTML = picked
+    ? `<span class="files-picked">${picked} selected</span><button type="button" class="btn sm" id="trash-restore" title="${esc(commandHint('Put back where it was', 'files.restore'))}">Restore</button>
+      <button type="button" class="btn sm danger" id="trash-delete" title="${esc(DELETE_FOREVER_TIP)}">Delete forever</button>`
+    : may && state.items.length ? `<button type="button" class="btn sm" id="trash-empty" title="${esc(DELETE_FOREVER_TIP)}">Empty trash</button>` : '';
+  $('#trash-restore')?.addEventListener('click', () => restoreTrash(pid));
+  $('#trash-delete')?.addEventListener('click', () => deleteTrashForever(pid));
+  $('#trash-empty')?.addEventListener('click', () => emptyTrash(pid));
+}
+function trashMenu(pid) {
+  const targets = trashTargets();
+  const may = targets.length > 0 && targets.every((item) => item.mayChange);
+  const git = targets.some((item) => item.git);
+  return [
+    { label: 'Restore', keys: commandKeys('files.restore'), disabled: !may, title: may ? 'Put back where it was' : 'You can’t change files here', run: () => restoreTrash(pid) },
+    { label: 'Delete forever', keys: commandKeys('files.deleteForever'), disabled: !may,
+      title: git ? 'Gone from Trash now; the repository’s history keeps it' : DELETE_FOREVER_TIP, run: () => deleteTrashForever(pid) },
+  ];
+}
+async function trashCall(pid, what, body) {
+  return fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/trash/${what}`, { method: 'POST', body: JSON.stringify(body) });
+}
+// After a change: the focus goes on to the next row still there, else the one before.
+function trashFocusAfter(gone) {
+  const rows = filesRows().map((row) => row.dataset.name), out = new Set(gone);
+  const at = rows.map((key, i) => (out.has(trashIdOf(key)) ? i : -1)).filter((i) => i >= 0);
+  return rows.slice((at.at(-1) ?? -1) + 1).find((key) => !out.has(trashIdOf(key))) ?? rows.slice(0, at[0] ?? 0).reverse().find((key) => !out.has(trashIdOf(key)));
+}
+async function afterTrashChange(pid, gone) {
+  const focus = trashFocusAfter(gone);
+  clearFilesSelection();
+  await loadTrash(pid);
+  const row = focus && $(`#files-body .files-row[data-name="${CSS.escape(focus)}"] .files-link`);
+  (row || $('#files-body .files-row .files-link'))?.focus({ focusVisible: true });
+}
+async function restoreTrash(pid) {
+  const targets = trashTargets().filter((item) => item.mayChange);
+  if (!targets.length) return;
+  try {
+    const done = await trashCall(pid, 'restore', { ids: targets.map((item) => item.id) });
+    filesState().cache.clear();
+    const [first] = done.restored;
+    if (done.failed.length) toast(`${done.failed.length === targets.length ? 'Couldn’t restore' : `Restored ${done.restored.length}; couldn’t restore ${done.failed.length}`}: ${done.failed[0].error}`, true);
+    else toast(done.restored.length === 1 ? `Restored to ${first.path}` : `Restored ${done.restored.length} items`, false,
+      first ? { label: 'Show', href: filesRoute(pid, FV.parent(first.path), '') } : undefined);
+    await afterTrashChange(pid, done.restored.map((item) => item.id));
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+async function deleteTrashForever(pid) {
+  const targets = trashTargets().filter((item) => item.mayChange);
+  if (!targets.length) return;
+  const what = targets.length === 1 ? `“${targets[0].name}”` : `${targets.length} items`;
+  if (!confirm(`Delete ${what} forever? ${DELETE_FOREVER_TIP}.`)) return;
+  try {
+    const done = await trashCall(pid, 'delete', { ids: targets.map((item) => item.id) });
+    toast(done.deleted.length === 1 ? `Deleted “${targets.find((item) => item.id === done.deleted[0])?.name}” forever` : `Deleted ${done.deleted.length} items forever`, false,
+      done.deleted.length ? { label: 'Undo', fn: async () => {
+        try { await trashCall(pid, 'undelete', { ids: done.deleted }); await loadTrash(pid); } catch (failure) { toast(plainError(failure.message), true); }
+      } } : undefined);
+    await afterTrashChange(pid, done.deleted);
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+async function emptyTrash(pid) {
+  if (!confirm(`Empty trash? ${DELETE_FOREVER_TIP}.`)) return;
+  try {
+    const done = await trashCall(pid, 'empty', {});
+    toast('Trash emptied', false, done.undo ? { label: 'Undo', fn: async () => {
+      try { await trashCall(pid, 'empty/undo', { undo: done.undo }); await loadTrash(pid); } catch (failure) { toast(plainError(failure.message), true); }
+    } } : undefined);
+    clearFilesSelection();
+    await loadTrash(pid);
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+function filesTrashHere() { return filesKeysHere() && $('#files-page')?.dataset.view === 'trash'; }
+
 // ── Files: which tree (the view picker) ──
 // Default: the branches tasks start from. A branch: each repository on it
 // where it has one, else its default. A task: its world, live while it runs,
@@ -29555,7 +32136,8 @@ function filesViewLabelHtml(pid, view) {
     return `${FV.ICONS.directory}<span class="files-view-name">${esc(label)} ${esc(info?.title || task?.title || '')}</span>${mode}${caret}`;
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
-  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Available offline</span>${caret}`;
+  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Kept on this device</span>${caret}`;
+  if (view === 'trash') return `${ICON.trash}<span class="files-view-name">Trash</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -29603,7 +32185,16 @@ async function openFilesViewPicker(pid) {
   const outside = (event) => { if (!menu.contains(event.target) && event.target !== button && !button.contains(event.target)) close(); };
   document.addEventListener('pointerdown', outside, true);
   // The Offline view starts at what the device keeps; other views keep the place.
-  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' ? '' : S.filesPath, value)); };
+  const pick = (value) => {
+    close();
+    // tavya in Finder / File Explorer: actions, not views.
+    if (value === 'finder:add') return void addToFinder(pid);
+    if (value === 'finder:show') return void showInFinder(pid);
+    if (value === 'finder:remove') return void removeFromFinder(pid);
+    // Camera backup is a setting of this device, not a view: its dialog opens over the page.
+    if (value === 'camera') return openCameraBackup();
+    go(filesRoute(pid, value === 'offline' || value === 'trash' || filesShownView() === 'trash' ? '' : S.filesPath, value));
+  };
   const paint = () => {
     const query = input.value.trim().toLowerCase();
     const shown = options.filter((option) => !query || option.search.includes(query));
@@ -29612,7 +32203,7 @@ async function openFilesViewPicker(pid) {
     list.innerHTML = shown.map((option, i) => {
       const head = option.group !== group ? `<li class="files-view-group" role="presentation">${esc((group = option.group))}</li>` : '';
       return `${head}<li role="option" data-i="${i}" aria-selected="${i === active}" class="${option.value === filesShownView() ? 'current' : ''}">
-        <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note">${esc(option.note)}</span>` : ''}</li>`;
+        <span class="files-view-option">${option.html}</span>${option.note ? `<span class="files-view-note"${option.value === 'camera' ? ' data-camera-note' : ''}>${esc(option.note)}</span>` : ''}</li>`;
     }).join('') || '<li class="files-view-note">Nothing matches</li>';
     list.querySelectorAll('[role="option"]').forEach((row) => {
       row.addEventListener('click', () => pick(shown[Number(row.dataset.i)].value));
@@ -29648,9 +32239,17 @@ async function openFilesViewPicker(pid) {
           note: repos.length > 1 && inRepos.length < repos.length ? inRepos.join(', ') : '' })),
     ];
     if (views.error) options.push({ group: 'Branches', value: S.filesView || '', search: '', html: `<span class="files-view-note">${esc(plainError(views.error))}</span>` });
+    // What was deleted in this project in the last 30 days, beside what this device keeps.
+    options.push({ group: 'This project', value: 'trash', search: 'trash deleted bin restore recycle', html: `${ICON.trash} Trash`, note: 'Deleted in the last 30 days' });
     // What this device keeps (the apps).
-    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'available offline device', html: 'Available offline',
-      note: `${offlineFiles().pins().length} kept` });
+    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'kept keep on this device offline recently opened cache', html: 'Kept on this device',
+      note: [`${offlineFiles().pins().length} kept`, offlineFiles().cached().length && `${offlineFiles().cached().length} recent`].filter(Boolean).join(' · ') });
+    options.push(...await finderViewOptions(pid));
+    if (!menu.isConnected) return;
+    // Camera backup (the phone apps): its status line as the note.
+    if (cameraBackup()) cameraBackupState().then(paintCameraBackup);
+    if (cameraBackup()) options.push({ group: 'This device', value: 'camera', search: 'camera backup photos videos upload phone', html: `${ICON.camera} Camera backup`,
+      note: cameraBackupLine(S.cameraBackup).text });
     active = Math.max(0, options.findIndex((option) => option.value === filesShownView()));
     paint();
     const label = $('#files-view');
@@ -29658,6 +32257,261 @@ async function openFilesViewPicker(pid) {
   } catch (error) {
     if (menu.isConnected) list.innerHTML = `<li class="files-view-note">${esc(plainError(error.message))}</li>`;
   }
+}
+
+// Share (wiki features/project-files § Sharing, planned/files-drive D11): with
+// people by name or email (Can view / Can edit, an optional expiry: a grant the
+// permission engine checks on every read), and public links — Latest, Snapshot,
+// Upload only (a drop box for a data folder) — each with an optional expiry.
+// Links follow the organization's Public links setting; people outside the
+// organization follow its "Share outside" setting.
+// [kind, its row's label, what it does (the tooltip), the button that makes it]. Get link
+// (Latest) is the main one, as Drive's; a snapshot and a drop box are the other choices.
+const SHARE_LINK_KINDS = [
+  ['latest', 'Latest', 'Anyone with the link sees what is here now, without signing in.', 'Get link'],
+  ['snapshot', 'Snapshot', 'Anyone with the link sees this as it is now, without signing in. Later changes don’t reach it.', 'Share this version'],
+  ['upload', 'Upload only', 'Anyone with the link can add files here without signing in, and sees nothing that is already here.', 'Upload only'],
+];
+const SHARE_LATEST_INSTEAD_TIP = 'Makes a new link that always shows the current version. This link keeps showing the version you shared.';
+// One dropdown per person and per link, as Drive's: what it is now first, then
+// its expiry (in a day, a week, a month, a date picked, never) and the way out.
+const shareDate = (at) => new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+function shareExpiryChoicesHtml(expiresAt) {
+  return `<optgroup label="Expiry"><option value="expire:1">Expires in 1 day</option><option value="expire:7">Expires in 7 days</option>
+    <option value="expire:30">Expires in 30 days</option><option value="expire:date">Expires on a date…</option>${expiresAt ? '<option value="expire:never">Never expires</option>' : ''}</optgroup>`;
+}
+// The chosen expiry in ms (null: none), or undefined when a date is still to be picked.
+function shareExpiryOf(value, row) {
+  if (value === 'expire:never') return null;
+  if (value === 'expire:date') {
+    const picked = row.querySelector('input[type="date"]')?.value;
+    return picked ? new Date(`${picked}T23:59:59`).getTime() : undefined;
+  }
+  return Date.now() + Number(value.slice(7)) * 86_400_000;
+}
+// "Expires on a date…": a date field in the row, applied when a date is chosen.
+function pickShareDate(row, apply) {
+  let date = row.querySelector('input[type="date"]');
+  if (!date) {
+    date = document.createElement('input');
+    date.type = 'date';
+    date.className = 'files-share-date';
+    date.min = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    date.setAttribute('aria-label', 'Expires on');
+    row.querySelector('select').before(date);
+    date.addEventListener('change', () => { if (date.value) apply(new Date(`${date.value}T23:59:59`).getTime()); });
+  }
+  date.focus();
+  date.showPicker?.();
+}
+function shareInitial(text) { return esc((String(text || '?').trim()[0] || '?').toUpperCase()); }
+
+// Connect a drive (wiki features/project-files § WebDAV): Files as a drive on this computer — Finder, Explorer,
+// rclone, a Linux file manager — over WebDAV at /dav/ (a project: /dav/<organization>/<project>/), signed in with an app password
+// (a personal token that opens Files only, revoked in Profile → Apps and tokens).
+const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.5 13 8 5h8l2.5 8"/><path d="M7 16.5h.01M11 16.5h.01"/></svg>';
+const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
+  + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
+function connectDriveButtonHtml() {
+  return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
+}
+// A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
+function driveAddress(org, project) {
+  return project ? `${location.origin}/dav/${encodeURIComponent(orgSlug(org))}/${encodeURIComponent(projectSlug(project))}/` : `${location.origin}/dav/`;
+}
+function thisDeviceName() {
+  const agent = navigator.userAgent || '';
+  return /iPhone|iPad/.test(agent) ? 'iPhone' : /Mac/.test(agent) ? 'Mac' : /Windows/.test(agent) ? 'Windows' : /Android/.test(agent) ? 'Android' : /Linux/.test(agent) ? 'Linux' : 'Drive';
+}
+function openConnectDrive(org, project) {
+  const previousFocus = document.activeElement;
+  const address = driveAddress(org, project);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-share-dialog files-drive-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-drive-title');
+  const copyRow = (label, value, name) => `<label class="form-row"><span>${label}</span><span class="app-token-value"><input readonly value="${esc(value)}" aria-label="${esc(name)}" data-copy-source="${esc(name)}">
+    <button class="btn sm" type="button" data-copy="${esc(name)}">Copy</button></span></label>`;
+  dialog.innerHTML = `<header class="files-share-head"><h2 id="files-drive-title">Connect a drive</h2>${policyTip(DRIVE_STEPS)}
+      <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+    ${copyRow('Address', address, 'Address')}
+    <div class="files-drive-password" id="files-drive-password"><span class="files-drive-label">Password ${conceptTip('app-password')}</span>
+      <button class="btn sm primary" type="button" data-create>Create app password</button></div>
+    <footer class="files-share-foot"><button type="button" class="btn sm" data-close>Done</button></footer>`;
+  const wireCopy = () => dialog.querySelectorAll('[data-copy]').forEach((button) => { button.onclick = async () => {
+    const value = dialog.querySelector(`[data-copy-source="${button.dataset.copy}"]`)?.value || '';
+    try { await copyToClipboard(value); toast(`${button.dataset.copy} copied`); } catch { toast('Copy failed: select it and copy.', true); }
+  }; });
+  wireCopy();
+  dialog.querySelector('[data-create]').onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const made = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Drive · ${thisDeviceName()}`, expiresInDays: 366, files: true }) });
+      const box = dialog.querySelector('#files-drive-password');
+      box.outerHTML = copyRow(`Password ${conceptTip('app-password', 'Shown only now; it lasts a year.')}`, made.token, 'Password');
+      wireCopy();
+      dialog.querySelector('[data-copy-source="Password"]')?.select();
+    } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
+  };
+  dialog.querySelectorAll('[data-close]').forEach((button) => { button.onclick = () => dialog.close(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-copy="Address"]')?.focus();
+}
+
+async function openFilesShare(pid, filePath) {
+  const project = projectById(pid);
+  const base = `/api/projects/${encodeURIComponent(pid)}/file-shares`;
+  const endpoint = `${base}?path=${encodeURIComponent(filePath)}`;
+  const name = FV.parts(filePath).pop() || projectSlug(project) || 'project';
+  let state, all;
+  try { [state, all] = await Promise.all([api(endpoint), api(base).catch(() => null)]); }
+  catch (error) { return toast(plainError(error.message), true); }
+  // Who can be found by name: the organization's people (nobody needs it to type an address).
+  const people = api(`/api/organizations/${encodeURIComponent(project?.organizationId || S.organizationId)}/members`).catch(() => []);
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-share-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-share-title');
+  const reload = async () => { [state, all] = await Promise.all([api(endpoint), api(base).catch(() => all)]); draw(); };
+  const act = async (button, run) => {
+    if (button) button.disabled = true;
+    try { await run(); await reload(); return true; }
+    catch (error) { if (button?.isConnected) button.disabled = false; toast(plainError(error.message), true); return false; }
+  };
+  const draw = () => {
+    const settings = state.settings;
+    // Can edit changes only the repository or data folder it is made in: say so where a folder holds others.
+    const inside = state.readOnlyInside || [];
+    const editTip = inside.length ? `${inside.includes('repository') && inside.includes('data') ? 'Repositories and data folders'
+      : inside.includes('repository') ? 'Repositories' : 'Data folders'} inside stay read-only` : '';
+    const editAttr = editTip ? ` title="${esc(editTip)}"` : '';
+    const settingsUrl = settings?.scope === 'organization'
+      ? `${globalRoute('organization', organizationById(settings.id))}#organization-conversation-sharing`
+      : `${projectRoute(settings?.id, 'settings')}#project-conversation-sharing`;
+    const blocked = !state.enabled ? `<p class="files-share-note" role="status">Public links are off for this ${esc(settings?.scope || 'project')}. ${settings?.canManage
+      ? `<a data-spa data-sharing-settings href="${esc(settingsUrl)}">Turn them on</a>` : `Ask ${settings?.scope === 'organization' ? 'an organization' : 'a project'} administrator to turn them on.`}</p>` : '';
+    const peopleRows = (state.people || []).map((person) => {
+      const label = person.name || person.email || person.grantee;
+      const sub = [person.name && person.email ? person.email : '', person.pending ? 'invited' : '', person.outside ? 'outside the organization' : '',
+        person.expired ? 'expired' : person.expiresAt ? `until ${shareDate(person.expiresAt)}` : ''].filter(Boolean).join(' · ');
+      return `<li class="files-share-person${person.expired ? ' expired' : ''}" data-grant="${esc(person.id)}" data-access="${esc(person.access)}">
+        <span class="files-share-avatar" aria-hidden="true">${shareInitial(label)}</span>
+        <span class="files-share-who"><span class="files-share-name">${esc(label)}</span>${sub ? `<span class="files-share-sub">${esc(sub)}</span>` : ''}</span>
+        <select data-person aria-label="What ${esc(label)} can do, and until when"${person.access === 'write' ? editAttr : ''}><optgroup label="Access"><option value="read"${person.access === 'read' ? ' selected' : ''}>Can view</option>
+          <option value="write"${editAttr}${person.access === 'write' ? ' selected' : ''}>Can edit</option></optgroup>${shareExpiryChoicesHtml(person.expiresAt && !person.expired)}
+          <option value="remove">Remove</option></select></li>`;
+    }).join('');
+    const links = state.links || [];
+    const linkRows = links.map((link) => {
+      const [, label, tip] = SHARE_LINK_KINDS.find(([kind]) => kind === link.kind) || [link.kind, link.kind, ''];
+      // Its address is its secret: only who may share it (an upload link: who may change data) is given it.
+      const url = link.url ? new URL(link.url, location.origin).href : '';
+      return `<li class="files-share-linkrow${link.expired ? ' expired' : ''}" data-kind="${esc(link.kind)}">
+        <span class="files-share-kind" title="${esc(tip)}">${esc(label)}</span>
+        ${url ? `<input class="files-share-url" data-link readonly value="${esc(url)}" aria-label="${esc(label)} link">
+        <button type="button" class="btn sm" data-copy>Copy</button>` : `<span class="files-share-url files-share-hidden" title="Only people who may make this link see its address.">Link exists</span>`}
+        <select data-link-menu aria-label="When the ${esc(label)} link ends"><option value="" selected>${esc(link.expired ? 'Expired' : link.expiresAt ? `Until ${shareDate(link.expiresAt)}` : 'No expiry')}</option>
+          ${link.kind === 'snapshot' && state.enabled && !links.some((other) => other.kind === 'latest')
+            ? `<option value="latest-instead" title="${esc(SHARE_LATEST_INSTEAD_TIP)}">Share latest instead</option>` : ''}
+          ${shareExpiryChoicesHtml(link.expiresAt && !link.expired)}<option value="stop">Stop this link</option></select></li>`;
+    }).join('');
+    // What else of the project is shared: links of other paths, and people given other paths.
+    const kindLabel = (kind) => SHARE_LINK_KINDS.find(([value]) => value === kind)?.[1] || kind;
+    const others = [...(all?.links || []).filter((link) => link.path !== filePath)
+      .map((link) => ({ path: link.path, label: `${kindLabel(link.kind)} link`, stop: `${base}?path=${encodeURIComponent(link.path)}&kind=${link.kind}` })),
+    ...(all?.people || []).filter((person) => person && person.path !== filePath)
+      .map((person) => ({ path: person.path, label: `${person.name || person.email || person.grantee} · ${person.access === 'write' ? 'Can edit' : 'Can view'}`,
+        stop: `${base}/people/${encodeURIComponent(person.id)}` }))];
+    const missing = SHARE_LINK_KINDS.filter(([kind]) => !links.some((link) => link.kind === kind) && (kind !== 'upload' || state.uploadable));
+    dialog.innerHTML = `<header class="files-share-head"><h2 id="files-share-title">Share <code>${esc(name)}</code></h2>
+        ${policyTip(`People you add open this — and everything in it — with their own sign-in, and nothing else of the project. Someone without an account gets an email to sign in.${state.outside === false ? ' Sharing outside the organization is turned off in its settings.' : ''}`)}
+        <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
+      <form class="files-share-add" data-add>
+        <input data-people list="files-share-people-options" autocomplete="off" placeholder="Add people by name or email" aria-label="People to share with">
+        <datalist id="files-share-people-options"></datalist>
+        <select data-access aria-label="What they can do"><option value="read">Can view</option><option value="write"${editAttr}>Can edit</option></select>
+        <button class="btn sm primary" data-share-people>Share</button>
+      </form>
+      ${peopleRows ? `<ul class="files-share-people">${peopleRows}</ul>` : ''}
+      <section class="files-share-links" aria-label="Links">
+        ${blocked}
+        ${linkRows ? `<ul class="files-share-linklist">${linkRows}</ul>` : ''}
+        ${missing.length ? `<div class="files-share-newlink">${missing.map(([kind, , tip, make]) =>
+          `<button type="button" class="btn sm${kind === 'latest' ? ' primary' : ' ghost'}" data-new-link="${kind}" title="${esc(tip)}"${state.enabled ? '' : ' disabled'}>${esc(make)}</button>`).join('')}</div>` : ''}
+      </section>
+      ${others.length ? `<details class="files-share-others"><summary>Shared elsewhere in this project (${others.length})</summary><ul>${others.map((other) =>
+        `<li><a data-spa href="${esc(filesRoute(pid, other.path))}" data-goto>${esc(other.path || projectSlug(project))}</a><span class="files-share-sub">${esc(other.label)}</span>
+          <span class="files-spacer"></span><button type="button" class="icon-btn" data-stop-other="${esc(other.stop)}" aria-label="Stop sharing ${esc(other.path)} (${esc(other.label)})" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : ''}
+      <footer class="files-share-foot"><button type="button" class="btn sm" data-close-done>Done</button></footer>`;
+    const accessChoice = dialog.querySelector('[data-access]');
+    accessChoice?.addEventListener('change', () => { accessChoice.title = accessChoice.value === 'write' ? editTip : ''; });
+    people.then((members) => {
+      const list = dialog.querySelector('#files-share-people-options');
+      if (list) list.innerHTML = (members || []).filter((member) => member.user?.email).map((member) =>
+        `<option value="${esc(member.user.email)}">${esc(member.user.name || member.user.email)}</option>`).join('');
+    });
+    dialog.querySelectorAll('[data-close], [data-close-done]').forEach((button) => { button.onclick = () => dialog.close(); });
+    dialog.querySelectorAll('[data-sharing-settings], [data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
+    dialog.querySelectorAll('[data-stop-other]').forEach((button) => button.addEventListener('click', () => act(button, () => api(button.dataset.stopOther, { method: 'DELETE' }))));
+    // Add people: names or addresses, separated by commas.
+    dialog.querySelector('[data-add]').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const input = dialog.querySelector('[data-people]');
+      const entries = input.value.split(/[,;\n]/).map((entry) => entry.trim()).filter(Boolean);
+      if (!entries.length) return input.focus();
+      const done = await act(dialog.querySelector('[data-share-people]'), () => api(`${base}/people`, { method: 'POST', body: JSON.stringify({ path: filePath,
+        people: entries, access: dialog.querySelector('[data-access]').value }) })
+        .then((result) => { if (result.invited?.length) toast(`Invite sent to ${result.invited.join(', ')}`); }));
+      if (done) dialog.querySelector('[data-people]')?.focus();
+    });
+    dialog.querySelectorAll('[data-grant]').forEach((row) => {
+      const id = row.dataset.grant, select = row.querySelector('[data-person]');
+      const change = (body) => act(select, () => api(`${base}/people/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }));
+      select.addEventListener('change', () => {
+        const value = select.value;
+        if (value === 'remove') return act(select, () => api(`${base}/people/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+        if (value === 'read' || value === 'write') return change({ access: value });
+        select.value = row.dataset.access;
+        if (value === 'expire:date') return pickShareDate(row, (expiresAt) => change({ expiresAt }));
+        change({ expiresAt: shareExpiryOf(value, row) });
+      });
+    });
+    dialog.querySelectorAll('[data-kind]').forEach((row) => {
+      const kind = row.dataset.kind, select = row.querySelector('[data-link-menu]');
+      row.querySelector('[data-copy]').addEventListener('click', () => copyToClipboard(row.querySelector('[data-link]').value)
+        .then(() => toast('Link copied'), () => row.querySelector('[data-link]').select()));
+      const change = (expiresAt) => act(select, () => api(`${endpoint}&kind=${kind}`, { method: 'PATCH', body: JSON.stringify({ expiresAt }) }));
+      select.addEventListener('change', () => {
+        const value = select.value;
+        select.value = '';
+        if (value === 'stop') return act(select, () => api(`${endpoint}&kind=${kind}`, { method: 'DELETE' }));
+        // Share latest instead: a new Latest link, its address copied; this snapshot keeps working as it is.
+        if (value === 'latest-instead') return act(select, () => api(endpoint, { method: 'POST', body: JSON.stringify({ kind: 'latest' }) })).then((done) => {
+          const copy = done && dialog.querySelector('[data-kind="latest"] [data-copy]');
+          if (!copy) return;
+          copy.focus();
+          // Copied where the browser allows it after the round trip; else its Copy, focused, does it.
+          copyToClipboard(dialog.querySelector('[data-kind="latest"] [data-link]').value).then(() => toast('Latest link copied'), () => {});
+        });
+        if (value === 'expire:date') return pickShareDate(row, change);
+        if (value) change(shareExpiryOf(value, row));
+      });
+    });
+    dialog.querySelectorAll('[data-new-link]').forEach((button) => button.addEventListener('click', async () => {
+      const kind = button.dataset.newLink;
+      if (await act(button, () => api(endpoint, { method: 'POST', body: JSON.stringify({ kind }) })))
+        dialog.querySelector(`[data-kind="${kind}"] [data-copy]`)?.focus();
+    }));
+  };
+  draw();
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); } });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  dialog.querySelector('[data-people]').focus();
 }
 
 // A public link's dialog: Files' paths, Review attachments and live previews
@@ -29722,27 +32576,6 @@ async function openShareDialog({ name, code = true, tip, read, write, meta, befo
   document.body.appendChild(dialog);
   dialog.showModal();
   (dialog.querySelector('[data-copy], [data-create]:not([disabled])') || dialog.querySelector('[data-close]')).focus();
-}
-
-// A public link to a snapshot of this file or folder, and the project's other links.
-function openFilesShare(pid, filePath) {
-  const base = `/api/projects/${encodeURIComponent(pid)}/file-shares`;
-  const endpoint = (target) => `${base}?path=${encodeURIComponent(target)}`;
-  return openShareDialog({
-    name: FV.parts(filePath).pop() || projectSlug(projectById(pid)) || 'project',
-    tip: 'Anyone with the link can read this as it is now, without signing in. Later changes don’t reach it; share again for a newer copy.',
-    read: async () => { const [state, all] = await Promise.all([api(endpoint(filePath)), api(base)]); return { state, others: all }; },
-    write: (method) => api(endpoint(filePath), { method }),
-    meta: (state) => `<span>Snapshot of ${esc(new Date(state.createdAt).toLocaleString())}</span>`,
-    revokeOther: (target) => api(endpoint(target), { method: 'DELETE' }),
-    others: (all) => {
-      const others = (all?.shares || []).filter((share) => share.path !== filePath);
-      return others.length ? `<details class="files-share-others"><summary>Other links in this project (${others.length})</summary><ul>${others.map((share) =>
-        `<li><a data-spa href="${esc(filesRoute(pid, share.path))}" data-goto>${esc(share.path || projectSlug(projectById(pid)))}</a><span class="files-spacer"></span>
-          <a href="${esc(share.url)}" target="_blank" rel="noopener noreferrer" title="Open the public page">↗</a>
-          <button class="icon-btn" data-revoke-other="${esc(share.path)}" aria-label="Stop sharing ${esc(share.path)}" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : '';
-    },
-  });
 }
 
 // A public link to one Review item (wiki features/share-review-info): an
@@ -31055,9 +33888,21 @@ async function hydrateConversationSharing(scope, id) {
       ? `<input type="checkbox" class="toggle" aria-label="Public conversation links" ${policy.enabled ? 'checked' : ''} ${policy.canManage ? '' : 'disabled'}>`
       : `<select aria-label="Public conversation links" ${policy.canManage ? '' : 'disabled'}>${[['inherit', `Organization’s (${policy.organization ? 'on' : 'off'})`], ['disabled', 'Off']].map(([value, label]) =>
         `<option value="${value}" ${policy.value === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+    // The organization also decides whether its files may be shared with people outside it (by name; members always can be).
+    const outside = scope === 'organization' ? `<div class="setting-row"><span class="setting-label">Outside sharing ${policyTip('Lets people share files and folders by name with people who aren’t members (they sign in to open them). Turning this off stops existing outside shares until it is back on; sharing with members is always allowed.')}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle" data-outside aria-label="Share files outside the organization" ${policy.outside !== false ? 'checked' : ''} ${policy.canManage ? '' : 'disabled'}></span></div>` : '';
     box.innerHTML = `<div class="setting-row"><span class="setting-label">Public links ${tip}</span>
-      <span class="setting-value">${control}</span></div>`;
-    const input = box.querySelector('input, select');
+      <span class="setting-value">${control}</span></div>${outside}`;
+    const outsideInput = box.querySelector('[data-outside]');
+    if (outsideInput) outsideInput.onchange = async () => {
+      outsideInput.disabled = true;
+      try {
+        await api(url, { method: 'PUT', body: JSON.stringify({ outside: outsideInput.checked }) });
+        toast(outsideInput.checked ? 'Files can be shared outside the organization' : 'Files are shared only within the organization');
+      } catch (error) { outsideInput.checked = !outsideInput.checked; toast(error.message, true); }
+      finally { outsideInput.disabled = false; }
+    };
+    const input = box.querySelector('input:not([data-outside]), select');
     mirrorSegmented(box.querySelector('select'));
     const read = () => scope === 'organization' ? input.checked : input.value;
     let saved = read();
@@ -31350,6 +34195,27 @@ async function hydrateProjectSecrets(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectSecrets(proj)); }
 }
 
+// Search inside files (wiki planned/files-drive D10): what Files search reads the words of. One compact row; the cost in its tooltip.
+const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside files — notes, code, PDFs, Word, Excel and PowerPoint, and the words in pictures and scans — read when they are saved. Automatic does this for repositories, Memory and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 20–35 KB for a typical document; reading uses some processing at each save, most for pictures and scans.';
+function filesSearchSettingHtml() {
+  return `<div class="setting-rows files-search-setting"><div class="setting-row"><span class="setting-label">Search inside files ${policyTip(FILES_SEARCH_CONTENTS_TIP)}</span>
+    <span class="setting-value"><select id="files-search-contents" class="setting-input" aria-label="Search inside files" disabled>
+      <option value="auto">Automatic</option><option value="on">Everything</option><option value="off">Names only</option></select></span></div></div>`;
+}
+function wireFilesSearchSetting(box, proj) {
+  const select = box.querySelector('#files-search-contents');
+  if (!select) return;
+  const route = `/api/projects/${encodeURIComponent(proj.id)}/files/search/settings`;
+  api(route).then((state) => { if (!select.isConnected) return; select.value = state.contents || 'auto'; select.disabled = false; select.dataset.was = select.value; },
+    () => { if (select.isConnected) select.closest('.files-search-setting')?.remove(); });
+  select.addEventListener('change', async () => {
+    select.disabled = true;
+    try { await api(route, { method: 'PUT', body: JSON.stringify({ contents: select.value }) }); select.dataset.was = select.value; toast('Saved'); }
+    catch (error) { select.value = select.dataset.was || 'auto'; toast(plainError(error.message), true); }
+    finally { select.disabled = false; }
+  });
+}
+
 const ON_DEMAND_TIP = 'Tasks get a list of this folder instead of a full copy, and download only the folders or files they need, so large data fits on their disk. What a task never downloads stays exactly as it is. A task can also choose this for itself.';
 
 async function hydrateProjectData(proj) {
@@ -31365,7 +34231,7 @@ async function hydrateProjectData(proj) {
     const storageName = (id) => storageLocations.find((location) => location.id === id)?.name
       || storageLocations.find((location) => location.isDefault)?.name || 'Managed storage';
     if (!renderIsCurrent()) return;
-    box.innerHTML = `      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes go to Review' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
+    box.innerHTML = `${filesSearchSettingHtml()}      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes go to Review' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
       <details class="settings-disclosure compact" id="data-add-panel"><summary><b>Add data</b></summary>
         <div class="project-form-grid">
           <label class="form-row"><span>Name</span><input id="data-name" placeholder="Training data"></label>
@@ -31383,6 +34249,7 @@ async function hydrateProjectData(proj) {
         </div><div class="project-form-actions"><button class="btn sm primary" id="data-add">Add data</button></div>
       </details>
       ${hostLocal() ? '<button class="action-row" type="button" id="data-discover"><b>Discover from repo</b></button><div id="data-proposals"></div>' : ''}`;
+    wireFilesSearchSetting(box, proj);
     box.querySelectorAll('[data-data-resource]').forEach((row) => {
       const resource = resources.find((item) => item.id === row.dataset.dataResource);
       row.querySelector('.resource-toggle').addEventListener('click', async () => {
@@ -41771,7 +44638,7 @@ function newProject(options) {
 //      keybindings at all is still fully keyboard-operable.
 
 // -- keybinding strings ('meta+k', 'g t', '?', 'J') → step sequences ----------
-const KEY_NAMES = { esc: 'escape', return: 'enter', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', cmd: 'meta', mod: 'meta' };
+const KEY_NAMES = { esc: 'escape', return: 'enter', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', space: ' ', cmd: 'meta', mod: 'meta' };
 function parseKeybinding(binding) {
   return String(binding || '').trim().split(/\s+/).filter(Boolean).map((step) => {
     const parts = step.split('+').filter(Boolean);
@@ -41796,6 +44663,8 @@ function stepMatches(step, e) {
   const key = e.key.length === 1 ? e.key : e.key.toLowerCase();
   if (key !== step.key) return false;
   if (!!step.alt !== !!e.altKey) return false;
+  // A typed character carries its Shift ('?', 'N'); a named key and Space say it: Shift+↓ is not ↓.
+  if ((step.key.length > 1 || step.key === ' ') && !!step.shift !== !!e.shiftKey) return false;
   if (step.meta) return !!(e.metaKey || e.ctrlKey);
   if (step.ctrl) return !!e.ctrlKey && !e.metaKey;
   return !e.metaKey && !e.ctrlKey;
@@ -41812,7 +44681,8 @@ function chordCandidates(cmds, pending, snap) {
 // Human-readable keybinding for chips ('meta+k' → ⌘K / Ctrl+K).
 function fmtKeys(binding) {
   const mac = /Mac|iP/.test((typeof navigator !== 'undefined' && navigator.platform) || '');
-  const NAME = { escape: 'Esc', enter: '↵', arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→', ' ': 'Space' };
+  const NAME = { escape: 'Esc', enter: '↵', arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→', ' ': 'Space',
+    home: 'Home', end: 'End', pageup: 'PgUp', pagedown: 'PgDn', backspace: 'Backspace', delete: 'Del', f2: 'F2' };
   return parseKeybinding(binding)
     .map((s) => `${s.ctrl ? 'Ctrl+' : ''}${s.alt ? (mac ? '⌥' : 'Alt+') : ''}${s.meta ? (mac ? '⌘' : 'Ctrl+') : ''}${s.shift ? '⇧' : ''}${NAME[s.key] || s.key}`)
     .join(' ');
@@ -41862,11 +44732,16 @@ const HOST_COMMANDS = [
   { id: 'help.keyboard', title: 'Keyboard shortcuts', key: '?', group: 'General', run: () => openHelp() },
   // Opens the task form, in the project new tasks go to (Home's choice, else the open project).
   // `n` picks a template (0, the Task defaults, is Enter); `N` skips the picker.
+  // In Files, A and N act on what is picked (or open): Ask about it, a task with it; elsewhere, as below.
+  { id: 'files.ask', title: 'Ask about this', key: 'A', group: 'Files', available: () => isFilesTab() && filesAgentTargets().length > 0,
+    run: () => askTavya({ projectFiles: fileRefsOf(filesProjectId(), filesAgentTargets()) }) },
+  { id: 'files.newTask', title: 'Start a task with it', key: 'N', group: 'Files', available: () => isFilesTab() && filesAgentTargets().length > 0,
+    run: () => startTaskWithFiles(filesProjectId(), fileRefsOf(filesProjectId(), filesAgentTargets())) },
   { id: 'nav.newTask', title: 'New task from template', key: 'n', group: 'General', run: () => openTemplatePicker() },
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
-  // On a settings page / searches its settings; elsewhere, the tasks.
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', inPlace: true, run: () => {
+  // On a settings page / searches its settings; elsewhere, the tasks (in Files, / filters the folder).
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', inPlace: true, available: () => !(isFilesTab() && filesListing()), run: () => {
     const settings = settingsSearchField();
     if (settings) { settings.focus(); settings.select(); return; }
     if (!isTaskListTab()) switchTab('tasks');
@@ -41882,10 +44757,49 @@ const HOST_COMMANDS = [
   { id: 'files.address', title: 'Type a path', key: 'g l', group: 'Files', available: () => isFilesTab() && !!$('#files-address'), run: () => editFilesAddress() },
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
-  { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
-  { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
+  // Upload opens its menu (Files · A folder), as its button does.
+  { id: 'files.upload', title: 'Upload', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => openFilesUploadMenu(filesProjectId()) },
+  { id: 'files.edit', title: 'Edit file', key: 'E', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
-  { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
+  // The Files keyboard (wiki features/project-files § Keyboard); the moves are in allCommands.
+  { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
+  // Search in Files (wiki planned/files-drive D10): the address bar's search mode, from anywhere on a Files page.
+  { id: 'files.search', title: 'Search files', key: 'S', group: 'Files', available: () => isFilesTab() && !!$('#files-search-open') && !filesSearching(), run: () => openFilesSearch() },
+  { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), href: filesArtifactsHref, run: () => goFilesArtifacts() },
+  // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
+  { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
+    run: () => { const target = filesBookmarkTarget(); if (target) toggleFilesBookmark(filesProjectId(), target, !target.bookmarked); } },
+  // Versions and Trash (wiki features/project-files § Versions and Trash).
+  { id: 'files.versions', title: 'Versions', key: 'V', group: 'Files', available: () => isFilesTab() && !!filesVersionsTarget(),
+    run: () => { const target = filesVersionsTarget(); if (target) openFilesVersions(filesProjectId(), target.path); } },
+  { id: 'files.restore', title: 'Restore', key: 'R', group: 'Files', available: () => filesTrashHere() && trashTargets().some((item) => item.mayChange), run: () => restoreTrash(filesProjectId()) },
+  { id: 'files.deleteForever', title: 'Delete forever', key: 'Delete', group: 'Files', available: () => filesTrashHere() && trashTargets().some((item) => item.mayChange),
+    run: () => deleteTrashForever(filesProjectId()) },
+  { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
+  { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), href: filesUpHref, run: () => filesGoUp() },
+  { id: 'files.back', title: 'Back', key: 'alt+ArrowLeft', group: 'Files', available: () => filesKeysHere(), run: () => history.back() },
+  { id: 'files.forward', title: 'Forward', key: 'alt+ArrowRight', group: 'Files', available: () => filesKeysHere(), run: () => history.forward() },
+  { id: 'files.preview', title: 'Preview', key: 'Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && filesFocusedRow()?.dataset.kind === 'file',
+    run: () => openFilesPreview(filesProjectId(), S.filesNode, filesFocusedRow().dataset.name).catch((error) => toast(plainError(error.message), true)) },
+  { id: 'files.select', title: 'Select', key: 'shift+Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesFocusedRow(),
+    run: () => selectFilesRow(filesFocusedRow().dataset.name, { toggle: true }) },
+  { id: 'files.selectAll', title: 'Select all', key: 'meta+a', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesListing(), run: () => selectAllFiles() },
+  // Esc undoes one thing at a time: the typed name, the selection, the filter, then the list.
+  { id: 'files.clearName', title: 'Clear the typed name', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesJumpName(), run: () => clearFilesJump() },
+  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && filesHasSelection(), run: () => clearFilesSelection() },
+  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
+  { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesJumpName() && !filesHasSelection() && !$('#files-filter'),
+    run: () => document.activeElement?.blur() },
+  { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), href: filesUpHref, run: () => filesGoUp() },
+  // ⌘C ⌘X ⌘V ride the browser's own copy/cut/paste events (`native`): a keydown binding would swallow a paste of files.
+  { id: 'files.copy', title: 'Copy', key: 'meta+c', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode, run: () => copyFilesTargets(false) },
+  { id: 'files.cut', title: 'Cut', key: 'meta+x', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => copyFilesTargets(true) },
+  { id: 'files.paste', title: 'Paste', key: 'meta+v', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode?.writable && !!filesClip(), run: () => pasteFiles(filesProjectId()) },
+  { id: 'files.delete', title: 'Delete', key: 'Delete', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => deleteFilesTargets(filesProjectId()) },
+  { id: 'files.rename', title: 'Rename', key: 'F2', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => renameFilesTarget(filesProjectId()) },
+  { id: 'files.nextFile', title: 'Next file', key: 'j', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(1) },
+  { id: 'files.prevFile', title: 'Previous file', key: 'k', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(-1) },
+  { id: 'nav.orgfiles', title: 'Go to Files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization Memory', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
   { id: 'nav.projects', title: 'Go to projects', key: 'g P', run: () => focusRail() },
@@ -41908,12 +44822,14 @@ function allCommands() {
     const d = declared.get(h.id);
     const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
     add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.available ? { available: h.available() } : {}) });
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace,
+      ...(h.palette === false ? { palette: false } : {}), ...(h.native ? { native: true } : {}), ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
   viewCommands().forEach(add);
   toolbarCommands().forEach(add);
   templateCommands().forEach(add);
+  filesMoveCommands().forEach(add);
   // Interaction grammar (host-owned, not server-declared): a list cursor on the
   // tasks/queue views; with a task page open the same keys walk between tasks. When
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
@@ -42184,7 +45100,8 @@ function echoKeys(keys, title = '', pending = false) {
   el.textContent = keys || '';
   el.title = title;
   el.classList.toggle('pending', pending);
-  el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; // restart the fade
+  // Restart the fade without forcing a layout (a forced one costs a frame beside a huge Files folder).
+  requestAnimationFrame(() => { for (const animation of el.getAnimations?.() || []) animation.currentTime = 0; });
 }
 function clearPendingEcho() { if ($('#key-echo.pending')) echoKeys(''); }
 function controlShortcut(control) {
@@ -42478,13 +45395,14 @@ function takesTypedKeys(el) {
 function dispatchKey(e) {
   if (isBareModifier(e.key)) return false;
   const snap = { key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey };
-  const cmds = allCommands().filter((c) => c.keys && c.available);
+  // Copy/cut/paste stay the browser's events; Esc's fallback (nav.close) is the dispatcher's.
+  const cmds = allCommands().filter((c) => c.keys && c.available && !c.native && c.id !== 'nav.close');
   const candidates = chordCandidates(cmds, CHORD.pending, snap);
   if (!candidates.length) { resetChord(); return false; }
   e.preventDefault();
   const exact = candidates.find((c) => c.keys.length === CHORD.pending.length + 1);
   const longer = candidates.some((c) => c.keys.length > CHORD.pending.length + 1);
-  if (exact && !longer) { resetChord(); runCommand(exact, { keys: fmtKeys(exact.keybinding) }); return true; }
+  if (exact && !longer) { resetChord(); runCommand(exact, { keys: exact.echo === false ? '' : fmtKeys(exact.keybinding) }); return true; }
   CHORD.pending.push(snap); // a chord prefix ('g' …) — wait briefly for the rest
   echoKeys(fmtKeys(candidates[0].keybinding).split(' ').slice(0, CHORD.pending.length).join(' '), '', true);
   // The controls the prefix can reach show their next key; reading them takes longer.
@@ -42572,8 +45490,12 @@ function bindKeys() {
     if (e.key === 'Escape') {
       resetChord();
       if (inRail()) return document.activeElement.blur(); // leave the rail, don't close panels
+      // A page's own Esc first (Files: clear the selection or filter, leave a file), else the panel's.
+      if (dispatchKey(e)) return;
       return closeTopOverlay();
     }
+    // In a folder whose row has the focus, a key that starts a name jumps to it.
+    if (filesTypeAhead(e)) return;
     if (dispatchKey(e)) return;
   });
 }
@@ -42657,6 +45579,8 @@ function openHelp() {
   const workflows = new Set(cmds.map((c) => c.workflow).filter(Boolean));
   const row = (k, title, sub) => `<div class="help-row"><span class="key">${esc(k)}</span><span>${esc(title)}${sub ? ` <span class="pal-sub">${esc(sub)}</span>` : ''}</span></div>`;
   const rows = (list) => list.map((c) => row(fmtKeys(c.keybinding), c.title, workflows.size > 1 && c.workflow ? workflowLabel(c.workflow) : '')).join('');
+  const every = allCommands();
+  const key = (id) => fmtKeys(every.find((c) => c.id === id)?.keybinding || '');
   const group = (g) => cmds.filter((c) => c.group === g);
   const sections = [
     ['General', rows(group('General'))
@@ -42679,9 +45603,21 @@ function openHelp() {
       + row('t', 'Terminal / conversation')
       + row('u', 'Back')],
     ['Projects', rows(group('Projects'))],
-    ['Files', rows(group('Files')) + row('↑ / ↓', 'Move in a folder') + row('Backspace', 'Up a folder')
-      + row(`${fmtKeys('meta+c')} ${fmtKeys('meta+x')} ${fmtKeys('meta+v')}`, 'Copy, cut, paste') + row('Del', 'Delete') + row('F2', 'Rename')
-      + row(`Space · ${fmtKeys('meta+a')}`, 'Select · select all') + row(fmtKeys('meta+s'), 'Save an edit')],
+    // Files: the registry's keys (a rebinding shows), a move family or a pair to a row.
+    ['Files', `<p class="help-note">↓ goes into the file list. There, typing jumps to a name.</p>`
+      + row('a–z 0–9', 'Jump to a name', 'Stays until Esc; while shown, ⇧+letters and Space type') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
+      + row('⇧ + move', 'Select as you go')
+      + row(`${key('files.open')} / →`, 'Open') + row(`${key('files.up')} / ←`, 'Up a folder') + row(`${key('files.back')} ${key('files.forward')}`, 'Back / forward')
+      + row(key('files.preview'), 'Preview') + row(key('files.select'), 'Select') + row(key('files.selectAll'), 'Select all')
+      + row('Esc', 'Clear the name, the selection, the filter, then leave the list · from a file, back to its folder')
+      + row(key('files.search'), 'Search files') + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
+      + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
+      + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
+      + row(key('files.bookmark'), 'Bookmark') + row(key('files.versions'), 'Versions of a file')
+      + row(`${key('files.ask')} · ${key('files.newTask')}`, 'Ask about it · a task with it')
+      + row(`${key('files.restore')} · ${key('files.deleteForever')}`, 'In Trash: restore · delete forever')
+      + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
+      + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];
   root.innerHTML = `<div class="palette-scrim" id="help-scrim"><div class="palette help-panel" role="dialog" aria-label="Keyboard shortcuts">
@@ -42933,6 +45869,7 @@ async function renderSitePage(path = '/docs') {
 function downloadTarget(agent = navigator.userAgent, platform = navigator.platform || '') {
   if (/iPhone|iPad|Android/i.test(agent)) return null;
   if (/Macintosh|Mac OS X/.test(agent)) return { file: 'tavya-mac.dmg', label: 'Download for Mac' };
+  if (/Windows NT/.test(agent)) return { file: 'tavya-windows-x64.exe', label: 'Download for Windows' };
   if (!/Linux|X11/.test(agent)) return null;
   const arch = /aarch64|arm64|armv8/i.test(`${platform} ${agent}`) ? 'arm64' : 'x64';
   // Debian and Ubuntu say so in some browsers' user agent; otherwise the AppImage runs anywhere.
@@ -42962,7 +45899,8 @@ async function enhanceDownloadPage() {
   const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
   const version = $('#download-version');
   if (!version) return;
-  if (latest && !latest.version) {
+  // No release yet; or, for Windows (which joined after the first releases), none with its installer yet: coming soon.
+  if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
   } else if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
@@ -43302,7 +46240,8 @@ function renderAuth(intent) {
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
     <div class="brand auth-brand">${brandMark()}<span>${wordmarkMarkup()}</span></div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
-    ${S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
+    ${S.pendingInvite === 'share' ? '<p class="task-sub">Sign in or create an account to open what was shared with you.</p>'
+      : S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
     ${social ? `<div class="auth-social">${social}</div><div class="auth-err" id="social-err" role="alert">${S.signInError ? esc(S.signInError) : ''}</div><div class="auth-or"><span>or</span></div>` : ''}
     <div class="auth-forms">
       <form class="auth-form" id="auth-signin" novalidate aria-labelledby="auth-signin-title">
@@ -44226,8 +47165,8 @@ async function grantLimitOptions() {
 function grantLimitSummary(levels, projects, limit) {
   const level = levels.find((item) => item.id === limit.level)?.name;
   const names = (limit.projectIds || []).map((id) => projects.find((project) => project.id === id)?.name || id);
-  if (!level && !names.length) return 'Your access';
-  return [level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
+  if (!level && !names.length) return limit.files ? 'Your Files' : 'Your access';
+  return [limit.files ? 'Files' : '', level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
 }
 
 function grantLimitMarkup(levels, projects, requested = {}) {
@@ -44419,7 +47358,7 @@ async function hydrateAppGrants() {
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
-      <div><b>${esc(grant.name)}</b> <span class="chip">${((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
+      <div><b>${esc(grant.name)}</b> <span class="chip"${grant.ceiling?.files ? ' title="Opens Files only (a connected drive, a desktop app)"' : ''}>${grant.ceiling?.files ? 'App password' : ((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
         <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
           · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>

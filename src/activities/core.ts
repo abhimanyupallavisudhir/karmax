@@ -1,3 +1,4 @@
+import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { askReachNoticeKey } from '../domain/alert-reach.js';
 import { installGithubGateway } from '../world/github-gateway-config.js';
@@ -102,7 +103,7 @@ import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
 import { autoResolve as runAutoResolve } from '../resolve/cases.js';
 import { reachesTavya } from '../world/tavya-reach.js';
-import { setupDataNeed } from '../world/data-disk.js';
+import { nestsCheckouts, setupDataNeed } from '../world/data-disk.js';
 import { KarmaxBus } from '../contrib/bus.js';
 import { TokenAuthority } from '../platform/tokens.js';
 import type { AuthorizationService } from '../platform/authorization.js';
@@ -119,6 +120,8 @@ import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
+import { recordGitLandings, type GitLanding } from '../world/git-file-activity.js';
+import { projectRepositoryCredential } from '../world/project-files.js';
 import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
 import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
@@ -980,6 +983,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   // (tavya-error 4b4c72ad37e1d771: hosted API-key turns waited on the control
   // plane's memory, then escalated).
   const turnRunsOnHost = (kind: WorldKind) => !isRemote(kind);
+  /** What a task landed in its project's repositories, into the file activity log (wiki planned/files-drive D2):
+   * each commit's own diff, by the task. Never fails the landing: a log write
+   * that fails is reported and the landing stands (stated trade-off). */
+  const recordLandings = async (handle: WorldHandle, landings: GitLanding[], local: boolean): Promise<void> => {
+    if (!landings.length) return;
+    try {
+      const task = await store.getTask(handle.id);
+      if (!task) return;
+      const repositories = new Map<string, string>();
+      if (local) for (const repo of worldRepos(handle)) if (path.isAbsolute(repo.repo)) repositories.set(repo.name, repo.repo);
+      await recordGitLandings({ store, gitCredential: projectRepositoryCredential(store, { hosted: store.hosted, githubApp: deps.githubApp }) },
+        { projectId: task.projectId, actor: `task:${task.id}`, via: 'task', landings, localRepositories: repositories });
+    } catch (error) {
+      console.warn(`[file activity] task ${handle.id}: could not record what landed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  /** A pull request GitHub merged for the task: the merge commit (`sha`), or the fast-forward from `from`. */
+  const landedOnGithub = (handle: WorldHandle, ref: TaskPullRequest, branch: string | undefined, sha: string | undefined, from?: string) =>
+    branch && sha ? recordLandings(handle, [{ repository: ref.repo, branch, commit: sha, ...(from ? { from } : {}) }], false) : Promise.resolve();
   /** For a Reviewer choosing between attempts: the other attempts, and how to
    * compare them without leaving its own conversation. */
   const siblingAttemptsContext = async (taskId: string): Promise<string> => {
@@ -3159,6 +3181,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           : requestedSources.map((source) => ({ source }));
       const transportSources = sourceResolutions.map((resolved) => resolved.source);
       const worldSources = remote ? transportSources : requestedSources;
+      // A project whose top level holds files (wiki features/project-files) nests even a lone checkout: that data
+      // lives at the world's root. With no development repository, that root is also the agent's working folder.
+      const topLevelFiles = projectId ? await nestsCheckouts(store, projectId) : false;
+      const nested = Boolean(args.multiPr) || topLevelFiles;
       for (let i = 0; i < sourceResolutions.length; i++) {
         if (remote && sourceResolutions[i]!.localPath)
           (await record(args.taskId, 'world.repository-resolved', {
@@ -3319,7 +3345,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
         const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}),
+          [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
           ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
         if (remote && projectId && deps.readyImages && !forkSource && !childStack)
           await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
@@ -3343,8 +3369,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               organizationId: project?.organizationId,
               repo: worldSources.length === 1 ? worldSources[0] : undefined,
               repos: worldSources.length > 1 ? worldSources : undefined,
-              scratch: developmentSources.length === 0,
-              ...(args.multiPr ? { layout: 'nested' as const } : {}),
+              scratch: developmentSources.length === 0 && !topLevelFiles,
+              ...(nested ? { layout: 'nested' as const } : {}),
               base: args.base,
               target: args.target,
               // Nobody chose the common target: a repository lacking it lands on its own default.
@@ -3383,6 +3409,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // The wiki's role and the agent's working folder (world/workdir.ts; a ready image's builder does the same).
             const developmentRepos = selectWorkdir(world.handle,
               wikiRoot && requestedSources.includes(wikiRoot) ? (remote ? worldSources[worldSources.length - 1] : wikiRoot) : undefined);
+            if (topLevelFiles && !developmentRepos.length) world.handle.workdir = world.handle.root;
             // Provisioning may have replaced a missing base with an actual named
             // branch. Persist that fact, so views, retries and new attempts do not
             // reintroduce the missing name. Never let a companion wiki set task policy.
@@ -4837,6 +4864,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(organization ? { organization: origin + organizationPath(organization) } : {}) };
         } catch { return undefined; }
       })();
+      // Files people attached (wiki features/project-files § Ask and tasks on files), read fresh like the wiki context.
+      const attachedFiles = (() => { try { return parseProjectFileRefs(preparationTask?.params?.projectFiles); } catch { return undefined; } })();
+      const attachedNames = attachedFiles ? Object.fromEntries(await Promise.all([...new Set(attachedFiles.map((ref) => ref.projectId))]
+        .map(async (id) => [id, (await store.getProject(id).catch(() => undefined))?.name ?? '']))) : undefined;
       // Whose pull requests people outside the task read: the agent writes
       // open_pr's description for them (wiki features/pr-descriptions).
       const outsideReaders = (args.role === 'do' || args.role === 'agent') && !isComputerless(promptWorld.kind)
@@ -4856,6 +4887,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         : [];
       const systemPrompt = assemblePrompt({
         ...reach,
+        ...(attachedFiles ? { projectFiles: attachedFiles, projectFileNames: attachedNames } : {}),
         ...(outsideReaders.length ? { outsideReaders } : {}),
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
@@ -6133,6 +6165,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? await brokerFinalizeMerge(world, target, identity, (await brokerAuthFor(handle, handle.id)))
         : await finalizeMerge(world, target, identity);
       (await record(handle.id, 'merge.result', { merged: result.merged, sha: result.sha, conflict: result.conflict, dirty: result.dirty }));
+      if (result.merged) {
+        // Each repository that landed something: its target's tip now is the merge commit.
+        const repos = worldRepos(world.handle);
+        const landed = repos.filter((repo) => repos.length === 1 ? result.landedFiles.length > 0
+          : result.landedFiles.some((file) => file.startsWith(`${repo.name}/`)));
+        await recordLandings(handle, landed.map((repo) => ({ repository: repo.name, branch: worldRepoTarget(repo, target) })),
+          !(isRemote(handle.kind) || enrolledOnly));
+      }
       return result;
     },
 
@@ -8792,6 +8832,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'front-held-exact-fast-forward',
             }));
+            await landedOnGithub(handle, ref, live.base, ref.headSha, readiness.baseSha);
             continue;
           }
           if (/fast.?forward|behind|reference update failed|not a valid head/i.test(advanced.message)) {
@@ -8960,6 +9001,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             settled.push(landed);
             lastSha = merged.sha ?? localSync.sha ?? lastSha;
             (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId, strategy: 'provider-policy' }));
+            await landedOnGithub(handle, ref, live.base, merged.sha);
             continue;
           }
           const refusal = merged.message ?? 'GitHub refused the merge';
@@ -9051,6 +9093,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'exact-fast-forward',
             }));
+            await landedOnGithub(handle, ref, live.base, ref.headSha, readiness?.baseSha);
             continue;
           }
           if (/fast.?forward|behind|reference update failed|not a valid head/i.test(advanced.message)) {
@@ -9086,6 +9129,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           lastSha = merged.sha ?? localSync.sha ?? lastSha;
           settled.push(landed);
           (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId }));
+          await landedOnGithub(handle, ref, live.base, merged.sha);
           continue;
         }
         let queueResult;
@@ -9231,6 +9275,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             reconciled.push(landed);
             if (live.base) await syncGithubTargetToLocal(handle, ref, live.base, live.mergeCommitSha).catch(() => undefined);
             (await record(handle.id, 'github.pr.merged', { ...ref, sha: live.mergeCommitSha, actorUserId: actor, strategy: 'provider-raced-cleanup' }));
+            await landedOnGithub(handle, ref, live.base, live.mergeCommitSha);
             continue;
           }
         } catch { /* Continue with best-effort withdrawal under the known node id. */ }

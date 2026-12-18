@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ResourceChangeSummary } from '../domain/types.js';
+import type { OtherPlaces } from '../domain/other-places.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type ConflictGroup, type FileMerge } from './resource-file-merge.js';
 import { ROOT_PART, partOf, partsTotals, validPartName, type ChangeSet, type Parts, type PartsCapture, type Repository,
   type ResticResources, type ResticRunOptions, type SnapshotNode } from './restic-engine.js';
-import type { World } from './types.js';
-import { isRemoteWorldKind } from './types.js';
+import type { World, WorldHandle } from './types.js';
+import { isRemoteWorldKind, worldRepos } from './types.js';
 
 /**
  * On-demand resources (wiki features/resource-storage, planned/compute-disk
@@ -40,6 +41,8 @@ export interface DataManifest {
   parts: Parts;
   /** The repository the parts are in (wiki features/resource-storage). */
   storageLocationId?: string;
+  /** What lies in its folder but is not its own ({@link otherPlaces}): never a part, never saved. */
+  others?: OtherPlaces;
 }
 
 export interface DataGrant { env: Record<string, string>; expiresAt: number }
@@ -162,6 +165,35 @@ export async function topLevel(world: World, directory: string): Promise<{ folde
   return { folders: folders.sort(), loose: loose.sort() };
 }
 
+export type { OtherPlaces } from '../domain/other-places.js';
+export { otherPlaces } from '../domain/other-places.js';
+
+/** tavya's own folder in every world. */
+const INJECTION = '.karmax-injection';
+
+/** Every place in a world, relative to its root: each checkout, each
+ * resource's target (`targets`, else those the world records) and tavya's
+ * own folder. */
+export function worldPlaces(handle: WorldHandle, targets?: Iterable<string>): string[] {
+  const projections = Object.values((handle.meta?.resourceProjections ?? {}) as Record<string, { target?: string }>)
+    .map((projection) => projection.target).filter((target): target is string => Boolean(target));
+  const ephemeral = Array.isArray(handle.meta?.ephemeralPaths) ? handle.meta!.ephemeralPaths as string[] : [];
+  const checkouts = worldRepos(handle).map((repo) => path.posix.relative(handle.root, repo.root));
+  return [...new Set([INJECTION, ...checkouts, ...(targets ? [...targets] : [...projections, ...ephemeral])])];
+}
+
+/** A folder's top-level entries that are its own, `others` left out. */
+export function ownEntries(listing: { folders: string[]; loose: string[] }, others: OtherPlaces | undefined): { folders: string[]; loose: string[] } {
+  if (!others?.names.length) return listing;
+  const skip = new Set(others.names);
+  return { folders: listing.folders.filter((name) => !skip.has(name)), loose: listing.loose.filter((name) => !skip.has(name)) };
+}
+
+/** The deeper places inside part `name`, relative to the resource's folder. */
+function insidePart(others: OtherPlaces | undefined, name: string): string[] {
+  return name === ROOT_PART ? [] : (others?.inside ?? []).filter((relative) => relative.startsWith(`${name}/`));
+}
+
 /** What a world's copy says of each part it fetched whole: its stamp
  * (resource-stamp.ts) taken by `tavya-data` once the part was here, and the
  * snapshot it was then. Written in the world, so only ever a reason to skip
@@ -210,11 +242,12 @@ export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
  * first, around them, so they are not taken for the whole part.
  */
 export async function saveParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
-  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; partial?: Map<string, string[]>; stamps?: PartStamps }): Promise<PartsSave> {
-  const held = new Set(fetched);
-  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name)));
+  base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces; partial?: Map<string, string[]>; stamps?: PartStamps }): Promise<PartsSave> {
+  // Another place in its folder is never one of its parts: a part saved under such a name before keeps its snapshot.
+  const held = new Set([...fetched].filter((name) => !options.others?.names.includes(name)));
+  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !options.others?.names.includes(name)));
   const completed: PartsSave['completed'] = [];
-  const before = await topLevel(place.world, place.path);
+  const before = ownEntries(await topLevel(place.world, place.path), options.others);
   const present = new Set([...before.folders, ...(before.loose.length ? [ROOT_PART] : [])]);
   let strays = false;
   // A part held in part keeps its snapshot, unless the world changed it anyway.
@@ -243,7 +276,7 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     held.add(name);
   }
   // What a part's fetch brought in is saved with it (the top-level files above all).
-  const disk = strays ? await topLevel(place.world, place.path) : before;
+  const disk = strays ? ownEntries(await topLevel(place.world, place.path), options.others) : before;
   const parts: Parts = { ...base };
   const fresh: string[] = [];
   let added = 0;
@@ -258,7 +291,8 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     const digest = prior && options.stamps && name !== ROOT_PART ? await options.stamps.take(name) : undefined;
     if (prior && digest && options.stamps!.shows(name, prior.snapshot, digest)) continue;
     const { stamps: _stamps, ...running } = options;
-    const capture = await restic.backup({ world: place.world, path: place.path, entries }, repository,
+    const exclude = insidePart(options.others, name);
+    const capture = await restic.backup({ world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) }, repository,
       { ...running, key: `${options.key}:${name}`, ...(prior ? { parent: prior.snapshot } : {}) });
     if (prior) {
       const changes = await restic.diff(repository, prior.snapshot, capture.snapshot);
@@ -269,6 +303,8 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
         continue;
       }
     }
+    // A folder there only on the way to another place (`notes/` around data at `notes/raw`) is not a part of its own.
+    if (!prior && !capture.files && exclude.length) { await restic.discard(repository, [capture.snapshot]); held.delete(name); continue; }
     parts[name] = { snapshot: capture.snapshot, files: capture.files, bytes: capture.bytes };
     fresh.push(capture.snapshot);
     added += capture.added;
@@ -319,12 +355,20 @@ export interface PartsMerge {
 export async function mergeParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
   base: Parts, theirs: Parts, mine: Parts, fetched: Set<string>,
   options: ResticRunOptions & { quota: boolean; applied?: { added: number; modified: number; deleted: number }; source?: string;
-    keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; label: string; theirsId?: string; partial?: Map<string, string[]> }): Promise<PartsMerge> {
-  const held = new Set(fetched);
-  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name)));
+    keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; label: string; theirsId?: string; others?: OtherPlaces;
+    partial?: Map<string, string[]> }): Promise<PartsMerge> {
+  const others = new Set(options.others?.names ?? []);
+  const held = new Set([...fetched].filter((name) => !others.has(name)));
+  const partial = new Map([...options.partial ?? []].filter(([name]) => !held.has(name) && !others.has(name)));
   const result: Parts = {};
   const fresh: string[] = [];
   let changed = false;
+  // A part named as another place (saved before such places were left out) is never brought into this folder: theirs, else mine, as it is.
+  for (const name of others) {
+    const kept = theirs[name] ?? mine[name];
+    if (kept) result[name] = kept;
+    if (kept?.snapshot !== mine[name]?.snapshot) changed = true;
+  }
   const count = (change: ChangeSet) => {
     if (!options.applied) return;
     for (const kind of change.files.values()) options.applied[kind === '+' ? 'added' : kind === 'M' ? 'modified' : 'deleted']++;
@@ -332,7 +376,7 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
   // Conflicts are found in every part before any is touched.
   const plans: Array<{ name: string; theirs: ChangeSet; ours: ChangeSet }> = [];
   const conflicts: ConflictGroup[] = [];
-  const names = [...new Set([...Object.keys(base), ...Object.keys(theirs), ...Object.keys(mine)])].sort();
+  const names = [...new Set([...Object.keys(base), ...Object.keys(theirs), ...Object.keys(mine)])].filter((name) => !others.has(name)).sort();
   for (const name of names) {
     const b = base[name]?.snapshot; const t = theirs[name]?.snapshot; const o = mine[name]?.snapshot;
     if (t === b || t === o) { if (mine[name]) result[name] = mine[name]!; continue; }
@@ -403,10 +447,11 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
       await applyMerged(place, { merged: new Map(lineMerged), resolved: new Set() });
       for (const [file] of lineMerged) options.merged?.add(file);
     }
-    const disk = await topLevel(place.world, place.path);
+    const disk = ownEntries(await topLevel(place.world, place.path), options.others);
     const entries = name === ROOT_PART ? disk.loose : disk.folders.includes(name) ? [name] : [];
     if (!entries.length) { held.delete(name); changed = true; continue; }
-    const saved = await restic.backup({ world: place.world, path: place.path, entries }, repository,
+    const exclude = insidePart(options.others, name);
+    const saved = await restic.backup({ world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) }, repository,
       { ...options, key: `${options.key}:${name}:save`, ...(o ? { parent: o } : {}) });
     // Right only if it differs from theirs exactly where this copy's own changes are.
     const stray = [...(await partChangeSet(restic, repository, t, saved.snapshot)).files.keys()].filter((file) => !plan.ours.files.has(file));

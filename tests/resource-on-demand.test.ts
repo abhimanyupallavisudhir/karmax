@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ResourceConflictError } from '../src/world/resources.js';
 import { storedRef } from '../src/world/restic-engine.js';
 import { RESOURCE, cleanup, fixture, sha } from './helpers/on-demand-fixture.js';
+import { readsBothWays } from './helpers/restic-reads.js';
 
 afterEach(cleanup);
 
@@ -44,6 +45,26 @@ describe('on-demand resources', () => {
     expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 0, modified: 0, deleted: 0 });
   }, 180_000);
 
+  it('gives a task started with files only the parts holding them, and nothing more once it has parked', async () => {
+    const f = await fixture(CORPUS);
+    // Files' Start a task with it… (wiki features/project-files § Ask and tasks on files): a file deep in ocr/, one beside the folders,
+    // and a folder of another project, which this resource does not hold.
+    const record = await f.store.createTask({ projectId: f.project.id, title: 'With files', workflow: 'software-dev', workflowVersion: '1.0.0',
+      params: { prompt: 'About these', projectFiles: [{ projectId: f.project.id, path: `${RESOURCE}/ocr/page-2.txt` },
+        { projectId: f.project.id, path: `${RESOURCE}/README.md` }, { projectId: 'project_other', path: `${RESOURCE}/mt` }] } });
+    const world = await f.worldFor(record.id);
+    expect(f.inWorld(world)).toEqual({ 'ocr/page-1.txt': 'paid ocr 1', 'ocr/page-2.txt': 'paid ocr 2', 'README.md': 'readme' });
+    expect((await f.tool(world, 'ls')).stdout).toMatch(/ocr\/\s+20 B\s+2 files {2}here/);
+    expect(await f.resources.summarize(record.id, f.data.id)).toMatchObject({ added: 0, modified: 0, deleted: 0 });
+    // What it holds after a park is what it chose: dropped, ocr/ is not fetched again.
+    expect((await f.tool(world, 'drop', `${RESOURCE}/ocr`)).code).toBe(0);
+    const [parked] = await f.resources.checkpoint(world.handle);
+    await f.resources.release(world.handle);
+    await world.destroy();
+    const again = await f.worldFor(record.id, { [f.data.id]: parked!.revisionId }, 2);
+    expect(Object.keys(f.inWorld(again))).toEqual(['README.md']);
+  }, 180_000);
+
   it('never publishes a part the world did not fetch, or dropped, as deleted; deleting fetched files does delete them', async () => {
     const f = await fixture(CORPUS);
     const before = await f.version(f.first);
@@ -66,6 +87,12 @@ describe('on-demand resources', () => {
     delete expected['gretil/b.txt'];
     expect(after).toEqual(expected);
     expect(after['ocr/page-1.txt']).toBe(sha('paid ocr 1'));
+    // The parts this world saved read the same in-process as through restic (wiki features/resource-storage § Native reader).
+    const repository = f.resources.restic.of((await f.store.getResourceAttachment(f.data.id))!, published);
+    for (const name of ['mt', 'gretil', 'translations', '.']) {
+      const { native, binary } = await readsBothWays(f.resources.restic, repository, f.parts(published)[name]!.snapshot);
+      expect(native, name).toEqual(binary);
+    }
   }, 180_000);
 
   it('keeps a dropped part, and refuses to drop unsaved changes unless discarded', async () => {

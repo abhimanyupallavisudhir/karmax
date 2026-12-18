@@ -11,7 +11,7 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { publicShare, currentShare, createShare } from '../src/gateway/conversation-sharing.js';
-import { createFileShare } from '../src/gateway/file-sharing.js';
+import { createFileLinkFor } from '../src/gateway/file-sharing.js';
 
 describe('public conversation sharing over HTTP', async () => {
   const store = (await Store.create(':memory:'));
@@ -295,7 +295,7 @@ describe('public conversation sharing over HTTP', async () => {
     const offTask = (await store.createTask({ projectId: off.id, title: 'Off', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'x' } }));
     await store.kvSet(`conversation-sharing:project:${off.id}`, 'disabled');
     await expect(createShare(store, offTask.id, 'do', messages as never)).rejects.toMatchObject({ status: 409, code: 'feature_off' });
-    await expect(createFileShare(store, off.id, 'a.txt', undefined, async () => { throw new Error('not reached'); }))
+    await expect(createFileLinkFor(store, { projectId: off.id, path: 'a.txt', kind: 'snapshot', data: false, read: async () => { throw new Error('not reached'); } }))
       .rejects.toMatchObject({ status: 409, code: 'feature_off' });
     await expect(createShare(store, 'task_missing', 'do', messages as never)).rejects.toMatchObject({ status: 404 });
   });
