@@ -107,12 +107,12 @@ test('waits nobody takes part in do not move a task up the list', () => {
 // pramana#292: a task asked its person to turn on browsing through their
 // computer. That ticks itself when the relay comes online, so it is a step with
 // its how on hover and only Ignore, and the row says "a step", never "approval".
-test('a step that ticks itself offers Ignore and says how on hover; a Status step offers Done', () => {
+test('a step that ticks itself offers “I did it” and Ignore and says how on hover; a Status step offers Done', () => {
   const ctx = vm.createContext({ esc: (value) => String(value).replace(/"/g, '&quot;'), S: { searchResult: {
     reasons: { relay: ['needs-you'] },
     statusSteps: {
       relay: [{ id: 'rrq_1', title: 'Turn on browsing through your computer (as Ada)', how: 'Turn on **Route agents’ browsing through this computer** in the tavya app, or run `tavya relay`.',
-        ignore: { method: 'POST', path: '/api/relay/requests/rrq_1/deny', body: { dismiss: true } } }],
+        ticksItself: true, ignore: { method: 'POST', path: '/api/relay/requests/rrq_1/deny', body: { dismiss: true } } }],
       card: [{ id: 'redirect', title: 'Add the redirect URI' }],
     },
   } } });
@@ -123,10 +123,59 @@ test('a step that ticks itself offers Ignore and says how on hover; a Status ste
   assert.match(relay, />Turn on browsing through your computer \(as Ada\)</);
   assert.match(relay, /title="Turn on Route agents’ browsing through this computer in the tavya app, or run tavya relay\."/, 'its how, without markdown');
   assert.match(relay, /data-row-step-ignore[^>]*>Ignore</);
-  assert.doesNotMatch(relay, /data-row-step-done/, 'nothing to tick: it ticks itself');
+  // pramana#292: its tick is "I did it" (tavya checks that the computer is online), never a bare Done.
+  assert.match(relay, /data-row-step-done title="Checks that your computer is online now">I did it</);
+  assert.doesNotMatch(relay, />Done</);
   const card = ctx.rowStatusSteps({ id: 'card' });
   assert.match(card, /data-row-step-done[^>]*>Done</);
   assert.doesNotMatch(card, /Ignore/);
   assert.match(ctx.attentionChip({ id: 'relay', lastView: {} }), />Needs you: a step</);
   assert.doesNotMatch(ctx.attentionChip({ id: 'relay', lastView: {} }), /approval/);
+});
+
+// pramana#292: a page loaded before turn-on steps were listed drew Done for one
+// and got "no Status item rrq_…". Every step For me lists is now ticked by its
+// id; a step gone meanwhile (404) leaves quietly, any other refusal is shown.
+test('a For me step’s Done or Ignore: a 404 drops it quietly, a refusal is thrown with its words', async () => {
+  const calls = [];
+  let answer = () => ({});
+  const steps = () => ({ t1: [{ id: 'rrq_1', ticksItself: true, ignore: { method: 'POST', path: '/api/relay/requests/rrq_1/deny', body: { dismiss: true } } },
+    { id: 'redirect', title: 'Add the redirect URI' }] });
+  const ctx = vm.createContext({ S: { searchResult: { statusSteps: steps() } },
+    api: async (path, opts) => { calls.push([opts.method, path, opts.body]); return answer(); } });
+  vm.runInContext(fn('actOnRowStep'), ctx);
+  assert.equal(await ctx.actOnRowStep('t1', 'rrq_1', false), true);
+  assert.deepEqual(calls.at(-1), ['PATCH', '/api/tasks/t1/status/rrq_1', '{"done":true}'], '"I did it" is the tick every release sends');
+  assert.deepEqual(ctx.S.searchResult.statusSteps.t1.map((s) => s.id), ['redirect']);
+  ctx.S.searchResult.statusSteps = steps();
+  answer = () => { throw Object.assign(new Error('no Status item redirect on task t1'), { status: 404 }); };
+  assert.equal(await ctx.actOnRowStep('t1', 'redirect', false), true, 'gone already: no error to read');
+  assert.deepEqual(ctx.S.searchResult.statusSteps.t1.map((s) => s.id), ['rrq_1']);
+  ctx.S.searchResult.statusSteps = steps();
+  const line = 'Not online yet as Ada: turn on browsing in the tavya app, or run `tavya relay`, signed in as that account.';
+  answer = () => { throw Object.assign(new Error(line), { status: 409 }); };
+  await assert.rejects(ctx.actOnRowStep('t1', 'rrq_1', false), { message: line });
+  assert.equal(ctx.S.searchResult.statusSteps.t1.length, 2, 'not online yet: the step stays');
+  answer = () => ({});
+  assert.equal(await ctx.actOnRowStep('t1', 'rrq_1', true), true);
+  assert.deepEqual(calls.at(-1), ['POST', '/api/relay/requests/rrq_1/deny', '{"dismiss":true}']);
+  assert.equal(await ctx.actOnRowStep('t1', 'redirect', true), false, 'no Ignore of its own: nothing sent');
+});
+
+// What a page shows of the server's 409 (unchanged since before turn-on steps
+// were listed, so older open pages show the same): the server's line, as it is.
+test('the server’s “not online yet” line reaches a page’s toast word for word', () => {
+  const ctx = vm.createContext({ holdRequests: () => {}, permissionSentence: (t) => t, storageFull: () => false });
+  vm.runInContext([fn('plainError'), fn('failedResponse')].join('\n'), ctx);
+  const line = 'Not online yet as NiṣādaHermaphroditarchaṃśa (Mal\'ta boy ka parivar): turn on browsing in the tavya app, or run `tavya relay`, signed in as that account.';
+  const error = ctx.failedResponse({ status: 409, headers: { get: () => '' } }, { error: line, code: 'conflict' });
+  assert.equal(error.message, line);
+  assert.equal(ctx.plainError(error), line);
+});
+
+test('a Status item gone meanwhile is no error to show; anything else is', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(fn('statusItemGone'), ctx);
+  assert.equal(ctx.statusItemGone({ status: 404 }), true);
+  for (const status of [400, 403, 409, 500, undefined]) assert.equal(ctx.statusItemGone({ status }), false);
 });

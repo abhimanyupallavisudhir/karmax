@@ -6501,7 +6501,10 @@ function toast(msg, err = false, action) {
   if (msg?.exact || span.textContent !== String(msg)) span.title = String(msg?.exact ?? msg); // the exact text, for whoever reports it
   t.appendChild(span);
   // An error a setting fixes (storage full, out of compute) links to it; one on tavya's side can be reported.
-  if (err && !action) action = setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
+  // On a page a deploy left behind (checkConsoleRevision), what failed may be that: Reload comes first,
+  // and is never done for them (it would lose a half-typed message) (pramana#292).
+  if (err && !action) action = (S.consoleOutdated ? { label: 'Reload', fn: () => location.reload() } : undefined)
+    ?? setupFix(String(msg?.message ?? msg ?? '')) ?? reportAction(msg);
   // An optional action (e.g. Undo) — gives the toast a clickable button and more
   // dwell time. Backward-compatible: existing toast(msg[, err]) calls are unchanged.
   // An action with an `href` is a link (so it opens in a new tab too) instead.
@@ -10539,12 +10542,35 @@ function rowAskHtml(t) { return rowAskDecisionsHtml(t) + rowStatusSteps(t); }
 function rowStatusSteps(t) {
   const steps = S.searchResult?.statusSteps?.[t.id] || [];
   if (!steps.length) return '';
-  // A step that ticks itself (turning on your computer's browsing relay, pramana#292): its how on hover, and only Ignore.
+  // A step that ticks itself (turning on your computer's browsing relay, pramana#292): its how on hover,
+  // "I did it" (the same tick: tavya checks, never takes it on trust) and Ignore.
   return `<div class="row-ask row-steps" data-row-steps="${esc(t.id)}">${steps.map((step) => `<div class="row-decision" data-row-step="${esc(step.id)}">
       <span class="row-ask-q" title="${esc(step.how ? plainStepHow(step.how) : 'A step for you on its Status card')}">${esc(step.title)}</span>
-      <span class="row-ask-actions">${step.ignore
-        ? '<button type="button" class="btn sm" data-row-step-ignore title="Put it aside: the agent carries on without it">Ignore</button>'
-        : '<button type="button" class="btn sm" data-row-step-done title="Tick it off: the agent hears">Done</button>'}</span></div>`).join('')}</div>`;
+      <span class="row-ask-actions">${step.ticksItself
+        ? '<button type="button" class="btn sm" data-row-step-done title="Checks that your computer is online now">I did it</button>'
+        : step.ignore ? '' : '<button type="button" class="btn sm" data-row-step-done title="Tick it off: the agent hears">Done</button>'}${step.ignore
+        ? '<button type="button" class="btn sm" data-row-step-ignore title="Put it aside: the agent carries on without it">Ignore</button>' : ''}</span></div>`).join('')}</div>`;
+}
+/**
+ * A For me step's Done ("I did it") or Ignore. A step that is gone (another
+ * page or the agent ticked or removed it: 404) leaves its row quietly, and the
+ * list is read again; any other refusal says why (a computer not online yet).
+ * Whether the step left.
+ */
+async function actOnRowStep(taskId, stepId, ignoring) {
+  const steps = () => S.searchResult?.statusSteps?.[taskId] || [];
+  const step = steps().find((candidate) => candidate.id === stepId);
+  const ignore = ignoring ? step?.ignore : undefined;
+  if (ignoring && !ignore?.path) return false;
+  const drop = () => { if (S.searchResult?.statusSteps?.[taskId]) S.searchResult.statusSteps[taskId] = steps().filter((candidate) => candidate.id !== stepId); };
+  try {
+    if (ignore) await api(ignore.path, { method: ignore.method || 'POST', body: JSON.stringify(ignore.body ?? {}) });
+    else await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(stepId)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+  } catch (error) {
+    if (error?.status !== 404) throw error;
+  }
+  drop();
+  return true;
 }
 /** A step's how as a tooltip: its words, without markdown. */
 function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
@@ -10751,24 +10777,17 @@ function wireRowAsks(root = $('#main')) {
     box.dataset.wired = '1';
     box.querySelectorAll('[data-row-step-done], [data-row-step-ignore]').forEach((button) => button.addEventListener('click', async () => {
       const step = button.closest('[data-row-step]');
-      const taskId = box.dataset.rowSteps;
-      const ignoring = button.hasAttribute('data-row-step-ignore');
-      const ignore = ignoring ? (S.searchResult?.statusSteps?.[taskId] || []).find((candidate) => candidate.id === step.dataset.rowStep)?.ignore : undefined;
-      if (ignoring && !ignore?.path) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        if (ignore) await api(ignore.path, { method: ignore.method || 'POST', body: JSON.stringify(ignore.body ?? {}) });
-        else await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(step.dataset.rowStep)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+        if (!(await actOnRowStep(box.dataset.rowSteps, step.dataset.rowStep, button.hasAttribute('data-row-step-ignore')))) { button.disabled = false; return; }
         ok = true;
-        const steps = S.searchResult?.statusSteps?.[taskId];
-        if (steps) S.searchResult.statusSteps[taskId] = steps.filter((candidate) => candidate.id !== step.dataset.rowStep);
         step.remove();
         await resolved();
       } catch (error) {
         button.disabled = false;
-        toast(plainError(error), true);
+        toast(error, true);
       } finally { finishActionFeedback(feedback, ok); }
     }));
   });
@@ -22645,10 +22664,14 @@ async function todoRequest(v, method, itemId, body) {
   let ok = true;
   try {
     await api(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
-  } catch (e) { ok = false; toast(e.message, true); }
+  } catch (e) { ok = false; if (!statusItemGone(e)) toast(e, true); }
   await refreshTask('todos');
   return ok;
 }
+
+// An item that is no longer there (ticked, removed or settled elsewhere): the
+// card is read again, with no error to read (pramana#292). Only a 404.
+function statusItemGone(error) { return error?.status === 404; }
 
 // Patch the list in hand at once, so a tick shows before the server answers.
 function todoPatchLocal(v, id, change) {
@@ -22670,7 +22693,7 @@ async function dismissTodo(v, item) {
     try {
       await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/${encodeURIComponent(item.id)}/dismiss`, { method: 'POST', body: '{}' });
       toast(step ? 'Not now' : 'Put away');
-    } catch (e) { toast(e.message, true); }
+    } catch (e) { if (!statusItemGone(e)) toast(e, true); }
     await refreshTask('todos');
     return;
   }
@@ -22680,14 +22703,14 @@ async function dismissTodo(v, item) {
   try {
     await api(route.path, { method: route.method || 'POST', body: JSON.stringify(route.body ?? {}) });
     toast(item.dismiss === 'not-now' ? 'Not now' : 'Request ignored');
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!statusItemGone(e)) toast(e, true); }
   await refreshTask('todos');
 }
 
 // What an answer did, in a word: Denied, Declined, Applied, Approved — else Allowed.
 function answeredText(action) {
   const label = String(action?.label || '');
-  return /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+  return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : 'Allowed';
 }
 // A request answered on its item (its `actions`): the request's own route.
@@ -22699,7 +22722,7 @@ async function answerTodo(v, item, index, button) {
     await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
     todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
     toast(answeredText(action));
-  } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
+  } catch (e) { if (!statusItemGone(e)) toast(e, true); if (button) button.disabled = false; }
   await refreshTask('todos');
 }
 
