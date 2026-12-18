@@ -236,9 +236,9 @@ it('tells the agent the console addresses of its task, project and organization,
     const prompt = await run();
     expect(prompt).toContain(`This task: ${org}/prompt/tasks/${task.num ?? task.id}.`);
     expect(prompt).toContain(`This project: ${org}/prompt — /tasks/<n>`);
-    expect(prompt).toContain(`Its organization: ${org} — /wiki#<page path>`);
+    expect(prompt).toContain(`Its organization: ${org} — /memory#<page path>`);
     expect(prompt).toContain(`e.g. [#12](${org}/prompt/tasks/12)`);
     // The built-in working instructions ask for it too.
-    expect(prompt).toMatch(/When you refer to a task, project, wiki page, setting or anything else in \S+, link to it/);
+    expect(prompt).toMatch(/When you refer to a task, project, Memory page, setting or anything else in \S+, link to it/);
   } finally { vi.unstubAllEnvs(); }
 });

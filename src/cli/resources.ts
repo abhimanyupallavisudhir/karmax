@@ -7,17 +7,32 @@ import { backupArgs, restic, resticError, summaryOf, type ResticItem, type Resti
 import { excludeFromGit } from './git.js';
 import { bytes, CliError, EXIT, type Output } from './util.js';
 import { compareFingerprints, fingerprint, type Manifest, type Workspace } from './workspace.js';
+import { elsewhere, holdsOther, otherPlaces, type OtherPlaces } from '../domain/other-places.js';
 
 type Resource = Manifest['resources'][number];
 /** `parts`: an on-demand resource's version, one snapshot per top-level folder (`.`: the files beside them). */
 interface Grant { env: Record<string, string>; snapshot?: string; parts?: Record<string, string>; revisionId?: string; parent?: string }
+
+/** What the resource's folder holds that is another place (wiki features/project-files): a project's
+ * top-level data, at the workspace's root, shares it with the checkouts, the other data and `.tavya`. */
+export function othersIn(workspace: Workspace, resource: Resource): OtherPlaces {
+  const manifest = workspace.manifest;
+  return otherPlaces(resource.path, ['.tavya', '.karmax-injection', ...manifest.repositories.map((repository) => repository.name),
+    ...manifest.resources.filter((other) => other.id !== resource.id).map((other) => other.path),
+    ...manifest.secrets.flatMap((secret) => [secret.file, secret.dotenv].filter((place): place is string => Boolean(place)))]);
+}
+
+/** The resource's own files, by fingerprint. */
+function own(workspace: Workspace, resource: Resource, target = workspace.path(resource.path)) {
+  return fingerprint(target, othersIn(workspace, resource));
+}
 
 export interface ResourceChanges { added: string[]; modified: string[]; deleted: string[] }
 
 /** Local edits since the last pull or push (size or mtime changed, as restic sees it). */
 export function localChanges(workspace: Workspace, resource: Resource): ResourceChanges {
   const state = workspace.resource(resource.id);
-  return compareFingerprints(state.fingerprint ?? {}, fingerprint(workspace.path(resource.path)));
+  return compareFingerprints(state.fingerprint ?? {}, own(workspace, resource));
 }
 
 export function changed(changes: ResourceChanges): number {
@@ -94,7 +109,7 @@ function planPull(workspace: Workspace, resource: Resource, out: Output, force: 
     excludeFromGit(workspace.checkout(repository.name), path.posix.relative(repository.name, resource.path));
   if (!resource.revisionId) {
     if (resource.shape === 'directory') fs.mkdirSync(target, { recursive: true });
-    workspace.setResource(resource.id, { fingerprint: fingerprint(target) });
+    workspace.setResource(resource.id, { fingerprint: own(workspace, resource, target) });
     return 'empty';
   }
   const present = fs.existsSync(target);
@@ -196,7 +211,7 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
     fs.mkdirSync(target, { recursive: true });
     // --delete makes the folder exactly the version, but never inside a checkout's own .git.
     const mirror = !fs.existsSync(path.join(target, '.git'));
-    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, options, restoreOptions);
+    if (grant.parts) await restoreParts(grant, target, mirror, resource.name, options, restoreOptions, othersIn(workspace, resource));
     else {
       const run = await restic(['restore', grant.snapshot!, '--target', target, ...restoreOptions, ...(mirror ? ['--delete'] : [])],
         grant.env, options);
@@ -204,7 +219,7 @@ async function transferResource(api: Api, workspace: Workspace, resource: Resour
       skipped(run);
     }
   }
-  workspace.setResource(resource.id, { revisionId: grant.revisionId ?? resource.revisionId, snapshot: grant.snapshot, fingerprint: fingerprint(target) });
+  workspace.setResource(resource.id, { revisionId: grant.revisionId ?? resource.revisionId, snapshot: grant.snapshot, fingerprint: own(workspace, resource, target) });
   return present;
 }
 
@@ -220,8 +235,10 @@ const VERIFY_OPTIONS = ['--no-lock', '--json', '-o', `rest.connections=${RESTORE
  * what no part holds goes: each folder is restored with --delete inside it,
  * and top-level entries of no part are removed. */
 async function restoreParts(grant: Grant, target: string, mirror: boolean, name: string,
-  options: { progress: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void }, restoreOptions = RESTORE_OPTIONS): Promise<void> {
-  const parts = grant.parts!;
+  options: { progress: (status: ResticStatus) => void; onItem?: (item: ResticItem) => void }, restoreOptions = RESTORE_OPTIONS,
+  others?: OtherPlaces): Promise<void> {
+  // Another place in its folder is never touched: not removed, not restored over, not emptied by --delete.
+  const parts = Object.fromEntries(Object.entries(grant.parts!).filter(([part]) => part === '.' || !elsewhere(others, part)));
   // Each part is its own restic run: progress adds the parts already done.
   let base = { bytes: 0, files: 0 }; let last = base;
   const run = async (args: string[]) => {
@@ -240,13 +257,13 @@ async function restoreParts(grant: Grant, target: string, mirror: boolean, name:
       .filter((node) => node.struct_type === 'node').map((node) => String(node.name)));
   }
   if (mirror) for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
-    if (entry.name === '.git' || (entry.isDirectory() ? parts[entry.name] : loose.has(entry.name))) continue;
+    if (entry.name === '.git' || elsewhere(others, entry.name) || (entry.isDirectory() ? parts[entry.name] : loose.has(entry.name))) continue;
     fs.rmSync(path.join(target, entry.name), { recursive: true, force: true });
   }
   for (const [part, snapshot] of Object.entries(parts)) {
     if (part === '.') continue;
     fs.mkdirSync(path.join(target, part), { recursive: true });
-    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), ...restoreOptions, ...(mirror ? ['--delete'] : [])]);
+    await run(['restore', `${snapshot}:/${part}`, '--target', path.join(target, part), ...restoreOptions, ...(mirror && !holdsOther(others, part) ? ['--delete'] : [])]);
   }
   if (parts['.']) await run(['restore', parts['.'], '--target', target, ...restoreOptions]);
 }
@@ -260,11 +277,20 @@ export async function saveResource(api: Api, workspace: Workspace, resource: Res
   const grant = await api.post<Grant>(`${workspace.apiBase}/resources/${encodeURIComponent(resource.id)}/append-grant`,
     state.revisionId ? { baseRevisionId: state.revisionId } : {});
   const file = resource.shape === 'file' ? fs.realpathSync(target) : undefined;
-  const run = await restic([...backupArgs(grant.parent), file ? path.basename(file) : '.'], grant.env,
+  // Never another place in its folder (a checkout beside the project's top-level data).
+  const others = file ? undefined : othersIn(workspace, resource);
+  const exclude = [...others?.names ?? [], ...others?.inside ?? []].flatMap((relative) =>
+    ['--exclude', exactPattern(path.join(target, ...relative.split('/')))]);
+  const run = await restic([...backupArgs(grant.parent), ...exclude, file ? path.basename(file) : '.'], grant.env,
     { cwd: file ? path.dirname(file) : target, ...(meter ? { progress: meter.status } : {}), ...(meter?.item ? { onItem: meter.item } : {}) });
   if (run.code !== 0) throw resticError(run, `pushing ${resource.name}`);
   const summary = summaryOf(run.stdout);
   return { snapshot: String(summary.snapshot_id), uploaded: Number(summary.data_added_packed ?? summary.data_added ?? 0) };
+}
+
+/** A restic pattern matching exactly `file`, an absolute path (on Windows a backslash is its separator, not an escape). */
+function exactPattern(file: string): string {
+  return process.platform === 'win32' ? file.replace(/[*?[]/g, '?') : file.replace(/[\\*?[]/g, (c) => `\\${c}`);
 }
 
 /** Push a project resource: a new current version, unless someone else's
@@ -286,7 +312,7 @@ export async function pushProjectResource(api: Api, workspace: Workspace, resour
     adopted = await adopt((error.body.currentRevisionId as string | null) ?? null);
   }
   const target = workspace.path(resource.path);
-  workspace.setResource(resource.id, { revisionId: adopted.revision?.id, snapshot, fingerprint: fingerprint(target) });
+  workspace.setResource(resource.id, { revisionId: adopted.revision?.id, snapshot, fingerprint: own(workspace, resource, target) });
   return adopted.unchanged ? 'unchanged' : 'pushed';
 }
 
@@ -301,7 +327,7 @@ export async function pushResources(api: Api, workspace: Workspace, resources: R
   const snapshots: Array<{ id: string; snapshot: string }> = [];
   if (!resources.length) return { results, snapshots };
   const sizes = new Map(resources.map((resource) => {
-    const local = Object.values(fingerprint(workspace.path(resource.path)));
+    const local = Object.values(own(workspace, resource));
     return [resource.id, { bytes: local.reduce((sum, [size]) => sum + size, 0), files: local.length }];
   }));
   const phase = out.progress.phase('Data', { total: { bytes: [...sizes.values()].reduce((sum, size) => sum + size.bytes, 0),

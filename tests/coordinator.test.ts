@@ -90,7 +90,7 @@ describe('the co-ordinator brief', () => {
     expect(role).toContain('So don\'t make changes yourself.');
     expect(role).toContain('merged, deployed or this task restarted');
     expect(role).toContain('put every such change in a task you create, and steer it from here');
-    expect(role).toContain('project wiki');
+    expect(role).toContain('project\'s Memory');
     // Fixed text only: nothing the platform must keep current.
     expect(role).not.toMatch(/\d+ hours?|tavya/);
     expect(coordinatorRolePrompt('organization')).toContain('this organization\'s CEO');
@@ -235,7 +235,7 @@ describe('making a permanent co-ordinator', () => {
     const draft = await f.api.createTask(f.owner, { projectId: f.project.id, draft: true, params: { coordinator: { wakeHours: 24 } } });
     expect(draft.params.prompt).toBe(role);
     expect(draft.params[ROLE_PROMPT_PARAM]).toEqual(rolePromptMarkerFor(role));
-    expect(draft.title).toBe('Permanent co-ordinator');
+    expect(draft.title).toBe('CEO');
     // Started at once: its first message is the role.
     await f.api.createTask(f.owner, { projectId: f.project.id, params: { coordinator: true } });
     expect(f.started[0].prompt).toBe(role);

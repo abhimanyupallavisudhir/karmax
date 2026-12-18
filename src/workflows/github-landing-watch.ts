@@ -1,4 +1,5 @@
-import { condition, continueAsNew, defineSignal, patched, proxyActivities, setHandler, isCancellation, workflowInfo } from '@temporalio/workflow';
+import { condition, defineSignal, patched, proxyActivities, setHandler, isCancellation, workflowInfo } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from './continue-as-new.js';
 import { msToNumber, type Duration } from '@temporalio/common';
 import type { coreActivities } from '../activities/core.js';
 import type { GitHubMergeAuthorization, WorldHandleLike, LandingAuthority } from './contract.js';
@@ -53,6 +54,6 @@ export async function githubLandingWatch(input: LandingWatchInput): Promise<GitH
     unchanged++;
     if (workflowInfo().continueAsNewSuggested || workflowInfo().historySize >= 10_000_000) break;
   }
-  return continueAsNew<typeof githubLandingWatch>({ ...input, wake,
+  return continueAsNewWithTaskTimeout<typeof githubLandingWatch>({ ...input, wake,
     ...(backoff ? { unchanged, ...(budget ? { budget } : {}) } : {}) });
 }

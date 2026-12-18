@@ -31,6 +31,7 @@ global.currentPath = () => location.pathname + location.search;
 global.parseRoute = () => ({ name: 'project', slug: 'b', tab: 'tasks', taskKey: null, q: '' });
 global.projectBySlug = (slug) => (slug === 'b' ? { id: 'B', name: 'B' } : null);
 global.go = () => { calls.push('go'); };
+global.dropStaleAutoTip = () => {};
 global.toast = () => { calls.push('toast'); };
 global.loadTasks = async () => { calls.push('loadTasks'); S.tasks = [{ id: 't_new', projectId: S.projectId }]; };
 global.loadAvatars = async () => { calls.push('loadAvatars'); S.avatarProjectId = S.projectId; S.avatarAvailability = { effective: true }; };
@@ -59,6 +60,7 @@ global.api = async () => [];
 global.firstProjectForOrganization = () => null;
 global.syncOrganizationSwitcher = () => { calls.push(`syncOrganizationSwitcher:${S.organizationId}`); };
 global.renamedOrganizationPath = () => '';
+global.memoryAddress = () => '';
 
 // Previous project 'A' with a live query, a stale search result and a roving
 // cursor — none of which belong to project 'B'.
@@ -78,6 +80,7 @@ global.S = {
   avatarAvailability: null,
 };
 
+global.adoptOriginParam = () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
 eval(extractFn('applyRoute'));
 eval(extractFn('applyHomeRoute'));
 eval(extractFn('applyListRoute'));

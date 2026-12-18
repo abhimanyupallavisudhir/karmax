@@ -13,7 +13,7 @@ afterAll(async () => { await browser?.close(); });
 const TASK = 'task_live';
 type Pending = { id: string; itemId: string; status: string; mode: string; mayApprove?: boolean; mayDeny?: boolean };
 
-async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAnswer = 0, forMe = true } = {}) {
+async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAnswer = 0, forMe = true, asks = [] as any[] } = {}) {
   const resolved: string[] = [];
   await page.route('http://rows.test/**', async (route) => {
     const url = new URL(route.request().url());
@@ -27,7 +27,15 @@ async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAn
       resolved.push(request.id);
       return route.fulfill({ json: { ...request, resume: { resumed: true } } });
     }
+    // A Status ask's answer (its item's `actions`): the request's own route, which settles it.
+    const answered = asks.find((item) => item.open && item.actions?.some((action: any) => action.route.path === url.pathname));
+    if (answered && route.request().method() === 'POST') {
+      resolved.push(`${url.pathname} ${route.request().postData()}`);
+      answered.open = false; answered.done = true;
+      return route.fulfill({ json: { ok: true } });
+    }
     if (slowLoads) await new Promise((done) => setTimeout(done, slowLoads));
+    if (url.pathname === `/api/tasks/${TASK}/status`) return route.fulfill({ json: { items: asks } });
     if (url.pathname === '/api/vault/requests') return route.fulfill({ json: requests });
     if (url.pathname === '/api/vault/items') return route.fulfill({ json: [
       { id: 'one', label: 'one.com' }, { id: 'github', label: 'GitHub' }, { id: 'r2', label: 'R2' }] });
@@ -40,6 +48,7 @@ async function openList(page: Page, requests: Pending[], { slowLoads = 0, slowAn
   const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
   await page.addScriptTag({ content: app });
   await page.evaluate(({ taskId, forMe }) => (globalThis as any).eval(`
     const task = { id: ${JSON.stringify(taskId)}, num: 904, title: 'Implement this', projectId: 'p',
@@ -191,5 +200,38 @@ it('shows an ask that replaced an answered one, though the count is the same', a
   `));
   await page.locator('[data-vreq="vreq_one"]').waitFor({ state: 'detached' });
   expect(await page.locator('.row-ask .task-sub').innerText()).toBe('1 more — open the task');
+  await page.close();
+});
+
+it('answers a spend or a request to browse through the person’s computer with its Status item’s answers (task #1567)', async () => {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const route = (path: string, body: unknown = {}) => ({ method: 'POST', path, body });
+  const asks = [
+    { id: 'relay:rrq_1', kind: 'relay', open: true, done: false, mayDecide: true, title: 'Let Dev’s task #904 browse through your computer?', body: 'The shop blocks cloud servers',
+      actions: [{ label: 'Allow', primary: true, tip: 'For this task', route: route('/api/relay/requests/rrq_1/allow') },
+        { label: 'Always', route: route('/api/relay/requests/rrq_1/allow', { always: true }) }, { label: 'Decline', route: route('/api/relay/requests/rrq_1/deny') }] },
+    { id: 'spend:psr_1', kind: 'spend', open: true, done: false, mayDecide: true, title: 'Approve $12.00 at Fly.io',
+      actions: [{ label: 'Approve', primary: true, route: route('/api/payments/requests/psr_1/approve') }, { label: 'Deny', route: route('/api/payments/requests/psr_1/deny') }] },
+    // Not the reader's to decide: not on their row.
+    { id: 'environment:env_1', kind: 'environment', open: true, done: false, mayDecide: false, waitingOn: 'Ann', title: 'Apply an environment change' },
+  ];
+  const resolved = await openList(page, [], { asks });
+  await page.locator('[data-ask="spend:psr_1"]').waitFor();
+  expect(await page.locator('[data-ask]').evaluateAll((rows) => rows.map((row) => [row.querySelector('.row-ask-q')!.textContent!.trim(),
+    [...row.querySelectorAll('button')].map((button) => button.textContent)]))).toEqual([
+    ['Let Dev’s task #904 browse through your computer?', ['Allow', 'Always', 'Decline']],
+    ['Approve $12.00 at Fly.io', ['Approve', 'Deny']],
+  ]);
+  await page.evaluate(() => (globalThis as any).agentWorks());
+  await press(page, '[data-ask="relay:rrq_1"] [data-ask-act="1"]');
+  await expect.poll(() => resolved).toEqual(['/api/relay/requests/rrq_1/allow {"always":true}']);
+  await page.locator('[data-ask="relay:rrq_1"]').waitFor({ state: 'detached' });
+  await press(page, '[data-ask="spend:psr_1"] [data-ask-act="0"]');
+  await expect.poll(() => resolved.at(-1)).toBe('/api/payments/requests/psr_1/approve {}');
+  await page.locator('[data-ask="spend:psr_1"]').waitFor({ state: 'detached' });
+  expect(errors).toEqual([]);
   await page.close();
 });

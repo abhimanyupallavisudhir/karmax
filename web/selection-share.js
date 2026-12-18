@@ -1,0 +1,691 @@
+// Select text → Copy (as Markdown) / Screenshot (a branded card): the small
+// menu beside a selection in a task's conversation or a file in Files.
+// Design: design/selection-share/DESIGN.md. No application state: the console
+// installs it with callbacks that say what a rendered surface is (install()).
+//
+// Copy turns the selected part of the page back into the Markdown it was
+// rendered from (web/markdown.js stamps what the DOM alone cannot hold: TeX in
+// data-tex, a fence's info string, a list's marker, a link's written target).
+// A whole message or file copies its exact source. Screenshot re-renders that
+// Markdown inside a card and draws it as a PNG in the browser
+// (web/vendor/modern-screenshot.min.js, loaded on first use).
+(() => {
+  const MD = () => globalThis.KarmaxMarkdown;
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // ── Selection → Markdown ─────────────────────────────────────────────────
+  const BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'PRE', 'BLOCKQUOTE', 'TABLE', 'HR',
+    'DIV', 'FORM', 'DETAILS', 'SECTION', 'ARTICLE', 'FIGURE']);
+  const isBlock = (node) => node.nodeType === 1 && (BLOCK_TAGS.has(node.tagName) || node.classList.contains('md-display'));
+  // Characters a literal needs escaped so it does not turn into formatting again.
+  const ESCAPABLE = /[\\`*_[\]~$|]/g;
+  // Where an escape may go, while deciding which are needed (a private-use character).
+  const MARK = '\uE000';
+
+  const fullRange = (node) => { const range = node.ownerDocument.createRange(); range.selectNodeContents(node); return range; };
+  const meets = (range, node) => { try { return range.intersectsNode(node); } catch { return false; } };
+  /** The part of a text node inside `range`. */
+  function clip(node, range) {
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : node.data.length;
+    return node.data.slice(start, Math.max(start, end));
+  }
+  /** The text of `node` inside `range`, as the page shows it (math as its TeX). */
+  function clippedText(node, range) {
+    if (node.nodeType === 3) return meets(range, node) ? clip(node, range) : '';
+    if (node.nodeType === 11) return [...node.childNodes].map((child) => clippedText(child, range)).join('');
+    if (node.nodeType !== 1 || !meets(range, node)) return '';
+    if (node.classList?.contains('md-math')) return node.dataset.tex || node.textContent;
+    if (node.tagName === 'BR') return '\n';
+    return [...node.childNodes].map((child) => clippedText(child, range)).join('');
+  }
+  const squash = (text) => String(text).replace(/\s+/g, ' ').trim();
+
+  // Inline content → { md, text }: `text` is what it reads as (to check the Markdown against).
+  function inline(nodes, ctx, cell = false) {
+    let md = '', text = '';
+    for (const node of nodes) {
+      if (!meets(ctx.range, node)) continue;
+      if (node.nodeType === 3) {
+        const part = clip(node, ctx.range);
+        md += ctx.escape ? part.replace(ESCAPABLE, `${MARK}$&`) : part;
+        text += part;
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      const el = node;
+      if (el.classList.contains('md-math')) {
+        // A formula is atomic: any part of it selected copies all of it.
+        const tex = el.dataset.tex || el.textContent;
+        md += tex; text += tex;
+        continue;
+      }
+      if (el.tagName === 'BR') { md += cell ? '<br>' : '\n'; text += '\n'; continue; }
+      if (el.tagName === 'IMG') {
+        const src = el.dataset.mdSrc || el.getAttribute('src') || '';
+        if (src) { md += `![${el.alt || ''}](${src})`; ctx.images?.set(src, el.currentSrc || el.src || ''); }
+        text += el.alt || '';
+        continue;
+      }
+      if (el.tagName === 'CODE') {
+        const code = clippedText(el, ctx.range);
+        if (!code) continue;
+        const ticks = code.includes('`') ? '``' : '`';
+        md += `${ticks}${ticks.length > 1 ? ' ' : ''}${code}${ticks.length > 1 ? ' ' : ''}${ticks}`;
+        text += code;
+        continue;
+      }
+      if (el.matches('mjx-container, button, .msg-copy, script, style')) continue;
+      const inner = inline(el.childNodes, ctx, cell);
+      text += inner.text;
+      if (!inner.text.trim() && el.tagName !== 'A') { md += inner.md; continue; }
+      const wrap = (mark) => {
+        // Emphasis needs its marks against the words: spaces stay outside.
+        const lead = inner.md.match(/^\s*/)[0], trail = inner.md.slice(lead.length).match(/\s*$/)[0];
+        return `${lead}${mark}${inner.md.trim()}${mark}${trail}`;
+      };
+      if (el.tagName === 'STRONG' || el.tagName === 'B') md += wrap('**');
+      else if (el.tagName === 'EM' || el.tagName === 'I') md += wrap('*');
+      else if (el.tagName === 'DEL' || el.tagName === 'S') md += wrap('~~');
+      else if (el.tagName === 'A') md += link(el, inner);
+      else md += inner.md;
+    }
+    return { md, text };
+  }
+
+  // A link as written: [text](target), a bare address as itself, an app's own link (#12, [[wiki]]) as its text.
+  function link(a, inner) {
+    const target = a.dataset.mdHref ?? a.dataset.mdLocal ?? null;
+    if (target === null) return inner.md; // an autolink (its text is the address) or a link the page added
+    return `[${inner.md}](${target})`;
+  }
+
+  const LINE_START = /^(\s*)(#{1,6}\s|>|[-+*]\s|\d+[.)]\s|```|(?:[-*_]\s*){3,}$)/;
+  /** Inline content as one paragraph's Markdown, escaped only as much as re-rendering needs. */
+  // `prefix`: what stands before it on its line (a heading's `## `), checked with it.
+  function paragraph(nodes, ctx, cell = false, prefix = '') {
+    const plain = inline(nodes, { ...ctx, escape: false }, cell);
+    if (!plain.text.trim() && !/!\[/.test(plain.md)) return { md: '', text: '' };
+    // `1.` is escaped as `1\.`: a backslash escapes punctuation, not digits.
+    const guard = (md) => md.split('\n').map((line) => line.replace(LINE_START, (_, space, mark) => `${space}${mark.replace(/^(\d+)(?=[.)])/, '$1\\').replace(/^(?=[^\d])/, '\\')}`)).join('\n');
+    // How `md` reads once rendered where it goes: after its prefix, or in a table cell.
+    const reads = (md) => {
+      const template = document.createElement('template');
+      template.innerHTML = MD().renderMarkdown(cell ? `| h |\n| --- |\n| ${md.replace(/\n/g, '<br>')} |` : prefix + md, { math: ctx.math });
+      const where = cell ? template.content.querySelector('td') : template.content;
+      return where ? squash(clippedText(where, fullRange(where))) : '';
+    };
+    const want = squash(plain.text);
+    if (reads(plain.md) === want) return { md: plain.md.trim(), text: plain.text };
+    if (!prefix && !cell && reads(guard(plain.md)) === want) return { md: guard(plain.md).trim(), text: plain.text };
+    // Escaping everything reads right; keep only the escapes it needs. First by
+    // kind (every `_`, every `$`), then one by one where a mark may be literal
+    // (`2 * 3`, snake_case), never a delimiter's (`*literal*` keeps both).
+    const marked = inline(nodes, { ...ctx, escape: true }, cell).md;
+    const finish = (md) => (prefix || cell ? md : guard(md));
+    const parts = marked.split(MARK);
+    let keep = parts.slice(1).map(() => true);
+    const build = (kept) => parts[0] + parts.slice(1).map((part, n) => (kept[n] ? '\\' : '') + part).join('');
+    const fine = (kept) => reads(finish(build(kept))) === want;
+    if (keep.length <= 200) {
+      for (const kind of new Set(parts.slice(1).map((part) => part[0]))) {
+        const without = keep.map((on, n) => on && parts[n + 1][0] !== kind);
+        if (fine(without)) keep = without;
+      }
+      keep.forEach((on, n) => {
+        if (!on) return;
+        const ch = parts[n + 1][0], before = parts[n].slice(-1), after = parts[n + 1][1] || '';
+        const flank = (c) => !c || /\s/.test(c);
+        const literal = /[*~]/.test(ch) ? flank(before) && flank(after) : ch === '_' ? /\w/.test(before) && /\w/.test(after) : true;
+        if (!literal) return;
+        const without = keep.slice();
+        without[n] = false;
+        if (fine(without)) keep = without;
+      });
+    }
+    return { md: finish(build(keep)).trim(), text: plain.text };
+  }
+
+  /** A container's children as Markdown blocks (strings). `tight`: an item of a tight list. */
+  function blocks(container, ctx) {
+    const out = [];
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const { md } = paragraph(run, ctx);
+      if (md) out.push({ md, lead: true });
+      run = [];
+    };
+    for (const node of container.childNodes) {
+      if (!isBlock(node)) { run.push(node); continue; }
+      flush();
+      if (!meets(ctx.range, node)) continue;
+      for (const md of block(node, ctx)) if (md.trim()) out.push({ md });
+    }
+    flush();
+    return out;
+  }
+  const joinBlocks = (parts, sep = '\n\n') => parts.map((part) => part.md).join(sep);
+
+  function block(el, ctx) {
+    const tag = el.tagName;
+    if (/^H[1-6]$/.test(tag)) {
+      const mark = `${'#'.repeat(Number(tag[1]))} `;
+      const { md } = paragraph(el.childNodes, ctx, false, mark);
+      return md ? [`${mark}${md.replace(/\n/g, ' ')}`] : [];
+    }
+    if (tag === 'P') return [paragraph(el.childNodes, ctx).md];
+    if (tag === 'HR') return ['---'];
+    if (tag === 'PRE') return [fence(el, ctx)];
+    if (tag === 'UL' || tag === 'OL') return list(el, ctx);
+    if (tag === 'BLOCKQUOTE') {
+      const inner = joinBlocks(blocks(el, ctx));
+      return inner ? [inner.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')] : [];
+    }
+    if (tag === 'TABLE') return [table(el, ctx)];
+    if (el.classList.contains('md-display')) return [el.dataset.tex || el.textContent];
+    if (tag === 'FORM') return []; // a message form is a control, not text
+    if (tag === 'LI') return [joinBlocks(blocks(el, ctx))];
+    return [joinBlocks(blocks(el, ctx))];
+  }
+
+  function fence(pre, ctx) {
+    const code = pre.querySelector('code') || pre;
+    const text = clippedText(code, ctx.range).replace(/\n$/, '');
+    if (!text) return '';
+    const lang = [...pre.classList].find((name) => name.startsWith('lang-'))?.slice(5) || '';
+    const info = pre.dataset.info || lang;
+    const longest = Math.max(2, ...(text.match(/`+/g) || []).map((run) => run.length));
+    const ticks = '`'.repeat(longest + 1);
+    return `${ticks}${info}\n${text}\n${ticks}`;
+  }
+
+  function list(el, ctx) {
+    const ordered = el.tagName === 'OL';
+    const marker = el.dataset.marker || (ordered ? '.' : '-');
+    const start = ordered ? Number.parseInt(el.getAttribute('start') || '1', 10) || 1 : 1;
+    const loose = el.classList.contains('md-loose');
+    const before = [], items = [];
+    [...el.children].filter((child) => child.tagName === 'LI').forEach((li, index) => {
+      if (!meets(ctx.range, li)) return;
+      const parts = blocks(li, ctx);
+      if (!parts.length) return;
+      // An item whose own text is not selected (the selection starts in its
+      // sublist): its sublist stands on its own, no empty item above it.
+      if (!items.length && !parts[0].lead && !loose) { before.push(joinBlocks(parts)); return; }
+      const mark = ordered ? `${start + index}${marker} ` : `${marker} `;
+      const body = joinBlocks(parts, loose ? '\n\n' : '\n');
+      items.push(body.split('\n').map((line, n) => (n === 0 ? mark + line : line ? ' '.repeat(mark.length) + line : '')).join('\n'));
+    });
+    return [...before, ...(items.length ? [items.join(loose ? '\n\n' : '\n')] : [])];
+  }
+
+  function table(el, ctx) {
+    const rows = [...el.rows];
+    if (!rows.length) return '';
+    const [head, ...body] = rows;
+    const cells = (row, range) => [...row.cells].map((cell) => paragraph(cell.childNodes, { ...ctx, range }, true).md.replace(/\|/g, '\\|').replace(/\n/g, '<br>'));
+    // The header and alignment rows always come along, whole: without them it is not a table.
+    const header = [...head.cells].map((cell) => paragraph(cell.childNodes, { ...ctx, range: fullRange(cell) }, true).md.replace(/\|/g, '\\|'));
+    const align = [...head.cells].map((cell) => ({ left: ':---', center: ':---:', right: '---:' }[cell.style.textAlign] || '---'));
+    const lines = [`| ${header.join(' | ')} |`, `| ${align.join(' | ')} |`];
+    for (const row of body) if (meets(ctx.range, row) && squash(clippedText(row, ctx.range))) lines.push(`| ${cells(row, ctx.range).join(' | ')} |`);
+    return lines.join('\n');
+  }
+
+  /**
+   * The selected part of one rendered surface as Markdown: `{ md, whole }`.
+   * `root`: the rendered element; `kind`: markdown | plain | code; `source`:
+   * its exact source, used when all of it is selected; `lang`: a code view's
+   * language. `exact: false` always serializes the DOM (tests).
+   */
+  function rootMarkdown(range, root, { kind = 'markdown', source, lang = '', exact = true, images } = {}) {
+    const all = fullRange(root);
+    const clipped = range.cloneRange();
+    if (clipped.compareBoundaryPoints(Range.START_TO_START, all) < 0) clipped.setStart(all.startContainer, all.startOffset);
+    if (clipped.compareBoundaryPoints(Range.END_TO_END, all) > 0) clipped.setEnd(all.endContainer, all.endOffset);
+    const whole = squash(clippedText(root, clipped)) === squash(clippedText(root, all));
+    if (kind === 'code') {
+      const lines = [...root.querySelectorAll('.files-line')].filter((line) => meets(clipped, line) && clippedText(line, clipped) !== '');
+      // A selection that starts at a line's first character keeps that line's indentation.
+      const lineText = (line) => {
+        const cell = line.querySelector('.files-lc') || line;
+        const part = clippedText(cell, clipped);
+        if (!cell.contains(clipped.startContainer)) return part;
+        const before = document.createRange();
+        before.selectNodeContents(cell);
+        before.setEnd(clipped.startContainer, clipped.startOffset);
+        const lead = before.toString();
+        return /^[ \t]*$/.test(lead) ? lead + part : part;
+      };
+      const text = whole && source != null ? source.replace(/\n$/, '') : lines.map(lineText).join('\n');
+      const ticks = '`'.repeat(Math.max(2, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
+      const numbers = lines.map((line) => Number(line.id?.slice(1))).filter(Boolean);
+      return { md: `${ticks}${lang || ''}\n${text}\n${ticks}`, whole, text, lines: numbers.length ? [numbers[0], numbers.at(-1)] : null };
+    }
+    if (whole && exact && source != null) return { md: String(source).replace(/\r\n?/g, '\n').trim(), whole };
+    if (kind === 'plain') return { md: clippedText(root, clipped).trim(), whole };
+    const math = !!root.querySelector('.md-math');
+    // A selection inside one table cell is that cell's text, not a table.
+    const cell = clipped.commonAncestorContainer.nodeType === 1 ? clipped.commonAncestorContainer.closest?.('td, th') : clipped.commonAncestorContainer.parentElement?.closest('td, th');
+    if (cell && root.contains(cell)) return { md: paragraph(cell.childNodes, { range: clipped, math, images }).md, whole };
+    return { md: joinBlocks(blocks(root, { range: clipped, math, images })).replace(/\n{3,}/g, '\n\n').trim(), whole };
+  }
+
+  /** Markdown → the HTML rich editors take: the same renderer's, without its classes or stamps; math as its TeX. */
+  function richHtml(markdown) {
+    const template = document.createElement('template');
+    template.innerHTML = MD().renderMarkdown(markdown, { math: false });
+    for (const el of template.content.querySelectorAll('*')) {
+      for (const attr of Array.from(el.attributes)) if (attr.name === 'class' || attr.name.startsWith('data-') || attr.name === 'loading' || attr.name === 'referrerpolicy') el.removeAttribute(attr.name);
+    }
+    template.content.querySelectorAll('a[href="#"]').forEach((a) => a.replaceWith(...a.childNodes));
+    template.content.querySelectorAll('img:not([src])').forEach((img) => img.replaceWith(img.alt || ''));
+    return template.innerHTML;
+  }
+
+  // ── Privacy: what a card's own lines (its source, who, path) may say ──────
+  // Only names, numbers and titles: an address, an e-mail address or anything
+  // shaped like a key or token is cut, whatever the title or path holds.
+  function cardSafe(text) {
+    return String(text ?? '')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '')
+      .replace(/\bwww\.\S+/gi, '')
+      .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '')
+      .replace(/\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abpors]|glpat|AKIA|eyJ)[\w-]*[\w.-]*/g, '')
+      .replace(/\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{24,}\b/g, '')
+      .replace(/[?&][\w-]*(?:token|key|secret|sig|signature|auth|password|code)=\S*/gi, '')
+      .replace(/\s{2,}/g, ' ').replace(/(?:\s*·\s*){2,}/g, ' · ').replace(/^(?:\s*·\s*)+|(?:\s*·\s*)+$/g, '').trim();
+  }
+
+  // ── Clipboard ────────────────────────────────────────────────────────────
+  /** Copy Markdown with its HTML beside it. Synchronous within the click (a one-off copy event), else the async API. */
+  function copyRich(markdown, html) {
+    let done = false;
+    const onCopy = (event) => {
+      event.clipboardData.setData('text/plain', markdown);
+      event.clipboardData.setData('text/html', html);
+      event.preventDefault();
+      done = true;
+    };
+    document.addEventListener('copy', onCopy, true);
+    try { document.execCommand('copy'); } catch { /* not offered: the async API below */ }
+    document.removeEventListener('copy', onCopy, true);
+    if (done) return Promise.resolve();
+    if (globalThis.ClipboardItem && navigator.clipboard?.write) {
+      return navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([markdown], { type: 'text/plain' }), 'text/html': new Blob([html], { type: 'text/html' }) })]);
+    }
+    return navigator.clipboard?.writeText ? navigator.clipboard.writeText(markdown) : Promise.reject(new Error('No clipboard'));
+  }
+
+  /**
+   * Put a PNG that is still being drawn on the clipboard. Safari accepts an
+   * image only from a ClipboardItem made in the click itself, holding a
+   * promise of the blob; Chrome and Firefox take the same, so every browser
+   * goes this way. Must be called synchronously from the gesture.
+   */
+  function copyImage(pngPromise) {
+    if (!globalThis.ClipboardItem || !navigator.clipboard?.write) return Promise.reject(new Error('This browser can’t copy images'));
+    try {
+      return navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  // ── The card ─────────────────────────────────────────────────────────────
+  let screenshotLib = null;
+  function loadScreenshot() {
+    if (globalThis.modernScreenshot) return Promise.resolve(globalThis.modernScreenshot);
+    return (screenshotLib ||= new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/vendor/modern-screenshot.min.js';
+      script.onload = () => (globalThis.modernScreenshot ? resolve(globalThis.modernScreenshot) : reject(new Error('Screenshot library missing')));
+      script.onerror = () => { screenshotLib = null; script.remove(); reject(new Error('Couldn’t load the screenshot library')); };
+      document.head.appendChild(script);
+    }));
+  }
+  function loadHighlighter() {
+    if (globalThis.hljs) return Promise.resolve(globalThis.hljs);
+    return globalThis.KarmaxFileView?.loadHighlighter?.() ?? Promise.resolve(null);
+  }
+
+  /** Colour a rendered block's fenced code that names a language (as Files colours code). */
+  async function highlightCode(root) {
+    const blocks = [...root.querySelectorAll('pre.md-code[class*="lang-"]:not(.lang-form):not(.lang-form-refused) > code:not([data-highlighted])')]
+      .filter((code) => code.textContent.length <= 200_000);
+    if (!blocks.length) return;
+    const hljs = await loadHighlighter();
+    if (!hljs) return;
+    for (const code of blocks) {
+      const lang = [...code.parentElement.classList].find((name) => name.startsWith('lang-')).slice(5);
+      if (!hljs.getLanguage(lang) || !code.isConnected && !root.contains(code)) continue;
+      try { code.innerHTML = hljs.highlight(code.textContent, { language: lang, ignoreIllegals: true }).value; } catch { continue; }
+      code.dataset.highlighted = '1';
+    }
+  }
+
+  const time = (ts, withTime) => {
+    if (!ts) return '';
+    const date = new Date(Number(ts));
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}) });
+  };
+  const clock = (ts) => (ts ? new Date(Number(ts)).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '');
+
+  /**
+   * The card's element for `parts` ([{ md, who, ts, user, kind, lang, lines, path }])
+   * with `foot` ({ who, when, where }) and `brand` ({ mark, name }). Attached
+   * out of sight so the page's styles (and theme) apply; the caller removes it.
+   */
+  async function buildCard(parts, { foot, brand, math, typeset, images }) {
+    const frame = document.createElement('div');
+    frame.className = 'shot-frame';
+    frame.setAttribute('aria-hidden', 'true');
+    const several = parts.length > 1;
+    const code = parts.find((part) => part.kind === 'code');
+    const head = code?.path ? `<div class="shot-path"><span>${esc(cardSafe(code.path))}</span>${code.lines ? `<span class="shot-lines">${code.lines[0] === code.lines[1] ? `line ${code.lines[0]}` : `lines ${code.lines[0]}–${code.lines[1]}`}</span>` : ''}</div>` : '';
+    const body = parts.map((part) => {
+      const said = several && part.who ? `<div class="shot-said">${esc(cardSafe(part.who))}${part.ts ? `<time>${esc(clock(part.ts))}</time>` : ''}</div>` : '';
+      if (part.kind === 'code') {
+        const first = part.lines?.[0] || 1;
+        return `<div class="shot-part">${said}<div class="files-code shot-code">${part.text.split('\n').map((line, n) =>
+          `<div class="shot-line"><span class="shot-ln">${first + n}</span><span class="shot-lc" data-line="${esc(line)}">${esc(line) || ' '}</span></div>`).join('')}</div></div>`;
+      }
+      return `<div class="shot-part">${said}<div class="msg-text md shot-body${part.user ? ' shot-user' : ''}">${MD().renderMarkdown(part.md, { math })}</div></div>`;
+    }).join('');
+    const brandHtml = `<div class="shot-brand">${brand?.mark ? `<img src="${esc(brand.mark)}" alt="">` : ''}<span>${esc(brand?.name || 'tavya.io')}</span></div>`;
+    const footWho = [foot?.who, foot?.when].map(cardSafe).filter(Boolean).join(' · ');
+    frame.innerHTML = `<div class="shot-card">${head}${body}<div class="shot-foot"><div class="shot-source">${footWho ? `<span class="shot-who">${esc(footWho)}</span>` : ''}${foot?.where ? `<span class="shot-where">${esc(cardSafe(foot.where))}</span>` : ''}</div>${brandHtml}</div></div>`;
+    // A link in the card is its text: an image cannot be clicked, and its address stays private.
+    frame.querySelectorAll('.shot-body a').forEach((a) => {
+      const span = document.createElement('span');
+      span.className = 'shot-link';
+      span.append(...a.childNodes);
+      a.replaceWith(span);
+    });
+    // Images: those the page showed (same origin) come along; anything else is its alt text.
+    frame.querySelectorAll('.shot-body img').forEach((img) => {
+      const shown = images?.get(img.dataset.mdSrc || img.getAttribute('src') || '') || img.getAttribute('src') || '';
+      let sameOrigin = false;
+      try { sameOrigin = !!shown && new URL(shown, location.href).origin === location.origin; } catch { /* not an address */ }
+      if (sameOrigin) { img.src = shown; img.removeAttribute('loading'); } else img.replaceWith(document.createTextNode(img.alt || ''));
+    });
+    document.body.appendChild(frame);
+    // Code coloured, then each code-view line coloured as a whole file would be.
+    await highlightCode(frame);
+    if (code?.lang) {
+      const hljs = await loadHighlighter();
+      if (hljs?.getLanguage(code.lang)) {
+        const cells = [...frame.querySelectorAll('.shot-lc')];
+        try {
+          const lines = globalThis.KarmaxFileView.splitHighlightedLines(hljs.highlight(cells.map((cell) => cell.dataset.line).join('\n'), { language: code.lang, ignoreIllegals: true }).value);
+          cells.forEach((cell, n) => { cell.innerHTML = lines[n] || ' '; });
+        } catch { /* plain is fine */ }
+      }
+    }
+    frame.querySelectorAll('[data-line]').forEach((cell) => cell.removeAttribute('data-line'));
+    if (math && frame.querySelector('.md-math') && typeset) await typeset(frame);
+    await Promise.all([...frame.querySelectorAll('img')].map((img) => (img.complete ? null : new Promise((done) => { img.onload = img.onerror = done; }))));
+    await document.fonts?.ready;
+    return frame;
+  }
+
+  const MAX_HEIGHT = 4000;
+  /** The card drawn as a PNG blob, at 2× or the screen's density. */
+  async function drawCard(frame) {
+    const lib = await loadScreenshot();
+    const card = frame.querySelector('.shot-card');
+    if (card.scrollHeight > MAX_HEIGHT) frame.classList.add('shot-cut');
+    return lib.domToBlob(frame, {
+      scale: Math.max(2, Math.min(3, globalThis.devicePixelRatio || 1)), type: 'image/png', backgroundColor: null, timeout: 15000,
+      fetch: { bypassingCache: false, placeholderImage: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==' },
+    });
+  }
+
+  // ── The menu ─────────────────────────────────────────────────────────────
+  const svg = (body, size = 17) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const ICONS = {
+    copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+    shot: svg('<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.6l1.6-2.2h6.6L16.9 6h1.6A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z"/><circle cx="12" cy="12.8" r="3.6"/>'),
+    check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+    small: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>', 12),
+    download: svg('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>'),
+    // The system share sheet: Share's one glyph (web/file-view.js GLYPHS).
+    share: svg(globalThis.KarmaxFileView?.GLYPHS.share ?? ''),
+    busy: '<span class="sel-spin" aria-hidden="true"></span>',
+  };
+  const MIN_CHARS = 2;
+
+  function install(config) {
+    if (install.done || typeof document === 'undefined') return;
+    install.done = true;
+    const touch = () => matchMedia('(pointer: coarse)').matches;
+    let menu = null, shown = null, pointerDown = false, settle = 0, returnFocus = null, result = null;
+
+    const editable = (node) => {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      return !!el?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], .cm-editor, .sel-menu');
+    };
+    const areaOf = (node) => (node?.nodeType === 1 ? node : node?.parentElement)?.closest(config.areas) || null;
+    /** The rendered surfaces `range` touches, in page order, each with what the page knows of it. */
+    const surfaces = (range, area) => [...area.querySelectorAll(config.roots)].filter((root) => meets(range, root)
+      && !root.parentElement.closest(config.roots) && squash(clippedText(root, range))).map((root) => ({ root, ...config.describe(root) }));
+
+    /** The current selection, if the menu belongs beside it. */
+    function current() {
+      const sel = getSelection();
+      if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+      const range = sel.getRangeAt(0);
+      if (editable(sel.anchorNode) || editable(sel.focusNode)) return null;
+      const area = areaOf(range.startContainer);
+      if (!area || area !== areaOf(range.endContainer)) return null;
+      if (sel.toString().replace(/\s+/g, '').length < MIN_CHARS) return null;
+      const parts = surfaces(range, area);
+      if (!parts.length) return null;
+      const forward = !(sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset);
+      return { range: range.cloneRange(), area, parts, forward };
+    }
+
+    function build() {
+      menu = document.createElement('div');
+      menu.className = 'sel-menu';
+      menu.setAttribute('role', 'toolbar');
+      menu.setAttribute('aria-label', 'Selection');
+      menu.innerHTML = `<button type="button" class="sel-btn" data-sel="copy" title="Copy as Markdown" aria-label="Copy as Markdown">${ICONS.copy}</button>`
+        + `<button type="button" class="sel-btn" data-sel="shot" title="Copy as image" aria-label="Copy as image">${ICONS.shot}</button>`;
+      // Pressing a button must not clear the selection it acts on.
+      menu.addEventListener('pointerdown', (event) => { if (!event.target.closest('a')) event.preventDefault(); });
+      menu.addEventListener('mousedown', (event) => { if (!event.target.closest('a')) event.preventDefault(); });
+      menu.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-sel]');
+        if (!button) return;
+        if (button.dataset.sel === 'copy') doCopy(button);
+        else if (button.dataset.sel === 'shot') doShot(button);
+        else if (button.dataset.sel === 'share') doShare();
+      });
+      menu.addEventListener('keydown', (event) => {
+        const buttons = [...menu.querySelectorAll('button, a[href]')];
+        const at = buttons.indexOf(document.activeElement);
+        if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+          event.preventDefault();
+          buttons[(at + (event.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
+        }
+      });
+      document.body.appendChild(menu);
+    }
+
+    function place() {
+      if (!menu || !shown) return;
+      let rects;
+      try { rects = [...shown.range.getClientRects()].filter((rect) => rect.width > 0 || rect.height > 0); } catch { rects = []; }
+      if (!rects.length || !shown.range.startContainer.isConnected) { hide(); return; }
+      const gap = touch() ? 30 : 8;
+      const w = menu.offsetWidth, h = menu.offsetHeight;
+      const last = rects.at(-1), first = rects[0];
+      // Beside where the pointer let go: below the last line, or above the first for a selection made upward.
+      let x = shown.forward ? last.right : first.left;
+      let y = shown.forward ? last.bottom + gap : first.top - h - gap;
+      if (y + h > innerHeight - 4) y = first.top - h - (touch() ? 14 : gap);
+      if (y < 4) y = Math.min(innerHeight - h - 4, last.bottom + gap);
+      x = Math.min(innerWidth - w - 6, Math.max(6, x - w / 2));
+      const visible = rects.some((rect) => rect.bottom > 0 && rect.top < innerHeight);
+      menu.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+      menu.style.visibility = visible ? '' : 'hidden';
+    }
+
+    function show(state) {
+      if (!menu) build();
+      if (result) clearResult();
+      shown = state;
+      menu.hidden = false;
+      menu.classList.toggle('touch', touch());
+      place();
+    }
+    function hide() {
+      if (!menu || menu.hidden) return;
+      const hadFocus = menu.contains(document.activeElement);
+      menu.hidden = true;
+      shown = null;
+      clearResult();
+      if (hadFocus) (returnFocus?.isConnected ? returnFocus : document.body).focus?.({ preventScroll: true });
+      returnFocus = null;
+    }
+    function clearResult() {
+      if (!result) return;
+      URL.revokeObjectURL(result.url);
+      result = null;
+      menu.classList.remove('sel-result');
+      menu.innerHTML = `<button type="button" class="sel-btn" data-sel="copy" title="Copy as Markdown" aria-label="Copy as Markdown">${ICONS.copy}</button>`
+        + `<button type="button" class="sel-btn" data-sel="shot" title="Copy as image" aria-label="Copy as image">${ICONS.shot}</button>`;
+    }
+
+    function evaluate() {
+      if (pointerDown) return;
+      const state = current();
+      if (!state) { if (!menu?.contains(document.activeElement) && !result) hide(); return; }
+      if (result && shown && state.range.toString() === shown.range.toString()) { shown.range = state.range; place(); return; }
+      show(state);
+    }
+
+    // The selection acted on: the live one if it is still there (a repaint may
+    // have rebuilt the conversation under it), else the one the menu was shown for.
+    const acting = () => current() || shown;
+
+    /** The selection's Markdown, joined across surfaces (several messages: who said each). */
+    function markdownOf(state) {
+      const images = new Map();
+      const parts = state.parts.map((part) => ({ ...part, images, ...rootMarkdown(state.range, part.root, { ...part, images }) })).filter((part) => part.md);
+      const several = parts.length > 1;
+      const md = parts.map((part) => (several && part.who ? `**${part.who}**${part.ts ? ` · ${time(part.ts, true)}` : ''}\n\n${part.md}` : part.md)).join('\n\n');
+      return { md, parts, images };
+    }
+
+    function flash(button, ok, title) {
+      const before = button.innerHTML, label = button.title;
+      button.innerHTML = ok ? ICONS.check : before;
+      button.classList.toggle('done', ok);
+      button.classList.toggle('failed', !ok);
+      if (title) button.title = title;
+      setTimeout(() => { button.innerHTML = before; button.classList.remove('done', 'failed'); button.title = label; }, ok ? 1200 : 2400);
+    }
+
+    function doCopy(button) {
+      const state = acting();
+      if (!state) return;
+      const { md } = markdownOf(state);
+      copyRich(md, richHtml(md)).then(() => {
+        flash(button, true);
+        config.onCopied?.('markdown');
+        setTimeout(() => { if (!menu?.contains(document.activeElement)) hide(); }, 900);
+      }, () => { flash(button, false, 'Couldn’t copy. Select the text and copy it with the keyboard.'); });
+    }
+
+    function doShot(button) {
+      const state = acting();
+      if (!state) return;
+      const { parts, images } = markdownOf(state);
+      button.innerHTML = ICONS.busy;
+      button.disabled = true;
+      const card = config.card?.(state.parts) || {};
+      let frame = null;
+      const png = (async () => {
+        frame = await buildCard(parts.map((part) => ({ md: part.md, kind: part.kind, text: part.text, lines: part.lines, lang: part.lang, path: part.path,
+          who: part.who, ts: part.ts, user: part.user })), { foot: card.foot, brand: card.brand || config.brand?.(), math: config.math?.() ?? true, typeset: config.typeset, images });
+        try { return await drawCard(frame); } finally { frame.remove(); }
+      })();
+      // In the click itself, for Safari (see copyImage).
+      const copied = copyImage(png);
+      Promise.allSettled([png, copied]).then(([drawn, clip]) => {
+        if (menu?.hidden !== false) return;
+        if (drawn.status !== 'fulfilled') {
+          button.disabled = false;
+          button.innerHTML = ICONS.shot;
+          flash(button, false, 'Couldn’t make the image.');
+          return;
+        }
+        showResult(drawn.value, clip.status === 'fulfilled', card.name);
+      });
+    }
+
+    function showResult(blob, copied, name) {
+      const url = URL.createObjectURL(blob);
+      const file = `${(name || 'tavya').replace(/[^\w#.-]+/g, '-').replace(/^-+|-+$/g, '') || 'tavya'}.png`;
+      const canShare = touch() && navigator.canShare?.({ files: [new File([blob], file, { type: 'image/png' })] });
+      result = { url, blob, file };
+      menu.classList.add('sel-result');
+      menu.innerHTML = `<span class="sel-thumb" title="${copied ? 'Copied as image' : 'Couldn’t copy the image in this browser: download it instead'}"><img src="${url}" alt="Image of the selection">${copied ? `<span class="sel-ok" role="status" aria-label="Copied">${ICONS.small}</span>` : ''}</span>`
+        + (canShare ? `<button type="button" class="sel-btn" data-sel="share" title="Share" aria-label="Share">${ICONS.share}</button>`
+          : `<a class="sel-btn" href="${url}" download="${esc(file)}" title="Download" aria-label="Download">${ICONS.download}</a>`);
+      place();
+      if (menu.contains(document.activeElement) || document.activeElement === document.body) menu.querySelector('.sel-btn')?.focus({ preventScroll: true });
+    }
+    function doShare() {
+      if (!result) return;
+      navigator.share({ files: [new File([result.blob], result.file, { type: 'image/png' })] }).catch(() => {});
+    }
+
+    document.addEventListener('pointerdown', (event) => {
+      if (menu && !menu.hidden && menu.contains(event.target)) return;
+      pointerDown = true;
+      if (event.button === 0 || event.pointerType !== 'mouse') hide();
+    }, true);
+    const release = () => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      clearTimeout(settle);
+      // After the click's own selection change (a click inside a selection collapses it).
+      settle = setTimeout(evaluate, 10);
+    };
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    document.addEventListener('dragend', release, true);
+    document.addEventListener('selectionchange', () => {
+      if (pointerDown) return;
+      clearTimeout(settle);
+      settle = setTimeout(evaluate, touch() ? 500 : 300);
+    });
+    document.addEventListener('keydown', (event) => {
+      if (!menu || menu.hidden) return;
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        hide();
+        return;
+      }
+      // Tab reaches the menu while it shows; Shift+Tab and focus already elsewhere are left alone.
+      if (event.key === 'Tab' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && !menu.contains(document.activeElement)
+        && !editable(document.activeElement) && menu.style.visibility !== 'hidden') {
+        event.preventDefault();
+        returnFocus = document.activeElement;
+        menu.querySelector('.sel-btn')?.focus({ preventScroll: true });
+      }
+    }, true);
+    let frameRequest = 0;
+    const follow = () => { cancelAnimationFrame(frameRequest); frameRequest = requestAnimationFrame(place); };
+    document.addEventListener('scroll', follow, true);
+    addEventListener('resize', follow);
+  }
+
+  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, highlightCode, loadScreenshot };
+})();

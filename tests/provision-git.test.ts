@@ -384,6 +384,51 @@ describe('seeding a cloud world from its local checkout', () => {
     expect(fs.readFileSync(path.join(world, 'remote-only.txt'), 'utf8')).toContain('new target state');
   });
 
+  // tavya-error 206732ab3422a7e8: a restore with pinned heads provisions every
+  // checkout on the task's own branch, and a checkout stacked on that branch
+  // (base = the task branch) then asked Git to create the branch it had just
+  // checked out as its base: "a branch named '…' already exists", on every retry.
+  it('provisions a checkout whose base is the task branch itself', async () => {
+    const { root, env } = await makeRepoPair('karmax-stacked-base-');
+    const remote = path.join(root, 'remote.git');
+    await gitOrThrow(remote, ['branch', 'tavya/stacked', 'main']);
+    const world = path.join(root, 'world');
+    const { repos } = await provisionGitRepos(hostTarget(env), {
+      taskId: 'stacked', base: 'main', repos: ['git@example:remote.git', 'git@example:remote.git'], layout: 'nested',
+      checkouts: [{ name: 'app', base: 'main' }, { name: 'plans', base: 'tavya/stacked' }],
+    }, { ...OPTIONS, root: world, home: root });
+
+    expect(repos.map((repo) => [repo.name, repo.branch, repo.base])).toEqual([
+      ['app', 'tavya/stacked', 'main'], ['plans', 'tavya/stacked', 'tavya/stacked']]);
+    const plans = path.join(world, 'plans');
+    expect((await git(plans, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()).toBe('tavya/stacked');
+    expect(await gitOrThrow(plans, ['rev-parse', 'HEAD'])).toBe(await gitOrThrow(remote, ['rev-parse', 'tavya/stacked']));
+  });
+
+  // A clone can already hold a local branch of the task's name (a ready image's
+  // checkout keeps its local branches): provisioning owns the checkout and
+  // puts the task branch at the base, never refusing because it exists.
+  it('resets a stale local task branch to the base instead of failing', async () => {
+    const { root, source, env } = await makeRepoPair('karmax-stale-branch-');
+    const remote = path.join(root, 'remote.git');
+    await gitOrThrow(source, ['checkout', '-q', '-b', 'side']);
+    await gitOrThrow(source, ['commit', '-q', '--allow-empty', '-m', 'side']);
+    await gitOrThrow(source, ['push', '-q', remote, 'side']);
+    const world = path.join(root, 'world');
+    const target = hostTarget(env);
+    const run = target.run;
+    target.run = async (command, timeoutMs) => {
+      const result = await run(command, timeoutMs);
+      // Right after the clone, leave a stale branch of the task's name behind.
+      if (command.includes('git clone') && result.code === 0) await gitOrThrow(world, ['branch', 'tavya/stale', 'origin/side']);
+      return result;
+    };
+    await provisionGitRepos(target, { taskId: 'stale', base: 'main', repo: 'git@example:remote.git' },
+      { ...OPTIONS, root: world, home: root });
+    expect((await git(world, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim()).toBe('tavya/stale');
+    expect(await gitOrThrow(world, ['rev-parse', 'HEAD'])).toBe(await gitOrThrow(remote, ['rev-parse', 'main']));
+  });
+
   it('reviews a branch that exists only in the local checkout', async () => {
     const { root, source, env } = await makeRepoPair('karmax-provision-branch-');
     await gitOrThrow(source, ['branch', 'tavya/other-task']);

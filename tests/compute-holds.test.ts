@@ -160,7 +160,7 @@ describe('a turn that outlives its hold', () => {
       provider: 'memory', kind: 'world.active', quantity: 3600, unit: 'second', costMicros: 3_600_000,
       startedAt: ago(2 * 3_600_000), endedAt: ago(3_600_000), fundingSource: 'managed' });
     // $5 + a $10 gift, of which $7.20 used here and the rest elsewhere but $0.006.
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator' });
     const used = 2 * 3_600_000;
     await f.store.recordUsage({ id: 'usage:memory:other', organizationId: f.organization.id, provider: 'memory', kind: 'world.active',
       quantity: 1, unit: 'second', costMicros: (15_000_000 - used - 6_000) / 2, startedAt: ago(3_600_000),
@@ -199,7 +199,7 @@ describe('a turn that outlives its hold', () => {
     // Until there is credit, the next turn waits without touching the world.
     await expect(core.runAgentTurn(args('turn-2'))).rejects.toMatchObject({ type: 'world-capacity' });
     expect(runTurn).toHaveBeenCalledTimes(1);
-    await f.store.setComputePackGift(f.organization.id, 2, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 2, grantedBy: 'operator' });
     const resumed = await core.runAgentTurn(args('turn-3'));
     expect(resumed.output).toBe('done');
     expect(sessions).toEqual(['session-before', 'session-long']);
@@ -238,7 +238,7 @@ describe('a VM world resized to a bigger machine', () => {
       fundingSource: 'managed', metadata: { cpu, memoryMb } });
     await booked('small', 2, 4096, 44_226, Date.now() - 30 * MIN);
     await booked('big', 4, 8192, 79_911, Date.now() + 30 * MIN);
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator' });
     vi.spyOn(Context, 'current').mockImplementation(() => ({ info: { attempt: 1, activityId: 'turn', workflowExecution: { runId: 'run' } },
       cancellationSignal: new AbortController().signal, heartbeat: () => {} }) as any);
     const runTurn = vi.fn(async (input: any) => ({ termination: { kind: 'success', status: 'end_turn' }, output: 'done', session: input.session }));
@@ -281,7 +281,7 @@ describe('a job wait on managed compute', () => {
     const worlds = new WorldRegistry();
     worlds.register({ kind: 'hetzner', capabilities: { remote: true }, async create() { throw new Error('unused'); },
       async open() { return world; }, async destroy() {} } as any);
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator' });
     vi.spyOn(Context, 'current').mockImplementation(() => ({ cancellationSignal: new AbortController().signal, heartbeat() {},
       info: { attempt: 1, activityId: '7', workflowExecution: { workflowId: task.id, runId: 'run' } } } as any));
     cleanups.push(() => { vi.restoreAllMocks(); });

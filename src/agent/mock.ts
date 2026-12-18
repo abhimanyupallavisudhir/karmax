@@ -2,11 +2,12 @@ import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './typ
 import { briefed } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { ProviderCapacityFull, ProviderStreamError, providerErrorFromMessage } from './limits.js';
+import { AgentMadeNoProgress } from './no-progress.js';
 import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/types.js';
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
 import { isComputerless } from '../domain/computer.js';
-import { isSetupNotice } from '../domain/participants.js';
+import { handsOverMidTurn, isCalledAgent, isParticipantKey, isSetupNotice } from '../domain/participants.js';
 
 /** The mock's tools, as a real adapter offers them: in a world, every
  * platform tool; without a computer, tavya's own only. */
@@ -62,6 +63,8 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  *   @inputlostonce                  the FIRST time per world, run the real Agent SDK over an
  *                                   agent in a sandbox whose input fails once, failing as the
  *                                   Claude adapter does (a lost channel; tavya-error a4e530f886122123)
+ *   @noprogressonce                 the FIRST time per world, stop as the no-progress guard
+ *                                   does (10 empty responses over 31 minutes; so-arena#6)
  *   @failworld <message>            throw on this and every later turn in this world, the
  *                                   retries' resume prompts included (a fault that persists)
  *   @capacityfull <n> <message>     fail this and the next n-1 turns in this world as a
@@ -71,10 +74,13 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  *                                   report `fresh session` and go on
  *   @decide <action> :: <reason>    resolve agent verdict (resume/retryStage/gotoStage/parkUntil/escalate)
  *   @confirm <action> [:: text]     confirm agent verdict (confirm/revise/reject)
- *   @openpr                         explicitly request the PR/Review cycle
+ *   @openpr [description]           explicitly request the PR/Review cycle (with open_pr's description)
  *   @incomplete                     do NOT signal completion this turn
  *   @profile                        echo this turn's model/effort (`profile: <model>/<effort>`)
  *   @sleep <ms>                     await, but abort promptly if cancelled (tests mid-turn cancel)
+ *   @acpsleep <ms>                  work <ms> as an ACP harness (OpenCode) does: it cannot read
+ *                                   a message mid-turn, so one that hands over (handsOverMidTurn,
+ *                                   as acp.ts decides) ends the turn at once with nothing said
  *   @heard                          report the conversation this turn was handed, one
  *                                   `role: first line` entry per message (shared conversations)
  *   @heardlast                      report the newest message this turn was handed, in full
@@ -96,6 +102,8 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
  * ≥1.27) reads other agents' messages, not directive-bearing prompts, so it also
  * acts on directives in its configured instructions ("Instructions for you:").
  */
+/** `@acpsleep` met a follow-up that hands over: the turn ends at once. */
+class HandedOver extends Error {}
 // @failonce ledger: activity retries land in the same world, so keying by world+message
 // makes the second attempt succeed. Module-level: survives across turn invocations.
 const failedOnce = new Set<string>();
@@ -233,8 +241,11 @@ export class MockAdapter implements AgentAdapter {
       for (;;) {
         const news = await ctx.pullFollowUps(deliveredIndex);
         if (!news.length) break;
+        // A message for another agent reaches this one as context only
+        // (concurrent agents): it reads it, it does not act on it.
+        const me = input.agent?.slice(input.agent.lastIndexOf(':') + 1);
         for (const m of news) {
-          if (m.role !== 'system' && m.role !== 'agent') {
+          if (m.role !== 'system' && m.role !== 'agent' && !(me && m.to?.length && !m.to.includes(`agent:${me}`))) {
             await processText(scriptedDirectives(m.text, input.role, input.systemPrompt) + m.text);
             injected++;
           }
@@ -315,15 +326,17 @@ export class MockAdapter implements AgentAdapter {
           break;
         }
         case 'ship': {
-          // @ship <name> [+data] [:: title] — open_pr with `branch` (and `data`):
+          // @ship <name> [+data] [:: title [:: description]] — open_pr with `branch` (and `data`):
           // that branch's pull request opens on its own and the turn goes on (SPEC §11.1).
-          const [named, title = ''] = splitOn(rest, '::');
+          const [named, titled = ''] = splitOn(rest, '::');
+          const [title = '', description = ''] = splitOn(titled, '::');
           const data = /\s\+data\s*$/.test(named);
           const name = named.replace(/\s\+data\s*$/, '');
           try {
             if (!ctx.shipBranch) throw new Error('not available in this turn');
-            const shipped = await ctx.shipBranch({ name: name.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(data ? { data: true } : {}) });
-            outputs.push(`shipped: ${name.trim()} as ${shipped.childTaskId} on ${shipped.branch}`);
+            const shipped = await ctx.shipBranch({ name: name.trim(), ...(title.trim() ? { title: title.trim() } : {}), ...(data ? { data: true } : {}),
+              ...(description.trim() ? { description: description.trim() } : {}) });
+            outputs.push(`shipped: ${name.trim()} as ${shipped.childTaskId} on ${shipped.branch}${shipped.updated ? ' (updated)' : ''}`);
           } catch (e: any) {
             outputs.push(`ship refused: ${e?.message ?? e}`);
           }
@@ -431,6 +444,17 @@ export class MockAdapter implements AgentAdapter {
           outputs.push(`spend ${amt.trim()}: ${r.status}`);
           break;
         }
+        case 'acpsleep': {
+          const ms = Number(rest.trim()) || 1000;
+          for (let waited = 0; waited < ms; waited += 100) {
+            if (ctx.signal?.aborted) throw new Error('aborted');
+            ctx.heartbeat?.();
+            if ((await ctx.pullFollowUps?.(deliveredIndex) ?? []).some((m) => handsOverMidTurn(m, ctx.participant))) throw new HandedOver();
+            await new Promise<void>((resolve) => setTimeout(resolve, 100));
+          }
+          outputs.push(`worked ${ms}ms`);
+          break;
+        }
         case 'sleep': {
           // Simulate a long turn that honors mid-turn cancellation (SPEC §5.6) AND
           // in-flight follow-up injection: sleep in small steps, polling for follow-ups
@@ -492,6 +516,15 @@ export class MockAdapter implements AgentAdapter {
         case 'failworld':
           failingWorlds.set(input.world.handle.id, rest || 'mock persistent failure');
           throw providerErrorFromMessage('mock', failingWorlds.get(input.world.handle.id)!);
+        case 'noprogressonce': {
+          const key = `${input.world.handle.id}:noprogress:${rest}`;
+          if (!failedOnce.has(key)) {
+            failedOnce.add(key);
+            throw new AgentMadeNoProgress(10, 31 * 60_000);
+          }
+          outputs.push('recovered from no progress');
+          break;
+        }
         case 'failonce': {
           const key = `${input.world.handle.id}:${rest}`;
           if (!failedOnce.has(key)) {
@@ -527,7 +560,8 @@ export class MockAdapter implements AgentAdapter {
           break;
         }
         case 'openpr':
-          ctx.openPr();
+          // @openpr [description] — open_pr, with the pull request's description.
+          ctx.openPr(rest.trim() || undefined);
           outputs.push('open PR');
           break;
         case 'incomplete':
@@ -615,8 +649,18 @@ export class MockAdapter implements AgentAdapter {
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
     // tavya's setup notice after the prompt is read with it, not instead of it.
+    // An agent called in acts on what was said to it: another agent's words
+    // not addressed to it, or a message for someone else, are context only —
+    // as for follow-ups mid-turn. Else whether it acted on its call or on the
+    // main agent's reply depended on which landed first (CI #4160).
+    const me = input.agent?.slice(input.agent.lastIndexOf(':') + 1);
+    const forOthers = (m: (typeof handed)[number]) => !!me && isCalledAgent(me)
+      && (m.to?.length ? !m.to.includes(`agent:${me}`) : isParticipantKey(m.author) && m.author !== me);
     const recent = handed.filter((m) => m.role === 'user' && !isSetupNotice(m));
-    const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
+    // Of what is new since it last spoke (not its call again on a later turn).
+    const since = handed.findLastIndex((m) => m.role === 'agent');
+    const acted = handed.slice(since + 1).findLast((m) => m.role === 'user' && !isSetupNotice(m) && !forOthers(m)) ?? recent.at(-1);
+    const initialText = acted ? acted.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))
       capacityFull.set(input.world.handle.id, { left: Number(full[1]), message: full[2] || 'mock provider limit is full' });
@@ -632,7 +676,13 @@ export class MockAdapter implements AgentAdapter {
     // A turn tavya continues after its provider's outage reads that, and carries
     // on with the work it was given (the directives after the one that failed).
     if (initialText.startsWith('(This turn was interrupted mid-run because the model provider was unavailable')) outputs.push('continued after the provider outage');
-    await processText(scriptedDirectives(initialText, input.role, input.systemPrompt) + initialText);
+    try {
+      await processText(scriptedDirectives(initialText, input.role, input.systemPrompt) + initialText);
+    } catch (e) {
+      // Ended to hand a follow-up to the next turn, as acp.ts does: `delivered` unchanged.
+      if (e instanceof HandedOver) return { termination: { kind: 'success', status: 'end_turn' }, session, output: '', delivered: deliveredIndex };
+      throw e;
+    }
     // A competent agent answers a dirty-proposal/landing rejection by committing
     // (machinery never sweeps uncommitted work). In current software-dev this is
     // the same Do agent; historical pins may still run the old Merge role.

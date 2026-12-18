@@ -42,8 +42,13 @@ vm.runInContext(
     extractFunction('pendingCancellationView'),
     extractFunction('waitingLabel'),
     extractFunction('accountWaitReason'),
+    extractFunction('machineWhy'),
     extractFunction('waitingText'),
     extractFunction('waitDeadline'),
+    extractConst('WORK_STATUS'),
+    extractConst('RUN_NOW_TIP'),
+    extractFunction('workStatusKey'),
+    extractFunction('workStatusText'),
     extractFunction('presenceDetail'),
     extractConst('ACCOUNT_PROVIDER_LABELS'),
     extractFunction('storageFull'),
@@ -72,16 +77,22 @@ vm.runInContext(
     extractFunction('conversationTextKey'),
     extractFunction('conversationInputRequest'),
     extractConst('PARKED_WAITS'),
+    extractFunction('stoppedHold'),
+    extractFunction('taskStatus'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),
     extractFunction('viewStatusHtml'),
+    extractFunction('needsYou'),
+    extractFunction('landingResolve'),
     extractFunction('rowTime'),
     extractFunction('fmtWhen'),
     extractFunction('rowWhen'),
     extractFunction('runSubRow'),
     extractFunction('runPageRow'),
     extractFunction('conversationPresence'),
+    // Its computer being set up: the phase under way (web/app.js liveSetup).
+    ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFunction),
   ].join('\n'),
   context,
 );
@@ -89,6 +100,9 @@ vm.runInContext(
 const stageLabel = context.stageLabel as (view: Record<string, any>) => string;
 const waitDeadline = context.waitDeadline as (until: number) => string;
 const waitingText = context.waitingText as (wait: Record<string, any>) => string;
+const workStatusText = context.workStatusText as (status: string, until?: number, untilReset?: boolean) => string;
+const workStatusKey = context.workStatusKey as (status: string, untilReset?: boolean) => string;
+const WORK_STATUS = vm.runInContext('WORK_STATUS', context) as Record<string, [string, string]>;
 const conversationWaitNotice = context.conversationWaitNotice as (view: Record<string, any>) => string;
 const humanWaitDetail = context.humanWaitDetail as (view: Record<string, any>) => string;
 const conversationInputRequest = context.conversationInputRequest as (
@@ -110,13 +124,13 @@ describe('waiting labels in task summaries', () => {
       status: 'waiting',
       state: { humanPauseOrigin: 'do' },
       waitingFor: { kind: 'human', detail: 'The agent finished its turn.' },
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(stageLabel({
       stage: 'review',
       status: 'waiting',
       state: {},
       waitingFor: { kind: 'human', detail: 'Review this proposal.' },
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(stageLabel({
       stage: 'merge',
       status: 'waiting',
@@ -126,7 +140,7 @@ describe('waiting labels in task summaries', () => {
         summary: 'GitHub Actions approval required',
         detail: 'GitHub returned action_required for CI run 410.',
       },
-    })).toBe('GitHub Actions approval required');
+    })).toBe('Needs you: GitHub Actions approval required');
     // A turn parked on its credential is not working (task 384 read "working"
     // for hours behind an exhausted login).
     expect(stageLabel({
@@ -162,10 +176,11 @@ describe('waiting labels in task summaries', () => {
     'GitHub Actions inspection unavailable',
   ])('preserves the structured status %s despite misleading diagnostic text', (summary) => {
     const detail = 'tests/billing.test.ts: expected "recent account payments have failed"; requires approval';
-    expect(waitingText({ kind: 'human', summary, detail })).toBe(summary);
+    // A wait on a person reads "Needs you: <why>" (CC-7).
+    expect(waitingText({ kind: 'human', summary, detail })).toBe(`Needs you: ${summary}`);
     expect(stageLabel({ stage: 'merge', status: 'waiting', state: {},
-      waitingFor: { kind: 'human', summary, detail } })).toBe(summary);
-    expect(waitingText({ kind: 'human', detail })).toBe('Needs input');
+      waitingFor: { kind: 'human', summary, detail } })).toBe(`Needs you: ${summary}`);
+    expect(waitingText({ kind: 'human', detail })).toBe('Needs you: an answer');
   });
 
   it('projects verbose workflow details to short wait labels', () => {
@@ -195,12 +210,12 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({
       kind: 'human',
       detail: 'A long internal explanation of the decision needed',
-    })).toBe('Needs input');
+    })).toBe('Needs you: an answer');
     expect(waitingText({
       kind: 'human',
       summary: '  GitHub Actions billing\n action required  ',
       detail: 'A long provider annotation and full failed-job inspection',
-    })).toBe('GitHub Actions billing action required');
+    })).toBe('Needs you: GitHub Actions billing action required');
     expect(waitingText({
       kind: 'responder',
       detail: 'The response agent is answering the working agent',
@@ -222,7 +237,7 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({ kind: 'timer' })).toBe('Waiting');
     // An agent that paused for an answer needs input, and says when it carries on without one.
     expect(waitingText({ kind: 'human', detail: 'Which region?', until: soon }))
-      .toBe(`Needs input until ${clock(soon)}`);
+      .toBe(`Needs you: an answer until ${clock(soon)}`);
     // A pause may end on another day; a bare clock time would read as today.
     const later = soon + 3 * 86_400_000;
     const day = new Date(later).toLocaleDateString([], { weekday: 'short' });
@@ -242,7 +257,7 @@ describe('waiting labels in task summaries', () => {
     expect(stageLabel({ stage: 'do', status: 'active', state: {}, waitingFor: timer })).toBe('Working');
     const ask = { kind: 'human', detail: 'Which region?', audience: ['@creator'], until };
     expect(stageLabel({ stage: 'do', status: 'waiting', state: {}, waitingFor: ask }))
-      .toBe(`Needs input until ${waitDeadline(until)}`);
+      .toBe(`Needs you: an answer until ${waitDeadline(until)}`);
   });
 
   // legibench3#18 read "working" through 23 minutes of identical infrastructure
@@ -252,8 +267,25 @@ describe('waiting labels in task summaries', () => {
     const retry = { kind: 'retry', detail: 'Retry 5 of 5', until };
     expect(waitingText(retry)).toBe(`Retrying at ${waitDeadline(until)}`);
     expect(waitingText({ kind: 'retry' })).toBe('Retrying');
-    // A full provider limit says what it waits for.
-    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', detail: 'Hetzner refused…', until }))
+    // A full provider limit says what it waits for, and why in a few words (pramana#231).
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Hetzner refused a 8-CPU, 16 GB server: tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere.", until }))
+      .toBe(`Waiting for a machine · Hetzner at its CPU limit, trying at ${waitDeadline(until)}`);
+    // Refused, with room elsewhere: where it moves, within the minute (core.ts movingTo).
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Hetzner refused a 8-CPU, 16 GB server: tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere. Moving to Google Cloud." }))
+      .toBe('Waiting for a machine · Hetzner at its CPU limit · moving to Google Cloud');
+    // A provider's limit and a max price are two facts: the price limits only the others.
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', ahead: 2,
+      detail: "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): Hetzner refused a new server: the Hetzner account's limit on public IP addresses, counted across all its projects, is full; this project has 3 servers; Agent37 (tavya's): All 4 of tavya's Agent37 machines are in use). Waiting for one to free up, or run on AWS (tavya's) at $0.61/h." }))
+      .toBe('Waiting for a machine · Hetzner, Agent37 full; others above max $0.357/h · 2 ahead');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): Hetzner refused a new server: the Hetzner account's limit on public IP addresses, counted across all its projects, is full; this project has 3 servers). Waiting for one to free up, or run on AWS (tavya's) at $0.61/h." }))
+      .toBe('Waiting for a machine · Hetzner at its IP limit; others above max $0.357/h');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: 'No computer this task can use costs up to $0.2/h. Waiting for one, or run on Fly.io (tavya\'s) at $0.3/h.' }))
+      .toBe('Waiting for a machine · all above max $0.2/h');
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', until }))
       .toBe(`Waiting for a machine, trying at ${waitDeadline(until)}`);
     for (const stage of ['setup', 'do', 'review', 'merge'])
       expect(stageLabel({ stage, status: 'waiting', state: {}, waitingFor: retry })).toBe(waitingText(retry));
@@ -289,6 +321,10 @@ describe('waiting labels in task summaries', () => {
     expect(label({ reason: 'quota' })).toBe('Waiting for Claude quota');
     expect(waitingText({ kind: 'account', provider: 'codex', reason: 'quota' })).toBe('Waiting for Codex quota');
     expect(label({ reason: 'held', until: reset })).toBe(`Held for higher-priority work until ${waitDeadline(reset)}`);
+    // #1378: held where a login has quota, but a login out of quota resets sooner: it waits for that login.
+    expect(label({ reason: 'held', until: reset, untilReset: true })).toBe(`Waiting for a Claude login · ~${waitDeadline(reset)}`);
+    expect(label({ detail: 'Held until a login resets', until: reset })).toBe(`Waiting for a Claude login · ~${waitDeadline(reset)}`);
+    expect(waitingText({ kind: 'account', provider: 'openrouter', reason: 'held', untilReset: true })).toBe('Waiting for an OpenRouter login');
     expect(label({ reason: 'slot' })).toBe('Waiting for a free Claude login');
     expect(label({ reason: 'planning' })).toBe('Queued for Claude');
     expect(label({ reason: 'login', detail: 'No claude credential — add one, or stop this agent' })).toBe('Needs a Claude account');
@@ -305,6 +341,22 @@ describe('waiting labels in task summaries', () => {
     expect(waitingText({ kind: 'account' })).toBe('Waiting for a model login');
     for (const reason of ['quota', 'held', 'slot', 'planning', 'login', undefined])
       expect(label({ reason })).not.toMatch(/credential/i);
+  });
+
+  // The Queues page's Agent work row for such a turn, and its tooltip (#1378).
+  it('says a held row waits for a login to reset when that is what it waits for', () => {
+    const reset = Date.now() + 3_600_000;
+    expect(workStatusText('held', reset, true)).toBe(`Login resets ~${waitDeadline(reset)}`);
+    expect(workStatusText('held', reset)).toBe(`Held until ${waitDeadline(reset)}`);
+    expect(WORK_STATUS[workStatusKey('held', true)]?.[1]).toMatch(/login it may use resets/);
+    expect(workStatusKey('quota', true)).toBe('quota');
+  });
+
+  it('offers Run now on a turn waiting for a login to reset, as on any held turn', () => {
+    const html = conversationWaitNotice({ taskId: 't1', status: 'waiting',
+      waitingFor: { kind: 'account', provider: 'claude', reason: 'held', untilReset: true, until: Date.now() + 3_600_000 } });
+    expect(html).toContain('Waiting for a Claude login · ~');
+    expect(html).toContain('data-run-now="t1"');
   });
 
   it('keeps an actionable admission failure in the conversation', () => {
@@ -453,14 +505,14 @@ describe('waiting labels in task summaries', () => {
       detail: 'GitHub annotation: Actions is disabled for this repository. Full evidence follows.',
       summary: 'GitHub Actions is disabled',
     });
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe('GitHub Actions is disabled');
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Needs you: GitHub Actions is disabled');
 
     // A new question on the same hold is a new label, not a duplicate frame.
     expect(patchTaskListFromEvent({
       taskId: 'task-1', type: 'view.updated',
       payload: { stage: 'merge', status: 'waiting', waitingFor: 'human', waitingSummary: 'Approve the deploy?' },
     })).toBe(true);
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Approve the deploy?');
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe('Needs you: Approve the deploy?');
   });
 
   it('keeps a pause deadline in compact live task updates', () => {
@@ -476,6 +528,19 @@ describe('waiting labels in task summaries', () => {
     expect(pause({ waitingFor: 'job', waitingSummary: 'render', waitingUntil: until.getTime() })).toBe(true);
     expect(stageLabel(context.S.tasks[0].lastView)).toMatch(/^Waiting for render until /);
     expect(pause({ waitingFor: 'human', waitingDetail: 'Which region?', waitingUntil: until.getTime() })).toBe(true);
-    expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs input until ${waitDeadline(until.getTime())}`);
+    expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs you: an answer until ${waitDeadline(until.getTime())}`);
+  });
+});
+
+describe('settings places a message names', () => {
+  const namedPlaces = context.namedPlaces as (text: string) => Array<{ label: string; href: string }>;
+  it('links Early access in Advanced, also where a message still says People', () => {
+    const early = [{ label: 'Early access', href: '/org/settings#settings-early-access' }];
+    expect(namedPlaces('Turn it on in Settings → Advanced → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Settings → People → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Organization settings → Early access.')).toEqual(early);
+    // The operator's Installation → Early access is not the organization's switch.
+    expect(namedPlaces('Moved in Installation → Early access.')).toEqual([]);
+    expect(namedPlaces('Invite them in Settings → People.')).toEqual([{ label: 'Members', href: '/org/settings#settings-people' }]);
   });
 });

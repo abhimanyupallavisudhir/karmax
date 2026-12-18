@@ -8,6 +8,8 @@ When a task's agent finishes, the task moves to **Review**. Its **Review route**
 
 By default the route is one human step: the task's creator. A route with no steps says **Auto-confirms**.
 
+![A task waiting in Review: the agent's summary, its test report and Confirm]({{origin}}/media/guides/agent-review-light.webp)
+
 ## Add a reviewer on another model
 
 1. Press **New task** (or **N**) and write the task. Under **Agent**, choose the model that does the work, say a Claude model.
@@ -33,7 +35,7 @@ The new agent joins the same conversation, works on the same computer, and answe
 
 ## Let an agent answer questions
 
-The **Responder** gets the main agent's questions. It is **Human** by default, so a question shows as **Needs input** and waits for you. Switch it to **Agent**, pick a model, and that agent answers so the work goes on. It can still pass a question on to people.
+The **Responder** gets the main agent's questions. It is **Human** by default, so a question shows as **Needs you** and waits for you. Switch it to **Agent**, pick a model, and that agent answers so the work goes on. It can still pass a question on to people.
 
 ## When to keep a person in the loop
 

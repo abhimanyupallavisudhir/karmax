@@ -4,8 +4,9 @@ import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
+import { IMPORT_FILES, importFilesRequest } from './import-files-tool.js';
 import { KarmaxApi, CapabilityError } from './api.js';
-import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from './catalog.js';
+import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, PLATFORM_API_CATALOG } from './catalog.js';
 import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provider, type Urgency } from '../domain/types.js';
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
@@ -18,8 +19,10 @@ import { BRAND } from '../domain/brand.js';
 import { LIST_PAYMENTS_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
-import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK,
+import { type FormerMemoryTool, MEMORY_PATH_DESCRIPTION, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, formerNameDescription } from '../domain/memory-tools.js';
+import { IMPORT_TASK_BRANCH, STATUS_ITEM_TASK, STATUS_WAITS_ON, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES, TASK_FILES_ATTEMPT, TASK_FILES_PATH, TASK_FILES_TASK, TASK_REF,
   taskFileToolAnswer, taskFilesQuery, taskFilesRoute } from '../domain/task-files.js';
+import { READ_PROJECT_FILES, readProjectFilesRoute } from '../domain/project-file-ref.js';
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { historyTime } from './task-history.js';
 
@@ -86,7 +89,7 @@ export interface PlatformOps {
   /** A task's Status card routes (wiki features/task-status), as `update_status` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   /** A task's Notes (wiki features/long-running): GET reads them, PUT writes `{edits} | {content, baseRevision}`. */
-  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }): Promise<unknown>;
+  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string; agent?: string }): Promise<unknown>;
   /** Switch a task's long-running mode. */
   setLongRunning(taskId: string, enabled: boolean): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
@@ -103,14 +106,14 @@ export interface PlatformOps {
   signalTask(taskId: string, signal: string, text?: string, role?: string, otherAttempts?: 'keep' | 'cancel', saveOtherAttemptsDefault?: boolean): Promise<void>;
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
-  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; replaces?: string }): Promise<unknown>;
+  escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
-  notify(a: { to?: string[]; message: string; urgency?: Urgency; agents?: AgentSpec[] }): Promise<unknown>;
+  notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
   withdrawPermissionRequest(a: { requestId: string; reason?: string }): Promise<unknown>;
   cancelAgentAction(requestId: string): Promise<unknown>;
-  reorderQueue(domain: string, taskId: string): Promise<void>;
+  reorderQueue(domain: string | undefined, taskId: string): Promise<void>;
   saveSkill(a: { name: string; content: string }): Promise<unknown>;
   readWiki(scope: 'organization' | 'project', id: string, path?: string, version?: WikiVersion): Promise<unknown>;
   searchWiki(scope: 'organization' | 'project', id: string, query: string, version?: WikiVersion): Promise<unknown>;
@@ -118,7 +121,7 @@ export interface PlatformOps {
   findTask(projectId: string, num: number): Promise<unknown>;
   listAgents(taskId: string): Promise<unknown>;
   getConversation(taskId: string, role?: string): Promise<unknown>;
-  forkAgent(a: { taskId: string; role?: string; title?: string; message?: string; at?: string; draft?: boolean; base?: string; authorizationProfile?: string;
+  forkAgent(a: { taskId: string; role?: string; title?: string; message?: string; at?: string; draft?: boolean; attempt?: boolean; base?: string; authorizationProfile?: string;
     reauthorize?: boolean; target?: string; provider?: Provider; model?: string; effort?: AgentSpec['effort'] }): Promise<{ id: string; fork?: unknown }>;
   listEvents(taskId: string, since?: number): Promise<unknown>;
   listGithubActionsRuns(a: { repository?: string; branch?: string; event?: string; status?: string;
@@ -128,10 +131,12 @@ export interface PlatformOps {
   manageGithubActionsRun(a: { repository?: string; runId: number; action: 'rerun-failed' | 'rerun' | 'cancel' }): Promise<unknown>;
   dispatchGithubActionsWorkflow(a: { repository?: string; workflow: string | number; ref: string;
     inputs?: Record<string, string | number | boolean> }): Promise<unknown>;
+  githubRequest(a: { method: string; path: string; body?: unknown }): Promise<unknown>;
   publishTaskBranch(): Promise<unknown>;
   importTaskBranch(sourceTaskId: string, attempt?: number): Promise<unknown>;
   listTaskFiles(task: string, a: { path?: string; attempt?: number }): Promise<unknown>;
   readTaskFile(task: string, a: { path: string; attempt?: number; offset?: number; limit?: number }): Promise<unknown>;
+  readProjectFiles(a: { project_id: string; path: string; offset?: number; length?: number; recursive?: boolean; extracted?: boolean; encoding?: 'base64' }): Promise<unknown>;
   searchTaskFiles(task: string, a: { query: string; path?: string; attempt?: number }): Promise<unknown>;
   searchHistory(a: { task?: string; query: string; kind?: 'message' | 'step'; limit?: number }): Promise<unknown>;
   readHistory(a: { task?: string; around?: string; before?: number; after?: number; from?: string; to?: string; last?: number;
@@ -190,7 +195,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       await api.removeFollowUpTrigger(getToken(), taskId, triggerId);
       return { removed: triggerId };
     },
-    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
+    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId, body?.agent ? { agent: body.agent } : {}) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
     setLongRunning: (taskId, enabled) => api.updateParams(getToken(), taskId, { longRunning: enabled }),
     getTask: (id) => api.getTaskView(getToken(), id) as Promise<unknown>,
     getTaskParams: (id) => api.taskParams(getToken(), id),
@@ -231,10 +236,12 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     inspectGithubActionsRun: (a) => api.inspectGithubActionsRun(getToken(), a),
     manageGithubActionsRun: (a) => api.manageGithubActionsRun(getToken(), a),
     dispatchGithubActionsWorkflow: (a) => api.dispatchGithubActionsWorkflow(getToken(), a),
+    githubRequest: (a) => api.githubRequest(getToken(), a),
     publishTaskBranch: () => api.publishTaskBranch(getToken()),
     importTaskBranch: (sourceTaskId, attempt) => api.importTaskBranch(getToken(), sourceTaskId, attempt !== undefined ? { attempt } : {}),
     listTaskFiles: (task, a) => api.listTaskFiles(getToken(), task, a),
     readTaskFile: (task, a) => api.readTaskFile(getToken(), task, a),
+    readProjectFiles: async () => { throw new Error('reading project files requires the gateway-backed platform MCP'); },
     searchTaskFiles: (task, a) => api.searchTaskFiles(getToken(), task, a),
     searchHistory: ({ task, ...a }) => api.searchTaskHistory(getToken(), task ?? '', a),
     readHistory: ({ task, from, to, ...a }) => api.readTaskHistory(getToken(), task ?? '',
@@ -305,15 +312,16 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     emitEvent: ({ projectId, ...event }) => req(`/api/projects/${encodeURIComponent(projectId)}/events`, { method: 'POST', body: JSON.stringify(event) }),
     addFollowUpTrigger: (taskId, trigger) => req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers`, { method: 'POST', body: JSON.stringify(trigger) }),
     todoRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
-    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes${body?.agent ? `?agent=${encodeURIComponent(body.agent)}` : ''}`,
+      { method, ...(body === undefined || method === 'GET' ? {} : { body: JSON.stringify(body) }) }),
     setLongRunning: (taskId, enabled) => req(`/api/tasks/${encodeURIComponent(taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: enabled } }) }),
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers/${encodeURIComponent(triggerId)}`, { method: 'DELETE' });
       return { removed: triggerId };
     },
-    getTask: (id) => req(`/api/tasks/${id}`),
+    getTask: (id) => req(`/api/tasks/${encodeURIComponent(id)}`),
     getTaskParams: (id) => req(`/api/tasks/${encodeURIComponent(id)}/params`),
-    queueTask: (id) => req(`/api/tasks/${id}/queue`, { method: 'POST', body: '{}' }) as Promise<{ id?: string }>,
+    queueTask: (id) => req(`/api/tasks/${encodeURIComponent(id)}/queue`, { method: 'POST', body: '{}' }) as Promise<{ id?: string }>,
     listTasks: (pid) => req(`/api/projects/${pid}/tasks`) as Promise<{ id: string; title: string; workflow: string }[]>,
     searchTasks: async (pid, query) => {
       const [result, tags] = await Promise.all([req(`/api/projects/${pid}/search?q=${encodeURIComponent(query)}`), req(`/api/projects/${pid}/tags`)]);
@@ -323,11 +331,11 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       return compactOrganizationSearch(await req(`/api/organizations/${encodeURIComponent(organizationId)}/search?q=${encodeURIComponent(query)}`) as { tags?: unknown[] });
     },
     listTags: async (pid) => compactTags((await req(`/api/projects/${pid}/tags`)) as any[]),
-    tagTask: (id, add, remove) => req(`/api/tasks/${id}/tag`, { method: 'POST', body: JSON.stringify({ add, remove }) }) as Promise<{ tags: string[] }>,
-    setTaskPriority: async (id, priority) => void (await req(`/api/tasks/${id}/priority`, { method: 'PUT', body: JSON.stringify({ priority }) })),
-    signalTask: async (id, signal, text, role, otherAttempts, saveOtherAttemptsDefault) => void (await req(`/api/tasks/${id}/signal`, { method: 'POST', body: JSON.stringify({ signal, text, role, otherAttempts, saveOtherAttemptsDefault }) })),
-    messageAgent: async (id, text, role) => { const sent = (await req(`/api/tasks/${id}/messages`, { method: 'POST', body: JSON.stringify({ text, role }) })) as { continuedIn?: { id: string; num?: number }; message?: { queued?: boolean } } | undefined; return continuedReply(sent?.continuedIn, sent?.message?.queued); },
-    stopAgent: (id, agent) => req(`/api/tasks/${id}/agents/${encodeURIComponent(agent)}/stop`, { method: 'POST' }),
+    tagTask: (id, add, remove) => req(`/api/tasks/${encodeURIComponent(id)}/tag`, { method: 'POST', body: JSON.stringify({ add, remove }) }) as Promise<{ tags: string[] }>,
+    setTaskPriority: async (id, priority) => void (await req(`/api/tasks/${encodeURIComponent(id)}/priority`, { method: 'PUT', body: JSON.stringify({ priority }) })),
+    signalTask: async (id, signal, text, role, otherAttempts, saveOtherAttemptsDefault) => void (await req(`/api/tasks/${encodeURIComponent(id)}/signal`, { method: 'POST', body: JSON.stringify({ signal, text, role, otherAttempts, saveOtherAttemptsDefault }) })),
+    messageAgent: async (id, text, role) => { const sent = (await req(`/api/tasks/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text, role }) })) as { continuedIn?: { id: string; num?: number }; message?: { queued?: boolean } } | undefined; return continuedReply(sent?.continuedIn, sent?.message?.queued); },
+    stopAgent: (id, agent) => req(`/api/tasks/${encodeURIComponent(id)}/agents/${encodeURIComponent(agent)}/stop`, { method: 'POST' }),
     escalateToHuman: (a) => req('/api/agent/escalate', { method: 'POST', body: JSON.stringify(a) }),
     notify: (a) => req('/api/agent/notify', { method: 'POST', body: JSON.stringify(a) }),
     requestPermission: (a) => req('/api/agent/permission-requests', { method: 'POST', body: JSON.stringify(a) }),
@@ -347,10 +355,10 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     searchWiki: (scope, id, query, version) => req(`/api/${scope === 'project' ? 'projects' : 'organizations'}/${encodeURIComponent(id)}/wiki/search?q=${encodeURIComponent(query)}${wikiVersionQuery(version)}`),
     proposeWorkflowEdit: (a) => req(`/api/projects/${a.projectId}/propose-workflow-edit`, { method: 'POST', body: JSON.stringify(a) }) as Promise<{ id: string }>,
     findTask: (pid, num) => req(`/api/projects/${pid}/tasks/by-num/${num}`),
-    listAgents: (id) => req(`/api/tasks/${id}/agents`),
-    getConversation: (id, role) => req(`/api/tasks/${id}/conversation${role ? `?role=${encodeURIComponent(role)}` : ''}`),
-    forkAgent: (a) => req(`/api/tasks/${a.taskId}/fork-agent`, { method: 'POST', body: JSON.stringify(a) }) as Promise<{ id: string }>,
-    listEvents: (id, since = 0) => req(`/api/tasks/${id}/events?since=${since}`),
+    listAgents: (id) => req(`/api/tasks/${encodeURIComponent(id)}/agents`),
+    getConversation: (id, role) => req(`/api/tasks/${encodeURIComponent(id)}/conversation${role ? `?role=${encodeURIComponent(role)}` : ''}`),
+    forkAgent: (a) => req(`/api/tasks/${encodeURIComponent(a.taskId)}/fork-agent`, { method: 'POST', body: JSON.stringify(a) }) as Promise<{ id: string }>,
+    listEvents: (id, since = 0) => req(`/api/tasks/${encodeURIComponent(id)}/events?since=${since}`),
     listGithubActionsRuns: (a) => {
       const query = new URLSearchParams();
       if (a.repository) query.set('repository', a.repository);
@@ -378,10 +386,12 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     dispatchGithubActionsWorkflow: (a) => req('/api/agent/github/actions/dispatch', {
       method: 'POST', body: JSON.stringify(a),
     }),
+    githubRequest: (a) => req('/api/agent/github/request', { method: 'POST', body: JSON.stringify(a) }),
     publishTaskBranch: () => req('/api/agent/git/publish', { method: 'POST', body: '{}' }),
     importTaskBranch: (sourceTaskId, attempt) => req('/api/agent/git/import', { method: 'POST', body: JSON.stringify({ sourceTaskId, attempt }) }),
     listTaskFiles: (task, a) => req(taskFilesRoute(task, taskFilesQuery(a, ['path', 'attempt']))),
     readTaskFile: (task, a) => req(taskFilesRoute(task, `/read${taskFilesQuery(a, ['path', 'attempt', 'offset', 'limit'])}`)),
+    readProjectFiles: (a) => req(readProjectFilesRoute(a)),
     searchTaskFiles: (task, a) => req(taskFilesRoute(task, `/search${taskFilesQuery({ q: a.query, path: a.path, attempt: a.attempt }, ['q', 'path', 'attempt'])}`)),
     searchHistory: ({ task, query, ...a }) => req(historyRoute(task, '/search', { q: query, ...a })),
     readHistory: ({ task, ...a }) => req(historyRoute(task, '', a)),
@@ -469,11 +479,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, so a draft can be armed on a schedule/dependency/event); '
         + '`tags` accepts names or `a/b` paths and creates missing ones. '
         + 'Created by a task\'s agent, its Review comes to that agent (itself while it works, a fork of it after) unless `params.confirm` routes it otherwise. '
-        + 'To inline wiki context into the new task, pass wikiContext: an array of `[[proj:…]]`/`[[org:…]]` references — a page ([[proj:guides/deploy]]), a whole label ([[proj:tag:security]]), or a folder ([[proj:runbooks/*]]). Omit it to inherit the default `default`-labelled pages; pass [] to inline none. '
+        + 'To inline Memory pages into the new task, pass memoryContext: an array of `[[proj:…]]`/`[[org:…]]` references — a page ([[proj:guides/deploy]]), a whole label ([[proj:tag:security]]), or a folder ([[proj:runbooks/*]]). Omit it to inherit the default `default`-labelled pages; pass [] to inline none. '
         + CREATE_TASK_GRANTS,
       inputSchema: {
         projectId: z.string(), title: z.string(), prompt: z.string(), workflow: z.string().optional(),
-        wikiContext: z.array(z.string()).optional(),
+        memoryContext: z.array(z.string()).optional(),
         draft: z.boolean().optional(),
         priority: z.enum(PRIORITY_NAMES).optional(),
         tags: z.array(z.string()).optional(),
@@ -486,10 +496,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         authorizationAudience: z.array(z.string()).optional().describe('Whom to ask for what you cannot grant (default: the lowest level that can).'),
         authorizationReason: z.string().optional().describe('Why the task needs what you cannot grant, for whoever approves it.'),
         templateId: z.string().optional().describe('Start from this task template (GET /api/projects/:projectId/templates); everything else given overrides it.'),
+        wikiContext: z.array(z.string()).optional().describe('Former name of memoryContext.'),
       },
     },
-    async (a) => wrap(async () => {
-      const task = await ops.createTask({ ...a, priority: a.priority ? PRIORITY_NAMES.indexOf(a.priority) : undefined,
+    async ({ memoryContext, ...a }) => wrap(async () => {
+      const wikiContext = memoryContext ?? a.wikiContext;
+      const task = await ops.createTask({ ...a, ...(wikiContext ? { wikiContext } : {}), priority: a.priority ? PRIORITY_NAMES.indexOf(a.priority) : undefined,
         holdForAuthorization: true });
       return task.authorizationRequest ? { id: task.id, waitingForApproval: task.authorizationRequest, authorizationGap: task.authorizationGap }
         : task.authorizationGap ? { id: task.id, draft: true, authorizationGap: task.authorizationGap }
@@ -498,7 +510,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   server.registerTool(
     'queue_task',
-    { description: QUEUE_TASK_DESCRIPTION, inputSchema: { taskId: z.string() } },
+    { description: QUEUE_TASK_DESCRIPTION, inputSchema: { taskId: z.string().describe(TASK_REF) } },
     async (a) => wrap(async () => queuedTaskReply(await ops.queueTask(a.taskId), a.taskId)),
   );
   server.registerTool(
@@ -615,18 +627,18 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     { description: 'Resolve a human-facing project-local task number (for example projectId + #100) to its canonical id. Returns a pointer `{id, num, projectId}` — pass that id to get_task for the task itself.', inputSchema: { projectId: z.string(), number: z.number().int().positive() } },
     async (a) => wrap(async () => (await ops.findTask(a.projectId, a.number))),
   );
-  server.registerTool('list_agents', { description: 'Discover every agent role/session attached to a task and its conversation size.', inputSchema: { taskId: z.string() } }, async (a) => wrap(async () => (await ops.listAgents(a.taskId))));
+  server.registerTool('list_agents', { description: 'Discover every agent role/session attached to a task and its conversation size.', inputSchema: { taskId: z.string().describe(TASK_REF) } }, async (a) => wrap(async () => (await ops.listAgents(a.taskId))));
   server.registerTool(
     'get_conversation',
-    { description: `Read the durable message history for one agent attached to a task (${AGENT_ROLE_NAMES.join(', ')}). Call list_agents first to see which roles this task actually has.`, inputSchema: { taskId: z.string(), role: z.enum(AGENT_ROLE_NAMES).default('do') } },
+    { description: `Read the durable message history for one agent attached to a task (${AGENT_ROLE_NAMES.join(', ')}). Call list_agents first to see which roles this task actually has.`, inputSchema: { taskId: z.string().describe(TASK_REF), role: z.enum(AGENT_ROLE_NAMES).default('do') } },
     async (a) => wrap(async () => (await ops.getConversation(a.taskId, a.role))),
   );
   server.registerTool(
     'fork_agent',
     {
-      description: 'Branch an attached agent into a new independent task. It runs on the source agent\'s provider, model and effort unless you name others. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
+      description: 'Branch an attached agent into a new independent task. It runs on the source agent\'s provider, model and effort unless you name others. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. attempt=true makes it a new attempt of taskId instead of a new task: the title, settings and grants of that attempt (so no title, authorizationProfile or reauthorize), its agent and files from the fork point. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
       inputSchema: {
-        taskId: z.string(), role: z.string().default('do'), message: z.string().optional(), at: z.string().optional(), draft: z.boolean().optional(), title: z.string().optional(),
+        taskId: z.string().describe(TASK_REF), role: z.string().default('do'), message: z.string().optional(), at: z.string().optional(), draft: z.boolean().optional(), attempt: z.boolean().optional(), title: z.string().optional(),
         base: z.string().optional(), target: z.string().optional(), authorizationProfile: z.string().optional(), reauthorize: z.boolean().optional(),
         provider: z.enum(['claude', 'codex', 'opencode', 'kimi', 'grok', 'mock']).optional(),
         model: z.string().optional(), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
@@ -636,25 +648,26 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   server.registerTool(
     'message_agent',
-    { description: `Message another task's agent (${AGENT_ROLE_NAMES.join(', ')}) — any task of your project, original or forked (find_task resolves a #number). It reads it as from your task ("Task #N"): at once if working, else it wakes.`, inputSchema: { taskId: z.string(), role: z.enum(AGENT_ROLE_NAMES).default('do'), message: z.string() } },
+    { description: `Message another task's agent (${AGENT_ROLE_NAMES.join(', ')}) — any task you may read, original or forked: name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.`, inputSchema: { taskId: z.string().describe(TASK_REF), role: z.enum(AGENT_ROLE_NAMES).default('do'), message: z.string() } },
     async (a) => wrap(async () => ops.messageAgent(a.taskId, a.message, a.role)),
   );
   server.registerTool(
     'escalate_to_human',
     {
       description:
-        'Ask named people, teams, or authorized agents for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+        'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
         'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
         'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-        'Audience selectors: authorized-agent:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+        'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
         'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
         'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
-        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/authorized agent selectors; any of them may answer.'),
+        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
       },
     },
@@ -668,14 +681,15 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Notify a person only when you need them to do something; never for updates on your work. ' +
         'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
         'People (user:<id>, @team:<slug>, ' +
-        '@creator, @owners, @project, @maintainers, @admins, @all) and authorized agents (authorized-agent:<task id>) are notified now and keep ' +
+        '@creator, @owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now and keep ' +
         'their own pace; agents of this task (agent:do for the main agent, agent:responder, agent:confirm, ' +
-        'agent:agent-<n>) are called when your turn ends, in order. The message is said in the task conversation. ' +
+        'agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). The message is said in the task conversation. ' +
         '`agents` calls new agents in, after `to`; each becomes the next agent:agent-<n> (the returned message\'s `to` names them).',
       inputSchema: {
         to: z.array(z.string()).max(32).optional(),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         agents: z.array(z.object({
           provider: z.string().min(1),
           model: z.string().optional(),
@@ -695,7 +709,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Redirect a request you received but cannot answer yourself to people who can — the question you were asked ' +
         'as a Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app ' +
         'requests that came through you go to them with your note, the context they lack. The request waits for them instead; ' +
-        'your own work is not interrupted. Audience selectors as for notify (people, teams, authorized agents).',
+        'your own work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
       inputSchema: {
         to: z.array(z.string()).min(1).max(32),
         note: z.string().trim().min(1).max(4_000),
@@ -707,15 +721,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'my_authorization',
     {
-      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorized_agent_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
       inputSchema: {
         method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
         path: z.string().startsWith('/api/').optional(),
         capability: z.string().optional(),
         task_id: z.string().optional(),
         project_id: z.string().optional(),
-        authorized_agent_id: z.string().optional(),
-        avatar_id: z.string().optional().describe('The old name of authorized_agent_id.'),
+        authorizer_id: z.string().optional(),
+        authorized_agent_id: z.string().optional().describe('An old name of authorizer_id.'),
+        avatar_id: z.string().optional().describe('An old name of authorizer_id.'),
         request: z.string().optional(),
         verb: z.enum(['approve', 'deny', 'dismiss']).optional(),
       },
@@ -731,7 +746,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description:
         'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval requests ' +
-        'and is routed to the selected tasks, people, teams, or authorized agents. ' + PERMISSION_ROUTING +
+        'and is routed to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING +
         'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
         'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
         'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
@@ -773,7 +788,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description: `Ask another task agent to publish its branch in the background. Returns immediately with a durable request id; ${BRAND} injects completion or failure into this agent automatically. Continue other work and do not poll.`,
       inputSchema: {
-        taskId: z.string(), role: z.string().default('do'),
+        taskId: z.string().describe(TASK_REF), role: z.string().default('do'),
         action: z.literal('publish_branch'), message: z.string().optional(),
       },
     },
@@ -788,7 +803,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     async (a) => wrap(async () => (await ops.cancelAgentAction(a.requestId))),
   );
   server.registerTool('emit_event', {
-    description: `Record a project event (wiki features/events-and-automations). Tasks waiting on a matching event trigger start runs that receive it. Re-emitting the same \`key\` starts nothing new: it is counted on that event, so a poller can report everything it sees each run, and an error can be reported each time it happens.`,
+    description: `Record a project event (Memory page features/events-and-automations). Tasks waiting on a matching event trigger start runs that receive it. Re-emitting the same \`key\` starts nothing new: it is counted on that event, so a poller can report everything it sees each run, and an error can be reported each time it happens.`,
     inputSchema: {
       projectId: z.string(),
       type: z.string().describe('Dotted words, e.g. "orders.created".'),
@@ -800,14 +815,14 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool('add_follow_up_trigger', {
     description: 'Hear about something later. When it happens the agent gets a message; if the task cannot take one it waits until it can, and if the task is done a fork of it carries on. To wait for it, add it and pause: the message ends the pause.',
     inputSchema: {
-      taskId: z.string().describe('Usually your own task.'),
+      taskId: z.string().describe(`Usually your own task. ${TASK_REF}`),
       trigger: z.record(z.string(), z.unknown()).describe('Same shapes as a task\'s start triggers, plus `subject`: {kind:"event", type:"github.issues.*", source?, subject?, where?, includeSelf?, recurring?}; {kind:"schedule", cron:"0 9 * * *" or at:<epoch ms>}; {kind:"dependency", tasks:[id], on?, mode?}. One-shot unless recurring (a cron always recurs); dependencies are prerequisites of the rest. whileRunning:true drops it when the task ends instead of forking.'),
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_status', {
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append; an edit tells nobody — people who marked it seen or put it away only see it tagged Updated, unless they replied to it — so news goes in your reply too), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     inputSchema: {
-      taskId: z.string().describe('Usually your own task.'),
+      taskId: z.string().describe(`Usually your own task. ${TASK_REF}`),
       now: z.string().optional().describe('The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.'),
       items: z.array(z.object({
         id: z.string().describe('Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).'),
@@ -816,36 +831,52 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         body: z.string().optional().describe('Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.'),
         status: z.enum(['todo', 'working', 'blocked', 'done', 'dropped']).optional().describe('work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).'),
         note: z.string().optional().describe('Blocked: on what; Dropped: why. One line.'),
-        waits_on: z.string().optional().describe('Blocked: the Needs-you item (its id) or the task ("#12") it waits on.'),
-        task: z.string().optional().describe('work: the task doing it (#12 or its id); its end closes the item.'),
+        waits_on: z.string().optional().describe(STATUS_WAITS_ON),
+        task: z.string().optional().describe(STATUS_ITEM_TASK),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
+        attachments: z.array(z.object({
+          kind: z.enum(['open', 'run']),
+          label: z.string().describe('Short name people see.'),
+          target: z.string().optional().describe('open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.'),
+          command: z.string().optional().describe('run: the shell command executed in your world.'),
+          server: z.boolean().optional().describe('run: a long-lived server (stream logs + Stop).'),
+          openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up.'),
+        })).optional().describe('Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.'),
         delete: z.boolean().optional(),
       })).optional(),
     },
   }, async ({ taskId, items, now }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items, now))));
-  server.registerTool('read_notes', {
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, as the main wiki has it. Returns the markdown and its revision.',
-    inputSchema: { taskId: z.string().describe('A task id, or its number in your project.') },
-  }, async ({ taskId }) => wrap(async () => (await ops.taskNotes('GET', taskId))));
-  server.registerTool('update_notes', {
-    description: 'Write a task\'s Notes, saved at once to the main wiki (no pull request; every version kept). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now; or replace them whole with content and baseRevision (the revision read; "" for none yet), refused if they changed since.',
+  const readWorkingMemory = {
+    description: READ_WORKING_MEMORY_DESCRIPTION,
+    inputSchema: { taskId: z.string().describe(TASK_REF),
+      agent: z.string().optional().describe(WORKING_MEMORY_AGENT_DESCRIPTION) },
+  };
+  const readWorkingMemoryHandler = async ({ taskId, agent }: { taskId: string; agent?: string }) =>
+    wrap(async () => (await ops.taskNotes('GET', taskId, agent ? { agent } : undefined)));
+  server.registerTool('read_working_memory', readWorkingMemory, readWorkingMemoryHandler);
+  const updateWorkingMemory = {
+    description: UPDATE_WORKING_MEMORY_DESCRIPTION,
     inputSchema: {
-      taskId: z.string(),
+      taskId: z.string().describe(TASK_REF),
       edits: z.array(z.object({ old: z.string(), new: z.string() })).optional(),
-      content: z.string().optional(),
+      content: z.string().optional().describe(WORKING_MEMORY_CONTENT_DESCRIPTION),
       baseRevision: z.string().optional(),
+      agent: z.string().optional().describe(WORKING_MEMORY_AGENT_DESCRIPTION),
     },
-  }, async ({ taskId, ...body }) => wrap(async () => (await ops.taskNotes('PUT', taskId, body))));
+  };
+  const updateWorkingMemoryHandler = async ({ taskId, ...body }: { taskId: string; edits?: Array<{ old: string; new: string }>; content?: string; baseRevision?: string; agent?: string }) =>
+    wrap(async () => (await ops.taskNotes('PUT', taskId, body)));
+  server.registerTool('update_working_memory', updateWorkingMemory, updateWorkingMemoryHandler);
   server.registerTool('long_running', {
-    description: 'Switch a task to or from long-running mode: its agent then works from its Notes and the Status card, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
-    inputSchema: { taskId: z.string(), enabled: z.boolean() },
+    description: 'Switch a task to or from long-running mode: its agent then works from its working memory and the Status card, starting a fresh session when its session grows large or idles past its cache, instead of one ever-growing session.',
+    inputSchema: { taskId: z.string().describe(TASK_REF), enabled: z.boolean() },
   }, async ({ taskId, enabled }) => wrap(async () => (await ops.setLongRunning(taskId, enabled))));
   server.registerTool('remove_follow_up_trigger', {
     description: 'Remove one follow-up trigger, by the id add_follow_up_trigger returned.',
-    inputSchema: { taskId: z.string(), triggerId: z.string() },
+    inputSchema: { taskId: z.string().describe(TASK_REF), triggerId: z.string() },
   }, async (a) => wrap(async () => (await ops.removeFollowUpTrigger(a.taskId, a.triggerId))));
-  server.registerTool('list_events', { description: `Read durable ${BRAND} events for a task after an optional sequence number.`, inputSchema: { taskId: z.string(), since: z.number().int().nonnegative().default(0) } }, async (a) => wrap(async () => (await ops.listEvents(a.taskId, a.since))));
+  server.registerTool('list_events', { description: `Read durable ${BRAND} events for a task after an optional sequence number.`, inputSchema: { taskId: z.string().describe(TASK_REF), since: z.number().int().nonnegative().default(0) } }, async (a) => wrap(async () => (await ops.listEvents(a.taskId, a.since))));
   server.registerTool('attention_report', {
     description: ATTENTION_REPORT_DESCRIPTION,
     inputSchema: { organization_id: z.string(), days: z.union([z.literal(7), z.literal(30), z.literal(90)]).optional(),
@@ -890,6 +921,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), workflow: z.union([z.string(), z.number().int().positive()]),
       ref: z.string(), inputs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional() },
   }, async (a) => wrap(async () => (await ops.dispatchGithubActionsWorkflow(a))));
+  server.registerTool('github', {
+    description: GITHUB_TOOL,
+    inputSchema: { method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']), path: z.string().describe(GITHUB_TOOL_PATH),
+      body: z.record(z.string(), z.unknown()).optional().describe('The JSON body, as GitHub documents it.') },
+  }, async (a) => wrap(async () => (await ops.githubRequest(a))));
   server.registerTool('publish_task_branch', {
     description: `Publish this task’s clean, committed branch through ${BRAND}’s trusted Git broker so another agent can import it.`, inputSchema: {},
   }, async () => wrap(async () => (await ops.publishTaskBranch())));
@@ -904,6 +940,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       offset: z.number().int().positive().optional().describe('First line to read (1-based); for files over 256 KB.'),
       limit: z.number().int().positive().optional().describe('How many lines.') },
   }, async (a) => wrap(async () => taskFileToolAnswer('read', await ops.readTaskFile(a.task, a))));
+  server.registerTool('read_project_files', {
+    description: READ_PROJECT_FILES,
+    inputSchema: { project_id: z.string().describe('The project (its id).'),
+      path: z.string().describe('A file or folder, from the project\'s Files root; "" for the root.'),
+      offset: z.number().int().nonnegative().optional().describe('Where to start: a byte of a file, a character of extracted text, an entry of a folder (default 0).'),
+      length: z.number().int().positive().optional().describe('How much: bytes (default 64 KiB, at most 256 KiB), characters, or entries (default 200, at most 1,000).'),
+      recursive: z.boolean().optional().describe('A folder: list every file under it, not just its entries.'),
+      extracted: z.boolean().optional().describe('A file: the text extracted from it (PDF, Office, OCR) instead of its bytes.'),
+      encoding: z.enum(['base64']).optional().describe('A file that is not text: its bytes as base64.') },
+  }, async (a) => wrap(async () => (await ops.readProjectFiles(a))));
   server.registerTool('list_task_files', {
     description: LIST_TASK_FILES,
     inputSchema: { task: z.string().describe(TASK_FILES_TASK), path: z.string().optional().describe('The folder; omit for the world root.'),
@@ -925,11 +971,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: READ_HISTORY,
     inputSchema: { task: z.string().optional().describe(HISTORY_TASK),
       around: z.string().optional().describe('A ref (from search_history) to read around.'),
-      before: z.number().int().min(0).optional().describe('Entries before it (default 5).'),
-      after: z.number().int().min(0).optional().describe('Entries after it (default 5).'),
+      before: z.number().int().min(0).optional().describe('Entries before it (default 5, at most 14).'),
+      after: z.number().int().min(0).optional().describe('Entries after it (default 5, at most 14).'),
       from: z.string().optional().describe('From this time (ISO, or epoch ms).'),
       to: z.string().optional().describe('Up to this time (ISO, or epoch ms).'),
-      last: z.number().int().positive().optional().describe('The newest N entries (the default: 20).'),
+      last: z.number().int().positive().optional().describe('The newest N entries (default 20, at most 30).'),
       ref: z.string().optional().describe('One entry whole, read on from offset.'),
       offset: z.number().int().min(0).optional().describe('With ref: the character to read on from.'),
       kind: z.enum(['message', 'step']).optional().describe(HISTORY_KIND) },
@@ -938,6 +984,15 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'Fetch the latest upstream base/target branch into refs/remotes/origin without placing Git credentials in this world. Returns refreshed refs plus per-repository skipped/errors diagnostics for any partial failure.',
     inputSchema: { branch: z.string().optional() },
   }, async (a) => wrap(async () => (await ops.refreshUpstream(a.branch))));
+  server.registerTool('import_files', {
+    description: IMPORT_FILES,
+    inputSchema: { action: z.enum(['accounts', 'folders', 'start', 'status', 'list', 'cancel', 'resume']), projectId: z.string(),
+      connection: z.string().optional().describe('The account (from accounts).'), folder: z.string().optional().describe('A folder id of the account (from folders); omitted: its top.'),
+      to: z.string().optional().describe('start: the Files folder it lands in; omitted: the project top level.'), import: z.string().optional().describe('The import (from start or list).') },
+  }, async (a) => wrap(async () => {
+    const [method, path, body] = importFilesRequest(a);
+    return ops.platformRequest(method, path, body);
+  }));
   server.registerTool('verify_resource_revision', {
     description: 'Read and decrypt an exact historical project resource snapshot on the server. Requires project:settings:read for projectId. Returns validated root digest/totals and bounded per-file SHA256/byte evidence; no keys, object refs or plaintext. Reads at most 1000 files and 256 MiB per page (default 100 files). Follow nextOffset on the same revision; status complete means the entire tree was byte-verified in this call, partial covers only returned files, failed means unreadable/corrupt storage or invalid offset. A byte-limit with no progress requires another verification facility for that oversized file. Does not change the resource head or leases.',
     inputSchema: { projectId: z.string(), resourceId: z.string(), revisionId: z.string(),
@@ -966,6 +1021,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
           : { kind: 'environment', name: a.targetEnvironment! },
     }));
   }));
+  server.registerTool('propose_environment_change', {
+    description: "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+    inputSchema: {
+      setup: z.array(z.string()).optional().describe('The whole new Setup list.'),
+      install: z.record(z.string(), z.array(z.string())).optional().describe('Per repository name, its whole new Install list ([] removes it).'),
+      boot: z.array(z.string()).optional().describe('The whole new Boot list.'),
+      why: z.string().optional().describe('One or two sentences for the reviewer: what needs it.'),
+      now: z.boolean().optional().describe('Ask for approval now instead of with your Review.'),
+    },
+  }, async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/agent/environment-changes', a))));
   // Vault credentials (wiki plans/PLAN-passwords) — thin wrappers over the gateway's
   // /api/vault surface so the pull model is first-class, not buried behind
   // platform_request. Available on the gateway-backed bridge; the in-process
@@ -974,7 +1039,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'List the app accounts this task can use now (usable: true), and people’s own accounts it may ask for (usable: false); tokens stay server-side. Each account says whose it is (owner: a project, or a person — you: true when it is the person this task acts for). For an app not listed, call request_connection: the user may already have it connected and only needs to allow it.', inputSchema: {},
   }, async () => wrap(async () => (await ops.platformRequest('GET', '/api/connections'))));
   server.registerTool('request_connection', {
-    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their authorized agent) alone. Pass connection as an account id from list_connections only when you mean that very account.',
+    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists; a slug Composio does not have is refused with its close matches and no card is made. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.',
     inputSchema: { mcp: z.string().optional(), toolkit: z.string().optional(), reconnect: z.string().optional().describe('A connection id from list_connections to have signed in again.'), connection: z.string().optional().describe('An account id from list_connections (a person’s, usable: false) to ask for that very account.'), why: z.string() },
   }, async a => wrap(async () => (await ops.platformRequest('POST', '/api/connections/request', a))));
   server.registerTool('search_connection_tools', {
@@ -1202,7 +1267,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     }),
   );
   server.registerTool('get_task', { description: "Get a task's current view-model, without its conversation (its message count and last message instead). Pass fields to get only those (dotted paths; [\"messages\"] for the conversation). " + UNSTARTED_TASK_READ,
-    inputSchema: { taskId: z.string(), fields: z.array(z.string()).optional().describe(FIELDS_PARAMETER.description) } },
+    inputSchema: { taskId: z.string().describe(TASK_REF), fields: z.array(z.string()).optional().describe(FIELDS_PARAMETER.description) } },
   async (a) => wrap(async () => {
     const view = await ops.getTask(a.taskId);
     return view ? agentTaskView(view, a.fields) : agentPlatformResponse(await ops.getTaskParams(a.taskId), a.fields);
@@ -1221,7 +1286,8 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'workflow, created, updated, num, is:<facet> (open/draft/archived/pr/untagged/armed/scheduled/recurring/blocked-on-deps/series/run/…), ' +
         'trigger (dependency|schedule|event|none, groupable), schedule (cron text), nextRun (sortable date), ' +
         'dependsOn:#N / blocks:#N (the dependency graph), and any workflow param via `param.<key>` / `agent_<role>.model`. ' +
-        '`for:me` / `for:<name|email|user:id>` = tasks waiting on that person (review, input, approval, assignment, unread mention) plus their drafts; ' +
+        '`for:me` / `for:<name|email|user:id>` = tasks waiting on that person (review, input, approval, assignment, unread mention, a Needs-you step), most urgent first; ' +
+        'then that person\'s own drafts (`is:my-draft` lists only yours); ' +
         '`project:<id|slug|name>`. Add `sort:priority-desc` and `group:tag` to order/bucket. Empty query returns all tasks (runs of a series included — ' +
         'add `-is:run` to hide them). E.g. `is:scheduled sort:nextRun-asc`, `dependsOn:#42`, `is:blocked-on-deps`. ' +
         'Pass `organizationId` instead of `projectId` to search every project of the organization you can read (results carry projectId).',
@@ -1240,13 +1306,13 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Add and/or remove tags on a task, by name or `a/b` path. Tags are purely organizational (labels like bug/feature and ' +
         'topics like frontend/auth) — never sent to any agent. A name in `add` that does not exist is created (a slash path builds ' +
         'the hierarchy, reusing existing parents); a `remove` name that is not present is ignored. Returns the resulting tag paths.',
-      inputSchema: { taskId: z.string(), add: z.array(z.string()).optional(), remove: z.array(z.string()).optional() },
+      inputSchema: { taskId: z.string().describe(TASK_REF), add: z.array(z.string()).optional(), remove: z.array(z.string()).optional() },
     },
     async (a) => wrap(() => ops.tagTask(a.taskId, a.add, a.remove)),
   );
   server.registerTool(
     'set_task_priority',
-    { description: 'Set a task\'s priority (none/low/medium/high/urgent). Higher priority gets model quota first, and quota is kept back for it; sub-tasks share their task\'s priority; none counts as medium. Never sent to any agent.', inputSchema: { taskId: z.string(), priority: z.enum(PRIORITY_NAMES) } },
+    { description: 'Set a task\'s priority (none/low/medium/high/urgent). Higher priority gets model quota first, and quota is kept back for it; sub-tasks share their task\'s priority; none counts as medium. Never sent to any agent.', inputSchema: { taskId: z.string().describe(TASK_REF), priority: z.enum(PRIORITY_NAMES) } },
     async (a) => wrap(async () => { await ops.setTaskPriority(a.taskId, PRIORITY_NAMES.indexOf(a.priority)); return `priority set to ${a.priority}`; }),
   );
   server.registerTool(
@@ -1254,7 +1320,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description: `Send a signal to a task (confirm, cancel, retry, or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
       inputSchema: {
-        taskId: z.string(),
+        taskId: z.string().describe(TASK_REF),
         signal: z.enum(['confirm', 'cancel', 'retry', 'followUp', 'repairCi']),
         otherAttempts: z.enum(['keep', 'cancel']).optional(),
         saveOtherAttemptsDefault: z.boolean().optional().describe('Save as project default; requires project:settings:write.'),
@@ -1268,39 +1334,44 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'stop_agent',
     {
       description: 'Stop one agent of a task, like Ctrl+C: its turn ends now — working, or waiting for a credential, capacity or people — or, if queued, it does not run. The task goes on. `agent` is its key: do, responder, confirm, confirm-<n> or agent-<n> (list_agents).',
-      inputSchema: { taskId: z.string(), agent: z.string() },
+      inputSchema: { taskId: z.string().describe(TASK_REF), agent: z.string() },
     },
     async (a) => wrap(async () => { await ops.stopAgent(a.taskId, a.agent); return `stopped ${a.agent}`; }),
   );
-  server.registerTool('reorder_queue', { description: 'Prioritize a task in a merge queue domain.', inputSchema: { domain: z.string(), taskId: z.string() } }, async (a) => wrap(async () => { await ops.reorderQueue(a.domain, a.taskId); return 'reordered'; }));
+  server.registerTool('reorder_queue', { description: 'Move a task waiting in a merge queue to its front. domain: the queue (optional: the one the task waits in).', inputSchema: { domain: z.string().optional(), taskId: z.string().describe(TASK_REF) } }, async (a) => wrap(async () => { await ops.reorderQueue(a.domain, a.taskId); return 'reordered'; }));
   server.registerTool('save_skill', {
-    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a wiki page instead (platform_request PUT /api/{organizations|projects}/:id/wiki/page).',
+    description: 'Save a reusable skill (markdown) for future tasks; saving the same name overwrites it. It is saved to your task\'s project, or for your whole organization if your task has organization-wide authority (organization:wiki:write); the result says which. For content that task prompts should include, write a Memory page instead (platform_request PUT /api/{organizations|projects}/:id/memory/page).',
     inputSchema: { name: z.string(), content: z.string() },
   }, async (a) => wrap(async () => (await ops.saveSkill(a))));
-  server.registerTool(
-    'read_wiki',
-    {
-      description:
-        'Navigate an organization or project wiki (skills, memories, prompts). No path → the full table of contents (this also expands any [more…] fold); a section path → that section listed in full; a skill/memory path → its complete markdown plus attached files. Your prompt names the scope ids that apply to your task. A project wiki is read as your task has it; pass task to read another task\'s unmerged pages (e.g. a task you review).',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional(),
-        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
-    },
-    async (a) => wrap(async () => wikiToolAnswer(await ops.readWiki(a.scope, a.id, a.path, a))),
-  );
-  server.registerTool(
-    'search_wiki',
-    {
-      description: 'Grep every page of an organization or project wiki with a case-insensitive regular expression; returns file:line matches. Works from any world, including cloud sandboxes. Pass task to search another task\'s version of the project wiki.',
-      inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string(),
-        task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
-    },
-    async (a) => wrap(async () => wikiToolAnswer(await ops.searchWiki(a.scope, a.id, a.query, a))),
-  );
+  const readMemory = {
+    description: READ_MEMORY_DESCRIPTION,
+    inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), path: z.string().optional().describe(MEMORY_PATH_DESCRIPTION),
+      task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
+  };
+  const readMemoryHandler = async (a: { scope: 'organization' | 'project'; id: string; path?: string; task?: string; attempt?: number }) =>
+    wrap(async () => wikiToolAnswer(await ops.readWiki(a.scope, a.id, a.path, a)));
+  server.registerTool('read_memory', readMemory, readMemoryHandler);
+  const searchMemory = {
+    description: SEARCH_MEMORY_DESCRIPTION,
+    inputSchema: { scope: z.enum(['organization', 'project']), id: z.string(), query: z.string(),
+      task: z.string().optional().describe(WIKI_TASK_DESCRIPTION), attempt: z.number().int().positive().optional().describe(WIKI_ATTEMPT_DESCRIPTION) },
+  };
+  const searchMemoryHandler = async (a: { scope: 'organization' | 'project'; id: string; query: string; task?: string; attempt?: number }) =>
+    wrap(async () => wikiToolAnswer(await ops.searchWiki(a.scope, a.id, a.query, a)));
+  server.registerTool('search_memory', searchMemory, searchMemoryHandler);
   server.registerTool(
     'propose_workflow_edit',
     { description: 'Self-hosted only: propose an edit to an external workflow repo through the reviewed merge-only PR gate. Activation requires a separate install. Built-ins change only with platform releases.', inputSchema: { projectId: z.string(), title: z.string(), repo: z.string(), branch: z.string(), target: z.string() } },
     async (a) => wrap(async () => (await ops.proposeWorkflowEdit(a)).id),
   );
+  // Memory's tools by their names from before (sessions and saved prompts that learnt them then):
+  // a client calls only what is listed, so they are listed — last, in one line each, named by no prompt.
+  const former: Record<FormerMemoryTool, [{ inputSchema: unknown }, (a: never) => Promise<CallToolResult>]> = {
+    read_wiki: [readMemory, readMemoryHandler], search_wiki: [searchMemory, searchMemoryHandler],
+    read_notes: [readWorkingMemory, readWorkingMemoryHandler], update_notes: [updateWorkingMemory, updateWorkingMemoryHandler],
+  };
+  for (const [name, [config, handler]] of Object.entries(former) as Array<[FormerMemoryTool, (typeof former)[FormerMemoryTool]]>)
+    (server.registerTool as (...args: unknown[]) => unknown)(name, { description: formerNameDescription(name), inputSchema: config.inputSchema }, handler);
   return server;
 }
 

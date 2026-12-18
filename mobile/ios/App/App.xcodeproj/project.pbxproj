@@ -7,6 +7,18 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C8F32D60A456F2F8D4E7A665 /* TavyaCameraBackupPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9D41150D9C80176019FC0FC /* TavyaCameraBackupPlugin.swift */; };
+		E13DBC804E0B3F85D9814828 /* CameraBackupService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 457DEAFFF4D3EB4C21825452 /* CameraBackupService.swift */; };
+		D90555E6CEE28E950A3F39C4 /* PhotoKitLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADC1BFBA2314C29809A3E58F /* PhotoKitLibrary.swift */; };
+		5A9D7A26281E8617FDFBB622 /* Engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9EDF225FA0BE32C5E16D44 /* Engine.swift */; };
+		EFB164DB8921AF0EFB732111 /* Http.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE80A0B9404CC0D702C7763B /* Http.swift */; };
+		93F859B92ED9102E75AA2DEA /* Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CAAF8590E5997822155818F /* Library.swift */; };
+		AAED4D19B69A224F983C7DF1 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CD234AF5B36332773C2490 /* Models.swift */; };
+		043F583CEA43AC18583AC1B5 /* Names.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60D6AB69EE09CC2236C041C7 /* Names.swift */; };
+		12EFA837122C927232FB61C5 /* Policy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C19F79098E6A9D8C9E047BD /* Policy.swift */; };
+		0B3CA6ABABF51BC06709D422 /* RecordStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCA0F2BE3BA3AAAC7EE925B /* RecordStore.swift */; };
+		E7E32160FCDB4C974A371CBC /* SHA256.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B9F9DC62298C2C51430EAF5 /* SHA256.swift */; };
+		E357C100754CF61E1A347920 /* Server.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12A8FBE02B8F2D9F8025AF12 /* Server.swift */; };
 		7A5A0000000000000000A002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7A5A0000000000000000A001 /* PrivacyInfo.xcprivacy */; };
 		7A5A0000000000000000A004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7A5A0000000000000000A003 /* PrivacyInfo.xcprivacy */; };
 		156F859504DDCEB6E3C7A968 /* TavyaIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63E3A96AE0E67887D83847BA /* TavyaIntents.swift */; };
@@ -61,6 +73,18 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		B9D41150D9C80176019FC0FC /* TavyaCameraBackupPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TavyaCameraBackupPlugin.swift; sourceTree = "<group>"; };
+		457DEAFFF4D3EB4C21825452 /* CameraBackupService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CameraBackupService.swift; sourceTree = "<group>"; };
+		ADC1BFBA2314C29809A3E58F /* PhotoKitLibrary.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PhotoKitLibrary.swift; sourceTree = "<group>"; };
+		AA9EDF225FA0BE32C5E16D44 /* Engine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Engine.swift; sourceTree = "<group>"; };
+		FE80A0B9404CC0D702C7763B /* Http.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Http.swift; sourceTree = "<group>"; };
+		1CAAF8590E5997822155818F /* Library.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Library.swift; sourceTree = "<group>"; };
+		F8CD234AF5B36332773C2490 /* Models.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		60D6AB69EE09CC2236C041C7 /* Names.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Names.swift; sourceTree = "<group>"; };
+		1C19F79098E6A9D8C9E047BD /* Policy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Policy.swift; sourceTree = "<group>"; };
+		9CCA0F2BE3BA3AAAC7EE925B /* RecordStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RecordStore.swift; sourceTree = "<group>"; };
+		7B9F9DC62298C2C51430EAF5 /* SHA256.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SHA256.swift; sourceTree = "<group>"; };
+		12A8FBE02B8F2D9F8025AF12 /* Server.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Server.swift; sourceTree = "<group>"; };
 		7A5A0000000000000000A001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		7A5A0000000000000000A003 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		1EF58EB0998D5F1BAE377033 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
@@ -114,6 +138,23 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		B1F3C89A16BE4DE6BFF997DE /* CameraBackupCore */ = {
+			isa = PBXGroup;
+			children = (
+				AA9EDF225FA0BE32C5E16D44 /* Engine.swift */,
+				FE80A0B9404CC0D702C7763B /* Http.swift */,
+				1CAAF8590E5997822155818F /* Library.swift */,
+				F8CD234AF5B36332773C2490 /* Models.swift */,
+				60D6AB69EE09CC2236C041C7 /* Names.swift */,
+				1C19F79098E6A9D8C9E047BD /* Policy.swift */,
+				9CCA0F2BE3BA3AAAC7EE925B /* RecordStore.swift */,
+				7B9F9DC62298C2C51430EAF5 /* SHA256.swift */,
+				12A8FBE02B8F2D9F8025AF12 /* Server.swift */,
+			);
+			name = CameraBackupCore;
+			path = ../CameraBackupCore/Sources/CameraBackupCore;
+			sourceTree = "<group>";
+		};
 		1A1BB0E3F1D5EE4EAEAD4A02 /* iOS */ = {
 			isa = PBXGroup;
 			children = (
@@ -137,6 +178,7 @@
 				504EC3061FED79650016851F /* App */,
 				504EC3051FED79650016851F /* Products */,
 				B3681A0D44605D20A0171C82 /* Shared */,
+				B1F3C89A16BE4DE6BFF997DE /* CameraBackupCore */,
 				3547D441C64562CABF7F79AD /* Frameworks */,
 				D320B477EEC628DE9B06BE36 /* ShareExtension */,
 			);
@@ -170,6 +212,9 @@
 				7A5A00000000000000000008 /* Firebase */,
 				AAE980FF4D860CA365A6525F /* TavyaPhonePlugin.swift */,
 				0FF1F11E5A7E4C0D9B1A0002 /* TavyaOfflineFilesPlugin.swift */,
+				B9D41150D9C80176019FC0FC /* TavyaCameraBackupPlugin.swift */,
+				457DEAFFF4D3EB4C21825452 /* CameraBackupService.swift */,
+				ADC1BFBA2314C29809A3E58F /* PhotoKitLibrary.swift */,
 				84878673431CE7BAED6878F6 /* TavyaServer.swift */,
 				63E3A96AE0E67887D83847BA /* TavyaIntents.swift */,
 				7A5A0000000000000000A001 /* PrivacyInfo.xcprivacy */,
@@ -324,6 +369,18 @@
 				156F859504DDCEB6E3C7A968 /* TavyaIntents.swift in Sources */,
 				3E273E4E72E9DF047BA63AC8 /* TavyaShared.swift in Sources */,
 				918A5267EA74C1936A89A8EC /* DeviceToken.swift in Sources */,
+				C8F32D60A456F2F8D4E7A665 /* TavyaCameraBackupPlugin.swift in Sources */,
+				E13DBC804E0B3F85D9814828 /* CameraBackupService.swift in Sources */,
+				D90555E6CEE28E950A3F39C4 /* PhotoKitLibrary.swift in Sources */,
+				5A9D7A26281E8617FDFBB622 /* Engine.swift in Sources */,
+				EFB164DB8921AF0EFB732111 /* Http.swift in Sources */,
+				93F859B92ED9102E75AA2DEA /* Library.swift in Sources */,
+				AAED4D19B69A224F983C7DF1 /* Models.swift in Sources */,
+				043F583CEA43AC18583AC1B5 /* Names.swift in Sources */,
+				12EFA837122C927232FB61C5 /* Policy.swift in Sources */,
+				0B3CA6ABABF51BC06709D422 /* RecordStore.swift in Sources */,
+				E7E32160FCDB4C974A371CBC /* SHA256.swift in Sources */,
+				E357C100754CF61E1A347920 /* Server.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

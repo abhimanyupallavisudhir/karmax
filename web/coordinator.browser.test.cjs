@@ -1,5 +1,5 @@
 // A permanent co-ordinator in the full console shell (wiki features/coordinator),
-// with trusted Chromium input: the task form's last row, after authorized agent — ticking
+// with trusted Chromium input: the task form's last row, after Authorizer — ticking
 // it reveals its check-in interval, pre-filled with 24 hours, which takes
 // decimals; the task is created with it; and its row in the list says so. Its
 // role is its prompt: ticking puts it there (above anything written), Reset to
@@ -69,11 +69,11 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // ── the list: a co-ordinator says so ──
     const row = page.locator('.task-row', { hasText: 'Run the firm' }).first();
     await row.waitFor();
-    assert.match(await row.innerText(), /Co-ordinator/);
+    assert.equal(await row.locator('.coordinator-chip').innerText(), 'CEO', 'its chip says it runs as CEO');
     assert.match(await row.innerText(), /Checks in at /, 'resting, it says when it checks in');
     if (shots) await row.screenshot({ path: `${shots}/coordinator-row.png` });
 
-    // ── the form: the last row, after authorized agent ──
+    // ── the form: the last row, after Authorizer ──
     await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press('Shift+N');
     await page.locator('#tf-page').waitFor();
@@ -98,7 +98,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await roleReset.isHidden(), true, 'not a co-ordinator: no role to reset to');
     await promptBox.fill('Run this project like its CEO');
     const order = await page.evaluate(() => [...document.querySelectorAll('.tf-main > *')].map((node) => node.className).filter(Boolean));
-    assert.deepEqual(order.slice(-2), ['tf-section tf-avatar', 'tf-section tf-coordinator'], 'the very bottom, after authorized agent');
+    assert.deepEqual(order.slice(-2), ['tf-section tf-avatar', 'tf-section tf-coordinator'], 'the very bottom, after Authorizer');
     const box = page.locator('#tf-coordinator');
     const hours = page.locator('#tf-coordinator-hours');
     assert.equal(await hours.isHidden(), true, 'its interval shows once ticked');

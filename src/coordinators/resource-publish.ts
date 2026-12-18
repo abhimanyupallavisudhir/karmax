@@ -1,4 +1,5 @@
-import { condition, continueAsNew, defineQuery, defineSignal, setHandler } from '@temporalio/workflow';
+import { condition, defineQuery, defineSignal, setHandler } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from '../workflows/continue-as-new.js';
 import {
   QRY_RESOURCE_PUBLISH,
   SIG_CANCEL_RESOURCE_PUBLISH,
@@ -57,7 +58,7 @@ export async function resourcePublishCoordinator(input: {
     if (!current) {
       await condition(() => queue.length > 0 || processed >= CONTINUE_AS_NEW_AFTER);
       if (processed >= CONTINUE_AS_NEW_AFTER && queue.length === 0)
-        await continueAsNew<typeof resourcePublishCoordinator>({ attachmentId,
+        await continueAsNewWithTaskTimeout<typeof resourcePublishCoordinator>({ attachmentId,
           state: { attachmentId, queue, current, processed: 0 } });
       current = queue.shift();
       if (current) processed++;

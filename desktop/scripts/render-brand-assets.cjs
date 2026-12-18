@@ -7,6 +7,9 @@
 //   src/assets/icon.png       the window icon on Linux
 //   src/assets/tray*.png      the Linux tray icon, and with a dot when something is for you
 //   src/assets/trayTemplate*.png  the Mac menu-bar icon (a template: black + alpha; macOS tints it)
+//   build/icon.ico            Windows: the app's and the installer's icon (16–256 px, PNG entries)
+//   build/appx/*.png          Windows: the MSIX's tiles and Store logo (the mark on the tile's colour)
+//   store/logos/*.png         the Microsoft Store listing's logos: 1:1 box art (2160 px) and 2:3 poster art (1440×2160)
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -50,7 +53,37 @@ async function template(px) {
   return sharp(data, { raw: { width: px, height: px, channels: 4 } }).png().toBuffer();
 }
 
+/** An .ico of PNG entries (Windows Vista and later read them). */
+async function ico(sizes) {
+  const images = await Promise.all(sizes.map((n) => tile(n)));
+  const head = Buffer.alloc(6 + 16 * sizes.length);
+  head.writeUInt16LE(0, 0); head.writeUInt16LE(1, 2); head.writeUInt16LE(sizes.length, 4);
+  let offset = head.length;
+  sizes.forEach((n, i) => {
+    const at = 6 + 16 * i;
+    head.writeUInt8(n >= 256 ? 0 : n, at); head.writeUInt8(n >= 256 ? 0 : n, at + 1);
+    head.writeUInt16LE(1, at + 4); head.writeUInt16LE(32, at + 6);
+    head.writeUInt32LE(images[i].length, at + 8); head.writeUInt32LE(offset, at + 12);
+    offset += images[i].length;
+  });
+  return Buffer.concat([head, ...images]);
+}
+
+/** An MSIX tile: the mark centred on the tile's own colour. */
+async function appxTile(width, height, markPx) {
+  const mark = await sharp(await tile(markPx)).png().toBuffer();
+  return sharp({ create: { width, height, channels: 4, background: '#181220' } })
+    .composite([{ input: mark, left: Math.round((width - markPx) / 2), top: Math.round((height - markPx) / 2) }]).png().toBuffer();
+}
+
 (async () => {
+  fs.writeFileSync(out('build', 'icon.ico'), await ico([16, 24, 32, 48, 64, 128, 256]));
+  for (const [name, w, h, mark] of [['StoreLogo', 50, 50, 50], ['Square44x44Logo', 44, 44, 44], ['Square150x150Logo', 150, 150, 120],
+    ['Wide310x150Logo', 310, 150, 120], ['SmallTile', 71, 71, 60], ['LargeTile', 310, 310, 240]]) {
+    fs.writeFileSync(out('build', 'appx', `${name}.png`), await appxTile(w, h, mark));
+  }
+  fs.writeFileSync(out('store', 'logos', 'box-art-2160.png'), await appxTile(2160, 2160, 1440));
+  fs.writeFileSync(out('store', 'logos', 'poster-art-1440x2160.png'), await appxTile(1440, 2160, 960));
   const inset = await tile(824);
   await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
     .composite([{ input: inset, left: 100, top: 100 }]).png().toFile(out('build', 'icon-mac.png'));

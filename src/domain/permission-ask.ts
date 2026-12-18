@@ -5,7 +5,7 @@ import { capabilityPhrase } from '../platform/capabilities.js';
  * that shows one uses: the console's approval card and For me row (through the
  * `ask` the gateway projects on each request), the inbox, browser and phone
  * notifications (the `ask` of its permission.approval-requested event), and the
- * messages that ask grantor tasks, authorized agents or a sub-task's parent to decide.
+ * messages that ask grantor tasks, Authorizers or a sub-task's parent to decide.
  *
  * A request adds capabilities, projects (the task's existing authority, at its
  * level, extended there), or both; the question names each it adds and never
@@ -128,8 +128,8 @@ export function authorizationAsk(input: AuthorizationAskInput): Pick<PermissionA
   const grants = [...new Set(input.credentials ?? [])];
   // A tag, a domain or `*` covers any number of items: never counted as one.
   const broad = grants.filter((grant) => !grant.startsWith('use-credential:item:'));
-  const credentials = !grants.length ? '' : ` with ${broad.includes('use-credential:*') ? 'every vault credential'
-    : broad.length ? 'vault credentials' : grants.length === 1 ? 'a vault credential' : `${grants.length} vault credentials`}`;
+  const credentials = !grants.length ? '' : ` with ${broad.includes('use-credential:*') ? 'every vault item'
+    : broad.length ? 'vault items' : grants.length === 1 ? 'a vault item' : `${grants.length} vault items`}`;
   const access = `${level ? ` as ${level}` : ''}${where()}${credentials}`;
   const question = !input.start ? `Let ${input.agent} act${access}?`
     : input.start.by ? `Let ${input.start.by} start ${input.task}${access}?` : `Start ${input.task}${access}?`;

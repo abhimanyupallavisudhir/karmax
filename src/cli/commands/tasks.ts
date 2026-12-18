@@ -237,7 +237,7 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       const target = await resolveTask(api, ref, workspace);
       const text = words.join(' ').trim() || (process.stdin.isTTY ? '' : (await readStdin()).trim());
       if (!text) throw new CliError('usage: tavya task say [<task>] <message>', EXIT.usage);
-      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: 'followUp', text, ...(flags.role ? { role: flags.role } : {}) });
+      await api.post(`/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: 'followUp', text, ...((flags.agent ?? flags.role) ? { role: flags.agent ?? flags.role } : {}) });
       out.result({ sent: true }, 'Sent.');
       return 0;
     }
@@ -311,6 +311,8 @@ interface TodoItem {
   /** What the task waits on from people, listed read-only (wiki features/task-status § Needs you). */
   kind?: string; path?: string; waitingOn?: string; dismissed?: { byLabel?: string };
   dismissRoute?: { method: string; path: string; body?: Record<string, unknown> };
+  /** What the agent attached as evidence (wiki features/task-status § Attachments). */
+  attachments?: Array<{ kind: 'open' | 'run'; label: string; target?: string; command?: string }>;
 }
 
 const SECTION_NAMES: Record<string, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
@@ -345,7 +347,7 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const shown = card.items.filter((item) => flags.all || !item.archived);
       const line = (item: TodoItem) => [SECTION_NAMES[sectionOf(item)]!, state(item) ?? '', item.id,
         item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}`
-          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}`];
+          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}${item.attachments?.length ? ` (${item.attachments.length} attached)` : ''}`];
       const text = [card.now?.text ? `Now: ${card.now.text}` : '', table(shown.map(line)) || 'Nothing on the Status card.'].filter(Boolean).join('\n');
       out.result(card.items, text);
       return 0;
@@ -355,7 +357,9 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const item = (await list()).find((candidate) => candidate.id === id);
       if (!item) throw new CliError(`no Status item ${id}`, EXIT.usage);
       const head = `${SECTION_NAMES[sectionOf(item)]} · ${state(item) ? `${state(item)} ` : ''}${item.title}${item.kind ? `  (${asked(item)})` : ''}${item.note ? `\n${item.note}` : ''}`;
-      out.result(item, [head, item.body, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      // Attachments open in the console (their saved copies); here, what each is.
+      const attached = (item.attachments ?? []).map((a) => `- ${a.label}: ${a.kind === 'run' ? `$ ${a.command ?? ''}` : a.target ?? ''}`).join('\n');
+      out.result(item, [head, item.body, attached && `Attached:\n${attached}`, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
       return 0;
     }
     case 'add': {
@@ -447,10 +451,11 @@ export async function bookmark(api: Api, args: string[], out: Output, flags: Rec
   const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
   const target = await resolveTask(api, ref, workspace);
   const base = `/api/tasks/${encodeURIComponent(target.taskId)}/bookmarks`;
-  const role = typeof flags.role === 'string' && flags.role ? flags.role : 'do';
+  const named = flags.agent ?? flags.role; // `--agent`, or `--role` (its former name)
+  const role = typeof named === 'string' && named ? named : 'do';
   const at = (id: string) => `${base}/${encodeURIComponent(id)}${role === 'do' ? '' : `?role=${encodeURIComponent(role)}`}`;
   const needId = (verb: string) => {
-    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--role <agent>]`, EXIT.usage);
+    if (!words[0]) throw new CliError(`usage: tavya bookmark ${verb} [<task>] <message-id> [--agent <name>]`, EXIT.usage);
     return words[0];
   };
   const when = (ms: number) => ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '';
@@ -532,24 +537,27 @@ interface Forked { id: string; num?: number; fork?: { after?: string; skipped?: 
 
 /** A new task whose agent remembers another's conversation: whole, or as it
  * was at one message. Starting it needs something to say, so a bare
- * `tavya fork` does not set an agent to work. */
-export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean }): Promise<void> {
+ * `tavya fork` does not set an agent to work. `attempt`: a new attempt of
+ * that task instead of a new task. */
+export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean; attempt?: boolean }): Promise<void> {
   if (!options.draft && !options.at && !options.prompt?.trim())
     throw new CliError('say what the fork should do with --prompt, or save it with --draft', EXIT.usage);
-  const made = await api.post<Forked>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
+  const made = await api.post<Forked & { attemptNumber?: number }>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
     ...(options.role ? { role: options.role } : {}), ...(options.at ? { at: options.at } : {}),
-    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}) });
+    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}),
+    ...(options.attempt ? { attempt: true } : {}) });
   const { fork: point } = made;
   const notes = [
     ...(point?.skipped?.length ? [`It starts after ${point.after ? `message ${point.after}` : 'nothing'}: ${point.skipped.join(', ')} left out, read in the same turn.`] : []),
     ...(point?.files && !point.files.exact ? [`Files are from ${point.files.at ? new Date(point.files.at).toLocaleString() : 'when it starts'}, after this message.`] : []),
   ];
-  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${made.num != null ? `#${made.num} ` : ''}(${made.id})`, ...notes].join('\n'));
+  const what = `${made.num != null ? `#${made.num} ` : ''}${options.attempt && made.attemptNumber ? `attempt ${made.attemptNumber} ` : ''}(${made.id})`;
+  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${what}`, ...notes].join('\n'));
 }
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }
 
-/** Continue (or fork) one of the task's agents on this machine: its native
+/** Continue one of the task's agents on this machine (or a copy of its session, `--copy`): its native
  * history goes where the provider's CLI finds sessions, then that CLI starts
  * in the workspace. The cloud conversation is never changed. */
 export async function resume(api: Api, target: { taskId: string }, cwd: string, out: Output, options: { role?: string; fork: boolean; print?: boolean }): Promise<number> {
@@ -578,7 +586,7 @@ export async function resume(api: Api, target: { taskId: string }, cwd: string, 
     env = { ...process.env, CODEX_HOME: home };
   }
   if (options.print) { out.result({ provider: session.provider, role, sessionId, command: [command, ...args], cwd: real }, `cd ${real} && ${[command, ...args].join(' ')}`); return 0; }
-  out.info(`${options.fork ? 'Forking' : 'Resuming'} the ${role} agent's ${session.provider} conversation in ${real}`);
+  out.info(`${options.fork ? 'Continuing a copy of' : 'Resuming'} the ${role} agent's ${session.provider} conversation in ${real}`);
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd: real, stdio: 'inherit', env });
     child.on('error', (error) => reject((error as NodeJS.ErrnoException).code === 'ENOENT'

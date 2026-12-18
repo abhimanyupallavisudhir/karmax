@@ -321,6 +321,12 @@ export type HistoryWindow =
   | { from?: number; to?: number; limit?: number }
   | { last: number };
 
+/** The most entries one read returns. An answer holds about 60,000 characters
+ * and shows at least 2,000 of each entry (src/platform/task-history.ts): with
+ * 100, as before, `last: 100` answered 200,000 and an agent's tool refused it.
+ * Asking for more reads this many, and says there are more. */
+export const HISTORY_WINDOW_MAX = 30;
+
 /** Entries of these tasks in time order: around one, in a span of time, or the newest. */
 export async function readTaskHistory(store: Store, tasks: HistoryTask[], window: HistoryWindow, kind?: HistoryKind):
   Promise<{ entries: HistoryEntry[]; more: { before: boolean; after: boolean }; found: boolean }> {
@@ -339,18 +345,19 @@ export async function readTaskHistory(store: Store, tasks: HistoryTask[], window
       WHERE h.taskId = ? AND h.ref = ? AND ${where.sql}`).get(window.around.taskId, window.around.ref, ...where.params)) as Row | undefined;
     if (!anchorRow) return { ...empty, found: false };
     const anchor = entryOf(anchorRow);
-    const before = clamp(window.before ?? 5, 0, 50), after = clamp(window.after ?? 5, 0, 50);
+    const side = Math.floor((HISTORY_WINDOW_MAX - 1) / 2);
+    const before = clamp(window.before ?? 5, 0, side), after = clamp(window.after ?? 5, 0, side);
     const earlier = await page('(h.ts < ? OR (h.ts = ? AND h.id < ?))', [anchor.ts, anchor.ts, anchor.id], 'DESC', before + 1);
     const later = await page('(h.ts > ? OR (h.ts = ? AND h.id > ?))', [anchor.ts, anchor.ts, anchor.id], 'ASC', after + 1);
     return { found: true, more: { before: earlier.length > before, after: later.length > after },
       entries: [...earlier.slice(0, before).reverse(), anchor, ...later.slice(0, after)].map(strip) };
   }
   if ('last' in window) {
-    const count = clamp(window.last, 1, 100);
+    const count = clamp(window.last, 1, HISTORY_WINDOW_MAX);
     const newest = await page('1 = 1', [], 'DESC', count + 1);
     return { found: true, more: { before: newest.length > count, after: false }, entries: newest.slice(0, count).reverse().map(strip) };
   }
-  const limit = clamp(window.limit ?? 20, 1, 100);
+  const limit = clamp(window.limit ?? 20, 1, HISTORY_WINDOW_MAX);
   const from = window.from ?? 0, to = window.to ?? Number.MAX_SAFE_INTEGER;
   const rows = await page('h.ts >= ? AND h.ts <= ?', [from, to], 'ASC', limit + 1);
   const earlier = from > 0 ? await page('h.ts < ?', [from], 'DESC', 1) : [];

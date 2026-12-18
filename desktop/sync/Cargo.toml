@@ -1,0 +1,28 @@
+# tavya's sync engine (wiki planned/files-drive § Phase 4 design, P4-2, "Sync engine boundary"):
+# the portable core behind on-demand sync on the desktop. No Apple or Windows framework here:
+# macOS's File Provider extension (desktop/macos) and, later, Windows' Cloud Files provider
+# only translate their OS's calls to and from `tavya_sync::SyncEngine`.
+[workspace]
+resolver = "2"
+members = ["engine", "cli", "uniffi-bindgen", "windows"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+base64 = "0.23"
+percent-encoding = "2.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uniffi = "0.33"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"

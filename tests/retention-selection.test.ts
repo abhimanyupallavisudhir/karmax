@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { Store } from '../src/store/db.js';
 import { ManagedStorageService, STORAGE_POLICY } from '../src/world/managed-storage.js';
+import { createFileLink, deleteFileLink } from '../src/store/file-shares.js';
 
 // Pins exactly what the hourly cleanup selects and deletes (wiki
 // features/managed-storage § Retention). Everything protected has exactly one
@@ -94,6 +95,14 @@ describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('the live cleanu
           await store.kvSet(key, JSON.stringify({ kind: 'fork', [field]: id }));
           return kv(key);
         }]] as Array<[string, (id: string, kind: string) => Promise<() => Promise<unknown>>]>),
+      // Share this version (wiki features/project-files § Sharing): a Snapshot link keeps the data version it pinned until it
+      // is deleted or expires.
+      ...([['snapshot link', undefined], ['snapshot link with an expiry', 30]] as const).map(([label, days]) => [label, async (id: string, kind: string) => {
+        const link = (await createFileLink(store.db, { projectId, path: `data/${label} ${kind}`, kind: 'snapshot', nodeKind: 'directory',
+          pins: { repositories: {}, data: { [data]: id } }, data: true, createdAt: now, ...(days ? { expiresAt: now + days * DAY } : {}), createdBy: 'user:ada' })).link;
+        return days ? () => store.db.prepare('UPDATE file_links SET expiresAt=? WHERE id=?').run(now - 1, link.id)
+          : () => deleteFileLink(store.db, projectId, link.path, 'snapshot');
+      }] as [string, (id: string, kind: string) => Promise<() => Promise<unknown>>]),
       ['saved workspace of a failed task', async (id, kind) => {
         const saved = await checkpoint(`failed task's workspace (${kind})`, await task('failed', 90), 90, { resources: [{ attachmentId: data, revisionId: id }] });
         return () => store.db.prepare('DELETE FROM world_checkpoints WHERE id=?').run(saved);

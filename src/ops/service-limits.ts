@@ -18,6 +18,7 @@ import type { GitConnection } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { WorkerHeap } from '../temporal/worker-process.js';
 import { readReconciliation } from '../store/object-reconciliation.js';
+import { DIRECT_SAVES_METER } from '../world/resource-edge.js';
 import { INCLUDED_MODEL_MANAGEMENT_HANDLE } from '../agent/included-model.js';
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
@@ -49,11 +50,13 @@ const GB = 1024 ** 3;
 export const SERVICE_CATALOG: ServiceSpec[] = [
   { id: 'cloudflare-workers', name: 'Cloudflare Workers', plan: 'Free',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/workers/plans', label: 'Upgrade' },
-    tip: 'Project data is saved and restored through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves and restores fail until midnight UTC. Workers Paid is $5/month.',
+    tip: 'Project data is saved through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves go through tavya itself, more slowly, until midnight UTC. Workers Paid is $5/month.',
     connect: 'Add a Cloudflare API token that can read account analytics.',
     status: 'https://www.cloudflarestatus.com',
     meters: [{ id: 'cloudflare-workers.requests', label: 'Requests today', unit: 'count', window: 'day', source: 'api', limit: 100_000,
-      tip: 'Requests to your Workers since midnight UTC, from Cloudflare’s analytics.' }] },
+      tip: 'Requests to your Workers since midnight UTC, from Cloudflare’s analytics.' },
+    { id: 'cloudflare-workers.direct-saves', label: 'Saves past Workers today', unit: 'count', window: 'day', source: 'count',
+      tip: 'Saves sent straight to tavya since midnight UTC because Workers refused them or was down. They still work, more slowly.' }] },
   { id: 'cloudflare-r2', name: 'Cloudflare R2', plan: 'Free allowance',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/r2/overview', label: 'Billing' },
     tip: 'Project data is stored in R2. Past the free allowance R2 charges the card on the account; nothing stops working.',
@@ -88,7 +91,7 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     ] },
   { id: 'openrouter', name: 'OpenRouter', plan: 'Prepaid',
     link: { url: 'https://openrouter.ai/settings/credits', label: 'Add credits' },
-    tip: 'The included model, Claude Code and Codex on the credit, and generated text, images, video and speech are paid from this OpenRouter balance. When it runs out they stop for every organization. Turn on auto top-up at OpenRouter to refill it from a card.',
+    tip: 'Every model on the credit (OpenRouter models, Claude Code and Codex), and generated text, images, video and speech are paid from this OpenRouter balance. When it runs out they stop for every organization. Turn on auto top-up at OpenRouter to refill it from a card.',
     connect: 'Save the OpenRouter management key under Installation → Managed compute → Included model.',
     meters: [{ id: 'openrouter.credits', label: 'Credits spent', unit: 'usd', window: 'now', source: 'api',
       tip: 'Spent of all the credits bought on the account. A top-up raises the limit.' }] },
@@ -358,6 +361,8 @@ export interface ServiceLimitServiceView {
   id: string; name: string; tip: string;
   plan?: string; planSource?: LimitSource;
   link?: { url: string; label: string };
+  /** `entered`: the operator's own link, shown in the editor so a save keeps it. */
+  linkSource?: LimitSource;
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed' | 'unchecked';
   error?: string; connect?: string;
   /** Why the limit doesn't apply here (`not-needed`). */
@@ -481,7 +486,11 @@ export class ServiceLimitsService {
       return resolved;
     };
     return {
-      'cloudflare-workers': async (fetcher) => cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() }),
+      'cloudflare-workers': async (fetcher) => {
+        const usage = await cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() });
+        const direct = await store.serviceUsageSince(DIRECT_SAVES_METER, day);
+        return { ...usage, readings: { ...usage.readings, 'cloudflare-workers.direct-saves': { used: direct } } };
+      },
       'cloudflare-r2': async (fetcher) => cloudflareR2Usage({ fetch: fetcher, now, ...await cloudflare() }),
       'managed-storage': async () => {
         const report = await readReconciliation(store);
@@ -686,7 +695,7 @@ export class ServiceLimitsService {
         return {
           id: spec.id, name: spec.name, tip: spec.tip,
           ...(plan ? { plan, planSource: entered?.plan ? 'entered' as const : stored?.plan ? 'api' as const : 'published' as const } : {}),
-          ...(link ? { link } : {}),
+          ...(link ? { link, linkSource: entered?.link ? 'entered' as const : 'published' as const } : {}),
           status: stored?.status ?? 'unchecked',
           ...(stored?.status === 'failed' ? { error: stored.error } : {}),
           ...(stored?.status === 'not-connected' && spec.connect ? { connect: spec.connect } : {}),

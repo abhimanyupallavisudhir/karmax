@@ -32,18 +32,21 @@ function panel() {
 function setup(api) {
   let wrap = panel();
   const inventory = panel();
+  // The Review's environment change (wiki features/project-environment) is read beside the resources: none here.
+  const resources = api;
+  api = (url, options) => String(url).includes('/environment-changes') ? Promise.resolve([]) : resources(url, options);
   const context = vm.createContext({ api, resourceReviewCache: new Map(), resourceInventoryCache: new Map(), resourceChoiceWrites: new Map(), asyncElementRenderEpoch: new WeakMap(),
     document: { getElementById: (id) => id === 'review-resource-inventory' ? inventory : wrap }, esc: String, formatBytes: String, policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`, ...require('../tests/helpers/console-glossary.cjs')((text) => `<button class="info-dot" title="${text}">ⓘ</button>`), confirm: () => true, toast: () => {},
     S: {}, ICON: {}, siteNameMarkup: () => 'Karmax', siteName: () => 'Karmax', markdownEnabled: () => false, mathjaxEnabled: () => true, renderAgentMessageBody: String, renderWaitDetail: String, explainMessageAffordance: () => '',
     waitingText: () => 'Waiting', liveRoleFor: () => 'do', conversationPresence: () => ({ tone: 'waiting', label: 'Waiting' }),
     conversationEntries: () => [], withRolePrompt: (t, messages) => messages, subTasksSection: () => '', forkSourcesSection: () => '', agentForksSection: () => '',
     checkoutsSection: () => '', renderWidgetGroups: () => '', notesSection: () => '',
-    conversationApprovalRequests: () => '', conversationPullRequestAsks: () => '', taskTranscripts: () => [{ role: 'do' }],
+    conversationApprovalRequests: () => '', conversationPullRequestAsks: () => '', autoTipSlotHtml: () => '', taskTranscripts: () => [{ role: 'do' }],
     parametersTab: () => 'parameters', timingTab: () => 'timing', micButtonHtml: () => '',
     statusPeekHtml: () => '', taskActions: () => '', narrowViewport: () => false, messageDraft: () => ({ text: '', images: [], files: [] }), SEND_KEYS: 'meta+Enter', fmtKeys: String,
   });
   vm.runInContext(`${freshness}\n${tabs}\n${wire}`, context);
-  for (const name of ['composerHtml', 'transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'humanWaitDetail', 'conversationTextKey', 'conversationInputRequest', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice']) {
+  for (const name of ['composerHtml', 'transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'humanWaitDetail', 'conversationTextKey', 'conversationInputRequest', 'safeHref', 'contentKey', 'conversationError', 'reviewActionBtn', 'conversationReviewInfo', 'conversationFullscreenButton', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'answersForm', 'messageFormStates', 'formAnswerRef', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'composerRecipient', 'followupHint', 'conversationAgents', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane', 'messageOrigin', 'conversationOutline', 'foldDuration', 'foldPreview', 'conversationFoldHead', 'liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveBubblesHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'formAnswerRef', 'formAnswerRefHtml', 'renderConversationEntry', 'presenceDetail', 'waitTitle', 'conversationWaitNotice', 'setupOwnsError', 'setupRunState', 'setupEnded', 'setupStep', 'liveSetup']) {
     vm.runInContext(extract(name), context);
   }
   context.checkinTab = (v) => context.conversationPane(v, { role: 'do' });

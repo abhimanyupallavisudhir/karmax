@@ -202,7 +202,7 @@ describe('moving a running task to another provider', () => {
     expect((await chosen.store.getTask(chosen.task.id))!.params.computer).toEqual({ diskGb: 1024 });
   });
 
-  it('brings an "Any" world back where it ran when that still fits and has room', async () => {
+  it('brings an "Any" world back on the cheapest computer that fits and has room, which may be where it ran', async () => {
     const { store, task, service, handle, restored, notices } = await anyFixture();
     (service as any).restore = async (_id: string, kind: string, options: any) => {
       restored.push({ kind, routed: options?.routed });
@@ -210,10 +210,57 @@ describe('moving a running task to another provider', () => {
     };
     const result = await service.restoreWhereTaskRuns('checkpoint-1', handle);
     expect(result.kind).toBe('e2b');
-    expect(restored).toEqual([{ kind: 'e2b', routed: 'where it ran before' }]);
+    expect(restored).toEqual([{ kind: 'e2b', routed: 'your own account' }]);
     expect((await store.eventsOfType(task.id, 'world.routed')).at(-1)?.payload).toMatchObject({ provider: 'e2b', restore: true, from: 'e2b' });
     expect(await store.eventsOfType(task.id, 'world.moved')).toEqual([]);
     expect(notices).toEqual([]);
+  });
+
+  // CEO #11 of DharmaArtha (2026-12-12): restored while Agent37 was full, it
+  // went to Google Cloud, and every later restore preferred Google Cloud
+  // because it ran there. A restore builds a new machine wherever it lands,
+  // so where it ran buys nothing: the cheapest with room takes it.
+  it('does not keep a restored world on the dearer provider it fell over to', async () => {
+    const f = await anyFixture({ diskGb: 50 });
+    const onAws = { ...f.handle, kind: 'aws', provider: 'aws', meta: { ...f.handle.meta, funding: 'managed' } };
+    (f.service as any).restore = async (_id: string, kind: string, options: any) => {
+      f.restored.push({ kind, routed: options?.routed });
+      return { ...onAws, kind, provider: kind };
+    };
+    expect((await f.service.restoreWhereTaskRuns('checkpoint-1', onAws)).kind).toBe('hetzner');
+    expect(f.restored).toEqual([{ kind: 'hetzner', routed: 'cheapest that fits' }]);
+    expect((await f.store.eventsOfType(f.task.id, 'world.moved')).at(-1)?.payload).toMatchObject({ from: 'aws', to: 'hetzner', routed: true });
+    expect(f.notices).toEqual([expect.stringMatching(/^This task now runs on Hetzner \(its Computer lets tavya choose, and AWS costs more\)/)]);
+  });
+
+  it('tells where a parked "Any" world would run for at most half its price now, without joining any queue', async () => {
+    const managed = (f: Awaited<ReturnType<typeof anyFixture>>, kind: string, machine: Record<string, number>) =>
+      ({ ...f.handle, kind, provider: kind, meta: { ...f.handle.meta, funding: 'managed', machine } });
+    // Its Computer's own size (Auto would size it 2/4, where Hetzner is a little over half).
+    // On AWS at 2 CPU / 2 GB / 50 GB: Hetzner is under half (E2B, its own, can't give 50 GB).
+    const fell = await anyFixture({ cpu: 2, memoryMb: 2048, diskGb: 50 });
+    expect(await fell.service.cheaperElsewhere(managed(fell, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 50 })))
+      .toEqual({ provider: 'hetzner', priceMicrosPerHour: expect.any(Number), currentMicrosPerHour: expect.any(Number) });
+    expect(await fell.store.kvGet('compute-queue')).toBeUndefined();
+    // Already the cheapest.
+    expect(await fell.service.cheaperElsewhere(managed(fell, 'hetzner', { cpu: 2, memoryMb: 2048, diskGb: 50 }))).toBeUndefined();
+    // At 100 GB Hetzner is a little over half AWS's price: not worth a move.
+    const close = await anyFixture({ cpu: 2, memoryMb: 2048, diskGb: 100 });
+    expect(await close.service.cheaperElsewhere(managed(close, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 100 }))).toBeUndefined();
+    // Judged by what the machines cost, whoever pays: the organization's own
+    // E2B ranks first, but costs more an hour than tavya's AWS.
+    const small = await anyFixture({ cpu: 2, memoryMb: 2048 });
+    expect(await small.service.cheaperElsewhere(managed(small, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 20 }))).toBeUndefined();
+    // A world on the organization's own account never leaves it for tavya's, however cheap.
+    const ownOnAws = { ...small.handle, kind: 'aws', provider: 'aws', meta: { ...small.handle.meta, machine: { cpu: 2, memoryMb: 2048, diskGb: 50 } } };
+    const big = await anyFixture({ cpu: 2, memoryMb: 2048, diskGb: 50 });
+    expect(await big.service.cheaperElsewhere({ ...ownOnAws, id: big.task.id })).toBeUndefined();
+    // A cheaper one refused for room a few minutes ago is not moved to.
+    await fell.store.kvSet('compute-full:installation:hetzner', JSON.stringify({ at: Date.now(), reason: 'full' }));
+    expect(await fell.service.cheaperElsewhere(managed(fell, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 50 }))).toBeUndefined();
+    // A task that names its provider never moves.
+    const named = await anyFixture({ provider: 'aws', cpu: 2, memoryMb: 2048, diskGb: 50 });
+    expect(await named.service.cheaperElsewhere(managed(named, 'aws', { cpu: 2, memoryMb: 2048, diskGb: 50 }))).toBeUndefined();
   });
 
   // relocateStuckWakes moves a cheap stuck world at once only when this says

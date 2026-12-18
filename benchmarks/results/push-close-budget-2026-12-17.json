@@ -1,0 +1,182 @@
+{
+  "chrome": "159.0.8154.107",
+  "at": "2026-12-17T02:49:27.532Z",
+  "closesOfLastNotification": [
+    {
+      "round": 1,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 2,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 3,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 4,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 5,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 6,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 7,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 8,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 9,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 10,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 11,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 12,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 13,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 14,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 15,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 16,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 17,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 18,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 19,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 20,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 21,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 22,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 23,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 24,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 25,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 26,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 27,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 28,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 29,
+      "forced": false,
+      "shownAfter": 0
+    },
+    {
+      "round": 30,
+      "forced": false,
+      "shownAfter": 0
+    }
+  ],
+  "firstForcedAt": null,
+  "forcedOfLast": 0,
+  "closesWithAnotherShowing": [
+    {
+      "round": 1,
+      "forced": false
+    },
+    {
+      "round": 2,
+      "forced": false
+    },
+    {
+      "round": 3,
+      "forced": false
+    },
+    {
+      "round": 4,
+      "forced": false
+    },
+    {
+      "round": 5,
+      "forced": false
+    }
+  ],
+  "forcedWithAnother": 0,
+  "logs": []
+}

@@ -705,7 +705,7 @@ describe('subscription administration HTTP authorization', () => {
     expect((await post('gift', recipient.id, agent.token, { plan: 'individual' })).status).toBe(200);
     const scoped = await tokens.mint({ taskId: 'scoped-gift-agent', profileId: 'god', principal: 'task:scoped-gift-agent',
       organizationId: 'org_personal', ceiling: ['*'], grantorCaps: ['*'] });
-    expect((await post('gift', recipient.id, scoped.token)).status).toBe(403);
+    expect((await post('gift', recipient.id, scoped.token)).status).toBe(404);
     expect((await post('gift', recipient.id, agent.token, { plan: null })).status).toBe(200);
     expect((await billing.current(recipient.id)).plan).toBe('free');
   });

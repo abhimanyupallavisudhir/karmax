@@ -17,7 +17,8 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function fixture(files: Record<string, string> = {}) {
-  const f = await projectFilesFixture(cleanups, { files });
+  // A derivation worker runs beside the gateway as on a server: texts of what is written are read in the background (C5b).
+  const f = await projectFilesFixture(cleanups, { files, derive: 'background' });
   const developer = await f.tokenFor(capsOf('developer') as string[]);
   const bare = path.join(f.remotes, f.owner, 'site.git');
   const post = (route: string, token: string, body: string | Buffer, query = '', type = 'application/json') =>
@@ -296,7 +297,7 @@ it('keeps an upload as a secret or as new data instead of committing it', async 
   expect(frames.entries.map((entry: any) => entry.name)).toEqual(['deep', 'a.txt']);
   expect(await f.read('site/assets/frames/deep/b.txt', maintainer)).toBe('frame b');
   const models = await (await f.get('site/models', maintainer)).json();
-  expect(models.entries).toEqual([{ name: 'weights.bin', kind: 'file', mount: 'data', size: 1000 }]);
+  expect(models.entries).toEqual([{ name: 'weights.bin', kind: 'file', mount: 'data', size: 1000, modified: expect.any(Number) }]);
   expect(Buffer.from(await (await f.get('site/models/weights.bin', maintainer, true)).arrayBuffer()).equals(Buffer.alloc(1000, 7))).toBe(true);
   // Binary is not kept as a secret; a developer keeps nothing outside Git.
   const binary = await f.upload(maintainer, Buffer.from([1, 0, 2]));

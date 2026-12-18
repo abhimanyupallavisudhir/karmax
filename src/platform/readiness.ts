@@ -14,8 +14,9 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ConfigHomeManager } from '../autonomy/config-homes.js';
 import { credentialProvider, credentialServesProfile, mockAgentEnabled, planAllowed, profilePlanFlag } from '../agent/provider-registry.js';
 import { enabledFeatures } from './early-access.js';
-import { includedAgentModel, includedModel, includedModelRelativeCost, type IncludedModelSettings } from '../agent/included-model.js';
-import { creditRail, type CreditRail } from '../agent/model-gateways.js';
+import { includedAgentModel, includedModel, includedModelName, includedModelRelativeCost, type IncludedModelSettings } from '../agent/included-model.js';
+import { creditRail, type CreditRail, gatewayUsageProvider } from '../agent/model-gateways.js';
+import { passThroughMultiplier } from '../domain/entitlements.js';
 import { catalogueModelId } from '../agent/model-prices.js';
 import { DEFAULT_MCP_CONNECTIONS, defaultEffort, defaultModel, roleDefaultProfile } from '../agent/profiles.js';
 import { enumerateCredentials, resolveCredentials, type Credential } from './credentials.js';
@@ -63,6 +64,9 @@ export interface Readiness {
   /** `sandbox`: a task without a computer runs this login's CLI in a small
    * cloud computer of its own for each conversation (wiki features/computerless-tasks). */
   agents: Array<{ provider: string; model?: string; ready: boolean; need?: AgentNeed; cost?: number; included?: true; gateway?: string; sandbox?: true }>;
+  /** The included model's name (includedModelName), where this installation
+   * offers one: what an agent's `cost` is relative to. */
+  includedModel?: string;
   /** Any enabled login or key at all. */
   agentLogin: boolean;
   compute: {
@@ -127,6 +131,7 @@ export async function projectReadiness(deps: ReadinessDeps,
   const inOrganization = resolveCredentials(all, { global: layers.global });
   // tavya's included model runs on the organization's credit, not a login of its own.
   const included = agents.length ? await includedModel(deps.store, deps.broker) : undefined;
+  const includedName = included ? await includedModelName(included) : undefined;
   const serves = (agent: Pick<AgentProfile, 'provider' | 'model'>, pool: Credential[]) =>
     pool.some((credential) => credentialServesProfile(agent, credential, all));
   const operatorOff = (agent: Pick<AgentProfile, 'provider' | 'model'>) => {
@@ -158,7 +163,7 @@ export async function projectReadiness(deps: ReadinessDeps,
         const login = !key && (agent.provider === 'claude' || agent.provider === 'codex')
           && serves(agent, credentials.filter((credential) => credential.kind === 'login'));
         const compute = login ? await loginCompute() : undefined;
-        const gap = computerlessModelNeed(agent, { apiKey: key, login, ...(compute ? { compute } : {}) });
+        const gap = computerlessModelNeed(agent, { apiKey: key, login, ...(compute ? { compute } : {}), ...(includedName ? { included: includedName } : {}) });
         const cost = onIncluded && included ? await relativeCost(included, rail!, agent) : undefined;
         return { ...agent, ready: !gap,
           ...(gap ? { need: { ...need(agent), computerless: gap.message, computerlessFix: gap.fix } } : {}),
@@ -171,6 +176,7 @@ export async function projectReadiness(deps: ReadinessDeps,
         ...(rail?.kind === 'included' && agent.model === includedAgentModel(included!) ? { included: true } : {}),
         ...(rail?.kind === 'openrouter' ? { gateway: 'OpenRouter' } : rail?.kind === 'gateway' ? { gateway: rail.gateway.name } : {}) };
     })),
+    ...(includedName ? { includedModel: includedName } : {}),
     agentLogin: credentials.length > 0,
     compute: options.computerless ? { ready: true, local: false, managed: false, own: false, none: true } : await computeReadiness(deps, scope.organizationId),
     ...(await storageReadiness(deps, scope.organizationId)),
@@ -178,13 +184,15 @@ export async function projectReadiness(deps: ReadinessDeps,
 }
 
 /** How many times the included model's cost a task on the credit costs: its
- * model at OpenRouter's (list) prices, × a gateway's price multiplier. */
+ * model at OpenRouter's (list) prices, × a gateway's price multiplier, which
+ * pays no OpenRouter fee (passThroughMultiplier). */
 async function relativeCost(included: IncludedModelSettings, rail: CreditRail,
   agent: Pick<AgentProfile, 'model' | 'effort'>): Promise<number | undefined> {
   if (rail.kind === 'included') return includedModelRelativeCost(included, agent.model!, agent.effort);
   const id = catalogueModelId(rail.model);
   const listed = id ? await includedModelRelativeCost(included, id, agent.effort) : undefined;
-  return listed === undefined ? undefined : listed * (rail.kind === 'gateway' ? rail.gateway.priceMultiplier : 1);
+  return listed === undefined ? undefined : listed * (rail.kind === 'gateway'
+    ? rail.gateway.priceMultiplier * passThroughMultiplier(gatewayUsageProvider(rail.gateway.id)) / passThroughMultiplier('openrouter') : 1);
 }
 
 async function storageReadiness(deps: ReadinessDeps, organizationId: string): Promise<Pick<Readiness, 'storage'>> {

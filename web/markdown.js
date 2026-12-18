@@ -25,18 +25,21 @@
     // A fence's language becomes a class (`lang-form` is a message form, below).
     s = s.replace(/```([^\n]*)\n([\s\S]*?)```/g, (_, info, body) => {
       const lang = String(info).trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9-]/g, '');
-      return `\n${keep(`<pre class="md-code${lang ? ` lang-${lang}` : ''}"><code>${esc(body.replace(/\n$/, ''))}</code></pre>`)}\n`;
+      // An info string the class cannot hold (`ts title=x`, `TS`) rides along for Copy (web/selection-share.js).
+      const whole = String(info).trim();
+      return `\n${keep(`<pre class="md-code${lang ? ` lang-${lang}` : ''}"${whole && whole !== lang ? ` data-info="${esc(whole)}"` : ''}><code>${esc(body.replace(/\n$/, ''))}</code></pre>`)}\n`;
     });
     // Display math is a line of its own that scrolls sideways when too wide.
-    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, body) => keep(`<span class="md-math md-display md-scroll">$$${esc(body)}$$</span>`));
-    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, body) => keep(`<span class="md-math md-display md-scroll">\\[${esc(body)}\\]</span>`));
+    // Each formula keeps its TeX as written in data-tex: typesetting replaces its text, and Copy needs it back.
+    if (withMath) s = s.replace(/\$\$([\s\S]+?)\$\$/g, (tex, body) => keep(`<span class="md-math md-display md-scroll" data-tex="${esc(tex)}">$$${esc(body)}$$</span>`));
+    if (withMath) s = s.replace(/\\\[([\s\S]+?)\\\]/g, (tex, body) => keep(`<span class="md-math md-display md-scroll" data-tex="${esc(tex)}">\\[${esc(body)}\\]</span>`));
     s = s.replace(/`([^`\n]+)`/g, (_, body) => keep(`<code class="md-inline">${esc(body)}</code>`));
     // A line break inside inline math, but not a blank line (a paragraph break).
     const softBreak = String.raw`\\?\n(?![ \t]*\n)`;
     if (withMath) s = s.replace(new RegExp(String.raw`(?<!\\)\$(?![\s$])((?:\\[^\n]|[^\\$\n]|${softBreak})+?)(?<!\s)\$(?!\d)`, 'g'),
-      (_, body) => keep(`<span class="md-math">$${esc(body)}$</span>`));
+      (tex, body) => keep(`<span class="md-math" data-tex="${esc(tex)}">$${esc(body)}$</span>`));
     if (withMath) s = s.replace(new RegExp(String.raw`\\\(((?:[^\n]|${softBreak})+?)\\\)`, 'g'),
-      (_, body) => keep(`<span class="md-math">\\(${esc(body)}\\)</span>`));
+      (tex, body) => keep(`<span class="md-math" data-tex="${esc(tex)}">\\(${esc(body)}\\)</span>`));
     let html = mdBlocks(s, stash);
     html = html.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)] ?? '');
     return sanitizeMarkdownHtml(html, source);
@@ -72,7 +75,10 @@
           }
           if (el.tagName === 'A' && name === 'target' && value === '_blank') continue;
           if (el.tagName === 'A' && name === 'rel' && value === 'noopener noreferrer') continue;
-          if (el.tagName === 'A' && name === 'data-md-local') continue;
+          if (el.tagName === 'A' && (name === 'data-md-local' || name === 'data-md-href')) continue;
+          // What Copy needs that the markup does not hold (web/selection-share.js).
+          if ((el.tagName === 'SPAN' && name === 'data-tex') || (el.tagName === 'PRE' && name === 'data-info')) continue;
+          if ((el.tagName === 'UL' || el.tagName === 'OL') && name === 'data-marker' && /^[*+)]$/.test(value)) continue;
           // Images: web addresses load directly (no referrer); anything else
           // rides in data-md-src for the page showing it to resolve, else none shows.
           if (el.tagName === 'IMG' && name === 'src' && /^https?:\/\//i.test(value)) continue;
@@ -247,7 +253,9 @@
       return `<li>${mdInline(text).replace(/\n/g, '<br>')}</li>`;
     }).join('');
 
-    const attr = kind === 'ol' && startNum !== 1 ? ` start="${startNum}"` : '';
+    // A marker other than `-` / `1.` is kept for Copy.
+    const marker = kind === 'ol' ? first[2].slice(-1) : first[2];
+    const attr = `${kind === 'ol' && startNum !== 1 ? ` start="${startNum}"` : ''}${marker === '*' || marker === '+' || marker === ')' ? ` data-marker="${marker}"` : ''}`;
     return { html: `<${kind} class="md-list${loose ? ' md-loose' : ''}"${attr}>${li}</${kind}>`, next: end };
   }
 
@@ -329,11 +337,12 @@
       return alt;
     });
     x = x.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+[^)]*)?\)/g, (_, txt, href) => {
+      // data-md-href keeps the target as written: pages rewrite href (task links, cited files), Copy wants the source.
       if (/^(https?:|mailto:|\/)/i.test(href))
-        return keepLink(`<a href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
-      if (href[0] === '#') return keepLink(`<a href="${href}">${format(txt)}</a>`);
+        return keepLink(`<a href="${href}" data-md-href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
+      if (href[0] === '#') return keepLink(`<a href="${href}" data-md-href="${href}">${format(txt)}</a>`);
       if (!/^[a-z][a-z0-9+.-]*:/i.test(href)) return keepLink(`<a href="#" data-md-local="${href}">${format(txt)}</a>`);
-      return keepLink(`<a href="#" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
+      return keepLink(`<a href="#" data-md-href="${href}" target="_blank" rel="noopener noreferrer">${format(txt)}</a>`);
     });
     // Autolink bare http(s) URLs (explicit links are opaque placeholders now).
     // A closing emphasis marker adjacent to the URL belongs to the surrounding
@@ -552,5 +561,104 @@
       <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button></div></form>`;
   }
 
-  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm };
+  // ── Text boxes that fit their text ─────────────────────────────────────────
+  // Every multi-line box (a form's paragraph, the message box, a Status reply,
+  // settings) grows as it is written in and shrinks as text goes, up to
+  // --text-box-max (styles.css), then scrolls inside. That caps only the growth:
+  // its grip may make it as tall as the person likes, and that height is its
+  // least from then on, also for the box drawn again in its place (the same key:
+  // data-fit-key, else its live form's field, else its id) until
+  // forgetTextBoxes, for the page's life. One observer fits a box as it is drawn
+  // or shown and as its width changes; a height change that fitting did not make
+  // is its grip's. Opt out with data-fit="off".
+  const FIT_SKIP = '[data-fit="off"], [wrap="off"], .title-input';
+  const gripHeights = new Map();
+  const boxKey = (ta) => ta.dataset.fitKey
+    || (ta.name && ta.form?.matches('.live[data-form]') ? `form:${ta.form.dataset.form}/${ta.name}` : '')
+    || (ta.id ? `#${ta.id}` : '');
+  function noteGrip(ta) {
+    const height = ta.style.height;
+    if (!ta.fitWatched || !height || height === ta.fitHeight) return;
+    ta.fitHeight = height;
+    const key = boxKey(ta);
+    if (key) gripHeights.set(key, parseFloat(height) || 0); else ta.gripHeight = parseFloat(height) || 0;
+  }
+  // How tall the box grows by itself: --text-box-max, a registered length (so
+  // read in px), 'none' for no limit; else half the window, at least 8em.
+  function growthLimit(ta) {
+    const style = getComputedStyle(ta);
+    const max = style.getPropertyValue('--text-box-max').trim();
+    if (max === 'none') return Infinity;
+    if (/^[\d.]+px$/.test(max)) return parseFloat(max);
+    return Math.max(8 * (parseFloat(style.fontSize) || 16), (globalThis.innerHeight || 0) / 2);
+  }
+  function fitTextBox(ta) {
+    if (!ta?.fitWatched || !ta.isConnected) return;
+    const width = ta.offsetWidth;
+    ta.fitWidth = width;
+    if (!width) return; // hidden: fitted once it shows
+    noteGrip(ta);
+    const key = boxKey(ta);
+    const least = (key ? gripHeights.get(key) : ta.gripHeight) || 0;
+    // Measured at its natural height (its rows), so deleting text shrinks it;
+    // what scrolls around it, and its own text, stay where they were.
+    const scrolled = [];
+    for (let el = ta.parentElement; el; el = el.parentElement) if (el.scrollTop) scrolled.push([el, el.scrollTop]);
+    const inner = ta.scrollTop;
+    ta.style.height = 'auto';
+    const edges = ta.offsetHeight - ta.clientHeight;
+    ta.style.height = `${Math.max(least, Math.min(ta.scrollHeight + edges, growthLimit(ta)))}px`;
+    ta.fitHeight = ta.style.height;
+    if (ta.scrollTop !== inner) ta.scrollTop = inner;
+    for (const [el, top] of scrolled) if (el.scrollTop !== top) el.scrollTop = top;
+  }
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+    for (const { target: ta } of entries) {
+      if (!ta.isConnected) { observer.unobserve(ta); ta.fitWatched = false; }
+      else if (ta.offsetWidth !== ta.fitWidth) fitTextBox(ta);
+      else noteGrip(ta);
+    }
+  }) : null;
+  const eachBox = (node, fn) => {
+    if (node.nodeType !== 1) return;
+    if (node.tagName === 'TEXTAREA') fn(node);
+    else for (const ta of node.getElementsByTagName('textarea')) fn(ta);
+  };
+  const adopt = (ta) => {
+    if (ta.fitWatched || ta.matches(FIT_SKIP)) return;
+    ta.fitWatched = true;
+    observer.observe(ta);
+  };
+  /** Starts fitting every text box under `root` (the page), now and as boxes are drawn. */
+  function watchTextBoxes(root = globalThis.document?.body) {
+    if (!observer || typeof MutationObserver !== 'function' || !root || root.textBoxesWatched) return;
+    root.textBoxesWatched = true;
+    new MutationObserver((records) => {
+      for (const record of records) {
+        // A box drawn over keeps the height its grip gave it, for the one drawn in its place.
+        record.removedNodes.forEach((node) => eachBox(node, noteGrip));
+        record.addedNodes.forEach((node) => eachBox(node, adopt));
+      }
+    }).observe(root, { childList: true, subtree: true });
+    eachBox(root, adopt);
+    // Typing; and coming to a box whose text code set without an input event.
+    const fit = (event) => { if (event.target.fitWatched) fitTextBox(event.target); };
+    root.addEventListener('input', fit, true);
+    root.addEventListener('focusin', fit, true);
+  }
+  /** Fits the boxes under `root` now (a box given a value without an input event). */
+  function fitTextBoxes(root) {
+    if (!root || !observer) return;
+    eachBox(root, (ta) => { adopt(ta); fitTextBox(ta); });
+  }
+  /** Records grip heights under `root` before it is drawn over (a drag the observer has not seen yet). */
+  function noteTextBoxes(root) {
+    if (root) eachBox(root, noteGrip);
+  }
+  /** Forgets the grip height kept as `key`, and those under `key/` (a form's fields): what they were for was sent. */
+  function forgetTextBoxes(key) {
+    for (const kept of gripHeights.keys()) if (kept === key || kept.startsWith(`${key}/`)) gripHeights.delete(kept);
+  }
+
+  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
 })();

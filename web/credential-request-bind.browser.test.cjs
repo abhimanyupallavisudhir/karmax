@@ -1,6 +1,6 @@
 // A credential request for an item that is not in the vault is bound through the
-// ordinary searchable "Vault credentials" picker, not a dropdown of every item,
-// and links to Passwords & payments so the missing credential can be added.
+// ordinary searchable "Vault" picker, not a dropdown of every item, and links
+// to Vault & payments so the missing credential can be added.
 // Run: node web/credential-request-bind.browser.test.cjs [screenshot.png]
 const { chromium } = require('playwright');
 const fs = require('node:fs');
@@ -61,15 +61,16 @@ async function open(browser, { settings = false } = {}) {
     const row = page.locator('[data-vreq="vreq_1"]');
     assert.equal(await row.locator('select').count(), 0, 'no dropdown of every vault item');
     const add = row.getByRole('link', { name: 'Add to vault' });
-    assert.match(await add.getAttribute('href'), /\/settings#settings-payments$/, 'links to Passwords & payments');
-    const pick = row.getByRole('button', { name: /Vault credentials/ });
+    assert.match(await add.getAttribute('href'), /\/settings#settings-payments$/, 'links to Vault & payments');
+    const pick = row.getByRole('button', { name: /^Vault/ });
     assert.match(await pick.innerText(), /Choose…/);
     for (const action of ['once', 'task', 'always'])
       assert.equal(await row.locator(`[data-vreq-act="${action}"]`).isDisabled(), true, `${action} waits for a credential`);
     assert.equal(await row.locator('[data-vreq-act="deny"]').isDisabled(), false, 'deny needs no credential');
+    assert.match(await row.locator('.request-decider').innerText(), /^Decided by: you/, 'the card ends saying who decides');
 
     await pick.click();
-    const dialog = page.getByRole('dialog', { name: 'Vault credentials' });
+    const dialog = page.getByRole('dialog', { name: 'Vault' });
     await dialog.waitFor();
     assert.equal(itemLoads(), 1, 'the picker loads the current vault when it opens');
     assert.equal(await dialog.locator('.vault-grant-head').isVisible(), false, 'single choice has no Select all');
@@ -84,7 +85,7 @@ async function open(browser, { settings = false } = {}) {
     assert.match(await pick.innerText(), /Staging login/, 'the button shows the chosen credential');
     assert.equal(await row.locator('[data-vreq-act="task"]').isDisabled(), false, 'grants enable once bound');
     await page.evaluate(() => window.repaint());
-    assert.match(await row.getByRole('button', { name: /Vault credentials/ }).innerText(), /Staging login/, 'a re-render keeps the choice');
+    assert.match(await row.getByRole('button', { name: /^Vault/ }).innerText(), /Staging login/, 'a re-render keeps the choice');
     if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
 
     await row.locator('[data-vreq-act="task"]').click();

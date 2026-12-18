@@ -240,6 +240,46 @@ describe('quota scheduling policy', () => {
     expect(run('a', 4).queue[0]).toMatchObject({ status: 'held' });
   });
 
+  // tavya.io 2026-12-10 01:05 (#1378): a turn read "Held for higher-priority work
+  // until Dec 14" (a weekly-only login's reset) while redwood, out of its 5-hour
+  // window, reset at 02:10: only logins with quota now counted.
+  it('says a held turn starts when a login out of quota resets, when that comes before any price falls', () => {
+    const hog = tree('hog', 'low', 300);
+    const evening = forecast({ high: 2 }, 1);
+    // b's window is nearly spent with better work expected within the hour; a's is full and resets in 65 minutes.
+    const b = login('b', { used: 140, resetAt: 4.5 * HOUR }, week(100, 6 * DAY));
+    const a = login('a', { used: 150, resetAt: 65 }, week(100, 5 * DAY));
+    const held = schedule({ now: 0, logins: [a, b], trees: [hog], requests: [ask('hog')], forecast: evening });
+    expect(held.admissions).toEqual([]);
+    expect(held.queue[0]).toMatchObject({ status: 'held', until: 65, untilReset: true });
+    // Without a login coming back, it waits for b's price to fall, as before.
+    const alone = schedule({ now: 0, logins: [b], trees: [hog], requests: [ask('hog', 0, ['b'])], forecast: evening });
+    expect(alone.queue[0]!.status).toBe('held');
+    expect(alone.queue[0]!.until).toBeGreaterThan(65);
+    expect(alone.queue[0]!.untilReset).toBeUndefined();
+    // A login that needs a person (blocked for good) never comes back by itself.
+    const signedOut = { ...login('a', { used: 0 }, week(100, 5 * DAY)), blockedUntil: Number.MAX_SAFE_INTEGER };
+    const withSignedOut = schedule({ now: 0, logins: [signedOut, b], trees: [hog], requests: [ask('hog')], forecast: evening });
+    expect(withSignedOut.queue[0]).toMatchObject({ status: 'held', until: alone.queue[0]!.until });
+    expect(withSignedOut.queue[0]!.untilReset).toBeUndefined();
+  });
+
+  // #1378's #1354: redwood's reset alone would not have started it. The 5-hour
+  // window a login opens at its reset is priced by the work expected in it, and
+  // floored by its week's price: either may keep it for better work.
+  it('does not promise a reset whose fresh window would still be kept for better work', () => {
+    const hog = tree('hog', 'low', 300);
+    const b = login('b', { used: 140, resetAt: 4.5 * HOUR }, week(100, 6 * DAY));
+    const a = login('a', { used: 150, resetAt: 65 }, week(100, 5 * DAY));
+    // Better work all week (the week's price), or for the next five hours (the fresh window's).
+    for (const busy of [forecast({ high: 3 }), forecast({ high: 2 }, 5)]) {
+      const result = schedule({ now: 0, logins: [a, b], trees: [hog], requests: [ask('hog')], forecast: busy });
+      expect(result.queue[0]!.status).toBe('held');
+      expect(result.queue[0]!.until ?? Infinity).toBeGreaterThan(65);
+      expect(result.queue[0]!.untilReset).toBeUndefined();
+    }
+  });
+
   it('reports work whose every login has run out, with the earliest reset', () => {
     const spent = [login('a', { used: 150, resetAt: HOUR }, week(300, 5 * DAY)), { ...login('b', { used: 0 }, week(300, 6 * DAY)), blockedUntil: 2 * HOUR }];
     const result = schedule({ now: 0, logins: spent, trees: [tree('u', 'urgent')], requests: [ask('u')], forecast: forecast({}) });

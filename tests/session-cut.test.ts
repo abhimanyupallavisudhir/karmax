@@ -8,7 +8,7 @@ import { prepareCodexHistory } from '../src/agent/codex-history.js';
 
 /**
  * Cutting a native session at a turn boundary ("Fork from here"). The records
- * are shaped as the pinned binaries write them (Claude Code 2.1.332, Codex
+ * are shaped as the pinned binaries write them (Claude Code 2.1.348, Codex
  * 0.171.0, OpenCode 1.18.35; captured 2026-12-01). In each, the first turn read
  * PELICAN through a tool and the second was told ZEBRA77.
  */

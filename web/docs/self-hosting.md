@@ -26,7 +26,25 @@ npm start
 - A coding-agent login or API key. Without one, a mock agent runs and does no real work.
 - Docker, only if tasks should run in containers.
 
-Here each task's agent works in its own Git worktree on your machine. Do not put a local installation on the public internet; the repository's README describes private access from your phone.
+Here each task's agent works in its own Git worktree on your machine. Do not put a local installation on the public internet, through Tailscale Funnel or any other public tunnel; reach it from your phone privately instead.
+
+## Use it from your phone
+
+A server installation needs nothing extra: open its HTTPS address on your phone and sign in.
+
+A local installation stays bound to localhost, so reach it over [Tailscale](https://tailscale.com/download):
+
+1. Install Tailscale on the computer running tavya and on your phone, and sign in to the same account on both.
+2. In tavya, open **Installation → Phone access** and choose **Set up Tailscale**. tavya walks you through system authorization, the Tailscale login and private HTTPS approval, then shows a private `https://….ts.net` address to open on your phone. Tailscale Serve provides the HTTPS; nothing is exposed to the public internet. The exact terminal commands are there too, if setup fails.
+
+Either way, choose **Add to Home Screen** in the same Phone access card, or in your browser, for a standalone window. The installed web app is the full console: tasks, review and check-ins.
+
+If the private address does not open:
+
+- Disconnect any other VPN on both devices and reconnect Tailscale. Android and iOS allow only one active VPN.
+- On Android, make sure your browser is not excluded under Tailscale's **App-based split tunneling**.
+- If the error mentions DNS or "name not found", set Android Private DNS to **Automatic**, turn off the browser's Secure DNS for now, and reconnect Tailscale.
+- Keep the computer awake with tavya running.
 
 ## Host it on a server
 
@@ -46,6 +64,8 @@ Open your domain, create the first administrator, then connect in **Organization
 - **GitHub**: tavya creates a GitHub App for your installation, and you install it on the repositories agents may work on.
 - **An agent**: an Anthropic or OpenAI API key, or another agent login.
 
+![Organization settings → Infrastructure with GitHub, E2B and Daytona connected]({{origin}}/media/guides/self-hosting-light.webp)
+
 ## Upgrades and backups
 
 `./deploy/karmax update` takes a backup, checks the new release and rebuilds.
@@ -59,7 +79,7 @@ The repository's [deploy guide](https://github.com/abhimanyupallavisudhir/karmax
 On tavya.io you run no server, and you get:
 
 - tavya's own computers, charged to your plan's compute, with a free trial.
-- An included model, so first tasks need no agent login.
+- Agents on {{includedModel}}, paid from your compute, so first tasks need no agent login.
 
 A self-hosted installation is not metered. You bring your own provider accounts and agent logins. See [Pricing](/pricing).
 

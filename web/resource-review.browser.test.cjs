@@ -22,6 +22,8 @@ const freshness = src.slice(src.indexOf('function beginAsyncElementRender('), sr
       window.saves = {}; window.reads = 0;
       async function api(url, options) {
         if (options?.method === 'PUT') return new Promise((resolve) => { saves[url.split('/').at(-2)] = () => { items.find(i => i.resource.id === url.split('/').at(-2)).excluded = JSON.parse(options.body).excluded; resolve({}); }; });
+        // The Review's environment change (wiki features/project-environment) is read beside the resources.
+        if (url.includes('/environment-changes')) return [];
         reads++; return structuredClone(items);
       }
       ${freshness}\n${review}

@@ -20,7 +20,7 @@ import { CHROME_DEVTOOLS_MCP_VERSION, PLAYWRIGHT_MCP_VERSION, PLAYWRIGHT_VERSION
 import { DEFAULT_CDP_PORT } from '../autonomy/cdp-endpoint.js';
 import { exposeRemoteNodeCommand, installRemoteNodeCommand, PINNED_REMOTE_NODE_VERSION, PINNED_REMOTE_NPM_VERSION } from './remote-node.js';
 import { collectStartupProbe, StartupProtocolTrace } from './startup-diagnostics.js';
-import { AGENT_INPUT_LOST, AgentChannelLost, AgentToolsUnavailable } from './limits.js';
+import { AGENT_INPUT_LOST, AgentChannelLost, AgentToolBlocked, AgentToolsUnavailable } from './limits.js';
 import { BRAND } from '../domain/brand.js';
 import { acpHomeEnv, isAcpProvider } from './provider-registry.js';
 import { bearerRefresh } from './opencode-logins.js';
@@ -76,6 +76,8 @@ export interface RemoteAgentHome {
   configuredMcpServers?: string[];
   /** Browser tools the login's config names that could not be made ready (a retry goes on without them). */
   unavailableTools?: string[];
+  /** Why, for those whose own check could tell (AgentToolBlocked): the agent is told. */
+  unavailableReasons?: Record<string, string>;
 }
 
 export interface SeedOptions {
@@ -163,9 +165,12 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
   await onStartupStep?.('prepare-browser');
   // A browser that cannot be made ready is a tool that did not start: the
   // turn is retried, and the retry goes on without it (AgentToolsUnavailable).
+  // One whose own check names a cause no retry fixes is left out at once, saying why (AgentToolBlocked).
   let unavailableTools: string[] | undefined;
+  let unavailableReasons: Record<string, string> | undefined;
   const browserMcp = browser ? await timed('bootstrap.browser', () => ensureRemoteBrowser(world, browser, bootstrap.runtimeBin)).catch((error) => {
-    if (!toolsOptional) throw new AgentToolsUnavailable([{ name: browser, status: 'failed' }], { cause: error });
+    if (error instanceof AgentToolBlocked) unavailableReasons = { [browser]: error.reason };
+    else if (!toolsOptional) throw new AgentToolsUnavailable([{ name: browser, status: 'failed' }], { cause: error });
     unavailableTools = [browser];
     return undefined;
   }) : undefined;
@@ -176,7 +181,7 @@ export async function seedRemoteAgentHome(world: World, provider: Provider, loca
   // karmax did not write; only then must Codex be asked for their names.
   const configuredMcpServers = seededConfig !== undefined && !bootstrap.systemCodexConfig ? codexConfigMcpServers(seededConfig) : undefined;
   return { ...home, ...(browserMcp ? { browserMcp } : {}), ...(configuredMcpServers ? { configuredMcpServers } : {}),
-    ...(unavailableTools ? { unavailableTools } : {}) };
+    ...(unavailableTools ? { unavailableTools } : {}), ...(unavailableReasons ? { unavailableReasons } : {}) };
 }
 
 /** Start the sandbox half of this turn's start-up while the caller prepares
@@ -200,15 +205,29 @@ export function prewarmRemoteAgentHome(world: World, provider: Provider, localHo
       ? bootstrapRequest(runtimeWorld, provider, path.posix.join(runtimeWorld.handle.root, remoteAgentHomeRelative(provider, localHome)),
         session, hostHistoryFiles(localHome, provider, session), agent)
       : { key: '' };
-    const bootstrap = runBootstrap(runtimeWorld, { ...request, browser });
+    // The launcher's own check rides in the same probe (chrome-devtools only).
+    const preflight = (mcpConnections ? mcpConnections.includes('browser:chrome-devtools') : !!localHome && configuredBrowser(localHome, provider) === 'chrome-devtools');
+    const bootstrap = runBootstrap(runtimeWorld, { ...request, browser, ...(preflight ? { preflight } : {}) });
     bootstrap.catch(() => undefined);
     const entry: WorldBootstrap = { ...(localHome || acp ? { key: request.key } : {}), bootstrap };
     if (browser) {
-      entry.browser = bootstrap.then((prepared) => readyBrowser(runtimeWorld, prepared.runtimeBin, prepared.browser).catch((error) => {
+      let shipped: (written: Promise<unknown>) => void = () => {};
+      const launcherShipped = new Promise<unknown>((resolve) => { shipped = resolve; });
+      entry.browser = bootstrap.then((prepared) => readyBrowser(runtimeWorld, prepared.runtimeBin, prepared.browser, shipped).catch((error) => {
         if (error && typeof error === 'object') browserFailures.add(error);
         throw error;
       }));
       entry.browser.catch(() => undefined);
+      // A world without this release's launcher (a first turn, a deploy) could not be asked in the probe:
+      // ask the launcher as soon as it is shipped, beside the browser's repair and prompt preparation.
+      if (preflight) {
+        entry.blocker = bootstrap.then(async (prepared) => {
+          if (prepared.browser?.preflight) return prepared.browser.preflight.blocked;
+          await launcherShipped;
+          return browserBlocker(runtimeWorld, prepared.runtimeBin);
+        });
+        entry.blocker.catch(() => undefined);
+      }
     }
     bootstraps.set(runtimeWorld, entry);
   } catch { /* the seed and connection preparation report whatever made this fail */ }
@@ -221,6 +240,8 @@ interface WorldBootstrap {
   key?: string;
   bootstrap: Promise<RemoteBootstrap>;
   browser?: Promise<BrowserTools>;
+  /** Why chrome-devtools cannot start, when no retry would change it (the launcher's preflight), as the prewarm learned it. */
+  blocker?: Promise<string | undefined>;
 }
 const bootstraps = new WeakMap<World, WorldBootstrap>();
 /** Browser readiness a prewarm tried and failed: reported, not repeated. */
@@ -284,6 +305,8 @@ interface BootstrapRequest {
   systemCodexConfig?: boolean;
   /** Probe the browser tools' readiness (LT-22). */
   browser?: boolean;
+  /** With it, the chrome-devtools launcher's preflight (BrowserProbe.preflight). */
+  preflight?: boolean;
   /** Report which export of this ACP session the sandbox holds (remote-acp.ts). */
   acpSession?: { home: string; session: string };
   /** An npm package whose CLI the turn will run: fetched into npx's cache now,
@@ -440,7 +463,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
       // the directory itself when this could not: never fail a turn over it.
       `( mkdir -p ${quote(workDirectory(world))} && chmod 700 ${quote(workDirectory(world))} ) 2>/dev/null && printf '\\n%s\\n' ${WORK_DIRECTORY_READY}`] : []),
     ...(request.inventory ? [`${historyInventoryCommand(node, request.inventory)} || true`] : []),
-    ...(request.browser ? [`${browserProbeCommand(world, node)} || true`] : []),
+    ...(request.browser ? [`${browserProbeCommand(world, node, request.preflight)} || true`] : []),
     ...(request.systemCodexConfig ? [`if [ -e '/etc/codex' ]; then printf '\\n%s\\n' ${SYSTEM_CODEX_CONFIG}; fi`] : []),
     ...(request.acpSession ? [`if [ -r ${quote(acpSessionDigestFile(request.acpSession.home, request.acpSession.session))} ]; then printf '\\n%s%s\\n' ${quote(ACP_SESSION_MARKER)} "$(head -c 64 ${quote(acpSessionDigestFile(request.acpSession.home, request.acpSession.session))})"; fi`] : []),
     // Never fails the bootstrap: the launcher resolves the package again and reports.
@@ -1087,6 +1110,10 @@ export function spawnRemoteAgentProcess(opts: {
   relay?: { script: string; socket: string };
   /** Shell run once the CLI is resolved (as "$bin"), before it is started. */
   prelude?: string;
+  /** Concurrent agents: `[agent-ns, spec]` (src/world/agent-namespace.ts). The
+   * launcher execs through it, so the agent keeps this pid in its own mount
+   * namespace; a helper that is gone (or fails) runs the agent as before. */
+  wrapper?: string[];
 }): RemoteSpawnedProcess {
   const executable = remoteAgentCommand(opts.provider, opts.command, opts.args);
   const home = opts.home ?? opts.env[opts.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']!;
@@ -1185,6 +1212,11 @@ export function spawnRemoteAgentProcess(opts: {
     // PTY streams that coalesce partial output.
     trace('protocol-ready'),
     "printf '\\036KARMAX_AGENT_%s\\036\\n' READY",
+    ...(opts.wrapper?.length ? [
+      // A set-user-ID helper drops these from its environment: pass them on.
+      `set --; for v in ${SETUID_DROPPED_ENV.join(' ')}; do val=$(printenv "$v") && set -- "$@" "$v=$val"; done`,
+      `[ -u ${quote(opts.wrapper[0]!)} ] && [ -r ${quote(opts.wrapper[1] ?? '/')} ] && exec ${opts.wrapper.map(quote).join(' ')} -- env "$@" ${commandLine} 2>${quote(stderr)}`,
+    ] : []),
     `exec ${commandLine} 2>${quote(stderr)}`,
   ].join('; ');
   // Never type the launcher itself. Providers type the PTY command into an
@@ -1199,6 +1231,10 @@ export function spawnRemoteAgentProcess(opts: {
   return new RemoteSpawnedProcess(opts.world, `exec sh ${quote(launcher)}`, opts.cwd, opts.env, opts.signal,
     stderr, startupTrace, { path: relative, script: `rm -f -- "$0"; ${shell}\n` }, packageSpec);
 }
+
+/** Variables glibc removes from a set-user-ID program's environment. */
+const SETUID_DROPPED_ENV = ['TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'TZDIR', 'LOCPATH', 'NLSPATH', 'GCONV_PATH', 'HOSTALIASES',
+  'LOCALDOMAIN', 'RES_OPTIONS', 'RESOLV_HOST_CONF', 'MALLOC_ARENA_MAX', 'GLIBC_TUNABLES'];
 
 export class RemoteSpawnedProcess extends EventEmitter {
   readonly stdin: Writable;
@@ -1436,6 +1472,27 @@ function configFiles(root: string): Array<{ relative: string; content: Buffer }>
  * sandbox can be seeded with it (a login sandbox: src/agent/login-sandbox.ts). */
 export function hostHoldsSession(root: string, provider: Provider, session: string): boolean {
   try { return hostHistoryFiles(root, provider, session).length > 0; } catch { return false; }
+}
+
+/**
+ * Whether Claude Code can resume `session` on the login whose host home is
+ * `configHome`: the host holds its transcript (the turn's harness reads it, or
+ * a sandbox is seeded with it), or, in a cloud world, the sandbox's home for
+ * that login does (an attempt cut off before its history came back to the
+ * host). A sandbox that cannot be asked counts as holding it: the turn then
+ * resumes, or fails on the sandbox, as it would have.
+ */
+export async function claudeHomeHoldsSession(world: World, configHome: string, session: string): Promise<boolean> {
+  if (hostHoldsSession(configHome, 'claude', session)) return true;
+  if (!isRemoteAgentWorld(world)) return false;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) return true;
+  const projects = path.posix.join(world.handle.root, remoteAgentHomeRelative('claude', configHome), 'projects');
+  try {
+    const found = await world.exec('find', [projects, '-maxdepth', '2', '-name', `${session}.jsonl`, '-print', '-quit']);
+    // find: 0 searched, 1 the directory is not there (no session was ever made in it).
+    if (found.code !== 0 && found.code !== 1) return true;
+    return found.stdout.trim().length > 0;
+  } catch { return true; }
 }
 
 /**
@@ -1737,6 +1794,9 @@ interface BrowserProbe {
   baked: boolean;
   /** Digest of the CDP launcher the world holds, if any. */
   launcher?: string;
+  /** The launcher's own check (KARMAX_CDP_PREFLIGHT), run when asked and the world holds this
+   * release's launcher: `blocked` says why its browser cannot start, if no retry would change it. */
+  preflight?: { blocked?: string };
 }
 
 const BROWSER_ROOT = `${REMOTE_ROOT}/tools/browser-${PLAYWRIGHT_VERSION}`;
@@ -1756,7 +1816,7 @@ const relaySource = (name: string) => fs.readFileSync(fileURLToPath(new URL(`../
 // executables it names, the baked alternative and the launcher's digest.
 const REMOTE_BROWSER_PROBE = String.raw`
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [marker, launcher, versionsJson, ...shipped] = process.argv.slice(1);
+const [marker, launcher, versionsJson, preflightJson, ...shipped] = process.argv.slice(1);
 const versions = JSON.parse(versionsJson);
 const executable = (file) => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
 let ready;
@@ -1771,12 +1831,23 @@ const baked = !ready && executable('/opt/karmax/bin/playwright-mcp') && executab
   && fs.existsSync('/opt/karmax/smoke.mjs');
 let digest;
 try { const hash = crypto.createHash('sha256'); for (const file of [launcher, ...shipped]) hash.update(fs.readFileSync(file)).update('\0'); digest = hash.digest('hex'); } catch {}
-process.stdout.write('\n${BROWSER_MARKER}' + JSON.stringify({ ...(ready ? { ready } : {}), baked, ...(digest ? { launcher: digest } : {}) }) + '\n');
+// Only this release's launcher is asked (an older one would start its browser): it reads, starts nothing.
+const ask = JSON.parse(preflightJson);
+let preflight;
+if (ask && digest === ask.digest) try {
+  const out = require('node:child_process').execFileSync(process.execPath, [launcher], { timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, ...ask.env } }).toString();
+  const answer = JSON.parse(out.trim().split('\n').pop());
+  preflight = typeof answer?.blocked?.message === 'string' ? { blocked: answer.blocked.message } : {};
+} catch {}
+process.stdout.write('\n${BROWSER_MARKER}' + JSON.stringify({ ...(ready ? { ready } : {}), baked, ...(digest ? { launcher: digest } : {}),
+  ...(preflight ? { preflight } : {}) }) + '\n');
 `;
 
-function browserProbeCommand(world: World, node: string): string {
+function browserProbeCommand(world: World, node: string, preflight = false): string {
   return [node, '-e', REMOTE_BROWSER_PROBE, path.posix.join(world.handle.root, BROWSER_MARKER_FILE),
     path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS),
+    JSON.stringify(preflight ? { digest: launcherUnitDigest(), env: preflightEnv(world) } : null),
     ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name))].map(quote).join(' ');
 }
 
@@ -1787,9 +1858,28 @@ function parseBrowserProbe(stdout: string): BrowserProbe | undefined {
   const ready = probe?.ready;
   if (typeof probe?.baked !== 'boolean' || (probe.launcher !== undefined && typeof probe.launcher !== 'string')
     || (ready !== undefined && !['chromium', 'bin', 'cache'].every((key) => typeof ready?.[key] === 'string'))) return undefined;
+  const blocked = probe.preflight?.blocked;
   return { baked: probe.baked, ...(ready ? { ready: { chromium: ready.chromium, bin: ready.bin, cache: ready.cache } } : {}),
-    ...(probe.launcher ? { launcher: probe.launcher } : {}) };
+    ...(probe.launcher ? { launcher: probe.launcher } : {}),
+    ...(probe.preflight && typeof probe.preflight === 'object' ? { preflight: typeof blocked === 'string' ? { blocked: boundedReason(blocked) } : {} } : {}) };
 }
+
+/** A reason the sandbox wrote: one bounded line, for the agent and its conversation. */
+const boundedReason = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 300);
+
+/** Digest of the launcher and the relay files it starts, as this release ships them (and the probe measures them). */
+let unitDigest: string | undefined;
+function launcherUnitDigest(): string {
+  if (unitDigest) return unitDigest;
+  const hash = crypto.createHash('sha256');
+  for (const text of [cdpLauncherSource(), ...RELAY_FILES.map(relaySource)]) hash.update(Buffer.from(text)).update('\0');
+  return unitDigest = hash.digest('hex');
+}
+const browserProfile = (world: World) => path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile');
+/** What the launcher's preflight reads: the port, the profile and the owner record its browser keeps (KEEP_ALIVE),
+ * as browserServers gives them, so tavya's own browser from an earlier turn is its own, never a blocker. */
+const preflightEnv = (world: World): Record<string, string> => ({ KARMAX_CDP_PREFLIGHT: '1', KARMAX_CDP_PORT: String(DEFAULT_CDP_PORT),
+  KARMAX_CDP_KEEP_ALIVE: '1', KARMAX_CDP_USER_DATA_DIR: browserProfile(world) });
 
 /** The browser MCP servers for this world, rewritten to sandbox-local, pinned
  * executables. Readiness is established once per turn (LT-22): by the
@@ -1804,13 +1894,42 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
     if (browserFailures.has(error) && !lostConnection(error)) throw error;
     return undefined;
   });
+  const prewarmed = !!tools;
+  let probe: BrowserProbe | undefined;
   if (!tools) {
-    const ready = timed('bootstrap.browser.ready', async () => readyBrowser(world, bin,
-      parseBrowserProbe((await world.exec('bash', ['-c', browserProbeCommand(world, bin ? path.posix.join(bin, 'node') : 'node')])).stdout)));
+    const ready = timed('bootstrap.browser.ready', async () => {
+      probe = parseBrowserProbe((await world.exec('bash', ['-c',
+        browserProbeCommand(world, bin ? path.posix.join(bin, 'node') : 'node', browser === 'chrome-devtools')])).stdout);
+      return readyBrowser(world, bin, probe);
+    });
     if (entry) entry.browser = ready;
     tools = await ready;
   }
-  return browserServers(world, browser, tools, bin);
+  const servers = browserServers(world, browser, tools, bin);
+  if (browser === 'chrome-devtools') {
+    // The probe asked the launcher when the world held this release's; else (it was just shipped) ask it now.
+    const reason = prewarmed && entry?.blocker ? await entry.blocker.catch(() => undefined)
+      : probe?.preflight ? probe.preflight.blocked : await browserBlocker(world, bin);
+    if (reason) throw new AgentToolBlocked(browser, reason);
+  }
+  return servers;
+}
+
+/**
+ * The launcher's own check (KARMAX_CDP_PREFLIGHT, chrome-cdp-launcher.mjs
+ * `blocker`): why its browser cannot start, when no retry would change that
+ * (another process holds its port or profile), else undefined. Reads only. A
+ * check that cannot run says nothing: the launcher then fails as it did, and
+ * the turn is retried once without it (AgentToolsUnavailable).
+ */
+async function browserBlocker(world: World, runtimeBin: string | undefined): Promise<string | undefined> {
+  const result = await world.exec(runtimeBin ? path.posix.join(runtimeBin, 'node') : 'node', [path.posix.join(world.handle.root, CDP_LAUNCHER)],
+    { env: preflightEnv(world), timeoutMs: 20_000 }).catch(() => undefined);
+  const line = result?.stdout.split('\n').reverse().find((candidate) => candidate.startsWith('{'));
+  try {
+    const message = JSON.parse(line ?? '')?.blocked?.message;
+    return typeof message === 'string' && message.trim() ? boundedReason(message) : undefined;
+  } catch { return undefined; }
 }
 
 /** Provider templates are the fast path; this sandbox-local installation is the
@@ -1818,15 +1937,14 @@ export async function ensureRemoteBrowser(world: World, browser: BrowserKind, ru
  * the actual guarantee: a world is never handed to an agent with a configured
  * browser MCP that cannot start its browser. The marker and the CDP launcher
  * are written only when the probe found them missing or different. */
-async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe): Promise<BrowserTools> {
-  const launcher = cdpLauncherSource();
+async function readyBrowser(world: World, runtimeBin: string | undefined, probe?: BrowserProbe,
+  /** Told when this release's launcher is in place, before the browser's repair ends (its preflight may run then). */
+  onLauncher?: (written: Promise<unknown>) => void): Promise<BrowserTools> {
   // The launcher and the relay files it starts are one unit: any of them changed or missing writes them all.
-  const shipped = [launcher, ...RELAY_FILES.map(relaySource)];
-  const unitDigest = crypto.createHash('sha256');
-  for (const text of shipped) unitDigest.update(Buffer.from(text)).update('\0');
-  const launcherWrite = probe?.launcher === unitDigest.digest('hex') ? undefined
-    : Promise.all([world.writeFile(CDP_LAUNCHER, launcher), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name)))]);
+  const launcherWrite = probe?.launcher === launcherUnitDigest() ? undefined
+    : Promise.all([world.writeFile(CDP_LAUNCHER, cdpLauncherSource()), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name)))]);
   launcherWrite?.catch(() => undefined);
+  onLauncher?.(launcherWrite ?? Promise.resolve());
   const tools = probe?.ready ?? await repairBrowser(world, runtimeBin, probe);
   if (!probe?.ready) await world.writeFile(BROWSER_MARKER_FILE, JSON.stringify({ ...tools, ...BROWSER_VERSIONS }));
   await launcherWrite;
@@ -1952,7 +2070,7 @@ function browserServers(world: World, browser: BrowserKind, tools: BrowserTools,
       // A human approval ends the provider/MCP turn, not the browser session.
       // The task-isolated world owns this process and its private profile.
       KARMAX_CDP_KEEP_ALIVE: '1',
-      KARMAX_CDP_USER_DATA_DIR: path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile'),
+      KARMAX_CDP_USER_DATA_DIR: browserProfile(world),
       // Browsing through the task's person's computer (wiki features/browsing-relay).
       KARMAX_RELAY_PROXY: path.posix.join(world.handle.root, RELAY_DIR, 'world-proxy.mjs'),
       KARMAX_RELAY_SESSION: path.posix.join(world.handle.root, RELAY_SESSION_FILE),

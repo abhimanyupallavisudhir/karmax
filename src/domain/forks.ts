@@ -1,5 +1,5 @@
 import type { AgentSpec, Message } from './types.js';
-import { MAIN_AGENT } from './participants.js';
+import { MAIN_AGENT, participantLabel } from './participants.js';
 /**
  * A task-agent fork is stored on the NEW task as `resumeFrom.taskId`. Agent
  * specs appear in several parameter fields (Do/Merge overrides and nested
@@ -29,6 +29,29 @@ export function forkSourceRole(resumeFrom: { role?: string }, role: string): str
   return resumeFrom.role ?? (role === 'agent' ? 'do' : role);
 }
 
+/**
+ * What a Responder or Reviewer forked from ANOTHER task's agent is told at the
+ * start of every turn, before anything else it reads (#1391). It carries that
+ * agent's whole conversation and habits; told only once, in its system prompt,
+ * a forked Responder took its own tool errors (it cannot edit its source's
+ * Notes or Status card) as proof that it was the task's agent impersonating
+ * its source, retracted a correct answer and asked a person. Undefined for any
+ * other agent, or a fork of the task's own agent.
+ */
+export function forkedRoleNotice(role: string, task: number | string, from: { taskId?: string; role?: string } | undefined,
+  source: { num?: number | null; lastView?: { participants?: Array<{ key: string }> } } | undefined, taskId: string): string | undefined {
+  if ((role !== 'responder' && role !== 'confirm') || !from?.taskId || from.taskId === taskId) return undefined;
+  const origin = `#${source?.num ?? from.taskId}`;
+  const agent = participantLabel(forkSourceRole(from, role), source?.lastView?.participants?.map((p) => p.key));
+  const head = `You are task #${task}'s ${role === 'responder' ? 'Responder' : 'Reviewer'}, forked from task ${origin}'s ${agent}: `
+    + `what came before this turn happened there, as that agent. Here you are not it.`;
+  const part = role === 'responder'
+    ? ' Answer the question you were asked by your reply: it goes straight back to the agent that asked. If only a person can answer, escalate it to them.'
+    : ' Review this task\'s work and decide with confirm_decision: "confirm", "revise" with what to change, or "reject".';
+  return `${head}${part} Task ${origin}'s working memory and Status card are not yours to edit here: your tools act on task #${task}, `
+    + `so they refuse edits to ${origin}'s. A refusal means only that, not that you are someone else.`;
+}
+
 /** The harness, model and effort a fork of an agent starts on: the agent that
  * last ran its session (`ran`, from the turn or session record), else the
  * source's configured agent (`configured`). Only that agent can take the
@@ -43,6 +66,18 @@ export function forkedAgent(ran: Partial<AgentSpec> | undefined, configured: Par
   return pick({ provider: ran.provider, model: configured.model, effort: ran.effort ?? configured.effort });
 }
 export type AgentChoice = Pick<AgentSpec, 'provider'> & Partial<Pick<AgentSpec, 'model' | 'effort'>>;
+
+/** A fork that names no model runs on its source's (`source`, `forkedAgent`):
+ * its harness too when it names none, and its effort when it names none. A
+ * model belongs to its harness, so a fork that names another harness keeps
+ * only what it names, and resolves the rest as any agent does (its role's
+ * Task default, else the harness's). Undefined `source`: the spec as it is.
+ * Mirrors `agentRuns` in web/app.js. */
+export function inheritForkAgent<T extends Partial<AgentSpec>>(spec: T, source: AgentChoice | undefined): T {
+  if (spec.model || !source?.provider || (spec.provider && spec.provider !== source.provider)) return spec;
+  return { ...spec, provider: source.provider, ...(source.model ? { model: source.model } : {}),
+    ...(!spec.effort && source.effort ? { effort: source.effort } : {}) };
+}
 
 /** Where a fork at a message ("Fork from here") leaves its source. */
 export interface ForkCut {
@@ -142,7 +177,7 @@ export function endedTaskAnswer(view: { stage?: string; status?: string } | unde
 /** What `message_agent` tells the agent that sent a message. */
 export function continuedReply(continuedIn?: { id: string; num?: number }, queued?: boolean): string {
   return continuedIn
-    ? `That task's proposal is confirmed, so its agent continues in a new task: ${continuedIn.num != null ? `#${continuedIn.num} ` : ''}(${continuedIn.id}).`
+    ? `That task's proposal is confirmed, so its agent continues in a fork (a new task that remembers it): ${continuedIn.num != null ? `#${continuedIn.num} ` : ''}(${continuedIn.id}).`
     : queued ? 'message queued: that task is between stages, and its agent gets it as soon as it can take messages'
       : 'message delivered';
 }

@@ -9,7 +9,7 @@
 // The run token it mints (--token-file) reaches the canary organization alone.
 //
 // The organization "Canary" (slug canary) is fully autonomous: its CEO and
-// authorized agent decide what its agents ask for, with no person. It holds its own
+// Authorizer decide what its agents ask for, with no person. It holds its own
 // model keys and E2B account, and these fixture projects:
 //   Land          tavya-hosted repository canary-land, agent Reviewer, one branch per task
 //   Land several  canary-several, agent Reviewer, several branches per task
@@ -36,7 +36,7 @@ function parseArgs(argv) {
 
 const say = (text) => console.log(text);
 
-/** The organization's goal, as its agents and its authorized agent read it (a default page of its wiki). */
+/** The organization's goal, as its agents and its Authorizer read it (a default page of its wiki). */
 export const GOALS_PAGE = `---
 name: What this organization is for
 description: "Read before deciding any request in this organization: its only goal is tavya's canary checks."
@@ -74,7 +74,7 @@ export async function setup(options, env = process.env) {
   const api = new Api({ url: options.url, token: env.CANARY_SETUP_TOKEN });
   if (!env.CANARY_SETUP_TOKEN) fail('CANARY_SETUP_TOKEN is required');
 
-  // The organization, autonomous from the start (its CEO project gets the authorized agent).
+  // The organization, autonomous from the start (its CEO project gets the Authorizer).
   let org = (await api.get('/api/organizations')).find((candidate) => candidate.slug === CANARY_ORG.slug);
   if (!org) {
     org = await api.post('/api/organizations', { name: CANARY_ORG.name, slug: CANARY_ORG.slug, autonomous: true });
@@ -106,7 +106,7 @@ export async function setup(options, env = process.env) {
     await api.put(`${orgPath}/world-providers/e2b`, { apiKey: env.E2B_API_KEY, name: 'E2B (canary)', enabled: true });
     say('E2B connected');
   }
-  // Every agent of the organization (its CEO, authorized agent forks, sub-tasks) on the cheapest capable model.
+  // Every agent of the organization (its CEO, Authorizer forks, sub-tasks) on the cheapest capable model.
   await api.put(`/api/profiles?organizationId=${org.id}`, { role: 'do', ...MODELS.claude, mcpConnections: [] });
 
   const projects = async () => api.get(`${orgPath}/projects`);
@@ -149,7 +149,7 @@ export async function setup(options, env = process.env) {
     } else say(`the CEO ${coordinatorTaskId} runs`);
   } else say('no CEO found: the organization is not autonomous');
 
-  // What the organization is for, in its wiki: its authorized agent approves "what a task needs for work that serves the
+  // What the organization is for, in its wiki: its Authorizer approves "what a task needs for work that serves the
   // organization's goals (the wiki …)", so the goal must say what canary tasks legitimately need.
   await api.put(`${orgPath}/wiki/page`, { path: 'canary-goals', kind: 'skill', content: GOALS_PAGE })
     .then(() => say('wrote the organization wiki page canary-goals'), (error) => say(`could not write the goals page: ${error.message}`));

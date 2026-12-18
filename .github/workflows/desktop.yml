@@ -1,6 +1,6 @@
 name: Desktop
 
-# The desktop apps for Mac and Linux (desktop/, Electron; wiki features/desktop-apps).
+# The desktop apps for Mac, Windows and Linux (desktop/, Electron; wiki features/desktop-apps).
 # Every push/PR that touches desktop/ tests the app (unit tests, and the app
 # itself driven under Xvfb against a local gateway) and builds the Linux
 # AppImage and .deb. The Mac build runs only when Mac-specific files changed or
@@ -11,6 +11,20 @@ name: Desktop
 # notarized, since an unsigned Mac app neither opens without a fight nor updates.
 # Each signing step checks its secrets and skips with a notice naming the
 # missing ones. Secrets and where they come from: desktop/README.md.
+# tavya in Finder (desktop/macos over the sync engine desktop/sync): the linux job
+# tests the engine (cargo test) when desktop/sync changed; the mac job builds it for
+# both architectures, runs the extension's XCTest suite, and embeds the File
+# Provider extension in the app (signed only with its profiles). The engine against
+# a real server (tests/files-sync-engine.test.ts) runs in CI on every change, since
+# the server's routes are its contract.
+# tavya in File Explorer (desktop/sync/windows, the Cloud Files layer over the same
+# engine): the windows job runs on every change here — the engine's tests on
+# Windows, the layer end to end on a real sync root (cargo test: unpackaged), the
+# NSIS installer installed silently, and the MSIX installed with a test certificate
+# and the same end-to-end run inside it (package identity). The direct download is
+# signed only when WIN_CSC_LINK exists (none yet: CEO 2026-12-17, the Store route);
+# the MSIX goes to the Store, which signs it (never submitted from here).
+
 
 on:
   workflow_dispatch:
@@ -23,12 +37,28 @@ on:
         description: Console URL the app opens (TAVYA_URL)
         type: string
         default: https://tavya.io
+      mac:
+        description: Build the Mac app too (always when releasing)
+        type: boolean
+        default: true
+      mac_signed:
+        description: Sign and notarize the Mac app without releasing (a dry run of a release's Mac files, profiles included)
+        type: boolean
+        default: false
+      benchmark:
+        description: Measure tavya in File Explorer at size (100,000 files, 10,000 log rows, 5 GiB)
+        type: boolean
+        default: false
+      store_screens:
+        description: Shoot the Microsoft Store's File Explorer picture (1366×768; artifact tavya-desktop-store-screens, and in the log)
+        type: boolean
+        default: false
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -59,6 +89,7 @@ jobs:
       pull-requests: read
     outputs:
       mac: ${{ steps.filter.outputs.mac }}
+      sync: ${{ steps.filter.outputs.sync }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,15 +99,25 @@ jobs:
         with:
           filters: |
             mac:
+              - 'desktop/macos/**'
+              - 'desktop/sync/**'
+              - 'desktop/scripts/finder.cjs'
+              - 'desktop/src/plugins/finder.cjs'
               - 'desktop/build/entitlements.mac.plist'
               - 'desktop/build/icon-mac.png'
               - 'desktop/electron-builder.config.cjs'
               - 'desktop/package.json'
               - 'desktop/package-lock.json'
               - '.github/workflows/desktop.yml'
+            sync:
+              - 'desktop/sync/**'
+              - '.github/workflows/desktop.yml'
 
   linux:
     name: linux (test, AppImage + .deb)
+    needs: changes
+    # Also on a manual run, when `changes` is skipped.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -100,14 +141,29 @@ jobs:
       - name: Unit tests
         working-directory: desktop
         run: npm test
+      - name: Sync engine cache
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sync == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-linux-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-linux-
+      # The engine's own tests (an in-memory tavya and a minimal HTTP server), only when the engine changed.
+      - name: Sync engine (cargo test)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sync == 'true'
+        working-directory: desktop/sync
+        run: cargo test --locked -p tavya-sync -p tavya-cloud-files
       # The end-to-end test boots a real gateway from the repository's own code.
       - name: Install the server (for the end-to-end test)
         run: npm ci --no-audit --no-fund && npm rebuild node-pty
       # The runner has Chrome's libraries (Electron needs the same); add a display, a key presser and FUSE 2 (AppImages).
+      - uses: ./.github/actions/apt-sources
       - name: Display
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q xvfb xdotool
+          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -q && sudo apt-get install -y -q xvfb xdotool'
           sudo apt-get install -y -q libfuse2t64 || sudo apt-get install -y -q libfuse2
       - name: The app, end to end (Xvfb, against a local gateway)
         run: xvfb-run -a npx vitest run tests/desktop-app.electron.test.ts tests/offline-files.electron.test.ts tests/stylesheet-heal.electron.test.ts
@@ -133,7 +189,7 @@ jobs:
     name: mac (universal DMG)
     needs: changes
     # `changes` is skipped on manual runs, so don't let that skip this job.
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.mac == 'true') }}
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && (inputs.mac || inputs.release || inputs.mac_signed)) || needs.changes.outputs.mac == 'true') }}
     runs-on: macos-15
     # Notarization waits for Apple; a team's first submissions can take hours
     # (the first 1.0.1 run was still "In Progress" at 60 minutes).
@@ -154,11 +210,25 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      # Signing and notarizing only for a release: a pull request's build needs neither.
+      - name: Sync engine cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-mac-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-mac-
+      # The engine for Apple silicon and Intel, its Swift bindings, the extension's XCTest suite (the File Provider
+      # layer driving the real engine over an in-memory project), the universal extension and the app's native module.
+      - name: tavya in Finder (engine, XCTest, extension)
+        run: macos/build.sh test
+      # Signing and notarizing only for a release, or a manual dry run of one (mac_signed: the same signed, notarized
+      # files, profiles and Finder extension included, as an artifact; nothing published): a pull request's build needs neither.
       - name: Signing certificate
         id: sign
         env:
-          RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+          RELEASE: ${{ github.event_name == 'workflow_dispatch' && (inputs.release || inputs.mac_signed) }}
           MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         working-directory: .
@@ -208,10 +278,11 @@ jobs:
           fi
       # Universal links (applinks:<console host>) are a restricted entitlement:
       # without a Developer ID provisioning profile the app is built without them.
-      - name: Provisioning profile (universal links)
+      - name: Provisioning profiles (universal links, tavya in Finder)
         if: steps.sign.outputs.signed == 'true'
         env:
           MAC_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_PROVISIONING_PROFILE_BASE64 }}
+          MAC_FINDER_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_FINDER_PROVISIONING_PROFILE_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         working-directory: .
         run: |
@@ -225,6 +296,13 @@ jobs:
           fi
           printf '%s' "$MAC_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya.provisionprofile"
           { echo "MAC_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya.provisionprofile"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
+          # tavya in Finder: the extension's own Developer ID profile (App ID io.tavya.app.finder, app group group.io.tavya.sync).
+          if [ -n "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" ]; then
+            printf '%s' "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya-finder.provisionprofile"
+            echo "MAC_FINDER_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya-finder.provisionprofile" >> "$GITHUB_ENV"
+          else
+            echo "::notice title=No Finder extension::Missing secret: MAC_FINDER_PROVISIONING_PROFILE_BASE64 (see desktop/README.md § tavya in Finder). The app is released without Add to Finder."
+          fi
       - name: Build universal DMG and zip
         run: npm run dist:mac
       # electron-builder notarizes and staples the app but not the DMG around it,
@@ -258,6 +336,24 @@ jobs:
         run: |
           app="dist/mac-universal/tavya.app"
           lipo -archs "$app/Contents/MacOS/tavya"
+          # tavya in Finder, when embedded: a universal extension the system can read, and the app's native module.
+          appex="$app/Contents/PlugIns/TavyaFinder.appex"
+          if [ -d "$appex" ]; then
+            echo "::notice title=tavya in Finder::embedded ($(codesign -dv "$appex" 2>&1 | grep -m1 '^Authority=' || echo 'ad-hoc'))"
+            lipo -archs "$appex/Contents/MacOS/TavyaFinder"
+            plutil -extract NSExtension.NSExtensionPointIdentifier raw "$appex/Contents/Info.plist"
+            codesign --display --entitlements - "$appex"
+            lipo -archs "$app/Contents/Resources/tavya-finder.node"
+            if [ "$SIGNED" = true ]; then
+              # A Developer ID extension carries its own profile, and the app and it claim the same app group.
+              security cms -D -i "$appex/Contents/embedded.provisionprofile" > "$RUNNER_TEMP/finder-profile.plist"
+              /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.security.application-groups' "$RUNNER_TEMP/finder-profile.plist"
+              entitlements="$(codesign -d --entitlements - --xml "$app" 2>/dev/null)"
+              [[ "$entitlements" == *group.io.tavya.sync* ]] || { echo "::error::the app does not claim group.io.tavya.sync"; exit 1; }
+            fi
+          else
+            echo "::notice title=No tavya in Finder::This build has no Finder extension (signed builds need both provisioning profiles: desktop/README.md § tavya in Finder)."
+          fi
           if [ "$SIGNED" = true ]; then
             codesign --verify --deep --strict --verbose=2 "$app"
             if [ "$NOTARIZED" = true ]; then
@@ -282,16 +378,307 @@ jobs:
       - name: Remove signing material
         if: always()
         working-directory: .
-        run: rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/tavya.provisionprofile"
+        run: rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/tavya.provisionprofile" "$RUNNER_TEMP/tavya-finder.provisionprofile"
+
+  windows:
+    name: windows (Cloud Files, NSIS + MSIX)
+    needs: changes
+    # Also on a manual run, when `changes` is skipped.
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Sync engine cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/sync/target
+          key: sync-windows-${{ hashFiles('desktop/sync/Cargo.lock') }}
+          restore-keys: sync-windows-
+      # The engine's own tests on Windows, then the Cloud Files layer end to end on a real sync root registered by this
+      # (unpackaged) process: list, hydrate whole and by range, pin and unpin, edit, rename, delete, a Word-style save,
+      # tavya's changes, a conflict, a full storage and lost write access (desktop/sync/windows/src/win/selftest.rs).
+      - name: Sync engine and the Cloud Files layer (cargo test)
+        working-directory: desktop/sync
+        timeout-minutes: 20
+        run: cargo test --locked -p tavya-sync -p tavya-cloud-files -- --nocapture
+      # Each check below runs even when one before it failed (each needs only what it builds), so one run says all.
+      - name: Build tavya-files.exe
+        if: ${{ !cancelled() }}
+        working-directory: desktop/sync
+        run: cargo build --locked --release -p tavya-cloud-files
+      - name: Install the app
+        if: ${{ !cancelled() }}
+        run: npm ci --no-audit --no-fund
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: npm test
+      # The direct download (NSIS) is signed only for a release and only with a certificate (none yet: the CEO chose
+      # the Store, which signs the MSIX itself; desktop/README.md § Windows signing names the secrets and their rotation).
+      - name: Signing certificate (direct download)
+        id: sign
+        env:
+          RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [ "$RELEASE" = true ] && [ -n "$WIN_CSC_LINK" ] && [ -n "$WIN_CSC_KEY_PASSWORD" ]; then
+            { echo "WIN_CSC_LINK=$WIN_CSC_LINK"; echo "WIN_CSC_KEY_PASSWORD=$WIN_CSC_KEY_PASSWORD"; } >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$RELEASE" = true ]; then
+            echo "::notice title=Windows installer not signed::Missing secrets: WIN_CSC_LINK, WIN_CSC_KEY_PASSWORD (see desktop/README.md § Windows signing). The installer is built unsigned: SmartScreen warns on it."
+          fi
+          echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+          echo "signed=false" >> "$GITHUB_OUTPUT"
+      - name: Build the installer (NSIS) and the MSIX
+        id: build
+        if: ${{ !cancelled() }}
+        run: npm run dist:win
+      # As a person installs it: silently, per user, no administrator; tavya-files.exe beside the app answers.
+      - name: The installer installs, and File Explorer sync is there
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          setup=(dist/*-setup-x64.exe)
+          "${setup[0]}" /S
+          for _ in $(seq 1 60); do [ -f "$LOCALAPPDATA/Programs/tavya/resources/tavya-files.exe" ] && break; sleep 2; done
+          ls "$LOCALAPPDATA/Programs/tavya"
+          "$LOCALAPPDATA/Programs/tavya/resources/tavya-files.exe" status | tee "$RUNNER_TEMP/status.json"
+          node -e "const s = require(process.argv[1]); if (!s.available) { console.error(s); process.exit(1) }" "$RUNNER_TEMP/status.json"
+      # What the Store submission declares (desktop/store/microsoft-store.md § Capabilities): the MSIX's manifest, printed, and
+      # checked to hold only runFullTrust and the extensions listed there, so a change can't add one unnoticed.
+      - name: The MSIX declares only what the Store submission says
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $appx = Get-ChildItem dist\*.appx | Select-Object -First 1
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($appx.FullName)
+          $reader = New-Object System.IO.StreamReader(($zip.GetEntry('AppxManifest.xml')).Open())
+          $manifest = $reader.ReadToEnd(); $reader.Close(); $zip.Dispose()
+          Write-Output $manifest
+          $capabilities = ([regex]::Matches($manifest, '<(?:\w+:)?Capability Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) -join ','
+          $extensions = ([regex]::Matches($manifest, 'Category="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ','
+          $tasks = ([regex]::Matches($manifest, 'TaskId="([^"]+)" Enabled="(\w+)"') | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value)" } | Sort-Object) -join ','
+          Write-Output "capabilities: $capabilities`nextensions: $extensions`nstartup tasks: $tasks"
+          if ($capabilities -ne 'runFullTrust') { throw "capabilities are $capabilities, not runFullTrust alone (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($extensions -ne 'windows.protocol,windows.startupTask') { throw "extensions are $extensions (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($tasks -ne 'tavyaFiles=true') { throw "startup tasks are $tasks" }
+      # The Store build with the Store's identity (tavya.tavya), installed with a throwaway certificate of its subject (the
+      # Store signs the real one), then the same end-to-end run inside it (Invoke-CommandInDesktopPackage), so
+      # registration, downloads and pins are checked from the MSIX too.
+      - name: The MSIX installs, and syncs with package identity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appx = Get-ChildItem dist\*.appx | Select-Object -First 1
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=5939345C-CF2A-419A-829D-A05F53AFA114' -KeyUsage DigitalSignature -FriendlyName 'tavya test' `
+            -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          $password = ConvertTo-SecureString -String 'test' -Force -AsPlainText
+          Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$($cert.Thumbprint)" -FilePath "$env:RUNNER_TEMP\test.pfx" -Password $password | Out-Null
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\test.cer" | Out-Null
+          Import-Certificate -FilePath "$env:RUNNER_TEMP\test.cer" -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+          $signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          & $signtool sign /fd SHA256 /f "$env:RUNNER_TEMP\test.pfx" /p test $appx.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'signing the test MSIX failed' }
+          Add-AppxPackage -Path $appx.FullName
+          $package = Get-AppxPackage -Name 'tavya.tavya'
+          $package | Format-List Name, Version, PackageFamilyName, InstallLocation
+          # The family name Partner Center reserved: proves the manifest's identity is the Store's.
+          if ($package.PackageFamilyName -ne 'tavya.tavya_2jxewnp7h4kfp') { throw "family $($package.PackageFamilyName) is not the Store's" }
+          $helper = Join-Path $package.InstallLocation 'app\resources\tavya-files.exe'
+          if (-not (Test-Path $helper)) { throw "no $helper" }
+          $report = "$env:RUNNER_TEMP\msix-selftest.json"
+          # Started inside the package (its identity); once more if no report comes (the launch itself is Windows').
+          foreach ($attempt in 1, 2) {
+            Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId 'tavya' -Command $helper `
+              -Args "selftest --folder $env:RUNNER_TEMP\msix$attempt --report $report"
+            $deadline = (Get-Date).AddMinutes(6)
+            while (-not (Test-Path $report) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $report) { break }
+            Write-Output "no report after attempt $attempt; running: $((Get-Process tavya-files -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ', ')"
+            Get-ChildItem "$env:LOCALAPPDATA\Packages\$($package.PackageFamilyName)" -Recurse -Filter provider.log -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "── $($_.FullName)"; Get-Content $_.FullName -Tail 60 }
+            Get-Process tavya-files -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path $report)) { throw 'the self-test in the MSIX wrote no report' }
+          Get-Content $report
+          $result = Get-Content $report -Raw | ConvertFrom-Json
+          if (-not $result.ok) { throw "the self-test in the MSIX failed: $($result.error)" }
+          if (-not $result.report.packaged) { throw 'the self-test did not run with package identity' }
+          # Open at login, as the Store copy sets it (src/autostart.cjs): its startup task, through Windows, on and off.
+          foreach ($change in @('--enable', '--disable')) {
+            $answer = "$env:RUNNER_TEMP\startup$change.json"
+            Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId 'tavya' -Command "$env:ComSpec" `
+              -Args "/c `"`"$helper`" startup $change > `"$answer`"`""
+            $deadline = (Get-Date).AddMinutes(2)
+            while (-not ((Test-Path $answer) -and (Get-Item $answer).Length -gt 0) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 1
+            if (-not (Test-Path $answer)) { throw "startup $change answered nothing" }
+            Get-Content $answer
+            $state = Get-Content $answer -Raw | ConvertFrom-Json
+            if ($state.error) { throw "startup ${change}: $($state.error)" }
+            if ($state.enabled -ne ($change -eq '--enable')) { throw "startup ${change} left the task $($state.state)" }
+          }
+          Remove-AppxPackage -Package $package.PackageFullName
+      # The provider against a real tavya on this Windows: the gateway from this repository's own code (restic's Windows
+      # build for the server's own commands), tests/files-explorer.test.ts driving tavya-files.exe and the file system.
+      # restic's Windows build for the server's own commands (src/world/restic-release.json pins it; the same digest).
+      - uses: ./.github/actions/pinned-download
+        if: ${{ !cancelled() }}
+        with:
+          url: https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip
+          sha256: da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d
+          path: ${{ runner.temp }}/restic.zip
+      - name: Install the server (for the end-to-end test)
+        id: server
+        if: ${{ !cancelled() }}
+        working-directory: .
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          pinned="$(node -p "require('./src/world/restic-release.json').binaries['windows-amd64'].archive")"
+          [ "$pinned" = da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d ] || { echo "::error::restic-release.json moved on: update the Windows restic download above"; exit 1; }
+          powershell -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$RUNNER_TEMP/restic.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP/restic")'"
+          echo "KARMAX_RESTIC=$(cygpath -w "$(ls "$RUNNER_TEMP"/restic/restic*.exe)")" >> "$GITHUB_ENV"
+      - name: tavya in File Explorer against a real server (vitest)
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: .
+        shell: bash
+        env:
+          # The server reads its data with the restic binary here: tavya's own reader is built for the Linux server.
+          KARMAX_RESTIC_NATIVE: '0'
+          TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
+        timeout-minutes: 15
+        run: npx vitest run tests/files-explorer.test.ts
+      # On request (a manual run's `store_screens`, or "[store]" in the pull request's title): the Store's File Explorer picture (desktop/store/microsoft-store.md §
+      # Screenshots), a demo project in Explorer at 1366×768 (the Store's smallest, so its words stay legible); the PNG is the artifact and, base64, in the log between
+      # markers. Never fails the run: a runner without a desktop to shoot only loses the picture.
+      - name: Screen at 1366×768 (Store picture)
+        id: screen
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Add-Type -TypeDefinition @'
+          using System; using System.Runtime.InteropServices;
+          public static class TavyaDisplay {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels; public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency, dmICMMethod, dmICMIntent,
+                dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll")] static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE devmode);
+            [DllImport("user32.dll")] static extern int ChangeDisplaySettings(ref DEVMODE devmode, int flags);
+            public static int Set(int width, int height) {
+              var mode = new DEVMODE(); mode.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              EnumDisplaySettings(null, -1, ref mode); mode.dmPelsWidth = width; mode.dmPelsHeight = height; mode.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref mode, 0);
+            }
+          }
+          '@
+          Write-Output "ChangeDisplaySettings: $([TavyaDisplay]::Set(1366, 768)) (0 = changed)"
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      - name: The Store's File Explorer picture
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        continue-on-error: true
+        working-directory: .
+        shell: bash
+        env:
+          KARMAX_RESTIC_NATIVE: '0'
+          TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
+          TAVYA_STORE_SHOTS: ${{ runner.temp }}\store-screens
+        timeout-minutes: 10
+        run: |
+          npx vitest run tests/store-screens.windows.test.ts
+          for picture in "$RUNNER_TEMP"/store-screens/*.png; do
+            echo "── BEGIN $(basename "$picture") $(wc -c < "$picture") bytes"
+            base64 -w 4000 "$picture"
+            echo "── END $(basename "$picture")"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        with:
+          name: tavya-desktop-store-screens
+          path: ${{ runner.temp }}/store-screens/*.png
+          if-no-files-found: warn
+      # On request (a manual run's `benchmark`, or "[bench]" in the pull request's title): results in the artifact,
+      # committed to benchmarks/results/ by hand.
+      - name: Measure tavya in File Explorer (tavya-files bench)
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
+        working-directory: .
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          desktop/sync/target/release/tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder "$USERPROFILE/tavya-bench" | tee "$RUNNER_TEMP/files-explorer.json"
+          node -e "const r = require(process.argv[1]); if (r.error) { console.error(r.error); process.exit(1) }" "$RUNNER_TEMP/files-explorer.json"
+          # Again with Defender's real-time scanning off (this runner only): what antivirus adds to making placeholders
+          # and writing downloads, apart from Windows' own cost. People's PCs scan, so the first run is the one quoted.
+          powershell -NoProfile -Command "Set-MpPreference -DisableRealtimeMonitoring \$true; (Get-MpComputerStatus).RealTimeProtectionEnabled" || true
+          desktop/sync/target/release/tavya-files.exe bench --files 100000 --rows 10000 --big-gib 5 --folder "$USERPROFILE/tavya-bench" | tee "$RUNNER_TEMP/files-explorer-no-realtime-scan.json" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.benchmark) || contains(github.event.pull_request.title, '[bench]')) }}
+        with:
+          name: files-explorer-benchmark
+          path: |
+            ${{ runner.temp }}/files-explorer.json
+            ${{ runner.temp }}/files-explorer-no-realtime-scan.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: tavya-desktop-windows
+          path: |
+            desktop/dist/*-setup-x64.exe
+            desktop/dist/*-setup-x64.exe.blockmap
+            desktop/dist/latest.yml
+          if-no-files-found: error
+          retention-days: 14
+      # For a Store submission (the CEO approves each; never submitted from here).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: tavya-desktop-msix
+          path: desktop/dist/*.appx
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        working-directory: .
+        run: rm -f "$RUNNER_TEMP/test.pfx" "$RUNNER_TEMP/test.cer"
 
   release:
     name: release (GitHub desktop-v<version>)
-    needs: [linux, mac]
+    needs: [linux, mac, windows]
     # Linux files publish alone when the Mac build was skipped or could not be
     # signed (missing secrets: the mac job succeeds, publishable=false), but not
     # when a signed Mac build failed or ran out of time: a published version
     # cannot take its Mac files later (desktop-v1.0.1 went out Linux-only so).
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.release && needs.linux.result == 'success' && needs.mac.result != 'failure' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.release && needs.linux.result == 'success' && needs.mac.result != 'failure' && needs.windows.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -309,7 +696,17 @@ jobs:
           path: assets
       - name: No Mac files
         if: needs.mac.outputs.publishable != 'true'
-        run: echo "::notice title=Linux only::This release has no Mac files (the Mac build was skipped, unsigned or not notarized)."
+        run: echo "::notice title=No Mac files::This release has no Mac files (the Mac build was skipped, unsigned or not notarized)."
+      # The direct-download installer and its update feed (latest.yml). Unsigned until a certificate exists: SmartScreen
+      # warns on it (desktop/README.md § Windows signing). The MSIX is not released here: it goes to the Store.
+      - name: Windows files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tavya-desktop-windows
+          path: assets
+      - name: Unsigned Windows installer
+        if: needs.windows.outputs.signed != 'true'
+        run: echo "::notice title=Windows installer unsigned::SmartScreen warns on it until it is signed (desktop/README.md § Windows signing); the Store's MSIX is signed by Microsoft."
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -324,6 +721,6 @@ jobs:
           (cd assets && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           # Never "latest": that stays the CLI's (src/cli/update.ts links releases/latest).
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" --latest=false \
-            --title "tavya for Mac and Linux $VERSION" \
+            --title "tavya for Mac, Windows and Linux $VERSION" \
             --notes "Download: https://tavya.io/download — installed apps update themselves." \
             assets/*

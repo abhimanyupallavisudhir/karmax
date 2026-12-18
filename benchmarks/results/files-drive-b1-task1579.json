@@ -1,0 +1,119 @@
+{
+  "benchmark": "files-drive-b1",
+  "date": "2026-12-18T13:55:05.378Z",
+  "restic": "0.19.1",
+  "engine": "restic@1",
+  "host": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGb": 8,
+    "node": "v22.16.0"
+  },
+  "corpus": {
+    "files": 1600004,
+    "bytes": 7342520630,
+    "scale": 1,
+    "bytesScale": 0.01,
+    "seed": "tavya",
+    "generator": "scripts/files-drive-corpus.ts",
+    "store": "local disk (LocalObjectStore)",
+    "scaling": "every count and folder as pramana's raw_data (1.6M files); file sizes ×0.01 but the 5 GiB file's (the disk holds ~20 GB, not 200)"
+  },
+  "cold": "a new service (no repository open, no index read), the page cache dropped",
+  "before": "every write restored the whole resource first and was refused past 2 GiB: at this size, refused",
+  "nativeIndex": {
+    "indexBytes": 124062793,
+    "blobs": 1700268,
+    "openMs": 3277.1854889999995,
+    "bytesPerBlob": 73
+  },
+  "runs": 3,
+  "results": {
+    "upload10kFlat": {
+      "result": "version fed658",
+      "coldMs": 4744,
+      "warmMs": 955,
+      "allColdMs": [
+        4917,
+        4442,
+        4744
+      ],
+      "allWarmMs": [
+        879,
+        955,
+        968
+      ]
+    },
+    "upload10kDeep": {
+      "result": "version 97e7b5",
+      "coldMs": 3582,
+      "warmMs": 19,
+      "allColdMs": [
+        3506,
+        3582,
+        3605
+      ],
+      "allWarmMs": [
+        21,
+        19,
+        17
+      ]
+    },
+    "burst300": {
+      "result": "300 uploads, 2 versions",
+      "coldMs": 4149,
+      "allColdMs": [
+        4149
+      ]
+    },
+    "moveFolder": {
+      "result": "flat (100k files) → flat-moved",
+      "coldMs": 3901,
+      "allColdMs": [
+        3901
+      ]
+    },
+    "upload2g": {
+      "result": "123 MiB/s",
+      "coldMs": 22429,
+      "allColdMs": [
+        22429
+      ]
+    },
+    "tailAfter": {
+      "result": "sha256 ok",
+      "coldMs": 3713,
+      "warmMs": 31,
+      "allColdMs": [
+        3796,
+        3713,
+        3483
+      ],
+      "allWarmMs": [
+        31,
+        29,
+        40
+      ]
+    },
+    "list100kAfter": {
+      "result": "100006 entries",
+      "coldMs": 3847,
+      "warmMs": 1,
+      "allColdMs": [
+        4057,
+        3847,
+        3659
+      ],
+      "allWarmMs": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "resticCheck": {
+    "ok": true,
+    "ms": 22905,
+    "says": "[0:15] 100.00%  644 / 644 packs no errors were found"
+  }
+}

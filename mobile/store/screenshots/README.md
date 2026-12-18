@@ -18,4 +18,4 @@ About a minute. It also writes `desktop/` and `contact-sheet.jpg` here (not trac
 | `android/tablet-10/` | Play, 10-inch tablet | 1440×2560 |
 | `android/feature-graphic.png` | Play, feature graphic | 1024×500 |
 
-Each set is the same six scenes, in upload order: For me, answering by voice, Review, Share to tavya, Ask (Siri on iOS; assistant, tile and widget on Android), Available offline. The captions are in `CAPTIONS` in the test; they say only what the app does (see `../listing.md`).
+Each set is the same six scenes, in upload order: For me, answering by voice, Review, Share to tavya, Ask (Siri on iOS; assistant, tile and widget on Android), Keep on this device. The captions are in `CAPTIONS` in the test; they say only what the app does (see `../listing.md`).

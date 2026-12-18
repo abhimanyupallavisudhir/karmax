@@ -4,7 +4,6 @@ import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
-import { RESOLVE_AGENT_ENABLED } from '../src/config/features.js';
 
 /** Repository selection validation before a workflow is started. */
 describe('repository selection validation', () => {

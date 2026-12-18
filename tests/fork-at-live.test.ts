@@ -34,7 +34,7 @@ import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { WorktreeProvider } from '../src/world/worktree.js';
 import { E2BWorldProvider } from '../src/world/e2b.js';
-import { readHostAcpSession } from '../src/agent/remote-acp.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { liveEnabled } from './helpers/live-gate.js';
 
 const { ANTHROPIC_API_KEY, OPENAI_API_KEY, KARMAX_LIVE_CLAUDE_TOKEN } = process.env;
@@ -101,7 +101,7 @@ describe.skipIf(!liveEnabled())('fork at a message, live', () => {
   }
 
   async function sessionText(provider: Provider, session: string): Promise<string> {
-    if (provider === 'opencode') return (CLOUD ? readHostAcpSession('opencode', session) : await exportLocalOpenCodeSession(undefined, session))!.toString();
+    if (provider === 'opencode') return (CLOUD ? readSessionCopy('opencode', session) : await exportLocalOpenCodeSession(undefined, session))!.toString();
     const file = findProviderSession({ provider, session, srcHome: path.join(os.homedir(), `.${provider}`) });
     return fs.readFileSync(file!, 'utf8');
   }

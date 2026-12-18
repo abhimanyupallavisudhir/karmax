@@ -10,6 +10,7 @@
  * Hints are hints: tavya decides what a call may do from the caller's
  * capabilities, never from these.
  */
+import { MEMORY_TOOL_ALIASES } from '../domain/memory-tools.js';
 import { z } from 'zod';
 
 export interface ToolNote {
@@ -52,18 +53,19 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   remove_follow_up_trigger: removes('Stop hearing about something', { idempotent: true }),
   // It deletes the caller's own items too.
   update_status: removes('Update a task’s Status card', { idempotent: true }),
-  read_notes: reads('Read a task’s Notes'),
-  update_notes: changes('Write a task’s Notes'),
+  read_working_memory: reads('Read an agent’s working memory'),
+  update_working_memory: changes('Write an agent’s working memory'),
   long_running: changes('Switch a task’s long-running mode', { idempotent: true }),
   reorder_queue: changes('Reorder a queue', { idempotent: true }),
-  read_wiki: reads('Read a wiki'),
-  search_wiki: reads('Search a wiki'),
+  read_memory: reads('Read Memory'),
+  search_memory: reads('Search Memory'),
+  read_project_files: reads('Read a project’s files'),
   read_task_file: reads('Read another task’s file'),
   list_task_files: reads('List another task’s files'),
   search_task_files: reads('Search another task’s files'),
   search_history: reads('Search a task’s history'),
   read_history: reads('Read a task’s history'),
-  save_skill: changes('Save a skill to the wiki', { idempotent: true }),
+  save_skill: changes('Save a skill to Memory', { idempotent: true }),
   propose_workflow_edit: changes('Propose a workflow change'),
   describe_platform: reads('Describe the API'),
   // Any /api route the caller is authorized for, deletions included.
@@ -102,12 +104,15 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   import_task_branch: changes('Import another task’s branch', { idempotent: true, openWorld: true }),
   refresh_upstream: changes('Fetch the upstream branch', { idempotent: true, openWorld: true }),
   verify_resource_revision: reads('Verify a version of project data'),
+  import_files: changes('Import files from Google Drive or Dropbox', { openWorld: true }),
   propose_project_resource: changes('Propose project data'),
+  propose_environment_change: changes('Propose an environment change'),
   list_github_actions_runs: reads('List GitHub Actions runs', { openWorld: true }),
   list_github_actions_workflows: reads('List GitHub Actions workflows', { openWorld: true }),
   inspect_github_actions_run: reads('Inspect a GitHub Actions run', { openWorld: true }),
   manage_github_actions_run: removes('Re-run or cancel a GitHub Actions run', { openWorld: true }),
   dispatch_github_actions_workflow: changes('Run a GitHub Actions workflow', { openWorld: true }),
+  github: changes('Work on GitHub', { openWorld: true }),
   list_world_providers: reads('List cloud computer providers'),
   computer_route: reads('Preview where a task would run and its price'),
   connect_world_provider: changes('Connect a cloud computer provider', { idempotent: true, openWorld: true }),
@@ -150,9 +155,9 @@ export const TOOL_OUTPUTS: Readonly<Record<string, { schema: z.ZodObject; key?: 
   fork_agent: { key: 'id', schema: z.object({ id: z.string() }) },
   update_status: { schema: z.looseObject({ now: z.string().optional(), items: z.array(z.looseObject({ id: z.string(), title: z.string().optional(),
     section: z.string().optional(), status: z.string().optional(), done: z.boolean().optional() })) }) },
-  read_wiki: { schema: z.looseObject({ scope: z.string().optional(), id: z.string().optional(), path: z.string().optional(), content: z.string().optional(),
+  read_memory: { schema: z.looseObject({ scope: z.string().optional(), id: z.string().optional(), path: z.string().optional(), content: z.string().optional(),
     toc: z.unknown().optional(), tocText: z.string().optional() }) },
-  search_wiki: { schema: z.looseObject({ query: z.string().optional(), hits: z.array(z.unknown()).optional() }) },
+  search_memory: { schema: z.looseObject({ query: z.string().optional(), hits: z.array(z.unknown()).optional() }) },
   describe_platform: { schema: z.looseObject({ note: z.string().optional() }) },
   list_connections: { key: 'connections', schema: z.object({ connections: z.array(z.looseObject({ id: z.string(), label: z.string().optional(),
     status: z.string().optional(), toolkit: z.string().optional() })) }) },
@@ -163,6 +168,11 @@ export const TOOL_OUTPUTS: Readonly<Record<string, { schema: z.ZodObject; key?: 
     network: z.looseObject({}).optional(), organization: z.looseObject({}).optional(), override: z.looseObject({}).optional() }) },
   set_execution_policy: { schema: z.looseObject({}) },
 };
+// Memory's tools by their names from before: the same notes and results as the tools they name.
+for (const [former, current] of Object.entries(MEMORY_TOOL_ALIASES)) {
+  if (TOOL_NOTES[current]) (TOOL_NOTES as Record<string, ToolNote>)[former] = TOOL_NOTES[current]!;
+  if (TOOL_OUTPUTS[current]) (TOOL_OUTPUTS as Record<string, { schema: z.ZodObject; key?: string }>)[former] = TOOL_OUTPUTS[current]!;
+}
 
 /** The structured result for a tool's JSON text: the value, or the value under its key; undefined when it does not fit. */
 export function structuredResult(name: string, text: string): Record<string, unknown> | undefined {

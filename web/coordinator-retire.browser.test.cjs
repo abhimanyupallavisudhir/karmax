@@ -116,7 +116,7 @@ const root = __dirname;
     assert.equal(await dialog.locator('h2').textContent(), 'Retire this CEO?');
     assert.equal((await dialog.locator('p').textContent()).trim(),
       'It stops checking in and waking on messages, and its sub-tasks stop with it; tasks it created keep running.');
-    assert.match(await dialog.locator('.info-dot').getAttribute('title'), /open pull requests close.*new CEO draft.*Restore brings it back/);
+    assert.match(await dialog.locator('.info-dot').getAttribute('title'), /open pull requests close.*Install a new one from the Task store.*Restore brings it back/);
     assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute('data-keep')), true, 'focus starts on Keep');
     await shot('ceo-retire-confirmation.png');
     await dialog.locator('[data-keep]').click();

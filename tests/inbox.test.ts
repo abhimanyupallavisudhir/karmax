@@ -332,6 +332,139 @@ describe.each(storeBackends)('inbox ($name)', ({ name, open }) => {
 });
 
 /**
+ * pramana#292 (2026-12-18): a task asked its person to turn on browsing through
+ * their computer (a relay request with `want: online`) beside an app connection.
+ * The person approved the connection; the task still read "Needs you: approval",
+ * because the turn-on ask was filed as an approval (that nobody can give: it
+ * ticks itself when the relay comes online). It is a step the person takes, so
+ * it is a `needs-you` row of its own, beside any approval, never in place of one.
+ */
+describe.each(storeBackends)('browsing turn-on steps ($name)', ({ open }) => {
+  const turnOn = (taskId: string, requestId = 'rrq_on', owner = 'owner') => ({ taskId, type: 'relay.approval-requested', ts: Date.now(),
+    payload: { requestId, ownerUserId: owner, audience: [`user:${owner}`], ask: 'Turn on browsing through your computer (as Owner)', want: 'online' } });
+  const settled = (taskId: string, requestId = 'rrq_on', type = 'relay.approval-resolved') => ({ taskId, type, ts: Date.now(),
+    payload: { requestId, ownerUserId: 'owner', action: type === 'relay.approval-dismissed' ? 'dismiss' : 'online', by: 'user:owner' } });
+  const kinds = async (f: Awaited<ReturnType<typeof fixture>>, userId = 'owner') =>
+    (await f.inbox(userId)).filter((item) => item.actionable).map((item) => item.kind).sort();
+
+  it('lists a turn-on ask as a step of its own, which the relay coming online ticks', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent(turnOn(f.task.id)));
+      expect((await kinds(f))).toEqual(['needs-you']);
+      const [row] = (await f.inbox('owner'));
+      // What the person reads and hears: a step, in the ask's own words; never "Approve".
+      expect((await f.store.inboxAsks([row!])).get(row!.id)).toBe('Turn on browsing through your computer (as Owner)');
+      expect((await f.store.inboxAlerts([row!])).get(row!.id)?.title).toMatch(/^Turn on browsing for #\d+$/);
+      (await f.store.appendEvent(settled(f.task.id)));
+      expect((await f.inbox('owner'))).toEqual([]);
+    } finally { (await f.store.close()); }
+  });
+
+  it('keeps the step when the approval asked before it is given (pramana#292)', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'connection.requested', ts: Date.now(),
+        payload: { requestId: 'conn_gmail', toolkit: 'gmail', audience: ['user:owner'] } }));
+      (await f.store.appendEvent(turnOn(f.task.id)));
+      expect((await kinds(f))).toEqual(['approval-requested', 'needs-you']);
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'connection.resolved', ts: Date.now(),
+        payload: { requestId: 'conn_gmail', status: 'active' } }));
+      // The approval is given: no "approval" is left, only the step.
+      expect((await kinds(f))).toEqual(['needs-you']);
+      (await f.store.pruneStaleInbox());
+      expect((await kinds(f))).toEqual(['needs-you']);
+      (await f.store.appendEvent(settled(f.task.id)));
+      expect((await kinds(f))).toEqual([]);
+    } finally { (await f.store.close()); }
+  });
+
+  it('keeps an approval asked after the step until it is given, whenever the step ticks', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent(turnOn(f.task.id)));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'permission.approval-requested', ts: Date.now(),
+        payload: { requestId: 'preq_1', recipients: ['owner'] } }));
+      expect((await kinds(f))).toEqual(['approval-requested', 'needs-you']);
+      (await f.store.appendEvent(settled(f.task.id)));
+      expect((await kinds(f))).toEqual(['approval-requested']);
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'permission.approval-resolved', ts: Date.now(),
+        payload: { requestId: 'preq_1', action: 'approve' } }));
+      expect((await kinds(f))).toEqual([]);
+    } finally { (await f.store.close()); }
+  });
+
+  it('drops the step when the person puts it aside (Ignore)', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent(turnOn(f.task.id)));
+      (await f.store.appendEvent(settled(f.task.id, 'rrq_on', 'relay.approval-dismissed')));
+      expect((await kinds(f))).toEqual([]);
+    } finally { (await f.store.close()); }
+  });
+
+  it('does not keep a hold on the same task off the person’s list', async () => {
+    const f = (await fixture(open));
+    try {
+      (await f.store.appendEvent(turnOn(f.task.id)));
+      (await f.view({ status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } }));
+      expect((await kinds(f))).toEqual(['escalated', 'needs-you']);
+      // A build that never listed the hold: the boot backfill lists it beside the step.
+      (await (f.store as any).deleteInbox("taskId=? AND kind='escalated'", [f.task.id]));
+      (await f.store.pruneStaleInbox());
+      expect((await kinds(f))).toEqual(['escalated', 'needs-you']);
+    } finally { (await f.store.close()); }
+  });
+
+  it('moves a turn-on ask an older build filed as an approval to a step at boot, once', async () => {
+    const f = (await fixture(open));
+    try {
+      const db = (f.store as any).db;
+      // As older builds left #292: the approval row, pointed at the turn-on ask,
+      // after the connection beside it was approved.
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'connection.requested', ts: Date.now(),
+        payload: { requestId: 'conn_gmail', toolkit: 'gmail', audience: ['user:owner'] } }));
+      const seq = (await f.store.appendEvent({ ...turnOn(f.task.id), type: 'relay.legacy-placeholder' }));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'connection.resolved', ts: Date.now(), payload: { requestId: 'conn_gmail' } }));
+      (await (f.store as any).deleteInbox('taskId=?', [f.task.id]));
+      (await db.prepare("UPDATE events SET type='relay.approval-requested' WHERE seq=?").run(seq));
+      (await db.prepare(`INSERT INTO inbox (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, readAt)
+        VALUES ('inbox_legacy', ?, 'owner', ?, ?, 'approval-requested', 2, 0, 1, 1000, 2000)`).run(f.organization.id, seq, f.task.id));
+      // A second task whose person was asked for a real approval as well: that approval stays, the step joins it.
+      const both = (await f.other('Both', {}));
+      const legacySeq = (await f.store.appendEvent({ ...turnOn(both.task.id, 'rrq_both'), type: 'relay.legacy-placeholder' }));
+      (await f.store.appendEvent({ taskId: both.task.id, type: 'permission.approval-requested', ts: Date.now(),
+        payload: { requestId: 'preq_both', recipients: ['owner'] } }));
+      (await db.prepare("UPDATE events SET type='relay.approval-requested' WHERE seq=?").run(legacySeq));
+
+      (await f.store.pruneStaleInbox());
+      const first = (await f.inbox('owner'));
+      const rows = (taskId: string) => first.filter((item) => item.taskId === taskId && item.actionable).map((item) => item.kind).sort();
+      expect(rows(f.task.id)).toEqual(['needs-you']);
+      expect(rows(both.task.id)).toEqual(['approval-requested', 'needs-you']);
+      // Moved, not raised again: the row keeps its age and read state, and nobody is notified.
+      const moved = first.find((item) => item.taskId === f.task.id)!;
+      expect(moved).toMatchObject({ id: 'inbox_legacy', createdAt: 1000, unread: false });
+      const deliveries = (await db.prepare('SELECT COUNT(*) n FROM delivery_outbox d JOIN inbox i ON i.id=d.inboxId WHERE i.kind=?').get('needs-you')) as { n: number | string };
+      expect(Number(deliveries.n)).toBe(0);
+
+      // Idempotent: a second boot changes nothing.
+      (await f.store.pruneStaleInbox());
+      const strip = (items: typeof first) => items.map(({ id, kind, taskId, eventSeq, unread, actionable, createdAt }) => ({ id, kind, taskId, eventSeq, unread, actionable, createdAt }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      expect(strip((await f.inbox('owner')))).toEqual(strip(first));
+
+      // Once the relay comes online, both steps go and the real approval stays.
+      (await f.store.appendEvent(settled(f.task.id)));
+      (await f.store.appendEvent(settled(both.task.id, 'rrq_both')));
+      (await f.store.pruneStaleInbox());
+      expect((await f.inbox('owner')).filter((item) => item.actionable).map((item) => [item.taskId, item.kind]))
+        .toEqual([[both.task.id, 'approval-requested']]);
+    } finally { (await f.store.close()); }
+  });
+});
+
+/**
  * Urgency is how loudly an ask asks. The requester states it once; the inbox
  * orders by it before anything else, so the thing that most needs a person is
  * the thing they see first.

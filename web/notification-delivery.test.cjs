@@ -35,9 +35,11 @@ function browser() {
     location: { protocol: 'https:', host: 'example.test' },
     WebSocket: function () { this.close = () => {}; },
     api: async () => { if (response instanceof Error) throw response; return response; },
-    announceInbox: (items) => alerts.push(...items),
-    updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, readAsksOnScreen() {}, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
-    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {},
+    announceInbox: (items, here = new Set()) => alerts.push(...items.map((item) => ({ ...item, here: here.has(item.id) }))),
+    updateBell() {}, refreshForMeCounts() {}, bgRenderMain() {}, scheduleHomeRefresh() {}, async checkMissedAlert() {},
+    // The task on screen, in front of the person: its asks are read as they arrive.
+    readAsksOnScreen() { for (const item of state.inbox) if (state.selected && item.taskId === state.selected) item.unread = false; }, refreshListQuietly() {}, homeEventChangesList: () => false, patchTaskListFromEvent: () => false, patchSubTaskSummaryFromEvent: () => false,
+    LIST_RELOAD_EVENTS: new Set(), setWsOnline() {}, checkConsoleRevision() {}, syncLiveWatch() {}, announceDesktopPush() {}, reportPresence() {},
     refreshTasks: async () => {}, releaseHeldReads() {}, reloadShown: () => { reloads.push('page'); },
     setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   });
@@ -66,6 +68,26 @@ test('escalation websocket event fetches and announces without navigation, and c
   b.respond([ask('phone-confirmation', 'critical')]);
   await b.ctx.loadInbox();
   assert.equal(b.alerts.length, 2);
+});
+
+// #1456: the owner had the task's page open when its agent asked critically,
+// and nothing sounded: the ask was read on arrival, so it was never announced.
+test('an urgent ask about the task on screen still announces; a routine one stays quiet', async () => {
+  const b = browser();
+  b.state.selected = 'task-on-screen';
+  await b.ctx.loadInbox();
+  b.respond([{ ...ask('routine', 'normal'), taskId: 'task-on-screen' }, { ...ask('verify-phone', 'critical'), taskId: 'task-on-screen' },
+    { ...ask('elsewhere', 'high'), taskId: 'other-task' }]);
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.alerts.map((item) => [item.id, item.here]).sort(), [['elsewhere', false], ['verify-phone', true]]);
+  assert.equal(b.state.inbox.find((item) => item.id === 'verify-phone').unread, false, 'still read: it is on screen');
+  // Restated without getting louder: not again. Raised to critical while on screen: again.
+  b.respond([{ ...ask('verify-phone', 'critical'), taskId: 'task-on-screen' }, { ...ask('routine', 'normal'), taskId: 'task-on-screen' }]);
+  await b.ctx.loadInbox();
+  assert.equal(b.alerts.length, 2);
+  b.respond([{ ...ask('verify-phone', 'critical'), taskId: 'task-on-screen' }, { ...ask('routine', 'critical'), taskId: 'task-on-screen' }]);
+  await b.ctx.loadInbox();
+  assert.deepEqual(b.alerts.slice(2).map((item) => [item.id, item.here]), [['routine', true]]);
 });
 
 test('reconnection fetches missed asks; first load and organization switches stay quiet', async () => {

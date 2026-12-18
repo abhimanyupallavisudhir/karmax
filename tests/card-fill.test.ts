@@ -31,7 +31,7 @@ describe('remote secure card fill', () => {
       selectors: { number: '@focused', expiry: '@tab', cvc: '@tab' },
       details: { number: '4242424242424242', cvc: '123', expMonth: 12, expYear: 2030 },
     });
-    expect(result).toEqual({ origin: 'https://checkout.shop.example' });
+    expect(result).toEqual({ origin: 'https://checkout.shop.example', masked: false });
     expect(JSON.stringify(result)).not.toContain('4242424242424242');
     expect(exec).toHaveBeenCalledOnce();
   });
@@ -124,7 +124,7 @@ describe('in-world card fill helper', () => {
 
   it('types each detail into its own field and reports the verified origin', async () => {
     const { value, values } = await fillIn([checkout], { number: '#number', expiry: '#expiry', cvc: '#cvc' });
-    expect(value).toEqual({ origin: 'https://pay.shop.example' });
+    expect(value).toEqual({ origin: 'https://pay.shop.example', masked: true });
     expect(values[0]).toEqual({ '#number': '4242424242424242', '#expiry': '03/31', '#cvc': '123' });
   });
 
@@ -140,6 +140,56 @@ describe('in-world card fill helper', () => {
     expect(values[0]).toEqual({ '#cc': '4242424242424242', '#mm': '03', '#yy': '2031', '#cvv': '123' });
   });
 
+  // #1456: Google Payments' YY box (maxlength=2) kept "20" of 2030, and its form
+  // moved focus on by itself after the number, so a Tab skipped a box.
+  it('types two digits into a year box that takes two', async () => {
+    for (const attributes of [{ maxlength: '2' }, { placeholder: 'YY' }] as Array<Record<string, string>>) {
+      const page = { url: 'https://shop.example/pay', fields: ['#cc', '#mm', '#yy', '#cvv'], attributes: { '#yy': attributes } };
+      const { values } = await fillIn([page], { number: '#cc', expMonth: '#mm', expYear: '#yy', cvc: '#cvv' });
+      expect(values[0]).toEqual({ '#cc': '4242424242424242', '#mm': '03', '#yy': '31', '#cvv': '123' });
+    }
+  });
+
+  it('does not Tab past a box the checkout moved focus to by itself', async () => {
+    const page = { url: 'https://shop.example/pay', fields: ['#cc', '#mm', '#yy', '#cvv', '#street'], advance: ['#cc', '#cvv'],
+      attributes: { '#yy': { maxlength: '2' } } };
+    const { values, calls } = await fillIn([page], { number: '@focused', expMonth: '@tab', expYear: '@tab', cvc: '@tab', line1: '@tab' },
+      { ...card, billing: { line1: '1 Main St' } });
+    expect(values[0]).toEqual({ '#cc': '4242424242424242', '#mm': '03', '#yy': '31', '#cvv': '123', '#street': '1 Main St' });
+    // Tab only after the month and the year, which stayed put.
+    expect(calls.filter((call) => call.method === 'Input.dispatchKeyEvent' && call.params.type === 'keyDown')).toHaveLength(2);
+  });
+
+  it('masks the number and CVC once typed, and nothing else', async () => {
+    const page = { url: 'https://shop.example/pay', fields: ['#cc', '#exp', '#cvc', '#zip'] };
+    const browser = await fakeBrowser([page]);
+    try {
+      expect(await fillCardInWorld(hostWorld as any, { cdpUrl: browser.url, domain: 'shop.example', details: { ...card, billing: { postalCode: '12345' } },
+        selectors: { number: '#cc', expiry: '#exp', cvc: '#cvc', postalCode: '#zip' } })).toEqual({ origin: 'https://shop.example', masked: true });
+      expect(browser.masked().sort()).toEqual(['#cc', '#cvc']);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('reports a card it could not mask, without failing the fill', async () => {
+    const page = { url: 'https://shop.example/pay', fields: ['#cc', '#exp', '#cvc'] };
+    const browser = await fakeBrowser([page], { errors: { 'Runtime.callFunctionOn': 'Cannot find context' } });
+    try {
+      expect(await fillCardInWorld(hostWorld as any, { cdpUrl: browser.url, domain: 'shop.example', details: card,
+        selectors: { number: '#cc', expiry: '#exp', cvc: '#cvc' } })).toEqual({ origin: 'https://shop.example', masked: false });
+      expect(browser.values()).toMatchObject({ '#cc': '4242424242424242', '#cvc': '123' });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('types nothing when no field holds focus', async () => {
+    const { error, calls } = await fillIn([{ url: 'https://shop.example/pay' }], { number: '@focused', expiry: '@tab', cvc: '@tab' });
+    expect(error?.message).toMatch(/no checkout field has focus/);
+    expect(calls.some((call) => call.method === 'Input.insertText')).toBe(false);
+  });
+
   it('fills billing fields only where the form asks and the card has a value', async () => {
     const page = { url: 'https://shop.example/pay', fields: ['#cc', '#exp', '#cvc', '#street', '#city', '#zip', '#country'] };
     const { values } = await fillIn([page],
@@ -152,7 +202,7 @@ describe('in-world card fill helper', () => {
   it('fills the checkout tab even when another tab comes first', async () => {
     const { value, values } = await fillIn([{ url: 'https://docs.example.org/guide', fields: ['#search'] }, checkout],
       { number: '#number', expiry: '#expiry', cvc: '#cvc' });
-    expect(value).toEqual({ origin: 'https://pay.shop.example' });
+    expect(value).toEqual({ origin: 'https://pay.shop.example', masked: true });
     expect(values[0]).toEqual({ '#search': '' });
     expect(values[1]).toMatchObject({ '#number': '4242424242424242' });
   });

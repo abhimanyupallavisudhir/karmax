@@ -14,8 +14,7 @@ import { buildAdapters } from '../agent/adapters.js';
 import { ProfileResolver, seedProfiles } from '../agent/profiles.js';
 import { TokenAuthority, connectLiveAuthority } from '../platform/tokens.js';
 import { AuthorizationService } from '../platform/authorization.js';
-import { credentialApproverCheck } from '../platform/owner-authority.js';
-import { connectVaultApprovers, connectReferenceCopies } from '../autonomy/vault-items.js';
+import { connectReferenceCopies } from '../autonomy/vault-items.js';
 import { CLOUD_WORLD_PROVIDERS, WorldProviderConnectionService } from '../world/connections.js';
 import { E2BWorldProvider } from '../world/e2b.js';
 import { DaytonaWorldProvider } from '../world/daytona.js';
@@ -61,9 +60,8 @@ export async function createExecutionServices(input: {
   // Every delegation is as strong as its person's live authority: each mint and
   // use checks they still hold access where its task acts (SPEC §8.2).
   const authorization = await AuthorizationService.create(store);
+  // What was approved for a task (a permission, a credential "for this task") holds while its approver could give it again.
   connectLiveAuthority(tokens, authorization);
-  // A credential allowed "for this task" holds while its person could allow it again.
-  connectVaultApprovers(credentialApproverCheck(authorization));
   // A finished task's copies of password-manager values it used are deleted (vault-items.ts).
   connectReferenceCopies(broker);
   const providerConnections = new WorldProviderConnectionService(store, broker);
@@ -120,11 +118,7 @@ export async function createExecutionServices(input: {
     .catch((error) => console.warn(`[conversation-exports] backfill failed: ${error instanceof Error ? error.message : String(error)}`));
   // Repositories tavya hosts: served by the gateway, credentials minted here too.
   const hostedGit = new HostedGit({ store, objects: objectStore, broker, cacheDir: path.join(p.home, 'cache', 'hosted-git'),
-    storageAvailable: async (organizationId, bytes) => {
-      const location = (await store.listStorageLocations(organizationId)).find((candidate) => candidate.kind === 'managed');
-      const available = location ? (await store.storageLocationUsage(location.id)).availableBytes : undefined;
-      return available === undefined || available >= bytes;
-    } });
+    storageAvailable: (organizationId, bytes) => store.managedStorageFits(organizationId, bytes) });
   registerHostedGit(hostedGit);
   const snapshotEngine = new ObjectSnapshotEngine(objectStore, broker, storageLocations);
   // Remote sandboxes reach the resource repositories at the public URL.

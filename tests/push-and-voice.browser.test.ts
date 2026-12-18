@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
-import { vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway;
@@ -72,7 +72,12 @@ function fakeBrowser({ speech, push }: { speech: boolean; push: boolean }) {
 
 beforeAll(async () => {
   browser = await launchChromium();
-  g = await hostedGateway(({ broker }) => ({ pushKeys: vaultVapidKeys(broker), deliveryChannels: ['browser', 'push'] }));
+  g = await hostedGateway(({ store, broker }) => {
+    // The push services, faked: Google takes every message; Apple refuses ours (a bad VAPID JWT).
+    const fetcher = (async (url: string) => new Response(null, { status: url.includes('apple') ? 403 : 201 })) as unknown as typeof fetch;
+    const push = new PushDeliveryAdapter({ store, keys: vaultVapidKeys(broker), fetcher, publicUrl: 'https://tavya.example', siteName: async () => 'tavya' });
+    return { pushKeys: vaultVapidKeys(broker), deliveryChannels: ['browser', 'push'], pushTest: (userId: string, urgency: 'low' | 'normal' | 'high' | 'critical') => push.test(userId, urgency) };
+  });
 }, 60_000);
 afterAll(async () => { await g?.close(); await browser?.close(); });
 
@@ -185,7 +190,9 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
     });
 
     await step('Chrome on Android, which repeats words in a continuous recognizer, gets one per sentence', async () => {
-      await page.evaluate(`Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140.0 Mobile Safari/537.36' })`);
+      // Chrome on Android says so in its user agent and its client hints alike.
+      await page.evaluate(`Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140.0 Mobile Safari/537.36' });
+        Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => ({ platform: 'Android', mobile: true, brands: [] }) })`);
       await prompt.fill('');
       await mic.click();
       expect(await page.evaluate(`${recognizer()}.continuous`)).toBe(false);
@@ -257,13 +264,19 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
 // (`no-speech`), when it drops one (`aborted`) and on any network hiccup
 // (`network`). Dictation must go on through all of them until the person ends
 // it, keeping every word once, and say it needs a connection only when the
-// phone stays offline, then go on by itself once it is back.
+// phone stays offline, then go on by itself once it is back. (Since task #1384
+// Chrome on Android dictates through tavya's transcription where the
+// installation has it; this gateway has none, so Web Speech, as on any
+// installation without an OpenRouter key and after a hand-over.)
 it('keeps dictating through silence, the browser\'s aborts and network blips, and waits out an outage, without losing or repeating words', async () => {
   await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1280, height: 860 } });
   await context.addInitScript(fakeBrowser, { speech: true, push: false });
-  await context.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { configurable: true,
-    get: () => 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36' }));
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true,
+      get: () => 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36' });
+    Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => ({ platform: 'Android', mobile: true, brands: [] }) });
+  });
   try {
     await signIn(context, g.url, 'cy@example.test', PASSWORD);
     const organization = (await g.store.listOrganizations()).find((entry) => entry.name === 'Cyan')!;
@@ -424,6 +437,46 @@ it('turns push on for this device from the notification settings, asking permiss
       await shot(page, 'push-settings', '#notifications');
     });
 
+    // #1546: quiet at night is on unless turned off; critical still rings (ring-policy.ts).
+    await step('quiet at night is on by default and turns off from its switch', async () => {
+      const quiet = card.locator('#notify-quiet-hours');
+      await expect.poll(() => quiet.isChecked()).toBe(true);
+      await card.getByRole('button', { name: 'Push waits from 22:00 to 08:00 your time. Critical still rings.' }).waitFor();
+      await quiet.uncheck();
+      await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).quietHours).toBe(false);
+      await quiet.check();
+      await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).quietHours).toBe(true);
+    });
+
+    // #1494: FCM took an alert for each of the owner's devices; neither showed it, and nothing said so.
+    await step('each device says what its last alert did, and a level\'s Test rings them all', async () => {
+      await g.store.recordPushSends(user.id, [{ deviceId: phone.id, kind: 'web', service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 }],
+        { at: Date.now() - 120_000, inboxId: 'inbox_x', taskId: 'task_x' });
+      const mac = await g.store.savePushSubscription(user.id, { endpoint: 'https://web.push.apple.com/bea-mac',
+        keys: { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' },
+        label: 'Safari on Mac' });
+      expect((await consoleRequest<any[]>(context, g.url, 'GET', '/api/user/push-subscriptions')).find((device) => device.id === phone.id)?.lastSend)
+        .toMatchObject({ outcome: 'accepted', service: 'fcm.googleapis.com', status: 201 });
+      const phoneRow = card.locator('.push-device', { hasText: 'Chrome on Android' });
+      // A level's Test rings its devices too, where that level is pushed.
+      const test = card.locator('[data-notify-test="critical"]');
+      expect(await test.getAttribute('title')).toBe('Send a test critical notification here, and to your devices if Push is on');
+      await test.click();
+      await page.locator('.toast', { hasText: 'Not sent to Safari on Mac (refused (403)).' }).waitFor();
+      await expect.poll(() => phoneRow.locator('.push-last-send').innerText()).toMatch(/^Test alert .+ · taken by Google$/);
+      expect(await phoneRow.locator('.push-last-send').getAttribute('title')).toMatch(/Google took the alert for this device\. If it didn’t show, check/);
+      const macRow = card.locator('.push-device', { hasText: 'Safari on Mac' });
+      await expect.poll(() => macRow.locator('.push-last-send.warn').innerText()).toMatch(/^Test alert .+ · refused \(403\)$/);
+      expect((await g.store.listPushSends(user.id)).filter((send) => send.test).map((send) => send.outcome).sort()).toEqual(['accepted', 'accepted', 'refused']);
+      if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications'); }
+      // A level not pushed tests this browser alone.
+      await card.locator('[data-notify-test="low"]').click();
+      await page.locator('.toast', { hasText: 'low notifications are silent.' }).waitFor();
+      expect((await g.store.listPushSends(user.id)).filter((send) => send.test)).toHaveLength(3);
+      await card.getByRole('button', { name: 'Stop push to Safari on Mac' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(mac.id);
+    });
+
     await step('another device can be removed from here', async () => {
       await card.getByRole('button', { name: 'Stop push to Chrome on Android' }).click();
       await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).map((entry) => entry.id)).not.toContain(phone.id);
@@ -455,3 +508,180 @@ it('turns push on for this device from the notification settings, asking permiss
     await plain.context.close();
   }
 }, 120_000);
+
+// #1456: an agent asked its owner critically and nothing rang (no device had
+// push on). The next time they open tavya, one banner says so, with push on
+// this device a tap away; dismissed or acted on, it does not come back.
+it('tells the person, once, that an urgent ask could not alert them, with push here one tap away', async () => {
+  const { user, organization } = await g.owner({ name: 'Abe', email: 'abe@example.test', password: PASSWORD, organization: 'Alerts' });
+  const project = (await g.store.listProjects()).find((entry) => entry.organizationId === organization.id)
+    ?? await g.store.createProject('Store listing', {}, organization.id);
+  const ask = async (title: string) => {
+    const task = await g.store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: title }, createdBy: { kind: 'user', userId: user.id } });
+    await g.store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Open g.co/verify on your phone now', urgency: 'critical' } });
+    return task;
+  };
+  const first = await ask('Publish the browser extension');
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.85', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: false, push: true });
+  try {
+    await signIn(context, g.url, 'abe@example.test', PASSWORD);
+    const banner = page.locator('#alert-banner');
+    await step('the banner names the ask, and offers push here', async () => {
+      await page.goto(`${g.url}/`);
+      await banner.waitFor();
+      expect(await banner.innerText()).toMatch(/asked you urgently, and nothing could alert you: no device of yours has push on\./);
+      expect(await banner.locator('a').first().getAttribute('href')).toContain(String((await g.store.getTask(first.id))?.num ?? ''));
+      await shot(page, 'urgent-ask-not-alerted', '#alert-banner');
+    });
+    await step('Turn on push here registers this device, and the banner goes', async () => {
+      await banner.getByRole('button', { name: 'Turn on push here' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
+      await expect.poll(() => banner.count()).toBe(0);
+      expect(await g.store.missedAlert(user.id, organization.id)).toBeUndefined();
+    });
+    await step('with a device, a new critical ask pushes and shows no banner', async () => {
+      await ask('Verify the store account');
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(500);
+      expect(await banner.count()).toBe(0);
+    });
+    await step('without one again, the next miss shows it again; dismissed, it stays gone', async () => {
+      for (const device of await g.store.listPushSubscriptions(user.id)) await g.store.deletePushSubscription(user.id, device.id);
+      await ask('Pay the registration fee');
+      await page.reload();
+      await banner.waitFor();
+      await banner.getByRole('button', { name: 'Dismiss' }).click();
+      await expect.poll(() => g.store.missedAlert(user.id, organization.id)).toBeUndefined();
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(500);
+      expect(await banner.count()).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// #1473: nobody had ever turned push on. The banner is also the web's one
+// offer: the first time an ask arrives in a browser without push (never on
+// page load), once per browser, the permission prompt only on a tap.
+it('offers push here the first time an ask arrives, once, and never on page load', async () => {
+  const { user, organization } = await g.owner({ name: 'Cleo', email: 'cleo@example.test', password: PASSWORD, organization: 'Offer' });
+  const project = (await g.store.listProjects()).find((entry) => entry.organizationId === organization.id)
+    ?? await g.store.createProject('Site', {}, organization.id);
+  const ask = async (title: string, urgency = 'normal') => {
+    const task = await g.store.createTask({ projectId: project.id, title, workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: title }, createdBy: { kind: 'user', userId: user.id } });
+    await g.store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+      payload: { recipients: ['@creator'], by: 'do', text: 'Which domain should I use?', urgency } });
+    return task;
+  };
+  await ask('Waiting before the page opened');
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.86', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: false, push: true });
+  const banner = page.locator('#alert-banner');
+  try {
+    await signIn(context, g.url, 'cleo@example.test', PASSWORD);
+    await step('opening tavya with an ask already waiting offers nothing', async () => {
+      await page.goto(`${g.url}/`);
+      await page.locator('#rail').waitFor();
+      await page.waitForTimeout(800);
+      expect(await banner.count()).toBe(0);
+      expect(await page.evaluate('window.__push.asked')).toBe(0);
+    });
+    await step('an ask arriving: the offer names it, without asking the browser yet', async () => {
+      await ask('Pick a domain');
+      await banner.waitFor();
+      expect(await banner.getAttribute('data-reason')).toBe('ask');
+      expect(await banner.innerText()).toMatch(/needs you\. Get alerts here when you’re away\?/);
+      expect(await page.evaluate('window.__push.asked')).toBe(0);
+      await shot(page, 'push-offer-web', '#alert-banner');
+    });
+    await step('Turn on push here asks the browser and registers it', async () => {
+      await banner.getByRole('button', { name: 'Turn on push here' }).click();
+      await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length).toBe(1);
+      expect(await page.evaluate('window.__push.asked')).toBe(1);
+      await expect.poll(() => banner.count()).toBe(0);
+    });
+    await step('offered once: without push again, the next ask offers nothing', async () => {
+      for (const device of await g.store.listPushSubscriptions(user.id)) await g.store.deletePushSubscription(user.id, device.id);
+      await page.reload();
+      await page.locator('#rail').waitFor();
+      await ask('Another question');
+      await page.waitForTimeout(1500);
+      expect(await banner.count()).toBe(0);
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
+// Safari on an iPhone gives Web Push only to a site added to the Home Screen
+// (iOS 16.4+); a plain tab has no PushManager. Nothing offers a push it cannot
+// deliver there: one line says how to get it.
+it('tells an iPhone Safari tab to add tavya to the Home Screen instead of offering push', async () => {
+  const { user, organization } = await g.owner({ name: 'Ivy', email: 'ivy@example.test', password: PASSWORD, organization: 'Phone' });
+  const project = (await g.store.listProjects()).find((entry) => entry.organizationId === organization.id)
+    ?? await g.store.createProject('Site', {}, organization.id);
+  const iphone = (standalone: boolean) => {
+    const w = globalThis as any;
+    Object.defineProperty(w.navigator, 'userAgent', { configurable: true,
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1' });
+    Object.defineProperty(w.navigator, 'standalone', { configurable: true, value: standalone });
+    // A Safari tab has no Notification API either.
+    if (!standalone) Object.defineProperty(w, 'Notification', { configurable: true, value: undefined });
+  };
+  const tab = await openConsole(browser, { ip: '192.0.2.87', viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  await tab.context.addInitScript(fakeBrowser, { speech: false, push: false });
+  await tab.context.addInitScript(iphone, false);
+  try {
+    await signIn(tab.context, g.url, 'ivy@example.test', PASSWORD);
+    await tab.step('Profile: the line, no switch', async () => {
+      await tab.page.goto(`${g.url}/profile#notifications`);
+      const line = tab.page.locator('#push-home-screen');
+      await line.waitFor();
+      expect(await line.innerText()).toMatch(/^Add tavya to your Home Screen to get alerts/);
+      expect(await tab.page.locator('#push-this-device').count()).toBe(0);
+      await line.scrollIntoViewIfNeeded();
+      await shot(tab.page, 'push-iphone-tab-profile', '#notifications');
+    });
+    await tab.step('an ask arriving: the banner says the same, with no push button', async () => {
+      await tab.page.goto(`${g.url}/`);
+      await tab.page.locator('#app .body').waitFor();
+      const task = await g.store.createTask({ projectId: project.id, title: 'Approve the spend', workflow: 'software-dev', workflowVersion: '1.30.0',
+        params: { prompt: 'x' }, createdBy: { kind: 'user', userId: user.id } });
+      await g.store.appendEvent({ taskId: task.id, type: 'task.mentioned', ts: Date.now(),
+        payload: { recipients: ['@creator'], by: 'do', text: 'May I spend $12?', urgency: 'high' } });
+      const banner = tab.page.locator('#alert-banner');
+      await banner.waitFor();
+      expect(await banner.innerText()).toMatch(/Add tavya to your Home Screen to get alerts/);
+      expect(await banner.getByRole('button', { name: 'Turn on push here' }).count()).toBe(0);
+      await shot(tab.page, 'push-iphone-tab-banner');
+    });
+    expect(tab.errors).toEqual([]);
+  } finally {
+    await tab.context.close();
+  }
+
+  // Added to the Home Screen (iOS 16.4+): PushManager exists, and the switch is there.
+  const home = await openConsole(browser, { ip: '192.0.2.88', viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  await home.context.addInitScript(fakeBrowser, { speech: false, push: true });
+  await home.context.addInitScript(iphone, true);
+  try {
+    await signIn(home.context, g.url, 'ivy@example.test', PASSWORD);
+    await home.step('from the Home Screen: the switch, no line', async () => {
+      await home.page.goto(`${g.url}/profile#notifications`);
+      await home.page.locator('#push-this-device').waitFor();
+      expect(await home.page.locator('#push-home-screen').count()).toBe(0);
+    });
+    expect(home.errors).toEqual([]);
+  } finally {
+    await home.context.close();
+  }
+});

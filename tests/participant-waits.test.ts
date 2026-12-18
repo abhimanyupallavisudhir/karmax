@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,8 +71,12 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
     const repo = await h.makeRepo('two-waits');
     const taskId = newId('task');
     // The main agent's own pause, as before: it starts a job and waits for it.
+    // Its job ends when the test releases it, not after a fixed sleep: on a
+    // slow runner Agent 1's whole turn outlasted an 8 s one (CI #4133).
+    const release = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'two-waits-')), 'release');
+    onTestFinished(() => fs.writeFileSync(release, ''));
     const handle = await start(taskId, input({ taskId, repo, title: 'TwoWaits', waitMinuteMs: 1000,
-      prompt: 'Work.\n@write a.txt :: x\n@namedjob build :: sleep 8\n@pause 60 :: last' }));
+      prompt: `Work.\n@write a.txt :: x\n@namedjob build :: until [ -e '${release}' ]; do sleep 0.2; done\n@pause 60 :: last` }));
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 20_000 }).toBe('job');
     const mainTurns = said(await view(handle), 'do').length;
     await callAgentOne(handle);
@@ -88,11 +92,15 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
     expect(agent(v, 'agent-1').state).toBe('waiting');
     // Agent 1's job ends first: it alone is resumed; the main agent's pause goes on.
     await expect.poll(async () => said(await view(handle), 'agent-1').length, { timeout: 30_000 }).toBe(2);
+    // Its reply shows before its turn has wrapped up (the task reads as working
+    // until then), so the main agent's wait is back a moment later.
+    await expect.poll(async () => (await view(handle)).waitingFor?.summary, { timeout: 10_000 }).toBe('build');
     v = await view(handle);
     expect(said(v, 'agent-1')[1].text).toContain('(Resumed: your job has finished.)');
     expect(said(v, 'do')).toHaveLength(mainTurns);
     expect(v.waitingFor).toMatchObject({ kind: 'job', summary: 'build' });
     // Then the main agent's job: it is resumed with its own result, once.
+    fs.writeFileSync(release, '');
     await expect.poll(async () => (await view(handle)).stage, { timeout: 40_000 }).toBe('review');
     v = await view(handle);
     expect(said(v, 'do').length).toBeGreaterThan(mainTurns);
@@ -258,11 +266,16 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
       await expect.poll(async () => (await view(parent)).messages.some((m: any) => m.text.includes('needs_info: Agent 1 asks: Which region?')), { timeout: 30_000 }).toBe(true);
       await parent.signal('followUp', { id: 'p-answer', role: 'user', ts: Date.now(), text: `@respond comment ${childId} :: eu-west` });
       await expect.poll(async () => said(await child.query('view'), 'agent-1').some((m: any) => m.text.includes('heard last: eu-west')), { timeout: 30_000 }).toBe(true);
+      // The child's main agent is shown waiting again once Agent 1's turn has wrapped up.
+      await expect.poll(async () => ((await child.query('view')) as any).waitingFor?.kind, { timeout: 10_000 }).toBe('timer');
       const answered: any = await child.query('view');
       expect(answered.messages.find((m: any) => m.text === 'eu-west')).toMatchObject({ role: 'user', to: ['agent:agent-1'] });
-      // Not the child's main agent, still on its own pause.
+      // Not the child's main agent, still on its own pause. While Agent 1
+      // works the task shows it working, and its reply streams into the view
+      // before its turn ends: the pause it interrupted is restored at the end.
       expect(said(answered, 'do')).toHaveLength(childMainTurns);
-      expect(answered.waitingFor?.kind).toBe('timer');
+      await expect.poll(async () => ((await child.query('view')) as any).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+      expect(said(await child.query('view'), 'do')).toHaveLength(childMainTurns);
 
       // The parent's own called-in agent waits for the sub-task, and hears when it ends.
       await parent.executeUpdate('updateParams', { args: [{ 'agent:agent-1': { provider: 'mock', prompt: '@heardlast' } }] });

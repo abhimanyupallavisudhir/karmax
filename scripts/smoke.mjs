@@ -182,16 +182,18 @@ export async function runSmoke(options, env = process.env, log = console.log) {
             ? (conversation.json().messages ?? []).filter((message) => message?.role === 'agent').map((message) => String(message?.text ?? '')) : [];
           if (replies.some(answered)) return `task ${taskId} answered`;
           const view = await request('GET', `/api/tasks/${taskId}`, undefined, true);
-          if (view.status === 200) {
-            const task = view.json();
+          // A new task answers `null` until its first view exists (none published
+          // yet, and its live query timed out): ask again (Promote 49701217076).
+          const task = view.status === 200 ? view.json() : null;
+          if (task) {
             last = `stage ${task.stage}, status ${task.status}${task.waitingFor?.summary ? `, ${task.waitingFor.summary}` : ''}`;
             if (['failed', 'cancelled'].includes(task.status)) fail(`task ${taskId} ${task.status}: ${task.error ?? last}`);
             // Its turn is over and it said something else: waiting longer changes nothing.
             if (replies.length && task.status !== 'active')
               fail(`task ${taskId} answered ${JSON.stringify(replies.at(-1).slice(0, 120))}, not ${answer} (${last})`);
-          }
+          } else if (!last) last = `no view yet (${view.status})`;
           if (Date.now() > deadline) fail(`task ${taskId} did not answer ${answer} in time (${last})`);
-          await new Promise((resolve) => setTimeout(resolve, 5_000));
+          await new Promise((resolve) => setTimeout(resolve, options.taskPollMs ?? 5_000));
         }
       } finally {
         await request('POST', `/api/tasks/${taskId}/signal`, { signal: 'cancel' }, true).catch(() => undefined);

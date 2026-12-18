@@ -1,6 +1,6 @@
 // What the task page loads, and that nothing loaded is lost: a decision ignored
 // still blocks its agent, so the rail counts it, but the conversation leaves it
-// to the rail's Approval requests; a
+// to the rail's Requests; a
 // websocket refresh racing the approvals load keeps what that load found; a j/k
 // walk continues from the page actually open; and agent review HTML is fetched
 // once per content, not on every repaint (UI-6).
@@ -52,7 +52,7 @@ const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     // An ignored decision is still pending: counted in the rail, not in the conversation.
     await page.goto('http://console.test/org/workspace/tasks/1/checkin');
     await page.locator('#ck-thread').waitFor();
-    assert.equal((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' '), 'Approval requests 1');
+    assert.equal((await page.locator('#approval-history-open').innerText()).replace(/\s+/g, ' '), 'Requests 1');
     await wait(400);
     assert.equal(await page.locator('#ck-thread [data-preq="dismissed"]').count(), 0, 'an ignored decision leaves the conversation');
 

@@ -148,6 +148,14 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+      # A Responder forked from a co-ordinator that keeps Notes and a Status
+      # item answers a question as the task's Responder, never as its source
+      # (#1391): three runs on Opus 5.5 with the real platform API (~$1.50).
+      - run: npx vitest run tests/forked-responder-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
 
   agent:
     name: agent task on Temporal
@@ -229,6 +237,13 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
+      # The same for an agent called in with @: it renews and keeps a rule from its
+      # own Notes; fresh session vs replay cost (about $0.25 of Sonnet).
+      - run: npx vitest run tests/called-in-long-running-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
 
   e2b:
     name: E2B sandboxes
@@ -251,7 +266,7 @@ jobs:
           path: ${{ runner.temp }}/cloudflared
       - run: sudo install "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
       # The smoke checks, then a whole task: pause at Review, resume, teardown.
-      - run: npx vitest run tests/cloud-live.test.ts tests/e2b-workflow-live.test.ts tests/e2b-computer-live.test.ts tests/resource-on-demand-live.test.ts tests/subtask-computer-live.test.ts
+      - run: npx vitest run tests/cloud-live.test.ts tests/e2b-workflow-live.test.ts tests/e2b-computer-live.test.ts tests/generate-e2b-live.test.ts tests/resource-on-demand-live.test.ts tests/subtask-computer-live.test.ts
         env:
           KARMAX_RUN_LIVE: '1'
           KARMAX_LIVE_DATA_GB: '1'

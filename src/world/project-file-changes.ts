@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5,13 +6,16 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { GitBrokerCredential } from './git-broker.js';
 import type { World, WorldHandle } from './types.js';
-import { forgetMirroredTip, mirroredClone } from './git-mirror.js';
+import { EMPTY_TREE, forgetMirroredTip, mirroredClone, UnbornBranch } from './git-mirror.js';
 import { git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
 import { dotenvFile } from '../domain/dotenv.js';
 import { mergeCopies } from './resource-file-merge.js';
-import { FileAccessError, FileNotFoundError, splitPath, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
+import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, RepositoryWriteStalled, nativeReads } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import { RESUMABLE_OFF, UploadError } from './resumable-uploads.js';
+import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, placeOf, splitPath, topLevelOpen, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
 
 /**
  * Changing the project's Files (wiki features/project-files): what the file
@@ -26,8 +30,13 @@ import { FileAccessError, FileNotFoundError, splitPath, type DataPlace, type Fil
  *   tip once; an edit of a file someone changed since it was opened is refused
  *   (`expect`), never silently overwritten.
  *
- * - data mounted there: each resource the batch touches gets ONE new version
- *   (its current one restored on this host, changed, saved with restic; up to
+ * - data mounted there: each resource the batch touches gets ONE new version,
+ *   written natively (wiki planned/files-drive D1): only the bytes the batch
+ *   adds and the folders on the way to its changes are stored, whatever the
+ *   resource's size; batches arriving meanwhile join the same version
+ *   (FileKeeping.change). With KARMAX_RESTIC_NATIVE=0 (the escape hatch), or
+ *   for a version kept in another storage location, the current version is
+ *   restored on this host instead, changed and saved with restic (up to
  *   DATA_EDIT_MAX, beyond which a task changes it).
  *
  * An upload may instead be kept as data (a new resource where it lands) or as
@@ -43,13 +52,32 @@ export type FileChange =
   | { op: 'write'; path: string; source: string; expect?: string | null;
     /** An upload kept out of Git: as data (in `dataFolder`, a new folder of
      * data, when given), or as a secret. Branch views only. */
-    keep?: 'data' | 'secret'; dataFolder?: string }
+    keep?: 'data' | 'secret'; dataFolder?: string;
+    /** A resumable upload's bytes, stored already in its data (then `source` is unused). */
+    stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  /** Into Trash. `expect`: the version the file must still be (a sync client's delete of what it last saw); else 409.
+   * `seen` (data only): the activity log's seq a sync client has read to; a folder is deleted only if nothing at or
+   * under it was logged since (else 409), checked under the data's lock (planned/files-drive P4-2). */
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   /** From this view, or `fromView` (a paste from another view or the default). */
   | { op: 'copy' | 'move'; from: string; to: string; fromView?: FileView };
 
 export class FileConflictError extends Error {}
+
+/** The organization's storage quota is used up (HTTP 507, as every refusal for room: uploads, the repository server). */
+export class StorageQuotaError extends FileAccessError {
+  constructor() { super('Not enough storage: the organization’s storage quota is used up.'); this.name = 'StorageQuotaError'; }
+}
+
+/** A complete resumable upload: blobs of the repository of the data it was made for (wiki features/project-files § Resumable uploads). */
+export interface StoredUpload { attachmentId: string; content: string[]; size: number }
+
+/** Why a repository refuses what a resumable upload brings (the console shows it on hover). */
+/** A Files-only token's keep: secret (src/platform/files-only.ts): it changes files, never the project's secrets. */
+export const SECRETS_NOT_FROM_FILES_ONLY = 'A Files-only token (an app password, a desktop app’s) changes files, not secrets: keep this as a secret from the console instead.';
+
+export const LARGE_FILES_IN_DATA = 'Large files belong in data: keep this file as data (a repository takes files of up to 512 MB in one request).';
 
 export interface ApplyOptions {
   /** May the caller read the project's data (a paste from it)? */
@@ -58,7 +86,14 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
+  /** May the caller keep secrets (keep: secret), beyond `mayKeep`? A Files-only token may not (src/platform/files-only.ts). */
+  maySecret?: () => Promise<boolean>;
+  /** How the change came (the file activity log's `via`): an offline edit, a sync client (the desktop apps, WebDAV), or Files (default). */
+  via?: FileChangeVia;
 }
+
+/** How a change came, as the file activity log records it. */
+export type FileChangeVia = 'files' | 'offline' | 'sync';
 
 export interface FileChangeAuthor { name: string; email: string }
 
@@ -69,6 +104,15 @@ export interface FileChangeResult {
   data?: Array<{ name: string; created?: true }>;
   /** Secrets stored (their names). */
   secrets?: string[];
+  /** Each data file written, by its Files path: the version it has now (its content identity, as Files lists it). A sync
+   * client keeps it as the version it holds, never mistaking its own write for someone else's (planned/files-drive P4-2). */
+  versions?: Record<string, string>;
+  /** Each data place changed, by its id: the version made, which its rows in the activity log carry, so a sync client
+   * knows those rows for its own (planned/files-drive P4-2). */
+  revisions?: Record<string, string>;
+  /** Each data place changed, by its id: where its version's rows sit in the activity log (their `seq`), so a sync client
+   * knows which rows it reads are older than its own change and which newer (planned/files-drive P4-2). */
+  seqs?: Record<string, number>;
 }
 
 /** Where a kept file goes, inside its repository's folder. */
@@ -78,15 +122,28 @@ export interface KeptPlace { repository: string; path: string }
 export interface FileKeeping {
   /** The resource's current version, if it has one. */
   version(attachmentId: string): Promise<string | undefined>;
+  /** Change a resource's files natively: one batch, applied whole (or refused
+   * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
+   * when this version cannot be changed so (then `restore` and `save` do it). */
+  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void>;
+  /** Whether the activity log holds a change at or under `path` (inside the resource) after `seq`: a folder delete's
+   * `seen`, checked when the data is changed by restoring and saving it (the native writer checks under its lock). */
+  changedSince?(attachmentId: string, path: string, seq: number): Promise<boolean>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
-  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<void>;
+  save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<{ revision?: string } | void>;
   /** A new data resource at `place`: `source` is its folder, or its one file. */
   create(projectId: string, place: KeptPlace, shape: 'directory' | 'file', source: string): Promise<string>;
+  /** A new data resource at `place`, with no version yet: a resumable upload's bytes go into it as they come. */
+  prepare?(projectId: string, place: KeptPlace, shape: 'directory' | 'file'): Promise<{ id: string; name: string }>;
   /** `source` kept as a secret at `place` (a .env: each variable). Returns the names stored. */
   secret(projectId: string, place: KeptPlace, source: string): Promise<string[]>;
+  /** The project's top-level data ("Files", empty, on demand): made once, or the one already there. */
+  topLevel?(projectId: string): Promise<DataPlace>;
 }
+
+export const RESUMABLE_UNAVAILABLE = 'Resumable uploads aren’t available for this data here: upload the file in one request.';
 
 /** Restoring more than this to change one file takes too long here. */
 export const DATA_EDIT_MAX = 2 * 1024 ** 3;
@@ -110,10 +167,12 @@ export const CHANGE_LIMITS = { changes: 20_000, files: 20_000, bytes: 2 * 1024 *
 
 interface GitPlace { name: string; segments: string[]; role: 'development' | 'project-wiki'; sshUrl: string; branch: string }
 
-/** One change inside a data resource's folder (paths relative to it). */
-type DataOp =
-  | { op: 'write'; path: string; source: string }
-  | { op: 'delete' | 'mkdir'; path: string }
+/** One change inside a data resource's folder (paths relative to it).
+ * `expect`: the content identity a write replaces (an editor's save), or null for a new file. */
+export type DataOp =
+  | { op: 'write'; path: string; source: string; expect?: string | null; stored?: { content: string[]; size: number } }
+  | { op: 'mkdir'; path: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 /** One index operation inside a checkout. */
@@ -121,7 +180,13 @@ type IndexOp =
   | { op: 'write'; path: string; source: string; expect?: string | null }
   | { op: 'delete'; path: string }
   | { op: 'copy'; from: string; to: string }
-  | { op: 'mkdir'; path: string };
+  | { op: 'mkdir'; path: string }
+  | GitGraft;
+
+/** A file or folder of an earlier commit put back at `path` (Versions and Trash):
+ * its blobs, no bytes; `free` puts it beside what is there as "name (restored)".
+ * `landed`: where it went, once committed. */
+interface GitGraft { op: 'graft'; path: string; commit: string; from: string; free?: boolean; landed?: string }
 
 /** Where an upload is best kept (the file manager's recommendation). */
 export type Keep = 'git' | 'data' | 'secret';
@@ -132,16 +197,26 @@ export interface UploadPlan {
   why?: string;
   /** Already in data: nothing else is possible. */
   fixed?: true;
+  /** It looks like credentials and isn't recommended as a secret (inside data, or the caller can't keep secrets): asked about, left out until chosen. */
+  secret?: true;
 }
 
 /** Files at least this large are better kept as data: GitHub refuses 100 MB and warns from 50. */
 export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 
 /** The recommendation for one file, from its name, size and whether Git ignores it. Pure. */
-export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean }): UploadPlan {
+export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean; secrets?: boolean }): UploadPlan {
   const name = path.split('/').pop() ?? path;
-  if (facts.inData) return { path, keep: 'data', why: 'Inside data', fixed: true };
-  if (likelySecret(name) && !exampleEnvironmentFile(name)) return { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
+  // Inside data (a project's top level too) a file that looks like credentials is still never uploaded unasked:
+  // the dialog shows it, left out until its person chooses to upload it.
+  if (facts.inData) return likelySecret(name) && !exampleEnvironmentFile(name)
+    ? { path, keep: 'data', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', fixed: true, secret: true }
+    : { path, keep: 'data', why: 'Inside data', fixed: true };
+  // A caller who may not keep secrets (a Files-only token, a share-holder) is never offered one: it looks like credentials,
+  // so it is asked about and left out until chosen, as inside data.
+  if (likelySecret(name) && !exampleEnvironmentFile(name)) return facts.secrets === false
+    ? { path, keep: 'git', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', secret: true }
+    : { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
   if (facts.ignored) return { path, keep: 'data', why: 'Git ignores it' };
   if (size >= LARGE_FILE_BYTES) return { path, keep: 'data', why: 'Over 50 MB' };
   if (sqliteDatabase(name)) return { path, keep: 'data', why: 'A database' };
@@ -191,7 +266,7 @@ export class ProjectFileChanges {
     options: ApplyOptions): Promise<FileChangeResult> {
     if (!changes.length) return { commits: [] };
     if (changes.length > CHANGE_LIMITS.changes) throw new FileAccessError(`At most ${CHANGE_LIMITS.changes} changes at once.`);
-    const places = await this.deps.files.writePlaces(projectId, view);
+    const places = await phase('files.places', () => this.deps.files.writePlaces(projectId, view));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-changes-'));
     try {
       // What a paste brings from elsewhere is read first, onto this host.
@@ -222,6 +297,40 @@ export class ProjectFileChanges {
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 
+  /**
+   * Put back files or folders of earlier commits (Versions and Trash, wiki
+   * planned/files-drive D3, D4) on the default view's branches: one commit
+   * per repository, its blobs taken from `commit` (no bytes move), pushed as
+   * any Files change. `free`: something there already → "name (restored)";
+   * otherwise a file replaces a file (a version restored). Returns each
+   * item's path inside its repository as committed.
+   */
+  async restoreInBranches(projectId: string, items: ReadonlyArray<{ repository: string; commit: string; from: string; to: string; free?: boolean }>,
+    author: FileChangeAuthor, options: Pick<ApplyOptions, 'mayCommit'>): Promise<{ commits: FileChangeResult['commits']; landed: string[] }> {
+    const places = await this.deps.files.writePlaces(projectId, { kind: 'default' });
+    if (places.kind !== 'branch') throw new FileAccessError('Restore into the default view.');
+    const grafts = items.map((item): GitGraft => ({ op: 'graft', path: item.to, commit: item.commit, from: item.from, ...(item.free ? { free: true } : {}) }));
+    const byRepository = new Map<GitPlace, GitGraft[]>();
+    items.forEach((item, at) => {
+      const place = places.checkouts.find((checkout) => checkout.name === item.repository);
+      if (!place) throw new FileNotFoundError('That repository is no longer in this project.');
+      byRepository.set(place, [...byRepository.get(place) ?? [], grafts[at]!]);
+    });
+    for (const place of byRepository.keys())
+      if (options.mayCommit && !(await options.mayCommit(place.branch)))
+        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it (merge-into:${place.branch}).`);
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-restore-'));
+    const commits: FileChangeResult['commits'] = [];
+    try {
+      let index = 0;
+      for (const [place, ops] of byRepository) {
+        const commit = await phase('files.git', () => this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`)));
+        if (commit) commits.push({ repository: place.name, branch: place.branch, commit });
+      }
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    return { commits, landed: grafts.map((graft) => graft.landed ?? graft.path) };
+  }
+
   /** An edit made offline (wiki features/offline-files § Offline edits):
    * `change.expect` is the version the device started from. Still that
    * version: saved as it is. Changed meanwhile: merged line by line with the
@@ -234,7 +343,7 @@ export class ProjectFileChanges {
     if (view.kind === 'task') throw new FileAccessError('Offline edits are of the default or a branch view.');
     if (typeof change.expect !== 'string' || change.keep) throw new FileAccessError('An offline edit names the version it started from.');
     const where = splitPath(change.path).join('/');
-    const write = (at: string, source: string, expect: string | null) => this.apply(projectId, view, [{ op: 'write', path: at, source, expect }], author, options);
+    const write = (at: string, source: string, expect: string | null) => this.apply(projectId, view, [{ op: 'write', path: at, source, expect }], author, { ...options, via: 'offline' });
     try { return { ...await write(where, change.source, change.expect), merge: { result: 'saved', path: where } }; }
     catch (error) { if (!(error instanceof FileConflictError)) throw error; }
     const keep = async (why: NonNullable<OfflineEditResult['why']>) => {
@@ -268,17 +377,89 @@ export class ProjectFileChanges {
     return keep('conflict');
   }
 
+  /**
+   * The data a resumable upload to `target` stores its parts in (wiki
+   * features/project-files § Resumable uploads): data mounted there (or the
+   * project's top-level data, made on demand as a first write makes it), or,
+   * for a file kept as data in a repository's folder (`keep`), new data made
+   * now — at `dataFolder` when given — for its bytes to go into as they come.
+   * A repository itself takes no resumable upload: large files belong in
+   * data (LARGE_FILES_IN_DATA). Checked as a write is: who may change data.
+   * `inside`: where `target` is within that data (its own path there).
+   */
+  async uploadTarget(projectId: string, view: FileView, target: string, request: { keep?: 'data'; dataFolder?: string }, options: ApplyOptions)
+    : Promise<{ attachmentId: string; name: string; made?: true; inside: string }> {
+    const keeping = this.deps.keeping;
+    if (view.kind === 'task') throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
+    if (!keeping?.change) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    // The escape hatch (KARMAX_RESTIC_NATIVE=0): for now, not for good — clients wait and try again (a phone's camera backup too).
+    if (!nativeReads()) throw new UploadError(RESUMABLE_OFF, 503);
+    const segments = splitPath(target);
+    if (!segments.length) throw new FileAccessError('Say where the file goes (path).');
+    let places = await this.deps.files.writePlaces(projectId, view);
+    if (places.kind !== 'branch') throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    const mayKeep = async () => {
+      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data needs project settings access (project:settings:write).');
+    };
+    if (keeping.topLevel && topLevelOpen(places) && outsidePlaces(segments, places)) {
+      await mayKeep();
+      const top = await keeping.topLevel(projectId);
+      places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    }
+    const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+    if (mount) {
+      if (holdsOtherPlace(segments, [...places.mounts, ...places.checkouts], mount))
+        throw new FileAccessError(`${segments.join('/')} holds a repository or other data: change those in Settings.`);
+      const inside = segments.length - mount.segments.length;
+      if (mount.shape === 'file' ? inside !== 0 : inside === 0) throw new FileAccessError(`${mount.name} is data: remove or move it in Settings.`);
+      await mayKeep();
+      return { attachmentId: mount.id, name: mount.name, inside: segments.slice(mount.segments.length).join('/') };
+    }
+    if (!checkout || segments.length <= checkout.segments.length || request.keep !== 'data' || !keeping.prepare) throw new FileAccessError(LARGE_FILES_IN_DATA);
+    const inside = segments.slice(checkout.segments.length);
+    if (inside.includes('.git')) throw new FileAccessError('Git’s own files can’t be changed.');
+    let folder: string[] | undefined;
+    if (request.dataFolder) {
+      const named = splitPath(request.dataFolder);
+      if (named.length <= checkout.segments.length || !named.every((segment, at) => segments[at] === segment) || named.length >= segments.length)
+        throw new FileAccessError(`${target} is not in ${request.dataFolder}.`);
+      folder = named.slice(checkout.segments.length);
+    }
+    await mayKeep();
+    const made = await keeping.prepare(projectId, { repository: checkout.name, path: (folder ?? inside).join('/') }, folder ? 'directory' : 'file');
+    return { attachmentId: made.id, name: made.name, made: true, inside: folder ? inside.slice(folder.length).join('/') : '' };
+  }
+
+  /**
+   * Which data a Files path of the default view writes into now, if any, as
+   * `uploadTarget` would find it, but making nothing (`top`: the project's
+   * top-level data, if it has one). An import looks again as it runs: a data
+   * folder removed or moved in Settings stops it.
+   */
+  async locate(projectId: string, target: string, top?: DataPlace): Promise<{ attachmentId: string; inside: string } | undefined> {
+    const segments = splitPath(target);
+    let places = await this.deps.files.writePlaces(projectId, { kind: 'default' });
+    if (places.kind !== 'branch') return undefined;
+    if (top && topLevelOpen(places) && outsidePlaces(segments, places)) places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    const { mount } = placeOf(segments, places.mounts, places.checkouts);
+    if (!mount || mount.shape === 'file' || segments.length <= mount.segments.length) return undefined;
+    return { attachmentId: mount.id, inside: segments.slice(mount.segments.length).join('/') };
+  }
+
   /** Where each upload (`path` where it lands, `size`) is best kept, in a
    * branch view: in Git, as data, or as a secret (`planUpload`). */
-  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>): Promise<UploadPlan[]> {
+  /** Where each upload is best kept; `secrets`: whether the caller may keep secrets (ApplyOptions.maySecret's answer), never offered otherwise. */
+  async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>, options: { secrets: boolean }): Promise<UploadPlan[]> {
     const places = await this.deps.files.writePlaces(projectId, view);
     if (places.kind === 'world') return items.map((item) => ({ path: item.path, keep: 'git' }));
     const valid = items.filter((item) => { try { return splitPath(item.path).length > 0; } catch { return false; } });
     const ignored = await this.deps.files.gitIgnored(projectId, view, valid.map((item) => item.path)).catch(() => new Set<string>());
+    const open = Boolean(this.deps.keeping?.topLevel) && topLevelOpen(places);
     return valid.map((item) => {
       const segments = splitPath(item.path);
-      const inData = places.mounts.some((mount) => startsWith(segments, mount.segments));
-      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path) });
+      // At the top level of a project that can hold files there, a file becomes its top-level data.
+      const inData = Boolean(placeOf(segments, places.mounts, places.checkouts).mount) || (open && outsidePlaces(segments, places));
+      return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path), secrets: options.secrets });
     });
   }
 
@@ -330,12 +511,14 @@ export class ProjectFileChanges {
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
     for (const change of changes) {
       if (change.op === 'write') {
+        if (change.stored) throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
         const size = fs.statSync(change.source).size;
         if (size > CHANGE_LIMITS.file) throw new FileAccessError('Files over 512 MB can’t be uploaded here.');
         const tmp = `${staging}/${uploads.length}`;
         uploads.push({ rel: tmp, source: change.source });
         ops.push({ op: 'write', path: guard(change.path), tmp, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       } else if (change.op === 'copy' || change.op === 'move') ops.push({ op: change.op, from: guard(change.from), to: guard(change.to) });
+      else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) throw new FileAccessError('A delete in a task’s files can’t name a version: delete it without one.');
       else ops.push({ op: change.op, path: guard((change as { path: string }).path) });
     }
     const access = await this.deps.openWorld(places.taskId, places.handle);
@@ -363,16 +546,28 @@ export class ProjectFileChanges {
 
   private async applyToBranches(projectId: string, view: FileView, places: Extract<WritePlaces, { kind: 'branch' }>, changes: LocalChange[],
     author: FileChangeAuthor, scratch: string, options: ApplyOptions): Promise<FileChangeResult> {
+    // The first file or folder at the top level of a project with no data there makes it (wiki features/project-files),
+    // for whoever may add data in Settings; anyone else gets the answer they always got.
+    const paths = changes.flatMap((change) => 'path' in change ? [change.path] : [change.from, change.to]);
+    if (this.deps.keeping?.topLevel && topLevelOpen(places) && paths.some((value) => { try { return outsidePlaces(splitPath(value), places); } catch { return false; } })
+      && (!options.mayKeep || await options.mayKeep())) {
+      const top = await phase('files.top-level', () => this.deps.keeping!.topLevel!(projectId));
+      places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    }
     const byRepository = new Map<GitPlace, IndexOp[]>();
     const byData = new Map<DataPlace, DataOp[]>();
     const created = new Map<string, { place: GitPlace; inside: string; files: Array<{ rel: string; source: string }>; shape: 'directory' | 'file' }>();
     const secrets: Array<{ place: GitPlace; inside: string; source: string }> = [];
     const where = (value: string): { kind: 'git'; place: GitPlace; inside: string } | { kind: 'data'; mount: DataPlace; inside: string } => {
       const segments = splitPath(value);
-      const mount = places.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
-      if (mount) return { kind: 'data', mount, inside: segments.slice(mount.segments.length).join('/') };
-      const place = places.checkouts.filter((candidate) => startsWith(segments, candidate.segments) && segments.length > candidate.segments.length)
-        .sort((a, b) => b.segments.length - a.segments.length)[0];
+      // The deepest place holding it: data at the project root holds all but what lies in a repository or deeper data.
+      const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+      if (mount) {
+        if (holdsOtherPlace(segments, [...places.mounts, ...places.checkouts], mount))
+          throw new FileAccessError(`${segments.join('/') || 'This folder'} holds a repository or other data: change those in Settings.`);
+        return { kind: 'data', mount, inside: segments.slice(mount.segments.length).join('/') };
+      }
+      const place = checkout && segments.length > checkout.segments.length ? checkout : undefined;
       if (!place) throw new FileAccessError(segments.length && places.checkouts.some((candidate) => candidate.segments.join('/') === segments.join('/'))
         ? 'A repository’s own folder can’t be changed here.' : 'Only files inside a repository can be changed here.');
       const inside = segments.slice(place.segments.length);
@@ -400,6 +595,15 @@ export class ProjectFileChanges {
         continue;
       }
       const at = where((change as { path: string }).path);
+      if (change.op === 'write' && change.stored) {
+        // Its bytes are blobs of the data it was made for: written there or nowhere.
+        if (at.kind !== 'data' || at.mount.id !== change.stored.attachmentId)
+          throw new FileAccessError(at.kind === 'git' ? LARGE_FILES_IN_DATA : 'That upload was made for other data: upload the file again here.');
+        if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
+        addData(at.mount, { op: 'write', path: at.inside, source: '', stored: { content: change.stored.content, size: change.stored.size },
+          ...(change.expect !== undefined ? { expect: change.expect } : {}) });
+        continue;
+      }
       if (change.op === 'write' && change.keep && at.kind === 'git') {
         if (change.keep === 'secret') { secrets.push({ place: at.place, inside: at.inside, source: change.source }); continue; }
         // A new folder of data, or a file of data on its own.
@@ -415,11 +619,19 @@ export class ProjectFileChanges {
       if (at.kind === 'data') {
         if (change.op === 'write') {
           // An editor's save checks the version it opened, as in Git.
-          if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
-          addData(at.mount, { op: 'write', path: at.inside, source: change.source });
+          if (change.expect !== undefined) await phase('files.check-version', () => this.checkDataVersion(projectId, view, change.path, change.expect!, options));
+          addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
+        } else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) {
+          // A sync client deletes only the version it saw, or a folder only as it saw it (`seen`: nothing logged inside
+          // since); both checked under the data's lock.
+          if (change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
+          addData(at.mount, { op: 'delete', path: at.inside, ...(change.expect !== undefined ? { expect: change.expect } : {}),
+            ...(change.seen !== undefined ? { seen: change.seen } : {}) });
         } else addData(at.mount, { op: change.op, path: at.inside } as DataOp);
         continue;
       }
+      if (change.op === 'delete' && change.seen !== undefined) throw new FileAccessError('Only a folder of data can be deleted as last seen in the log.');
+      if (change.op === 'delete' && change.expect !== undefined) await this.checkDeleted(projectId, view, change.path, change.expect, options);
       if (change.op === 'write') add(at.place, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
       else add(at.place, { op: change.op as 'mkdir' | 'delete', path: at.inside });
     }
@@ -431,6 +643,7 @@ export class ProjectFileChanges {
       if (!this.deps.keeping) throw new FileAccessError('Data and secrets can’t be changed on this server.');
       if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data and secrets needs project settings access (project:settings:write).');
     }
+    if (secrets.length && options.maySecret && !(await options.maySecret())) throw new FileAccessError(SECRETS_NOT_FROM_FILES_ONLY);
     const result: FileChangeResult = { commits: [] };
     // Secrets first: nothing that holds them ever reaches Git.
     for (const secret of secrets)
@@ -448,14 +661,24 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name, created: true });
     }
     for (const [mount, ops] of byData) {
-      await this.changeData(mount, ops, path.join(scratch, `data-${index++}`));
+      const written = await phase('files.data', () => this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files'));
       (result.data ??= []).push({ name: mount.name });
+      for (const [inside, version] of Object.entries(written?.versions ?? {}))
+        (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;
+      if (written?.revision) (result.revisions ??= {})[mount.id] = written.revision;
+      if (written?.seq !== undefined) (result.seqs ??= {})[mount.id] = written.seq;
     }
     for (const [place, ops] of byRepository) {
       const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
       if (commit) result.commits.push({ repository: place.name, branch: place.branch, commit });
     }
     return result;
+  }
+
+  /** A delete that names the version it saw: still that version, else 409 (gone: 404). Data checks it again under its lock. */
+  private async checkDeleted(projectId: string, view: FileView, where: string, expect: string, options: ApplyOptions): Promise<void> {
+    const current = await this.deps.files.stat(projectId, where, { data: options.data, view });
+    if (current.kind !== 'file' || current.version !== expect) throw new FileConflictError(`${where.split('/').pop()} changed since you opened it.`);
   }
 
   private async checkDataVersion(projectId: string, view: FileView, where: string, expect: string | null, options: ApplyOptions): Promise<void> {
@@ -466,9 +689,30 @@ export class ProjectFileChanges {
     if (expect && current?.version !== expect) throw new FileConflictError(`${where.split('/').pop()} changed since you opened it.`);
   }
 
-  /** One new version of a data resource: its current one, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string): Promise<void> {
+  /** One new version of a data resource: natively, its changes alone;
+   * otherwise its current one restored, changed, saved. */
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string>; revision?: string; seq?: number } | void> {
     const keeping = this.deps.keeping!;
+    const stored = ops.some((op) => op.op === 'write' && op.stored);
+    if (stored && !keeping.change) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    if (stored && !nativeReads()) throw new UploadError(RESUMABLE_OFF, 503);
+    if (keeping.change && nativeReads()) {
+      // A one-file resource is replaced whole: its one file, whatever it is named.
+      const native = mount.shape === 'file' ? [{ ...(ops.at(-1) as Extract<DataOp, { op: 'write' }>), path: '' }] : ops;
+      try { return await keeping.change(mount.id, native, via); }
+      catch (error) {
+        if (error instanceof EditRefused) {
+          const message = `${mount.name}: ${error.message}`;
+          throw error.kind === 'conflict' ? new FileConflictError(message) : error.kind === 'missing' ? new FileNotFoundError(message) : new FileAccessError(message);
+        }
+        if (error instanceof RepositoryQuotaExceeded) throw new StorageQuotaError();
+        if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
+        if (error instanceof RepositoryLockLost || error instanceof RepositoryWriteStalled)
+          throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
+        if (!(error instanceof NativeWriteUnavailable)) throw error;
+        if (stored) throw error.why === 'off' ? new UploadError(RESUMABLE_OFF, 503) : new FileAccessError(RESUMABLE_UNAVAILABLE);
+      }
+    }
     const root = path.join(scratch, 'data');
     fs.mkdirSync(root, { recursive: true });
     if (mount.shape === 'file') {
@@ -477,10 +721,14 @@ export class ProjectFileChanges {
       const revisionId = await keeping.version(mount.id);
       const file = path.join(root, mount.segments.at(-1)!);
       fs.copyFileSync(write.source, file);
-      await keeping.save(mount.id, file, revisionId);
-      return;
+      const saved = await keeping.save(mount.id, file, revisionId);
+      return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
     }
     const { revisionId } = await keeping.restore(mount.id, root, DATA_EDIT_MAX);
+    // A folder deleted as a sync client last saw it: nothing logged inside since. Saved only on the version restored, so
+    // nothing logged after this check slips in.
+    for (const op of ops) if (op.op === 'delete' && op.seen !== undefined && (!keeping.changedSince || await keeping.changedSince(mount.id, op.path, op.seen)))
+      throw new FileConflictError(`${mount.name}: ${op.path.split('/').pop()} changed since you saw it.`);
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
     const steps: Array<Record<string, unknown>> = [];
     for (const [at, op] of ops.entries()) {
@@ -500,7 +748,8 @@ export class ProjectFileChanges {
       const message = `${mount.name}: ${answer.error || run.stderr.trim() || 'couldn’t change it'}`;
       throw answer.conflict ? new FileConflictError(message) : answer.missing ? new FileNotFoundError(message) : new FileAccessError(message);
     }
-    await keeping.save(mount.id, root, revisionId);
+    const saved = await keeping.save(mount.id, root, revisionId);
+    return { versions: {}, ...(saved?.revision ? { revision: saved.revision } : {}) };
   }
 
   /** One commit of `ops` on `place`'s branch, pushed; rebuilt once on a newer tip. */
@@ -510,12 +759,20 @@ export class ProjectFileChanges {
       const dir = `${scratch}-${attempt}`;
       fs.mkdirSync(dir, { recursive: true });
       const { env } = materializeGitCredential(dir, credential);
-      let cloned;
+      let cloned: { clone: string; release: () => Promise<void> };
       try {
         cloned = await mirroredClone(place.sshUrl, path.join(dir, 'clone'), env, { branch: place.branch, scratch: dir, scope: credential.mirrorScope });
       } catch (error) {
-        if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
-        throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
+        if (error instanceof UnbornBranch) {
+          // An empty repository: this change is its first commit.
+          const clone = path.join(dir, 'clone');
+          for (const [cwd, args] of [[dir, ['init', '-q', clone]], [clone, ['remote', 'add', 'origin', place.sshUrl]]] as const) {
+            const made = await git(cwd, [...args]);
+            if (made.code !== 0) throw new Error(`Couldn’t read ${place.name}: ${firstLine(made.stderr || made.stdout)}`);
+          }
+          cloned = { clone, release: async () => {} };
+        } else if (/Remote branch .* not found/.test(String((error as Error)?.message))) throw new FileAccessError(`${place.name} has no branch ${place.branch}.`);
+        else throw new Error(`Couldn’t read ${place.name}: ${firstLine(error)}`);
       }
       try {
         const clone = cloned.clone;
@@ -525,8 +782,8 @@ export class ProjectFileChanges {
           if (result.code !== 0) throw new Error(firstLine(result.stderr || result.stdout || `git ${args[0]} failed`));
           return result.stdout;
         };
-        const tip = (await run(['rev-parse', 'HEAD'])).trim();
-        await run(['read-tree', tip]);
+        const tip = (await git(clone, ['rev-parse', '--verify', '--quiet', 'HEAD'])).stdout.trim();
+        if (tip) await run(['read-tree', tip]);
         // The branch's tree, read once and changed in memory: a batch of
         // thousands of files costs a few git processes, not several per file.
         const tree = new IndexModel(parseIndex(await run(['ls-files', '-s', '-z'])));
@@ -553,6 +810,24 @@ export class ProjectFileChanges {
               empty ||= (await run(['hash-object', '-w', '--stdin'], '')).trim();
               tree.set({ mode: '100644', object: empty, path: keep });
             }
+          } else if (op.op === 'graft') {
+            if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(op.commit)) throw new FileNotFoundError('That version is no longer in the repository.');
+            const listed = await git(clone, ['ls-tree', '-r', '-z', '--full-tree', op.commit, '--', op.from], { env: indexEnv });
+            if (listed.code !== 0) throw new FileNotFoundError('That version is no longer in the repository.');
+            const entries = listed.stdout.split('\0').flatMap((record) => {
+              const match = /^(\d{6}) blob ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(record);
+              return match && (match[3] === op.from || match[3]!.startsWith(`${op.from}/`)) ? [{ mode: match[1]!, object: match[2]!, path: match[3]! }] : [];
+            });
+            if (!entries.length) throw new FileNotFoundError(`${op.from} is not in that version.`);
+            const file = entries.length === 1 && entries[0]!.path === op.from;
+            let to = op.path;
+            if (tree.under(to).length) {
+              if (op.free) to = freeIndexName(tree, to);
+              else if (!file || !tree.get(to)) throw new FileConflictError(`${to} already exists.`);
+            }
+            tree.refuseFileOnTheWay(to);
+            for (const entry of entries) tree.set({ mode: entry.mode, object: entry.object, path: `${to}${entry.path.slice(op.from.length)}` });
+            op.landed = to;
           } else if (op.op === 'delete') {
             const gone = tree.under(op.path);
             if (!gone.length) throw new FileNotFoundError(`Nothing at ${op.path}`);
@@ -583,14 +858,14 @@ export class ProjectFileChanges {
           sources.forEach((write, at) => tree.set({ mode: write.mode, object: objects[at]!, path: write.path }));
         }
         // The index becomes the tree in memory: removals first, then what changed.
-        const zero = '0'.repeat(tip.length);
+        const zero = '0'.repeat(tip.length || EMPTY_TREE.length);
         const lines = [...tree.removed().map((rel) => `0 ${zero}\t${rel}\0`), ...tree.changed().map((entry) => `${entry.mode} ${entry.object}\t${entry.path}\0`)];
         if (lines.length) await run(['update-index', '--add', '-z', '--index-info'], lines.join(''));
         const written = (await run(['write-tree'])).trim();
-        if (written === (await run(['rev-parse', `${tip}^{tree}`])).trim()) return undefined;
+        if (written === (tip ? (await run(['rev-parse', `${tip}^{tree}`])).trim() : EMPTY_TREE)) return undefined;
         const identity = { ...indexEnv, GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email,
           GIT_COMMITTER_NAME: author.name, GIT_COMMITTER_EMAIL: author.email };
-        const made = await git(clone, ['commit-tree', written, '-p', tip, '-m', commitMessage(ops)], { env: identity });
+        const made = await git(clone, ['commit-tree', written, ...(tip ? ['-p', tip] : []), '-m', commitMessage(ops)], { env: identity });
         if (made.code !== 0) throw new Error(firstLine(made.stderr || made.stdout));
         const commit = made.stdout.trim();
         const pushed = await git(clone, ['push', '--porcelain', 'origin', `${commit}:refs/heads/${place.branch}`], { env, timeoutMs: 10 * 60_000 });
@@ -612,9 +887,9 @@ export class ProjectFileChanges {
 }
 
 type LocalChange =
-  | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string }
+  | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string; stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
-  | { op: 'delete'; path: string }
+  | { op: 'delete'; path: string; expect?: string; seen?: number }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 interface IndexEntry { mode: string; object: string; path: string }
@@ -663,6 +938,18 @@ function parentsOf(rel: string): string[] {
   return parts.slice(1).map((_, at) => parts.slice(0, at + 1).join('/'));
 }
 
+/** "name (restored).ext", then "(restored 2)"…: the first path nothing holds. */
+function freeIndexName(tree: IndexModel, rel: string): string {
+  const slash = rel.lastIndexOf('/');
+  const folder = rel.slice(0, slash + 1), name = rel.slice(slash + 1);
+  const dot = name.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+  for (let n = 1; ; n++) {
+    const candidate = `${folder}${stem} (restored${n > 1 ? ` ${n}` : ''})${ext}`;
+    if (!tree.under(candidate).length) return candidate;
+  }
+}
+
 function parseIndex(output: string): IndexEntry[] {
   const entries: IndexEntry[] = [];
   for (const record of output.split('\0')) {
@@ -691,6 +978,8 @@ export function commitMessage(ops: Array<{ op: string; path?: string; from?: str
     copies = ops.filter((op) => op.op === 'copy'), folders = ops.filter((op) => op.op === 'mkdir');
   // A move is a copy and a delete of where it came from.
   const moves = copies.filter((copy) => deletes.some((op) => op.path === copy.from));
+  const grafts = ops.filter((op) => op.op === 'graft');
+  if (grafts.length && grafts.length === ops.length) return grafts.length === 1 ? `Restore ${name(grafts[0]!.path)}` : `Restore ${grafts.length} items`;
   if (ops.length === 1 && writes.length === 1) return `Update ${name(writes[0]!.path)}`;
   if (moves.length === 1 && ops.length === 2) return `Rename ${name(moves[0]!.from)} to ${name(moves[0]!.to)}`;
   if (ops.length === 1 && deletes.length === 1) return `Delete ${name(deletes[0]!.path)}`;
@@ -724,16 +1013,11 @@ function sameSource(places: WritePlaces, from: string, to: string): boolean {
   const owner = (value: string) => {
     let segments: string[];
     try { segments = splitPath(value); } catch { return undefined; }
-    const mount = places.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
-    if (mount) return mount;
-    return places.checkouts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
+    const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+    return mount ?? checkout;
   };
   const source = owner(from);
   return Boolean(source && source === owner(to));
-}
-
-function startsWith(segments: string[], prefix: string[]): boolean {
-  return prefix.length <= segments.length && prefix.every((segment, index) => segments[index] === segment);
 }
 
 function joinPath(...values: string[]): string {

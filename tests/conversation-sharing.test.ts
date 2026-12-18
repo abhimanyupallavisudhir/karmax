@@ -10,7 +10,8 @@ import { ContributionRegistry } from '../src/contrib/registry.js';
 import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
-import { publicShare, currentShare } from '../src/gateway/conversation-sharing.js';
+import { publicShare, currentShare, createShare } from '../src/gateway/conversation-sharing.js';
+import { createFileLinkFor } from '../src/gateway/file-sharing.js';
 
 describe('public conversation sharing over HTTP', async () => {
   const store = (await Store.create(':memory:'));
@@ -54,7 +55,7 @@ describe('public conversation sharing over HTTP', async () => {
     expect(await (await request(endpoint, 'GET', developer)).json()).toMatchObject({
       enabled: false, settings: { scope: 'organization', id: project.organizationId, canManage: false },
     });
-    expect((await request(endpoint, 'POST', developer)).status).toBe(403);
+    expect((await request(endpoint, 'POST', developer)).status).toBe(409);
     expect((await request(`/api/organizations/${project.organizationId}/conversation-sharing`, 'PUT', developer, { enabled: true })).status).toBe(403);
     expect((await request(`/api/projects/${project.id}/conversation-sharing`, 'PUT', developer, { value: 'inherit' })).status).toBe(403);
     expect((await orgPolicy(true)).status).toBe(200);
@@ -100,7 +101,10 @@ describe('public conversation sharing over HTTP', async () => {
       enabled: false, settings: { scope: 'project', id: project.id, canManage: false },
     });
     expect((await fetch(`${base}${sharedUrl}`)).status).toBe(404);
-    expect((await request(endpoint, 'POST', developer)).status).toBe(403);
+    // Switched off, not denied: 409 feature_off, so an agent is not sent to ask for a grant.
+    const off = await request(endpoint, 'POST', developer);
+    expect(off.status).toBe(409);
+    expect(await off.json()).toMatchObject({ code: 'feature_off' });
     await request(projectUrl, 'PUT', owner, { value: 'inherit' });
     expect((await fetch(`${base}${sharedUrl}`)).status).toBe(200);
     await orgPolicy(false);
@@ -125,6 +129,7 @@ describe('public conversation sharing over HTTP', async () => {
       await page.goto(`${base}/sharing-test`);
       await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
       await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+      await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
       await page.addScriptTag({ content: fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '') });
       await page.evaluate(({ owner, project, task }) => {
         (globalThis as any).eval(`
@@ -282,6 +287,17 @@ describe('public conversation sharing over HTTP', async () => {
     (await store.deleteProject(project.id));
     expect((await publicShare(store, share.id))).toBeUndefined();
     expect((await store.kvGet(`conversation-share:${share.id}`))).toBeUndefined();
+  });
+  it('refuses a link made after sharing was switched off as feature_off, not a fault', async () => {
+    // The route checks the policy first; the write checks it again under its
+    // lock, and a policy switched off in between must answer the same way.
+    const off = (await store.createProject('Switched off'));
+    const offTask = (await store.createTask({ projectId: off.id, title: 'Off', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'x' } }));
+    await store.kvSet(`conversation-sharing:project:${off.id}`, 'disabled');
+    await expect(createShare(store, offTask.id, 'do', messages as never)).rejects.toMatchObject({ status: 409, code: 'feature_off' });
+    await expect(createFileLinkFor(store, { projectId: off.id, path: 'a.txt', kind: 'snapshot', data: false, read: async () => { throw new Error('not reached'); } }))
+      .rejects.toMatchObject({ status: 409, code: 'feature_off' });
+    await expect(createShare(store, 'task_missing', 'do', messages as never)).rejects.toMatchObject({ status: 404 });
   });
   it('binds sharing to its own capability', () => {
     expect(routeCapability('POST', endpoint.split('?')[0]!, new URL(`http://localhost${endpoint}`))).toBe('task:conversation:share');

@@ -1,3 +1,4 @@
+import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
 import { reportError } from '../platform/error-reports.js';
 import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
@@ -167,6 +168,8 @@ export class RunnerPoolService {
       if (wait?.ahead === shown?.ahead && Boolean(wait) === Boolean(shown)) return;
       const ended = !wait;
       shown = wait;
+      // A setup under way says so in its own steps too (setup-log.ts).
+      if (wait) await setupWait('pick', 'Picking a computer', `Waiting for a machine: ${wait.detail}`);
       await this.store.appendEvent({ type: MACHINE_WAIT_EVENT, taskId: input.taskId, ts: Date.now(),
         payload: { projectId: input.project.id, waiting: !ended,
           ...(wait ? { provider: wait.provider, ahead: wait.ahead, detail: wait.detail, runnerPoolId: wait.runnerPoolId } : {}) } }).catch(() => undefined);
@@ -372,6 +375,7 @@ export class WorldLifecycleManager {
     if (this.objects instanceof DeferredDeleteObjectStore) await this.objects.purgeDue(now).catch(() => undefined);
     await this.step('provider usage', () => this.reconcileProviderUsage(now));
     await this.step('stuck wakes', () => this.relocateStuckWakes(now));
+    await this.step('cheaper computers', () => this.returnToCheaperComputers(now));
     await this.step('promoted artifacts', async () => {
       for (const artifact of (await this.store.expiredPromotedArtifacts(now))) {
         (await this.store.deletePromotedArtifact(artifact.id));
@@ -771,18 +775,21 @@ export class WorldLifecycleManager {
 
   /**
    * A parked world its account had no room to wake (its disk's host, zone or
-   * location full) for WAKE_RELOCATE_AFTER_MS is hibernated: its park
+   * location full, or the account at its limit) is hibernated: its park
    * checkpoint is kept and its machine and disk freed, so its task restores it
    * where it can run now — on "Any", any provider with room; on a named
    * provider, a new machine there (wiki features/managed-compute § Queue).
    * Its agent is told what did not carry over, and its task tries again at
    * once (`retry`) rather than at its next scheduled try, minutes later.
    *
-   * A move costs what a new machine must fetch or rebuild: the Git-ignored
-   * files its park checkpoint lists and the project data it restores. Where
-   * that is at most CHEAP_MOVE_BYTES and another account has room now (Any
-   * only), the world moves at the first sweep after the refusal instead of
-   * waiting out the 15 minutes for room where its disk is.
+   * It moves at the first sweep after the refusal when another account fits
+   * it and has room now, whatever the move costs (owner, 2026-12-18: a
+   * refused wake moves at once — pramana #231 waited 15 minutes for Hetzner
+   * to free CPUs it never freed, with Google Cloud free all along). The cost
+   * is what a new machine fetches or rebuilds: its Git-ignored files and the
+   * project data it restores. Without room elsewhere it waits
+   * WAKE_RELOCATE_AFTER_MS for room where its disk is, then moves anyway, so
+   * it restores wherever room comes first.
    */
   async relocateStuckWakes(now = Date.now()): Promise<number> {
     let moved = 0;
@@ -792,9 +799,10 @@ export class WorldLifecycleManager {
       let since = 0; let generation = 0;
       try { ({ since, generation } = JSON.parse(raw) as { since: number; generation: number }); } catch { /* malformed: drop it */ }
       if (generation !== (candidate.handle.generation ?? 1)) { await this.store.kvDelete(wakeFullKey(candidate.handle.id)); continue; }
-      const cheap = now - since < WAKE_RELOCATE_AFTER_MS ? await this.cheapMove(candidate.handle) : undefined;
-      if (now - since < WAKE_RELOCATE_AFTER_MS && cheap === undefined) continue;
-      const reason = cheap === undefined ? 'no-room' : 'no-room-cheap-move';
+      const waited = now - since >= WAKE_RELOCATE_AFTER_MS;
+      const elsewhere = !waited && await this.checkpoints.roomElsewhere?.(candidate.handle as WorldHandle).catch(() => false);
+      if (!waited && !elsewhere) continue;
+      const reason = elsewhere ? 'room-elsewhere' : 'no-room';
       const done = await this.hibernate(candidate, { reason, onFailure: (error) =>
         this.recordLifecycle(candidate.handle, 'world.hibernate_failed', { error: error instanceof Error ? error.message : String(error), reason }),
       }).catch(() => false);
@@ -808,11 +816,44 @@ export class WorldLifecycleManager {
     return moved;
   }
 
-  /** The bytes a move of this parked world would fetch or rebuild, when that
-   * is at most CHEAP_MOVE_BYTES and its task can run elsewhere now; else
-   * undefined. Unknown counts as costly: a park checkpoint that could not list
-   * its ignored files, or listed only some, never moves early. */
-  private async cheapMove(handle: WorldHandleRef): Promise<number | undefined> {
+  /**
+   * A parked "Any" world whose task fell over to a dearer provider (the
+   * cheapest was full when it last got a machine) is hibernated once a
+   * computer at most half its price has room, so its next wake restores it
+   * there (checkpoint.ts cheaperElsewhere, restoreRouted). Without this a
+   * VM world parks and wakes where it is for the rest of its task: CEO #11
+   * of DharmaArtha ran on Google Cloud at 3.6× Agent37's price for days after
+   * Agent37 was full for an afternoon (2026-12-12).
+   *
+   * Only a world parked RETURN_AFTER_MS (a short pause's next turn is not
+   * made to wait for a restore), not one waiting to wake for room
+   * (relocateStuckWakes has it), and only a cheap move: what the new machine
+   * fetches or rebuilds is at most CHEAP_MOVE_BYTES. Its task is not woken:
+   * the move happens at its next wake, and its agent is told then.
+   */
+  async returnToCheaperComputers(now = Date.now()): Promise<number> {
+    let moved = 0;
+    for (const candidate of await this.store.listWorldInstances('parked')) {
+      if (Number(candidate.updatedAt) > now - RETURN_AFTER_MS) continue;
+      if (await this.store.kvGet(wakeFullKey(candidate.handle.id))) continue;
+      if (!this.checkpoints.cheaperElsewhere || (await this.movedBytes(candidate.handle)) === undefined) continue;
+      const cheaper = await this.checkpoints.cheaperElsewhere(candidate.handle as WorldHandle).catch(() => undefined);
+      if (!cheaper) continue;
+      const reason = 'cheaper-elsewhere';
+      const done = await this.hibernate(candidate, { reason, cheaper, onFailure: (error) =>
+        this.recordLifecycle(candidate.handle, 'world.hibernate_failed', { error: error instanceof Error ? error.message : String(error), reason }),
+      }).catch(() => false);
+      if (done) moved++;
+    }
+    return moved;
+  }
+
+  /** The bytes a move of this parked world would fetch or rebuild (its
+   * Git-ignored files and project data), when that is at most
+   * CHEAP_MOVE_BYTES; else undefined. Unknown counts as costly: a park
+   * checkpoint that could not list its ignored files, or listed only some,
+   * never moves early. */
+  private async movedBytes(handle: WorldHandleRef): Promise<number | undefined> {
     const checkpoint = await this.store.latestWorldCheckpoint(handle.id);
     if (!checkpoint || checkpoint.generation !== (handle.generation ?? 1) || checkpoint.ignoredUnknown || checkpoint.ignored?.truncated) return undefined;
     let bytes = (checkpoint.ignored?.entries ?? []).reduce((sum, entry) => sum + entry.bytes, 0);
@@ -822,8 +863,7 @@ export class WorldLifecycleManager {
       if (!revision) return undefined;
       bytes += revision.bytes;
     }
-    if (bytes > CHEAP_MOVE_BYTES) return undefined;
-    return await this.checkpoints.roomElsewhere?.(handle as WorldHandle) ? bytes : undefined;
+    return bytes > CHEAP_MOVE_BYTES ? undefined : bytes;
   }
 
   /** Checkpoint a parked (or idle ready) world and delete it at its provider;
@@ -837,6 +877,8 @@ export class WorldLifecycleManager {
     released?: boolean; onFailure?: (error: unknown) => Promise<unknown>;
     /** Why, when not the sweep's own reasons (a spent compute credit). */
     reason?: string;
+    /** Where its task would run for less (returnToCheaperComputers), recorded with it. */
+    cheaper?: Record<string, unknown>;
   } = {}): Promise<boolean> {
     const { resize, move } = options;
     const expected = options.expect ?? 'parked';
@@ -912,7 +954,7 @@ export class WorldLifecycleManager {
         await clearSaveFailure(this.store, candidate.handle.id);
         await this.recordLifecycle(candidate.handle, 'world.hibernated', { checkpointId: checkpoint.id,
           ...(providerEvicted ? { providerEvicted: true } : {}), ...reason,
-          ...(resize ? { resize } : {}), ...(move ? { move } : {}) });
+          ...(resize ? { resize } : {}), ...(move ? { move } : {}), ...(options.cheaper ? { cheaper: options.cheaper } : {}) });
         // A move is told when it lands (or fails), by the restore.
         if (resize && !move) await this.checkpoints.addNotice?.(candidate.handle.id, resizeNotice(resize.to));
         return true;
@@ -1181,11 +1223,15 @@ export const COMPUTE_HIBERNATED_NOTICE = 'While this task waited, the organizati
   + 'track, and the same uncommitted changes. Git-ignored files (installed dependencies, build output, caches) and running processes '
   + 'did not carry over: reinstall or restart what you need.';
 
-/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
-/** A stuck parked world whose move would fetch or rebuild at most this much
- * (its Git-ignored files and project data) moves at once (relocateStuckWakes). */
+/** A parked world whose move to a cheaper computer would fetch or rebuild at
+ * most this much (its Git-ignored files and project data) moves there
+ * (returnToCheaperComputers). A refused wake moves whatever it costs (relocateStuckWakes). */
 export const CHEAP_MOVE_BYTES = 1024 ** 3;
 
+/** How long a world stays parked before it moves to a cheaper computer (returnToCheaperComputers). */
+export const RETURN_AFTER_MS = 30 * 60_000;
+
+/** Told to the agent whose parked computer could not wake where its disk was (relocateStuckWakes). */
 export const STUCK_WAKE_NOTICE = 'This task\'s parked computer could not start again where its disk was (no room there), so it was restored from '
   + 'its last checkpoint on a new machine. You have the same files your repositories track, the same uncommitted changes and the same '
   + 'project data. Git-ignored files (installed dependencies, build output, caches) and running processes did not carry over: '

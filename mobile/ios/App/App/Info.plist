@@ -33,12 +33,28 @@
 	<!-- "Attach files" is a web file input: iOS offers Take Photo or Video there, and kills an app without this string. -->
 	<key>NSCameraUsageDescription</key>
 	<string>tavya uses the camera only when you take a photo or video to attach to a task.</string>
+	<!-- Camera backup (wiki features/project-files § Camera backup), asked only when it is turned on in Files. -->
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>tavya backs up your photos and videos to the project you choose, when you turn on Camera backup.</string>
+	<!-- Limited access: the person adds photos from Camera backup's own button, not from a prompt at every launch. -->
+	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+	<true/>
+	<!-- Camera backup's background run (CameraBackupService): BGProcessingTask, network required. -->
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>io.tavya.app.camera-backup</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>tavya listens only while you dictate, to type what you say into a task or message.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Apple’s speech recognition turns what you dictate into text in tavya.</string>
-	<!-- No UIBackgroundModes: pushes to iPhone are alerts the system shows (src/collaboration/native-push.ts
-	     sends no content-available), so the app runs nothing in the background. -->
+	<!-- Background: only camera backup's processing task (BGTaskScheduler), when it is turned on. Pushes to
+	     iPhone stay alerts the system shows (src/collaboration/native-push.ts sends no content-available);
+	     uploads in flight use a background URLSession, which needs no mode of its own. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

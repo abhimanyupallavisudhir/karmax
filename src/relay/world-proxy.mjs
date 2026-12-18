@@ -211,7 +211,11 @@ export function createProxy({ port = Number(process.env.KARMAX_RELAY_PORT) || DE
           'cap-connections': error.message, 'cap-data': error.message, 'refused-private': error.message, 'refused-port': error.message,
           timeout: 'the relay did not answer in time',
         }[error.code] ?? error.message;
-        note(`${site} loaded through the task’s own connection, not the person’s computer: ${clause(why)}.`, `fallback:${site}:${error.code}`);
+        // A refusal of this one connection (its port, a private address) is about it, not the whole site: name it, or the
+        // agent reads "google.com went direct" when only Chrome's push channel (mtalk.google.com:5228) did (personal-website#9).
+        const one = error.code === 'refused-port' ? `${host}:${port}` : error.code === 'refused-private' ? host : undefined;
+        note(one ? `${one} went through the task’s own connection, not the person’s computer${one === site ? '' : ` (the rest of ${site} still goes through it)`}: ${clause(why)}.`
+          : `${site} loaded through the task’s own connection, not the person’s computer: ${clause(why)}.`, `fallback:${one ?? site}:${error.code}`);
       }
     }
     counts.direct++;

@@ -20,7 +20,13 @@
  * never a regression).
  *
  * Config via env (set by config-homes.mcpServerMap):
- *   KARMAX_CDP_PORT         loopback debug port (default 9222)
+ *   KARMAX_CDP_PORT         loopback debug port (default 19222: tavya's own, never Chrome's
+ *                           conventional 9222, which agents' own browsers take by habit;
+ *                           src/autonomy/cdp-endpoint.ts DEFAULT_CDP_PORT)
+ *   KARMAX_CDP_PREFLIGHT=1  only say whether the browser could start, as one JSON line on stdout:
+ *                           {"ok":true}, or {"blocked":{"reason":"port"|"profile","message":…}} for
+ *                           a cause no retry fixes (another process holds the port or the profile);
+ *                           starts and stops nothing
  *   KARMAX_CDP_MCP_VERSION  chrome-devtools-mcp version to run via npx
  *   KARMAX_CDP_CHROME       explicit Chrome executable (else auto-detected)
  *   KARMAX_CDP_USER_DATA_DIR  Chrome profile dir (default a temp dir)
@@ -40,7 +46,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 
-const PORT = Number(process.env.KARMAX_CDP_PORT) || 9222;
+const PORT = Number(process.env.KARMAX_CDP_PORT) || 19222;
 // Never `latest`: an unreviewed release would run with the agent's browser.
 // Keep in step with CHROME_DEVTOOLS_MCP_VERSION (src/autonomy/config-homes.ts).
 const VERSION = process.env.KARMAX_CDP_MCP_VERSION || '1.6.0';
@@ -69,15 +75,16 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+const readSafely = (fn) => { try { return fn(); } catch { return undefined; } };
+const cmdline = (pid) => readSafely(() => fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')) ?? [];
+
 /**
- * Linux processes that hold the socket a connection to 127.0.0.1:`port` reaches
- * and were started on `profile` (`--user-data-dir`). Naming the profile is not
- * proof on its own; holding the port's listening socket as well is. Elsewhere
- * this finds nothing, so an unrecorded browser stays refused.
+ * Linux processes that hold the socket a connection to 127.0.0.1:`port`
+ * reaches. Elsewhere this finds nothing.
  */
-function profileBrowsers(port, profile) {
+function portListeners(port) {
   if (process.platform !== 'linux') return [];
-  const reachable = new Set(['0100007F', '00000000', '0000000000000000FFFF00000100007F']);
+  const reachable = new Set(['0100007F', '00000000', '0000000000000000FFFF00000100007F', '00000000000000000000000000000000']);
   const inodes = new Set();
   for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
     let text = '';
@@ -89,12 +96,93 @@ function profileBrowsers(port, profile) {
     }
   }
   if (!inodes.size) return [];
-  const read = (fn) => { try { return fn(); } catch { return undefined; } };
   return fs.readdirSync('/proc').filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => {
-    const fds = read(() => fs.readdirSync(`/proc/${pid}/fd`)) ?? [];
-    const listens = fds.some((fd) => inodes.has(/^socket:\[(\d+)\]$/.exec(read(() => fs.readlinkSync(`/proc/${pid}/fd/${fd}`)) ?? '')?.[1]));
-    return listens && (read(() => fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')) ?? []).includes(`--user-data-dir=${profile}`);
+    const fds = readSafely(() => fs.readdirSync(`/proc/${pid}/fd`)) ?? [];
+    return fds.some((fd) => inodes.has(/^socket:\[(\d+)\]$/.exec(readSafely(() => fs.readlinkSync(`/proc/${pid}/fd/${fd}`)) ?? '')?.[1]));
   });
+}
+
+/**
+ * Processes holding `port` that were started on `profile` (`--user-data-dir`).
+ * Naming the profile is not proof on its own; holding the port's listening
+ * socket as well is. Elsewhere this finds nothing, so an unrecorded browser
+ * stays refused.
+ */
+function profileBrowsers(port, profile) {
+  return portListeners(port).filter((pid) => cmdline(pid).includes(`--user-data-dir=${profile}`));
+}
+
+/** The durable job (src/world/jobs.ts) a process belongs to: every process a job starts carries KARMAX_JOB. */
+function jobOf(pid) {
+  const environ = readSafely(() => fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) ?? [];
+  return environ.find((entry) => entry.startsWith('KARMAX_JOB='))?.slice('KARMAX_JOB='.length) || undefined;
+}
+
+/** "your job job-1 (chrome, pid 7)" / "process 7 (chrome)", for the agent. */
+function holderWords(pid) {
+  const command = path.basename(cmdline(pid)[0] || 'process');
+  const job = jobOf(pid);
+  return job ? `your job ${job} (${command}, pid ${pid})` : `process ${pid} (${command})`;
+}
+
+/**
+ * Whether `pid` is a process running on `profile` now. The lock and the owner
+ * record outlive the boot that wrote them: a VM world keeps its disk across a
+ * park and boots afresh on every wake, handing out the same pids, so a pid they
+ * name may be any process now (the agent itself, SIGTERMed 1–2 s into its turn:
+ * exit 143, DharmaArtha's VM worlds, 2026-12-16). Only one started on the
+ * profile is a browser of it.
+ */
+function onProfile(pid, profile) {
+  return Number.isSafeInteger(pid) && pid > 0 && alive(pid) && cmdline(pid).includes(`--user-data-dir=${profile}`);
+}
+
+/** The process holding `profile`'s Chrome lock on this machine (Chrome
+ * writes `<host>-<pid>` as SingletonLock's target), if any still runs on it. */
+function profileLockHolder(profile) {
+  const target = readSafely(() => fs.readlinkSync(path.join(profile, 'SingletonLock')));
+  const match = /^(.*)-(\d+)$/.exec(target ?? '');
+  if (!match || match[1] !== os.hostname()) return undefined;
+  const pid = Number(match[2]);
+  return onProfile(pid, profile) ? pid : undefined;
+}
+
+/** The browser the owner record names, while it still runs on the profile and serves the port. */
+const recordedBrowser = (owner, profile) => KEEP_ALIVE && owner?.port === PORT && !!profile && onProfile(owner?.pid, profile);
+
+/** A process holding the world profile that is this launcher's to replace: the
+ * browser its record names, or (no record) a browser on the profile that no
+ * job of the agent's started: an agent's own shells end with their turn, so it
+ * is a browser an earlier launcher opened, on this or the old port (9222). */
+function ownBrowser(pid, owner, profile) {
+  if (KEEP_ALIVE && owner?.pid === pid) return true;
+  return cmdline(pid).includes(`--user-data-dir=${profile}`) && !jobOf(pid);
+}
+
+/**
+ * Why the browser cannot start, when no retry would change it: another
+ * process listens on the port (an agent's own Chrome, which takes 9222 by habit),
+ * or holds the world's profile. One line the agent is told as it is, naming
+ * the process and what to do. Reads only; starts and stops nothing.
+ */
+async function blocker(profile, owner) {
+  // Anything listening keeps Chrome from binding, a browser or not.
+  if (portListeners(PORT).length || await cdpUp(PORT)) {
+    const recorded = recordedBrowser(owner, profile);
+    const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
+    if (!recorded && !stale.length) {
+      const holders = portListeners(PORT);
+      const who = holders.length ? holders.map(holderWords).join(', ') : 'a browser they did not open';
+      const fix = holders.some(jobOf) ? 'stop it (stop_job) or start your own browser on another port' : 'stop it or start it on another port';
+      return { reason: 'port', message: `port ${PORT}, which your browser tools' browser uses, is held by ${who}: ${fix}` };
+    }
+  }
+  if (KEEP_ALIVE && profile) {
+    const holder = profileLockHolder(profile);
+    if (holder !== undefined && !ownBrowser(holder, owner, profile))
+      return { reason: 'profile', message: `your browser tools' profile is in use by ${holderWords(holder)}: stop it, or give your own browser another --user-data-dir` };
+  }
+  return undefined;
 }
 
 /** SIGTERM (Chrome flushes its profile), SIGKILL after 5s; true once they have
@@ -261,11 +349,12 @@ const RELAY_TOOL = {
     + 'Use it when a site turns this cloud computer away (403, 429, "access denied", a captcha or bot check): many sites block datacenter addresses. '
     + 'The site then sees their IP address, so act as they would. Sites that turned the browser away are switched automatically when their computer is online; '
     + 'this tool switches one yourself (stop: true switches it back), and says whether their computer is online. '
-    + 'If the answer lists other people’s computers, `ask` (a userId from it) asks that person to let this task use theirs.',
+    + 'Their computer offline and you need it: `ask: "person"` gives them a step to turn it on, which ticks itself and resumes this task when it is online; '
+    + 'end your turn after asking, and never ask them in a message. If the answer lists other people’s computers, `ask` (a userId from it) asks that person to let this task use theirs.',
   inputSchema: { type: 'object', properties: {
     site: { type: 'string', description: 'The site or a URL on it, e.g. "example.com".' },
     stop: { type: 'boolean', description: 'Load the site through the task’s own computer again.' },
-    ask: { type: 'string', description: 'The userId of another person whose computer this task asks to use.' },
+    ask: { type: 'string', description: '"person": ask the person this task acts for to turn their computer on (or allow it). A userId: ask that person to let this task use theirs.' },
     why: { type: 'string', description: 'With ask: why, in a sentence they will read.' },
   }, required: ['site'] },
 };
@@ -277,8 +366,9 @@ async function relayToolCall(args = {}) {
     const answer = await relayCall('/ask', { owner: String(args.ask), why: args.why ? String(args.why) : undefined });
     if (!answer) return { ...text('Could not reach tavya to ask.'), isError: true };
     if (answer.status !== 'pending' && answer.status !== 'allowed') return { ...text(answer.error ?? answer.message ?? 'The ask failed.'), isError: true };
-    await relayCall('/route', { site: args.site, through: 'relay' });
-    return text(`${answer.message} ${String(args.site)} goes through their computer once they do; until then it loads through the task’s own connection.`);
+    const routed = await relayCall('/route', { site: args.site, through: 'relay' });
+    if (answer.status === 'allowed') return text(`${answer.message} ${routed?.message ?? ''}`.trim());
+    return text(`${answer.message} ${String(args.site)} goes through their computer once it serves this task; until then it loads through the task’s own connection.`);
   }
   const answer = await relayCall('/route', { site: String(args.site ?? ''), through: args.stop ? 'direct' : 'relay' });
   if (!answer) return { ...text('The relay proxy did not answer.'), isError: true };
@@ -505,10 +595,13 @@ async function main() {
   }
   const profile = process.env.KARMAX_CDP_USER_DATA_DIR;
   const ownerFile = profile ? path.join(profile, '.karmax-browser-owner.json') : undefined;
+  let owner;
+  try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { /* unowned endpoint */ }
+  // A cause no retry fixes ends here, saying why, before anything is started or stopped.
+  const blocked = await blocker(profile, owner);
+  if (blocked) throw Object.assign(new Error(blocked.message), { blocked });
   if (await cdpUp(PORT)) {
-    let owner;
-    try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { /* unowned endpoint */ }
-    const recorded = KEEP_ALIVE && owner?.port === PORT && Number.isSafeInteger(owner?.pid) && alive(owner.pid);
+    const recorded = recordedBrowser(owner, profile);
     // A browser opened before relays (or with another proxy port) is replaced once, keeping its profile:
     // its proxy setting is fixed at launch.
     const proxied = !RELAY_PROXY || owner?.relay === RELAY_PORT;
@@ -528,11 +621,21 @@ async function main() {
       // opened by a launcher that predates the owner record or whose record was
       // lost. Reusing it would keep that launcher's flags (it allowed any Origin),
       // so stop it and open a fresh one below; the profile, and its logins, stay.
-      const stale = KEEP_ALIVE && profile ? profileBrowsers(PORT, profile) : [];
-      if (!stale.length) throw new Error(`CDP port ${PORT} is already in use by an unowned browser`);
+      // (Any other browser on the port is `blocker`'s.)
+      const stale = profileBrowsers(PORT, profile);
       log(`replacing the unrecorded browser on :${PORT} (pid ${stale.join(', ')})`);
       if (!await stop(stale)) throw new Error(`CDP port ${PORT} is still held by a browser that would not stop`);
     }
+  }
+
+  // The world's browser still open on another port (9222 before tavya moved
+  // to its own port), or one that stopped answering: it holds the profile, so
+  // a new Chrome on it would hand itself over to the old one and exit. Stop it;
+  // the profile, and its sign-ins, stay.
+  const holder = KEEP_ALIVE && profile ? profileLockHolder(profile) : undefined;
+  if (holder !== undefined) {
+    log(`replacing the browser holding this world's profile (pid ${holder}) so it serves :${PORT}; its profile stays`);
+    if (!await stop([holder])) throw new Error(`the browser holding this world's profile (pid ${holder}) would not stop`);
   }
 
   const chrome = findChrome();
@@ -613,4 +716,10 @@ function signOutPending() {
   log(`signed out of sites whose sign-in was taken back: ${(done.stdout || done.stderr || '').trim().split('\n').at(-1)}`);
 }
 
-main().catch((e) => { log(`fatal: ${e?.message ?? e}`); process.exit(1); });
+if (process.env.KARMAX_CDP_PREFLIGHT === '1') {
+  const profile = process.env.KARMAX_CDP_USER_DATA_DIR;
+  let owner;
+  try { owner = JSON.parse(fs.readFileSync(path.join(profile, '.karmax-browser-owner.json'), 'utf8')); } catch { /* none */ }
+  Promise.resolve(profile ? blocker(profile, owner) : undefined).then((blocked) => process.stdout.write(`${JSON.stringify(blocked ? { blocked } : { ok: true })}\n`),
+    (e) => { log(`preflight: ${e?.message ?? e}`); process.stdout.write('{"ok":true}\n'); });
+} else main().catch((e) => { log(`fatal: ${e?.message ?? e}`); process.exit(e?.blocked ? 3 : 1); });

@@ -217,16 +217,38 @@ export class AgentToolsUnavailable extends Error {
   }
 }
 
-/** What the agent is told when its turn starts without some of its tools. */
-export function toolsUnavailableNotice(names: readonly string[]): string {
-  return `[${BRAND} notice] These tools didn't start this turn, so they are unavailable: ${names.join(', ')}. `
-    + 'Carry on without them; they are started again next turn.';
+/** A tool that cannot start for a reason no retry changes, which its own
+ * check named before the agent started (the browser launcher's preflight:
+ * another process holds tavya's browser port or profile). The turn starts
+ * without it at once, telling the agent `reason`, instead of failing and
+ * being retried as `AgentToolsUnavailable` (#1456: 7 restarts in an hour). */
+export class AgentToolBlocked extends Error {
+  constructor(readonly server: string, readonly reason: string) {
+    super(`${server} cannot start: ${reason}`);
+    this.name = 'AgentToolBlocked';
+  }
+}
+
+/** Why each tool that did not start is missing, when its check could tell (AgentToolBlocked). */
+export type ToolReasons = Readonly<Record<string, string>>;
+
+/** What the agent is told when its turn starts without some of its tools: one line each, with why and what to do when known. */
+export function toolsUnavailableNotice(names: readonly string[], reasons: ToolReasons = {}): string {
+  const blocked = names.filter((name) => reasons[name]);
+  const other = names.filter((name) => !reasons[name]);
+  return [
+    ...blocked.map((name) => `[${BRAND} notice] ${name} is unavailable this turn: ${reasons[name]}. It starts again next turn once that is done.`),
+    ...(other.length ? [`[${BRAND} notice] These tools didn't start this turn, so they are unavailable: ${other.join(', ')}. `
+      + 'Carry on without them; they are started again next turn.'] : []),
+  ].join('\n');
 }
 
 /** The conversation's note that a turn started without some of its tools. */
-export function toolsUnavailableActivity(names: readonly string[]) {
+export function toolsUnavailableActivity(names: readonly string[], reasons: ToolReasons = {}) {
+  const why = names.map((name) => reasons[name]).filter(Boolean);
   return { id: 'tools-unavailable', kind: 'status' as const, phase: 'completed' as const,
-    title: `Started without ${names.join(', ')}`, detail: "These tools didn't start; the agent carries on without them." };
+    title: `Started without ${names.join(', ')}`,
+    detail: why.length ? `${why.join('; ')}.` : "These tools didn't start; the agent carries on without them." };
 }
 
 /** A turn ran on the nearest model its login offers because the login does
@@ -305,9 +327,14 @@ export class NetworkEdgeBlock extends ProviderOutage {
  * project's shared-CPU limit). Like an outage, only time fixes it, as other
  * machines stop, so setup waits it out before asking a person. */
 export class ProviderCapacityFull extends ProviderOutage {
-  constructor(message: string, options?: { cause?: unknown }) {
+  /** Which of the account's limits refused, when the provider said: tavya
+   * then learns how much of it the account really has (account-room.ts
+   * noteCeiling), machines it does not run included. */
+  readonly limit?: 'cpu' | 'machines' | 'disk';
+  constructor(message: string, options?: { cause?: unknown; limit?: 'cpu' | 'machines' | 'disk' }) {
     super(message, options);
     this.name = 'ProviderCapacityFull';
+    if (options?.limit) this.limit = options.limit;
   }
 }
 
@@ -392,7 +419,12 @@ export function nativeProviderDiagnostic(
   const messageStatus = message?.match(/\b(?:unexpected\s+)?status\s+([1-5]\d{2})\b/i)
     ?? message?.match(/\bhttp\s*([1-5]\d{2})\b/i);
   const parsedStatus = Number.isInteger(structuredStatus) ? structuredStatus : Number(messageStatus?.[1]);
-  const code = diagnosticText(first('code', 'errorCode', 'error_code', 'codexErrorInfo'), 120);
+  // Codex's CodexErrorInfo is a tagged enum: a unit variant is a string, any
+  // other `{ variant: {...} }`, named by its variant (tavya-error
+  // 04bd4b786b22c16b read "[object Object]"). Any other object names nothing.
+  const rawCode = first('code', 'errorCode', 'error_code', 'codexErrorInfo');
+  const variants = rawCode && typeof rawCode === 'object' && !Array.isArray(rawCode) ? Object.keys(rawCode) : undefined;
+  const code = diagnosticText(variants ? (variants.length === 1 ? variants[0] : undefined) : rawCode, 120);
   const requestId = diagnosticText(first('request_id', 'requestId', 'xRequestId', 'x-request-id'), 200)
     ?? diagnosticText(message?.match(/\brequest[ _-]?id\s*:\s*([A-Za-z0-9._-]+)/i)?.[1], 200);
   const model = diagnosticText(context.model, 160);

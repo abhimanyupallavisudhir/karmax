@@ -1,10 +1,10 @@
 import type { EventTrigger } from '../domain/triggers.js';
 import { normalizeTriggers } from '../domain/triggers.js';
 import { eventTypeMatches } from '../domain/project-events.js';
-import { AGENT_REVIEW, FIX_ERRORS_KEY_RULES, FIX_ERRORS_TEMPLATE_ID, FIX_ERRORS_TITLE, FIX_ERRORS_TRIGGER } from '../domain/task-store.js';
+import { AGENT_REVIEW, FIX_ERRORS_KEY_RULES, FIX_ERRORS_TEMPLATE_ID, FIX_ERRORS_TITLE, FIX_ERRORS_TRIGGER, STORE_TASKS } from '../domain/task-store.js';
 import { BRAND } from '../domain/brand.js';
 import type { KarmaxApi } from './api.js';
-import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, errorReporter } from './error-reports.js';
+import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, errorReporter, type ReportReceipt } from './error-reports.js';
 
 /**
  * The task that fixes what error reports report (wiki features/error-reports):
@@ -18,7 +18,7 @@ import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_
  *
  * It is an ordinary series: its prompt, gate, limits, agent and authority are
  * edited in its task form. To let its runs reach production without asking,
- * fork an authorized agent that holds that access (its "Fork a previous agent" field).
+ * fork an Authorizer that holds that access (its "Fork a previous agent" field).
  */
 
 export const ERROR_FIXER_TEMPLATE_ID = FIX_ERRORS_TEMPLATE_ID;
@@ -34,13 +34,16 @@ export const ERROR_FIXER_TRIGGER: EventTrigger = {
   ].join('\n') },
 };
 
+/** How each fixer is titled, from its error (its trigger's `title`). */
 export const ERROR_FIXER_TITLE = FIX_ERRORS_TITLE;
+/** The series' own name, its store item's. */
+export const ERROR_FIXER_NAME = STORE_TASKS.find((entry) => entry.id === FIX_ERRORS_TEMPLATE_ID)!.name;
 
 export const ERROR_FIXER_PROMPT = [
   `## Fix an error ${BRAND} could not recover from`,
   `${BRAND} reported an unexpected error of its own (the event below): a task stopped for a person by a failure, a request answered 500, a rejection nothing caught, a failed lifecycle sweep step, or an error a person reported from the console. It names the error's fingerprint, message, stack, where it happened, the task and project involved, the revision that was running, and how often and for whom it has happened.`,
   '',
-  '1. **Gather the evidence first.** Production\'s logs, database and the task\'s events are the ground truth: the project wiki\'s `ops/production-tavya` and `ops/diagnostics` say how to reach them (SSH included: fetch the key as that page says, never print it). Look at production read-only; change it only through a reviewed pull request and the deploy pipeline, or a runbook in the wiki that allows a direct step.',
+  '1. **Gather the evidence first.** Production\'s logs, database and the task\'s events are the ground truth: the project\'s Memory pages `ops/production-tavya` and `ops/diagnostics` say how to reach them (SSH included: fetch the key as that page says, never print it). Look at production read-only; change it only through a reviewed pull request and the deploy pipeline, or a runbook in the wiki that allows a direct step.',
   `2. **Decide whose it is.** If the cause is outside ${BRAND} (a customer's own code, a credential only they can renew, a provider outage that has passed and that ${BRAND} already rode out correctly), say so in a few lines and finish without a change.`,
   '3. **Fix the class of failure, not this occurrence.** Find the root cause and the most robust and clean fix: what an expert would do, in full generality. Read `incidents/lessons` for earlier fixes of the same kind and why they were not general enough.',
   '4. **Prove it.** Write a test that fails for this error first, then make it pass; run the related suites; verify end to end.',
@@ -94,7 +97,7 @@ export async function saveErrorReportSettings(store: SettingsStore, api: Pick<Ka
   let fixerTaskId = existing.projectId === projectId ? existing.fixerTaskId : undefined;
   fixerTaskId ??= armed?.id;
   if (!fixerTaskId) {
-    const task = await api.createTask(token, { projectId, title: ERROR_FIXER_TITLE, prompt: ERROR_FIXER_PROMPT,
+    const task = await api.createTask(token, { projectId, title: ERROR_FIXER_NAME, prompt: ERROR_FIXER_PROMPT,
       params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID } });
     fixerTaskId = task.id;
   }
@@ -122,7 +125,42 @@ export async function upgradeErrorFixer(store: SettingsStore, rearm: (taskId: st
   const wasOurs = typeof fixer.params.prompt === 'string' && fixer.params.prompt.startsWith(`## Fix an error ${BRAND} could not recover from`);
   await store.updateTaskParams(fixer.id, { ...fixer.params, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID,
     ...(wasOurs ? { prompt: ERROR_FIXER_PROMPT } : {}) } as never);
-  if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_TITLE);
+  // Its trigger titles each run from its error; the series is called as the store's.
+  if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_NAME);
   await rearm(fixer.id);
   return true;
+}
+
+/** Where a reported bug stands, as its sender may see it: their own words and
+ *  what became of the fix, never the bug's event (which another organization's
+ *  occurrence may have worded) nor its fixer's title or conversation. */
+export interface ReportStatus {
+  id: string;
+  kind: ReportReceipt['kind'];
+  /** received: not taken up (yet); fixing: its task works on it; fixed: that task finished;
+   *  live: its change is deployed; declined: judged not tavya's to fix (`reason`). */
+  state: 'received' | 'fixing' | 'fixed' | 'live' | 'declined';
+  at: string;
+  text: string;
+  where?: string;
+  taskId?: string;
+  reason?: string;
+  fix?: { taskId: string; num?: number; liveAt?: string };
+}
+
+export async function reportStatus(store: Pick<SettingsStore, 'kvGet'> & {
+  keyedRun(seriesId: string, key: string): Promise<{ taskId?: string; state: 'run' | 'skipped'; reason?: string; liveAt?: number } | undefined>;
+  getTask(id: string): Promise<{ id: string; num?: number; completedAt?: number; lastView?: { stage?: string; status?: string } } | undefined>;
+}, receipt: ReportReceipt): Promise<ReportStatus> {
+  const base = { id: receipt.id, kind: receipt.kind, at: new Date(receipt.at).toISOString(), text: receipt.text,
+    ...(receipt.where ? { where: receipt.where } : {}), ...(receipt.taskId ? { taskId: receipt.taskId } : {}) };
+  if (receipt.kind !== 'bug') return { ...base, state: 'received' };
+  const seriesId = await store.kvGet(errorFixerKey(receipt.projectId));
+  const run = seriesId ? await store.keyedRun(seriesId, receipt.fingerprint) : undefined;
+  if (!run) return { ...base, state: 'received' };
+  if (run.state === 'skipped' || !run.taskId) return { ...base, state: run.state === 'skipped' ? 'declined' : 'received', ...(run.reason ? { reason: run.reason } : {}) };
+  const task = await store.getTask(run.taskId);
+  const fix = { taskId: run.taskId, ...(task?.num ? { num: task.num } : {}), ...(run.liveAt ? { liveAt: new Date(run.liveAt).toISOString() } : {}) };
+  const finished = !!task?.completedAt || task?.lastView?.stage === 'done';
+  return { ...base, state: run.liveAt ? 'live' : finished ? 'fixed' : 'fixing', fix };
 }

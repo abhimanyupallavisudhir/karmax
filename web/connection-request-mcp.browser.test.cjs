@@ -2,11 +2,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
-const actions = source.slice(source.indexOf('function connectionRows('), source.indexOf('async function wireInstallationComposioCard('));
+const actions = source.slice(source.indexOf('const CONNECTION_DECIDER_WHY'), source.indexOf('async function wireInstallationComposioCard('))
+  // Who decides an open request, at the foot of its card (CC-2), and its ⓘ.
+  + source.slice(source.indexOf('function waitingOnHtml('), source.indexOf('function authorizerRouteHtml('))
+  + source.slice(source.indexOf('function policyTip('), source.indexOf('\n', source.indexOf('function policyTip(')));
 const callback = source.slice(source.indexOf('async function finishMcpCallback('), source.indexOf('function taskPaymentsHtml('));
 const helpers = `
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const avatarDecisionHtml = () => ''; // (the authorized agent chip: web/avatar-decision.test.cjs)
+  const avatarDecisionHtml = () => ''; // (the Authorizer chip: web/avatar-decision.test.cjs)
   const S = { user: { id: 'alice' }, projects: [] };
   const toast = message => { throw new Error(message); };
   window.requests = [];

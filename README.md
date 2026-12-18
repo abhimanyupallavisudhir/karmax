@@ -1,163 +1,129 @@
-# karmax
+<p align="center">
+  <a href="https://tavya.io"><img src="web/brand/royal-gold-arrow/icon.svg" width="80" height="80" alt="tavya"></a>
+</p>
 
-An agent-orchestration platform centered on a todo list. Every unit of work — a
-coding change, a script run, a real-world action — is a **task** on a list, run
-by a durable **workflow**, carried out by a human or an agent. Built on
-[Temporal](https://temporal.io) for crash-proof orchestration, end-to-end
-TypeScript.
+<h1 align="center">tavya</h1>
 
-This is a faithful v1 implementation of the karmax spec, which lives in the project wiki as the `SPEC` page (open the **Wiki** tab in the console, or fetch it with `read_wiki`).
+<p align="center">
+  <b>The best agent workspace for all your work.</b><br>
+  Run Claude Code, Codex, and open models together — with your repos, files, blind-use vault, agent mailbox, payment budgets, and unified human/agent permissions.
+</p>
 
-**Names.** *tavya* is the hosted product at tavya.io; *karmax* is this repository and the internal identifier kept for compatibility (`KARMAX_*`, `~/.karmax`, `.karmax-injection/`); *krmax* is the console's legacy name.
+<p align="center">
+  <a href="https://tavya.io">tavya.io</a> ·
+  <a href="https://tavya.io/media/tavya-launch.mp4">Launch film (1:33)</a> ·
+  <a href="https://tavya.io/docs">Docs</a> ·
+  <a href="https://tavya.io/compare">Compare</a> ·
+  <a href="LICENSE">AGPL-3.0</a>
+</p>
 
-## Quick start
+<p align="center">
+  <a href="https://tavya.io">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="web/media/download/desktop-dark.webp">
+      <img src="web/media/download/desktop-light.webp" width="800" alt="The tavya console: one task list across projects, with agents' questions and reviews waiting for you">
+    </picture>
+  </a>
+</p>
+
+## Try it
+
+**Hosted — [tavya.io](https://tavya.io).** Sign up and start a task. A new organization gets $5 of compute for 14 days and a built-in model, so the first tasks need no card and no agent login.
+
+**Self-host — open source, no metering.** On your own machine:
 
 ```bash
+git clone https://github.com/abhimanyupallavisudhir/karmax.git && cd karmax
 npm install
-npm start          # boots Temporal (SQLite) + worker + gateway, prints a URL
+npm start          # boots Temporal + worker + gateway and prints a local URL
 ```
 
-Then open the printed `http://127.0.0.1:<port>` (ports are chosen dynamically —
-nothing is hardcoded).
-
-### Use Karmax from your phone
-
-For a local installation, install [Tailscale](https://tailscale.com/download) on
-the Karmax computer and your phone, then sign in to the same tailnet. In Karmax,
-open **Organization settings → Phone Access** and choose **Set up Tailscale**.
-Karmax guides you through system authorization, Tailscale login, and private
-HTTPS approval, then shows the private `https://….ts.net` address to open on
-your phone. It stays bound to localhost; Tailscale Serve supplies private HTTPS
-and never exposes it to the public internet. Exact terminal commands remain
-available as a fallback.
-
-For hosted Karmax, open its normal `https://karmax.example.com` address on the
-phone and sign in. In either case, choose **Add Karmax to this phone** in the
-same Access card (or use the browser's **Add to Home Screen**) for a standalone
-app-like window. A Karmax-specific iOS or Android app is not required; the
-responsive installable web app provides the full task, review, and check-in UI.
-The Tailscale mobile app is only needed for a private local installation.
-
-If the private address does not open, first disconnect any other VPN on the
-computer and phone, reconnect Tailscale, and retry. Android and iOS allow only
-one active VPN. On Android, also make sure the browser is not excluded under
-Tailscale's **App-based split tunneling** settings. A browser reporting DNS or
-“name not found” may be bypassing Tailscale's private DNS; set Android Private
-DNS to **Automatic**, temporarily disable the browser's Secure DNS setting, and
-reconnect Tailscale. Keep the Karmax computer awake with Karmax running.
-
-To host the complete HTTPS control plane on a VPS, install Docker and run:
+Or the full HTTPS stack on a VPS with Docker (PostgreSQL, Temporal, tavya, Caddy; secrets generated for you):
 
 ```bash
-./deploy/karmax up karmax.example.com
+./deploy/karmax up your.domain
 ```
 
-It generates and retains all deployment secrets and starts PostgreSQL, Temporal,
-Karmax, and Caddy. GitHub, E2B, and Daytona are connected from Organization
-settings after the first login—no environment-file editing or SSH-based repo
-setup. See [the hosted deployment guide](deploy/README.md) for DNS, backups,
-upgrades, remote-world cost policy, and the laptop↔cloud Git handoff.
+See [Host tavya yourself](web/docs/self-hosting.md) and the [deployment runbook](deploy/README.md).
+
+## Why tavya
+
+Claude Code on the web and Codex cloud each run one vendor's agent. tavya is the workspace around all of them.
+
+- **Cross-model teams and review.** Claude Code, Codex and any model through OpenCode work in one task list and one conversation, so one vendor's model reviews another's work.
+- **Beyond Git.** `.env` and key files are restored at their exact paths; datasets and databases are versioned beside the code; a project's files work like a drive agents run on.
+- **Real-world agency.** A blind-use vault (agents use secrets without reading them) with live 1Password and Bitwarden references, an agent mailbox for signing up to services, your own browser and residential IP relay, and payment cards with per-task budgets and approval gates.
+- **Built-in generation.** Image, video, speech and text generation on the same credit, with quotes up front and spend caps.
+- **Shared Memory.** Project and organization Memory (skills & facts), in Git, that every agent reads before it works and updates as it learns.
+- **Triggers and autonomy.** Tasks start on schedules, webhooks, events and other tasks; agents spawn sub-tasks, message each other, review and merge through a queue.
+- **Unified permissions.** People and agents hold the same role-based capabilities, checked by one permission engine; everything the console does has an API.
+- **Durable by construction.** Every task is a [Temporal](https://temporal.io) workflow, so long-running work survives crashes, restarts and lost sandboxes.
+
+Side-by-side with Claude Code, Codex, Devin, Cursor and others: [tavya.io/compare](https://tavya.io/compare).
+
+## Self-hosting details
+
+**Names.** *tavya* is the product at tavya.io; *karmax* is this repository and the identifier kept in code for compatibility (`KARMAX_*`, `~/.karmax`, `.karmax-injection/`); *krmax* is the console's legacy name.
 
 **Requirements**
 
 - Node ≥ 22.16.0 (uses the built-in `node:sqlite`).
-- On Linux, `flock` from `util-linux` (included in the Docker image) enforces one app process per data home and releases automatically after a crash or container replacement.
-- The [Temporal CLI](https://temporal.io/setup/install-temporal-cli) at
-  `~/.temporalio/bin/temporal` (or set `TEMPORAL_CLI`). `npm start` runs the dev
-  server for you.
-- A coding-agent login or API key for real work. Connect and choose agents in
-  **Settings**; each task role can use Claude, Codex, or OpenCode, and a fallback
-  provider is used only when a role has not explicitly selected one. OpenCode is
-  supported over stable ACP and can run Kimi, Gemini, Grok, and other models,
-  including supported subscription logins. With no usable credential, karmax
-  runs a **mock agent** and prints a loud warning — it will not do real work.
-- Docker (optional) for the container world provider.
+- The [Temporal CLI](https://temporal.io/setup/install-temporal-cli) at `~/.temporalio/bin/temporal` (or set `TEMPORAL_CLI`). `npm start` runs the dev server for you.
+- On Linux, `flock` from `util-linux` (included in the Docker image) enforces one app process per data home.
+- A coding-agent login or API key. Connect agents in **Settings**; each task role can use Claude, Codex or OpenCode (Kimi, Gemini, Grok and other models). With no usable credential a mock agent runs and does no real work.
+- Docker, optional, for container worlds.
 
-To do real work, open **Settings**, point the project at a git repo directory,
-then add a task. The agent runs in an isolated git worktree and its work is
-merged into your target branch.
+`npm start` picks free ports and prints `http://127.0.0.1:<port>`; the first visit creates the administrator account. Point a project at a Git repository and add a task: the agent works in an isolated worktree and its change merges into your target branch.
 
-Branch existence is checked during workspace setup, before agent work starts.
-If the requested base is missing, setup uses the remote's default branch (or
-local HEAD's named branch for local worktrees), records the actual base, and
-shows a warning in the task conversation. A target matching the missing base
-moves with it; a separately selected target is preserved. A missing separate
-remote target fails setup with an actionable error.
+- **On a server**, `./deploy/karmax up` keeps every deployment secret; GitHub, E2B and Daytona are connected from Organization settings after the first login. [deploy/README.md](deploy/README.md) covers DNS, backups, upgrades, remote-world cost policy and the laptop↔cloud Git handoff; [HOSTING.md](HOSTING.md) explains which configuration belongs to the operator and what the hosted profile enforces.
+- **From your phone**, open a server installation at its HTTPS address. A local installation stays bound to localhost: reach it privately over Tailscale from **Installation → Phone access** ([guide](web/docs/self-hosting.md#use-it-from-your-phone)). Never expose a local installation through Funnel or a public tunnel.
+- `KARMAX_HOME` overrides the data home (default `~/.karmax`). `npm run reset` wipes Temporal and local state on a stopped, disposable development installation (worlds and worktrees are kept).
 
-## What's implemented (SPEC v1)
-
-| Area | Status |
-|---|---|
-| Durable execution on **Temporal** (activity/workflow split, signals, queries, updates, child workflows, continue-as-new) | ✅ real dev server, dynamic ports |
-| Workflows: **software-dev ↔ goal** (switchable in-flight), **merge-only**; legacy just-do/script-exec replay | ✅ |
-| Coordinators (lease pattern, crash-safe, continue-as-new): **merge-queue, token/account, agent-queue, resource-publish** | ✅ |
-| Per-turn agent loop with session resume; provider adapters: **Claude (Agent SDK + Messages API), Codex (app-server/OpenAI), OpenCode (ACP), mock** | ✅ |
-| Worlds: **local git worktree**, **Docker**, **E2B**, and **Daytona**, with checkpoint/park/hibernate lifecycle | ✅ |
-| Capability model + attenuation + **workflow-minted scoped tokens**; **platform MCP server** (permission-checked) | ✅ |
-| **Credential broker** (vault-backed, AES-GCM at rest, JIT, scoped, audited; handles only) | ✅ |
-| **PR-test-approve gate** via merge-only (dogfooded) | ✅ |
-| Gateway (HTTP → signal/query/update) + WebSocket live stream + karmax's own auth | ✅ |
-| Contribution system: slots, declared event schemas, command/keymap registry; generic auto-render floor + sandboxed iframe | ✅ |
-| Core UI: task list, task drawer w/ stage pipeline, merge-queue, settings, insights, notifications, keyboard nav, command palette | ✅ |
-| Config homes per (account × profile) + scrubbed env | ✅ |
-| Virtual-card **spend limits** (hard cap + review-gate threshold, reserved atomically in the database) | ✅ |
-| Cheap check-in: **PTY terminal** in the world (WebSocket) + transcript view | ✅ |
-| Immutable defaults + overlay resolution + per-workflow fallback | Library only; not wired (SPEC §9) |
-| Hosted control plane: organizations/teams/RBAC, GitHub App onboarding, runner pools, isolated previews, backup/restore, one-command VPS stack | ✅ |
+User guides live in [web/docs/](web/docs/) (served at [tavya.io/docs](https://tavya.io/docs)).
 
 ## Architecture
 
-- `src/temporal/` — dev-server boot (dynamic ports), worker, client. Workflows
-  are bundled into Temporal's deterministic sandbox.
-- `src/workflows/` — deterministic orchestration (the **definitions**). Only
-  `await` engine primitives here; every side effect is an activity.
+The load-bearing rule: workflows are deterministic, activities do the side effects. Design decisions and their rationale are in the `SPEC` page of the project's Memory (its `-wiki` repository); [CLAUDE.md](CLAUDE.md) is the developer guide.
+
+- `src/temporal/` — dev-server boot (dynamic ports), worker, client. Workflows are bundled into Temporal's deterministic sandbox.
+- `src/workflows/` — deterministic orchestration. Only `await` engine primitives here; every side effect is an activity.
 - `src/coordinators/` — singleton lease coordinators (merge-queue, account, agent-queue, resource-publish).
 - `src/activities/` — the side-effecting work (worlds, agent turns, merges, …).
-- `src/agent/` — provider adapters + the per-turn runtime + prompt assembly.
+- `src/agent/` — provider adapters, the per-turn runtime and prompt assembly.
 - `src/world/` — the world provider interface + worktree/container/E2B/Daytona/memory backends, and VM worlds over SSH (`src/world/vm/`) on Fly.io and Hetzner.
 - `src/platform/` — capabilities, scoped tokens, the `KarmaxApi` service layer, the MCP server.
-- `src/autonomy/` — credential broker + vault, config homes.
-- `src/gateway/` — HTTP/WebSocket gateway (the only thing the UI talks to).
-- `src/store/` — metadata store (SQLite; PostgreSQL when hosted). `overlays.ts` is the SPEC §9 overlay-resolution library; nothing reads it yet.
+- `src/autonomy/` — credential broker and vault, config homes.
+- `src/gateway/` — HTTP/WebSocket gateway, the only thing the UI talks to.
+- `src/store/` — metadata store (SQLite; PostgreSQL when hosted).
 - `web/` — the single-page console (no build step).
 
-## Testing
+| Area | Status |
+|---|---|
+| Durable execution on Temporal: signals, queries, updates, child workflows, continue-as-new | Shipped |
+| Workflows: software-dev ↔ goal (switchable in flight), merge-only | Shipped |
+| Coordinators (lease pattern, crash-safe): merge-queue, token/account, agent-queue, resource-publish | Shipped |
+| Agents: Claude (Agent SDK + Messages API), Codex, OpenCode (ACP), with session resume | Shipped |
+| Worlds: worktree, Docker, E2B, Daytona, Fly.io, Hetzner, AWS, Google Cloud; checkpoint, park and hibernate | Shipped |
+| Capabilities with attenuation, workflow-minted scoped tokens, permission-checked platform MCP server | Shipped |
+| Credential broker (AES-GCM vault, handles only, audited) and card spend limits reserved atomically | Shipped |
+| Hosted control plane: organizations, teams, RBAC, GitHub App, isolated previews, backup/restore | Shipped |
+| Immutable defaults + overlay resolution + per-workflow fallback | Library only; not wired (SPEC §9) |
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [TESTING.md](TESTING.md). In short:
 
 ```bash
-npm test          # local Temporal, git and fakes; paid live suites opt in separately
 npm run typecheck
+npm run lint
+npx vitest run tests/<file>.test.ts   # one file; Temporal-booting files one at a time
+npm test                              # the whole suite, sequential by design
 ```
 
-Integration tests boot a real Temporal dev server + Worker, so the suite runs
-**sequentially, one server at a time**, and the Worker is resource-capped — don't
-re-enable parallelism on a memory-constrained machine. See **[TESTING.md](./TESTING.md)**
-for how to run a subset cheaply, the live-agent/Docker tests, and clearing stray
-Temporal processes.
-
-Paid live suites require an explicit opt-in and their provider credentials:
-
-```bash
-KARMAX_RUN_LIVE=1 OPENAI_API_KEY=… npx vitest run tests/live-agent.test.ts
-```
-
-## Operating notes
-
-- `npm run reset` wipes Temporal's durable state + karmax local state. Run it
-  only on a stopped disposable development installation. Worlds/worktrees are preserved.
-- First boot asks you to create the administrator account; every later browser
-  session uses Better Auth login. **Never** expose local Karmax through Funnel
-  or a naked public tunnel; use the built-in private Tailscale Serve setup.
-- `KARMAX_HOME` overrides the data home (default `~/.karmax`).
+Paid live suites run only with `KARMAX_RUN_LIVE=1` and their provider credentials. Security reports go to [SECURITY.md](SECURITY.md).
 
 ## License
 
-karmax is free software, licensed under the [GNU Affero General Public License, version 3](./LICENSE)
-(AGPL-3.0-only). You may use, study, change and share it; if you run a changed
-version as a service for others, you must offer them its source under the same
-licence. Copyright © 2026 Abhimanyu Pallavi Sudhir.
+tavya is free software under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only). You may use, study, change and share it; if you run a changed version as a service for others, you must offer them its source under the same licence. Copyright © 2026 Abhimanyu Pallavi Sudhir.
 
-Other licences apply to what it bundles or installs: [vendor/panagent](./vendor/panagent)
-is MIT, the fonts and the vendored highlight.js carry their own notices, and
-the agent harnesses it drives (Claude Code and its Agent SDK, Codex, OpenCode)
-are separate programs under their publishers' terms. For terms other than the
-AGPL, write to the copyright holder.
+Other licences apply to what it bundles or installs: [vendor/panagent](vendor/panagent) is MIT, the fonts and the vendored highlight.js carry their own notices, and the agent harnesses it drives (Claude Code and its Agent SDK, Codex, OpenCode) are separate programs under their publishers' terms. For terms other than the AGPL, write to the copyright holder.

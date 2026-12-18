@@ -141,7 +141,12 @@ for (const device of [
       expect((await stored(task.id)).title).toBe('Ship the release');
       await input.click();
       await input.fill('Ship 2.0');
-      await page.locator('.tp-topline').click({ position: { x: 2, y: 2 } });
+      // Somewhere blank: between where the task lives and its stage (the breadcrumb is a link up to its top).
+      // The page may redraw its header just after loading (on master too): measure the line once it is there.
+      const topline = page.locator('.tp-topline');
+      let line: { width: number; height: number } | null = null;
+      await expect.poll(async () => (line = await topline.boundingBox())).not.toBeNull();
+      await topline.click({ position: { x: line!.width / 2, y: line!.height / 2 } });
       await expect.poll(async () => (await stored(task.id)).title).toBe('Ship 2.0');
     });
 

@@ -111,6 +111,8 @@ export async function bootHarness(
     apiAuthorization?: boolean;
     /** The worker's shutdown grace (src/temporal/worker.ts): production's managed worker has 45 minutes. */
     shutdownGraceTime?: string;
+    /** Stand-ins for agent-checkout activities (concurrent agents' tests). */
+    agentCheckoutActivities?: import('../../src/activities/index.js').ActivityDeps['agentCheckoutActivities'];
   } = {},
 ): Promise<Harness> {
   const server = await startDevServer({ headless: true, logLevel: 'never' });

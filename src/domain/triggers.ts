@@ -105,6 +105,9 @@ export interface EventTrigger {
   gate?: { prompt: string; model?: string };
   /** Also fire on outside events that echo tavya's own actions (default: ignored). */
   includeSelf?: boolean;
+  /** The title of each run it starts, `{{path}}` filled from the event
+   *  ("Fix: {{summary}}"); without one a run has its task's title. */
+  title?: string;
 }
 
 export type TaskTrigger = DependencyTrigger | ScheduleTrigger | EventTrigger;
@@ -135,6 +138,9 @@ export type TriggerState = 'armed' | 'fired';
 
 // ─── Normalization ───────────────────────────────────────────────────────────
 
+/** The longest run title an event trigger takes (a given title's limit, MAX_GIVEN_TITLE). */
+const MAX_RUN_TITLE = 300;
+
 /** Terminal statuses a task workflow settles into (mirrors reconcile.ts). */
 export const TERMINAL_STATUSES = ['done', 'failed', 'cancelled'] as const;
 
@@ -143,6 +149,19 @@ export function normalizeTriggers(params: unknown): TaskTrigger[] {
   const raw = (params as { triggers?: unknown } | undefined)?.triggers;
   const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
   return arr.filter(isTrigger);
+}
+
+/** The title of the runs a trigger starts, when it names them (an event trigger's `title`). */
+export function runTitleOf(trigger: TaskTrigger | undefined): string | undefined {
+  return trigger?.kind === 'event' && typeof trigger.title === 'string' && trigger.title.trim() ? trigger.title : undefined;
+}
+
+/** The title an event's run of this task gets, before its event fills it: the
+ *  firing trigger's, or, not knowing which fired, the one its event triggers share. */
+export function eventRunTitle(params: unknown, cause?: TaskTrigger): string | undefined {
+  if (cause) return runTitleOf(cause);
+  const titles = new Set(normalizeTriggers(params).filter((trigger) => trigger.kind === 'event').map(runTitleOf));
+  return titles.size === 1 ? [...titles][0] : undefined;
 }
 
 export function isTrigger(t: unknown): t is TaskTrigger {
@@ -182,6 +201,7 @@ export async function validateFollowUpTriggers(triggers: FollowUpTrigger[], ctx:
     if (trigger.concurrency !== undefined) errs.push('a follow-up trigger takes no `concurrency`: it reaches this task, not a run');
     if (trigger.gate !== undefined || trigger.maxRunning !== undefined || trigger.settleMinutes !== undefined)
       errs.push('a follow-up trigger takes no `gate`, `maxRunning` or `settleMinutes`: those decide when a run starts');
+    if (trigger.title !== undefined) errs.push('a follow-up trigger takes no `title`: it starts no run of its own');
     if (trigger.subject !== undefined && (typeof trigger.subject !== 'string' || !trigger.subject || trigger.subject.length > 2000))
       errs.push('`subject` must be text');
   }
@@ -278,6 +298,8 @@ export async function validateTriggers(triggers: TaskTrigger[], ctx: TriggerVali
       if (t.gate !== undefined && (!t.gate || typeof t.gate !== 'object' || typeof t.gate.prompt !== 'string' || !t.gate.prompt.trim()
         || t.gate.prompt.length > MAX_GATE_PROMPT || (t.gate.model !== undefined && typeof t.gate.model !== 'string')))
         errs.push(`event trigger \`gate\` takes a \`prompt\` (up to ${MAX_GATE_PROMPT} characters) and optionally a \`model\``);
+      if (t.title !== undefined && !(typeof t.title === 'string' && t.title.trim() && t.title.length <= MAX_RUN_TITLE))
+        errs.push(`event trigger \`title\` is a run's title, up to ${MAX_RUN_TITLE} characters`);
     }
   }
   return errs;

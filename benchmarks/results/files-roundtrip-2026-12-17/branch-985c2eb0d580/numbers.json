@@ -1,0 +1,288 @@
+{
+  "mode": "branch",
+  "url": "https://roundtrip.invalid",
+  "startedAt": "2026-12-17T18:07:06.632Z",
+  "quotaUsedAtStart": {
+    "usedBytes": 0,
+    "dataBytes": 0
+  },
+  "worldSaveMs": 31530,
+  "worldSaveSummary": {
+    "attachmentId": "resource_mxrvfyz56b53e89ccb",
+    "added": 20005,
+    "modified": 0,
+    "deleted": 0,
+    "bytes": 1952561039,
+    "changedPaths": [
+      ".roundtrip/A.tsv",
+      "corpus/s00/b00/blob000.bin",
+      "corpus/s00/b00/blob001.bin",
+      "corpus/s00/b00/blob003.bin",
+      "corpus/s00/b00/blob004.bin",
+      "corpus/s00/b00/blob006.bin",
+      "corpus/s00/b00/blob010.bin",
+      "corpus/s00/b00/blob012.bin",
+      "corpus/s00/b00/blob014.bin",
+      "corpus/s00/b00/blob015.bin",
+      "corpus/s00/b00/blob016.bin",
+      "corpus/s00/b00/blob017.bin",
+      "corpus/s00/b00/blob018.bin",
+      "corpus/s00/b00/blob020.bin",
+      "corpus/s00/b00/blob027.bin",
+      "corpus/s00/b00/blob028.bin",
+      "corpus/s00/b00/blob031.bin",
+      "corpus/s00/b00/blob032.bin",
+      "corpus/s00/b00/blob035.bin",
+      "corpus/s00/b00/blob038.bin",
+      "corpus/s00/b00/blob039.bin",
+      "corpus/s00/b00/blob043.bin",
+      "corpus/s00/b00/blob047.bin",
+      "corpus/s00/b00/blob049.bin",
+      "corpus/s00/b00/doc002.json",
+      "corpus/s00/b00/doc005.json",
+      "corpus/s00/b00/doc007.json",
+      "corpus/s00/b00/doc008.json",
+      "corpus/s00/b00/doc009.json",
+      "corpus/s00/b00/doc011.json",
+      "corpus/s00/b00/doc013.json",
+      "corpus/s00/b00/doc019.json",
+      "corpus/s00/b00/doc021.json",
+      "corpus/s00/b00/doc022.json",
+      "corpus/s00/b00/doc023.json",
+      "corpus/s00/b00/doc024.json",
+      "corpus/s00/b00/doc025.json",
+      "corpus/s00/b00/doc026.json",
+      "corpus/s00/b00/doc029.json",
+      "corpus/s00/b00/doc030.json",
+      "corpus/s00/b00/doc033.json",
+      "corpus/s00/b00/doc034.json",
+      "corpus/s00/b00/doc036.json",
+      "corpus/s00/b00/doc037.json",
+      "corpus/s00/b00/doc040.json",
+      "corpus/s00/b00/doc041.json",
+      "corpus/s00/b00/doc042.json",
+      "corpus/s00/b00/doc044.json",
+      "corpus/s00/b00/doc045.json",
+      "corpus/s00/b00/doc046.json",
+      "corpus/s00/b00/doc048.json",
+      "corpus/s00/b01/blob000.bin",
+      "corpus/s00/b01/blob002.bin",
+      "corpus/s00/b01/blob007.bin",
+      "corpus/s00/b01/blob008.bin",
+      "corpus/s00/b01/blob010.bin",
+      "corpus/s00/b01/blob016.bin",
+      "corpus/s00/b01/blob017.bin",
+      "corpus/s00/b01/blob019.bin",
+      "corpus/s00/b01/blob020.bin",
+      "corpus/s00/b01/blob021.bin",
+      "corpus/s00/b01/blob024.bin",
+      "corpus/s00/b01/blob026.bin",
+      "corpus/s00/b01/blob027.bin",
+      "corpus/s00/b01/blob031.bin",
+      "corpus/s00/b01/blob032.bin",
+      "corpus/s00/b01/blob033.bin",
+      "corpus/s00/b01/blob037.bin",
+      "corpus/s00/b01/blob040.bin",
+      "corpus/s00/b01/blob041.bin",
+      "corpus/s00/b01/blob047.bin",
+      "corpus/s00/b01/doc001.json",
+      "corpus/s00/b01/doc003.json",
+      "corpus/s00/b01/doc004.json",
+      "corpus/s00/b01/doc005.json",
+      "corpus/s00/b01/doc006.json",
+      "corpus/s00/b01/doc009.json",
+      "corpus/s00/b01/doc011.json",
+      "corpus/s00/b01/doc012.json",
+      "corpus/s00/b01/doc013.json",
+      "corpus/s00/b01/doc014.json",
+      "corpus/s00/b01/doc015.json",
+      "corpus/s00/b01/doc018.json",
+      "corpus/s00/b01/doc022.json",
+      "corpus/s00/b01/doc023.json",
+      "corpus/s00/b01/doc025.json",
+      "corpus/s00/b01/doc028.json",
+      "corpus/s00/b01/doc029.json",
+      "corpus/s00/b01/doc030.json",
+      "corpus/s00/b01/doc034.json",
+      "corpus/s00/b01/doc035.json",
+      "corpus/s00/b01/doc036.json",
+      "corpus/s00/b01/doc038.json",
+      "corpus/s00/b01/doc039.json",
+      "corpus/s00/b01/doc042.json",
+      "corpus/s00/b01/doc043.json",
+      "corpus/s00/b01/doc044.json",
+      "corpus/s00/b01/doc045.json",
+      "corpus/s00/b01/doc046.json",
+      "corpus/s00/b01/doc048.json"
+    ]
+  },
+  "worldData": {
+    "files": 20004,
+    "rawBytes": 1950604347
+  },
+  "afterWorldSave": {
+    "repositoryObjects": 105,
+    "repositoryBytes": 1705119333,
+    "objectsWritten": 105,
+    "rawBytes": 1950604347,
+    "ratio": 0.874
+  },
+  "usageAfterWorldSave": {
+    "usedBytes": 1705119333,
+    "dataBytes": 1705119333
+  },
+  "smallEditMs": 2585,
+  "midUpload": {
+    "bytes": 419430400,
+    "sendMs": 1138,
+    "writeMs": 10207,
+    "totalMs": 11345,
+    "objectsWritten": 30,
+    "bytesWritten": 419522505
+  },
+  "bigUpload": {
+    "bytes": 2684354560,
+    "parts": 5,
+    "sendMs": 57704,
+    "writeMs": 2187,
+    "totalMs": 59891,
+    "mibPerSecond": 42.7,
+    "startedAt": "2026-12-17T18:08:40.268Z",
+    "endedAt": "2026-12-17T18:09:40.159Z",
+    "objectsWritten": 190,
+    "bytesWritten": 2686404299
+  },
+  "rangeReadMs": 577,
+  "usageMeter": {
+    "before": {
+      "usedBytes": 2124652274,
+      "dataBytes": 2124648971
+    },
+    "after": {
+      "usedBytes": 4811056573,
+      "dataBytes": 4811053270
+    },
+    "movedBytes": 2686404299
+  },
+  "editBatch": {
+    "edits": 24,
+    "deletes": 80,
+    "ms": 6818
+  },
+  "versionsOfAFileFromTheWorldSave": {
+    "listed": 2,
+    "worldOriginalListed": false,
+    "publicationChanges": 20005,
+    "foldedAbove": 20000
+  },
+  "resticVersion": "restic 0.19.1 compiled with go1.26.4 on linux/amd64",
+  "resticChecks": {
+    "after-trash-restore": {
+      "exit": 0,
+      "ms": 24399,
+      "log": "restic-check-after-trash-restore.txt"
+    },
+    "after-delete-forever": {
+      "exit": 0,
+      "ms": 16537,
+      "log": "restic-check-after-delete-forever.txt"
+    },
+    "after-prune": {
+      "exit": 0,
+      "ms": 18269,
+      "log": "restic-check-after-prune.txt"
+    }
+  },
+  "concurrency": {
+    "spans": {
+      "writer 2": {
+        "ms": 9596,
+        "overlapWithWorldSaveMs": 9596
+      },
+      "writer 1": {
+        "ms": 12587,
+        "overlapWithWorldSaveMs": 12587
+      },
+      "edit": {
+        "ms": 12591,
+        "overlapWithWorldSaveMs": 12591
+      },
+      "world save (promote B)": {
+        "ms": 35239,
+        "overlapWithWorldSaveMs": 35239
+      },
+      "tus upload + write": {
+        "ms": 40799,
+        "overlapWithWorldSaveMs": 33738
+      }
+    },
+    "errors": []
+  },
+  "prune": {
+    "reply": {
+      "deleted": 11,
+      "bytes": 72829
+    },
+    "ms": 11714,
+    "before": {
+      "objects": 446,
+      "bytes": 5485243958
+    },
+    "after": {
+      "objects": 450,
+      "bytes": 5498014584
+    },
+    "note": "objects a prune deletes stay in the bucket for KARMAX_OBJECT_DELETE_DELAY_DAYS (30) as tombstones: the listing shows them until purged"
+  },
+  "usageBeforeVerify": {
+    "usedBytes": 5485176642,
+    "dataBytes": 5485171129
+  },
+  "restore": {
+    "durationMs": 10630,
+    "setup": {
+      "pick": 102,
+      "start": 218,
+      "data": 11984
+    },
+    "files": 22972,
+    "bytes": 5714653471
+  },
+  "verify": {
+    "expected": 22969,
+    "found": 22969,
+    "bytes": 5712384063,
+    "missing": 0,
+    "extra": 0,
+    "mismatched": 0,
+    "deletedChecked": 79,
+    "deletedStillThere": 0,
+    "examples": []
+  },
+  "appMemory": {
+    "note": "app container: rss = sum of VmRSS of its processes; anon = cgroup memory.stat anon (bytes)",
+    "whole": {
+      "anon": 1783005184,
+      "rss": 1969147904
+    },
+    "bigUpload": {
+      "anon": 1783005184,
+      "rss": 1969147904
+    },
+    "worldSave": {
+      "anon": 1630498816,
+      "rss": 1814958080
+    },
+    "concurrency": {
+      "anon": 1680044032,
+      "rss": 1895018496
+    },
+    "prune": {
+      "anon": 1642659840,
+      "rss": 1842098176
+    },
+    "samples": 1174
+  },
+  "endedAt": "2026-12-17T18:17:27.298Z",
+  "verdict": "all passed"
+}

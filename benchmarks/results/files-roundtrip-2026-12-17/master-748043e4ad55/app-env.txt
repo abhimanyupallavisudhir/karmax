@@ -1,0 +1,4 @@
+revision 
+KARMAX_INSTANCE=roundtrip-master
+KARMAX_S3_BUCKET=tavya-roundtrip-20261217
+KARMAX_OBJECT_STORE=s3

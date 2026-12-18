@@ -1,5 +1,6 @@
-// The bell: its badge counts new asks in every organization, and its page (the
-// Home list over every organization) heads For me with asks that are not tasks.
+// The bell: its badge counts For me in every organization, by the rule the
+// sidebar and the app's badge use (CC-4), and its page (the Home list over
+// every organization) heads For me with asks that are not tasks.
 // Run: node web/inbox.test.cjs
 const fs = require('fs');
 const path = require('path');
@@ -41,10 +42,16 @@ global.organizationById = (id) => S.organizations.find((o) => o.id === id);
 global.projectById = (id) => S.projects.find((p) => p.id === id);
 global.formatBytes = (n) => `${n} B`;
 global.syncDocumentTitle = () => {};
+global.conceptText = () => 'How loudly it needs you';
+global.limitAmount = (n, unit) => `${n} ${unit}`;
 
 eval(extractConst('URGENCY_LEVELS').replace('const URGENCY_LEVELS =', 'global.URGENCY_LEVELS ='));
-for (const name of ['urgencyRank', 'inboxUnreadCount', 'taskHasUnreadAsk', 'inboxRowLabel', 'inboxTitle', 'urgencyChip', 'updateBell',
-  'inboxNotices', 'statusHtml', 'inboxNoticesHtml', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel']) eval(extractFn(name));
+for (const name of ['urgencyRank', 'isInboxNotice', 'forMeCount', 'taskHasUnreadAsk', 'inboxRowLabel', 'inboxTitle', 'urgencyChip', 'updateBell',
+  'inboxNotices', 'statusHtml', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel']) eval(extractFn(name));
+// After the functions: the app's badge and the sidebar, stubbed.
+global.syncRailNav = () => {};
+let appBadge = null;
+syncAppBadge = (n) => { appBadge = n; };
 
 let pass = 0;
 let fail = 0;
@@ -59,11 +66,16 @@ S.inbox = [
   item('3', 'review-requested', false),
   item('4', 'update', true),
 ];
-// The badge: unread asks in every organization, never routine updates.
+// The badge: For me's tasks in every organization (the server's count, the
+// sidebar's rule), read or not; never routine updates.
 const badge = { classList: { toggle() {} } };
 global.$ = (selector) => selector === '#bell-badge' ? badge : null;
+S.forMeCounts = { total: 5, counts: { project_1: 3, project_2: 2 }, organizations: { o1: 3, o2: 2 } };
 updateBell();
-ok(badge.textContent === 2, `the bell counts unread asks across organizations (got ${badge.textContent})`);
+ok(badge.textContent === 5, `the bell counts For me in every organization (got ${badge.textContent})`);
+ok(appBadge === 5, `the app's badge is the bell's number (got ${appBadge})`);
+ok(forMeCount('o1') === 3 && forMeCount('o2') === 2, 'an organization\'s total (its Home row) is its share of the bell');
+ok(forMeCount('o1') + forMeCount('o2') === forMeCount(), 'the organizations\' totals add up to the bell');
 ok(taskHasUnreadAsk('task_1') && !taskHasUnreadAsk('task_3'), 'a row knows whether its ask is new');
 ok(!taskHasUnreadAsk('task_4'), 'an unread update does not mark its row');
 
@@ -78,21 +90,47 @@ ok(urgencyRank('nonsense') === urgencyRank('normal'), 'an unknown level reads as
 ok(urgencyChip('low').includes('aria-label="low urgency"'), 'low urgency has an accessible label (urgency, not the task’s priority)');
 ok(urgencyChip('invalid').includes('normal urgency'), 'unknown urgency safely defaults to normal');
 
-// Asks that are not a task's head For me, most urgent first.
+// Asks that are not a task's head For me, most urgent first. These are the
+// shapes GET /api/inbox returns: a notice carries a made-up taskId
+// (`credential:…`, `service-limit:…`; Store.syncCredentialInbox) and no task
+// header, or no taskId at all. Until #1495 only the last kind was listed, so
+// the owner's critical sign-in and R2 notices were counted by the bell and shown nowhere.
 const notice = (id, extra) => ({ id, kind: 'approval-requested', unread: true, actionable: true, urgency: 'normal', organizationId: 'o1', createdAt: 1, ...extra });
 S.inbox = [
   item('1', 'review-requested', true),
-  notice('cred', { subject: { kind: 'credential', provider: 'claude', account: 'ops', reason: 'signed-out' } }),
+  notice('cred', { kind: 'escalated', taskId: 'credential:login:o1:claude:ops', subject: { kind: 'credential', credentialKey: 'login:o1:claude:ops', provider: 'claude', account: 'ops', reason: 'signed-out' } }),
   notice('avatar', { urgency: 'critical', subject: { kind: 'credential', provider: 'claude', account: 'Design <helper>', reason: 'signed-out', projectId: 'project_1' } }),
-  notice('old', { actionable: false, subject: { kind: 'credential', provider: 'x', account: 'y', reason: 'signed-out' } }),
+  notice('r2', { kind: 'escalated', urgency: 'critical', unread: false, createdAt: 0, taskId: 'service-limit:cloudflare-r2.storage:95:2026-12-15',
+    subject: { kind: 'service-limit', service: 'cloudflare-r2', serviceName: 'Cloudflare R2', label: 'Storage', level: 95, used: 95, limit: 100, unit: 'GB' } }),
+  notice('read-news', { actionable: false, unread: false, subject: { kind: 'credential', provider: 'x', account: 'y', reason: 'signed-out' } }),
+  notice('unread-news', { actionable: false, subject: { kind: 'credential', provider: 'x', account: 'z', reason: 'signed-out' } }),
 ];
-ok(inboxNotices().map((x) => x.id).join(',') === 'avatar,cred', `only live asks without a task, urgency first (got ${inboxNotices().map((x) => x.id)})`);
+ok(inboxNotices().map((x) => x.id).join(',') === 'avatar,r2,cred,unread-news',
+  `every notice the bell counts or that still asks, whatever id it carries; urgency, then newest (got ${inboxNotices().map((x) => x.id)})`);
+ok(!inboxNotices().some((x) => x.taskId === 'task_1'), 'a task\'s ask is its task\'s row, never a notice');
+// The badge and the page agree: every task row For me lists, plus every notice
+// it heads them with; reading a row unbolds it and changes no count.
+updateBell();
+ok(badge.textContent === 5 + inboxNotices().length && badge.textContent === 9,
+  `the bell counts the tasks and the notices the page lists (bell ${badge.textContent})`);
+ok(forMeCount('o1') === 3 + 4, 'an organization\'s notices count toward its Home row');
+const wasUnread = S.inbox.map((x) => x.unread);
+for (const x of S.inbox) x.unread = false;
+updateBell();
+ok(badge.textContent === 5 + 3, `a read notice that still asks stays counted; one that only told something leaves (got ${badge.textContent})`);
+S.inbox.forEach((x, i) => { x.unread = wasUnread[i]; });
 const html = inboxNoticesHtml();
 ok(/class="task-row inbox-row unread" data-inbox="avatar" tabindex="0"/.test(html), 'a notice is a focusable task row');
 ok(html.includes('Design &lt;helper&gt;') && !html.includes('Design <helper>'), 'it says what is asked, escaped');
 ok(html.includes('<span class="task-project-org">acme/</span>karmax-tools'), 'it names organization and project as a slug');
 ok(/<span class="task-project" title="Acme &amp; Co"><span class="task-project-org">acme<\/span><\/span>/.test(html), 'an organization-wide ask names just its organization');
 ok(html.indexOf('data-inbox="avatar"') < html.indexOf('data-inbox="cred"'), 'the critical notice comes first');
+ok(html.includes('Cloudflare R2 at 95% of its limit'), 'a service-limit notice is listed with what it says');
+
+// Notices take their place among the tasks: urgency first, then time.
+const rows = [{ urgency: 3, at: 50, html: 'T-crit' }, { urgency: 2, at: 40, html: 'T-high' }, { urgency: 1, at: 30, html: 'T-norm' }];
+const merged = withInboxNotices(rows, [{ urgency: 3, at: 60, html: 'N-crit-new' }, { urgency: 2, at: 10, html: 'N-high-old' }, { urgency: 0, at: 99, html: 'N-low' }]);
+ok(merged === 'N-crit-newT-critT-highN-high-oldT-normN-low', `one order for tasks and notices (got ${merged})`);
 S.search = '';
 ok(inboxNoticesHtml() === '', 'notices belong to For me');
 S.search = 'for:me'; S.tab = 'home';

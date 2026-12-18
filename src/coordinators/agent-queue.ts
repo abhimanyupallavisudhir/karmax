@@ -1,6 +1,5 @@
 import {
   condition,
-  continueAsNew,
   defineQuery,
   defineSignal,
   defineUpdate,
@@ -10,6 +9,7 @@ import {
   setHandler,
   workflowInfo,
 } from '@temporalio/workflow';
+import { continueAsNewWithTaskTimeout } from '../workflows/continue-as-new.js';
 import {
   QRY_AGENT_QUEUE,
   SIG_AGENT_SLOT_GRANTED,
@@ -204,7 +204,7 @@ export async function agentQueue(input: { capacity?: number; state?: AgentQueueS
         draining = true;
         await condition(() => legacyWaiters === 0);
       }
-      await continueAsNew<typeof agentQueue>({
+      await continueAsNewWithTaskTimeout<typeof agentQueue>({
         capacity,
         state: { capacity, queue, current, processed: 0, modern },
       });

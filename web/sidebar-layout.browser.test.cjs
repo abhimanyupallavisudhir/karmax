@@ -27,9 +27,9 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
         if (p === '/api/projects') return [project, quiet];
         if (p === '/api/settings/installation') return { canManage: operator };
         if (p === '/api/user/app-grants') return { grants: [], levels: [] };
-        if (p === '/api/organizations/o/search' && url.searchParams.get('countBy') === 'project') {
+        if (p === '/api/search' && url.searchParams.get('countBy') === 'project') {
           countQueries.push(url.searchParams.get('q'));
-          return { total: 3, counts: { p: 3 } };
+          return { total: 5, counts: { p: 3, elsewhere: 2 }, organizations: { o: 3, other: 2 } };
         }
         if (p === '/api/organizations/o/search') return { tasks: [], total: 0, offset: 0, limit: 200, projects: [], tags: [] };
         if (p === '/api/organizations/o/insights') return { totals: {}, previous: {}, pipeline: { drafts: 0, stages: {} } };
@@ -66,8 +66,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
 
     // The organization's places are rows with their names.
     const nav = await page.locator('.rail-org-nav a').evaluateAll((els) => els.map((el) => ({
-      text: el.innerText.trim(), svg: !!el.querySelector('svg'), height: el.getBoundingClientRect().height })));
-    assert.deepEqual(nav.map((row) => row.text), ['Home', 'Insights', 'Files', 'Wiki', 'Settings']);
+      text: el.querySelector('span').innerText.trim(), svg: !!el.querySelector('svg'), height: el.getBoundingClientRect().height })));
+    assert.deepEqual(nav.map((row) => row.text), ['Home', 'Insights', 'Files', 'Memory', 'Settings']);
     for (const row of nav) {
       assert.ok(row.svg, `${row.text} keeps its icon`);
       assert.ok(row.height >= 32, `${row.text} is a comfortable row (${row.height}px)`);
@@ -88,11 +88,10 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.deepEqual(tools.map((tool) => tool.label), ['Docs', 'Command palette', 'Keyboard shortcuts', 'Installation settings']);
     assert.equal(new Set(tools.map((tool) => tool.top)).size, 1, 'the tools share one row, the operator\'s extra one included');
 
-    // You and your inbox: the avatar with your name opens your profile; the bell the inbox.
+    // You and For me: the avatar with your name opens your profile; the bell For me in every organization.
     assert.equal((await page.locator('#rail-profile .rail-person-name').innerText()).trim(), 'Tester');
     assert.equal(await page.locator('#rail-profile').getAttribute('href'), '/profile');
     assert.equal(await page.locator('#bell').getAttribute('href'), '/inbox');
-    assert.equal(await page.locator('#bell').getAttribute('aria-label'), 'Inbox');
 
     // Everything fits inside the sidebar: nothing spills past its edge or wraps.
     const fit = await page.evaluate(() => {
@@ -112,6 +111,12 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await page.locator('.project-row[data-id="q"] .count').count(), 0, 'no number when nothing is for you');
     assert.match(await page.locator('.project-row[data-id="p"] .count').getAttribute('title'), /3 tasks? for you/);
     assert.ok(countQueries.includes('for:me -is:archived'), `counts the For me query (${countQueries.join(' | ')})`);
+    // One rule for every count (CC-4): Home is this organization's total, the
+    // bell and the tab title every organization's.
+    assert.equal((await page.locator('#rail-home .count').innerText()).trim(), '3');
+    assert.equal((await page.locator('#bell-badge').innerText()).trim(), '5');
+    assert.equal(await page.locator('#bell').getAttribute('aria-label'), 'For me, 5');
+    assert.match(await page.title(), /^\(5\) /);
 
     // Docs opens in its own tab; the others route in place.
     assert.equal(await page.locator('#rail-docs').getAttribute('href'), '/docs');

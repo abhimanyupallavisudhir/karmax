@@ -105,6 +105,20 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.close();
     });
 
+    it("counts only a person's answer: a message from the task it reports to answers nothing (#1494)", async () => {
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Verify the Google account');
+      await f.view(t.id, {}, f.at(NOW - DAY));
+      await f.ask(t.id, 'Google has just texted a 6-digit code. Reply with it now.', f.at(NOW - DAY + MIN));
+      // The CEO's note about a port clash wakes the task mid-ask: not an answer.
+      await f.say(t.id, 'task:task_ceo', 'Port 9222 is taken by #1492: use 9223.', f.at(NOW - DAY + 2 * MIN));
+      await f.ledger.project();
+      expect(await f.touches()).toEqual([]);
+      await f.say(t.id, OWNER, '482913', f.at(NOW - DAY + 10 * MIN));
+      await f.ledger.project();
+      expect(await f.touches()).toEqual([expect.objectContaining({ kind: 'question', userId: OWNER, raisedAt: NOW - DAY + MIN, answeredAt: NOW - DAY + 10 * MIN })]);
+    });
+
     it('counts a question re-asked unanswered as one touch from its first ask; one asked again after an answer is avoidable (#1190)', async () => {
       const f = await seed();
       const t = await f.task(f.web.id, 'Ship iOS');
@@ -131,11 +145,11 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.close();
     });
 
-    it('counts a request a person decided, never one an authorized agent decided; the same approval again could be a policy', async () => {
+    it('counts a request a person decided, never one an Authorizer decided; the same approval again could be a policy', async () => {
       const f = await seed();
       const a = await f.task(f.web.id, 'Release');
       const b = await f.task(f.web.id, 'Release again');
-      const c = await f.task(f.web.id, 'Release with an authorized agent');
+      const c = await f.task(f.web.id, 'Release with an Authorizer');
       const request = (taskId: string, id: string, extra: Record<string, unknown> = {}, ts?: number) => f.event(taskId, 'permission.approval-requested',
         { requestId: id, ask: 'Let its agent operate GitHub Actions?', capabilities: ['github:actions:write'], recipients: ['owner'], ...extra }, ts);
       const resolve = (taskId: string, id: string, by: string, ts?: number) => f.event(taskId, 'permission.approval-resolved',
@@ -144,10 +158,10 @@ describe.each(BACKENDS)('%s', (name) => {
       await resolve(a.id, 'preq_1', OWNER, f.at(NOW - 4 * DAY + 10 * MIN));
       await request(b.id, 'preq_2', {}, f.at(NOW - 3 * DAY));
       await resolve(b.id, 'preq_2', OWNER, f.at(NOW - 3 * DAY + 20 * MIN));
-      // Decided by an authorized agent: nobody stepped in.
+      // Decided by an Authorizer: nobody stepped in.
       await request(c.id, 'preq_3', { avatarRecipients: ['task_avatar'] }, f.at(NOW - 2 * DAY));
       await resolve(c.id, 'preq_3', 'avatar:task_avatar', f.at(NOW - 2 * DAY + MIN));
-      // Offered to an authorized agent, decided by a person anyway.
+      // Offered to an Authorizer, decided by a person anyway.
       await request(c.id, 'preq_4', { avatarRecipients: ['task_avatar'], capabilities: ['task:create'] }, f.at(NOW - DAY));
       await resolve(c.id, 'preq_4', DEV, f.at(NOW - DAY + 2 * MIN));
       await f.ledger.project();

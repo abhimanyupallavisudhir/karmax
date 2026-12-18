@@ -1,6 +1,6 @@
 # tavya CLI
 
-`tavya` puts a project or a task on your own machine, set up as its cloud world is: repositories, wiki, data and secrets. It also starts and steers tasks from the terminal.
+`tavya` puts a project or a task on your own machine, set up as its cloud world is: repositories, Memory, data and secrets. It also starts and steers tasks from the terminal.
 
 ## Install
 
@@ -72,7 +72,7 @@ Clone a task by its number to pick up where its agent left off:
 tavya clone my-org/my-project#42
 ```
 
-`tavya push` then sends your commits and data into the task's world. `tavya resume` continues the agent's conversation in Claude Code or Codex on your machine. `tavya fork <task> --at <message id> --draft` saves a new task whose agent is as it was at that message, like **Fork from here** on a message.
+`tavya push` then sends your commits and data into the task's world. `tavya resume` continues the agent's conversation in Claude Code or Codex on your machine (`--copy` continues a copy, leaving its session as it was; it makes no task). `tavya fork <task> --at <message id> --draft` saves a new task whose agent is as it was at that message, like **Fork from here** on a message.
 
 ## Tasks from the terminal
 
@@ -104,6 +104,6 @@ Your own 1Password or Bitwarden, read live when a task uses it, and kept (encryp
 tavya token create --name ci --expires 30
 ```
 
-Set the token as `TAVYA_TOKEN` in your CI. `--level` and `--project` limit what it can do. `tavya api <METHOD> <path>` calls any API endpoint; `tavya api --list` prints them all. Every command accepts `--json`. `tavya projects` lists the projects you can open; `tavya open` opens the current one in your browser.
+Set the token as `TAVYA_TOKEN` in your CI. `--role` and `--project` limit what it can do. `tavya api <METHOD> <path>` calls any API endpoint; `tavya api --list` prints them all. Every command accepts `--json`. `tavya projects` lists the projects you can open; `tavya open` opens the current one in your browser.
 
 Inside a task's world, `tavya` is already signed in as that task.

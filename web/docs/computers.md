@@ -22,7 +22,7 @@ Leave a task's provider on **Any** and give it the size it needs (and, under **M
 
 ## None (no computer)
 
-Choose **None** for work that needs only tavya itself: change a setting, find what is waiting on you, start or steer other tasks, use a connected app. The agent runs on tavya with its own tools only (no shell, files or browser), so the task starts in seconds and uses no compute. It needs an API key or tavya's included model, not a Claude Code or Codex login. When the work does need a computer, it creates a task with one and follows it. Irreversible actions (deleting, members, permissions, payments) are held back until you approve each one. **Ask** in the sidebar (or **A**) starts one.
+Choose **None** for work that needs only tavya itself: change a setting, find what is waiting on you, start or steer other tasks, use a connected app. The agent runs on tavya with its own tools only (no shell, files or browser), so the task starts in seconds and uses no compute. It needs an API key or {{includedModel}}, not a Claude Code or Codex login. When the work does need a computer, it creates a task with one and follows it. Irreversible actions (deleting, members, permissions, payments) are held back until you approve each one. **Ask** in the sidebar (or **A**) starts one.
 
 ## AWS
 

@@ -340,6 +340,22 @@ integration('PostgreSQL cutover', () => {
     } finally { await store.close(); }
   });
 
+  // tavya-error 2b61171469404794 (2026-12-13 11:05:50 UTC): while something
+  // in the gateway had over 256 statements in flight, the lifecycle sweep's
+  // own reads (provider usage, stuck wakes, promoted artifacts, conversation
+  // exports) were each refused at once. They wait their turn behind a burst.
+  it('runs the lifecycle sweep\'s reads beside a burst of a thousand others', async () => {
+    const store = await Store.create(url!);
+    try {
+      const project = await store.createProject('Burst');
+      const burst = Promise.all(Array.from({ length: 1_000 }, () => store.getProject(project.id)));
+      const { expireConversationExports } = await import('../src/store/conversation-exports.js');
+      const objects = { delete: async () => {} } as unknown as Parameters<typeof expireConversationExports>[1];
+      expect(await expireConversationExports(store, objects, Date.now())).toBe(0);
+      expect((await burst).every((found) => found?.id === project.id)).toBe(true);
+    } finally { await store.close(); }
+  });
+
   it('skips completed PostgreSQL row migrations on repeated initialization', async () => {
     const store = await Store.create(url!);
     try {
@@ -740,10 +756,10 @@ integration('PostgreSQL cutover', () => {
     } finally { (await store.close()); }
   });
 
-  it('pools an authorized agent’s forks with it, not the tasks it only approved', async () => {
+  it('pools an Authorizer’s forks with it, not the tasks it only approved', async () => {
     const store = (await Store.create(url!));
     try {
-      const project = (await store.createProject('Postgres authorized agent pool'));
+      const project = (await store.createProject('Postgres Authorizer pool'));
       const create = (title: string, params: Record<string, unknown>) => store.createTask({ projectId: project.id, title,
         workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params } });
       const avatar = await create('Atlas', { draft: true, avatar: { callableBy: ['@project'] } });

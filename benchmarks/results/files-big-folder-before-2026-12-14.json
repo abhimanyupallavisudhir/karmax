@@ -1,0 +1,194 @@
+{
+  "at": "2026-12-14T01:30:00Z",
+  "code": "603d34d4 (#1342 branch before C6: every row drawn)",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "viewport": "1280×820, headless Chromium",
+  "note": "Recorded from the run log (files-big-folder-before-2026-12-14-8gb.txt): the 100,000-file page crashed in List, so the script never wrote its JSON; Grid and Photos at 100k were not reached.",
+  "folders": [
+    {
+      "rows": 20000,
+      "server": {
+        "coldMs": 373.7,
+        "warmMs": 51.6,
+        "entries": 20000,
+        "bytes": 1490306,
+        "gzipBytes": 117637
+      },
+      "list": {
+        "parseMs": 5.6,
+        "firstRowsMs": 12139.6,
+        "firstRowsRunsMs": [
+          8773.6,
+          12139.6,
+          16401.1
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 233.4,
+          "p95Ms": 800,
+          "worstMs": 883.2,
+          "over20ms": 1
+        },
+        "memory": {
+          "jsHeapMb": 7,
+          "domNodes": 435966,
+          "rowsInPage": 20000
+        },
+        "keys": {
+          "down": {
+            "script": 237.9,
+            "frame": 607
+          },
+          "pageDown": {
+            "script": 237.9,
+            "frame": 911.9
+          },
+          "end": {
+            "script": 81,
+            "frame": 452.5
+          },
+          "home": {
+            "script": 102.2,
+            "frame": 771
+          },
+          "shiftDown": {
+            "script": 333.9,
+            "frame": 975
+          },
+          "typeAhead": {
+            "script": 66.2,
+            "frame": 886.3,
+            "to": "VID_019907.mp4"
+          }
+        },
+        "endsAt": "VID_019987.mp4",
+        "selectAll": {
+          "ms": 3282.3,
+          "selected": 20000
+        },
+        "sortMs": 13904.1,
+        "errors": []
+      },
+      "grid": {
+        "parseMs": 4,
+        "firstRowsMs": 8845.7,
+        "firstRowsRunsMs": [
+          6708.9,
+          8845.7,
+          9794.7
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 299.9,
+          "p95Ms": 583.2,
+          "worstMs": 600,
+          "over20ms": 0.99
+        },
+        "memory": {
+          "jsHeapMb": 7,
+          "domNodes": 279498,
+          "rowsInPage": 20000
+        },
+        "keys": {
+          "down": {
+            "script": 98.7,
+            "frame": 220.4
+          },
+          "pageDown": {
+            "script": 177.2,
+            "frame": 516.1
+          },
+          "end": {
+            "script": 59,
+            "frame": 249.1
+          },
+          "home": {
+            "script": 73.6,
+            "frame": 264.8
+          },
+          "shiftDown": {
+            "script": 292.1,
+            "frame": 617.4
+          },
+          "typeAhead": {
+            "script": 59.8,
+            "frame": 487.5,
+            "to": "VID_019907.mp4"
+          }
+        },
+        "endsAt": "VID_019987.mp4",
+        "selectAll": {
+          "ms": 2851,
+          "selected": 20000
+        },
+        "sortMs": 9042.2,
+        "errors": []
+      },
+      "photos": {
+        "parseMs": 4.2,
+        "firstRowsMs": 11049.1,
+        "firstRowsRunsMs": [
+          9230.8,
+          11049.1,
+          13949.4
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 283.3,
+          "p95Ms": 483.3,
+          "worstMs": 533.4,
+          "over20ms": 0.99
+        },
+        "memory": {
+          "jsHeapMb": 8,
+          "domNodes": 229096,
+          "rowsInPage": 19000
+        },
+        "keys": {
+          "down": {
+            "script": 102.7,
+            "frame": 260.9
+          },
+          "pageDown": {
+            "script": 90.9,
+            "frame": 304.1
+          },
+          "end": {
+            "script": 48.1,
+            "frame": 386.1
+          },
+          "home": {
+            "script": 50.2,
+            "frame": 257
+          },
+          "shiftDown": {
+            "script": 244.9,
+            "frame": 610.1
+          }
+        },
+        "endsAt": "IMG_019999.jpg",
+        "selectAll": {
+          "ms": 2492.6,
+          "selected": 19000
+        },
+        "errors": []
+      }
+    },
+    {
+      "rows": 100000,
+      "server": {
+        "coldMs": 1126,
+        "warmMs": 236.1,
+        "entries": 100000,
+        "bytes": 7490306,
+        "gzipBytes": 554688
+      },
+      "list": {
+        "crashed": "page.waitForFunction: Target crashed (the renderer ran out of memory drawing 100,000 rows)"
+      }
+    }
+  ]
+}

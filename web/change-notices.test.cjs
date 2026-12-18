@@ -88,7 +88,7 @@ test('the socket hands notices over, shown or not, names this tab, and resumes w
   let reloads = 0;
   const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { clientId: 'tab_abcdefgh', projectId: 'p', selected: 't9', tab: 'tasks', tasks: [], taskEvents: [], activity: [], meta: {} },
     location: { protocol: 'https:', host: 'example.test' }, WebSocket: function (url) { urls.push(url); this.close = () => {}; }, document, URLSearchParams,
-    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, reloadShown: () => reloads++,
+    applyChangeNotice: (notice) => notices.push(notice), noteOfflineFilesChange: () => {}, noteFinderChange: () => {}, reloadShown: () => reloads++,
     patchTaskListFromEvent: () => { throw new Error('a notice is not an event'); } });
   vm.runInContext(`let wsHadDropped = false; let wsReplaying = false; const wsCursor = { seq: 0, notices: '' }; const releaseHeldReads = () => {};\n${fn('noteNoticeCursor')}\n${fn('connectWs')}\n${fn('isCrossProjectList')}\n${fn('inboxEventChanges')}`, ctx);
   ctx.connectWs();
@@ -152,9 +152,10 @@ test('the inbox changing re-reads the list on screen, and reads what arrived abo
   const calls = [];
   let response = [{ id: 'a', kind: 'mentioned', unread: true, urgency: 'normal', taskId: 't' }];
   const ctx = vm.createContext({ automatic: (_name, run) => run(), requestsHeldUntil: 0, noteRowAskEvent: () => {}, rowAskEpoch: 0, S: { organizations: [{ id: 'o' }], tab: 'home', selected: null, inbox: [] }, Map, document: { hidden: false },
-    api: async () => response, urgencyRank: () => 1, inboxArrivals: (seen, items) => (seen ? items.filter((item) => item.unread && !seen.has(item.id)) : []),
+    api: async () => response, urgencyRank: (urgency) => ['low', 'normal', 'high', 'critical'].indexOf(urgency), inboxArrivals: (seen, items) => (seen ? items.filter((item) => item.unread && !seen.has(item.id)) : []),
     announceInbox: (items) => calls.push(`announce ${items.map((item) => item.id).join(',')}`), updateBell: () => {}, refreshForMeCounts: () => {},
     scheduleHomeRefresh: () => calls.push('bell page'), refreshListQuietly: () => calls.push('list'),
+    checkMissedAlert: async () => {},
     readAsksOnScreen: () => { calls.push('read on screen'); if (ctx.S.selected) for (const item of ctx.S.inbox) if (item.taskId === ctx.S.selected) item.unread = false; } });
   vm.runInContext(`${fn('loadInbox')}\n${fn('inboxState')}`, ctx);
   await ctx.loadInbox();

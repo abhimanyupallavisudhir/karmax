@@ -13,8 +13,10 @@ const slice = (from: string, to: string) => {
   const start = app.indexOf(from);
   vm.runInContext(app.slice(start, app.indexOf(to, start)), context);
 };
+// The approver's budget pill beside "Decided by" (approvalPrincipal, approvalPillSlot), as on the page.
+slice('const APPROVAL_PRINCIPAL =', 'function approvalOrg(');
 slice('function decidedByHtml(', 'function wireAuthorizationRequestActions(');
-slice('function connectionRows(', '/** Distinct names for a person');
+slice('const CONNECTION_DECIDER_WHY', '/** Distinct names for a person');
 slice('function approvalHistoryLink(', '// The shell, last in the rail');
 slice('function inboxEventChanges(', 'let inboxRefreshTimer');
 
@@ -48,6 +50,14 @@ describe('ignored approval rows', () => {
     expect(ignored).toContain('act="deny"');
   });
 
+  it('shows the one approver\u2019s budget pill on its Decided by line, and none for several', () => {
+    const request = { id: 'r', role: 'do', status: 'pending', capabilities: ['task:read'], target: { kind: 'task' }, reason: 'Read task',
+      decider: { who: 'Ben', why: 'Sent to Ben.' } };
+    expect(context.permissionRequestRows([{ ...request, audience: ['user:ben'] }])).toMatch(/Decided by: Ben<span class="ab-slot" data-ab="user:ben">/);
+    expect(context.permissionRequestRows([{ ...request, audience: ['user:ben', 'user:ann'] }])).not.toContain('ab-slot');
+    expect(context.permissionRequestRows([{ ...request, audience: ['@owners'] }])).not.toContain('ab-slot');
+  });
+
   it('lets a credential request be ignored and still decided', () => {
     const request = { id: 'vreq', taskId: 't', itemId: 'item', mode: 'use', status: 'pending', mayApprove: true, mayDeny: true };
     const items = [{ id: 'item', label: 'GitHub', type: 'login' }];
@@ -73,7 +83,7 @@ describe('ignored approval rows', () => {
   });
 
   it('counts every pending request, ignored ones too, on the rail link', () => {
-    expect(context.approvalHistoryLink({ pendingDecisions: 3, approvalRequests: 1 })).toMatch(/Approval requests\s*<span class="rail-link-count"[^>]*>3<\/span>/);
+    expect(context.approvalHistoryLink({ pendingDecisions: 3, approvalRequests: 1 })).toMatch(/Requests\s*<span class="rail-link-count"[^>]*>3<\/span>/);
     expect(context.approvalHistoryLink({})).not.toContain('rail-link-count');
   });
 });

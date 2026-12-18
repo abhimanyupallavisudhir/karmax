@@ -19,7 +19,7 @@ export async function withSpendResolutions(
   const ids = [...new Set((actions ?? []).map((action) => action.requestId).filter((id): id is string => !!id))];
   if (!actions || !ids.length) return view;
   const resolved = new Map<string, 'approved' | 'denied'>();
-  // An authorized agent called in to decide it (a person's card whose owner lets their authorized agent decide, avatar-decisions.ts).
+  // An Authorizer called in to decide it (a person's card whose owner lets their Authorizer decide, avatar-decisions.ts).
   const avatars = new Map<string, AvatarDecision>();
   for (const id of ids) {
     const request = await store.getPaymentSpendRequest(id);

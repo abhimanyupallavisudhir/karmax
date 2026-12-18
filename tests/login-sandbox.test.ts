@@ -129,7 +129,7 @@ describe('the CLI of a task without a computer is offered tavya\'s tools only', 
     const surface = codexToolSurface({ platformOnly: true, remote: true });
     expect(surface.dynamicTools.map((tool) => tool.name).sort()).toEqual(COMPUTERLESS_TOOL_SCHEMAS.map((tool) => tool.name).sort());
     expect(surface.flags.join(' ')).toMatch(/features\.shell_tool=false/);
-    expect(surface.flags.join(' ')).toMatch(/include_apply_patch_tool=false/);
+    expect(surface.flags.join(' ')).toMatch(/web_search="disabled"/);
     expect(surface.sandbox).toBe('read-only');
     expect(codexToolSurface({ platformOnly: false, remote: true }).sandbox).toBe('danger-full-access');
   });

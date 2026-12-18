@@ -205,7 +205,7 @@ describe('paid-launch policies', () => {
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!;
     const text = [...apps.paragraphs, ...(apps.bullets ?? [])].join(' ');
     expect(text).toContain('stores the device’s push token');
-    expect(text).toContain('tavya receives and keeps no audio');
+    expect(text).toContain('tavya keeps no audio');
     expect(text).toContain('never your password');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('Google (Firebase Cloud Messaging)');
   });
@@ -217,6 +217,39 @@ describe('paid-launch policies', () => {
     expect(dictation).toContain('tavya does not store the audio');
     const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
     expect(openRouter).toContain('the audio of dictated phrases');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('charges computers at twice list and everything else at what tavya pays plus fees, (2026-12-15.1)', () => {
+    const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
+    expect(billing).toContain('Managed computers are charged against the month’s amount at twice the provider’s list price');
+    expect(billing).toContain('the images, video, speech, dictation and paid app tools they buy through tavya. These are charged at what tavya pays for them: '
+      + 'the provider’s charge as it reports it, plus the fees tavya pays to buy it (OpenRouter’s 5.5%) and to take payment for credit (10%): '
+      + '1.17× what OpenRouter charged, 1.11× what other providers charged.');
+    expect(billing).not.toContain('twice what the model’s provider charged');
+    expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
+  });
+
+  it('says Android dictation goes to tavya\'s transcription, in the browser and the app (2026-12-10.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const dictation = privacy.sections.find((section) => section.heading === 'Dictation')!.paragraphs.join(' ');
+    expect(dictation).toContain('On Android (in any browser and in the tavya app)');
+    expect(dictation).toContain('the browser’s or phone’s own recognizer takes over');
+    const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!.bullets!.join(' ');
+    expect(apps).toContain('On Android the app records and tavya transcribes');
+    expect(apps).toContain('tavya keeps no audio');
+    expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says sites are open unless you ask first, and that your Authorizer may answer for you except purchases, as a new policy version (2026-12-17.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
+    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(text).toContain('sites you have not decided on are open to them unless you choose “Ask me first”');
+    expect(text).toContain('government, sign-in, tax and health sites each ask you first');
+    expect(text).toContain('your Authorizer (an agent you set up to decide for you) answers these requests and the sites’ instead, except buying and paying, which always ask you');
+    expect(text).toContain('tavya keeps a list of what it decided for you');
+    expect(text).not.toContain('only sites you allow');
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
@@ -244,6 +277,21 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
+  it('says what camera backup reads and sends, only when it is turned on (2026-12-14.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const found = privacy.sections.find((entry) => entry.heading === 'Phone apps')!;
+    const phones = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
+    expect(phones).toContain('Camera backup: only when you turn it on');
+    expect(phones).toContain('the originals of new photos and videos');
+    expect(phones).toContain('in the background');
+    expect(phones).toContain('Deleting a photo on the phone does not delete it from tavya');
+    expect(phones).not.toContain('do not read your contacts, location or photos');
+    expect(phones).toContain('read your photos only for Camera backup');
+    // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
+    // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
+    expect(POLICY_VERSION).toBe('2026-12-18.2');
+  });
+
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
     const privacy = policyDocument('privacy')!;
     const section = (heading: string) => {
@@ -251,7 +299,10 @@ describe('paid-launch policies', () => {
       return [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     };
     const phones = section('Phone apps');
-    expect(phones).toContain('Available offline');
+    expect(phones).toContain('Keep on this device');
+    // The cache of opened files (2026-12-09.1): said, and tavya is not told of it either.
+    expect(phones).toContain('Files you open in Files are also kept there, as a cache');
+    expect(phones).toContain('which files you keep or have opened');
     expect(phones).toContain('never included in the phone’s backups');
     expect(phones).toContain('deleted when you sign out');
     expect(phones).toContain('tavya is not told which files you keep');
@@ -261,7 +312,8 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('the computer’s keychain');
     expect(desktop).toContain('GitHub');
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
-    expect(desktop).toContain('Available offline');
+    expect(desktop).toContain('Keep on this device');
+    expect(desktop).toContain('a cache of files you open in Files');
     expect(desktop).not.toContain('read-only');
     // Browsing through the person's computer (2026-12-03.1): what it does, and what tavya keeps of it.
     expect(desktop).toContain('so the sites they visit see your computer’s IP address');
@@ -269,6 +321,12 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('which task reached which host name');
     expect(desktop).toContain('never the addresses of pages or what they contain');
     expect(desktop).toContain('until you upload or discard it');
+    // tavya in Finder and File Explorer, Windows and the Microsoft Store (2026-12-18.2).
+    expect(desktop).toContain('Mac, Windows and Linux');
+    expect(desktop).toContain('only for a project you add there');
+    expect(desktop).toContain('can open only that project’s files');
+    expect(desktop).toContain('never deletes an edit that has not uploaded yet');
+    expect(desktop).toContain('updated by the Microsoft Store instead');
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
     expect(github).toContain('IP address');
@@ -279,7 +337,7 @@ describe('paid-launch policies', () => {
     const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
     expect(billing).toContain('a new organization gets a free trial of $5 of managed compute, usable for its first 14 days, once per person');
     expect(billing).toContain('does not renew and expires unused at its end');
-    expect(billing).toContain('at twice what the model’s provider charged tavya for it');
+    expect(billing).toContain('the included model, where tavya offers one');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('OpenRouter — prompts');
   });
 

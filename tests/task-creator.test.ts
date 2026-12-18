@@ -74,3 +74,60 @@ it("records tavya's own automation as the credential", async () => {
   const created = await createDraft({ bearer: token }, f.site.id, 'Scheduled');
   expect(await creatorOf(created.id)).toEqual({ via: { kind: 'system', principal: 'system:triggers' } });
 });
+
+// An automation tavya installs is for a person, its sponsor (wiki
+// features/events-and-automations § Who an automation is for): the repair of
+// failed deploys a new project gets is its maker's. It says so, and it stays out
+// of their For me until a run asks them something.
+it('gives the repair of failed deploys to whoever made the project, quietly', async () => {
+  const made = await f.call('POST', `/api/organizations/${f.organization.id}/projects`, { cookie: f.cookie },
+    { name: 'Shop' });
+  expect(made.status, JSON.stringify(made.body)).toBe(200);
+  const series = (await f.g.store.listTasks(made.body.id)).find((task) => task.params?.template === 'repair-github-workflow')!;
+  expect(series.createdBy).toEqual({ kind: 'user', userId: f.user.id });
+  expect(await f.g.store.subscribersFor(series.id)).toEqual([]);
+  const list = await f.call('GET', `/api/projects/${made.body.id}/tasks`, { cookie: f.cookie });
+  expect((Array.isArray(list.body) ? list.body : list.body.tasks).find((t: any) => t.id === series.id)).toMatchObject({
+    createdBy: { kind: 'user', userId: f.user.id }, createdVia: { kind: 'system', principal: 'system:github-recovery' } });
+
+  // A run its trigger starts (as spawnRun makes it; tests/automation-sponsor.test.ts fires one for real):
+  // its view names whom it is for, and who made it.
+  const run = await f.g.store.createTask({ projectId: made.body.id, title: 'Repair GitHub workflow CI', workflow: 'software-dev',
+    workflowVersion: series.workflowVersion, params: { prompt: 'x', template: 'repair-github-workflow', runOf: series.id },
+    createdBy: series.createdBy, createdVia: { kind: 'system', principal: 'system:triggers' } });
+  const runId = run.id;
+  expect(await f.g.store.subscribersFor(runId)).toEqual([]);
+  await start(runId);
+  expect(await creatorOf(runId)).toEqual({ createdBy: { kind: 'user', userId: f.user.id },
+    via: { kind: 'system', principal: 'system:triggers' }, sponsoredBy: 'system:github-recovery' });
+
+  const forMe = async () => {
+    const found = await f.call('GET', `/api/organizations/${f.organization.id}/search?q=${encodeURIComponent('for:me')}`, { cookie: f.cookie });
+    expect(found.status, JSON.stringify(found.body)).toBe(200);
+    return (Array.isArray(found.body) ? found.body : found.body.tasks).map((t: any) => t.id);
+  };
+  const publish = async (v: Record<string, any>) => {
+    await f.g.store.saveView(runId, { taskId: runId, title: 'Repair', workflow: 'software-dev', messages: [], actions: [], state: {}, ...v } as never);
+    await f.g.store.appendEvent({ taskId: runId, type: 'view.updated', ts: Date.now(), payload: { stage: v.stage, status: v.status,
+      waitingFor: v.waitingFor?.kind ?? null, waitingDetail: v.waitingFor?.detail ?? null } });
+  };
+  // Routine: working and finishing are not hers to hear about.
+  await publish({ stage: 'do', status: 'active' });
+  expect(await forMe()).not.toContain(runId);
+  expect(await f.g.store.listInbox(f.user.id, f.organization.id)).toEqual([]);
+  // A Merge only she can confirm is.
+  await publish({ stage: 'merge', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'],
+    detail: 'Ada, who this task is for, cannot merge these pull requests on GitHub. Ask a listed project member with GitHub merge access to confirm the merge.' } });
+  expect(await forMe()).toContain(runId);
+  await publish({ stage: 'done', status: 'done' });
+  expect(await forMe()).not.toContain(runId);
+  expect((await f.g.store.listInbox(f.user.id, f.organization.id)).filter((item) => item.kind === 'update')).toEqual([]);
+});
+
+it('never takes whom a task is for from the request: its pull requests merge as them', async () => {
+  const other = 'grace';
+  const created = await f.call('POST', `/api/projects/${f.site.id}/tasks`, { cookie: f.cookie },
+    { workflow: 'software-dev', title: 'Not Grace\'s', params: { prompt: 'x' }, draft: true, createdBy: { kind: 'user', userId: other } });
+  expect(created.status, JSON.stringify(created.body)).toBe(200);
+  expect((await f.g.store.getTask(created.body.id))!.createdBy).toEqual({ kind: 'user', userId: f.user.id });
+});

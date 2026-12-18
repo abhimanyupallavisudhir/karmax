@@ -3,6 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../src/platform/api.js';
+import { ConflictError } from '../src/platform/errors.js';
+import { SIG_PRIORITIZE, SIG_REORDER } from '../src/coordinators/names.js';
+import { WorkflowNotFoundError } from '@temporalio/client';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { WorldRegistry } from '../src/world/registry.js';
@@ -248,6 +251,16 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
     expect(signals).toEqual([`agent-queue:${ownOrg.id}`]);
   });
 
+  /** Switched off is not denied: no grant changes it, so it is 409 feature_off,
+   * never a 403 an agent answers by asking for a grant, nor a 500. */
+  it('refuses installing a workflow where installation is off as feature_off', async () => {
+    const admin = (await tokens.mintPrincipal('user:a', ['*'])).token;
+    const off = { status: 409, code: 'feature_off' };
+    await expect(api.installWorkflow(admin, { url: 'https://example.com/w.git' })).rejects.toMatchObject(off);
+    const hostedApi = new KarmaxApi({ store, client: {} as any, taskQueue: 'karmax', tokens, contentDir, worlds: new WorldRegistry(), hosted: true });
+    await expect(hostedApi.installWorkflow(admin, { url: 'https://example.com/w.git' })).rejects.toMatchObject(off);
+  });
+
   /** A merge-queue domain spans projects; an unscoped read leaked their ids. */
   it('filters the merge queue to the token’s project when none is named', async () => {
     const ours = (await store.createTask({ projectId: mine, title: 'Ours', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } as any }));
@@ -285,48 +298,114 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
   });
 
   /**
-   * A multi-repo task takes ONE merge slot PER REPO. The guard used to compare
-   * the requested domain against `state.mergeDomain`, which is only the FIRST of
-   * them — so reordering the task's own second repo domain was rejected outright.
-   * The complete `mergeDomains` list is now authoritative when the view carries
-   * it, and the known-partial singular no longer acts as an exclusive whitelist.
+   * Who is in a merge queue is the coordinator's fact, not the task view's.
+   * The guard used to read only the view: first `state.mergeDomain` (just the
+   * FIRST of a multi-repo task's slots), then `state.mergeDomains` — which a
+   * GitHub fallback landing (software-dev >= 1.21) fills only with the slots it
+   * already HOLDS. So every task WAITING behind the holder published `[]`, and
+   * "Move to top" on it — from the console's queue panel or an agent's
+   * reorder_queue — answered a 500 "task is not in that merge queue domain"
+   * (tavya-error 74182cbb9ce13d59, 2026-12-15: DharmaArtha's #45 prioritizing
+   * #148 at position 2 of 3 in `github:dharmaarthamaxxer-damx/secy:main`).
+   * A wrong domain is the caller's mistake (409, naming where the task waits),
+   * the domain can be left out, and a domain no coordinator answers for is
+   * never started (PL-5: any task could otherwise create a coordinator for any
+   * string).
    */
-  it('lets a multi-repo task be reordered in any domain it actually holds', async () => {
-    const signals: string[] = [];
-    const queued = new KarmaxApi({
-      store, tokens, taskQueue: 'karmax', contentDir, worlds: new WorldRegistry(),
-      client: { workflow: { signalWithStart: async (_wf: unknown, o: any) => { signals.push(o.args[0].domain); } } } as any,
+  describe('merge queue reorders follow the coordinator', () => {
+    const domain = 'github:acme/app:main';
+    function queuedApi(queues: Record<string, { queue: string[]; current?: string }>) {
+      const signals: Array<{ domain: string; signal: string; arg: unknown }> = [];
+      const started: string[] = [];
+      const api = new KarmaxApi({
+        store, tokens, taskQueue: 'karmax', contentDir, worlds: new WorldRegistry(),
+        client: { workflow: {
+          getHandle: (id: string) => ({
+            query: async () => {
+              const queue = queues[id.replace(/^merge-queue:/, '')];
+              if (!queue) throw new WorkflowNotFoundError('no coordinator', id, undefined);
+              return { domain: id.replace(/^merge-queue:/, ''), ...queue };
+            },
+            signal: async (signal: string, arg: unknown) => { signals.push({ domain: id.replace(/^merge-queue:/, ''), signal, arg }); },
+          }),
+          signalWithStart: async (_wf: unknown, o: any) => { started.push(o.args[0].domain); },
+        } } as any,
+      });
+      return { api, signals, started };
+    }
+    const mergeTask = async (title: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const task = await store.createTask({ projectId: mine, title, workflow: 'software-dev', workflowVersion: '1.21.0', params: { prompt: 'x' } as any });
+      await store.saveView(task.id, {
+        taskId: task.id, title, workflow: 'software-dev', stage: 'merge', status: 'waiting',
+        messages: [], transcripts: [], actions: [], updatedAt: 1, targetBranch: 'main', state, ...extra,
+      } as any);
+      return task.id;
+    };
+    const githubWorld = { id: 'w', kind: 'e2b', root: '/w', branch: 'b', base: 'main', target: 'main',
+      repo: 'git@github.com:acme/app.git', repos: [{ name: 'app', repo: 'git@github.com:acme/app.git', root: '/w', branch: 'b', base: 'main', target: 'main', targetPinned: true }] };
+    const participants = { 'acme/app#7': { key: 'acme/app#7', repo: 'app', slug: 'acme/app', number: 7, target: 'main', domain, owner: 'karmax', state: 'ready' } };
+
+    it('prioritizes a task waiting behind a GitHub fallback holder, whose view lists no domain', async () => {
+      const token = (await tokens.mintPrincipal('user:e', ['task:*', 'queue:write'], mine, 60_000)).token;
+      const holder = await mergeTask('Holder', { mergeDomains: [domain] });
+      const waiter = await mergeTask('Waiter', { mergeDomains: [] }, { world: githubWorld, landing: { participants } });
+      const { api, signals, started } = queuedApi({ [domain]: { queue: ['task_other', waiter], current: holder } });
+
+      await api.reorderQueue(token, domain, waiter);
+      await api.moveQueueItem(token, domain, waiter);
+      expect(signals).toEqual([
+        { domain, signal: SIG_PRIORITIZE, arg: { taskId: waiter } },
+        { domain, signal: SIG_REORDER, arg: { taskId: waiter, beforeTaskId: undefined } },
+      ]);
+      // Left out, the domain is the one queue the task waits in.
+      await api.reorderQueue(token, undefined, waiter);
+      expect(signals.at(-1)).toEqual({ domain, signal: SIG_PRIORITIZE, arg: { taskId: waiter } });
+      // The holder already merges: nothing to move, and nothing wrong.
+      await api.reorderQueue(token, domain, holder);
+      expect(signals).toHaveLength(3);
+      expect(started).toEqual([]);
+      // An anchor in another project is a refusal (403), not a server fault.
+      const foreign = (await store.createTask({ projectId: theirs, title: 'Foreign', workflow: 'software-dev', workflowVersion: '1.21.0', params: { prompt: 'x' } as any })).id;
+      await expect(api.moveQueueItem(token, domain, waiter, foreign)).rejects.toBeInstanceOf(CapabilityError);
+      expect(signals).toHaveLength(3);
     });
-    const queueToken = (await tokens.mintPrincipal('user:e', ['task:*', 'queue:write'], mine, 60_000)).token;
-    const task = (await store.createTask({ projectId: mine, title: 'Two repos', workflow: 'software-dev', workflowVersion: '1.9.0', params: { prompt: 'x' } as any }));
-    (await store.saveView(task.id, {
-      taskId: task.id, title: task.title, workflow: 'software-dev', stage: 'merge', status: 'waiting',
-      messages: [], transcripts: [], actions: [], updatedAt: 1,
-      state: { mergeDomain: 'app:main', mergeDomains: ['app:main', 'wiki:main'] },
-    } as any));
 
-    await queued.reorderQueue(queueToken, 'app:main', task.id);
-    await queued.reorderQueue(queueToken, 'wiki:main', task.id); // the second repo — used to throw
-    expect(signals).toEqual(['app:main', 'wiki:main']);
+    it('answers a domain the task does not wait in with a 409 naming the one it does', async () => {
+      const token = (await tokens.mintPrincipal('user:e', ['task:*', 'queue:write'], mine, 60_000)).token;
+      const waiter = await mergeTask('Waiter', { mergeDomains: [] }, { world: githubWorld, landing: { participants } });
+      const { api, signals, started } = queuedApi({ [domain]: { queue: [waiter] }, 'other:main': { queue: [] } });
 
-    await expect(queued.reorderQueue(queueToken, 'unrelated:main', task.id))
-      .rejects.toThrow(/not in that merge queue domain/);
+      // The agent's guess on 2026-12-15: the slug without the provider prefix.
+      const guessed = await api.reorderQueue(token, 'acme/app:main', waiter).catch((e) => e);
+      expect(guessed).toBeInstanceOf(ConflictError);
+      expect(guessed.status).toBe(409);
+      expect(guessed.message).toContain(`"${domain}"`);
+      await expect(api.moveQueueItem(token, 'other:main', waiter)).rejects.toBeInstanceOf(ConflictError);
 
-    // PL-5: without the complete list the guard used to pass everything, so any
-    // task could start and signal a merge-queue coordinator for any domain.
-    const legacy = (await store.createTask({ projectId: mine, title: 'Legacy', workflow: 'software-dev', workflowVersion: '1.8.0', params: { prompt: 'x' } as any }));
-    (await store.saveView(legacy.id, {
-      taskId: legacy.id, title: legacy.title, workflow: 'software-dev', stage: 'merge', status: 'waiting',
-      messages: [], transcripts: [], actions: [], updatedAt: 1, targetBranch: 'main',
-      world: { id: 'w', kind: 'worktree', root: '/w', branch: 'b', base: 'main', repos: [
-        { name: 'app', repo: 'app', localPath: 'app' }, { name: 'wiki', repo: 'wiki', localPath: 'wiki' }] },
-      state: { mergeDomain: 'app:main' },
-    } as any));
-    await queued.reorderQueue(queueToken, 'wiki:main', legacy.id); // derived from its world
-    await expect(queued.moveQueueItem(queueToken, 'unrelated:main', legacy.id)).rejects.toThrow(/not in that merge queue domain/);
-    const fresh = (await store.createTask({ projectId: mine, title: 'Never queued', workflow: 'software-dev', workflowVersion: '1.9.0', params: { prompt: 'x' } as any }));
-    await expect(queued.reorderQueue(queueToken, 'app:main', fresh.id)).rejects.toThrow(/not in that merge queue domain/);
-    expect(signals).toEqual(['app:main', 'wiki:main', 'wiki:main']);
+      const never = await mergeTask('Never queued', {});
+      const refused = await api.reorderQueue(token, domain, never).catch((e) => e);
+      expect(refused).toBeInstanceOf(ConflictError);
+      expect(refused.message).toMatch(/not waiting in any merge queue/);
+      await expect(api.reorderQueue(token, undefined, never)).rejects.toBeInstanceOf(ConflictError);
+      expect(signals).toEqual([]);
+      expect(started).toEqual([]); // PL-5: no coordinator is ever created by a reorder
+    });
+
+    it('reorders a multi-repo task in each queue it waits in, and asks which when the domain is left out', async () => {
+      const token = (await tokens.mintPrincipal('user:e', ['task:*', 'queue:write'], mine, 60_000)).token;
+      const legacy = await mergeTask('Two repos', { mergeDomain: 'app:main' }, {
+        world: { id: 'w', kind: 'worktree', root: '/w', branch: 'b', base: 'main', repos: [
+          { name: 'app', repo: 'app', localPath: 'app' }, { name: 'wiki', repo: 'wiki', localPath: 'wiki' }] },
+      });
+      const { api, signals } = queuedApi({ 'app:main': { queue: [legacy] }, 'wiki:main': { queue: ['x', legacy] } });
+      await api.reorderQueue(token, 'app:main', legacy);
+      await api.reorderQueue(token, 'wiki:main', legacy); // the second repo
+      expect(signals.map((s) => s.domain)).toEqual(['app:main', 'wiki:main']);
+      const ambiguous = await api.reorderQueue(token, undefined, legacy).catch((e) => e);
+      expect(ambiguous).toBeInstanceOf(ValidationError);
+      expect(ambiguous.message).toContain('"app:main"');
+      expect(ambiguous.message).toContain('"wiki:main"');
+    });
   });
 
   /**
@@ -427,8 +506,9 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
       ceiling: ['repository:write'], grantorCaps: elevatedAuthorization.capabilities,
       delegationId: elevatedAuthorization.delegationId,
     }));
+    // repository:write covers repository:create, so the attenuated token holds both.
+    expect([...resumed.record.caps].sort()).toEqual(['repository:create', 'repository:write']);
     expect(resumed.record).toMatchObject({
-      caps: ['repository:write'],
       humanSubject: { kind: 'user', userId: 'a', presence: 'delegated',
         externalIdentities: { githubAccountId: '42' } },
       externalIdentities: { githubAccountId: '42' },
@@ -451,7 +531,7 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
       projectId: mine, organizationId,
       ceiling: ['repository:write'], grantorCaps: autonomousAuthorization.capabilities,
     }));
-    expect(autonomousRetry.record.caps).toEqual(['repository:write']);
+    expect([...autonomousRetry.record.caps].sort()).toEqual(['repository:create', 'repository:write']);
     expect(autonomousRetry.record.humanSubject).toBeUndefined();
   });
 

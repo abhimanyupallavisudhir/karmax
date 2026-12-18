@@ -69,7 +69,7 @@ export async function growForSave(deps: SaveFailureDeps, handle: WorldHandle, er
   const fromGb = Number(machine?.diskGb ?? 0);
   if (!fromGb) return false;
   const projectId = String(handle.meta?.projectId ?? '');
-  const data = projectId ? await setupDataNeed(deps.store, projectId).catch(() => undefined) : undefined;
+  const data = projectId ? await setupDataNeed(deps.store, projectId, {}, { taskId: handle.id }).catch(() => undefined) : undefined;
   const maxGb = (await worldAccountLimits(deps.store, handle, organizationId).catch(() => undefined))?.diskGb;
   const diskGb = Math.min(outgrownDiskGb(fromGb, data?.bytes ?? 0), maxGb ?? Number.POSITIVE_INFINITY);
   if (!(diskGb > fromGb)) return false;

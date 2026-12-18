@@ -91,13 +91,29 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
   const task = await request('POST', `/api/projects/${project.id}/tasks`, { title: 'Write the report', workflow: 'software-dev',
     prompt: '@say First draft is in.\n@pause 120' });
   const view = () => request('GET', `/api/tasks/${task.id}`);
+  // The task's log has stopped growing: its turn's last events (review.built and the views after it, which can
+  // come after it shows as waiting) are out, so what a page reads after this is what it missed, not what happens next.
+  const settled = async () => {
+    let seen = -1;
+    for (;;) {
+      const events = await request('GET', `/api/tasks/${task.id}/events`);
+      const last = Number((Array.isArray(events) ? events : events.events).at(-1)?.seq ?? 0);
+      if (last === seen) return;
+      seen = last;
+      await A.page.waitForTimeout(1_500);
+    }
+  };
   const say = (text: string) => request('POST', `/api/tasks/${task.id}/signal`, { signal: 'followUp', role: 'do', text });
   const taskUrl = `${app.url}/personal/website/tasks/${task.num}`;
   const within = { timeout: 60_000 };
 
   // Every request the tab makes, and a wait until it has made none for a while.
   const calls: string[] = [];
-  A.page.on('request', (req) => { const url = new URL(req.url()); if (url.pathname.startsWith('/api/')) calls.push(`${req.method()} ${url.pathname}`); });
+  A.page.on('request', (req) => {
+    const url = new URL(req.url());
+    // The For me count (bell, tab title) is a count-only search: name it apart from a list's.
+    if (url.pathname.startsWith('/api/')) calls.push(`${req.method()} ${url.pathname}${url.searchParams.get('countBy') ? ' (count)' : ''}`);
+  });
   const quiet = async (page: Page, list: string[]) => {
     let seen = -1;
     while (seen !== list.length) { seen = list.length; await page.waitForTimeout(2_500); }
@@ -141,10 +157,10 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
     await expect.poll(async () => (await view()).waitingFor?.kind, within).toBe('human');
     return made;
   });
-  // A hidden tab reads only its inbox: nothing else until it is looked at.
+  // A hidden tab reads only its inbox and the For me count its title shows: nothing else until it is looked at.
   await quiet(A.page, calls);
   const hiddenCalls = calls.splice(0);
-  expect(hiddenCalls.filter((call) => !call.startsWith('GET /api/inbox'))).toEqual([]);
+  expect(hiddenCalls.filter((call) => !call.startsWith('GET /api/inbox') && call !== 'GET /api/search (count)')).toEqual([]);
 
   const [shown, freshShown] = await step('shown again, it shows what a fresh tab shows', async () => {
     await A.page.evaluate("window.pageHidden = false; document.dispatchEvent(new Event('visibilitychange'))");
@@ -170,6 +186,7 @@ it('a hidden tab, and one whose socket dropped, catch up to what a fresh tab sho
     const { items } = await request('GET', `/api/tasks/${task.id}/todos`);
     await request('PATCH', `/api/tasks/${task.id}/todos/${items.find((item: any) => item.title === 'Proofread the summary').id}`, { done: true });
     await expect.poll(async () => { const v = await view(); return v.status === 'waiting' && JSON.stringify(v).includes('Shipped.'); }, within).toBe(true);
+    await settled();
     // The gateway's log has passed all of it (it polls every 500 ms).
     await A.page.waitForTimeout(1_000);
   });

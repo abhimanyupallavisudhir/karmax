@@ -16,21 +16,22 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 import { removeJudge } from '../src/platform/judge.js';
+import { forgetJudgeAsAuthorizer } from '../src/platform/task-authorizer-migration.js';
 import type { Project } from '../src/domain/types.js';
 
 /**
- * The project's authorized agent in the Task store (wiki features/avatars § The judge):
+ * The project's Authorizer in the Task store (wiki features/avatars § The judge):
  * titled for what it does, with where it decides under it; on the
  * organization home Install asks "Whole organization or a specific project?"
  * first, and its form does too (the project picker only for a project); one
- * click installs it after the authorized agent notice (the risk warning and Install,
+ * click installs it after the Authorizer notice (the risk warning and Install,
  * nothing else), its row then opens it, and its form says what it can do,
  * switches whether it approves requests — all it does — and installs on
  * ⌘/Ctrl+Enter. It never touches the Responder or Review route: Task defaults
- * offer people and agents there, never the authorized agent.
+ * offer people and agents there, never the Authorizer.
  * `SHOTS=<dir>` writes the store row, the notice, the form and Task defaults.
  */
-describe('the authorized agent in the Task store', () => {
+describe('the Authorizer in the Task store', () => {
   let dir: string, store: Store, factory: Project, plant: Project, browser: Browser, base: string, close: () => Promise<void>;
   const shots = process.env.SHOTS;
 
@@ -70,10 +71,10 @@ describe('the authorized agent in the Task store', () => {
   };
   const judgeOf = async (projectId: string) => (await store.listTasks(projectId)).find((task) => task.params?.template === 'avatar');
 
-  const TITLE = 'Approve agent requests on your behalf (risky)';
+  const TITLE = 'Approver: decides agents’ requests on your behalf (risky)';
   const segment = (page: Page, scope: string) => page.locator(`.tf-where-scope [data-scope="${scope}"]`);
 
-  it('is titled for what it does, says where under it, and installs in one click after the authorized agent notice', async () => {
+  it('is titled for what it does, says where under it, and installs in one click after the Authorizer notice', async () => {
     const { page, errors } = await open('/personal/factory?q=is%3Astore');
     const row = page.locator('.store-row[data-store-task="avatar"]');
     await row.waitFor();
@@ -89,7 +90,7 @@ describe('the authorized agent in the Task store', () => {
     await row.locator('[data-store-run]').click();
     const notice = page.locator('.avatar-notice');
     await notice.waitFor();
-    expect(await notice.textContent()).toMatch(/At your own risk|Authorized agents automatically grant/);
+    expect(await notice.textContent()).toMatch(/At your own risk|Authorizers automatically grant/);
     // Just the risk warning and Install: no Responder or Reviewer choices, no way to Task defaults.
     expect(await notice.locator('.avatar-notice-ok').textContent()).toBe('Install');
     expect(await notice.locator('input[type="checkbox"]').count()).toBe(1); // Don't show this again
@@ -105,9 +106,10 @@ describe('the authorized agent in the Task store', () => {
     const avatar = (await judgeOf(factory.id))!;
     expect(avatar.title).toBe(TITLE);
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true }, avatar: { callableBy: ['@project'], roles: ['confirm'] } });
-    expect(await store.getSettings(factory.id, '__common__')).toBeUndefined();
+    // It names itself the Authorizer in Task defaults (features/task-authorizer) and writes nothing else there.
+    expect(await store.getSettings(factory.id, '__common__')).toEqual({ authorizer: [`avatar:${avatar.id}`] });
     if (shots) { await page.waitForTimeout(500); await row.screenshot({ path: path.join(shots, 'store-row-installed.png') }); }
-    // Never recommended: an authorized agent is at your own risk.
+    // Never recommended: an Authorizer is at your own risk.
     await page.goto(`${base}/personal/plant`);
     await page.locator('.store-recs').waitFor();
     expect(await page.locator('.store-recs [data-store-task="avatar"]').count()).toBe(0);
@@ -178,7 +180,7 @@ describe('the authorized agent in the Task store', () => {
   it('its form asks where first: Whole organization moves it to the CEO project, A specific project shows the picker', async () => {
     // Plant's and the organization's were installed above; start over in Plant.
     for (const task of [await judgeOf(plant.id), await judgeOf((await store.organizationCoordinatorProject('org_personal'))!.id)])
-      if (task) { await removeJudge(store, task.projectId, task.id); await store.deleteTask(task.id); }
+      if (task) { await removeJudge(store, task.projectId, task.id); await forgetJudgeAsAuthorizer(store, task); await store.deleteTask(task.id); }
     const { page, errors } = await open('/personal/plant/store/avatar');
     const form = page.locator('#tf-page:not([aria-busy])');
     await form.waitFor();
@@ -189,7 +191,7 @@ describe('the authorized agent in the Task store', () => {
     await form.locator('#tf-project').click();
     expect(await form.locator('.project-pick-opt').allTextContents()).toEqual(['Factory', 'Plant']);
     await page.keyboard.press('Escape');
-    expect(await form.locator('.tf-judge-can').textContent()).toBe('Everything a Project maintainer can do in this project, with every vault credential');
+    expect(await form.locator('.tf-judge-can').textContent()).toBe('Everything a Project maintainer can do in this project, with every vault item');
     if (shots) { await page.waitForTimeout(600); await form.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-project.png') }); }
 
     // What you switched comes along; the words are the organization's.
@@ -199,7 +201,7 @@ describe('the authorized agent in the Task store', () => {
     const moved = page.locator('#tf-page:not([aria-busy])');
     await moved.locator('.tf-where-scope [data-scope="organization"][aria-checked="true"]').waitFor();
     expect(await moved.locator('#tf-project').count()).toBe(0);
-    expect(await moved.locator('.tf-judge-can').textContent()).toBe('Everything a Super-administrator can do in this organization, with every vault credential');
+    expect(await moved.locator('.tf-judge-can').textContent()).toBe('Everything a Super-administrator can do in this organization, with every vault item');
     expect(await moved.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').isChecked()).toBe(false);
     expect(await moved.locator('textarea[data-field="prompt"]').inputValue()).toMatch(/people of this organization/);
     if (shots) { await page.waitForTimeout(600); await moved.locator('.tf-head').screenshot({ path: path.join(shots, 'store-form-head-organization.png') }); }
@@ -220,7 +222,7 @@ describe('the authorized agent in the Task store', () => {
     // Its one duty: no Answers questions or Reviews work.
     expect(await form.locator('.tf-judge-duties label').allTextContents()).toEqual([expect.stringMatching(/^ ?Approves requests/)]);
     expect(await form.locator('.tf-judge-duties .info-dot').count()).toBe(1);
-    // It is forked only to decide requests, so no "Forked as" and no authorized agent forks;
+    // It is forked only to decide requests, so no "Forked as" and no Authorizer forks;
     // who may call it stays (who can get its approvals).
     expect(await form.locator('.tf-avatar-roles').count()).toBe(0);
     expect(await form.locator('#tf-avatar-forks').count()).toBe(0);
@@ -258,7 +260,8 @@ describe('the authorized agent in the Task store', () => {
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: false } });
     expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['confirm'] });
     expect((avatar.params._authorization as any).capabilities).toContain('use-credential:*');
-    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
+    // Not approving, it does not name itself the Authorizer: Task defaults stay empty.
+    expect((await store.getSettings(plant.id, '__common__')) ?? {}).toEqual({});
 
     // Installing again opens the one it has, whose form switches what it does.
     await page.goto(`${base}/personal/plant/store/avatar`);
@@ -268,25 +271,50 @@ describe('the authorized agent in the Task store', () => {
     expect(await own.locator('#tf-queue').textContent()).toMatch(/^Save/);
     expect(await own.locator('#tf-save-avatar').count()).toBe(0);
     // (This gateway has no authorization service, so no level is stored: only its vault shows.)
-    expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault credential$/);
+    expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault item$/);
+    // Saving writes the task, then leaves its form like Back. Wait for that before opening
+    // the form again: a reload made before it lands is overtaken by it, onto the project page.
+    const formUrl = page.url();
+    const save = async () => {
+      await page.keyboard.press('ControlOrMeta+Enter');
+      await expect.poll(() => page.url()).not.toBe(formUrl);
+    };
     await own.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').check();
-    await page.keyboard.press('ControlOrMeta+Enter');
+    await save();
     await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: true });
-    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
+    // Approving now, it names itself the Authorizer in Task defaults, and nothing else.
+    expect(await store.getSettings(plant.id, '__common__')).toEqual({ authorizer: [`avatar:${avatar.id}`] });
+    // Switched off again, Task defaults stop naming it.
+    const approving = async (on: boolean) => {
+      await page.goto(formUrl);
+      const box = page.locator('#tf-page:not([aria-busy]) .tf-judge-duties label', { hasText: 'Approves requests' }).locator('input:not([aria-busy])');
+      // The form may render once more after it loads, detaching the box mid-click: set it until it holds.
+      await expect.poll(async () => {
+        await box.setChecked(on, { timeout: 2000 }).catch(() => undefined);
+        return box.isChecked({ timeout: 2000 }).catch(() => !on);
+      }, { timeout: 15_000 }).toBe(on);
+      await page.locator('#tf-page:not([aria-busy]) #tf-queue').focus();
+      await save();
+    };
+    await approving(false);
+    await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: false });
+    await expect.poll(async () => (await store.getSettings(plant.id, '__common__')) ?? {}).toEqual({});
+    await approving(true);
+    await expect.poll(async () => (await store.getSettings(plant.id, '__common__'))?.authorizer).toEqual([`avatar:${avatar.id}`]);
     // Its vault stays every credential through the form.
     expect(((await store.getTask(avatar.id))!.params._authorization as any).capabilities).toContain('use-credential:*');
     expect(errors).toEqual([]);
   });
 
-  it('Task defaults offer people or agents for the Responder and the Review route — never the authorized agent, installed or not', async () => {
+  it('Task defaults offer people or agents for the Responder and the Review route — never the Authorizer, installed or not', async () => {
     expect(await judgeOf(plant.id)).toBeTruthy();
     const { page, errors } = await open('/personal/plant/settings#project-defaults');
     const responder = page.locator('#task-defaults-project .responder-field').first();
     await responder.waitFor();
     const review = page.locator('#task-defaults-project .confirmer-field').first();
     await review.waitFor();
-    for (const field of [responder, review]) expect(await field.textContent()).not.toMatch(/authorized agent/);
-    expect(await page.locator('#task-defaults-project').textContent()).not.toMatch(/Install authorized agent|✦ Authorized agent|Approver/);
+    for (const field of [responder, review]) expect(await field.textContent()).not.toMatch(/Authorizer/);
+    expect(await page.locator('#task-defaults-project').textContent()).not.toMatch(/Install Authorizer|✦ Authorizer|Approver/);
     expect(await page.locator('#task-defaults-project .route-avatar').count()).toBe(0);
     if (shots) {
       await responder.scrollIntoViewIfNeeded();

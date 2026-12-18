@@ -68,7 +68,9 @@ export interface RelayStatus {
 export interface RelayHandle { stop(): void; reconnect(): void; status(): RelayStatus }
 export function startRelay(options: {
   url: string;
-  headers: () => Promise<Record<string, string> | null | undefined>;
+  /** The sign-in's headers; `renew`: tavya refused the last ones, so fetch fresh ones (renew the access token).
+   * Throw an error with `refused: true` (and a `reason`) when the sign-in itself is gone: the relay then stops. */
+  headers: (opts?: { renew?: boolean }) => Promise<Record<string, string> | null | undefined>;
   label: string;
   version?: string;
   caps?: Partial<RelayCaps>;
@@ -78,4 +80,18 @@ export function startRelay(options: {
   connect?: (address: string, port: number) => Socket;
   WebSocket?: typeof globalThis.WebSocket;
   now?: () => number;
+  /** This relay process's id (default: a new one); tavya keeps a task's browsing on one computer by it. */
+  instance?: string;
+  /** Installed as a service (`tavya relay --install`): tavya prefers it over an interactive relay on the same network. */
+  service?: boolean;
+  /** Tests: how often it pings tavya, how long a silence means a dead connection, how long a connection may take to be welcomed. */
+  heartbeatMs?: number;
+  deadAfterMs?: number;
+  connectTimeoutMs?: number;
+  random?: () => number;
 }): RelayHandle;
+export const HEARTBEAT_MS: number;
+export const DEAD_AFTER_MS: number;
+export const CONNECT_TIMEOUT_MS: number;
+export const BUSY_RETRY: number;
+export function retryDelay(n: number, random?: () => number): number;

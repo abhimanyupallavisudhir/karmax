@@ -38,7 +38,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
 
     // It floats at the window's top right, over the page — appearing there
     // shifts nothing — and is invisible until something happens.
-    assert.equal(await echo.evaluate((el) => getComputedStyle(el).position), 'fixed');
+    assert.equal(await echo.evaluate((el) => getComputedStyle(el.closest('.key-dock')).position), 'fixed');
     assert.equal(await echo.textContent(), '');
     assert.equal(await echo.isVisible(), false, 'nothing to show before the first action');
 
@@ -48,10 +48,10 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     await page.locator('#rail-profile').click();
     await shows('g A', 'Go to your profile');
     await page.locator('#bell').click();
-    await shows('g N', 'Go to inbox');
+    await shows('g N', 'Go to For me');
     // The sidebar's places teach theirs too.
     await page.locator('#rail-wiki').click();
-    await shows('g W', 'Go to organization wiki');
+    await shows('g W', 'Go to organization Memory');
     await page.goto('http://console.test/org/workspace');
     await page.locator('[data-id="t"]').waitFor();
     await page.locator('#task-search').click();

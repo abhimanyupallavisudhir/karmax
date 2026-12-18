@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,14 +9,21 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ResourceAttachment, ResourceChangeSummary, ResourceRevision } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
+import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
-  type RepositoryAccess } from './resource-repository.js';
+  stageRepositoryFile, storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
+import { NativeRepository, abandoned, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
+  type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import { newRepositoryFiles } from './restic-native/init.js';
+import type { Readable } from 'node:stream';
+import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind } from './types.js';
@@ -35,9 +43,14 @@ import { isRemoteWorldKind } from './types.js';
 export const RESTIC_ENGINE = 'restic@1';
 
 export interface RepositoryEndpoints {
-  /** Base URL (no trailing slash) at which a remote world reaches the
-   * repositories: the edge when one is deployed, else this server. */
+  /** tavya's own base URL (no trailing slash) as a remote world reaches it:
+   * every read, and every save the edge does not take. A read never goes
+   * through the edge: tavya answers it with a redirect to the store either
+   * way, and through Workers Free each one counted against 100,000 a day (one
+   * restore of pramana's raw_data made ~8.8k, 2026-12-14). */
   world(handle: WorldHandle): string | undefined;
+  /** The Cloudflare edge saves go through, when one is deployed (resource-edge.ts). */
+  edge?: ResourceEdge;
   /** Whether a world's uploads go from the edge straight into the store,
    * holding none of them in this server's memory. */
   direct?(repository: Repository): Promise<boolean>;
@@ -128,15 +141,20 @@ export function isPartsCapture(capture: ResticCapture | PartsCapture): capture i
 /** One entry of a snapshot directory (`ResticResources.entries`, `tree`).
  * From a tree, a file also has `identity` (its content: `contentIdentity`)
  * and a folder `tree` (its own tree's id). */
+/** A node of a snapshot as {@link ResticResources.nodes} lists it. */
+export interface SnapshotNode { path: string; type: string; size: number; mtimeNs: string; mode: number }
+
+/** An RFC 3339 time as restic writes it, in nanoseconds since the epoch (-1: unreadable). */
+export function mtimeNs(text: unknown): bigint {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(String(text ?? ''));
+  if (!match) return -1n;
+  return BigInt(Date.parse(`${match[1]}${match[3]}`)) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0').slice(0, 9));
+}
+
 export interface SnapshotEntry { name: string; type: 'dir' | 'file' | 'symlink' | 'other'; size?: number; linkTarget?: string; modifiedAt?: number;
   identity?: string; tree?: string }
 
-/** What a file holds, as restic stores it: a digest of its content blobs'
- * ids (each the SHA-256 of a chunk). The same bytes give the same identity in
- * every snapshot, whatever their metadata (wiki features/offline-files). */
-export function contentIdentity(content: readonly string[]): string {
-  return crypto.createHash('sha256').update(`restic-content\n${content.join('\n')}`).digest('hex').slice(0, 40);
-}
+export { contentIdentity } from './restic-native/identity.js';
 
 /** Trees and snapshots never change: read once per process, kept by id. */
 const TREE_CACHE = 4_000;
@@ -151,15 +169,35 @@ function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Prom
   cache.set(key, pending);
   return pending;
 }
+/** Forget every tree and snapshot read (tests compare the two readers). */
+export function forgetReads(): void { treeCache.clear(); snapshotTrees.clear(); nativeTrees.clear(); }
+
 /** restic's tree JSON as entries. */
 function treeEntries(stdout: string): SnapshotEntry[] {
-  const nodes = (JSON.parse(stdout).nodes ?? []) as Array<Record<string, any>>;
-  return nodes.map((node) => ({ name: String(node.name), type: node.type === 'dir' || node.type === 'file' || node.type === 'symlink' ? node.type : 'other',
-    ...(node.type === 'file' ? { size: Number(node.size ?? 0), identity: contentIdentity(Array.isArray(node.content) ? node.content : []) } : {}),
-    ...(node.type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
-    ...(node.type === 'symlink' && typeof node.linktarget === 'string' ? { linkTarget: node.linktarget } : {}),
-    ...(node.mtime ? { modifiedAt: Date.parse(node.mtime) } : {}) }));
+  return nodeEntries((JSON.parse(stdout).nodes ?? []) as TreeNode[]);
 }
+/** A tree's nodes as entries. */
+function nodeEntries(nodes: readonly TreeNode[]): SnapshotEntry[] {
+  return nodes.map((node) => {
+    const facts = factsOf(node);
+    return { name: String(node.name), type: facts.type,
+      ...(facts.type === 'file' ? { size: facts.size, identity: facts.identity } : {}),
+      ...(node.type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
+      ...(facts.linkTarget !== undefined ? { linkTarget: facts.linkTarget } : {}),
+      ...(facts.modifiedAt !== undefined ? { modifiedAt: facts.modifiedAt } : {}) };
+  });
+}
+/** The path segments of a folder or file relative to a snapshot's root. */
+function segmentsOf(relative: string): string[] {
+  return relative.split('/').filter(Boolean);
+}
+/** A file of a snapshot as `open` gives it: the bytes from `offset` on (a
+ * range asked for, when the reader can seek; else the whole file), and, when
+ * it can, `range` to read any other part without reading what is before it. */
+export interface OpenedSnapshotFile { stream: Readable; done: Promise<void>; stop: () => void; offset: number;
+  range?: (start: number, end: number) => Promise<OpenedSnapshotFile>;
+  /** Read natively: the file's content blobs (derived files keep a sample, to learn after a prune whether any version still holds them). */
+  content?: readonly string[] }
 export interface Repository { attachment: ResourceAttachment; storageLocationId?: string; name: string }
 
 export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[];
@@ -179,6 +217,8 @@ export interface ResticPlace {
   /** Save only these entries of the directory (an on-demand resource's part),
    * so the snapshot's root holds just them. */
   entries?: string[];
+  /** Paths inside it (relative to `path`) that are not saved: other places within the resource's folder. */
+  exclude?: string[];
 }
 
 export interface ResticRunOptions {
@@ -196,6 +236,20 @@ const POLL_MS = 2_000;
  * saves and restores of a changed few files take well under a second. */
 const FIRST_POLL_MS = 100;
 const CONNECTIONS = 8;
+/** A save through the edge stopped because the edge refuses requests (resource-edge.ts). */
+export class EdgeRefused extends Error {
+  constructor(readonly hold: EdgeHold) { super(`the resource edge refuses requests (${hold.reason})`); }
+}
+
+/** restic's line for a request it will try again: "Save(<data/…>) returned
+ * error, retrying after 1.2s: …". It goes on retrying a refused request for
+ * many minutes, so a save through the edge asks the edge at the first such
+ * line, and again at most every {@link EDGE_CHECK_EVERY_MS} while they come. */
+const RESTIC_RETRYING = /returned error, retrying after/;
+const EDGE_CHECK_EVERY_MS = 30_000;
+/** Lines of a save's log read at each poll: enough to see a retry among progress lines. */
+const EDGE_TAIL_LINES = 40;
+
 /** Each upload through the edge waits on two calls to this server, an ocean
  * away from many sandboxes: measured from E2B (Seattle) to R2 EU, 8, 16 and 32
  * connections uploaded at 46, 55 and 85 MiB/s. The relay keeps 8: it buffers
@@ -252,6 +306,8 @@ const SAVE_POLL_MS = 1_000;
  * a lock its holder died with, which the server expires (resource-repository.ts
  * `STALE_LOCK_MS`). Without it, any overlap failed the save with exit 11. */
 const SAVE_LOCK_WAIT = '1h';
+/** A Files write waits this long for a prune (restic's exclusive lock) to end. */
+const NATIVE_LOCK_WAIT_MS = 10 * 60_000;
 /** Upkeep gives way instead: it runs again within the hour. */
 const UPKEEP_LOCK_WAIT = '1m';
 /** A restic job that ended without recording how: the sandbox restarted, or
@@ -266,6 +322,8 @@ const HOST_CORES = Math.max(1, Math.min(2, Math.floor(os.cpus().length / 2)));
 
 export class ResticResources {
   private initialized = new Set<string>();
+  /** Repositories opened by the native reader (restic-native/), kept between reads. */
+  private readonly opened = new RepositoryPool();
 
   constructor(private deps: ResticDeps) {}
 
@@ -304,7 +362,8 @@ export class ResticResources {
     const superseded: string[] = [];
     let parent = options.parent;
     // Files its `.tavyamerge` says to skip are never saved (resource-policy.ts).
-    const exclude = place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path);
+    const exclude = [...(place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path)),
+      ...(place.exclude ?? []).map((relative) => exactPattern(path.posix.join(place.path, relative)))];
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
       let summary: ResticCapture & { changed: boolean };
       try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` }); }
@@ -413,7 +472,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    */
   async restoreMany(world: World, items: RestoreItem[], options: { key: string; hostConcurrency: number;
     checkContinue?: () => Promise<void>; started(index: number, at: number): Promise<void>;
-    finished(index: number, tookMs: number, error?: Error): Promise<void>; progress?: () => void }): Promise<void> {
+    finished(index: number, tookMs: number, error?: Error): Promise<void>;
+    /** Item `index`'s restore failed and is being resumed in place, once (`error`: restic's first errors). */
+    resumed?(index: number, error: Error): Promise<void>;
+    /** `reached`: how many bytes of item `index` are restored, when a status line says. */
+    progress?: (reached?: { index: number; bytes: number }) => void }): Promise<void> {
     if (!items.length) return;
     if (!isRemoteWorldKind(world.handle.kind)) {
       await forEachConcurrent(items.map((item, index) => ({ item, index })), async ({ item, index }) => {
@@ -474,7 +537,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         if (!status) continue;
         const i = Number(match![1]);
         const value = status.bytes + status.files;
-        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.(); }
+        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.({ index: i, bytes: status.bytes }); }
       }
     };
     let first: Error | undefined;
@@ -500,6 +563,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
           if (!Number.isInteger(i) || i < 0 || i >= items.length) continue;
           if (what === 'start' && !started.has(i)) { started.add(i); options.progress?.(); await options.started(i, Number(value) + shift); }
           else if (what === 'error') failures.set(i, Buffer.from(value ?? '', 'base64').toString('utf8'));
+          else if (what === 'resumed') {
+            // `resumed <index> <exit code> <its output, base64>`
+            const output = Buffer.from(code ?? '', 'base64').toString('utf8');
+            await options.resumed?.(i, resticFailure({ code: Number(value), stdout: output, stderr: output }, 'restoring the resource'));
+          }
           else if (what === 'done' && started.has(i)) {
             ended.add(i);
             options.progress?.();
@@ -599,6 +667,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * the root) of a snapshot, as `restic ls` gives one directory: the project
    * Files page. A path that is not a directory there lists nothing. */
   async entries(repository: Repository, snapshot: string, dir: string): Promise<SnapshotEntry[]> {
+    if (nativeReads()) {
+      return ((await this.treeAt(repository, snapshot, dir)) ?? []).map(({ identity: _identity, tree: _tree, ...entry }) => entry);
+    }
     const parent = `/${dir.replace(/^\/+|\/+$/g, '')}`.replace(/\/$/, '') || '/';
     const run = await this.onHost(repository, 'read', false, ['ls', '--json', '--no-lock', snapshot, parent], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'listing the resource');
@@ -618,6 +689,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** The id of a snapshot's root tree. */
   snapshotTree(repository: Repository, snapshot: string): Promise<string> {
     return cached(snapshotTrees, `${repository.name}\n${snapshot}`, async () => {
+      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot, { cached: true })).tree);
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'snapshot', snapshot], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       const tree = JSON.parse(run.stdout).tree;
@@ -626,23 +698,49 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     });
   }
 
-  /** What one tree holds (`restic cat blob`): each file with its content
-   * identity, each folder with its tree's id. A tree is immutable, so a new
-   * snapshot that left a folder alone costs nothing to read again. */
+  /** What changed between two stored versions in this repository (the file
+   * activity log, wiki planned/files-drive D2): only subtrees whose ids differ
+   * are read, so the cost follows what changed, not the resource's size. An
+   * on-demand version's parts together form its root. */
+  async diffVersions(repository: Repository, from: StoredRef | undefined, to: StoredRef): Promise<TreeChange[]> {
+    const roots = async (ref: StoredRef | undefined) => ref === undefined ? undefined : ref.snapshot ? this.snapshotTree(repository, ref.snapshot)
+      : Promise.all(Object.keys(ref.parts ?? {}).sort().map((name) => this.snapshotTree(repository, ref.parts![name]!.snapshot)));
+    const [before, after] = await Promise.all([roots(from), roots(to)]);
+    if (nativeReads()) return this.reading(async () => diffTrees(await this.native(repository), before, after));
+    // Through restic's listing: each entry as the tree node it came from.
+    return diffTrees({ tree: async (id) => (await this.tree(repository, id)).map((entry): TreeNode => ({ name: entry.name, type: entry.type,
+      ...(entry.tree ? { subtree: entry.tree } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}),
+      ...(entry.linkTarget !== undefined ? { linktarget: entry.linkTarget } : {}), ...(entry.identity ? { identity: entry.identity } : {}) } as TreeNode)) },
+    before, after);
+  }
+
+  /** What one tree holds: each file with its content identity, each folder
+   * with its tree's id. A tree is immutable, so a new snapshot that left a
+   * folder alone costs nothing to read again. */
   tree(repository: Repository, id: string): Promise<SnapshotEntry[]> {
     if (!/^[0-9a-f]{64}$/.test(id)) return Promise.reject(new Error('reading the resource failed: not a tree id'));
     return cached(treeCache, `${repository.name}\n${id}`, async () => {
+      if (nativeReads()) return this.reading(async () => nodeEntries(await (await this.native(repository)).tree(id)));
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'blob', id], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       return treeEntries(run.stdout);
     }) as Promise<SnapshotEntry[]>;
   }
 
-  /** What the folder `dir` of a snapshot holds (`restic cat tree`, one run
-   * however deep), as `tree` gives it; none when nothing (or a file) is there. */
+  /** What the folder `dir` of a snapshot holds, as `tree` gives it; none when
+   * nothing (or a file) is there. Natively, the trees on the way down (kept
+   * by id); else one `restic cat tree` however deep. */
   treeAt(repository: Repository, snapshot: string, dir: string): Promise<SnapshotEntry[] | undefined> {
     const at = dir.replace(/^\/+|\/+$/g, '');
     return cached(treeCache, `${repository.name}\n${snapshot}\n${at}`, async () => {
+      if (nativeReads()) {
+        const root = await this.snapshotTree(repository, snapshot);
+        return this.reading(async () => {
+          const reader = await this.native(repository);
+          const tree = await reader.subtree(root, segmentsOf(at));
+          return tree === undefined ? undefined : nodeEntries(await reader.tree(tree));
+        });
+      }
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'tree', at ? `${snapshot}:/${at}` : snapshot], { key: 'host' });
       if (run.code !== 0) {
         if (/: not (?:a directory|found)\s*$/m.test(run.stderr)) return undefined;
@@ -652,17 +750,146 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     }) as Promise<SnapshotEntry[] | undefined>;
   }
 
-  /** One file of a snapshot, streamed as it is decrypted (`restic dump`).
-   * `done` rejects if restic fails, even after some bytes were read. */
-  async open(repository: Repository, snapshot: string, file: string): Promise<{ stream: import('node:stream').Readable; done: Promise<void>; stop: () => void }> {
+  /** One file of a snapshot, streamed as it is decrypted. `done` rejects if
+   * the read fails, even after some bytes were read. Natively, only the blobs
+   * covering `range` (inclusive offsets) are read, and the result can read any
+   * other range the same way (`range`); through restic (`restic dump`) the
+   * stream always starts at the file's first byte (`offset` 0). */
+  async open(repository: Repository, snapshot: string, file: string, range?: { start: number; end: number }): Promise<OpenedSnapshotFile> {
+    if (nativeReads()) {
+      const root = await this.snapshotTree(repository, snapshot);
+      const node = await this.reading(async () => (await this.native(repository)).node(root, segmentsOf(file)));
+      if (node?.type !== 'file') throw new Error('reading the resource failed: no such file in this version');
+      const reader = await this.native(repository);
+      const content = Array.isArray(node.content) ? node.content : [];
+      const opened = (part?: { start: number; end: number }): OpenedSnapshotFile => {
+        const read = reader.stream(content, part ?? {});
+        return { ...read, done: read.done.catch((error) => { throw readFailure(error); }), offset: part?.start ?? 0,
+          range: async (start, end) => opened({ start, end }), content };
+      };
+      return opened(range);
+    }
     const env = { ...await this.env(repository, await this.deps.endpoints.host(), 'read', false),
       ...(this.deps.cacheDir ? { RESTIC_CACHE_DIR: this.deps.cacheDir } : {}), GOMAXPROCS: String(HOST_CORES) };
     const run = streamHostRestic([...(this.deps.cacheDir ? [] : ['--no-cache']), 'dump', '--no-lock', snapshot, `/${file.replace(/^\/+/, '')}`], env);
-    return { stream: run.stdout, stop: run.stop,
+    return { stream: run.stdout, stop: run.stop, offset: 0,
       done: run.done.then((result) => {
         this.trimCache();
         if (result.code !== 0) throw resticFailure(result, 'reading the resource');
       }) };
+  }
+
+  /** The repository, read in-process (restic-native/): opened once with its
+   * fast key, then kept with its index (RepositoryPool). The native writer
+   * adds files to it as the repository server adds a world's: checked against
+   * the quota, recorded in `resource_repository_files`, its object's write
+   * pending until then (storeRepositoryFile). */
+  native(repository: Repository): Promise<NativeRepository> {
+    const { attachment, storageLocationId, name } = repository;
+    const objects = () => this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    return this.opened.get(name, async () => NativeRepository.open(
+      new StoreBackend({ store: this.deps.store, repository: name, objects,
+        write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        stage: async (kind, file, data, options) => stageRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
+        // Every lock file of a repository tavya serves is a row added under one database lock (Store.addRepositoryLockIf).
+        lockIfFree: (file, data, conflicts) => this.deps.store.addRepositoryLockIf({ ...place, name: file, bytes: data.length, content: data.toString('base64') },
+          (held) => conflicts(held.map((lock) => ({ name: lock.name, createdAt: lock.createdAt, ...(lock.content !== undefined ? { data: Buffer.from(lock.content, 'base64') } : {}) })))),
+        // As the repository server removes a file: its row (and with it, its count in the usage totals), then its object.
+        remove: async (kind, file) => {
+          if (await this.deps.store.deleteRepositoryFile(name, kind, file)) await (await objects()).delete(repositoryObjectKey(name, kind, file));
+        } }),
+      await repositoryPassword(this.deps.broker, attachment), { keyHint: await this.fastKey(repository) }));
+  }
+
+  /**
+   * A new version of a resource, written natively (wiki planned/files-drive
+   * D1): `batches` of changes applied to `base` (a version saved in this
+   * repository), holding the repository's save lease as every save does, and
+   * restic's lock beside it. Only what the changes add is stored; only the
+   * trees on their way are new. Kept in parts when `partOf` says which part a
+   * top-level entry is (an on-demand resource). Each batch is applied whole or
+   * refused (its result says why); nothing names the snapshots it wrote until
+   * a revision does (`fresh`: discard them if none will).
+   */
+  async writeFiles(repository: Repository, base: (StoredRef & { files?: number; bytes?: number }) | undefined, batches: FileEdit[][],
+    options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
+    // The escape hatch: no caller writes natively with it, whatever path it came by (a change falls back to restic).
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
+    await phase('restic.ensure-repository', () => this.ensureRepository(repository));
+    return phase('restic.save-lease+write', () => this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
+      const native = await phase('restic.open', () => this.native(repository));
+      return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
+        ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
+      batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
+        schedulePrune: () => this.schedulePrune(repository) });
+    }));
+  }
+
+  /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
+  private async schedulePrune(repository: Repository): Promise<void> {
+    await this.deps.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
+  }
+
+  /**
+   * One part of a resumable upload (wiki features/project-files § Resumable
+   * uploads), stored as it arrives: `source`'s bytes, after the bytes the
+   * last part left uncut (`tail`, a blob), are cut by restic's chunker with
+   * this repository's polynomial and their new blobs packed and indexed,
+   * under restic's shared lock but not the save lease (a part may take
+   * minutes; versions and world saves go on meanwhile). When `final` says
+   * the bytes so far are not the whole file, those after the last cut are
+   * stored as one blob, the next part's `tail`.
+   *
+   * Still under the lock, an **anchor**: a snapshot (tagged `tavya-upload`,
+   * `upload:<id>`) naming every blob the upload stored so far, so a prune
+   * keeps them whenever it runs; no version names it, and upkeep leaves it
+   * alone while its upload is open (forget). Its tree holds one folder per
+   * part (`part-000000`, written once, holding that part's blobs as one
+   * file: the anchor grows by a node per part, not by every blob again) and
+   * the uncut bytes as `tail`. `parts` are the earlier parts' folders.
+   */
+  async storeUploadPart(repository: Repository, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean, options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number;
+      tree?: string; anchor: string; added: number }> {
+    if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
+    await this.ensureRepository(repository);
+    const native = await this.native(repository);
+    const lock = await lockRepository(native, { waitMs: NATIVE_LOCK_WAIT_MS }, () => native.refreshIndex({ fresh: true }));
+    const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
+    try {
+      const carried = upload.tail ? await native.blob(upload.tail, 'data') : undefined;
+      const stream = (async function* () { if (carried?.length) yield carried; yield* source; })();
+      const saved = await writer.saveFile(stream, { final });
+      const rest = saved.tail?.length ? await writer.saveBlob('data', saved.tail) : undefined;
+      const at = new Date().toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z');
+      const file = (name: string, content: string[], size: number) => ({ name, type: 'file', mode: 420, mtime: at, atime: at, ctime: at,
+        uid: 0, gid: 0, ...(size ? { size } : {}), links: 1, content });
+      // This part's blobs, as a folder of their own; the anchor lists the folders.
+      const tree = saved.content.length
+        ? await writer.saveTree(treeJson([file('part', saved.content, saved.size - (saved.tail?.length ?? 0))])) : undefined;
+      const folders = [...upload.parts, ...(tree ? [tree] : [])].map((subtree, index) => ({ name: `part-${String(index).padStart(6, '0')}`,
+        type: 'dir', mode: 2147484141, mtime: at, atime: at, ctime: at, uid: 0, gid: 0, content: null, subtree }));
+      const root = await writer.saveTree(treeJson([...folders, ...(rest ? [file('tail', [rest], saved.tail!.length)] : [])]));
+      await writer.flush();
+      const anchor = await writer.saveUnpacked('snapshots', { time: at, tree: root, paths: ['/'], hostname: 'tavya', username: 'tavya',
+        tags: ['tavya-upload', `upload:${upload.id}`], program_version: 'tavya (restic format, written natively)' });
+      lock.check();
+      return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
+        ...(tree ? { tree } : {}), anchor, added: writer.stats.dataAddedPacked };
+    } catch (error) {
+      // A client that went away or stopped sending, the quota, the storage: what the part stored goes, and a prune takes the rest.
+      await abandoned(writer, error, () => this.schedulePrune(repository));
+      throw error;
+    } finally { await lock.release(); }
+  }
+
+  /** A native read whose failure says only that reading failed, and why in
+   * terms that name nothing of the repository's keys or contents. */
+  private async reading<T>(read: () => Promise<T>): Promise<T> {
+    try { return await read(); }
+    catch (error) { throw readFailure(error); }
   }
 
   /** Split a snapshot of a whole resource into parts, one per top-level
@@ -898,6 +1125,46 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     }
   }
 
+  /** Everything `snapshot` holds at and under `paths` (relative to its root):
+   * each node's type, size, modification time (ns, as text) and permission
+   * bits. Only those subtrees are read, whatever the snapshot's size. */
+  async nodes(attachment: Repository, snapshot: string, paths: string[]): Promise<SnapshotNode[]> {
+    const out: SnapshotNode[] = [];
+    for (const batch of chunks([...new Set(paths)], 250)) {
+      const run = await this.onHost(attachment, 'read', false, ['ls', '--json', '--no-lock', '--recursive', snapshot,
+        ...batch.map((file) => `/${file}`)], { key: 'host' });
+      if (run.code !== 0) throw resticFailure(run, 'listing the resource');
+      for (const line of run.stdout.split('\n')) {
+        if (!line.startsWith('{')) continue;
+        const node = JSON.parse(line);
+        if (node.struct_type !== 'node') continue;
+        out.push({ path: String(node.path ?? '').replace(/^\/+/, ''), type: String(node.type), size: Number(node.size ?? 0),
+          mtimeNs: mtimeNs(node.mtime).toString(), mode: Number(node.mode ?? 0) & 0o7777 });
+      }
+    }
+    return out;
+  }
+
+  /** Restore everything of `snapshot` but `excludes` into a directory-shaped
+   * place, never replacing a file already there: what a world wrote (or
+   * deleted) under `excludes`, and every file it has, is kept as it is. */
+  async restoreAround(place: ResticPlace, attachment: Repository, snapshot: string, excludes: string[], options: ResticRunOptions): Promise<void> {
+    const awkward = excludes.find((file) => /[\n\r]/.test(file) || file.split('/').includes('..'));
+    if (awkward !== undefined) throw new Error(`cannot restore around a file named ${JSON.stringify(awkward)}`);
+    const list = `.karmax-injection/restore-around-${crypto.createHash('sha256').update(options.key).digest('hex').slice(0, 12)}`;
+    await place.world.writeFile(list, patternList(excludes));
+    try {
+      const args = ['restore', snapshot, '--target', place.path, '--exclude-file', path.posix.join(place.world.handle.root, list),
+        '--overwrite', 'never', '--no-lock', '--json', '-o', `rest.connections=${RESTORE_CONNECTIONS}`];
+      const run = isRemoteWorldKind(place.world.handle.kind)
+        ? await this.inWorld(place.world, attachment, 'read', false, args, { ...options, prefix: `mkdir -p -- ${quote(place.path)}` })
+        : (fs.mkdirSync(place.path, { recursive: true }), await this.onHost(attachment, 'read', false, args, options));
+      if (run.code !== 0) throw resticFailure(run, 'restoring the rest of the resource');
+    } finally {
+      await place.world.exec('rm', ['-f', '--', list], { cwd: place.world.handle.root }).catch(() => undefined);
+    }
+  }
+
   /** Read back files of a version, decrypting and checking every byte, a page at a time. */
   async verify(attachment: Repository, ref: StoredRef, offset: number, limit: number): Promise<SnapshotVerification> {
     let files: Array<{ path: string; bytes: number }>;
@@ -962,7 +1229,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * that merely made a snapshot it no longer needs {@link discard}s it. */
   async forget(attachment: Repository, snapshots: string[]): Promise<number> {
     const present = new Set((await this.deps.store.listRepositoryFiles(attachment.name, 'snapshots')).map((file) => file.name));
-    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot));
+    // An upload's anchor keeps its blobs from a prune while it is open: never forgotten then (storeUploadPart).
+    const anchors = await uploadAnchors(this.deps.store.db, attachment.name);
+    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot) && !anchors.has(snapshot));
     if (!gone.length) return 0;
     const run = await this.onHost(attachment, 'admin', false, ['forget', '--json', '--retry-lock', UPKEEP_LOCK_WAIT, ...gone], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'forgetting resource versions');
@@ -1147,6 +1416,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       await this.deps.store.deleteRepositoryFile(repository.name, file.kind, file.name);
     }
     this.initialized.delete(repository.name);
+    this.opened.evict(repository.name);
     await this.deps.store.kvDelete(`restic-prune:${repository.name}`);
     await this.deps.store.kvDelete(`${FAST_KEY_PREFIX}${repository.name}`);
   }
@@ -1169,16 +1439,35 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
           // restic writes the config last: without one, whatever is there is
           // an init that stopped half-way.
           await this.removeRepository(attachment);
-          const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
-          if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
-          // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
-          await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          if (nativeReads()) await this.initNatively(attachment);
+          else {
+            const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
+            if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
+            // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
+            await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          }
         } finally { await this.deps.store.kvCompareAndSet(claimKey, mine, undefined); }
         continue;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     this.initialized.add(attachment.name);
+  }
+
+  /** Create the repository as `restic init` would, in-process (restic-native/init.ts): its one
+   * (fast) key and its config, stored as the repository server stores a file, at once, and
+   * recorded key first: a repository without a config is an init that stopped half-way. */
+  private async initNatively(repository: Repository): Promise<void> {
+    const { attachment, storageLocationId, name } = repository;
+    const objects = await this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    const { key, config } = await newRepositoryFiles(await repositoryPassword(this.deps.broker, attachment, true));
+    const [keyRow, configRow] = await Promise.all([
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'keys', name: key.name }, key.body, { quota: false }),
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'config', name: 'config' }, config, { quota: false })]);
+    await keyRow();
+    await this.deps.store.kvSet(`${FAST_KEY_PREFIX}${name}`, key.name);
+    await configRow();
   }
 
   /** Run a save holding its repository's save lease. restic deduplicates
@@ -1189,19 +1478,20 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * and saves to other repositories do not wait. */
   private async saving<T>(repository: Repository, owner: string, options: Pick<ResticRunOptions, 'checkContinue'>, run: () => Promise<T>): Promise<T> {
     const key = `restic-save:${repository.name}`;
-    let held: string | undefined;
-    for (;;) {
-      const current = await this.deps.store.kvGet(key);
-      let holder: { owner?: string; at?: number } = {};
-      try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
-      if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
-        const mine = JSON.stringify({ owner, at: Date.now() });
-        if (await this.deps.store.kvCompareAndSet(key, current, mine)) { held = mine; break; }
-        continue;
+    let held = await phase('lease.take', async () => {
+      for (;;) {
+        const current = await this.deps.store.kvGet(key);
+        let holder: { owner?: string; at?: number } = {};
+        try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
+        if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
+          const mine = JSON.stringify({ owner, at: Date.now() });
+          if (await this.deps.store.kvCompareAndSet(key, current, mine)) return mine;
+          continue;
+        }
+        await options.checkContinue?.();
+        await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
       }
-      await options.checkContinue?.();
-      await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
-    }
+    });
     // Renewals run one after another, and the release after the last of them.
     let renewing = Promise.resolve();
     const renew = setInterval(() => {
@@ -1213,7 +1503,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     try { return await run(); } finally {
       clearInterval(renew);
       await renewing;
-      await this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false);
+      await phase('lease.release', () => this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false));
     }
   }
 
@@ -1223,7 +1513,6 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     const file = place.file ? await this.realPath(place) : undefined;
     const directory = file ? path.posix.dirname(file) : place.path;
     const remote = isRemoteWorldKind(place.world.handle.kind);
-    const connections = remote && await this.deps.endpoints.direct?.(attachment) ? EDGE_CONNECTIONS : CONNECTIONS;
     // Named entries go in a list (names may start with a dash), written once per key.
     let list: string | undefined;
     if (place.entries) {
@@ -1232,21 +1521,41 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       list = `.karmax-injection/restic-entries/${crypto.createHash('sha256').update(options.key).digest('hex').slice(0, 16)}`;
       await place.world.writeFile(list, place.entries.map((entry) => `${entry}\n`).join(''));
     }
-    const args = [...backupArgs(options.parent, connections), ...(options.dryRun ? ['--dry-run'] : []),
-      ...(options.exclude ?? []).flatMap((pattern) => ['--exclude', pattern]),
-      ...(list ? ['--files-from-verbatim', path.posix.join(place.world.handle.root, list)] : [file ? path.posix.basename(file) : '.'])];
     const progress = options.dryRun ? {} : { onProgress: options.onProgress };
-    const save = () => remote
-      ? this.inWorld(place.world, attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory })
-      : this.onHost(attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory });
+    /** One restic run: through the edge when `edge` is given, else straight to tavya. */
+    const run = async (edge?: ResourceEdge) => {
+      const connections = edge && await this.deps.endpoints.direct?.(attachment) ? EDGE_CONNECTIONS : CONNECTIONS;
+      const args = [...backupArgs(options.parent, connections), ...(options.dryRun ? ['--dry-run'] : []),
+        ...(options.exclude ?? []).flatMap((pattern) => ['--exclude', pattern]),
+        ...(list ? ['--files-from-verbatim', path.posix.join(place.world.handle.root, list)] : [file ? path.posix.basename(file) : '.'])];
+      return remote
+        ? this.inWorld(place.world, attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory, ...(edge ? { edge } : {}) })
+        : this.onHost(attachment, 'append', options.quota, args, { ...options, ...progress, cwd: directory });
+    };
+    // A save never fails on the edge (resource-edge.ts): one it refuses, or
+    // that fails while it does not answer, runs again straight to tavya.
+    const edge = remote ? this.deps.endpoints.edge : undefined;
+    const save = async (): Promise<ResticRun> => {
+      if (!edge?.url()) return run();
+      // Counted per save, not per check of one (a dry run).
+      const direct = async () => { if (!options.dryRun) await edge.countDirect(); return run(); };
+      if (!(await edge.forSaves())) return direct();
+      let refused: EdgeRefused | undefined;
+      let first: ResticRun | undefined;
+      try { first = await run(edge); }
+      catch (error) { if (!(error instanceof EdgeRefused)) throw error; refused = error; }
+      if (first && first.code === 0) return first;
+      if (!refused && !(await edge.check())) return first!;
+      return direct();
+    };
     // A dry run uploads nothing. A retried activity's save is the same owner
     // as the attempt whose restic may still run in the world.
-    const run = await (options.dryRun ? save() : this.saving(attachment, `${place.world.handle.id}:${options.key}`, options, save))
+    const ran = await (options.dryRun ? save() : this.saving(attachment, `${place.world.handle.id}:${options.key}`, options, save))
       .finally(() => list && place.world.exec('rm', ['-f', '--', list], { cwd: place.world.handle.root }).catch(() => undefined));
-    if (run.code !== 0 && /snapshot is empty/.test(`${run.stdout}\n${run.stderr}`)) throw new NothingToSave(resticFailure(run, 'saving the resource'));
-    if (run.code !== 0) throw resticFailure(run, 'saving the resource');
-    const summary = summaryOf(run.stdout);
-    return { ...captureOf(run.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
+    if (ran.code !== 0 && /snapshot is empty/.test(`${ran.stdout}\n${ran.stderr}`)) throw new NothingToSave(resticFailure(ran, 'saving the resource'));
+    if (ran.code !== 0) throw resticFailure(ran, 'saving the resource');
+    const summary = summaryOf(ran.stdout);
+    return { ...captureOf(ran.stdout, options.dryRun), changed: Number(summary.files_new ?? 0) + Number(summary.files_changed ?? 0) > 0 };
   }
 
   private async realPath(place: ResticPlace): Promise<string> {
@@ -1298,21 +1607,39 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * `options.key`; one that finds it finished runs restic again, which then
    * has everything already stored. */
   private async inWorld(world: World, attachment: Repository, access: RepositoryAccess, quota: boolean, args: string[],
-    options: ResticRunOptions & { cwd?: string; prefix?: string; suffix?: string }): Promise<ResticRun> {
-    const base = this.deps.endpoints.world(world.handle);
-    if (!base) throw new Error('this world cannot reach the resource store (no public URL is configured)');
-    const binary = await this.worldBinary(world, base, attachment);
+    options: ResticRunOptions & { cwd?: string; prefix?: string; suffix?: string;
+      /** A save through the edge: restic talks to `edge.url()`, and a refusal it retries is checked at once ({@link EdgeRefused}). */
+      edge?: ResourceEdge }): Promise<ResticRun> {
+    const own = this.deps.endpoints.world(world.handle);
+    const edgeUrl = options.edge?.url();
+    const base = edgeUrl ?? own;
+    if (!base || !own) throw new Error('this world cannot reach the resource store (no public URL is configured)');
+    // The binary is a read: from tavya, never through the edge.
+    const binary = await this.worldBinary(world, own, attachment);
     const command = `set -e\n${options.prefix ? `${options.prefix}\n` : ''}${options.cwd ? `cd -- ${quote(options.cwd)}\n` : ''}`
       + `${quote(binary)} ${args.map(quote).join(' ')}${options.suffix ?? ''}`;
     const { job, forget } = await this.worldJob(world, options.key, command,
       async () => ({ ...await this.env(attachment, base, access, quota), RESTIC_CACHE_DIR: path.posix.join(world.handle.root, CACHE_DIR) }));
+    // When the edge was last asked whether it serves.
+    let lastCheck = -Infinity;
     try {
       for (let wait = FIRST_POLL_MS; ; wait = Math.min(wait * 2, POLL_MS)) {
         await options.checkContinue?.();
-        const [status] = await jobStatuses(world, [job], { root: SYSTEM_JOB_ROOT, tailLines: 4 });
+        const [status] = await jobStatuses(world, [job], { root: SYSTEM_JOB_ROOT, tailLines: options.edge ? EDGE_TAIL_LINES : 4 });
         for (const line of (status?.tail ?? '').split('\n').reverse()) {
           const progress = progressOf(line);
           if (progress) { options.onProgress?.(progress); break; }
+        }
+        // restic retries a refused request for many minutes (measured: see
+        // EDGE_CHECK_EVERY_MS); the edge is asked at the first sign instead.
+        if (options.edge && status?.state === 'running' && RESTIC_RETRYING.test(status.tail ?? '')
+          && performance.now() - lastCheck >= EDGE_CHECK_EVERY_MS) {
+          lastCheck = performance.now();
+          const hold = await options.edge.check();
+          if (hold) {
+            if (await forget()) await stopJobs(world, [job], SYSTEM_JOB_ROOT).catch(() => undefined);
+            throw new EdgeRefused(hold);
+          }
         }
         if (status?.state === 'exited') {
           const log = await world.exec('bash', ['-c', `tail -c 1048576 ${quote(`${SYSTEM_JOB_ROOT}/${job}/log`)}`],
@@ -1416,6 +1743,14 @@ const RESTORE_MANY = [
   '. "$d/plan"; rm -f -- "$d/plan"',
   `trap 'rm -rf -- "$d"' EXIT`,
   WORLD_TICKS_MS,
+  // restic's output without its status lines: its first errors, then its last.
+  `errors() { grep -v '"message_type":"status"' -- "$1" > "$1.e" 2>/dev/null; if [ "$(wc -c < "$1.e")" -le 4000 ]; then cat -- "$1.e"; else head -c 2000 -- "$1.e"; echo; tail -c 2000 -- "$1.e"; fi; rm -f -- "$1.e"; }`,
+  'restore() {',
+  '  local i=$1 s=$2 t=$3; shift 3',
+  '  ( export RESTIC_REPOSITORY="${R[$i]}" RESTIC_REST_USERNAME=tavya RESTIC_REST_PASSWORD="${T[$i]}" RESTIC_PASSWORD="${P[$i]}"',
+  '    [ -z "${H[$i]}" ] || export RESTIC_KEY_HINT="${H[$i]}"',
+  '    exec "$restic" restore "$s" --target "$t" "$@" --no-lock --json -o "rest.connections=$connections" ) >> "$d/$i.out" 2>&1',
+  '}',
   'one() {',
   '  local i=$1 t s e o=()',
   // Over an existing copy (a ready image's): writable again, then only what
@@ -1427,10 +1762,17 @@ const RESTORE_MANY = [
   '    if [ $# -eq 1 ]; then chmod -R u+w -- "${D[$i]}" || return 1; o=(--overwrite if-changed --delete); else rm -rf -- "${D[$i]}" || return 1; fi',
   '  fi',
   '  if [ "${F[$i]}" = 1 ]; then t="$d/$i.d"; rm -rf -- "$t"; else t=${D[$i]}; mkdir -p -- "$t" || return 1; fi',
+  // A restore that fails is resumed once, in place: --overwrite if-changed
+  // keeps every file already written whole (size and modification time
+  // match; restic sets the time only once a file is complete) and fetches the
+  // rest, a half-written file included. Before, a failure destroyed the
+  // machine and setup restored everything again on a new one (pramana,
+  // 2026-12-14: twelve 204 GB restores redone for three files).
   '  for s in ${S[$i]}; do',
-  '    ( export RESTIC_REPOSITORY="${R[$i]}" RESTIC_REST_USERNAME=tavya RESTIC_REST_PASSWORD="${T[$i]}" RESTIC_PASSWORD="${P[$i]}"',
-  '      [ -z "${H[$i]}" ] || export RESTIC_KEY_HINT="${H[$i]}"',
-  '      exec "$restic" restore "$s" --target "$t" "${o[@]}" --no-lock --json -o "rest.connections=$connections" ) || return $?',
+  '    restore "$i" "$s" "$t" "${o[@]}" && continue',
+  '    echo "resumed $i $? $(errors "$d/$i.out" | base64 | tr -d \'\\n\')" >&3',
+  '    [ ${#o[@]} -gt 0 ] || o=(--overwrite if-changed)',
+  '    restore "$i" "$s" "$t" "${o[@]}" || return $?',
   '  done',
   '  if [ "${F[$i]}" = 1 ]; then',
   '    shopt -s dotglob nullglob; e=("$t"/*)',
@@ -1442,8 +1784,9 @@ const RESTORE_MANY = [
   'run() {',
   '  local i=$1 c b t',
   '  echo "start $i $(now_ms)"; b=$(ticks_ms)',
-  '  one "$i" > "$d/$i.out" 2>&1; c=$?',
-  '  if [ "$c" -ne 0 ]; then : > "$d/failed"; echo "error $i $(tail -c 2000 "$d/$i.out" | base64 | tr -d \'\\n\')"; fi',
+  // fd 3 is the job's own output, where `resumed` goes beside start/done.
+  '  : > "$d/$i.out"; one "$i" 3>&1 >> "$d/$i.out" 2>&1; c=$?',
+  '  if [ "$c" -ne 0 ]; then : > "$d/failed"; echo "error $i $(errors "$d/$i.out" | base64 | tr -d \'\\n\')"; fi',
   '  rm -f -- "$d/$i.out"',
   '  t=$(( $(ticks_ms) - b )); [ "$t" -ge 0 ] || t=0',
   '  echo "done $i $t $c"',
@@ -1510,6 +1853,11 @@ function chunks<T>(items: T[], size: number): T[][] {
   return out;
 }
 
+/** A restic `--exclude` matching exactly the absolute path `file` (glob characters escaped). */
+function exactPattern(file: string): string {
+  return file.replace(/[\\*?[]/g, (c) => `\\${c}`);
+}
+
 function patternList(files: string[]): string {
   return files.map((file) => `/${includePattern(file)}\n`).join('');
 }
@@ -1546,3 +1894,11 @@ function progressOf(line: string): ResticProgress | undefined {
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, `'\\''`)}'`; }
+
+/** A native read's failure as the restic path words it ("reading the
+ * resource failed: …"), with only the reader's own wording after it. */
+function readFailure(error: unknown): Error {
+  if (error instanceof Error && error.message.startsWith('reading the resource failed')) return error;
+  const known = error instanceof Error && ['RepositoryIntegrityError', 'RepositoryKeyError', 'RepositoryFileMissing'].includes(error.name);
+  return new Error(`reading the resource failed: ${known ? (error as Error).message : 'the repository could not be read'}`, { cause: error });
+}

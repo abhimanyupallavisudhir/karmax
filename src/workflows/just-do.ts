@@ -18,7 +18,7 @@ import type { coreActivities } from '../activities/core.js';
 import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
 import { isCapacityFailure, isInfraFailure, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, INFRA_BACKOFF_MS,
-  PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, PROVIDER_WAIT_MS } from './failures.js';
+  PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, PROVIDER_WAIT_MS, stoppedWithoutProgress } from './failures.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { NO_MACHINE_FOR_A_DAY } from '../domain/escalation.js';
 import { confirmLayersOf } from '../domain/confirm.js';
@@ -64,11 +64,16 @@ const cancellationAwareTurns = proxyActivities<coreActivities>({
 const coord = proxyActivities<coordinatorActivities>({ startToCloseTimeout: '30s' });
 /** A full provider limit (`world-capacity`) at Setup or a turn waits for room,
  * as software-dev's stages do (failures.ts CAPACITY_WAIT_MS), and asks a person
- * once a day of it is spent, instead of failing the task at once: an authorized agent's
+ * once a day of it is spent, instead of failing the task at once: an Authorizer's
  * decide call failed so and left its request pending for good (#1208). */
 const JUST_DO_WAITS_FOR_CAPACITY = 'just-do-waits-for-capacity-v1';
 /** A turn whose model provider was unavailable waits and continues (failures.ts PROVIDER_WAIT_MS). */
 const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
+/** A turn stopped because its model made no progress asks its creator, and
+ * Retry or a message continues it (agent/no-progress.ts); it failed the task before. */
+const NO_PROGRESS_ASKS = 'just-do-no-progress-asks-v1';
+/** A turn that leaves a step to turn on a person's browsing relay open waits for it to come online (software-dev's RELAY_ONLINE_WAIT). */
+const RELAY_ONLINE_WAIT = 'relay-online-wait-v1';
 // Bounded-retry coordinator proxy. Temporal's default is `maximumAttempts: 0` =
 // UNLIMITED, so a deterministically failing requestAgentSlot / leaseAccount would
 // retry every ~100 s forever and freeze the task with no path to a human. Retry
@@ -473,6 +478,21 @@ async function justDoImpl(
         waitingFor = undefined;
         continue;
       }
+      // The model kept answering without doing anything: a person decides.
+      // Retry or a message continues the session (no-progress.ts).
+      const noProgress = cancelled ? undefined : stoppedWithoutProgress(err);
+      if (noProgress && patched(NO_PROGRESS_ASKS)) {
+        const heard = msgs.length;
+        status = 'waiting';
+        waitingFor = { kind: 'human', audience: ['@creator'], detail: noProgress };
+        retryRequested = false;
+        await publish();
+        await condition(() => cancelled || retryRequested || msgs.length > heard);
+        retryRequested = false;
+        status = 'active';
+        waitingFor = undefined;
+        continue;
+      }
       // Infrastructure outage that outlived the activity retries: park with
       // backoff and re-run the turn (which resumes its session) rather than
       // failing the task. Anything else propagates as before.
@@ -513,6 +533,7 @@ async function justDoImpl(
           audience: needsInput.audience?.length ? needsInput.audience : ['@creator'],
           detail: needsInput.message ?? (turn.output?.trim() || 'The agent paused for your input.'),
           ...(needsInput.urgency ? { urgency: needsInput.urgency } : {}),
+          ...(needsInput.headline ? { headline: needsInput.headline } : {}),
         } } : {}),
         park: async (next) => { status = 'waiting'; waitingFor = next; await publish(); },
         interrupted: () => cancelled || msgs.length > seen,
@@ -553,6 +574,20 @@ async function justDoImpl(
         const epoch = checkedEpoch;
         if (patched('service-connections-signal-wait-v1')) await condition(() => cancelled || msgs.length > seen || connectionEpoch !== epoch);
         else await condition(() => cancelled || msgs.length > seen, '30 seconds');
+        checkedEpoch = connectionEpoch;
+      }
+      if (cancelled) break;
+      if (msgs.length > seen) { status = 'active'; waitingFor = undefined; continue; }
+    }
+    // Turning on a person's browsing relay: only they can (wiki features/browsing-relay).
+    if (patched(RELAY_ONLINE_WAIT)) {
+      let checkedEpoch = connectionEpoch;
+      for (let ask = await core.pendingRelayAsk(taskId); ask && !cancelled && msgs.length === seen; ask = await core.pendingRelayAsk(taskId)) {
+        status = 'waiting';
+        waitingFor = { kind: 'human', reason: 'request', detail: ask.detail };
+        await publish();
+        const epoch = checkedEpoch;
+        await condition(() => cancelled || msgs.length > seen || connectionEpoch !== epoch);
         checkedEpoch = connectionEpoch;
       }
       if (cancelled) break;

@@ -206,9 +206,9 @@ test('in the details rail, Attempts sits directly above Branches, Branches above
   assert.equal(slots[attempts + 2], '${subTasksSection(v)}', 'then Sub-tasks');
 });
 
-test('the project wiki checkout is named Wiki, its folder kept on hover', () => {
+test('the project Memory checkout is named Memory, its folder kept on hover', () => {
   const html = context.checkoutsSection({ stage: 'do', status: 'active', targetBranch: 'main', actions: [], worldWiki: 'proj_abc',
     checkouts: [{ name: 'web', branch: 'tavya/t', target: 'main' }, { name: 'proj_abc', branch: 'tavya/t', target: 'main' }] });
-  assert.match(html, /<b title="proj_abc">Wiki<\/b>/);
+  assert.match(html, /<b title="proj_abc">Memory<\/b>/);
   assert.doesNotMatch(html, /<b>proj_abc<\/b>/);
 });

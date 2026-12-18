@@ -19,11 +19,13 @@ The computer is in the cloud, so the task goes on when you close your laptop.
    - **API key**: choose **Anthropic**, name it, paste the key and press **Add**.
    - **Subscription**: choose **Claude Code**, give the account a name, press **Connect**, and sign in with your own Claude plan.
 
-   Either way Anthropic bills the model, not tavya. If you connect nothing, tasks start on tavya's included model, paid from your compute.
+   Either way Anthropic bills the model, not tavya. If you connect nothing, tasks start on {{includedModel}}, paid from your compute.
 3. Create a project: press **+** next to **Projects** in the sidebar and name it. To work on GitHub repositories, connect GitHub first under **Settings → Projects**. Without it, tavya hosts the repository.
 4. Press **New task** (or **N**) and say what you want. Under **Agent**, check that the model field shows a Claude model. Press **Ctrl+Enter** (**⌘+Enter** on a Mac).
-5. Follow along. When Claude Code needs a decision, a password or a permission, the task shows **Needs input**. **■** stops it.
+5. Follow along. When Claude Code needs a decision, a password or a permission, the task shows **Needs you**. **■** stops it.
 6. When the task reaches **Review**, read the changes, then **Confirm** to merge, or reply with what to change.
+
+![Settings → Agents with a Claude Code subscription and a Codex sign-in connected]({{origin}}/media/guides/claude-code-in-the-cloud-light.webp)
 
 ## From your terminal
 
@@ -42,7 +44,7 @@ To run on your own cloud account, connect E2B, Daytona, Fly.io, Hetzner, AWS or 
 
 ## What carries over
 
-Every task starts with the project's repositories, wiki, data and secrets, including the files Git ignores. The wiki holds skills and memories that agents read before working and update as they learn, so a new task starts with what earlier ones wrote down.
+Every task starts with the project's repositories, Memory, data and secrets, including the files Git ignores. Memory holds skills and facts that agents read before working and update as they learn, so a new task starts with what earlier ones wrote down.
 
 ## How this differs from Claude Code on the web
 

@@ -179,9 +179,13 @@ const EMPTY = { ...fixture(), totals: { ...fixture().totals, shipped: 0, created
       name: el.querySelector('.ins-node-name').textContent,
       parts: [...el.querySelectorAll('.ins-node-bar i')].map(i => i.className),
     })));
-    assert.deepEqual(nodes.map(n => [n.name, n.n]), [['Setup', '1'], ['Working', '4'], ['Review', '2'], ['PR', '0'], ['Landing', '2'], ['Shipped', '11']]);
-    assert.deepEqual(nodes[1].parts, ['w', 'h']);
-    assert.deepEqual(nodes[4].parts, ['w', 'q'], 'an open task neither with an agent nor a person reads as queued');
+    // Four stages (CC-7): Setup and PR are part of Working.
+    assert.deepEqual(nodes.map(n => [n.name, n.n]), [['Working', '5'], ['Review', '2'], ['Landing', '2'], ['Shipped', '11']]);
+    assert.deepEqual(nodes[0].parts, ['w', 'h']);
+    assert.deepEqual(nodes[2].parts, ['w', 'q'], 'an open task neither with an agent nor a person reads as queued');
+    // Each workflow stage on its own, under a fold.
+    assert.equal(await page.locator('.ins-raw-stages[open]').count(), 0, 'the detail is folded');
+    assert.deepEqual(await page.$$eval('.ins-raw-stages th code', els => els.map(el => el.textContent)), ['setup', 'do', 'review', 'resolve', 'merge', 'escalated']);
     assert.ok(await page.locator('.ins-node.shipped .ins-delta.good').count(), 'more shipped than last period is good news');
     const foot = await page.locator('.ins-flow-foot').textContent();
     for (const text of ['1 escalated', '2 failed', '2 drafts']) assert.ok(foot.includes(text), text);
@@ -354,9 +358,9 @@ const EMPTY = { ...fixture(), totals: { ...fixture().totals, shipped: 0, created
     await page.locator('[data-ins-lens="time"]').click();
     await page.evaluate(() => { window.insightsResponse = () => FIXTURE; return renderPage(); });
 
-    // Lists link straight to tasks; a hold during work reads as needing input.
+    // Lists link straight to tasks; a hold during work reads as needing you.
     assert.equal(await page.locator('.ins-task-title', { hasText: 'Build the refund flow' }).getAttribute('href'), '/acme/web/tasks/12');
-    assert.ok((await page.locator('.ins-task', { hasText: 'Pick a tax provider' }).textContent()).includes('Needs input'));
+    assert.ok((await page.locator('.ins-task', { hasText: 'Pick a tax provider' }).textContent()).includes('Needs you'));
     assert.ok((await page.locator('.ins-task', { hasText: 'Review checkout copy' }).textContent()).includes('Storefront · Review'), 'stages read as the pipeline names them');
     assert.equal(await page.locator('.ins-pr').getAttribute('href'), 'https://github.com/acme/api/pull/7');
     assert.equal(await page.locator('.ins-name a', { hasText: 'Payments API' }).first().getAttribute('href'), '/acme/api');

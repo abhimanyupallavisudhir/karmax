@@ -4,16 +4,19 @@
 // (signed builds only: Squirrel.Mac checks the signature) and an AppImage
 // download in the background and install on restart; a .deb only says an
 // update is available and links the new .deb, since replacing a package needs
-// the system's package manager and an administrator.
+// the system's package manager and an administrator. On Windows the NSIS
+// install updates itself the same way (latest.yml); a copy from the Microsoft
+// Store is the Store's to update (process.windowsStore).
 'use strict';
 
 const CHECK_EVERY_MS = 4 * 60 * 60_000;
 const FIRST_CHECK_AFTER_MS = 15_000;
 
 /** How this copy can update itself: 'self', 'link' (a .deb) or 'none' (unpackaged, rpm, …). */
-function updateKind({ packaged, platform = process.platform, env = process.env, packageType = null }) {
+function updateKind({ packaged, platform = process.platform, env = process.env, packageType = null, windowsStore = process.windowsStore === true }) {
   if (!packaged) return 'none';
   if (platform === 'darwin') return 'self';
+  if (platform === 'win32') return windowsStore ? 'none' : 'self';
   if (platform !== 'linux') return 'none';
   if (env.APPIMAGE) return 'self';
   if (packageType === 'deb') return 'link';

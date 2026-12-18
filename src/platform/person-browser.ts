@@ -4,12 +4,15 @@
  * Stop, and the log of what each task did where.
  *
  * The browser is a person's own item (wiki features/personal-items): their own
- * tasks use it as its sharing says; anyone else's task asks them (or the authorized agent
+ * tasks use it as its sharing says; anyone else's task asks them (or the Authorizer
  * they chose), and organization admins never decide — they can only turn the
  * feature off for their organization. Every site needs the person's allow;
- * sensitive ones start blocked. Sending, buying, deleting, account changes,
- * public posts and uploads ask the person (or, per site, their authorized agent) on a
- * card in the task: the same cards an app's questions use
+ * sensitive ones are asked about even under a broader allow. Sending, buying,
+ * deleting, account changes, public posts and uploads ask on a card in the
+ * task. Who answers the cards is the person's own choice (`answeredBy`: they,
+ * their Authorizer except on sensitive sites, or their Authorizer everywhere;
+ * spending always them), each card keeping the route it was given; the
+ * Authorizer's decisions are listed for the person. The same cards an app's questions use
  * (`McpElicitations`, source kind `browser`), so they reach the person's
  * to-do list, For me and push, wait for them, and wake the agent.
  *
@@ -20,13 +23,14 @@ import type { Store } from '../store/db.js';
 import type { BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
 import type { McpElicitation, McpElicitations } from './mcp-elicitations.js';
 import type { ElicitAction } from '../mcp/elicitation.js';
-import { siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
+import { sensitive, siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
 import { CONSEQUENCES } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
+import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
@@ -40,27 +44,57 @@ const settingsKey = (userId: string) => `person-browser:settings:${userId}`;
 const grantKey = (owner: string, taskId: string) => `person-browser:grant:${owner}:${taskId}`;
 const taskOwnerKey = (taskId: string) => `person-browser:task-owner:${taskId}`;
 const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
+/** A task's last unanswered ask in the log: its answer's row replaces it, so one action is one row. */
+const askedKey = (userId: string, taskId: string) => `person-browser:asked:${userId}:${taskId}`;
 const deviceKey = (grantId: string) => `person-browser:device:${grantId}`;
 export const organizationSettingKey = (organizationId: string) => `person-browser:organization:${organizationId}`;
+/** The Authorizer's decisions on a person's browser cards, newest last by key. */
+const decisionPrefix = (userId: string) => `person-browser:authorizer:${userId}:`;
 const LOG_KEPT = 500;
 /** How long one command may take in the browser (a page load, wait_for's longest wait). */
 const COMMAND_MS = 75_000;
 
+/**
+ * Who answers agents' requests in a person's browser (to use it, a site, an
+ * action): `me` (default), `authorizer-except-sensitive` (their Authorizer,
+ * but sites.json's sensitive categories stay theirs: email, banking, payments,
+ * password managers, government, sign-in, tax, health), `authorizer` (every site).
+ * Spending is theirs whatever it says. Only the person widens it.
+ */
+export const BROWSER_ANSWERERS = ['me', 'authorizer-except-sensitive', 'authorizer'] as const;
+export type BrowserAnsweredBy = typeof BROWSER_ANSWERERS[number];
+
 export interface BrowserSettings {
   sharing: PersonalSharing;
-  /** Sites nobody decided on: ask first, or allow (sensitive sites stay blocked either way). */
+  /** Who answers its cards (absent: `me`). The per-site `approvals: 'avatar'` still gives that site's actions to the Authorizer. */
+  answeredBy?: BrowserAnsweredBy;
+  /** Sites nobody decided on: allow (default since 2026-12-17; person-browser-migration.ts kept earlier users on ask), or ask first.
+   *  Sensitive sites ask either way, until allowed per site. */
   otherSites: 'ask' | 'allow';
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */
   stopped?: { by: string; at: number };
 }
-const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'ask', sites: {} };
+const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'allow', sites: {} };
+
+/** One decision the person's Authorizer made on a card of their browser: who, when, what, in which task. */
+export interface BrowserAuthorizerDecision {
+  ts: number; cardId: string; taskId: string; taskNum?: number; projectId?: string; organizationId?: string;
+  kind: 'share' | 'site' | 'action'; site: string;
+  /** The card's question, as it asked (plain text, ≤ 300 characters). */
+  question: string;
+  answer: 'allowed' | 'declined';
+  /** The Authorizer (its id), and the task it decided in, with its one-sentence reason. */
+  avatarId: string; decisionTaskId?: string; reason?: string;
+}
 
 export interface BrowserLogEntry {
   ts: number; taskId: string; taskNum?: number; projectId?: string; organizationId?: string;
   /** Whose task it was (when not the browser's owner's own). */
   personUserId?: string;
   site: string; action: string; kind?: Consequence;
+  /** An action the person was asked about: what its card named (“Place order”, ≤ 80 characters). Never other page text. */
+  target?: string;
   outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined';
 }
 
@@ -73,7 +107,7 @@ export interface PersonBrowserDeps {
   store: Store;
   hub: BrowserHub;
   elicitations(): McpElicitations | undefined;
-  /** The authorized agent a person chose, for a card on a site whose approvals are theirs (api.elicitationAvatar). */
+  /** The Authorizer a person chose, for a card routed to it (api.elicitationAvatar). */
   avatar?(token: string, taskId: string, account: { ownerId: string; label: string }): { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
   /** tavya's own hosts: never open to agents. */
   consoleHosts(): string[];
@@ -99,7 +133,8 @@ export class PersonBrowser {
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
     try {
       const value = JSON.parse(raw) as Partial<BrowserSettings>;
-      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'allow' ? 'allow' : 'ask', sites: value.sites ?? {},
+      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'ask' ? 'ask' : 'allow', sites: value.sites ?? {},
+        ...(value.answeredBy && value.answeredBy !== 'me' && BROWSER_ANSWERERS.includes(value.answeredBy) ? { answeredBy: value.answeredBy } : {}),
         ...(value.stopped ? { stopped: value.stopped } : {}) };
     } catch { return structuredClone(DEFAULT_SETTINGS); }
   }
@@ -157,6 +192,22 @@ export class PersonBrowser {
     return this.change(userId, (settings) => { settings.otherSites = value; });
   }
 
+  /**
+   * Who answers the person's browser cards from now on (`BROWSER_ANSWERERS`).
+   * Cards already asked keep their route. An agent acting for them may only
+   * narrow it (`narrowOnly`): back towards `me`.
+   */
+  async setAnsweredBy(userId: string, value: unknown, { narrowOnly = false }: { narrowOnly?: boolean } = {}): Promise<BrowserSettings> {
+    const next = BROWSER_ANSWERERS.find((choice) => choice === value);
+    if (!next) throw new ValidationError(`answeredBy must be one of ${BROWSER_ANSWERERS.join(', ')}`);
+    return this.change(userId, (settings) => {
+      const prior = settings.answeredBy ?? 'me';
+      if (narrowOnly && BROWSER_ANSWERERS.indexOf(next) > BROWSER_ANSWERERS.indexOf(prior))
+        throw new ValidationError('Only the person can let their Authorizer answer more of their browser’s requests');
+      if (next === 'me') delete settings.answeredBy; else settings.answeredBy = next;
+    });
+  }
+
   async setSharing(userId: string, sharing: unknown): Promise<BrowserSettings> {
     return this.change(userId, (settings) => { settings.sharing = normalizeSharing(sharing, settings.sharing); });
   }
@@ -188,7 +239,18 @@ export class PersonBrowser {
   private appended = 0;
   async append(userId: string, entry: BrowserLogEntry): Promise<void> {
     const key = `${logPrefix(userId)}${String(entry.ts).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
+    // An ask and what came of it (asked again, done, approved, declined) are one action: the newer row replaces the ask's.
+    const pending = await this.deps.store.kvGet(askedKey(userId, entry.taskId));
+    if (pending) {
+      const asked = JSON.parse(pending) as { key: string; action: string; site: string; target?: string };
+      if (asked.action === entry.action && asked.site === entry.site && (!asked.target || asked.target === entry.target)) {
+        await this.deps.store.kvDelete(asked.key);
+        await this.deps.store.kvDelete(askedKey(userId, entry.taskId));
+      }
+    }
     await this.deps.store.kvSet(key, JSON.stringify(entry));
+    if (entry.outcome === 'asked')
+      await this.deps.store.kvSet(askedKey(userId, entry.taskId), JSON.stringify({ key, action: entry.action, site: entry.site, ...(entry.target ? { target: entry.target } : {}) }));
     if (++this.appended % 25 !== 0) return;
     const rows = await this.deps.store.kvEntries(logPrefix(userId));
     for (const row of rows.sort((a, b) => b.key.localeCompare(a.key)).slice(LOG_KEPT)) await this.deps.store.kvDelete(row.key);
@@ -196,7 +258,7 @@ export class PersonBrowser {
 
   // ── an agent's command ───────────────────────────────────────────────────
   /**
-   * `person_browser` for a task (`taskId`, its agent `role`, `token` for the authorized agent's call):
+   * `person_browser` for a task (`taskId`, its agent `role`, `token` for the Authorizer's call):
    * checks who and where, asks the person when needed, and runs `action` in their browser.
    */
   async run(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
@@ -230,19 +292,38 @@ export class PersonBrowser {
         settings = await this.siteAllowed(context, String(args.url), settings);
       }
       let approved: Record<string, unknown> | undefined;
-      for (let round = 0; round < 3; round++) {
+      // What is sent: the agent's command, or, once a page it led to is allowed, that page (`went`).
+      let command: { name: string; args: Record<string, unknown> } = { name: action, args };
+      let went: string | undefined;
+      for (let round = 0; round < 4; round++) {
         const result = await this.deps.hub.command(owner, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: action, args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title }, ...(approved ? { approved } : {}) }, COMMAND_MS);
         if (result.ok) {
-          await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined);
-          return answer(result.data, ownerName);
+          await this.record(context, String(result.data.site ?? siteFromUrl(result.data.url)), approved ? 'approved' : 'done', approved?.kind as Consequence | undefined,
+            approved ? String(approved.label) : undefined);
+          return answer({ ...result.data, ...(went ? { note: went } : {}) }, ownerName);
         }
-        const code = String(result.code ?? 'failed');
+        let code = String(result.code ?? 'failed');
+        // The extension decides from the same policy (browser-extension/lib/policy.js), but one
+        // published before sensitive sites were asked about refuses them as blocked: tavya's own
+        // verdict decides, so only a site the person blocked (or tavya itself) is refused.
+        if (code === 'blocked' && typeof result.url === 'string' && access(settings, result.url, this.deps.consoleHosts()).access !== 'blocked') code = 'needs_site';
         if (code === 'needs_site') {
-          settings = await this.siteAllowed(context, String(result.url ?? ''), settings);
-          // Opening the page was refused before it happened: open it now. An action that led there is the agent's to repeat.
-          if (action === 'new_page' || action === 'navigate_page') continue;
-          throw new Refused('site_allowed', `${String(result.site)} is allowed now; the page did not go there. Repeat what took it there.`);
+          const url = String(result.url ?? '');
+          settings = await this.siteAllowed(context, url, settings);
+          // Refused before anything happened (opening a page, or acting on one that was on its way
+          // there): sent again, it happens now.
+          if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
+          // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
+          if (result.acted === true && result.method === 'GET') {
+            went = `Done; the page then went to ${siteFromUrl(url) || url}, which ${ownerName} allowed when asked.`;
+            command = { name: 'navigate_page', args: { type: 'url', url, ...(typeof args.page_id === 'number' ? { page_id: args.page_id } : {}) } };
+            continue;
+          }
+          // A form sent there (POST) is not sent twice; and an extension too old to say whether it acted is not second-guessed.
+          throw new Refused('site_allowed', result.acted === true
+            ? `${String(result.site)} is allowed now, but the page did not go there (a form is not sent twice). Repeat what took it there.`
+            : `${String(result.site)} is allowed now. Repeat your last call if it did not happen.`, { site: String(result.site) });
         }
         if (code === 'needs_approval') {
           const kind = String(result.kind) as Consequence;
@@ -252,7 +333,8 @@ export class PersonBrowser {
           continue;
         }
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
-        throw new Refused(code, refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
+        const blocked = code === 'blocked' && typeof result.url === 'string' ? access(settings, result.url, this.deps.consoleHosts()) : undefined;
+        throw new Refused(code, blocked ? blockedText(blocked, ownerName) : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes']));
       }
       throw new Refused('failed', 'The browser kept asking; try again.');
     } catch (error) {
@@ -274,7 +356,7 @@ export class PersonBrowser {
     const requester = person ? (await this.deps.store.userDisplayName(person)) ?? 'Someone' : 'Someone';
     const message = own ? `Let your task #${task.num ?? task.id} use your browser?`
       : `Let ${possessive(requester)} task #${task.num ?? task.id} use your browser?`;
-    await this.ask(context, 'share', message, {}, 'person');
+    await this.ask(context, 'share', message, {}, cardDecider(settings, { kind: 'share' }));
     await this.deps.store.kvSet(grantKey(owner, task.id), JSON.stringify({ by: `user:${owner}`, at: Date.now() }));
   }
 
@@ -282,62 +364,88 @@ export class PersonBrowser {
   private async siteAllowed(context: Context, url: string, settings: BrowserSettings): Promise<BrowserSettings> {
     const verdict = access(settings, url, this.deps.consoleHosts());
     if (verdict.access === 'allowed') return settings;
-    if (verdict.access === 'blocked' && (verdict.rule || verdict.category === 'tavya' || !verdict.site)) {
+    if (verdict.access === 'blocked') {
       await this.record(context, verdict.site, 'refused');
-      throw new Refused('blocked', verdict.category === 'tavya' ? 'tavya itself is never open to agents.'
-        : !verdict.site ? `Not a web page: ${verdict.why ?? url}.` : `${context.ownerName} blocked ${verdict.site} for agents.`, { site: verdict.site });
+      throw new Refused('blocked', verdict.site ? blockedText(verdict, context.ownerName) : `Not a web page: ${verdict.why ?? url}.`, { site: verdict.site });
     }
-    // Not decided yet, or a sensitive site that waits for the person: they decide on a card.
+    // Not decided yet, a sensitive site (sign-in, email, banking…) included: they decide on a card.
     const warning = verdict.category ? ` It is ${article(verdict.label!)} ${verdict.label!.toLowerCase()} site: agents could act as you there.` : '';
-    await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site }, 'person', verdict.site);
-    // Only the person answers a site's card: allowed from now on, for every agent in their browser.
-    return this.setSite(context.owner, verdict.site, { access: 'allowed' }, `user:${context.owner}`);
+    const by = await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site },
+      cardDecider(settings, { kind: 'site', site: verdict.site, sensitive: !!verdict.category }), verdict.site);
+    // Allowed from now on, for every agent in their browser, by whoever answered (the person, or the Authorizer their setting sent it to).
+    return this.setSite(context.owner, verdict.site, { access: 'allowed' }, by);
   }
 
-  /** A consequential action: the person (or, on a site where they chose so, their authorized agent) agrees first. */
+  /** A consequential action: the person (or the Authorizer their setting names) agrees first. */
   private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, settings: BrowserSettings): Promise<void> {
     const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
     const message = `${verb} ${thing} **${what.site}** in your browser? It ${CONSEQUENCES[what.kind]}.`;
-    await this.ask(context, 'action', message, what, siteRule(settings, what.site).approvals === 'avatar' ? 'avatar' : 'person', what.site);
+    await this.ask(context, 'action', message, what, cardDecider(settings, { kind: 'action', site: what.site, consequence: what.kind }), what.site);
   }
 
-  /** A card on the task; returns when accepted, else throws (declined) or `Waiting` (not answered yet). */
+  /** A card on the task; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */
   private async ask(context: Context, kind: 'share' | 'site' | 'action', message: string, args: Record<string, unknown>,
-    decider: 'person' | 'avatar', site = ''): Promise<void> {
+    decider: 'person' | 'avatar', site = ''): Promise<string> {
     const elicitations = this.deps.elicitations();
     if (!elicitations) throw new Refused('unavailable', 'tavya cannot ask the person here (no vault).');
     const { task, owner, organizationId, input } = context;
-    await this.record(context, site, 'asked', kind === 'action' ? args.kind as Consequence : undefined);
+    const target = kind === 'action' ? String(args.label ?? '') || undefined : undefined;
+    await this.record(context, site, 'asked', kind === 'action' ? args.kind as Consequence : undefined, target);
     const outcome = await elicitations.ask({
       organizationId, projectId: task.projectId, taskId: task.id, role: input.role,
       source: { kind: 'browser', connectionId: `browser-${kind}:${owner}`, label: context.label, server: site || 'your browser',
         accountId: `browser:${owner}:${site}` },
       deciders: { userId: owner }, tool: 'person_browser', args: { kind, ...args },
       params: { mode: 'form', message, requestedSchema: { type: 'object', properties: {} } },
+      // The route is the card's own from now on: a later change of the setting never moves it.
+      policy: decider === 'avatar' ? 'avatar' : 'ask',
       ...(decider === 'avatar' && this.deps.avatar ? { avatar: this.deps.avatar(input.token, task.id, { ownerId: owner, label: context.label }) } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if ('waiting' in outcome) throw new Waiting(outcome.waiting.id, outcome.waiting.text);
-    if (outcome.answer.action === 'accept') return;
-    await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined);
-    throw new Refused('declined', `${context.ownerName} said no${kind === 'site' ? ` to ${site}` : ''}. Don’t ask again unless they tell you to; continue without it.`);
+    if (outcome.answer.action === 'accept') return outcome.by ?? `user:${owner}`;
+    await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined, target);
+    const who = outcome.by?.startsWith('avatar:') ? `${possessive(context.ownerName)} Authorizer` : context.ownerName;
+    throw new Refused('declined', `${who} said no${kind === 'site' ? ` to ${site}` : ''}. Continue without it, and don’t ask again unless ${context.ownerName} tells you to: `
+      + 'if they change their mind, make the same call and they get the card again.');
   }
 
-  /** What an answer grants, once it is recorded (McpElicitations' `decided`). */
+  /**
+   * What an answer grants, once it is recorded (McpElicitations' `decided`):
+   * a site allowed, a task let in. The person's own answer, or the Authorizer's
+   * on a card routed to it (McpElicitations checked that it was), which is
+   * also listed for the person (`authorizerDecisions`).
+   */
   async decided(record: McpElicitation, action: ElicitAction, by: string): Promise<void> {
-    if (record.source.kind !== 'browser' || action !== 'accept') return;
-    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as [string, string];
-    if (by !== `user:${owner}` && kind !== 'action') return; // sites and sharing are the person's own call
+    if (record.source.kind !== 'browser') return;
+    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as ['share' | 'site' | 'action', string];
+    const authorizer = by.startsWith('avatar:') && record.policy === 'avatar' && record.route?.avatar === by.slice('avatar:'.length);
+    if (authorizer && action !== 'cancel') await this.noteDecision(owner, kind, record, action === 'accept' ? 'allowed' : 'declined', by.slice('avatar:'.length));
+    if (action !== 'accept' || (by !== `user:${owner}` && !authorizer)) return;
     if (kind === 'site') await this.setSite(owner, record.source.server, { access: 'allowed' }, by);
     if (kind === 'share') await this.deps.store.kvSet(grantKey(owner, record.taskId), JSON.stringify({ by, at: Date.now() }));
   }
 
-  /** Answer policy for a browser card: an action on a site whose approvals are the person's authorized agent's; everything else the person. */
-  async answerPolicy(source: { connectionId: string; server: string }): Promise<{ policy: 'ask' | 'avatar'; set: boolean }> {
-    const [kind, owner] = source.connectionId.replace(/^browser-/, '').split(':') as [string, string];
-    if (kind !== 'action' || !owner) return { policy: 'ask', set: true };
-    return { policy: siteRule(await this.settings(owner), source.server).approvals === 'avatar' ? 'avatar' : 'ask', set: true };
+  private async noteDecision(owner: string, kind: BrowserAuthorizerDecision['kind'], record: McpElicitation, answer: BrowserAuthorizerDecision['answer'], avatarId: string) {
+    const task = await this.deps.store.getTask(record.taskId).catch(() => undefined);
+    const call = await readAvatarCall(this.deps.store, { taskId: record.taskId, requestId: record.id });
+    const question = record.request.message.replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const entry: BrowserAuthorizerDecision = { ts: record.decidedAt ?? Date.now(), cardId: record.id, taskId: record.taskId,
+      ...(task?.num != null ? { taskNum: task.num } : {}), projectId: record.projectId, organizationId: record.organizationId,
+      kind, site: kind === 'share' ? '' : record.source.server, question, answer, avatarId,
+      ...(call?.avatarId === avatarId && call.taskId ? { decisionTaskId: call.taskId } : {}),
+      ...(call?.avatarId === avatarId && call.decided?.reason ? { reason: call.decided.reason } : {}) };
+    await this.deps.store.kvSet(`${decisionPrefix(owner)}${String(entry.ts).padStart(15, '0')}-${record.id}`, JSON.stringify(entry));
+    const rows = await this.deps.store.kvEntries(decisionPrefix(owner));
+    for (const row of rows.sort((a, b) => b.key.localeCompare(a.key)).slice(LOG_KEPT)) await this.deps.store.kvDelete(row.key);
+  }
+
+  /** What the person's Authorizer decided for them in their browser, newest first. */
+  async authorizerDecisions(userId: string, limit = 100): Promise<BrowserAuthorizerDecision[]> {
+    const rows = await this.deps.store.kvEntries(decisionPrefix(userId));
+    return rows.map((row) => { try { return JSON.parse(row.value) as BrowserAuthorizerDecision; } catch { return undefined; } })
+      .filter((entry): entry is BrowserAuthorizerDecision => !!entry).sort((a, b) => b.ts - a.ts).slice(0, limit);
   }
 
   private async commandArgs(action: BrowserAction, raw: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -357,11 +465,31 @@ export class PersonBrowser {
     return out;
   }
 
-  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence): Promise<void> {
+  private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome'], kind?: Consequence, target?: string): Promise<void> {
+    const named = target?.replace(/\s+/g, ' ').trim().slice(0, 80);
     await this.append(context.owner, { ts: Date.now(), taskId: context.task.id, ...(context.task.num !== undefined ? { taskNum: context.task.num } : {}),
       projectId: context.task.projectId, organizationId: context.organizationId, ...(context.person !== context.owner && context.person ? { personUserId: context.person } : {}),
-      site, action: context.input.action, ...(kind ? { kind } : {}), outcome }).catch(() => undefined);
+      site, action: context.input.action, ...(kind ? { kind } : {}), ...(named ? { target: named } : {}), outcome }).catch(() => undefined);
   }
+}
+
+/**
+ * Who answers a card of a person's browser, by their setting: the person, or
+ * their Authorizer. Spending (a purchase, a payment card's field) is always
+ * the person's; a site where they let their Authorizer approve actions
+ * (`approvals: 'avatar'`) gives it that site's other actions whatever the
+ * setting; `authorizer-except-sensitive` keeps sensitive sites (sites.json's
+ * categories) with the person.
+ */
+export function cardDecider(settings: Pick<BrowserSettings, 'answeredBy' | 'sites'>,
+  card: { kind: 'share' } | { kind: 'site'; site: string; sensitive: boolean } | { kind: 'action'; site: string; consequence: Consequence }): 'person' | 'avatar' {
+  if (card.kind === 'action' && card.consequence === 'purchase') return 'person';
+  if (card.kind === 'action' && siteRule(settings, card.site).approvals === 'avatar') return 'avatar';
+  const by = settings.answeredBy ?? 'me';
+  if (by === 'me') return 'person';
+  if (by === 'authorizer-except-sensitive' && card.kind !== 'share'
+    && (card.kind === 'site' ? card.sensitive : !!sensitive(sites, card.site.replace(/:\d+$/, ''), siteOf))) return 'person';
+  return 'avatar';
 }
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
@@ -393,6 +521,13 @@ function answer(data: Record<string, unknown>, ownerName: string): BrowserAnswer
     (data.messages as Array<{ type: string; text: string }>).map((m) => `[${m.type}] ${m.text}`).join('\n') || '(none)');
   if (typeof data.title === 'string' && data.title) out.title = data.title.slice(0, 200);
   return out as BrowserAnswer;
+}
+
+/** Why a site is refused, and who can change that: only the person's own block (or tavya itself) refuses. */
+function blockedText(verdict: SiteAccess, ownerName: string): string {
+  if (verdict.category === 'tavya') return 'tavya itself is never open to agents in a person’s browser: use tavya’s own tools for it.';
+  return `${ownerName} blocked ${verdict.rule ?? verdict.site} for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); `
+    + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.';
 }
 
 function refusalText(code: string, result: BrowserResult & { ok: false }, ownerName: string): string {

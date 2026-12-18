@@ -1,5 +1,5 @@
 import type { SqlDatabase } from './sql.js';
-import { boundedDim, DAY_MS, type MetricName, type TaskOutcome } from '../domain/metrics.js';
+import { boundedDim, DAY_MS, factDim, type MetricName, type TaskOutcome } from '../domain/metrics.js';
 
 type Row = Record<string, unknown>;
 
@@ -76,7 +76,7 @@ export const dayOf = (ts: number) => Math.floor(ts / DAY_MS);
 export async function insertFacts(db: SqlDatabase, facts: readonly Fact[]): Promise<number> {
   let written = 0;
   for (const fact of facts) {
-    const dim = boundedDim(fact.dim);
+    const dim = factDim(fact.metric, fact.dim);
     const value = fact.value ?? 1;
     const result = await db.prepare(`INSERT INTO metric_facts (id, organizationId, projectId, taskId, metric, dim, at, value)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`)
@@ -217,15 +217,65 @@ export async function metricProjectEvents(db: SqlDatabase, after: number, throug
     type: String(row.type), occurredAt: Number(row.occurredAt), receivedAt: Number(row.receivedAt), payload: String(row.payload) }));
 }
 
+/**
+ * Setup runs recorded only as steps (role `setup`, wiki features/setup-steps)
+ * that started at or after `from` and ended: the history from before each run
+ * wrote its `setup.ended` summary. Read once, when the ledger first projects
+ * setup time (MetricsLedger.setupHistory); `agent_turns` finds them, their
+ * steps (by task, the primary key) time the phases, and the run step's first
+ * and last events say which run it was and how it ended.
+ */
+export async function setupStepRuns(db: SqlDatabase, from: number): Promise<Array<{ taskId: string; turn: string; title: string; outcome: string;
+  startedAt: number; endedAt: number; phases: Array<{ step: string; startedAt: number; endedAt: number }> }>> {
+  const turns = await db.prepare(`SELECT taskId, turn FROM agent_turns WHERE role = 'setup' AND startedAt >= ?`).all(from) as Row[];
+  const wanted = new Set(turns.map((row) => `${row.taskId}\u0000${row.turn}`));
+  const taskIds = [...new Set(turns.map((row) => String(row.taskId)))];
+  const out: Awaited<ReturnType<typeof setupStepRuns>> = [];
+  for (let i = 0; i < taskIds.length; i += 100) {
+    const ids = taskIds.slice(i, i + 100);
+    const steps = await db.prepare(`SELECT taskId, turn, step, first, last, startedAt, endedAt, open FROM agent_steps
+      WHERE taskId IN (${ids.map(() => '?').join(',')}) AND role = 'setup'`).all(...ids) as Row[];
+    const runs = new Map<string, { taskId: string; turn: string; run?: Row; phases: Array<{ step: string; startedAt: number; endedAt: number }> }>();
+    for (const step of steps) {
+      const key = `${step.taskId}\u0000${step.turn}`;
+      if (!wanted.has(key)) continue;
+      const entry = runs.get(key) ?? { taskId: String(step.taskId), turn: String(step.turn), phases: [] };
+      runs.set(key, entry);
+      if (String(step.step) === 'setup') entry.run = step;
+      else entry.phases.push({ step: String(step.step), startedAt: Number(step.startedAt), endedAt: Number(step.endedAt) });
+    }
+    // A run still open (under way, or waiting for room) is summarized when it ends.
+    const ended = [...runs.values()].filter((entry) => entry.run && Number(entry.run.open) === 0);
+    const seqs = [...new Set(ended.flatMap((entry) => [Number(entry.run!.first), Number(entry.run!.last)]))];
+    const payloads = new Map<number, Record<string, unknown>>();
+    for (let j = 0; j < seqs.length; j += 200) {
+      const batch = seqs.slice(j, j + 200);
+      const rows = await db.prepare(`SELECT seq, payload FROM events WHERE seq IN (${batch.map(() => '?').join(',')})`).all(...batch) as Row[];
+      for (const row of rows) {
+        try { payloads.set(Number(row.seq), typeof row.payload === 'string' ? JSON.parse(row.payload) ?? {} : (row.payload as Record<string, unknown>) ?? {}); }
+        catch { /* unreadable: the run is skipped */ }
+      }
+    }
+    for (const entry of ended) {
+      const first = payloads.get(Number(entry.run!.first)), last = payloads.get(Number(entry.run!.last));
+      if (!first || !last) continue;
+      out.push({ taskId: entry.taskId, turn: entry.turn, title: String(first.title ?? ''), outcome: String(last.phase ?? ''),
+        startedAt: Number(entry.run!.startedAt), endedAt: Number(entry.run!.endedAt), phases: entry.phases });
+    }
+  }
+  return out;
+}
+
 /** Agent-turn admissions (one per attempt) made in (after, through]. */
 export async function admissionsBetween(db: SqlDatabase, after: number, through: number):
   Promise<Array<{ id: string; organizationId: string; projectId: string; taskId: string; provider: string; model: string | null; createdAt: number;
-    restartCause: string | null }>> {
-  const rows = await db.prepare(`SELECT id, organizationId, projectId, taskId, provider, model, createdAt, restartCause FROM usage_admissions
+    restartCause: string | null; restartFailure: string | null }>> {
+  const rows = await db.prepare(`SELECT id, organizationId, projectId, taskId, provider, model, createdAt, restartCause, restartFailure FROM usage_admissions
     WHERE createdAt > ? AND createdAt <= ? AND kind = 'agent' ORDER BY createdAt`).all(after, through) as Row[];
   return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), projectId: String(row.projectId),
     taskId: String(row.taskId), provider: String(row.provider), model: row.model == null ? null : String(row.model), createdAt: Number(row.createdAt),
-    restartCause: row.restartCause == null ? null : String(row.restartCause) }));
+    restartCause: row.restartCause == null ? null : String(row.restartCause),
+    restartFailure: row.restartFailure == null ? null : String(row.restartFailure) }));
 }
 
 /** Usage rows that cost something, of one organization, overlapping [from, to). Long rows start at most `reach` before `from`. */

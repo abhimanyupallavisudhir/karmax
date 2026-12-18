@@ -1,0 +1,15 @@
+[package]
+name = "tavya-sync-cli"
+description = "Drives tavya's sync engine from a shell: integration tests against a local server, and benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tavya-sync"
+path = "src/main.rs"
+
+[dependencies]
+tavya-sync = { path = "../engine" }
+serde_json.workspace = true

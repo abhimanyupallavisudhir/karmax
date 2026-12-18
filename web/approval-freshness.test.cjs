@@ -78,8 +78,10 @@ test('a slower superseded reload never overwrites a newer one', async () => {
 // video-explainers #4: the task's creator could not see srajma/dam-videos. Only
 // the repository's GitHub admins the request was routed to may decide it.
 test('a GitHub access request offers its decision only to the admins it was routed to', () => {
-  const ctx = vm.createContext({ S: { user: 'owner' }, esc: (value) => String(value) });
-  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest'].map(fn).join('\n'), ctx);
+  const ctx = vm.createContext({ S: { user: 'owner' }, esc: (value) => String(value),
+    principalLabel: (principal) => ({ owner: 'Ann Owner' })[principal.userId] ?? principal.userId, authorizerLabel: (principal) => principal });
+  vm.runInContext(src.slice(src.indexOf('const APPROVAL_PRINCIPAL ='), src.indexOf('function approvalOrg(', src.indexOf('const APPROVAL_PRINCIPAL ='))), ctx); // the approver's budget pill beside "Decided by"
+  vm.runInContext(['repositoryAccessRequestRows', 'ignoredChip', 'ignoreRequestButton', 'mayApproveRequest', 'authorizerRouteHtml', 'deciderLineHtml', 'policyTip'].map(fn).join('\n'), ctx);
   // The server says who may decide (the permission engine's mayApprove); the page shows what it says.
   const request = { id: 'r1', status: 'pending', login: 'dharmaarthamaxxer-damx', slug: 'srajma/dam-videos',
     recipients: ['owner'], approvers: [{ userId: 'owner', login: 'srajma' }], mayApprove: true, mayDeny: true };
@@ -91,6 +93,15 @@ test('a GitHub access request offers its decision only to the admins it was rout
   ctx.S.user = 'member';
   const creator = ctx.repositoryAccessRequestRows([{ ...request, mayApprove: false, mayDeny: false }]);
   assert.doesNotMatch(creator, /data-raccess-act/);
-  assert.match(creator, /Asked srajma/);
+  // Who decides is said once, at the card's foot: the admins it was routed to, and why in its ⓘ.
+  assert.match(creator, /<div class="request-decider">Decided by: srajma <button[^>]*title="Only the repository’s admins on GitHub can give access\."/);
+  assert.match(admin, /<div class="request-decider">Decided by: you </);
   assert.match(ctx.repositoryAccessRequestRows([{ ...request, status: 'granted' }]), /granted<\/span>\s*<span class="mono">dharmaarthamaxxer-damx → srajma\/dam-videos/);
+  // Approved at once under its Authorizer's "Approve all I hold" (an admin of it on GitHub): said, with Revoke.
+  const auto = { ...request, taskId: 't1', status: 'granted', authorizerRoute: { field: ['@creator'], asked: ['user:owner'], auto: { userId: 'owner', at: 1 } } };
+  assert.match(ctx.repositoryAccessRequestRows([auto]), /⚡ Approved automatically for Ann Owner<\/span> <button[^>]*data-aa-revoke="r1" data-aa-task="t1">Revoke</);
+  const revoked = ctx.repositoryAccessRequestRows([{ ...auto, status: 'revoked', authorizerRoute: { ...auto.authorizerRoute, auto: { userId: 'owner', at: 1, revoked: { by: 'user:owner', at: 2 } } } }]);
+  assert.match(revoked, /revoked<\/span>/);
+  assert.match(revoked, /⚡ Revoked/);
+  assert.doesNotMatch(revoked, /data-aa-revoke/);
 });

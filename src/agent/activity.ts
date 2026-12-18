@@ -111,6 +111,20 @@ export class SecretScrubber {
     return changed ? Buffer.from(text, 'latin1') : data;
   }
 
+  /** `mask` over a stream, holding back only what could still begin a value. */
+  async *maskStream(chunks: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
+    const hold = Math.max(0, ...this.values.map((value) => Buffer.byteLength(value))) - 1;
+    if (hold <= 0) { yield* chunks; return; }
+    let carry: Buffer = Buffer.alloc(0);
+    for await (const chunk of chunks) {
+      const joined = this.mask(Buffer.concat([carry, chunk]));
+      const cut = Math.max(0, joined.length - hold);
+      if (cut) yield joined.subarray(0, cut);
+      carry = joined.subarray(cut);
+    }
+    if (carry.length) yield carry;
+  }
+
   /** The length of the longest start of `text` that cannot end inside a
    * value: a tail that begins one (at least PARTIAL_SECRET_CHARS of it) may
    * still become that value when more text arrives. */

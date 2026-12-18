@@ -132,18 +132,33 @@ export function pinnedType(type: WorkflowName, version: string): string {
   return q;
 }
 
-/** Every task workflow's workflow-task timeout (Temporal's default is 10 s).
- * A workflow task includes replaying the whole run when the worker no longer
- * caches it, and a replay that outlasts the timeout is discarded and repeated
- * from scratch, each attempt a full replay of CPU, until one fits
- * (pramana#111: three 31 s replays, 2 min 5 s before a Confirm took effect).
- * After a restart every cached run replays at once, queued for the worker's one
- * workflow thread, so a replay that alone takes seconds can still take tens.
+/** Every workflow's workflow-task timeout (Temporal's default is 10 s): task
+ * workflows, the coordinators (account, agent queue, merge queue, resource
+ * publish) and the watchers tasks start. A workflow task includes replaying the
+ * whole run when the worker no longer caches it, and a replay that outlasts the
+ * timeout is discarded and repeated from scratch, each attempt a full replay of
+ * CPU, until one fits (pramana#111: three 31 s replays, 2 min 5 s before a
+ * Confirm took effect). After a restart every cached run replays at once,
+ * queued for the worker's one workflow thread, so a replay that alone takes
+ * seconds can still take tens. While a workflow task is being retried the
+ * workflow answers no query (`FAILED_PRECONDITION: Unable to query workflow due
+ * to Workflow Task in failed state`), so a coordinator stuck so answers no turn
+ * (tavya-error 96e3847f19e1b000: the account coordinator's 1.8 MB history
+ * replayed in 15-22 s after the 2026-12-16 02:45 deploy, timed out six times,
+ * and two tasks' turns failed for a person).
+ *
  * The cost is in one case only: a worker that dies holding a started workflow
  * task leaves it unretried until the timeout, here a minute. An idle worker's
  * death moves its sticky queue's tasks after the sticky schedule-to-start
- * timeout (the worker's `stickyQueueScheduleToStartTimeout`), not this one. */
-export const TASK_WORKFLOW_TASK_TIMEOUT = '60s';
+ * timeout (the worker's `stickyQueueScheduleToStartTimeout`), not this one.
+ *
+ * Every client start defaults to it (`src/temporal/client.ts`); workflow code
+ * names it on `startChild` and continues as new with
+ * `continueAsNewWithTaskTimeout`, because a continued run otherwise inherits the
+ * timeout its run started with (`tests/workflow-task-timeout.test.ts`). */
+export const WORKFLOW_TASK_TIMEOUT = '60s';
+/** The same timeout, by the name task workflows have always used. */
+export const TASK_WORKFLOW_TASK_TIMEOUT = WORKFLOW_TASK_TIMEOUT;
 
 export const SIG = {
   followUp: 'followUp',

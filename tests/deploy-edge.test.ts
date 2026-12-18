@@ -632,3 +632,27 @@ describe('deploy-agent-mail-edge', () => {
     expect(odd.output).toMatch(/unexpected answer/);
   });
 });
+
+// Some GitHub runners hold 127.0.0.2:443 themselves (`outbound-proxy`), and a
+// listener on one address of a port fails Caddy's bind of every address
+// (":443: bind: address already in use": 14 deploy-artifacts jobs 2026-12-09 →
+// 12-15, task #1142). CI binds the edge to loopback; an install binds all.
+describe('the edge binds every address unless told otherwise', () => {
+  it('reads its addresses from KARMAX_EDGE_BIND, empty by default in both profiles', () => {
+    const global = read('Caddyfile').split('\n}\n')[0]!;
+    expect(global).toMatch(/^\tdefault_bind \{\$KARMAX_EDGE_BIND\}$/m);
+    for (const file of ['compose.turnkey.yml', 'compose.hosted.yml']) {
+      const { caddy } = (parse(read(file)) as { services: Record<string, any> }).services;
+      expect(caddy.environment.KARMAX_EDGE_BIND, file).toBe('${KARMAX_EDGE_BIND:-}');
+    }
+  });
+
+  it('binds only loopback in CI, where every probe of the edge goes', () => {
+    const ciFile = fs.readFileSync(path.join(deployDir, '..', '.github', 'workflows', 'ci.yml'), 'utf8');
+    const job = (parse(ciFile) as { jobs: Record<string, any> }).jobs['deploy-artifacts'];
+    expect(job.env.KARMAX_EDGE_BIND).toBe('127.0.0.1');
+    const probes = [...ciFile.matchAll(/--resolve \S+:(\d+):(\S+)/g), ...read('karmax').matchAll(/--resolve "\$domain:(\d+):(\S+?)"/g)];
+    expect(probes.length).toBeGreaterThanOrEqual(3);
+    for (const [, , address] of probes) expect(address).toBe('127.0.0.1');
+  });
+});

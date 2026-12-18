@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainPrompts, chainReport, chainStall, quotedText, waitsForPerson, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
 import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
@@ -69,7 +69,7 @@ describe('the canary report', () => {
 
   it('quarantines only the failure an entry names (`when`): any other failure of that scenario still fails the run', () => {
     const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
-    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization authorized agent: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
+    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Authorizer: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
     stuck.steps[1]!.error = stuck.error;
     const known = summarize([result('land-single', 'passed'), stuck], quarantine);
     expect(known.state).toBe('success');
@@ -99,17 +99,58 @@ describe('the canary report', () => {
     if (entries.resize) expect(entries.resize.when).toBe(REDONE_AFTER_RESUME);
   });
 
-  // Run 47285570106: B replied APP=no while its app request was still open; the authorized agent approved it seconds later,
+  // Run 47285570106: B replied APP=no while its app request was still open; the Authorizer approved it seconds later,
   // and B, woken by that, would have reported again. The step judged B's first line and failed.
   it('judges what B holds by its latest report, not its first', () => {
     const said = (...texts: string[]) => texts.map((text) => ({ role: 'agent', text }));
-    expect(chainReport(said('Waiting on the authorized agent\'s decision.'))).toBeUndefined();
+    expect(chainReport(said('Waiting on the Authorizer\'s decision.'))).toBeUndefined();
     const early = chainReport(said('PERMISSION=yes CREDENTIAL=yes APP=no\n\nThe DeepWiki connection request is still open'));
     expect(early).toMatchObject({ missing: ['APP'] });
     expect(early.line).toContain('APP=no');
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 48942574801 (0af264cd, 2026-12-12): B was at Review for 5 s at 06:42:23 while A passed its request on,
+  // then went on; a stale comment from A made B's agent pause itself for 30 min. The report said only "B waits for a
+  // person: stage review", what it had seen 15 min before, and hid the pause that was the cause.
+  it('names why B has not reported as it stands now, and a person it waited for earlier as earlier', () => {
+    const atReview = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+    const forAgent = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', audience: ['avatar:task_a'] } };
+    const paused = { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', detail: 'Waiting 30 min' } };
+    expect(waitsForPerson(atReview)).toBe(true);
+    expect(waitsForPerson(forAgent)).toBe(false);
+    expect(waitsForPerson(paused)).toBe(false);
+    const earlier = 'at 06:42:23 B waited for a person (stage review, status waiting, waiting for human)';
+    const stall = chainStall(paused, earlier);
+    expect(stall).toMatch(/^B's agent paused itself without reporting \(Waiting 30 min\)/);
+    expect(stall).toContain(`; earlier, ${earlier}`);
+    expect(chainStall(atReview, earlier)).toMatch(/^B waits for a person: stage review/);
+    expect(chainStall(atReview, earlier)).not.toContain('earlier');
+    expect(chainStall(forAgent)).toBe('stage do, status waiting, waiting for human');
+  });
+
+  // Deploy run 49029336230 (99773365, 2026-12-12): A's prompt, quoted between `-----` lines, held C's and B's prompts
+  // between `-----` lines of their own. The CEO's agent took "the text between the lines below" literally, passed on
+  // only A's first lines, and A, with no prompt for B, asked a person for it.
+  it('quotes each prompt of the chain once, between markers that name it, so passing it on has one reading', () => {
+    const item = { id: 'vi_item', label: 'Canary shop key r1' };
+    const { ceoMessage, aPrompt, bPrompt, cPrompt }: { ceoMessage: string; aPrompt: string; bPrompt: string; cPrompt: string } = chainPrompts({ runId: 'r1', shopId: 'proj_shop', item, avatar: 'avatar:task_auth', mcp: 'https://mcp.example/mcp' });
+    expect(quotedText(ceoMessage, 'A PROMPT')).toBe(aPrompt);
+    expect(quotedText(aPrompt, 'B PROMPT')).toBe(bPrompt);
+    expect(quotedText(aPrompt, 'C PROMPT')).toBe(cPrompt);
+    expect(quotedText(quotedText(ceoMessage, 'A PROMPT'), 'B PROMPT')).toBe(bPrompt);
+    // Every line that delimits something occurs once in the whole message, and none is a bare rule.
+    const markers = ceoMessage.split('\n').filter((line) => /^=+ (BEGIN|END) /.test(line));
+    expect(markers).toHaveLength(6);
+    expect(new Set(markers).size).toBe(markers.length);
+    expect(ceoMessage.split('\n')).not.toContain('-----');
+    // Each instruction names the markers it means.
+    expect(ceoMessage).toContain('"===== BEGIN A PROMPT =====" and "===== END A PROMPT ====="');
+    expect(aPrompt).toContain('"===== BEGIN B PROMPT =====" and "===== END B PROMPT ====="');
+    expect(bPrompt).toContain('request_credential with item_id "vi_item"');
+    expect(cPrompt).toContain('"Canary shop key r1"');
   });
 
   // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for
@@ -165,6 +206,21 @@ describe('the canary report', () => {
     expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
   });
 
+  // Deploy run 50258955665 (abe77d45, 2026-12-18): Haiku revealed the item and hashed it right, but replied with the
+  // first 12 hex characters, not 16 ("HASH=857f6ec6e9d9" for 857f6ec6e9d9413d). Any correct prefix long enough not to be
+  // guessed proves turn 2 read the granted value, which is all the scenario tests; a wrong or too short one still fails.
+  it('grant-turn2 accepts a correct hash prefix of any unguessable length', () => {
+    const called = [{ type: 'agent.activity', payload: { kind: 'tool', phase: 'completed', title: 'get_credential' } }];
+    const expected = '857f6ec6e9d9413d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a69788796a5b4c3d2e1';
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9413d', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: `HASH=${expected}`, events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=`857F6EC6E9D9413D`', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec', events: called, expected }), 'too short to prove anything').toContain('read a different value');
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9413e', events: called, expected })).toContain('read a different value');
+    expect(grantTurn2Finding({ text: 'HASH=', events: called, expected })).toContain('read a different value');
+  });
+
   // Run 47305117946 (1300 lines) and Deploy run 47791635456 (1000 lines) asked for more than one response holds: on
   // Haiku a line costs ~49 output tokens (16,000 tokens held 0001–0333), so the reply was cut and "Continue."d, and
   // passed only when the model carried on cleanly. It restarted at 0001 instead, and long-step failed.
@@ -210,7 +266,7 @@ describe('the canary report', () => {
 
   // Deploy run 47800878487: every run's "Canary shop key" stayed behind, as its delete named no organization and was
   // refused (403) in silence. With 24 of them, B's list_credentials {query: "Canary shop key"} (20 matches, by label)
-  // left out its own, and B reported CREDENTIAL=no although the authorized agent had approved it.
+  // left out its own, and B reported CREDENTIAL=no although the Authorizer had approved it.
   it('avatar-chain deletes its vault item within the organization, and B checks it without a search', async () => {
     const cleanups: { what: string; undo: () => Promise<unknown>; keep: boolean }[] = [];
     const deleted: { route: string; options: unknown }[] = [];
@@ -231,7 +287,8 @@ describe('the canary report', () => {
     expect(item.keep, 'kept with its project after a failure, for the evidence').toBe(true);
     await item.undo();
     expect(deleted).toEqual([{ route: '/api/vault/items/vi_key?organizationId=org_canary', options: { expect: [200, 204, 404] } }]);
-    expect(String(scenario.run)).toContain('list_credentials with no query lists ${item.id}');
+    const { bPrompt }: { bPrompt: string } = chainPrompts({ runId: 'run1', shopId: 'proj_shop', item: { id: 'vi_key', label: 'k' }, avatar: 'avatar:task_avatar', mcp: 'https://mcp.example/mcp' });
+    expect(bPrompt).toContain('list_credentials with no query lists vi_key');
   });
 
   it('sweeps earlier runs\' shop keys a day old, in their organization', async () => {

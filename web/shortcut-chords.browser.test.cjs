@@ -145,8 +145,13 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     await help.waitFor();
     const text = await help.innerText();
     for (const line of ['v 1–9', 'Switch view', 'v s', 'Save search as view', '. 1–9', 'Share, Fork, Work locally, Save as template, Full screen',
-      'Ctrl+↵', 'Save, apply or send', 'g V', 'Go to passwords & payments', 'Esc'])
+      'Ctrl+↵', 'Save, apply or send', 'g V', 'Go to Vault & payments', 'Esc'])
       assert.ok(text.includes(line), `help lists “${line}”`);
+    // Files' keys come from the same registry (wiki features/project-files § Keyboard).
+    const files = await help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) }).innerText();
+    for (const line of ['↓ goes into the file list. There, typing jumps to a name.', 'Jump to a name', 'Space', 'Preview', '⇧Space', 'Select', '/', 'Filter this folder', 'g a', 'Artifacts', 'Alt+← Alt+→', 'Back / forward',
+      'j / k', 'Next / previous file', 'Home End', 'PgUp PgDn', 'Select as you go', 'Del', 'F2', 'Ctrl+a', 'T', 'New file'])
+      assert.ok(files.includes(line), `the Files keys list “${line}”`);
     if (shots) await help.screenshot({ path: `${shots}/help.png` });
     await page.keyboard.press('Escape');
 

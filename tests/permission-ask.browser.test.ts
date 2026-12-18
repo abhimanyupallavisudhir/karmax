@@ -39,6 +39,7 @@ async function openConsole(page: Page, requests: unknown[]) {
   const app = fs.readFileSync('web/app.js', 'utf8').replace(/^boot\(\)\.catch\(.*$/m, '');
   await page.addScriptTag({ content: fs.readFileSync('web/totp-qr.js', 'utf8') });
   await page.addScriptTag({ content: fs.readFileSync('web/markdown.js', 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync('web/recipients.js', 'utf8') });
   await page.addScriptTag({ content: app });
 }
 
@@ -114,6 +115,7 @@ it('a notification says what the approval grants', async () => {
 // Task #1093: routing decides who is told, not who may decide. The card shows
 // Allow to whoever may decide it (the gateway's mayApprove/mayDeny for this
 // reader), and anyone else whom it waits on, never a button it would refuse.
+// Who decides is the card's foot line ("Decided by: …"), not a "Waiting on".
 it('shows Allow to whoever may decide a request, and whom it waits on to anyone else', async () => {
   const page = await browser.newPage({ viewport: { width: 900, height: 420 } });
   page.setDefaultTimeout(5000);
@@ -132,11 +134,14 @@ it('shows Allow to whoever may decide a request, and whom it waits on to anyone 
   await expect.poll(() => row('preq_holder').locator('[data-preq-act="approve"]').count()).toBe(1);
   expect(await row('preq_holder').locator('[data-preq-act="deny"]').count()).toBe(1);
   expect(await row('preq_holder').innerText()).not.toContain('Waiting on');
+  expect(await row('preq_holder').locator('.request-decider').innerText()).toBe('Decided by: you');
   expect(await row('preq_outsider').locator('button').count()).toBe(0);
-  expect(await row('preq_outsider').innerText()).toContain('Waiting on Ada Owner or Grace Admin');
+  expect(await row('preq_outsider').locator('.request-decider').innerText()).toBe('Decided by: Ada Owner or Grace Admin');
+  expect(await row('preq_outsider').innerText()).not.toContain('Waiting on');
   expect(await row('preq_parent').locator('[data-preq-act="approve"]').count()).toBe(0);
   expect(await row('preq_parent').locator('[data-preq-act="deny"]').count()).toBe(1);
-  expect(await row('preq_parent').innerText()).toContain('Waiting on Ada Owner');
+  expect(await row('preq_parent').locator('.request-decider').innerText()).toBe('Decided by: Ada Owner');
+  expect(await row('preq_parent').innerText()).not.toContain('Waiting on');
   if (process.env.KARMAX_SCREENSHOT) await page.screenshot({ path: process.env.KARMAX_SCREENSHOT, fullPage: true });
   expect(errors).toEqual([]);
   await page.close();
