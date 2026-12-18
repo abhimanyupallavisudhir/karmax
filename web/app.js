@@ -34732,6 +34732,8 @@ const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', clo
 // "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
 const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
 const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'] };
+// “Browser requests answered by” (wiki features/browser-extension § Who answers): the person's own choice.
+const BROWSER_ANSWERED_BY = [['me', 'You'], ['authorizer-except-sensitive', 'Your Authorizer, except sensitive sites'], ['authorizer', 'Your Authorizer, every site']];
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
   if (!box) return;
@@ -34743,7 +34745,7 @@ async function hydratePersonalBrowser(card) {
     try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
     await refresh();
   };
-  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'ask', ...view };
+  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
@@ -34756,7 +34758,7 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
       <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
         <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
-        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves sending, buying, deleting and account changes here (else you do)')}
+        ${view.answeredBy === 'authorizer' ? '' : toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves actions here (never payments)')}
         ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
         ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
@@ -34769,6 +34771,19 @@ async function hydratePersonalBrowser(card) {
       <span>${esc(BROWSER_ACTION_WORDS[entry.action] || entry.action)}${entry.target ? ` “${esc(entry.target)}”` : ''}${entry.site ? `${entry.target || !BROWSER_SITE_OBJECT.has(entry.action) ? ' on' : ''} <span class="mono">${esc(entry.site)}</span>` : ''}${entry.personName ? ` <span class="setting-muted">· ${esc(entry.personName)}’s task</span>` : ''}</span>
       ${chip ? `<span class="chip ${tone}">${esc(chip)}</span>` : '<span></span>'}</div>`;
   }).join('');
+  // What their Authorizer decided for them: who, when, what, in which task.
+  const decisions = (view.authorizerDecisions || []).map((d) => {
+    const project = projectById(d.projectId);
+    const task = d.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: d.taskId, num: d.taskNum }))}" data-spa>#${esc(d.taskNum)}</a>` : `#${esc(d.taskNum ?? '?')}`;
+    const by = `${d.avatarName || 'Your Authorizer'}${d.decisionTaskNum != null ? ` in #${d.decisionTaskNum}` : ''}${d.reason ? `: ${d.reason}` : ''}`;
+    return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
+      <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
+  }).join('');
+  const answeredBy = `<div class="setting-row"><span class="setting-label">Browser requests answered by ${policyTip('Who answers agents’ requests to use your browser, a site, or an action there. Payments always come to you.')}</span>
+      <span class="setting-value"><select class="personal-select" data-answered-by aria-label="Browser requests answered by">${BROWSER_ANSWERED_BY.map(([value, label]) =>
+        `<option value="${value}"${view.answeredBy === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>${view.answeredBy !== 'me' && !view.authorizerChosen
+        ? ' <span class="chip" title="Choose one under My Authorizer; until then requests come to you.">No Authorizer chosen</span>' : ''}</span><span class="setting-actions"></span></div>
+      ${decisions || view.answeredBy !== 'me' ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions || '<div class="queue-empty">Nothing yet.</div>'}</details>` : ''}`;
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
   const signIns = (view.signIns || []).map((g) => {
     const project = g.task?.projectId ? projectById(g.task.projectId) : undefined;
@@ -34788,11 +34803,12 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
     + `<div class="setting-row personal-row">
         <span class="setting-label">${view.stopped ? '<span class="chip failed">Agents stopped</span>' : 'Who may use it'}</span>
-        <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
+        <span class="setting-value">${personalSharingSelects(view.sharing, attr, { decides: false })}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
         <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
           : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
-      <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Sites you have not decided on. Email, banking, payments, password managers, government and sign-in sites wait for you either way, and tavya itself is never open to agents.')}</span>
-        <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option></select></span><span class="setting-actions"></span></div>
+      ${answeredBy}
+      <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Email, banking, payment, password and government sites always ask first.')}</span>
+        <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option></select></span><span class="setting-actions"></span></div>
       ${siteRows}
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
       <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
@@ -34809,6 +34825,8 @@ async function hydratePersonalBrowser(card) {
     delete people[button.dataset.unshare];
     void send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { people } }) }, 'Saved');
   }));
+  box.querySelector('[data-answered-by]')?.addEventListener('change', (event) =>
+    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ answeredBy: event.currentTarget.value }) }, 'Saved'));
   box.querySelector('[data-other-sites]')?.addEventListener('change', (event) =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ otherSites: event.currentTarget.value }) }, 'Saved'));
   const putSite = (site, rule) => send(`/api/user/browser/sites/${encodeURIComponent(site)}`, { method: 'PUT', body: JSON.stringify(rule) }, 'Saved');
@@ -37945,12 +37963,12 @@ function personalSections() {
   ].filter(([, , , hydrate]) => hydrate);
 }
 
-function personalSharingSelects(sharing, attr) {
+function personalSharingSelects(sharing, attr, { decides = true } = {}) {
   const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
     choices.map(([v, label]) => `<option value="${v}"${v === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
   return select('visibility', PERSONAL_VISIBILITY, sharing?.visibility || 'organization')
     + select('ownTasks', PERSONAL_OWN_TASKS, sharing?.ownTasks || 'allow')
-    + select('decides', PERSONAL_DECIDES, sharing?.decides || 'me');
+    + (decides ? select('decides', PERSONAL_DECIDES, sharing?.decides || 'me') : '');
 }
 // Whose tasks use it without asking ("Always for …"), each removable.
 function personalPeopleHtml(sharing, attr, names = {}) {

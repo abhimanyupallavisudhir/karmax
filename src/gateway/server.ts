@@ -1751,8 +1751,7 @@ export class Gateway {
     return this.elicitationService ??= new McpElicitations({ store: this.deps.store, broker: this.deps.broker, authorization: this.deps.authorization,
       emit: (event) => this.emitTaskEvent(event),
       tell: (taskId, role, text) => this.deps.api.resumeAfterCredentialDecision(taskId, text, role),
-      // A person's browser keeps its own answer policy (per site) and what an answer grants (wiki features/browser-extension).
-      policyFor: (source) => this.personBrowser.answerPolicy(source),
+      // What an answer to a person's browser's card grants (a site allowed), and the Authorizer's decisions it lists (wiki features/browser-extension).
       decided: (record, action, by) => this.personBrowser.decided(record, action, by) });
   }
   private sweepConnections(): void {
@@ -7573,7 +7572,7 @@ export class Gateway {
           ? { taskId: authRecord.taskId, ...(decisionFork ? { avatarId: asker.avatarId! } : {}) } : undefined;
         const reader = agentReader ?? callerIdentity.humanSubject?.userId;
         const judge = async (record: McpElicitation, verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(asker, { kind: 'decide-request',
-          type: 'elicitation', verb, organizationId: record.organizationId, request: record, policy: (await service.policy(record.source))?.policy ?? 'ask' } as never);
+          type: 'elicitation', verb, organizationId: record.organizationId, request: record, policy: (await service.policy(record))?.policy ?? 'ask' } as never);
         // The code it replaced, as the shadow comparator (wiki features/permission-engine § Migration).
         const legacy = (record: McpElicitation, action?: string) => async () => agentReader
           ? !(action === 'dismiss') && await service.legacyAgentMay(record, agentReader, action)
@@ -15519,7 +15518,7 @@ export class Gateway {
       const row = (await store.kvEntries(ELICITATION_PREFIX)).find((entry) => entry.key.endsWith(`:${id}`));
       const record = row ? (() => { try { return JSON.parse(row.value) as McpElicitation; } catch { return undefined; } })() : undefined;
       if (!record || !(await readable(record.taskId))) return notFound;
-      const policy = (await this.elicitations()?.policy(record.source))?.policy;
+      const policy = (await this.elicitations()?.policy(record))?.policy;
       action = { type: 'elicitation', request: record, organizationId: record.organizationId, ...(policy ? { policy } : {}) };
     } else if (kind === 'confirmation') {
       // A task waiting on a person: its id (Review's Confirm, escalate_to_human, a pause with needs_input).

@@ -7,9 +7,12 @@
  * tasks use it as its sharing says; anyone else's task asks them (or the Authorizer
  * they chose), and organization admins never decide — they can only turn the
  * feature off for their organization. Every site needs the person's allow;
- * sensitive ones start blocked. Sending, buying, deleting, account changes,
- * public posts and uploads ask the person (or, per site, their Authorizer) on a
- * card in the task: the same cards an app's questions use
+ * sensitive ones are asked about even under a broader allow. Sending, buying,
+ * deleting, account changes, public posts and uploads ask on a card in the
+ * task. Who answers the cards is the person's own choice (`answeredBy`: they,
+ * their Authorizer except on sensitive sites, or their Authorizer everywhere;
+ * spending always them), each card keeping the route it was given; the
+ * Authorizer's decisions are listed for the person. The same cards an app's questions use
  * (`McpElicitations`, source kind `browser`), so they reach the person's
  * to-do list, For me and push, wait for them, and wake the agent.
  *
@@ -20,13 +23,14 @@ import type { Store } from '../store/db.js';
 import type { BrowserHub, BrowserResult } from '../gateway/browser-hub.js';
 import type { McpElicitation, McpElicitations } from './mcp-elicitations.js';
 import type { ElicitAction } from '../mcp/elicitation.js';
-import { siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
+import { sensitive, siteAccess, siteRule, type SiteAccess, type SitePolicyRule } from '../../browser-extension/lib/policy.js';
 import { CONSEQUENCES } from '../../browser-extension/lib/classify.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
 import { DEFAULT_SHARING, normalizeSharing, possessive, sharingShows, type PersonalSharing } from '../domain/personal-items.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
+import { readAvatarCall } from './avatar-decisions.js';
 import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
@@ -44,19 +48,45 @@ const logPrefix = (userId: string) => `person-browser:log:${userId}:`;
 const askedKey = (userId: string, taskId: string) => `person-browser:asked:${userId}:${taskId}`;
 const deviceKey = (grantId: string) => `person-browser:device:${grantId}`;
 export const organizationSettingKey = (organizationId: string) => `person-browser:organization:${organizationId}`;
+/** The Authorizer's decisions on a person's browser cards, newest last by key. */
+const decisionPrefix = (userId: string) => `person-browser:authorizer:${userId}:`;
 const LOG_KEPT = 500;
 /** How long one command may take in the browser (a page load, wait_for's longest wait). */
 const COMMAND_MS = 75_000;
 
+/**
+ * Who answers agents' requests in a person's browser (to use it, a site, an
+ * action): `me` (default), `authorizer-except-sensitive` (their Authorizer,
+ * but sites.json's sensitive categories stay theirs: email, banking, payments,
+ * password managers, government, sign-in, tax, health), `authorizer` (every site).
+ * Spending is theirs whatever it says. Only the person widens it.
+ */
+export const BROWSER_ANSWERERS = ['me', 'authorizer-except-sensitive', 'authorizer'] as const;
+export type BrowserAnsweredBy = typeof BROWSER_ANSWERERS[number];
+
 export interface BrowserSettings {
   sharing: PersonalSharing;
-  /** Sites nobody decided on: ask first, or allow (sensitive sites ask either way, until allowed per site). */
+  /** Who answers its cards (absent: `me`). The per-site `approvals: 'avatar'` still gives that site's actions to the Authorizer. */
+  answeredBy?: BrowserAnsweredBy;
+  /** Sites nobody decided on: allow (default since 2026-12-17; person-browser-migration.ts kept earlier users on ask), or ask first.
+   *  Sensitive sites ask either way, until allowed per site. */
   otherSites: 'ask' | 'allow';
   sites: Record<string, SitePolicyRule>;
   /** One click stopped every agent in every one of their browsers. */
   stopped?: { by: string; at: number };
 }
-const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'ask', sites: {} };
+const DEFAULT_SETTINGS: BrowserSettings = { sharing: { ...DEFAULT_SHARING }, otherSites: 'allow', sites: {} };
+
+/** One decision the person's Authorizer made on a card of their browser: who, when, what, in which task. */
+export interface BrowserAuthorizerDecision {
+  ts: number; cardId: string; taskId: string; taskNum?: number; projectId?: string; organizationId?: string;
+  kind: 'share' | 'site' | 'action'; site: string;
+  /** The card's question, as it asked (plain text, ≤ 300 characters). */
+  question: string;
+  answer: 'allowed' | 'declined';
+  /** The Authorizer (its id), and the task it decided in, with its one-sentence reason. */
+  avatarId: string; decisionTaskId?: string; reason?: string;
+}
 
 export interface BrowserLogEntry {
   ts: number; taskId: string; taskNum?: number; projectId?: string; organizationId?: string;
@@ -77,7 +107,7 @@ export interface PersonBrowserDeps {
   store: Store;
   hub: BrowserHub;
   elicitations(): McpElicitations | undefined;
-  /** The Authorizer a person chose, for a card on a site whose approvals are theirs (api.elicitationAvatar). */
+  /** The Authorizer a person chose, for a card routed to it (api.elicitationAvatar). */
   avatar?(token: string, taskId: string, account: { ownerId: string; label: string }): { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
   /** tavya's own hosts: never open to agents. */
   consoleHosts(): string[];
@@ -103,7 +133,8 @@ export class PersonBrowser {
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
     try {
       const value = JSON.parse(raw) as Partial<BrowserSettings>;
-      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'allow' ? 'allow' : 'ask', sites: value.sites ?? {},
+      return { sharing: normalizeSharing(value.sharing), otherSites: value.otherSites === 'ask' ? 'ask' : 'allow', sites: value.sites ?? {},
+        ...(value.answeredBy && value.answeredBy !== 'me' && BROWSER_ANSWERERS.includes(value.answeredBy) ? { answeredBy: value.answeredBy } : {}),
         ...(value.stopped ? { stopped: value.stopped } : {}) };
     } catch { return structuredClone(DEFAULT_SETTINGS); }
   }
@@ -159,6 +190,22 @@ export class PersonBrowser {
     if (value !== 'ask' && value !== 'allow') throw new ValidationError('otherSites must be ask or allow');
     if (narrowOnly && value === 'allow') throw new ValidationError('Only the person can allow sites they have not decided on');
     return this.change(userId, (settings) => { settings.otherSites = value; });
+  }
+
+  /**
+   * Who answers the person's browser cards from now on (`BROWSER_ANSWERERS`).
+   * Cards already asked keep their route. An agent acting for them may only
+   * narrow it (`narrowOnly`): back towards `me`.
+   */
+  async setAnsweredBy(userId: string, value: unknown, { narrowOnly = false }: { narrowOnly?: boolean } = {}): Promise<BrowserSettings> {
+    const next = BROWSER_ANSWERERS.find((choice) => choice === value);
+    if (!next) throw new ValidationError(`answeredBy must be one of ${BROWSER_ANSWERERS.join(', ')}`);
+    return this.change(userId, (settings) => {
+      const prior = settings.answeredBy ?? 'me';
+      if (narrowOnly && BROWSER_ANSWERERS.indexOf(next) > BROWSER_ANSWERERS.indexOf(prior))
+        throw new ValidationError('Only the person can let their Authorizer answer more of their browser’s requests');
+      if (next === 'me') delete settings.answeredBy; else settings.answeredBy = next;
+    });
   }
 
   async setSharing(userId: string, sharing: unknown): Promise<BrowserSettings> {
@@ -309,7 +356,7 @@ export class PersonBrowser {
     const requester = person ? (await this.deps.store.userDisplayName(person)) ?? 'Someone' : 'Someone';
     const message = own ? `Let your task #${task.num ?? task.id} use your browser?`
       : `Let ${possessive(requester)} task #${task.num ?? task.id} use your browser?`;
-    await this.ask(context, 'share', message, {}, 'person');
+    await this.ask(context, 'share', message, {}, cardDecider(settings, { kind: 'share' }));
     await this.deps.store.kvSet(grantKey(owner, task.id), JSON.stringify({ by: `user:${owner}`, at: Date.now() }));
   }
 
@@ -323,22 +370,23 @@ export class PersonBrowser {
     }
     // Not decided yet, a sensitive site (sign-in, email, banking…) included: they decide on a card.
     const warning = verdict.category ? ` It is ${article(verdict.label!)} ${verdict.label!.toLowerCase()} site: agents could act as you there.` : '';
-    await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site }, 'person', verdict.site);
-    // Only the person answers a site's card: allowed from now on, for every agent in their browser.
-    return this.setSite(context.owner, verdict.site, { access: 'allowed' }, `user:${context.owner}`);
+    const by = await this.ask(context, 'site', `Let agents use **${verdict.site}** in your browser?${warning}`, { site: verdict.site },
+      cardDecider(settings, { kind: 'site', site: verdict.site, sensitive: !!verdict.category }), verdict.site);
+    // Allowed from now on, for every agent in their browser, by whoever answered (the person, or the Authorizer their setting sent it to).
+    return this.setSite(context.owner, verdict.site, { access: 'allowed' }, by);
   }
 
-  /** A consequential action: the person (or, on a site where they chose so, their Authorizer) agrees first. */
+  /** A consequential action: the person (or the Authorizer their setting names) agrees first. */
   private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, settings: BrowserSettings): Promise<void> {
     const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
     const message = `${verb} ${thing} **${what.site}** in your browser? It ${CONSEQUENCES[what.kind]}.`;
-    await this.ask(context, 'action', message, what, siteRule(settings, what.site).approvals === 'avatar' ? 'avatar' : 'person', what.site);
+    await this.ask(context, 'action', message, what, cardDecider(settings, { kind: 'action', site: what.site, consequence: what.kind }), what.site);
   }
 
-  /** A card on the task; returns when accepted, else throws (declined) or `Waiting` (not answered yet). */
+  /** A card on the task; returns who accepted it, else throws (declined) or `Waiting` (not answered yet). */
   private async ask(context: Context, kind: 'share' | 'site' | 'action', message: string, args: Record<string, unknown>,
-    decider: 'person' | 'avatar', site = ''): Promise<void> {
+    decider: 'person' | 'avatar', site = ''): Promise<string> {
     const elicitations = this.deps.elicitations();
     if (!elicitations) throw new Refused('unavailable', 'tavya cannot ask the person here (no vault).');
     const { task, owner, organizationId, input } = context;
@@ -350,30 +398,54 @@ export class PersonBrowser {
         accountId: `browser:${owner}:${site}` },
       deciders: { userId: owner }, tool: 'person_browser', args: { kind, ...args },
       params: { mode: 'form', message, requestedSchema: { type: 'object', properties: {} } },
+      // The route is the card's own from now on: a later change of the setting never moves it.
+      policy: decider === 'avatar' ? 'avatar' : 'ask',
       ...(decider === 'avatar' && this.deps.avatar ? { avatar: this.deps.avatar(input.token, task.id, { ownerId: owner, label: context.label }) } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if ('waiting' in outcome) throw new Waiting(outcome.waiting.id, outcome.waiting.text);
-    if (outcome.answer.action === 'accept') return;
+    if (outcome.answer.action === 'accept') return outcome.by ?? `user:${owner}`;
     await this.record(context, site, 'declined', kind === 'action' ? args.kind as Consequence : undefined, target);
-    throw new Refused('declined', `${context.ownerName} said no${kind === 'site' ? ` to ${site}` : ''}. Continue without it, and don’t ask again unless they tell you to: `
+    const who = outcome.by?.startsWith('avatar:') ? `${possessive(context.ownerName)} Authorizer` : context.ownerName;
+    throw new Refused('declined', `${who} said no${kind === 'site' ? ` to ${site}` : ''}. Continue without it, and don’t ask again unless ${context.ownerName} tells you to: `
       + 'if they change their mind, make the same call and they get the card again.');
   }
 
-  /** What an answer grants, once it is recorded (McpElicitations' `decided`). */
+  /**
+   * What an answer grants, once it is recorded (McpElicitations' `decided`):
+   * a site allowed, a task let in. The person's own answer, or the Authorizer's
+   * on a card routed to it (McpElicitations checked that it was), which is
+   * also listed for the person (`authorizerDecisions`).
+   */
   async decided(record: McpElicitation, action: ElicitAction, by: string): Promise<void> {
-    if (record.source.kind !== 'browser' || action !== 'accept') return;
-    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as [string, string];
-    if (by !== `user:${owner}` && kind !== 'action') return; // sites and sharing are the person's own call
+    if (record.source.kind !== 'browser') return;
+    const [kind, owner] = record.source.connectionId.replace(/^browser-/, '').split(':') as ['share' | 'site' | 'action', string];
+    const authorizer = by.startsWith('avatar:') && record.policy === 'avatar' && record.route?.avatar === by.slice('avatar:'.length);
+    if (authorizer && action !== 'cancel') await this.noteDecision(owner, kind, record, action === 'accept' ? 'allowed' : 'declined', by.slice('avatar:'.length));
+    if (action !== 'accept' || (by !== `user:${owner}` && !authorizer)) return;
     if (kind === 'site') await this.setSite(owner, record.source.server, { access: 'allowed' }, by);
     if (kind === 'share') await this.deps.store.kvSet(grantKey(owner, record.taskId), JSON.stringify({ by, at: Date.now() }));
   }
 
-  /** Answer policy for a browser card: an action on a site whose approvals are the person's Authorizer's; everything else the person. */
-  async answerPolicy(source: { connectionId: string; server: string }): Promise<{ policy: 'ask' | 'avatar'; set: boolean }> {
-    const [kind, owner] = source.connectionId.replace(/^browser-/, '').split(':') as [string, string];
-    if (kind !== 'action' || !owner) return { policy: 'ask', set: true };
-    return { policy: siteRule(await this.settings(owner), source.server).approvals === 'avatar' ? 'avatar' : 'ask', set: true };
+  private async noteDecision(owner: string, kind: BrowserAuthorizerDecision['kind'], record: McpElicitation, answer: BrowserAuthorizerDecision['answer'], avatarId: string) {
+    const task = await this.deps.store.getTask(record.taskId).catch(() => undefined);
+    const call = await readAvatarCall(this.deps.store, { taskId: record.taskId, requestId: record.id });
+    const question = record.request.message.replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const entry: BrowserAuthorizerDecision = { ts: record.decidedAt ?? Date.now(), cardId: record.id, taskId: record.taskId,
+      ...(task?.num != null ? { taskNum: task.num } : {}), projectId: record.projectId, organizationId: record.organizationId,
+      kind, site: kind === 'share' ? '' : record.source.server, question, answer, avatarId,
+      ...(call?.avatarId === avatarId && call.taskId ? { decisionTaskId: call.taskId } : {}),
+      ...(call?.avatarId === avatarId && call.decided?.reason ? { reason: call.decided.reason } : {}) };
+    await this.deps.store.kvSet(`${decisionPrefix(owner)}${String(entry.ts).padStart(15, '0')}-${record.id}`, JSON.stringify(entry));
+    const rows = await this.deps.store.kvEntries(decisionPrefix(owner));
+    for (const row of rows.sort((a, b) => b.key.localeCompare(a.key)).slice(LOG_KEPT)) await this.deps.store.kvDelete(row.key);
+  }
+
+  /** What the person's Authorizer decided for them in their browser, newest first. */
+  async authorizerDecisions(userId: string, limit = 100): Promise<BrowserAuthorizerDecision[]> {
+    const rows = await this.deps.store.kvEntries(decisionPrefix(userId));
+    return rows.map((row) => { try { return JSON.parse(row.value) as BrowserAuthorizerDecision; } catch { return undefined; } })
+      .filter((entry): entry is BrowserAuthorizerDecision => !!entry).sort((a, b) => b.ts - a.ts).slice(0, limit);
   }
 
   private async commandArgs(action: BrowserAction, raw: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -399,6 +471,25 @@ export class PersonBrowser {
       projectId: context.task.projectId, organizationId: context.organizationId, ...(context.person !== context.owner && context.person ? { personUserId: context.person } : {}),
       site, action: context.input.action, ...(kind ? { kind } : {}), ...(named ? { target: named } : {}), outcome }).catch(() => undefined);
   }
+}
+
+/**
+ * Who answers a card of a person's browser, by their setting: the person, or
+ * their Authorizer. Spending (a purchase, a payment card's field) is always
+ * the person's; a site where they let their Authorizer approve actions
+ * (`approvals: 'avatar'`) gives it that site's other actions whatever the
+ * setting; `authorizer-except-sensitive` keeps sensitive sites (sites.json's
+ * categories) with the person.
+ */
+export function cardDecider(settings: Pick<BrowserSettings, 'answeredBy' | 'sites'>,
+  card: { kind: 'share' } | { kind: 'site'; site: string; sensitive: boolean } | { kind: 'action'; site: string; consequence: Consequence }): 'person' | 'avatar' {
+  if (card.kind === 'action' && card.consequence === 'purchase') return 'person';
+  if (card.kind === 'action' && siteRule(settings, card.site).approvals === 'avatar') return 'avatar';
+  const by = settings.answeredBy ?? 'me';
+  if (by === 'me') return 'person';
+  if (by === 'authorizer-except-sensitive' && card.kind !== 'share'
+    && (card.kind === 'site' ? card.sensitive : !!sensitive(sites, card.site.replace(/:\d+$/, ''), siteOf))) return 'person';
+  return 'avatar';
 }
 
 type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organizationId: string; person?: string; owner: string; ownerName: string; label: string;
