@@ -3,6 +3,7 @@ import { reportError } from './platform/error-reports.js';
 import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
 import { createExecutionServices } from './runtime/execution-services.js';
+import { watchProcessStalls } from './runtime/stall-watch.js';
 import { AsyncInterval } from './util/async-interval.js';
 import * as __asyncCollections from './util/async-collections.js';
 import path from 'node:path';
@@ -273,6 +274,8 @@ async function main() {
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit, histories } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
+  // What freezes this process's event loop, named while it does (tavya-error 67fdc0137fcaceba: 11 s after a boot, unnamed).
+  const stallWatch = watchProcessStalls('gateway');
   // Kimi Code keys ran with no switch before kimi-code-login: keep them running where they exist (once).
   // A failure leaves it unmarked, so the next boot tries again; it never stops this one.
   try {
@@ -1218,6 +1221,7 @@ async function main() {
     await step(closeGateway());
     await step(workerManager.stop());
     await maintenanceDrain;
+    await stallWatch?.stop();
     await step(closeClient());
     await step(identity.close());
     (await endRuntimeLifecycle(store, runtime, { stoppedAt: Date.now(), reason, restart }));

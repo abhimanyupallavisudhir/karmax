@@ -132,6 +132,40 @@ describe.skipIf(!url)('native asynchronous PostgreSQL', () => {
     expect(await db.query('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
   });
 
+  // tavya-error 67fdc0137fcaceba (2026-12-18 21:14:23 UTC): right after a
+  // boot the gateway's event loop stood still for ~11 s. The pool's 5 s wait
+  // was a plain timer, which fires as the loop comes back, before the answers
+  // that free a connection are read: every statement queued then was refused
+  // as "expired before execution" (the lifecycle sweep's runner leases,
+  // startup maintenance, the repair-task installer), though the database was
+  // idle. A wait is charged only for time the process ran.
+  it('serves a statement queued for a connection while the event loop stood still past its wait', async () => {
+    db = new AsyncPostgres(url!, { max: 1, admissionWaitMs: 300 });
+    const busy = db.query('SELECT pg_sleep(0.05)');
+    const queued = db.query<{ ok: number }>('SELECT 1 AS ok');
+    const end = Date.now() + 900;
+    while (Date.now() < end) { /* a synchronous step holds the loop past the wait */ }
+    expect(await queued).toEqual([{ ok: 1 }]);
+    await busy;
+    const inTransaction = db.transaction(async () => { await db.query('SELECT pg_sleep(0.05)'); });
+    const transaction = db.transaction(async () => db.query<{ ok: number }>('SELECT 2 AS ok'));
+    const until = Date.now() + 900;
+    while (Date.now() < until) { /* again, for a transaction's connection */ }
+    expect(await transaction).toEqual([{ ok: 2 }]);
+    await inTransaction;
+  });
+
+  // A wait that really ran out says what held the connections, so the report
+  // names the work to look at (slow statements, transactions held open).
+  it('names what held the connections when a wait runs out', async () => {
+    db = new AsyncPostgres(url!, { max: 1, admissionWaitMs: 300 });
+    const slow = db.query('SELECT pg_sleep(0.8) AS slow');
+    const refused = await db.query('SELECT 1').then(() => undefined, (error: unknown) => error as Error);
+    expect(refused).toMatchObject({ name: 'DatabaseQueueTimeoutError', status: 503 });
+    expect(refused!.message).toMatch(/^database request expired before execution: waited 0\.[345] s for one of 1 connections, held by 1× "SELECT pg_sleep\(0\.8\) AS slow" \(longest 0\.[345] s\)$/);
+    await slow;
+  });
+
   // When the ceiling is reached the error says what filled it, so the
   // caller that flooded the process is found from the report alone.
   it('names the statements that fill the ceiling when it refuses one', async () => {

@@ -2,6 +2,7 @@ import { phase } from '../util/phases.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, types, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 import { splitStatements, translate } from './postgres-sql.mjs';
+import { LiveWaits } from '../util/live-waits.js';
 
 /** Requests one process may have admitted to the database at once, waiting
  * or running: a ceiling on memory, not the overload signal. Overload is a
@@ -13,8 +14,13 @@ import { splitStatements, translate } from './postgres-sql.mjs';
 export const DATABASE_MAX_PENDING = 4096;
 
 /** How long a request may wait for a connection (or a transaction for its
- * turn) before it is refused as an overload. */
+ * turn) before it is refused as an overload: time the process ran, not time it
+ * stood still (`LiveWaits`; tavya-error 67fdc0137fcaceba). */
 export const DATABASE_ADMISSION_WAIT_MS = 5_000;
+
+/** How long opening one new connection may take before it is given up as
+ * unreachable. Waiting for a free connection is `DATABASE_ADMISSION_WAIT_MS`'s. */
+export const DATABASE_CONNECT_TIMEOUT_MS = 30_000;
 
 export class DatabaseCapacityError extends Error {
   readonly status = 503;
@@ -27,7 +33,11 @@ export class DatabaseCapacityError extends Error {
 
 export class DatabaseQueueTimeoutError extends Error {
   readonly status = 503;
-  constructor() { super('database request expired before execution'); this.name = 'DatabaseQueueTimeoutError'; }
+  /** `detail`: how long it waited and behind what, so a report names the work that held the connections. */
+  constructor(detail?: string) {
+    super(`database request expired before execution${detail ? `: ${detail}` : ''}`);
+    this.name = 'DatabaseQueueTimeoutError';
+  }
 }
 
 /** The database was out of reach — restarting, shutting down, its name not
@@ -124,11 +134,83 @@ function unreachable(error: Error): boolean {
 /** What a failed statement or connection says to its caller. */
 function databaseFailure(error: unknown): unknown {
   if (!(error instanceof Error)) return error;
+  if (error instanceof DatabaseUnavailableError || error instanceof DatabaseQueueTimeoutError) return error; // said already
   // A pool checkout that waited out `connectionTimeoutMillis` was never
-  // executed: the same retryable admission timeout as the queue's.
+  // executed: the same retryable admission timeout as the queue's. (AsyncPostgres
+  // admits no more checkouts than connections, so its pool never queues one.)
   if (/timeout exceeded when trying to connect/i.test(error.message)) return new DatabaseQueueTimeoutError();
   return unreachable(error) ? new DatabaseUnavailableError(error) : error;
 }
+
+/** Who holds a connection: its request (SQL, or a transaction) and since when. */
+interface ConnectionHolder { request: string; since: number }
+interface ConnectionWaiter { request: string; admit: (holder: ConnectionHolder) => void; refuse: (error: Error) => void }
+
+/**
+ * At most `capacity` connections in use, the rest of the requests waiting in
+ * order, each for at most `waitMs` of the time the process ran (`LiveWaits`).
+ * It, not the pool, keeps the queue, so the pool's own timer (wall-clock: a
+ * frozen event loop fires it before the answers that would free a connection
+ * are read) never refuses a request, and a refusal can say what held every
+ * connection.
+ */
+class ConnectionGate {
+  private readonly holders = new Set<ConnectionHolder>();
+  private readonly waiters: ConnectionWaiter[] = [];
+  private readonly deadlines: LiveWaits<ConnectionWaiter>;
+
+  constructor(private readonly capacity: number, waitMs: number) {
+    this.deadlines = new LiveWaits<ConnectionWaiter>(waitMs, (waiter, waitedMs) => {
+      const index = this.waiters.indexOf(waiter);
+      if (index < 0) return;
+      this.waiters.splice(index, 1);
+      waiter.refuse(new DatabaseQueueTimeoutError(this.describe(waitedMs)));
+    });
+  }
+
+  get waiting(): number { return this.waiters.length; }
+
+  acquire(request: string): Promise<ConnectionHolder> {
+    if (this.holders.size < this.capacity && !this.waiters.length) return Promise.resolve(this.hold(request));
+    return new Promise<ConnectionHolder>((resolve, reject) => {
+      const waiter: ConnectionWaiter = { request, admit: resolve, refuse: reject };
+      this.waiters.push(waiter);
+      this.deadlines.add(waiter);
+    });
+  }
+
+  release(holder: ConnectionHolder): void {
+    if (!this.holders.delete(holder)) return;
+    const next = this.waiters.shift();
+    if (!next) return;
+    this.deadlines.delete(next);
+    next.admit(this.hold(next.request));
+  }
+
+  private hold(request: string): ConnectionHolder {
+    const holder = { request, since: performance.now() };
+    this.holders.add(holder);
+    return holder;
+  }
+
+  /** "waited 5.0 s for one of 8 connections, held by 5× (transaction) (longest 6.2 s), 3× "SELECT …" (longest 5.1 s); 40 more waiting". */
+  private describe(waitedMs: number): string {
+    const now = performance.now();
+    const held = new Map<string, { count: number; longest: number }>();
+    for (const { request, since } of this.holders) {
+      const key = request.replace(/\s+/g, ' ').trim().slice(0, 120);
+      const entry = held.get(key) ?? { count: 0, longest: 0 };
+      entry.count++; entry.longest = Math.max(entry.longest, now - since);
+      held.set(key, entry);
+    }
+    const holders = [...held].sort((a, b) => b[1].longest - a[1].longest).slice(0, 3)
+      .map(([request, { count, longest }]) => `${count}× ${request === '(transaction)' ? request : `"${request}"`} (longest ${seconds(longest)})`);
+    return `waited ${seconds(waitedMs)} for one of ${this.capacity} connections, held by ${holders.join(', ') || 'nothing'}`
+      + (this.waiters.length ? `; ${this.waiters.length} more waiting` : '');
+  }
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
 /** `running`: the statements in flight, so a callback that returns under one
  * of them can be told which (`transaction`). */
@@ -161,6 +243,7 @@ export class AsyncPostgres {
   private readonly admittedRequests = new Map<string, number>();
   private readonly maxPending: number;
   readonly maxConnections: number;
+  private readonly connections: ConnectionGate;
 
   constructor(url: string, options: { max?: number; maxPending?: number; admissionWaitMs?: number; statementTimeoutMs?: number; reachWaitMs?: number } = {}) {
     this.maxPending = options.maxPending ?? DATABASE_MAX_PENDING;
@@ -170,9 +253,10 @@ export class AsyncPostgres {
       throw new Error('database pool and admission limits must be positive integers');
     this.pool = new PatientPool({ connectionString: url, max: this.maxConnections, application_name: 'karmax',
       ...(options.reachWaitMs !== undefined ? { reachWaitMs: options.reachWaitMs } : {}),
-      connectionTimeoutMillis: options.admissionWaitMs ?? DATABASE_ADMISSION_WAIT_MS, idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: DATABASE_CONNECT_TIMEOUT_MS, idleTimeoutMillis: 30_000,
       statement_timeout: options.statementTimeoutMs ?? 15_000,
       types: { getTypeParser: (oid, format) => oid === 20 || oid === 1700 ? Number : types.getTypeParser(oid, format) } });
+    this.connections = new ConnectionGate(this.maxConnections, options.admissionWaitMs ?? DATABASE_ADMISSION_WAIT_MS);
     this.pool.on('error', error => console.error('[postgres] idle connection failed:', error.message));
     keepLostConnectionsCaught(this.pool);
   }
@@ -184,7 +268,22 @@ export class AsyncPostgres {
   }
 
 
-  get stats() { return { pending: this.pending, connections: this.pool.totalCount, waiting: this.pool.waitingCount }; }
+  get stats() { return { pending: this.pending, connections: this.pool.totalCount, waiting: this.connections.waiting + this.pool.waitingCount }; }
+
+  /** A connection of the pool for `request`, once one of `maxConnections` is free. */
+  private async checkout(request: string): Promise<{ client: PoolClient; release: (error?: Error) => void }> {
+    const holder = await this.connections.acquire(request);
+    let client: PoolClient;
+    try { client = await this.pool.connect(); }
+    catch (error) { this.connections.release(holder); throw databaseFailure(error); }
+    let released = false;
+    return { client, release: (error) => {
+      if (released) return;
+      released = true;
+      client.release(error);
+      this.connections.release(holder);
+    } };
+  }
 
   private async admitted<T>(request: string, operation: () => Promise<T>): Promise<T> {
     if (this.closed) throw new Error('database is closed');
@@ -222,8 +321,19 @@ export class AsyncPostgres {
     if (translated.skip) return { rows: [], rowCount: 0 };
     const execute = async () => {
       try {
-        const result = await phase('db', () => (scope?.client ?? this.pool).query<T>(translated.sql!, translated.forcedParams ?? params));
-        return result;
+        return await phase('db', async () => {
+          if (scope) return scope.client.query<T>(translated.sql!, translated.forcedParams ?? params);
+          const { client, release } = await this.checkout(sql);
+          try {
+            const result = await client.query<T>(translated.sql!, translated.forcedParams ?? params);
+            release();
+            return result;
+          } catch (error) {
+            // As the pool's own query() does: a connection whose statement failed is not reused.
+            release(error instanceof Error ? error : new Error(String(error)));
+            throw error;
+          }
+        });
       } catch (error) {
         if (!scope) throw databaseFailure(error);
         // PostgreSQL aborts the transaction after any statement error, even if
@@ -256,7 +366,7 @@ export class AsyncPostgres {
       return operation();
     }
     return phase('db.tx', () => this.admitted('(transaction)', async () => {
-      const client = await this.pool.connect().catch(error => { throw databaseFailure(error); });
+      const { client, release } = await this.checkout('(transaction)');
       const scope: TransactionScope = { client, active: true, pending: 0, running: new Set() };
       let broken: Error | undefined;
       try {
@@ -277,7 +387,7 @@ export class AsyncPostgres {
         try { await client.query('ROLLBACK'); }
         catch (rollback) { broken = rollback instanceof Error ? rollback : new Error(String(rollback)); }
         throw databaseFailure(error);
-      } finally { client.release(broken); }
+      } finally { release(broken); }
     }));
   }
 

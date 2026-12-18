@@ -18,6 +18,7 @@ import { AuthorizationService } from '../platform/authorization.js';
 import { GitHubAppService } from '../integrations/github-app.js';
 import { startGithubUsageFlush } from '../integrations/github-http.js';
 import { createExecutionServices } from './execution-services.js';
+import { watchProcessStalls } from './stall-watch.js';
 import { assertDataEpoch } from '../config/data-epoch.js';
 import type { ExternalWorkflowRef } from '../packages/bundle.js';
 
@@ -45,6 +46,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
   let store: Store | undefined;
   let closeClient: (() => Promise<void>) | undefined;
   let githubCalls: { stop(): Promise<void> } | undefined;
+  let stallWatch: { stop(): Promise<void> } | undefined;
   let closed = false;
   let ownership = true;
   const releaseOwnership = () => { if (ownership) { ownership = false; release(); } };
@@ -55,6 +57,7 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
     // until cleanup completes; the outer supervisor bounds a stuck shutdown.
     try {
       await githubCalls?.stop().catch(() => undefined);
+      await stallWatch?.stop().catch(() => undefined);
       const results = await Promise.allSettled([closeClient?.(), store?.close()]);
       const failed = results.find(result => result.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
@@ -90,6 +93,8 @@ export async function createActivityWorkerRuntime(): Promise<WorkerProcessRuntim
     githubCalls = startGithubUsageFlush((meter, n) => counted.countServiceUsage(meter, Date.now(), n));
     const services = await createExecutionServices({ store, client, broker, githubApp, p, deployment,
       provider: defaultProvider().provider, coordinationDirectory: path.join(p.state, 'world-coordination') });
+    // What freezes this process's event loop, named while it does (src/runtime/stall-watch.ts).
+    stallWatch = watchProcessStalls('worker');
     const { worlds, adapters, profiles, tokens, checkpoints, runners, payments,
       paymentRegistry, configHomes, resources, objectStore, providerConnections, histories } = services;
     // World setup's side of ready images (choose, use); the primary's sweep builds them.
