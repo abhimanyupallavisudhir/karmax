@@ -198,6 +198,15 @@ touch "$ENV_FILE"; cmd_restart`, { minutes: '30' });
   const off = run(`need_docker() { :; }; require_sealed_secrets_open() { :; }; wait_ready() { :; }; touch "$ENV_FILE"; cmd_restart`);
   expect(off.stdout).toContain('No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off)');
   expect(off.calls).toContain('dc up -d --force-recreate --no-build app');
+  // Another service restarts in place, as before; `restart app` is the app's drain.
+  const deriver = run(`need_docker() { :; }; touch "$ENV_FILE"; cmd_restart deriver`, { minutes: '30' });
+  expect(deriver.status, deriver.stderr).toBe(0);
+  expect(deriver.drainer).toBe('');
+  expect(deriver.calls).toContain('dc restart deriver');
+  expect(deriver.calls).not.toContain('dc up');
+  const app = run(`need_docker() { :; }; require_sealed_secrets_open() { :; }; wait_ready() { :; }
+touch "$ENV_FILE"; cmd_restart app`, { minutes: '30' });
+  expect(app.drainer).toBe('old');
 });
 
 it('keeps an earlier drainer finishing its turns when `up` leaves the app as it is', () => {
@@ -241,6 +250,8 @@ it('replaces the app only through up_stack, apart from the stops that must not d
     'cmd_rotate_vault_key: dc up': 3, 'cmd_rotate_vault_key: dc stop': 1,
     // Back on the plain secrets after a failed seal, beside the drainer if there is one.
     'cmd_seal_secrets: dc up': 1,
+    // `restart SERVICE` for another service restarts it in place; the app goes through up_stack.
+    'cmd_restart: dc restart': 1,
     // `down` (in the command switch after usage) stops everything, as asked.
     'usage: dc down': 1,
   });
