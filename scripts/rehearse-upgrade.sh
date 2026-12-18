@@ -29,7 +29,8 @@
 # --by up replaces the app without a release, as an operator's edit does
 # (2026-12-18: KARMAX_DERIVER=on and `karmax up` restarted 5 turns): step d
 # edits .turnkey.env and runs FROM's own `deploy/karmax up` instead of the
-# update. Use it with --from and --to the same revision, the one under test.
+# update. Use it with --from and --to the same revision, the one under test
+# (FROM's script is the one that runs).
 #
 # Nothing reaches production or spends credit: the stack is its own Compose
 # project, agents are the mock, worlds come from a local E2B stand-in
@@ -91,7 +92,7 @@ say() { printf '\n== %s\n' "$*"; }
 
 FROM_SHA=$(git -C "$SOURCE_REPO" rev-parse --verify "$FROM^{commit}") || die "unknown --from revision: $FROM"
 TO_SHA=$(git -C "$SOURCE_REPO" rev-parse --verify "$TO^{commit}") || die "unknown --to revision: $TO"
-[ "$FROM_SHA" != "$TO_SHA" ] || die "--from and --to are the same commit ($FROM_SHA)"
+[ "$FROM_SHA" != "$TO_SHA" ] || [ "$BY" = up ] || die "--from and --to are the same commit ($FROM_SHA)"
 WORK=${WORK:-${TMPDIR:-/tmp}/karmax-rehearsal-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$WORK/logs"
 WORK=$(CDPATH='' cd -- "$WORK" && pwd)
