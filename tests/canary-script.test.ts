@@ -206,6 +206,21 @@ describe('the canary report', () => {
     expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
   });
 
+  // Deploy run 50258955665 (abe77d45, 2026-12-18): Haiku revealed the item and hashed it right, but replied with the
+  // first 12 hex characters, not 16 ("HASH=857f6ec6e9d9" for 857f6ec6e9d9413d). Any correct prefix long enough not to be
+  // guessed proves turn 2 read the granted value, which is all the scenario tests; a wrong or too short one still fails.
+  it('grant-turn2 accepts a correct hash prefix of any unguessable length', () => {
+    const called = [{ type: 'agent.activity', payload: { kind: 'tool', phase: 'completed', title: 'get_credential' } }];
+    const expected = '857f6ec6e9d9413d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a69788796a5b4c3d2e1';
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9413d', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: `HASH=${expected}`, events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=`857F6EC6E9D9413D`', events: called, expected })).toBeUndefined();
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec', events: called, expected }), 'too short to prove anything').toContain('read a different value');
+    expect(grantTurn2Finding({ text: 'HASH=857f6ec6e9d9413e', events: called, expected })).toContain('read a different value');
+    expect(grantTurn2Finding({ text: 'HASH=', events: called, expected })).toContain('read a different value');
+  });
+
   // Run 47305117946 (1300 lines) and Deploy run 47791635456 (1000 lines) asked for more than one response holds: on
   // Haiku a line costs ~49 output tokens (16,000 tokens held 0001–0333), so the reply was cut and "Continue."d, and
   // passed only when the model carried on cleanly. It restarted at 0001 instead, and long-step failed.

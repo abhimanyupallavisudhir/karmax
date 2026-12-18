@@ -125,13 +125,20 @@ export function chainPrompts({ runId, shopId, item, avatar, mcp }) {
 /**
  * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
  * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
- * the steps (SECRET_TOOL_NAMES), so the call itself is the evidence.
+ * the steps (SECRET_TOOL_NAMES), so the call itself is the evidence. `expected` is the value's whole SHA-256: the reply
+ * passes with any prefix of it at least HASH_PROOF_HEX long, since that many correct hex characters cannot be guessed
+ * (one chance in 2^32) and so prove turn 2 read the granted value. The 16 asked for are not the point: Haiku replied
+ * with 12 correct ones (Deploy run 50258955665), the model's slip and nothing of tavya's.
  */
+export const HASH_PROOF_HEX = 8;
 export function grantTurn2Finding({ text, events, expected }) {
   const called = events.some((event) => event?.type === 'agent.activity' && event.payload?.kind === 'tool' && /get_credential/.test(String(event.payload.title ?? '')));
   if (!called) return `the agent never called get_credential, so the grant was not tried: ${JSON.stringify(text.slice(0, 300))}`;
   if (/NOTGRANTED=/i.test(text)) return `turn 2 could not use its granted item: ${JSON.stringify(text.slice(0, 300))}`;
-  if (!includes(text, expected)) return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${expected}`;
+  const said = /HASH=\s*`?([0-9a-f]*)/i.exec(text)?.[1].toLowerCase() ?? '';
+  if (said.length < HASH_PROOF_HEX || !String(expected).toLowerCase().startsWith(said)) {
+    return `turn 2 read a different value: ${JSON.stringify(text.slice(0, 200))}, not HASH=${String(expected).slice(0, 16)}`;
+  }
   return undefined;
 }
 
@@ -479,7 +486,7 @@ export const SCENARIOS = [
         ].join('\n'));
         const reply = await s.waitForReply(t.id, 'the hash', (text) => /HASH=|NOTGRANTED=/i.test(text), { after: before, timeoutMs: 8 * 60_000 });
         const events = await s.api.get(`/api/tasks/${t.id}/events?since=0&limit=1000`);
-        const finding = grantTurn2Finding({ text: textOf(reply), events: Array.isArray(events) ? events : events?.events ?? [], expected: sha256(value).slice(0, 16) });
+        const finding = grantTurn2Finding({ text: textOf(reply), events: Array.isArray(events) ? events : events?.events ?? [], expected: sha256(value) });
         if (finding) fail(finding);
       });
     },
