@@ -36,19 +36,26 @@ beforeAll(async () => {
   work = await import('../src/agent/work-environment.js');
 });
 const children: ChildProcess[] = [];
+const AGENTS = path.join(HOME, 'state', 'agents');
+const CODEX_HOME = path.join(HOME, 'codex-home');
 afterEach(async () => {
   for (const child of children.splice(0)) await stop(child);
+  // Each test starts from a clean volume: a namespace's number is reused once
+  // it is freed, so an earlier test's records could carry the next one's name.
+  fs.rmSync(AGENTS, { recursive: true, force: true });
+  fs.rmSync(CODEX_HOME, { recursive: true, force: true });
+  liveness.resetProcessLivenessForTests();
 });
 afterAll(() => fs.rmSync(HOME, { recursive: true, force: true }));
 
-const CODEX_HOME = path.join(HOME, 'codex-home');
 const WORLD = 'task_other_container';
 
-interface Other { child: ChildProcess; pid: number; ns: string; agentPid: number; profile: string }
+interface Other { child: ChildProcess; pid: number; ns: string; agentPid: number; record: string; profile: string }
 
 /** A process in another pid namespace that does what a draining app's turn
  * does on the shared volume: pins a world, registers an agent it spawned, and
- * writes a Codex work profile. It reports what it did and waits. */
+ * writes a Codex work profile. It reports what it did, once its agent record
+ * is on the volume, and waits. */
 async function otherContainer(): Promise<Other> {
   const src = (file: string) => JSON.stringify(new URL(`../src/${file}`, import.meta.url).href);
   const code = `
@@ -62,11 +69,18 @@ async function otherContainer(): Promise<Other> {
     await shared.holdAccess(${JSON.stringify(WORLD)});
     const agent = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
     registerAgent({ pid: agent.pid, cmd: 'sleep', owner: process.pid, startedAt: Date.now() });
+    // registerAgent never fails a turn over its record: make sure it is there before reporting.
+    const record = agent.pid + '@' + pidNamespace() + '.json';
+    const recordFile = ${JSON.stringify(AGENTS)} + '/' + record;
+    for (let waited = 0; !fs.existsSync(recordFile); waited += 50) {
+      if (waited >= 10_000) { console.error('no agent record at ' + recordFile); process.exit(3); }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     fs.mkdirSync(${JSON.stringify(CODEX_HOME)}, { recursive: true });
     codexWorkProfile({ profile: { provider: 'codex' }, secretEnv: { WORK_SECRET: 'x' },
       resolvedAuth: { configHome: ${JSON.stringify(CODEX_HOME)} } });
     const profile = fs.readdirSync(${JSON.stringify(CODEX_HOME)}).find((name) => name.startsWith('karmax-work-' + process.pid + '-'));
-    console.log(JSON.stringify({ pid: process.pid, ns: pidNamespace(), agentPid: agent.pid, profile }));
+    console.log(JSON.stringify({ pid: process.pid, ns: pidNamespace(), agentPid: agent.pid, record, profile }));
     // Ends when the test closes its input: the test cannot signal a process sudo started.
     process.stdin.resume();
     process.stdin.on('end', () => process.exit(0));
@@ -131,13 +145,15 @@ withNamespaces('processes of two pid namespaces on one data volume', () => {
 
   it('leaves the other namespace\'s agent records and work profiles alone while it lives, and clears them after', async () => {
     const other = await otherContainer();
-    const records = () => fs.readdirSync(path.join(HOME, 'state', 'agents')).filter((name) => name.endsWith(`@${other.ns}.json`));
-    expect(records()).toHaveLength(1);
+    // Only this child's own record: <agent pid>@<its namespace>.
+    const recorded = () => fs.existsSync(path.join(AGENTS, other.record));
+    expect(other.record).toBe(`${other.agentPid}@${other.ns}.json`);
+    expect(recorded()).toBe(true);
     expect(other.profile).toMatch(new RegExp(`-n${other.ns}-`));
 
     const reaped = custody.reapOrphans();
     expect(reaped.skipped).toBeGreaterThanOrEqual(1);
-    expect(records()).toHaveLength(1);
+    expect(recorded()).toBe(true);
     expect(work.sweepCodexWorkProfiles(CODEX_HOME)).toBe(0);
     expect(fs.existsSync(path.join(CODEX_HOME, other.profile))).toBe(true);
 
@@ -146,13 +162,14 @@ withNamespaces('processes of two pid namespaces on one data volume', () => {
     const after = custody.reapOrphans();
     // Cleared without a signal: the other namespace's pids name nothing here.
     expect(after.reaped).toBe(0);
-    expect(records()).toHaveLength(0);
+    expect(recorded()).toBe(false);
     expect(work.sweepCodexWorkProfiles(CODEX_HOME)).toBe(1);
+    expect(fs.existsSync(path.join(CODEX_HOME, other.profile))).toBe(false);
   });
 
   it('keeps two namespaces\' records of the same pid apart', () => {
     const pid = 4242;
-    const elsewhere = path.join(HOME, 'state', 'agents', `${pid}@1.json`);
+    const elsewhere = path.join(AGENTS, `${pid}@1.json`);
     fs.mkdirSync(path.dirname(elsewhere), { recursive: true });
     fs.writeFileSync(elsewhere, JSON.stringify({ pid, cmd: 'sleep', owner: 7, ownerNs: '1', ownerStart: '1', startedAt: Date.now(),
       custodyId: crypto.randomUUID(), taskId: 't' }));
