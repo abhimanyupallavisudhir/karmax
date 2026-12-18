@@ -118,24 +118,24 @@ let flatAt = (await setup.restic.treeAt(repository, await newest(), corpus.folde
 const measures: Record<string, { runs?: number; measure: (resources: Service) => Promise<string> }> = {
   upload10kFlat: { measure: async (resources) => {
     const at = `${flatAt}/upload-${Date.now()}-${unique++}.bin`;
-    const { revisionId } = await resources.changeFiles(attachmentId!, [{ op: 'write', path: at, source: tenKb('f') }], { actor: 'bench', via: 'files' });
+    const { revisionId } = await resources.changeFiles(attachmentId!, [{ op: 'write', path: at, source: tenKb('f') }], { actor: 'user:bench', via: 'files' });
     return `version ${revisionId.slice(-6)}`;
   } },
   upload10kDeep: { measure: async (resources) => {
     const at = `sources/s05/b10/v07/upload-${Date.now()}-${unique++}.bin`;
-    const { revisionId } = await resources.changeFiles(attachmentId!, [{ op: 'write', path: at, source: tenKb('d') }], { actor: 'bench', via: 'files' });
+    const { revisionId } = await resources.changeFiles(attachmentId!, [{ op: 'write', path: at, source: tenKb('d') }], { actor: 'user:bench', via: 'files' });
     return `version ${revisionId.slice(-6)}`;
   } },
   burst300: { runs: 1, measure: async (resources) => {
     const before = (await store.listResourceRevisions(attachmentId!)).length;
     const stamp = Date.now();
     await Promise.all(Array.from({ length: 300 }, (_, i) => resources.changeFiles(attachmentId!,
-      [{ op: 'write', path: `photos/burst-${stamp}/${i}.jpg`, source: tenKb('p') }], { actor: 'bench', via: 'files' })));
+      [{ op: 'write', path: `photos/burst-${stamp}/${i}.jpg`, source: tenKb('p') }], { actor: 'user:bench', via: 'files' })));
     return `300 uploads, ${(await store.listResourceRevisions(attachmentId!)).length - before} versions`;
   } },
   moveFolder: { runs: 1, measure: async (resources) => {
     const to = flatAt === corpus.folders.flat ? 'flat-moved' : corpus.folders.flat;
-    await resources.changeFiles(attachmentId!, [{ op: 'move', from: flatAt, to }], { actor: 'bench', via: 'files' });
+    await resources.changeFiles(attachmentId!, [{ op: 'move', from: flatAt, to }], { actor: 'user:bench', via: 'files' });
     const from = flatAt;
     flatAt = to;
     return `${from} (100k files) → ${to}`;
@@ -150,7 +150,7 @@ const measures: Record<string, { runs?: number; measure: (resources: Service) =>
     }
     const started = performance.now();
     await resources.changeFiles(attachmentId!, [{ op: 'write', path: `media/upload-2g-${Date.now()}.bin`, source: () => fs.createReadStream(source, { highWaterMark: 4 * MiB }) }],
-      { actor: 'bench', via: 'files' });
+      { actor: 'user:bench', via: 'files' });
     return `${(2 * 1024 / ((performance.now() - started) / 1000)).toFixed(0)} MiB/s`;
   } },
   tailAfter: { measure: async (resources) => {
