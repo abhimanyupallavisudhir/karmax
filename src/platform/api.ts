@@ -139,7 +139,7 @@ import { applyEnvironmentChange, changedFieldsWords, changesNothing, editedField
 import { EnvironmentChangeFollower } from './environment-change-checks.js';
 import type { BuildConnections } from '../world/environment-build-start.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
-import { McpElicitations, type McpElicitation } from './mcp-elicitations.js';
+import { McpElicitations, elicitationAnswers, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
 import { computerlessModelNeed } from '../agent/computerless.js';
 import { elicitationFields } from '../mcp/elicitation.js';
@@ -5705,8 +5705,11 @@ export class KarmaxApi {
         const waitingOn = may ? undefined : decision.allow ? await elicitationDecidersText({ store: this.deps.store,
           people: async () => 'userId' in deciders ? [deciders.userId] : (await this.authz.holders(r.organizationId, [{ capabilities: [deciders.capability],
             ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
+        // Its one-click answers (a browser card's Allow and Deny), through its own route, for its item and For you rows.
+        const answers = may ? elicitationAnswers(r) : undefined;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
-          ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
+          ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}),
+          ...(answers ? { actions: answers } : {}) };
       }
       case 'spend': {
         // A person's card: its owner (or the Authorizer they chose for it) alone decides — never payment:write;
@@ -5717,7 +5720,18 @@ export class KarmaxApi {
           request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
         const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
-        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
+        // Its answers are the task page's (src/agent/runtime.ts requestSpend): Approve (Retry once funded), on a person's
+        // card also Always, and Deny — each through the spend's own route, which keeps every rule (budgets, the card's owner).
+        const route = `/api/payments/requests/${encodeURIComponent(raw.request.id)}`;
+        const funding = raw.request.status === 'needs_funding';
+        const actions = decide.allow ? [
+          { label: funding ? 'Retry' : 'Approve', primary: true, route: { method: 'POST' as const, path: `${route}/approve`, body: {} },
+            ...(funding ? { tip: 'Once the card is funded' } : {}) },
+          ...(!funding && card?.scope === 'user' ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/approve`, body: { always: true } },
+            tip: 'This task’s person may pay with this card from now on, without asking' }] : []),
+          { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }] : undefined;
+        return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}),
+          ...(actions ? { actions } : {}) };
       }
       case 'relay': {
         // A person's computer: they alone (or the Authorizer they chose) decide (wiki features/browsing-relay).

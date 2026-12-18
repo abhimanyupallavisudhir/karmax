@@ -10454,7 +10454,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
 // view update: a working agent moves its view on several times a second, and
 // the asks of #904 blinked out and reloaded faster than anyone could click them.
 // While they reload the row keeps showing the ones it has, so nothing jumps.
-const rowDecisions = new Map(); // taskId → { key, credential, permission, authorization, repository, connections, items }
+const rowDecisions = new Map(); // taskId → { key, credential, permission, authorization, repository, connections, asks, items }
 const rowDecisionLoads = new Map();
 const rowAskVersions = new Map(); // taskId → its approval events seen
 let rowAskEpoch = 0; // a stream that dropped may have missed some
@@ -10462,13 +10462,17 @@ const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
 // (`avatar.decision-called|missing`: an Authorizer called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
-const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
+const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^mcp\.elicitation-(?:requested|resolved|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
 }
 /** Whether the signed-in person can connect an account for this request (connectionRows' rule). */
 function rowCanConnect(c, userId) { return typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? c.canManage === true : c.ownerId === userId; }
-function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess; }
+function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess || row.dataset.ask; }
+// The requests a row answers from its task's Status asks (their `actions`, each the request's own route; wiki
+// features/task-status § Answers on the item): browser cards and apps' questions, spends, browsing through a
+// person's computer, environment changes. The other kinds have their own row answers above.
+const ROW_STATUS_ASK_KINDS = new Set(['elicitation', 'spend', 'relay', 'environment']);
 function rowOrganizationId(t) {
   return projectById(t.projectId)?.organizationId || S.searchResult?.projects?.find((p) => p.id === t.projectId)?.organizationId || S.organizationId;
 }
@@ -10543,13 +10547,21 @@ function rowAskDecisionsHtml(t) {
     ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
       <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
+    // Answered with its Status item's own answers; an app's form or page is answered on the task page.
+    ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
+      && (item.actions?.length || item.kind === 'elicitation')).map((item) => {
+      const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+      const answers = (item.actions || []).map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-ask-act="${index}"${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('');
+      return `<div class="row-decision" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers || '<span class="task-sub">Open to answer</span>'}</span></div>`;
+    }),
   ];
   // Out of date and with nothing to show, it still holds its place: the reload
   // it asks for may bring a new ask (#955: the row's next request never showed).
   if (!decisions.length) return stale ? `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-stale></div>` : '';
   // An answer on its way keeps its buttons pressed through a repaint.
   const shown = decisions.slice(0, 2).map((html) => {
-    const id = html.match(/data-(?:vreq|preq|areq|raccess)="([^"]*)"/)?.[1];
+    const id = html.match(/data-(?:vreq|preq|areq|raccess|ask)="([^"]*)"/)?.[1];
     return id && rowAnswering.has(id) ? html.replace(/<button /g, '<button disabled ') : html;
   });
   return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
@@ -10561,16 +10573,17 @@ async function loadRowDecisions(t) {
   const query = `taskId=${encodeURIComponent(t.id)}&organizationId=${encodeURIComponent(organizationId || '')}`;
   const load = { key };
   const promise = (async () => {
-    const [credential, permission, authorization, repository, connections] = await Promise.all([
+    const [credential, permission, authorization, repository, connections, status] = await Promise.all([
       api(`/api/vault/requests?${query}`).catch(() => []), api(`/api/permission-requests?${query}`).catch(() => []),
       api(`/api/authorization-requests?${query}`).catch(() => []), api(`/api/repository-access-requests?${query}`).catch(() => []),
-      api(`/api/connections?${query}`).catch(() => [])]);
+      api(`/api/connections?${query}`).catch(() => []), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
     const items = credential.some((request) => request.status === 'pending')
       || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
       ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), items });
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind));
+    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -10641,6 +10654,24 @@ function wireRowAsks(root = $('#main')) {
     wireRepositoryAccessRequestActions(box, organizationId, done, failed);
     // A connection settles when its sign-in does: its own events reload the row.
     wireConnectionActions(box, organizationId, resolved);
+    // A Status ask's answer: exactly the call its item makes (answerTodo).
+    box.querySelectorAll('[data-ask] [data-ask-act]').forEach((button) => button.addEventListener('click', async () => {
+      const row = button.closest('[data-ask]');
+      const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
+      if (!action?.route?.path) return failed(row);
+      button.disabled = true;
+      const feedback = beginActionFeedback(button);
+      let ok = false;
+      try {
+        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+        ok = true;
+        toast(answeredText(action));
+        await done(undefined, row);
+      } catch (error) {
+        failed(row);
+        toast(plainError(error), true);
+      } finally { finishActionFeedback(feedback, ok); }
+    }));
   });
   root.querySelectorAll('[data-row-quick]:not([data-wired])').forEach((box) => {
     box.dataset.wired = '1';
@@ -22559,6 +22590,12 @@ async function dismissTodo(v, item) {
   await refreshTask('todos');
 }
 
+// What an answer did, in a word: Denied, Declined, Applied, Approved — else Allowed.
+function answeredText(action) {
+  const label = String(action?.label || '');
+  return /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : 'Allowed';
+}
 // A request answered on its item (its `actions`): the request's own route.
 async function answerTodo(v, item, index, button) {
   const action = item?.actions?.[index];
@@ -22567,7 +22604,7 @@ async function answerTodo(v, item, index, button) {
   try {
     await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
     todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
-    toast(action.label === 'Decline' ? 'Declined' : 'Allowed');
+    toast(answeredText(action));
   } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
   await refreshTask('todos');
 }

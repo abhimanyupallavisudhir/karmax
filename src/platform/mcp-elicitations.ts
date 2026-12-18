@@ -620,3 +620,31 @@ export async function openElicitations(store: Pick<Store, 'kvEntries'>, taskId: 
 }
 
 export { elicitationFields };
+
+/** A browser card's Allow, by what it asks: a site from now on, another person's task for as long as it runs, or one action
+ * (the task page's own words, web/app.js BROWSER_ASK_ALLOW; wiki features/browser-extension § Cards). */
+export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action', { label: string; tip: string }>> = {
+  site: { label: 'Allow site', tip: 'Agents may use this site in your browser from now on. Change it in the extension or Profile → Personal.' },
+  share: { label: 'Allow for this task', tip: 'This task may use your browser until it ends.' },
+  action: { label: 'Allow once', tip: 'Only this action, this once.' },
+};
+
+/**
+ * The answers a card takes in one click, each through its own answer route
+ * (POST /api/tasks/:id/elicitations/:id), for wherever it is answered away from
+ * its task (its Status item, a For you row): a browser card's Allow and Deny, an
+ * app's plain confirmation (a form with no fields) Accept and Decline. A form
+ * to fill or a page to open is answered on the task page: none.
+ */
+export function elicitationAnswers(record: Pick<McpElicitation, 'id' | 'taskId' | 'source' | 'request'>):
+  Array<{ label: string; primary?: boolean; tip?: string; route: { method: 'POST'; path: string; body: { action: 'accept' | 'decline' } } }> | undefined {
+  if (record.request.mode !== 'form' || Object.keys(record.request.requestedSchema?.properties ?? {}).length) return undefined;
+  const path = `/api/tasks/${encodeURIComponent(record.taskId)}/elicitations/${encodeURIComponent(record.id)}`;
+  const route = (action: 'accept' | 'decline') => ({ method: 'POST' as const, path, body: { action } });
+  if (record.source.kind === 'browser') {
+    const kind = record.source.connectionId.match(/^browser-(site|share|action):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
+    const allow = BROWSER_CARD_ALLOW[kind ?? 'action'];
+    return [{ label: allow.label, primary: true, tip: allow.tip, route: route('accept') }, { label: 'Deny', route: route('decline') }];
+  }
+  return [{ label: 'Accept', primary: true, route: route('accept') }, { label: 'Decline', route: route('decline') }];
+}
