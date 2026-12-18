@@ -268,6 +268,25 @@ describe('every kind of decision in the catalogue reaches the to-do list', () =>
     }
   }, 60_000);
 
+  it('the kinds For you answers through their items carry one-click answers for their decider alone (task #1567)', async () => {
+    const answers: Record<string, unknown> = {};
+    for (const kind of ['elicitation', 'spend', 'relay', 'environment'] as const) {
+      const f = await fixture();
+      await seedEveryKind(f, kind);
+      const read = async (user: string) => (await f.api.listTodos(await f.tokenFor(user), f.task.id)).items.find((item) => item.kind === kind);
+      const decider = await read('user:owner');
+      answers[kind] = { owner: decider?.actions?.map((action) => `${action.label} ${action.route.method} ${action.route.path.replace(f.task.id, ':task')} ${JSON.stringify(action.route.body ?? {})}`),
+        dev: (await read('user:dev'))?.actions };
+    }
+    expect(answers).toEqual({
+      // An app's plain confirmation (a browser card: tests/for-you-request-answers.test.ts).
+      elicitation: { owner: ['Accept POST /api/tasks/:task/elicitations/el_1 {"action":"accept"}', 'Decline POST /api/tasks/:task/elicitations/el_1 {"action":"decline"}'], dev: undefined },
+      spend: { owner: [expect.stringMatching(/^Approve POST \/api\/payments\/requests\/[^/]+\/approve \{\}$/), expect.stringMatching(/^Deny POST \/api\/payments\/requests\/[^/]+\/deny \{\}$/)], dev: undefined },
+      relay: { owner: ['Allow POST /api/relay/requests/rrq_1/allow {}', 'Always POST /api/relay/requests/rrq_1/allow {"always":true}', 'Decline POST /api/relay/requests/rrq_1/deny {}'], dev: undefined },
+      environment: { owner: ['Apply POST /api/tasks/:task/environment-changes/env_1/apply {}', 'Decline POST /api/tasks/:task/environment-changes/env_1/decline {}'], dev: undefined },
+    });
+  }, 60_000);
+
   it('every request event tavya raises is a kind of the catalogue, with a label and a ✕ rule', () => {
     const covered = new Set(Object.values(DECISION_KINDS).flatMap((info) => info.events));
     const raised = new Set<string>();

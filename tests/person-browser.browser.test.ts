@@ -191,6 +191,18 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     await api('POST', `/api/tasks/${task.id}/elicitations/${card.id}`, { action });
     return card;
   };
+  /** A card answered from For you (task #1567): its row offers the task page's own answers, in one click. */
+  const forYouCard = (page: Page, match: RegExp) => page.locator('.task-row', { hasText: 'Buy the thing' }).locator('[data-ask]', { hasText: match });
+  const answerFromForYou = async (page: Page, match: RegExp, label: string, shotName?: string) => {
+    let card: any;
+    await expect.poll(async () => (card = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 30_000 }).toBe(true);
+    const row = forYouCard(page, match);
+    await row.getByRole('button', { name: label, exact: true }).waitFor({ timeout: 10_000 });
+    if (shotName) { await page.waitForTimeout(300); await shot(page, shotName); }
+    await row.getByRole('button', { name: label, exact: true }).click();
+    await row.waitFor({ state: 'detached', timeout: 10_000 });
+    return card;
+  };
   let seen = 0;
   const turn = async (text?: string) => {
     if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
@@ -216,7 +228,12 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await view()).status).toBe('active');
   await expect.poll(asking, { timeout: 5_000 }).toEqual([expect.objectContaining({ urgency: 'high' })]);
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).toMatch(/Needs you: approval[\s\S]*high/);
-  const siteCard = await answer(/shop\.test/, 'accept', 'card-site');
+  // Its card is on the row, with the task page's answers (Allow site, Deny), and is answered there in one click.
+  await consoleShot('card-site');
+  await forYouCard(home, /shop\.test/).getByRole('button', { name: 'Allow site' }).waitFor({ timeout: 10_000 });
+  expect(await forYouCard(home, /shop\.test/).locator('button').allInnerTexts()).toEqual(['Allow site', 'Deny']);
+  const siteCard = await answerFromForYou(home, /shop\.test/, 'Allow site', 'for-you-site-card');
+  expect((await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)).toMatchObject({ status: 'accepted', decidedBy: expect.stringContaining(userId) });
   expect(siteCard.message).toMatch(/Let agents use \*\*shop\.test\*\*/);
   await expect.poll(asking, { timeout: 5_000 }).toEqual([]);
   await expect.poll(async () => (await forYouRow().count()) ? forYouRow().innerText() : '', { timeout: 5_000 }).not.toMatch(/Needs you: approval/);
@@ -264,15 +281,27 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await beside.close();
 
   // 3. "Place order" buys: refused until the person approves it on its card. Declined, it did not happen.
+  // For you on a phone shows the card too; answered elsewhere (here, on the task page's route), it leaves the row.
+  const phone = await context.newPage();
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.goto(`${url}/`);
   const order = tool({ action: 'click', uid: uid('Place order') });
-  const declined = answer(/Place order/, 'decline', 'card-place-order');
+  const declined = (async () => {
+    await forYouCard(phone, /Place order/).getByRole('button', { name: 'Allow once' }).waitFor({ timeout: 30_000 });
+    expect(await forYouCard(phone, /Place order/).locator('button').allInnerTexts()).toEqual(['Allow once', 'Deny']);
+    const card = await answer(/Place order/, 'decline', 'card-place-order');
+    await forYouCard(phone, /Place order/).waitFor({ state: 'detached', timeout: 10_000 });
+    return card;
+  })();
   let [refused] = await turn(order);
   await declined;
   expect(refused).toMatchObject({ status: 'refused', code: 'declined' });
   expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toEqual([]);
-  const approved = answer(/Place order/, 'accept');
+  // Approved from For you on the phone: the click happens, once.
+  const approved = answerFromForYou(phone, /Place order/, 'Allow once', 'for-you-action-card-phone');
   const [done] = await turn(order);
   const card = await approved;
+  await phone.close();
   expect(card.message).toMatch(/Click \*\*“Place order”\*\* on \*\*shop\.test\*\* in your browser\? It buys or pays/);
   expect(done).toMatchObject({ status: 'done', title: 'Ordered' });
   expect(requests.filter((r) => r.startsWith('POST shop.test/order'))).toHaveLength(1);
