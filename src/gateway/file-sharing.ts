@@ -61,7 +61,8 @@ export class LinkUnavailable extends Error {
  * writes with their authority, on every request of an upload (CEO's re-review
  * of #1368, item 1). A Latest link whose file can't be followed now throws
  * `LinkUnavailable` (a 503 to try again: never a possibly wrong file), unless
- * its creator reads nothing, when it is nothing as before.
+ * its creator no longer opens it (reads nothing, or a data path without data),
+ * when it is nothing as before.
  */
 export async function publicFileLink(store: Store, id: string, now = Date.now(), options: { creators?: ShareCreators;
   /** Where a Latest link's file is now, or nothing (gone, or not known now): src/platform/file-link-follow.ts. */
@@ -75,8 +76,9 @@ export async function publicFileLink(store: Store, id: string, now = Date.now(),
     let path: string | undefined;
     try { path = await options.follow(link); }
     catch {
-      // Not known now. Only a link its creator still opens says so (try again); any other is as one that doesn't exist.
-      if (options.creators && !(await options.creators.reach(link.createdBy, link.projectId)).read) return;
+      // Not known now. Only a link its creator still opens says so (try again); any other is as one that doesn't exist:
+      // judged at the link's path, so a data link whose creator reads Git but no longer data is nothing too.
+      if (options.creators && !(await options.creators.opens(link.createdBy, link.projectId, link.path)).read) return;
       throw new LinkUnavailable();
     }
     if (path === undefined) return;

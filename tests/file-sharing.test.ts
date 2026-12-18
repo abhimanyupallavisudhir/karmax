@@ -798,6 +798,23 @@ describe('a share lasts only while its sharer can read what it shares (review 4a
     await f.restore();
     expect((await f.shared(latest, '/raw?path=guide.md')).text).toBe('## Guide\n');
   }, 180_000);
+
+  it('answers 404, not 503, for a Latest data-folder link that can\'t be followed now when its creator reads Git but no longer data (CEO, 18 Dec)', async () => {
+    const f = await withDana();
+    const latest = linkId((await f.link('site/data/raw', 'latest', {}, f.danaToken)).body.links.find((link: any) => link.kind === 'latest').url);
+    expect((await f.shared(latest, '/raw?path=pages/a.txt')).text).toBe('alpha\n');
+    const locate = vi.spyOn(FilesActivity.prototype, 'locate').mockRejectedValue(new Error('layout unreadable'));
+    try {
+      expect((await f.shared(latest)).status).toBe(503);
+      // Dana still reads the repository, not data: the link is as one that doesn't exist, whether or not its file can be followed.
+      await f.demote(['repository:read', 'project:read']);
+      expect((await f.shared(latest)).status).toBe(404);
+      expect((await fetch(`${f.server.url}/share/files/${latest}`)).status).toBe(404);
+    } finally { locate.mockRestore(); }
+    expect((await f.shared(latest)).status).toBe(404);
+    await f.restore();
+    expect((await f.shared(latest, '/raw?path=pages/a.txt')).text).toBe('alpha\n');
+  }, 180_000);
 });
 
 describe('Trash (C1): a restore brings back what its delete ended', () => {
