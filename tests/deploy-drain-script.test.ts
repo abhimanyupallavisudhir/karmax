@@ -14,6 +14,7 @@ import { afterEach, expect, it } from 'vitest';
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 const operator = fs.readFileSync(new URL('../deploy/karmax', import.meta.url), 'utf8');
+const git = (cwd: string, ...args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).stdout.trim();
 
 interface Installation {
   /** KARMAX_DEPLOY_DRAIN_MINUTES in .turnkey.env (unset: off). */
@@ -30,6 +31,12 @@ interface Installation {
   updateFails?: boolean;
   /** An earlier drainer: running or exited. */
   earlier?: 'running' | 'exited';
+  /** What Compose would run now, against the running app: the same configuration and image (default), another configuration (.turnkey.env edited), another image. */
+  wanted?: 'same' | 'config' | 'image';
+  /** A drainer from an earlier update still finishing its turns. */
+  draining?: boolean;
+  /** The running app image's revision is one this checkout knows (default), or not. */
+  knownRevision?: boolean;
 }
 
 /** Run `call` (shell) with the operator's functions and these stubs; returns what Docker was asked. */
@@ -37,21 +44,34 @@ function run(call: string, install: Installation = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-drain-script-')); roots.push(root);
   fs.mkdirSync(path.join(root, 'deploy'));
   fs.writeFileSync(path.join(root, 'deploy/.turnkey.env'), install.minutes ? `KARMAX_DEPLOY_DRAIN_MINUTES=${install.minutes}\n` : '');
+  // The checkout: the running release's commit, data epoch 6.
+  fs.writeFileSync(path.join(root, 'deploy/data-epoch'), '6\n');
+  git(root, 'init', '-q'); git(root, 'add', 'deploy/data-epoch');
+  git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'release');
+  const revision = install.knownRevision === false ? 'f'.repeat(40) : git(root, 'rev-parse', 'HEAD');
+  const wanted = install.wanted ?? 'same';
   const script = operator.slice(0, operator.indexOf('\nusage() {')) + `
 log() { printf '%s\\n' "$*" >> "$ROOT_DIR/calls"; }
 renamed=''
 dc() {
   log "dc $*"
   case "$*" in
-    "ps -q app") [ -n "$renamed" ] && printf 'old\\nnew\\n' || printf 'old\\n' ;;
+    "ps -q app") [ -n "$renamed" ] && printf 'old\\nnew\\n' || printf '${install.draining ? 'drainer\\n' : ''}old\\n' ;;
     "config --services") printf 'postgresql\\ntemporal\\napp\\ncaddy\\n' ;;
+    "config --hash app") echo 'app ${wanted === 'config' ? 'edited' : 'running'}' ;;
   esac
 }
 docker() {
   log "docker $*"
   case "$*" in
-    "ps -aq --filter name=^/karmax-app-draining$") ${install.earlier ? 'echo earlier' : ':'} ;;
-    "ps -q --filter name=^/karmax-app-draining$") [ -n "$renamed" ] && echo old ;;
+    "ps -aq --filter name=^/karmax-app-draining$") ${install.earlier ? 'echo earlier' : install.draining ? 'echo drainer' : ':'} ;;
+    "inspect -f {{.State.Running}} drainer") echo true ;;
+    "ps -q --filter name=^/karmax-app-draining$") [ -n "$renamed" ] && echo old; ${install.draining ? 'echo drainer' : ':'} ;;
+    "inspect -f {{.Name}} drainer") echo /karmax-app-draining ;;
+    "inspect -f {{index .Config.Labels \\"com.docker.compose.config-hash\\"}} old") echo running ;;
+    "inspect -f {{index .Config.Labels \\"org.opencontainers.image.revision\\"}} old") echo ${revision} ;;
+    "inspect -f {{.Image}} old") echo sha256:running ;;
+    "image inspect -f {{.Id}} karmax-app") echo sha256:${wanted === 'image' ? 'built' : 'running'} ;;
     "inspect -f {{.State.Running}} earlier") echo ${install.earlier === 'running' ? 'true' : 'false'} ;;
     "inspect -f {{.Name}} old") [ -n "$renamed" ] && echo /karmax-app-draining || echo /karmax-app-1 ;;
     "inspect -f {{.Name}} new") echo /karmax-app-3 ;;
@@ -135,4 +155,81 @@ it('ends the drain at once when the release fails', () => {
   const result = run('start_drain 6 6 && end_drain_now', { minutes: '30' });
   expect(result.calls).toMatch(/docker stop -t 60 old\ndocker rm -f old/);
   expect(result.drainer).toBe('');
+});
+
+// ── Every replacement of the app drains, not only a release's (2026-12-18: `karmax up` after
+// KARMAX_DERIVER=on in .turnkey.env recreated the app on the same image and restarted 5 turns).
+
+/** `karmax up` as an operator runs it on a configured instance, the image already built. */
+const up = `need_docker() { :; }; configure() { :; }; preview_tls_ready() { :; }; recorded_release_image() { return 1; }
+build_images() { log build_images; }; wait_ready() { log wait_ready; }; wait_edge_serving() { :; }; print_finish() { :; }
+cmd_up`;
+
+it('drains the app when `karmax up` replaces it for an edited .turnkey.env, on the same image', () => {
+  const result = run(up, { minutes: '30', wanted: 'config' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.drainer).toBe('old');
+  expect(result.calls).toContain('docker rename old karmax-app-draining');
+  // The new app starts beside the drainer, then people are handed over to it.
+  expect(result.calls).toMatch(/dc up -d --no-deps --no-recreate --scale app=2 app\ndc up -d --no-deps caddy\nwait_ready/);
+  expect(result.calls).toMatch(/wait_ready[\s\S]*sh handoff \{\}/);
+  expect(result.calls).not.toContain('dc up -d --remove-orphans\n');
+});
+
+it('drains the app when `karmax up` replaces it for a new image', () => {
+  expect(run(up, { minutes: '30', wanted: 'image' }).drainer).toBe('old');
+});
+
+it('leaves an unchanged app alone: `karmax up` neither drains nor restarts it', () => {
+  const result = run(up, { minutes: '30' });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.drainer).toBe('');
+  expect(result.calls).not.toContain('docker exec');
+  expect(result.calls).toContain('dc up -d --remove-orphans\n');
+});
+
+it('keeps an earlier drainer finishing its turns when `up` leaves the app as it is', () => {
+  const result = run(up, { minutes: '30', draining: true });
+  expect(result.calls).not.toContain('docker stop');
+  expect(result.calls).toContain('dc up -d --no-deps --no-recreate --scale app=2 app');
+  expect(result.calls).not.toContain('dc up -d --remove-orphans\n');
+});
+
+it('says the running turns stop when `up` replaces the app with the switch off', () => {
+  const result = run(up, { wanted: 'config' });
+  expect(result.drainer).toBe('');
+  expect(result.stdout).toContain('No drain (KARMAX_DEPLOY_DRAIN_MINUTES is off)');
+  expect(result.calls).toContain('dc up -d --remove-orphans\n');
+});
+
+it('does not drain into an app whose release this checkout does not know (its data epoch is unknown)', () => {
+  const result = run(up, { minutes: '30', wanted: 'config', knownRevision: false });
+  expect(result.drainer).toBe('');
+  expect(result.stdout).toContain("the running release's data epoch is unknown");
+});
+
+it('replaces the app only through up_stack, apart from the stops that must not drain', () => {
+  // Where each `dc up` / `dc stop` / `dc restart` / `dc down` is, by function.
+  const found: Record<string, number> = {};
+  let fn = '';
+  for (const line of operator.split('\n')) {
+    const start = /^([a-z_]+)\(\) \{/.exec(line);
+    if (start) fn = start[1]!;
+    const calls = line.replace(/#.*/, '').match(/\bdc (up|stop|restart|down)\b/g) ?? [];
+    for (const call of calls) found[`${fn}: ${call}`] = (found[`${fn}: ${call}`] ?? 0) + 1;
+  }
+  expect(found).toEqual({
+    // The one path that may replace the app, draining it.
+    'up_stack: dc up': 2, 'up_beside_drainer: dc up': 3,
+    // A failed update's drain has ended: back to the previous release, or stopped across data epochs.
+    'cmd_update: dc up': 1, 'cmd_update: dc stop': 1,
+    // A restore replaces the data under the app: everything stops first.
+    'cmd_restore: dc up': 3, 'cmd_restore: dc down': 1,
+    // A drainer would create vault keys under the key being retired: the app must stop.
+    'cmd_rotate_vault_key: dc up': 3, 'cmd_rotate_vault_key: dc stop': 1,
+    // Back on the plain secrets after a failed seal, beside the drainer if there is one.
+    'cmd_seal_secrets: dc up': 1,
+    // `down` (in the command switch after usage) stops everything, as asked.
+    'usage: dc down': 1,
+  });
 });

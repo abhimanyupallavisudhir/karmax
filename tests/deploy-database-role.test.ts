@@ -149,7 +149,8 @@ cmd_rotate_postgres_password
     expect(result.env).toBe(`KARMAX_DOMAIN=example.test\nSMTP_URL=smtp://kept.example.test\nPOSTGRES_PASSWORD=${password}\n`);
     expect(fs.statSync(result.envFile).mode & 0o777).toBe(0o600);
     expect(result.operations).not.toContain(password);
-    expect(result.operations).toMatch(/psql[^\n]*\nup -d --no-build --remove-orphans\nreported\n$/);
+    // Only `ps` between them: up_stack asks Compose whether the app is replaced (it is not here).
+    expect(result.operations).toMatch(/psql[^\n]*\n(?:ps -q app\n)*up -d --remove-orphans\n(?:ps -q app\n)*reported\n$/);
     expect(fs.readdirSync(result.deploy).sort()).toEqual(['.turnkey.env', 'fixture-rotate']);
   });
 

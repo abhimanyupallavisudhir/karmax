@@ -122,6 +122,9 @@ export class DeployDrain {
     this.lock = await acquireFileLock(path.join(paths(this.home).state, 'instances', 'drain.lock'), { waitMs: 0 }).catch(() => undefined);
     if (!this.lock) {
       // Another app of this home still drains: it must end first (the script stops it).
+      // The answer is final: the request goes, or the next poll would try again
+      // and could drain after the script, told no, has stopped waiting.
+      fs.rmSync(path.join(this.dir, 'drain'), { force: true });
       this.phase = 'serving';
       this.write({ phase: 'refused', at: this.now(), reason: 'another app of this data home is draining' });
       this.hooks.log('drain refused: another app of this data home is draining');

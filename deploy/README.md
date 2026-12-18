@@ -397,6 +397,20 @@ release their execution lease when finished.
 ./deploy/karmax pg-restore …        # point-in-time restore of those into a scratch volume
 ```
 
+**Running agent turns survive a replaced app** when `KARMAX_DEPLOY_DRAIN_MINUTES`
+in `.turnkey.env` is set (e.g. `30`; unset or `0`: off). Whatever replaces the
+app container — `update` to a new release, `up` after an edit of `.turnkey.env`
+or a new image, the `deploy-*-edge` commands, `configure-backups`,
+`rotate-postgres-password`, `seal-secrets` — asks the running app to drain: it
+stops taking work and keeps its running turns, for up to that many minutes,
+beside the new app, which serves everything else. An `up` that changes nothing
+leaves the app, and a drain still finishing, alone. There is no drain across a
+data epoch, when memory is short, or for an app that predates draining; then,
+as with the switch off, the app stops and its turns resume on the new one.
+`rotate-vault-key` and `restore` always stop the app: it must not write under a
+key being retired, or over data being restored. Design and measurements: wiki
+`planned/deploy-drain`.
+
 A backup includes PostgreSQL dumps of Karmax metadata, identity, and Temporal,
 plus a consistent online snapshot of the encrypted credential vault,
 attachments, local object/checkpoint data, and the auth and world-reference

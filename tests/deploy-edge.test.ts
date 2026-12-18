@@ -441,7 +441,8 @@ describe('deploy-repository-edge', () => {
         ], { encoding: 'utf8', env: { ...process.env, CLOUDFLARE_API_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (error) { status = (error as { status: number }).status; output = String((error as { stderr: string }).stderr); }
       return { status, output, env: fs.readFileSync(path.join(dir, '.turnkey.env'), 'utf8'),
-        calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
+        // Compose's container list (up_stack asks whether the app is replaced) is no step of its own.
+        calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(call => !call.startsWith('ps -q app')) : [] };
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   const url = 'https://tavya-resource-repositories.tavya.workers.dev';
@@ -451,7 +452,7 @@ describe('deploy-repository-edge', () => {
     expect(run.status).toBe(0);
     expect(run.env).toBe(`KARMAX_DOMAIN=tavya.io\nKARMAX_RESOURCE_EDGE_URL=${url}\n`);
     expect(run.calls).toEqual(['run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID app npm run --silent deploy-repository-edge token=cf-token',
-      'up -d --no-build app token=cf-token', 'ready']);
+      'up -d --remove-orphans token=cf-token', 'ready']);
   });
 
   it('leaves the app running when the URL is unchanged', () => {
@@ -603,7 +604,8 @@ describe('deploy-agent-mail-edge', () => {
         ], { encoding: 'utf8', env: { ...process.env, CLOUDFLARE_API_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (error) { status = (error as { status: number }).status; output = String((error as { stderr: string }).stderr); }
       return { status, output, env: fs.readFileSync(path.join(dir, '.turnkey.env'), 'utf8'),
-        calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
+        // Compose's container list (up_stack asks whether the app is replaced) is no step of its own.
+        calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(call => !call.startsWith('ps -q app')) : [] };
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   const seed = 'KARMAX_DOMAIN=tavya.io\nKARMAX_PREVIEW_DOMAIN=tavyausercontent.com\n';
@@ -614,7 +616,7 @@ describe('deploy-agent-mail-edge', () => {
     expect(run.env).toBe(`${seed}KARMAX_AGENT_MAIL_DOMAIN=mail.tavyausercontent.com\n`);
     expect(run.calls).toEqual([
       'run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID -e KARMAX_AGENT_MAIL_DOMAIN=mail.tavyausercontent.com app npm run --silent deploy-agent-mail-edge token=cf-token',
-      'up -d --no-build app token=cf-token', 'ready']);
+      'up -d --remove-orphans token=cf-token', 'ready']);
     // Repeating it (a changed Worker) leaves the app running.
     expect(deployMail(run.env, 'mail.tavyausercontent.com', 'tavya-agent-mail').calls).toHaveLength(1);
   });

@@ -114,6 +114,10 @@ describe('deploy drain controller', () => {
     try {
       fs.writeFileSync(path.join(control, 'drain'), JSON.stringify({ minutes: 30 }));
       await expect.poll(() => state().phase).toBe('refused');
+      // Final: the request is consumed, so later polls do not try again.
+      expect(fs.existsSync(path.join(control, 'drain'))).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(state().phase).toBe('refused');
       expect(calls).toEqual([]);
       expect(drain.draining()).toBe(false);
     } finally { other?.(); drain.stop(); }

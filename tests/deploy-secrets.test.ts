@@ -182,7 +182,7 @@ describe('turnkey operator robustness', () => {
     for (const name of ['auth_secret', 'vault_key', 'world_ref_key']) fs.writeFileSync(path.join(secrets, name), 'ab'.repeat(48), { mode: 0o644 });
     const result = box.run(['up', 'example.test']);
     expect(result.stderr).not.toContain('Operation not permitted');
-    expect(box.log()).toContain('up -d --build --remove-orphans');
+    expect(box.log()).toContain('up -d --remove-orphans');
   });
 
   it('still refuses a secret the app could not read', () => {
