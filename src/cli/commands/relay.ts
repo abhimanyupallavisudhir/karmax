@@ -126,7 +126,7 @@ export async function uninstall(server: string, out: Output, host: ServiceHost =
   if (fs.existsSync(dir)) {
     const service = serviceCredentials(dir);
     // A service from before several accounts kept one sign-in in hosts.json: moved in first, so it is revoked too.
-    await service.migrate(async () => undefined).catch(() => []);
+    await service.migrate(async () => undefined).catch(() => undefined);
     for (const account of service.accounts()) {
       const credential = service.get(account.server, account.id);
       if (credential) await revokeCredential(account.server, credential);

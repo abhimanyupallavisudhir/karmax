@@ -348,36 +348,56 @@ export class Credentials {
    * the first run after an upgrade, and again whenever an older CLI signed in
    * since. The same person already here takes the newer token (that one,
    * written after the last move); the replaced sign-in is handed to `revoke`.
-   * `identify` answers who a sign-in is when the older CLI did not record it.
+   * `identify` answers who a sign-in is when the older CLI did not record it
+   * (null: the server ended it; undefined: it cannot tell now).
    */
-  async migrate(identify: (server: string, credential: StoredCredential) => Promise<AccountUser | undefined>,
-    revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<string[]> {
-    let legacy: LegacyHosts;
-    try { legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts; } catch { return []; }
-    if (!legacy?.hosts || !Object.values(legacy.hosts).some((entry) => entry.credential || entry.keychain)) return [];
+  async migrate(identify: (server: string, credential: StoredCredential) => Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined>,
+    revoke: (server: string, credential: StoredCredential) => Promise<void> = async () => undefined): Promise<{ moved: string[]; left: string[] }> {
+    const pending = this.readLegacy();
     const moved: string[] = [];
-    for (const [server, entry] of Object.entries(legacy.hosts)) {
-      let credential = entry.credential;
-      if (entry.keychain) {
-        const value = this.keychain.getLegacy(server);
-        if (value) try { credential = JSON.parse(value) as StoredCredential; } catch { /* unreadable: the file's, if any */ }
-      }
-      if (!credential) { await this.dropLegacy(server); continue; }
-      const user: AccountUser | undefined = entry.user?.id ? { id: entry.user.id, ...stripUndefined({ name: entry.user.name, email: entry.user.email }) }
-        : await identify(server, credential).catch(() => undefined);
-      // Cannot tell who it is now (offline): left where it is, for the next run.
-      if (!user?.id) continue;
-      // An older CLI renewed it under the server's lock: hold that one too while moving it.
+    const left: string[] = [];
+    if (!pending || !Object.values(pending.hosts).some((entry) => entry.credential || entry.keychain)) return { moved, left };
+    for (const server of Object.keys(pending.hosts)) {
+      // An older CLI renews under the server's lock, and so does every process moving it in: whoever is second
+      // reads `hosts.json` again and finds nothing left to move (never a token another process already moved and renewed).
       await holding(path.join(this.dir, `renew-${lockName(server)}.lock`), async () => {
-        const previous = this.get(server, user.id);
-        await this.save(server, user, credential!, { activate: legacy.default === server || !this.active(server) });
-        await this.dropLegacy(server);
-        if (previous?.refreshToken && previous.refreshToken !== credential!.refreshToken) await revoke(server, previous).catch(() => undefined);
+        const legacy = this.readLegacy();
+        const entry = legacy?.hosts[server];
+        if (!entry || (!entry.credential && !entry.keychain)) return;
+        let credential = entry.credential;
+        if (entry.keychain) {
+          const value = this.keychain.getLegacy(server);
+          if (value) try { credential = JSON.parse(value) as StoredCredential; } catch { /* unreadable: the file's, if any */ }
+        }
+        if (!credential) { await this.dropLegacy(server); return; }
+        let user: AccountUser | undefined = entry.user?.id ? { id: entry.user.id, ...stripUndefined({ name: entry.user.name, email: entry.user.email }) } : undefined;
+        if (!user) {
+          // Asking who it is may renew it (an expired access token): then the renewed one is what moves.
+          const known = await identify(server, credential).catch(() => undefined);
+          // The server ended it: nothing to move.
+          if (known === null) { await this.dropLegacy(server); return; }
+          if (known) { user = known.user; credential = known.credential; }
+        }
+        // Cannot tell who it is now (offline): left where it is, for the next run.
+        if (!user?.id) { left.push(server); return; }
+        await this.exclusive(server, user.id, async () => {
+          const previous = this.get(server, user.id);
+          await this.save(server, user, credential!, { activate: legacy!.default === server || !this.active(server) });
+          await this.dropLegacy(server);
+          if (previous?.refreshToken && previous.refreshToken !== credential!.refreshToken) await revoke(server, previous).catch(() => undefined);
+        });
+        moved.push(server);
       });
-      moved.push(server);
     }
-    if (legacy.default && this.read().servers[legacy.default]) await this.setDefault(legacy.default);
-    return moved;
+    if (pending.default && this.read().servers[pending.default] && moved.includes(pending.default)) await this.setDefault(pending.default);
+    return { moved, left };
+  }
+
+  private readLegacy(): LegacyHosts | undefined {
+    try {
+      const legacy = JSON.parse(fs.readFileSync(this.legacyFile, 'utf8')) as LegacyHosts;
+      return legacy && typeof legacy.hosts === 'object' ? legacy : undefined;
+    } catch { return undefined; }
   }
 
   /** Take a server's sign-in out of `hosts.json` (and the keychain), keeping the rest an older CLI wrote. */

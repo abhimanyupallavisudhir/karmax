@@ -44,19 +44,19 @@ it('signs in with the device flow, refreshes, makes a scoped token, and signs ou
   expect(login.code, login.stderr).toBe(0);
   expect(login.stdout).toContain('Signed in');
   expect(login.stdout).toContain('Ada');
-  const stored = JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8'));
-  expect(fs.statSync(path.join(config, 'hosts.json')).mode & 0o777).toBe(0o600);
-  const credential = stored.hosts[f.g.url].credential;
+  const stored = JSON.parse(fs.readFileSync(path.join(config, 'accounts.json'), 'utf8'));
+  expect(fs.statSync(path.join(config, 'accounts.json')).mode & 0o777).toBe(0o600);
+  const credential = stored.servers[f.g.url].accounts[f.user.id].credential;
   expect(credential.accessToken).toMatch(/^tva_/);
 
   expect(JSON.parse((await tavya(['whoami', '--json'])).stdout)).toMatchObject({ user: { name: 'Ada' } });
   // An access token about to expire is refreshed (and rotated) first.
-  stored.hosts[f.g.url].credential.expiresAt = Date.now() - 1;
-  fs.writeFileSync(path.join(config, 'hosts.json'), JSON.stringify(stored));
+  stored.servers[f.g.url].accounts[f.user.id].credential.expiresAt = Date.now() - 1;
+  fs.writeFileSync(path.join(config, 'accounts.json'), JSON.stringify(stored));
   const projects = await tavya(['api', 'GET', '/api/projects']);
   expect(projects.code, projects.stderr).toBe(0);
   expect(JSON.parse(projects.stdout).map((project: { name: string }) => project.name).sort()).toEqual(['Docs', 'Site']);
-  const refreshed = JSON.parse(fs.readFileSync(path.join(config, 'hosts.json'), 'utf8')).hosts[f.g.url].credential;
+  const refreshed = JSON.parse(fs.readFileSync(path.join(config, 'accounts.json'), 'utf8')).servers[f.g.url].accounts[f.user.id].credential;
   expect(refreshed.refreshToken).not.toBe(credential.refreshToken);
   expect(refreshed.expiresAt).toBeGreaterThan(Date.now());
 
@@ -84,14 +84,16 @@ it('signs in with the device flow, refreshes, makes a scoped token, and signs ou
   expect(reuse.status).toBe(400);
 });
 
-const hostsFile = () => path.join(config, 'hosts.json');
-const storedCredential = (server = f.g.url) => JSON.parse(fs.readFileSync(hostsFile(), 'utf8')).hosts[server]?.credential;
+const accountsFile = () => path.join(config, 'accounts.json');
+const storedCredential = (server = f.g.url) => JSON.parse(fs.readFileSync(accountsFile(), 'utf8')).servers[server]?.accounts[f.user.id]?.credential;
 
 /** A device sign-in stored as `tavya login` stores it, its access token already expired. */
 async function expiredSignIn(server = f.g.url, refreshToken?: string) {
   const token = refreshToken ? { access_token: 'tva_stale', refresh_token: refreshToken } : await f.deviceLogin();
-  fs.writeFileSync(hostsFile(), JSON.stringify({ default: server, hosts: { [server]: { user: { name: 'Ada' }, keychain: false,
-    credential: { accessToken: token.access_token, refreshToken: token.refresh_token, expiresAt: Date.now() - 1, clientId: 'tavya-cli' } } } }));
+  fs.rmSync(path.join(config, 'hosts.json'), { force: true });
+  fs.writeFileSync(accountsFile(), JSON.stringify({ version: 2, default: server, servers: { [server]: { active: f.user.id, accounts: { [f.user.id]: {
+    user: { id: f.user.id, name: 'Ada' }, keychain: false, addedAt: 1,
+    credential: { accessToken: token.access_token, refreshToken: token.refresh_token, expiresAt: Date.now() - 1, clientId: 'tavya-cli' } } } } } }));
   return token.refresh_token;
 }
 

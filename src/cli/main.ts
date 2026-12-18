@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
-import { Api, resolveServer } from './api.js';
+import { Api, CLI_CLIENT_ID, HttpError, resolveServer, tokenCredential } from './api.js';
 import { accountName, Credentials, matchAccounts, type Account, type AccountUser, type StoredCredential } from './config.js';
 import { revokeCredential } from './service-accounts.js';
 import { completion } from './completion.js';
@@ -158,7 +158,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const credentials = new Credentials();
   // Sign-ins an older tavya left (its one per server) become accounts here, moved, not copied.
   credentials.checkPermissions((text) => out.warn(text));
-  await credentials.migrate(identify, revokeCredential).catch((error) => out.warn(`could not move an older sign-in in yet: ${(error as Error).message}`));
+  const migrated = await credentials.migrate(identify, revokeCredential)
+    .catch((error) => { out.warn(`could not move an older tavya’s sign-in in yet: ${(error as Error).message}`); return undefined; });
+  for (const left of migrated?.left ?? []) out.warn(`your sign-in to ${left} (from an older tavya) moves in once ${left} can be reached`);
   // A pasted console URL names its server; a workspace remembers its own.
   const refServer = args[0] && /^https?:\/\//.test(args[0]) ? parseRef(args[0]).server : undefined;
   const selectors = [flags.account ?? []].flat().map(String);
@@ -202,9 +204,22 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 function usage(message: string): never { throw new CliError(message, EXIT.usage); }
 
 /** Who an older tavya's sign-in is (it did not always record the id). */
-async function identify(server: string, credential: StoredCredential): Promise<AccountUser | undefined> {
-  const user = await me(new Api(server, new Credentials(), credential.accessToken)).catch(() => undefined);
-  return user?.id ? { id: user.id, ...(user.name ? { name: user.name } : {}), ...(user.email ? { email: user.email } : {}) } : undefined;
+async function identify(server: string, credential: StoredCredential): Promise<{ user: AccountUser; credential: StoredCredential } | null | undefined> {
+  const ask = async (current: StoredCredential) => {
+    const user = await me(new Api(server, new Credentials(), current.accessToken));
+    return user?.id ? { user: { id: user.id, ...(user.name ? { name: user.name } : {}), ...(user.email ? { email: user.email } : {}) }, credential: current } : undefined;
+  };
+  try { return await ask(credential); } catch (error) {
+    if (!(error instanceof HttpError) || error.status !== 401 || !credential.refreshToken) return undefined;
+  }
+  // Its access token expired: renewed once (under the older CLI's lock, which the caller holds), then asked again.
+  const response = await fetch(new URL('/oauth/token', server), { method: 'POST', signal: AbortSignal.timeout(30_000),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: credential.refreshToken, client_id: credential.clientId ?? CLI_CLIENT_ID }) });
+  const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (response.status === 400 || response.status === 401) return null;
+  if (!response.ok || typeof body.access_token !== 'string') return undefined;
+  return ask(tokenCredential(body, credential.clientId ?? CLI_CLIENT_ID)).catch(() => undefined);
 }
 
 /** Which of a task's agents a command means: `--agent`, or `--role` (its former name). */
