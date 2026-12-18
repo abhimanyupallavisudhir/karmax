@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
@@ -985,7 +986,8 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
       expect(await old.f.run(old.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
     });
     it('the extension reads the totals a checkout page shows (driver.js PAGE_TOTAL)', async () => {
-      const { PAGE_TOTAL } = await import('../browser-extension/driver.js') as { PAGE_TOTAL: () => Array<{ currency: string; value: number }> };
+      // driver.js is the extension's own (no types): imported by its address.
+      const { PAGE_TOTAL } = await import(pathToFileURL(path.resolve('browser-extension/driver.js')).href) as { PAGE_TOTAL: () => Array<{ currency: string; value: number }> };
       const page = (innerText: string) => { (globalThis as any).document = { body: { innerText } }; try { return PAGE_TOTAL(); } finally { delete (globalThis as any).document; } };
       expect(page('Items: $25.98\nShipping & handling: $0.00\nTotal before tax: $25.98\nEstimated tax: $1.89\nOrder total: $27.87')).toEqual([{ currency: '$', value: 27.87 }]);
       expect(page('Subtotal\n€10,00\nTotal\n€12,50')).toEqual([{ currency: '€', value: 12.5 }]);

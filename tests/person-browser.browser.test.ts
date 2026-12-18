@@ -421,7 +421,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     if (SHOTS) { await box.scrollIntoViewIfNeeded(); await box.screenshot({ path: path.join(SHOTS, 'profile-browser-actions.png') }); }
     await box.getByRole('button', { name: 'No Authorizer chosen' }).click();
     const mine = page.locator('[data-personal="avatars"]');
-    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })).toBe(true);
+    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.top >= 0 && r.bottom <= (globalThis as unknown as { innerHeight: number }).innerHeight; })).toBe(true);
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'profile-my-authorizer.png') });
     await page.close();
   }
