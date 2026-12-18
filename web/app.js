@@ -10574,18 +10574,23 @@ async function actOnRowStep(taskId, stepId, ignoring) {
 }
 /** A step's how as a tooltip: its words, without markdown. */
 function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
+// One row per task draws everything it asks of the reader: the agent's quick
+// question, the requests they decide (cards, approvals) and, after them, its
+// steps. A question asked while a card is open hides neither (pramana#292).
 function rowAskDecisionsHtml(t) {
-  const kind = rowOwnAsk(t);
-  if (kind === 'escalated') {
-    const quick = rowQuickQuestion(t);
-    if (!quick) return '';
-    return `<div class="row-ask" data-row-quick="${esc(t.id)}">
+  const kinds = S.searchResult?.mine?.[t.id] || [];
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (kinds.includes('approval-requested') ? rowRequestsHtml(t) : '');
+}
+function rowQuickHtml(t) {
+  const quick = rowQuickQuestion(t);
+  if (!quick) return '';
+  return `<div class="row-ask" data-row-quick="${esc(t.id)}">
       ${quick.question ? `<span class="row-ask-q">${esc(quick.question)}</span>` : ''}
       <span class="row-ask-actions">${quick.field.options.map((option) =>
         `<button type="button" class="btn sm" data-row-answer="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}>${esc(option.label)}</button>`).join('')}</span>
     </div>`;
-  }
-  if (kind !== 'approval-requested') return '';
+}
+function rowRequestsHtml(t) {
   const loaded = rowDecisions.get(t.id);
   if (!loaded) return `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-loading></div>`;
   const stale = loaded.key !== rowDecisionKey(t);

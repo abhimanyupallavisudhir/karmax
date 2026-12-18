@@ -179,3 +179,23 @@ test('a Status item gone meanwhile is no error to show; anything else is', () =>
   assert.equal(ctx.statusItemGone({ status: 404 }), true);
   for (const status of [400, 403, 409, 500, undefined]) assert.equal(ctx.statusItemGone({ status }), false);
 });
+
+// pramana#292: an agent's question asked while a browser card was open hid the
+// card from For me. A task's one row draws everything it asks of the reader.
+test('one row draws a task’s quick answer, its requests and its steps together', () => {
+  const ctx = vm.createContext({ esc: (value) => String(value), rowDecisions: new Map(),
+    KarmaxMarkdown: { parseForm: () => ({ form: { quick: true, fields: [{ label: 'Which repo?', options: [{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }] }] } }) },
+    S: { searchResult: {
+      mine: { both: ['escalated', 'approval-requested', 'needs-you'], card: ['approval-requested'], asked: ['escalated'] },
+      statusSteps: { both: [{ id: 'redirect', title: 'Add the redirect URI' }] },
+    } } });
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
+  const lastView = { waitingFor: { kind: 'human', detail: 'Pick one\n```form\n{}\n```' } };
+  const both = ctx.rowAskHtml({ id: 'both', lastView });
+  assert.match(both, /data-row-quick="both"[\s\S]*>Alpha<[\s\S]*data-row-decisions="both" data-loading[\s\S]*data-row-steps="both"[\s\S]*>Add the redirect URI</,
+    'the question, then the cards (loaded into their box), then the steps: one row');
+  assert.doesNotMatch(ctx.rowAskHtml({ id: 'card', lastView }), /data-row-quick/);
+  assert.match(ctx.rowAskHtml({ id: 'card', lastView }), /data-row-decisions="card"/);
+  assert.doesNotMatch(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-decisions/);
+  assert.match(ctx.rowAskHtml({ id: 'asked', lastView }), /data-row-quick="asked"/);
+});

@@ -300,9 +300,10 @@ const PRUNE_OUTPUT_STATUS = new Set<string>(['done', 'cancelled']);
 /** Approval asks, the events that decide them, and the events that only silence
  * them (a person ignored the ask; the task still waits on it). As SQL lists. */
 const sqlList = (types: string[]) => types.map((type) => `'${type}'`).join(', ');
-const APPROVAL_ASKS = sqlList(['credential.approval-requested', 'permission.approval-requested',
+const APPROVAL_ASK_TYPES = ['credential.approval-requested', 'permission.approval-requested',
   'authorization.approval-requested', 'connection.requested', 'repository-access.approval-requested', 'mcp.elicitation-requested',
-  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested']);
+  'spend.approval-requested', 'relay.approval-requested', 'environment.approval-requested'];
+const APPROVAL_ASKS = sqlList(APPROVAL_ASK_TYPES);
 const APPROVAL_DECISION_TYPES = ['credential.approval-resolved', 'connection.resolved',
   'permission.approval-resolved', 'authorization.approval-resolved', 'repository-access.approval-resolved', 'mcp.elicitation-resolved',
   'spend.approval-resolved', 'relay.approval-resolved', 'environment.approval-resolved'];
@@ -7455,12 +7456,40 @@ export class Store {
     return dropped;
   }
 
+  /** Whom a request asks (an `APPROVAL_ASK_TYPES` event): the people it lists as
+   * one of the task's inbox rows. The ingest and the boot repair share it. */
+  private async approvalRecipients(task: { id: string; projectId: string }, organizationId: string,
+    ev: { type: string; payload: Record<string, unknown> }): Promise<string[]> {
+    if (ev.type === 'credential.approval-requested' || ev.type === 'connection.requested') {
+      // Whom it asks: a sub-task's parent (`task:<id>`, its agent is told,
+      // no person is) or the people the parent passed it on to.
+      if (Array.isArray(ev.payload.audience)) return this.humanAudience(task.id, ev.payload.audience.map(String));
+      const users = (await this.humanAudience(task.id, ['@creator']));
+      // The creator is the natural first audience, while organization owners
+      // remain a deterministic resolver for automated/delegated tasks.
+      for (const member of (await this.listOrganizationMemberships(organizationId)))
+        if (member.role === 'owner') users.push(member.userId);
+      // A project's own vault item is also its maintainers' to decide (owner-authority.ts).
+      if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
+        users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
+      return users;
+    }
+    // An environment change (wiki features/project-environment): the people its task's Authorizer
+    // names who may change the project's settings, else the project's maintainers.
+    if (ev.type === 'environment.approval-requested')
+      return this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
+    // A payment on a person's card, or browsing through a person's computer,
+    // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
+    if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested')
+      return Array.isArray(ev.payload.audience) ? this.humanAudience(task.id, ev.payload.audience.map(String)) : [];
+    return Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
+  }
+
   /**
    * Does an outstanding approval stand in for a task's hold on a person? Only
-   * while it is listed for someone: a newer ask on the task replaces a person's
-   * approval row ("one actionable row per person and task"), and once that ask
-   * is answered the approval, still pending, would otherwise keep the hold off
-   * every list (#952 sat in Review in nobody's For me so).
+   * while it is listed for someone: an ignored request lists nobody, and the
+   * pending approval would otherwise keep the hold off every list (#952 sat in
+   * Review in nobody's For me so).
    */
   private async approvalStandsForHold(taskId: string): Promise<boolean> {
     return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='approval-requested' AND subject IS NULL LIMIT 1").get(taskId))
@@ -7555,8 +7584,11 @@ export class Store {
    *
    *  - one row per (user, task, kind) — a repeat of the same ask updates the row
    *    in place and keeps its original age, instead of stacking a new one;
-   *  - at most one ACTIONABLE row per (user, task) — a new ask supersedes the
-   *    previous one, because it is what the task needs from you *now*;
+   *  - at most one HOLD row per (user, task) — a new hold (review, question,
+   *    assignment) supersedes the previous one, because it is what the task needs
+   *    from you *now*; a request you decide (`approval-requested`) and a step you
+   *    take (`needs-you`) stand beside it until answered. For me draws all of a
+   *    task's rows as one row (attentionAsks groups them by task);
    *  - a row is DELETED the moment its ask is discharged (the task stopped
    *    waiting on a human, every approval was resolved, the task finished).
    *
@@ -7662,37 +7694,10 @@ export class Store {
         const mentioned = ev.payload.principal as PrincipalRef | undefined;
         if (mentioned) users = (await this.expandPrincipal(mentioned, task.projectId));
       }
-    } else if (ev.type === 'credential.approval-requested' || ev.type === 'connection.requested') {
-      kind = 'approval-requested'; actionable = true;
-      if (Array.isArray(ev.payload.audience)) {
-        // Whom it asks: a sub-task's parent (`task:<id>`, its agent is told,
-        // no person is) or the people the parent passed it on to.
-        users = (await this.humanAudience(task.id, ev.payload.audience.map(String)));
-      } else {
-        users = (await this.humanAudience(task.id, ['@creator']));
-        // The creator is the natural first audience, while organization owners
-        // remain a deterministic resolver for automated/delegated tasks.
-        for (const member of (await this.listOrganizationMemberships(project.organizationId)))
-          if (member.role === 'owner') users.push(member.userId);
-        // A project's own vault item is also its maintainers' to decide (owner-authority.ts).
-        if (ev.payload.ownerProjectId && ev.payload.ownerProjectId === task.projectId)
-          users.push(...(await this.humanAudience(task.id, ['@maintainers'])));
-      }
-    } else if (ev.type === 'environment.approval-requested') {
-      // An environment change (wiki features/project-environment): the people its task's Authorizer
-      // names who may change the project's settings, else the project's maintainers.
-      kind = 'approval-requested'; actionable = true;
-      users = await this.humanAudience(task.id, Array.isArray(ev.payload.audience) ? ev.payload.audience.map(String) : ['@maintainers']);
-    } else if (ev.type === 'spend.approval-requested' || ev.type === 'relay.approval-requested') {
-      // A payment on a person's card, or browsing through a person's computer,
-      // asks its owner alone (wiki features/personal-items § Cards, features/browsing-relay).
-      // Turning that computer on is their step, not an approval (TURN_ON_ASK).
+    } else if (APPROVAL_ASK_TYPES.includes(ev.type)) {
+      // Turning a person's computer on is their step, not an approval (TURN_ON_ASK).
       kind = isTurnOnAsk(ev) ? 'needs-you' : 'approval-requested'; actionable = true;
-      users = Array.isArray(ev.payload.audience) ? (await this.humanAudience(task.id, ev.payload.audience.map(String))) : [];
-    } else if (ev.type === 'permission.approval-requested' || ev.type === 'authorization.approval-requested'
-      || ev.type === 'repository-access.approval-requested' || ev.type === 'mcp.elicitation-requested') {
-      kind = 'approval-requested'; actionable = true;
-      users = Array.isArray(ev.payload.recipients) ? ev.payload.recipients.map(String) : [];
+      users = (await this.approvalRecipients(task, project.organizationId, ev));
     } else if (isReviewRequestEvent(ev.type)) {
       kind = 'review-requested'; actionable = true; users = (await this.reviewAudience(task));
     } else if (ev.type.includes('escalat')) {
@@ -7751,6 +7756,9 @@ export class Store {
     for (const userId of new Set(users)) {
       const preferences = (await this.getDeliveryPreferences(userId, project.organizationId));
       if (!actionable && !preferences.routine) continue;
+      // A request a parent passed on with its note (`via`) is the question that note was
+      // escalated as, asked on the request's card: it replaces that question's row.
+      if (kind === 'approval-requested' && ev.payload.via) (await this.deleteInbox("userId=? AND taskId=? AND kind='escalated'", [userId, task.id]));
       const existing = (await this.db.prepare('SELECT id, urgency FROM inbox WHERE userId=? AND taskId=? AND kind=?')
         .get(userId, task.id, kind)) as { id: string; urgency: number | string } | undefined;
       const louder = (row: { urgency: number | string }) => !!requested && urgencyRank(requested) > Number(row.urgency);
@@ -7800,9 +7808,14 @@ export class Store {
         // An ask supersedes a reply that asked nothing.
         if (actionable) (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned' AND actionable=0", [userId, task.id]));
       } else if (actionable && kind !== 'needs-you') {
-        // A step the person takes stands beside what else the task asks of them,
-        // neither replacing nor replaced: approving the rest must not hide it (pramana#292).
-        (await this.deleteInbox("userId=? AND taskId=? AND (actionable=1 OR kind='mentioned') AND kind<>'needs-you'", [userId, task.id]));
+        // A newer hold replaces an older one, but the requests they decide and the
+        // steps they take stand beside it until each is answered: an agent's question
+        // asked while a card is open hid the card from For me (pramana#292), and
+        // approving the rest must not hide a step. A request replaces a hold, unless
+        // that hold is a question still open (it is answered apart from the request).
+        const standing = kind === 'approval-requested' && (await this.personAsksOpen(task.id))
+          ? "('needs-you', 'approval-requested', 'escalated')" : "('needs-you', 'approval-requested')";
+        (await this.deleteInbox(`userId=? AND taskId=? AND (actionable=1 OR kind='mentioned') AND kind NOT IN ${standing}`, [userId, task.id]));
       }
       const item: InboxItem = { id: newId('inbox'), organizationId: project.organizationId, userId, eventSeq,
         taskId: task.id, kind, urgency: requested ?? DEFAULT_URGENCY[kind], unread: true, actionable, createdAt: ev.ts };
@@ -7849,6 +7862,7 @@ export class Store {
       && !(await this.personAsksOpen(String(row.taskId))))
       dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     (await this.moveTurnOnAsksToSteps());
+    (await this.restoreRequestRows());
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
@@ -7861,6 +7875,52 @@ export class Store {
       dropped += (await this.dischargeTurnOnSteps(String(row.taskId)));
     (await this.backfillEscalations());
     return dropped;
+  }
+
+  /**
+   * List again the requests still pending whose rows an older build deleted: a
+   * newer ask on the task (an agent's question) replaced its approval row, and the
+   * request stayed open in nobody's For me (pramana#292's browser cards). Quietly,
+   * as raiseHold does: listed, unread, nobody notified again. Idempotent: a person
+   * with the task's approval row is left alone. Returns how many rows it listed.
+   */
+  async restoreRequestRows(): Promise<number> {
+    const asks = (await this.db.prepare(`SELECT e.seq, e.taskId, e.type, e.payload, e.ts FROM events e JOIN tasks t ON t.id=e.taskId
+      WHERE e.type IN (${APPROVAL_ASKS}) AND NOT ${TURN_ON_ASK}
+        AND COALESCE(json_extract(t.lastView, '$.status'), '') NOT IN ('done', 'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId
+          AND r.type IN (${APPROVAL_SILENCERS}) AND r.seq > e.seq
+          AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+      ORDER BY e.seq`).all()) as Array<{ seq: number | string; taskId: string; type: string; payload: string; ts: number | string }>;
+    let restored = 0;
+    for (const ask of asks) {
+      const task = (await this.getTaskShallow(String(ask.taskId)));
+      const project = task && (await this.getProject(task.projectId));
+      if (!task || !project?.organizationId) continue;
+      let payload: Record<string, unknown>;
+      try { payload = JSON.parse(String(ask.payload)) as Record<string, unknown>; } catch { continue; }
+      if (!(await this.requestRecordOpen(String(ask.type), payload))) continue;
+      for (const userId of new Set((await this.approvalRecipients(task, project.organizationId, { type: String(ask.type), payload })))) {
+        if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND kind='approval-requested'").get(userId, task.id))) continue;
+        restored += Number((await this.db.prepare(`INSERT OR IGNORE INTO inbox
+          (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
+          VALUES (?, ?, ?, ?, ?, 'approval-requested', ?, 1, 1, ?)`).run(newId('inbox'), project.organizationId, userId,
+            Number(ask.seq), task.id, urgencyRank(normalizeUrgency(payload.urgency, DEFAULT_URGENCY['approval-requested'])), Number(ask.ts))).changes);
+      }
+    }
+    return restored;
+  }
+
+  /**
+   * Whether a request is still open by its own record, where the event pair
+   * can miss its end: a spend decided, settled, cancelled or expired without a
+   * `spend.approval-resolved` (an organization card's approval, #1566). Other
+   * kinds: their resolving events are the record.
+   */
+  private async requestRecordOpen(type: string, payload: Record<string, unknown>): Promise<boolean> {
+    if (type !== 'spend.approval-requested') return true;
+    const row = (await this.db.prepare('SELECT status FROM payment_spend_requests WHERE id=?').get(String(payload.requestId ?? ''))) as { status?: string } | undefined;
+    return !!row && ['pending_approval', 'needs_funding'].includes(String(row.status));
   }
 
   /**

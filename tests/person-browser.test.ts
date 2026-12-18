@@ -220,7 +220,8 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   } as any;
   const avatarCalls: string[] = [];
   let service!: PersonBrowser;
-  const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20,
+  // Its events, as the gateway records them (For me lists the cards from them).
+  const elicitations = new McpElicitations({ store, broker, waitMs: 400, pollMs: 20, emit: (event) => store.appendEvent(event),
     decided: (record, action, by) => service.decided(record, action, by) });
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'],
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
@@ -294,6 +295,45 @@ describe('who may use whose browser', () => {
     expect((await f.card(own.id)).request.message).toBe(`Let your task #${own.num} use your browser?`);
     await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'decline');
     expect(await asked).toMatchObject({ status: 'refused', code: 'declined' });
+  });
+});
+
+describe('For me lists a card beside the agent’s question (pramana#292)', () => {
+  it('a question asked while an action card is open leaves the card in For me, in the task’s one row, and after the answer', async () => {
+    const f = await fixture();
+    // Jane’s task acts in Ada’s browser: Ada decides its cards.
+    const janes = await f.task('jane');
+    const allowing = f.run(janes.id, 'list_pages', { person: 'ada' });
+    await f.elicitations.answer(janes.id, (await f.card(janes.id)).id, 'ada', 'accept');
+    await allowing;
+    f.respondWith((command) => command.approved
+      ? { ok: true, data: { page_id: 1, url: 'https://replicate.com/', title: 'Done', site: 'replicate.com' } }
+      : { ok: false, error: 'Asks the person first', code: 'needs_approval', kind: 'account', label: 'Authorize Replicate', site: 'github.com' });
+    const clicking = f.run(janes.id, 'click', { uid: '3' });
+    const shown = await f.card(janes.id);
+    expect(shown.deciders).toEqual({ userId: 'ada' });
+    const forAda = async () => (await f.store.attentionAsks('ada', f.org)).get(janes.id)?.kinds.sort();
+    expect(await forAda()).toEqual(['approval-requested']);
+    // The agent asks Ada a question while the card is open.
+    await f.store.saveView(janes.id, { taskId: janes.id, title: janes.title, workflow: 'just-do', stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'human', audience: ['user:ada'] }, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any,
+      undefined, undefined, undefined, { lifecycleEvent: false });
+    await f.store.appendEvent({ taskId: janes.id, type: 'task.escalated', ts: Date.now(),
+      payload: { audience: ['user:ada'], detail: 'Click Authorize on GitHub?' } });
+    await f.store.appendEvent({ taskId: janes.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'waiting', waitingFor: 'human' } });
+    // One task, one row in For me, asking both.
+    const asks = await f.store.attentionAsks('ada', f.org);
+    expect([...asks.keys()]).toEqual([janes.id]);
+    expect(await forAda()).toEqual(['approval-requested', 'escalated']);
+    // The question answered, the card is still open: still in For me, with the card.
+    await f.store.saveView(janes.id, { taskId: janes.id, title: janes.title, workflow: 'just-do', stage: 'do', status: 'active',
+      messages: [], actions: [], state: {}, updatedAt: Date.now() } as any, undefined, undefined, undefined, { lifecycleEvent: false });
+    await f.store.appendEvent({ taskId: janes.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'active', waitingFor: null } });
+    expect(await forAda()).toEqual(['approval-requested']);
+    // Allowed, it leaves For me.
+    await f.elicitations.answer(janes.id, shown.id, 'ada', 'accept');
+    expect(await clicking).toMatchObject({ status: 'done' });
+    expect(await forAda()).toBeUndefined();
   });
 });
 

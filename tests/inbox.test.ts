@@ -266,6 +266,52 @@ describe.each(storeBackends)('inbox ($name)', ({ name, open }) => {
     expect((await f.inbox()).map((item) => item.kind)).toEqual(['review-requested']);
   });
 
+  it('keeps a pending request’s row beside a newer question, and boot lists again one an older build replaced (pramana#292)', async () => {
+    const f = (await fixture(open));
+    try {
+      const card = async (requestId: string) => (await f.store.appendEvent({ taskId: f.task.id, type: 'mcp.elicitation-requested', ts: Date.now(),
+        payload: { requestId, recipients: ['reviewer'], urgency: 'high' } }));
+      (await card('el_1'));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'task.escalated', ts: Date.now(), payload: { audience: ['user:reviewer'], detail: 'Which one?' } }));
+      expect((await f.inbox()).map((item) => item.kind).sort()).toEqual(['approval-requested', 'escalated']);
+      expect([...(await f.store.attentionAsks('reviewer', f.organization.id)).keys()]).toEqual([f.task.id]);
+
+      // As an older build left it: the question replaced the card's row.
+      (await (f.store as any).deleteInbox("taskId=? AND kind='approval-requested'", [f.task.id]));
+      const done = (await f.other('Shipped', { status: 'done', stage: 'done' }));
+      (await f.store.appendEvent({ taskId: done.task.id, type: 'mcp.elicitation-requested', ts: Date.now(), payload: { requestId: 'el_done', recipients: ['reviewer'] } }));
+      (await (f.store as any).deleteInbox('taskId=?', [done.task.id]));
+      (await card('el_2'));
+      (await f.store.appendEvent({ taskId: f.task.id, type: 'mcp.elicitation-resolved', ts: Date.now(), payload: { requestId: 'el_2', action: 'accept' } }));
+      (await (f.store as any).deleteInbox("taskId=? AND kind='approval-requested'", [f.task.id]));
+      expect((await f.store.restoreRequestRows())).toBe(1);
+      const restored = (await f.inbox()).find((item) => item.kind === 'approval-requested')!;
+      expect(restored).toMatchObject({ taskId: f.task.id, unread: true, actionable: true, urgency: 'high' });
+      // Quietly: nobody is notified again.
+      const deliveries = (await (f.store as any).db.prepare('SELECT COUNT(*) n FROM delivery_outbox WHERE inboxId=?').get(restored.id)) as { n: number | string };
+      expect(Number(deliveries.n)).toBe(0);
+      // Idempotent, and part of every boot.
+      (await f.store.pruneStaleInbox());
+      expect((await f.inbox()).filter((item) => item.kind === 'approval-requested')).toEqual([restored]);
+      expect((await f.store.restoreRequestRows())).toBe(0);
+
+      // A spend asks while its own record does: settled without a `spend.approval-resolved`
+      // (an organization card's approval, #1566), it is not listed again.
+      const paying = (await f.other('Pay', { status: 'waiting', stage: 'do' }));
+      const spend = async (status: string) => {
+        const request = (await f.store.createPaymentSpendRequest({ organizationId: f.organization.id, projectId: f.project.id,
+          taskId: paying.task.id, amount: 500, status }));
+        (await f.store.appendEvent({ taskId: paying.task.id, type: 'spend.approval-requested', ts: Date.now(),
+          payload: { requestId: request.id, audience: ['user:reviewer'] } }));
+        (await (f.store as any).deleteInbox('taskId=?', [paying.task.id]));
+      };
+      (await spend('settled'));
+      expect((await f.store.restoreRequestRows())).toBe(0);
+      (await spend('pending_approval'));
+      expect((await f.store.restoreRequestRows())).toBe(1);
+    } finally { (await f.store.close()); }
+  });
+
   it('drops an approval ask only once every request on the task is resolved', async () => {
     const f = (await fixture(open));
     const request = async (requestId: string) => (await f.store.appendEvent({ taskId: f.task.id,

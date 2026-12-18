@@ -302,18 +302,26 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
     await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: 1_000,
       payload: { requestId: 'vreq_1', status: 'approval-needed', mode: 'use', kind: 'access', itemId: 'vi_1' } });
     expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
-    // Its agent escalates to the owners (escalate_to_human), which supersedes the
-    // approval's row; the answer sets it working again.
+    // Its agent escalates to the owners (escalate_to_human). Until pramana#292 that
+    // replaced the approval's row (and #952 sat in Review in nobody's For me); now
+    // the request stands beside the question, and the task's one row asks both.
     await store.appendEvent({ taskId: task.id, type: 'task.escalated', ts: 2_000, payload: { audience: ['@owners'], detail: 'Please approve it' } });
-    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['escalated']);
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds.sort()).toEqual(['approval-requested', 'escalated']);
+    // The answer sets it working again: the request still asks.
     await store.saveView(task.id, { taskId: task.id, title: 'p', workflow: 'software-dev', stage: 'do', status: 'active',
       messages: [], actions: [], state: {}, updatedAt: 2_500 } as any, undefined, undefined, undefined, { lifecycleEvent: false });
     await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: 2_500, payload: { stage: 'do', status: 'active', waitingFor: null } });
-    expect((await store.attentionAsks('owner', organization.id)).get(task.id)).toBeUndefined();
-    // Then the task reaches Review.
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
+    // Then the task reaches Review: listed, its request standing for the hold.
     await store.saveView(task.id, { taskId: task.id, title: 'p', workflow: 'software-dev', stage: 'review', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['@creator'] }, messages: [], actions: [], state: {}, updatedAt: 3_000 } as any, undefined, undefined, undefined, { lifecycleEvent: false });
     await store.appendEvent({ taskId: task.id, type: 'view.updated', ts: 3_000, payload: { stage: 'review', status: 'waiting', waitingFor: 'human' } });
-    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['review-requested']);
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
+    // A row an older build replaced is listed again at boot, so the Review is
+    // not kept off every list either way.
+    await (store as any).deleteInbox("taskId=? AND kind='approval-requested'", [task.id]);
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)).toBeUndefined();
+    await store.pruneStaleInbox();
+    expect((await store.attentionAsks('owner', organization.id)).get(task.id)?.kinds).toEqual(['approval-requested']);
   });
 });
