@@ -196,6 +196,7 @@ export class PersonBrowserRoutes {
             await audit('sharing', { sharing: next });
           }
           if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
+          if (b.ordinaryActions !== undefined) { await service.setOrdinaryActions(userId, b.ordinaryActions, { narrowOnly: !themself }); await audit('ordinary-actions', { value: b.ordinaryActions }); }
           // Who answers their browser's requests: their own choice, only ever for themself (an admin sets their own);
           // an agent acting for them may only take it back towards them.
           if (b.answeredBy !== undefined) {
@@ -265,7 +266,7 @@ export class PersonBrowserRoutes {
         signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt) });
     }
     const people = Object.keys(settings.sharing.people ?? {});
-    return { sharing: settings.sharing, otherSites: settings.otherSites, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
+    return { sharing: settings.sharing, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
       answeredBy: settings.answeredBy ?? 'me', authorizerChosen: await this.authorizerChosen(userId),
       authorizerDecisions: await this.decisionsView(userId, 100),
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),

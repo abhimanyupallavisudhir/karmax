@@ -37747,7 +37747,7 @@ async function hydratePersonalBrowser(card) {
     try { await api(path, init); if (done) toast(done); } catch (error) { toast(plainError(error.message), true); }
     await refresh();
   };
-  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
+  view = { browsers: [], sites: {}, log: [], sharing: {}, otherSites: 'allow', ordinaryActions: 'allow', answeredBy: 'me', authorizerDecisions: [], ...view };
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
@@ -37784,7 +37784,7 @@ async function hydratePersonalBrowser(card) {
   const answeredBy = `<div class="setting-row"><span class="setting-label">Browser requests answered by ${policyTip('Who answers agents’ requests to use your browser, a site, or an action there. Payments always come to you.')}</span>
       <span class="setting-value"><select class="personal-select" data-answered-by aria-label="Browser requests answered by">${BROWSER_ANSWERED_BY.map(([value, label]) =>
         `<option value="${value}"${view.answeredBy === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>${view.answeredBy !== 'me' && !view.authorizerChosen
-        ? ' <span class="chip" title="Choose one under My Authorizer; until then requests come to you.">No Authorizer chosen</span>' : ''}</span><span class="setting-actions"></span></div>
+        ? ' <button type="button" class="chip chip-link" data-choose-authorizer title="Requests come to you until you choose one. Choose one under My Authorizer.">No Authorizer chosen</button>' : ''}</span><span class="setting-actions"></span></div>
       ${decisions || view.answeredBy !== 'me' ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions || '<div class="queue-empty">Nothing yet.</div>'}</details>` : ''}`;
   // Sign-ins the person gave tasks from the extension (wiki features/browser-extension § Sign-in handover).
   const signIns = (view.signIns || []).map((g) => {
@@ -37811,6 +37811,8 @@ async function hydratePersonalBrowser(card) {
       ${answeredBy}
       <div class="setting-row"><span class="setting-label">Other sites ${policyTip('Email, banking, payment, password and government sites always ask first.')}</span>
         <span class="setting-value"><select class="personal-select" data-other-sites aria-label="Other sites"><option value="allow"${view.otherSites === 'allow' ? ' selected' : ''}>Allow</option><option value="ask"${view.otherSites === 'ask' ? ' selected' : ''}>Ask me first</option></select></span><span class="setting-actions"></span></div>
+      <div class="setting-row"><span class="setting-label">Actions on ordinary sites ${policyTip('Sending, posting, deleting and uploading. Payments and security changes always ask first, and so does everything on email, banking and other sensitive sites.')}</span>
+        <span class="setting-value"><select class="personal-select" data-ordinary-actions aria-label="Actions on ordinary sites"><option value="allow"${view.ordinaryActions !== 'ask' ? ' selected' : ''}>Don’t ask</option><option value="ask"${view.ordinaryActions === 'ask' ? ' selected' : ''}>Ask first</option></select></span><span class="setting-actions"></span></div>
       ${siteRows}
       ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
       <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>`;
@@ -37831,6 +37833,17 @@ async function hydratePersonalBrowser(card) {
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ answeredBy: event.currentTarget.value }) }, 'Saved'));
   box.querySelector('[data-other-sites]')?.addEventListener('change', (event) =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ otherSites: event.currentTarget.value }) }, 'Saved'));
+  box.querySelector('[data-ordinary-actions]')?.addEventListener('change', (event) =>
+    send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ ordinaryActions: event.currentTarget.value }) }, 'Saved'));
+  // “No Authorizer chosen”: one click to choosing one, under My Authorizer on this page.
+  box.querySelector('[data-choose-authorizer]')?.addEventListener('click', () => {
+    const section = document.querySelector('#profile-personal [data-personal="avatars"]');
+    if (!section) return;
+    section.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    section.classList.add('flash');
+    setTimeout(() => section.classList.remove('flash'), 1600);
+    section.querySelector('select')?.focus({ preventScroll: true });
+  });
   const putSite = (site, rule) => send(`/api/user/browser/sites/${encodeURIComponent(site)}`, { method: 'PUT', body: JSON.stringify(rule) }, 'Saved');
   box.querySelectorAll('[data-site-access]').forEach((select) => select.addEventListener('change', () =>
     putSite(select.dataset.site, { ...view.sites[select.dataset.site], access: select.value })));

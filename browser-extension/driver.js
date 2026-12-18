@@ -97,6 +97,9 @@ export function DESCRIBE() {
   const fields = form ? [...form.elements] : [];
   const named = (f) => `${f.name || ''} ${f.id || ''} ${f.getAttribute('autocomplete') || ''}`;
   const submit = form && form.querySelector('[type=submit], button:not([type])');
+  // A form that changes a password asks for the current one and a new one; a sign-up's two are both new.
+  const passwords = fields.filter((f) => f.type === 'password');
+  const says = (f) => `${f.getAttribute('autocomplete') || ''} ${f.name || ''} ${f.id || ''} ${f.getAttribute('aria-label') || ''} ${f.placeholder || ''} ${f.labels?.[0]?.innerText || ''}`;
   return {
     tag: target.tagName.toLowerCase(), role: (target.getAttribute('role') || '').toLowerCase(), label: words(target).slice(0, 200),
     inputType: target.tagName === 'INPUT' ? (target.type || 'text').toLowerCase() : undefined,
@@ -109,8 +112,36 @@ export function DESCRIBE() {
       hasRecipients: fields.some((f) => /\b(to|cc|bcc|recipients?)\b/i.test(named(f))),
       hasMessage: fields.some((f) => f.tagName === 'TEXTAREA') || !!form.querySelector('[contenteditable=""], [contenteditable=true]'),
       hasFile: fields.some((f) => f.type === 'file'), submitLabel: submit ? words(submit).slice(0, 120) : '',
+      changesPassword: passwords.length >= 2 && passwords.some((f) => /current-password|\b(current|old|existing)\b|(old|current)_?pass/i.test(says(f)))
+        && passwords.some((f) => /new-password|\bnew\b|new_?pass/i.test(says(f))),
     } : undefined,
   };
+}
+
+/**
+ * The totals a checkout page shows (“Order total: $27.87”, “Total\n€12,50”), read in the
+ * isolated world: [{currency, value}] (`currency` as written: a symbol or a code), at most
+ * ten; none when the page shows no total. tavya compares them with the spend the person
+ * approved (wiki features/browser-extension § Consequential actions).
+ */
+export function PAGE_TOTAL() {
+  const lines = String(document.body?.innerText ?? '').slice(0, 200000).split('\n').map((line) => line.trim()).filter(Boolean);
+  const money = /((?:US|CA|AU|NZ|S|HK|R|MX)?\$|€|£|¥|₹|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|CHF|SGD|HKD|SEK|NOK|DKK|PLN|BRL|MXN|CNY)\b)\s?(\d[\d.,\s]*\d|\d)|(\d[\d.,\s]*\d|\d)\s?(€|£|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|CHF|SGD|HKD|SEK|NOK|DKK|PLN|BRL|MXN|CNY)\b)/i;
+  const number = (text) => {
+    const digits = text.replace(/\s/g, '');
+    const decimal = /[.,](\d{1,2})$/.exec(digits);
+    const whole = (decimal ? digits.slice(0, decimal.index) : digits).replace(/[.,]/g, '');
+    return Number(`${whole}${decimal ? `.${decimal[1]}` : ''}`);
+  };
+  const totals = [];
+  for (let i = 0; i < lines.length && totals.length < 10; i++) {
+    if (!/\b(order total|grand total|total|amount due|amount to pay|you( will|'ll)? pay)\b/i.test(lines[i]) || /sub-?total|savings|before tax/i.test(lines[i])) continue;
+    const found = money.exec(lines[i].replace(/^.*?\b(total|due|pay)\b/i, '')) ?? (lines[i].length < 40 ? money.exec(lines[i + 1] ?? '') : null);
+    if (!found) continue;
+    const value = number(found[2] ?? found[3]);
+    if (Number.isFinite(value)) totals.push({ currency: found[1] ?? found[4], value });
+  }
+  return totals;
 }
 
 /** The accessibility tree as text: one line per node, with the uids actions take. Passwords and card numbers never appear. */

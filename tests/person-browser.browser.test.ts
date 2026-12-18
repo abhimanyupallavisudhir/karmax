@@ -406,6 +406,27 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
 
   await consoleShot('profile-browser', '/profile');
 
+  // Profile → Browser: “Actions on ordinary sites” beside Other sites, and “No Authorizer chosen” one click from choosing one.
+  await api('PATCH', '/api/user/browser', { answeredBy: 'authorizer' });
+  {
+    const page = await context.newPage();
+    await page.goto(`${url}/profile`);
+    const box = page.locator('[data-personal="browser"]');
+    const actions = box.getByLabel('Actions on ordinary sites');
+    await actions.waitFor();
+    expect(await actions.inputValue()).toBe('allow');
+    expect(await actions.locator('option').allInnerTexts()).toEqual(['Don’t ask', 'Ask first']);
+    await actions.selectOption('ask');
+    await expect.poll(async () => (await api('GET', '/api/user/browser')).ordinaryActions).toBe('ask');
+    if (SHOTS) { await box.scrollIntoViewIfNeeded(); await box.screenshot({ path: path.join(SHOTS, 'profile-browser-actions.png') }); }
+    await box.getByRole('button', { name: 'No Authorizer chosen' }).click();
+    const mine = page.locator('[data-personal="avatars"]');
+    await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })).toBe(true);
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'profile-my-authorizer.png') });
+    await page.close();
+  }
+  await api('PATCH', '/api/user/browser', { answeredBy: 'me', ordinaryActions: 'allow' });
+
   // The log: which task did what where, never what the page said.
   const log = (await api('GET', '/api/user/browser')).log;
   expect(log.some((e: any) => e.taskId === task.id && e.site === 'shop.test' && e.action === 'click' && e.kind === 'purchase' && e.outcome === 'approved')).toBe(true);

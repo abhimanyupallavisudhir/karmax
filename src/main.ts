@@ -311,6 +311,12 @@ async function main() {
     const browsers = await (await import('./platform/person-browser-migration.js')).pinOtherSitesForExistingPeople(store);
     if (browsers) console.log(`  • Browser “Other sites”: ${browsers.pinned} person(s) kept on Ask me first; stored choices kept (${browsers.kept.ask} ask, ${browsers.kept.allow} allow); ${browsers.allowed} set to Allow on request`);
   } catch (error) { console.error(`  • Browser “Other sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // “Actions on ordinary sites” is Don't ask by default now: people who already used their browser stay on Ask first
+  // (stored explicitly, once), and the account that asked gets Don't ask (wiki features/browser-extension § Consequential actions).
+  try {
+    const actions = await (await import('./platform/person-browser-migration.js')).pinOrdinaryActionsForExistingPeople(store);
+    if (actions) console.log(`  • Browser “Actions on ordinary sites”: ${actions.pinned} person(s) kept on Ask first, ${actions.kept} stored choice(s) kept, ${actions.allowed} set to Don't ask on request; per organization ${JSON.stringify(actions.byOrganization)}`);
+  } catch (error) { console.error(`  • Browser “Actions on ordinary sites” migration failed (retried at the next boot): ${(error as Error).message}`); }
   // An automation tavya installs is for a person, its sponsor (wiki features/events-and-automations § Who an automation
   // is for): series made for nobody get one (the back-fill, once), and one whose sponsor left gets another (every boot).
   try {

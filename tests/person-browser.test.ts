@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,12 +6,12 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { PersonBrowser, access, cardDecider, normalizeSite, organizationSettingKey } from '../src/platform/person-browser.js';
+import { PersonBrowser, access, cardDecider, normalizeSite, organizationSettingKey, totalsFit } from '../src/platform/person-browser.js';
 import { storeBackends } from './helpers/store-backends.js';
-import { OTHER_SITES_MIGRATION_KEY, pinOtherSitesForExistingPeople } from '../src/platform/person-browser-migration.js';
+import { ORDINARY_ACTIONS_MIGRATION_KEY, OTHER_SITES_MIGRATION_KEY, pinOrdinaryActionsForExistingPeople, pinOtherSitesForExistingPeople } from '../src/platform/person-browser-migration.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
-import { approxSite, siteAccess } from '../browser-extension/lib/policy.js';
-import { classifyAction } from '../browser-extension/lib/classify.js';
+import { actionAsks, actionRow, approxSite, siteAccess } from '../browser-extension/lib/policy.js';
+import { classifyAction, judgeReported, reportedWhy, ROWS, RULES } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
@@ -80,30 +80,74 @@ describe('sites', () => {
 });
 
 describe('what asks first', () => {
-  const click = (label: string, more: Record<string, unknown> = {}) => classifyAction('click', { tag: 'button', label, url: 'https://shop.example.com/', ...more });
-  it('buying, sending, deleting, account changes and public posts', () => {
-    expect(click('Place order')?.kind).toBe('purchase');
-    expect(click('Pay now')?.kind).toBe('purchase');
-    expect(click('Subscribe')?.kind).toBe('purchase');
-    expect(click('Send', { form: { hasRecipients: true, hasMessage: true } })?.kind).toBe('send');
-    expect(click('Reply all')?.kind).toBe('send');
-    expect(click('Delete repository')?.kind).toBe('delete');
-    expect(click('Cancel subscription')?.kind).toBe('delete');
-    expect(click('Change password')?.kind).toBe('account');
-    expect(click('Turn on two-factor authentication')?.kind).toBe('account');
-    expect(click('Post')?.kind).toBe('post');
-    expect(click('Publish')?.kind).toBe('post');
-    expect(click('Save changes', { url: 'https://github.com/settings/profile' })?.kind).toBe('account');
-    // A form with card fields buys, whatever its button says ("Continue" included); its Cancel does not.
-    expect(click('', { form: { hasCard: true, submitLabel: 'Continue' } })?.kind).toBe('purchase');
-    expect(click('Go', { form: { hasCard: true } })?.kind).toBe('purchase');
+  const click = (label: string, more: Record<string, unknown> = {}, declared?: string) =>
+    classifyAction('click', { tag: 'button', label, url: 'https://shop.example.com/', ...more }, declared);
+  const kind = (label: string, more: Record<string, unknown> = {}, declared?: string) => click(label, more, declared)?.kind;
+  it('money: only the step that commits it', () => {
+    for (const label of ['Place order', 'Place your order in USD', 'Pay now', 'Pay $27.87', 'Pay', 'Buy now', 'Confirm payment', 'Confirm purchase',
+      'Complete purchase', 'Submit order', 'Donate', 'Send money', 'Transfer funds', 'Subscribe for $9.99/month', 'Upgrade – £4/mo', 'Place bid'])
+      expect(kind(label), label).toBe('purchase');
+    // A form with card fields pays, whatever its button says; its Cancel does not.
+    expect(kind('', { form: { hasCard: true, submitLabel: 'Go' } })).toBe('purchase');
+    expect(kind('Go', { form: { hasCard: true } })).toBe('purchase');
+    expect(kind('Subscribe', { form: { hasCard: true } })).toBe('purchase');
     expect(click('Cancel', { form: { hasCard: true } })).toBeUndefined();
+    expect(classifyAction('fill', { tag: 'input', autocomplete: 'cc-number' })?.kind).toBe('purchase');
+    expect(classifyAction('fill', { tag: 'input', label: 'Card number' })?.kind).toBe('purchase');
+  });
+  it('the steps before it do not: Amazon’s two checkout buttons, carts, a plain Subscribe', () => {
+    for (const label of ['Proceed to checkout', 'Continue to checkout', 'Go to checkout', 'Checkout', 'Add to cart', 'Add to Basket', 'View cart', 'Buy again', 'Subscribe'])
+      expect(click(label), label).toBeUndefined();
+    // Even when the agent calls it a purchase.
+    expect(click('Proceed to checkout', {}, 'purchase')).toBeUndefined();
+    expect(click('Continue to checkout', {}, 'purchase')).toBeUndefined();
+  });
+  it('security and identity changes', () => {
+    for (const label of ['Change password', 'Update email address', 'Change phone number', 'Turn on two-factor authentication', 'Set up 2FA',
+      'Generate new token', 'Create API key', 'Authorize app', 'Authorize APIs', 'Grant access', 'Add member', 'Remove admin', 'Make admin',
+      'Transfer ownership', 'Delete account', 'Close my account', 'Sign out of all devices'])
+      expect(kind(label), label).toBe('account');
+    expect(kind('Save changes', { url: 'https://github.com/settings/profile' })).toBe('account');
+    expect(kind('Invite', { form: { hasRecipients: true } })).toBe('account');
+    // A change-password form: the current password and a new one, or a settings page.
+    const change = { hasPassword: true, passwordFields: 2, changesPassword: true };
+    expect(classifyAction('fill', { tag: 'input', inputType: 'password', form: change })?.kind).toBe('account');
+    expect(classifyAction('fill', { tag: 'input', inputType: 'password', url: 'https://site.example/settings/security', form: { hasPassword: true, passwordFields: 1 } })?.kind).toBe('account');
+    expect(kind('Update', { form: change })).toBe('account');
+  });
+  it('signing in or up is not an account change (step-1 cards that asked)', () => {
+    for (const label of ['Continue with Google', 'Sign in with GitHub', 'Send me a confirmation link', 'Set password', 'Sign up', 'Create account', 'Verify email', 'Resend code'])
+      expect(click(label), label).toBeUndefined();
+    // …even when the agent says so: these asked 10 times on 2026-12-18 because the agent declared “account”.
+    for (const label of ['Continue with Google', 'Sign in with GitHub', 'Send me a confirmation link', 'Set password'])
+      expect(click(label, {}, 'account'), label).toBeUndefined();
+    // A password on a sign-in or sign-up form (two new ones included), or a reset form's “Reset”.
+    const fill = (form: Record<string, unknown>, url = 'https://bodhan.example/signup') => classifyAction('fill', { tag: 'input', inputType: 'password', label: 'Set password', url, form });
+    expect(fill({ hasPassword: true, passwordFields: 1 })).toBeUndefined();
+    expect(fill({ hasPassword: true, passwordFields: 2, changesPassword: false })).toBeUndefined();
+    expect(classifyAction('fill', { tag: 'input', inputType: 'password', label: 'Reset', url: 'https://www.rapidformations.co.uk/reset', form: { hasPassword: true, passwordFields: 2 } })).toBeUndefined();
+    expect(click('Reset', { url: 'https://www.rapidformations.co.uk/reset', form: { hasPassword: true, passwordFields: 2 } })).toBeUndefined();
+    expect(click('Submit', { form: { hasPassword: true } })).toBeUndefined();
+  });
+  it('the page’s money and security words win over the agent’s milder word, or none', () => {
+    for (const [label, expected] of [['Change password', 'account'], ['Authorize app', 'account'], ['Place your order', 'purchase'], ['Pay now', 'purchase']] as const) {
+      expect(kind(label), label).toBe(expected);
+      for (const milder of ['send', 'post', 'delete', 'upload']) expect(kind(label, {}, milder), `${label} as ${milder}`).toBe(expected);
+    }
+  });
+  it('sending, posting and deleting are still named (whether they ask is policy.js’s)', () => {
+    expect(kind('Send', { form: { hasRecipients: true, hasMessage: true } })).toBe('send');
+    expect(kind('Reply all')).toBe('send');
+    expect(kind('Submit')).toBe('send');
+    expect(kind('Post')).toBe('post');
+    expect(kind('Publish')).toBe('post');
+    expect(kind('Delete repository')).toBe('delete');
+    expect(kind('Cancel subscription')).toBe('delete');
     expect(classifyAction('click', { tag: 'a', label: 'x', href: 'https://site.example/items/4/delete' })?.kind).toBe('delete');
   });
   it('leaves ordinary clicks alone', () => {
-    for (const label of ['Add to cart', 'Next', 'Sign in', 'Search', 'Cancel', 'Accept all cookies', 'Show more', 'Open'])
+    for (const label of ['Next', 'Sign in', 'Search', 'Cancel', 'Accept all cookies', 'Show more', 'Open'])
       expect(click(label), label).toBeUndefined();
-    expect(click('Submit', { form: { hasPassword: true } })).toBeUndefined(); // a sign-in form
     expect(click('Save', { url: 'https://docs.example.com/doc/1' })).toBeUndefined();
   });
   it('keys and fields', () => {
@@ -111,19 +155,65 @@ describe('what asks first', () => {
     expect(classifyAction('key', { tag: 'div', editable: true, key: 'Enter', modifiers: ['Meta'] })?.kind).toBe('send');
     expect(classifyAction('key', { tag: 'input', key: 'Enter', form: { submitLabel: 'Search' } })).toBeUndefined();
     expect(classifyAction('key', { tag: 'input', key: 'Enter', form: { submitLabel: 'Place order' } })?.kind).toBe('purchase');
+    expect(classifyAction('key', { tag: 'input', key: 'Enter', form: { submitLabel: 'Proceed to checkout' } })).toBeUndefined();
     expect(classifyAction('key', { tag: 'input', key: 'Tab' })).toBeUndefined();
     // Tab to a button, then Space or Enter: the same as clicking it.
     expect(classifyAction('key', { tag: 'button', label: 'Send', key: 'Space' })?.kind).toBe('send');
     expect(classifyAction('key', { tag: 'div', role: 'button', label: 'Delete', key: 'Enter' })?.kind).toBe('delete');
     expect(classifyAction('key', { tag: 'button', label: 'Next', key: 'Space' })).toBeUndefined();
-    expect(classifyAction('fill', { tag: 'input', inputType: 'password' })?.kind).toBe('account');
-    expect(classifyAction('fill', { tag: 'input', autocomplete: 'cc-number' })?.kind).toBe('purchase');
     expect(classifyAction('fill', { tag: 'input', inputType: 'text', label: 'Name' })).toBeUndefined();
   });
-  it('the agent’s own word counts, and cannot unsay what the page shows', () => {
-    expect(click('Next', {}, )).toBeUndefined();
+  it('the agent’s own word counts for what the page does not name', () => {
+    expect(click('Next')).toBeUndefined();
     expect(classifyAction('click', { tag: 'button', label: 'Next' }, 'send')?.kind).toBe('send');
+    expect(classifyAction('click', { tag: 'button', label: 'GitHub' }, 'account')?.kind).toBe('account');
     expect(classifyAction('click', { tag: 'button', label: 'Delete' }, 'nonsense')?.kind).toBe('delete');
+  });
+  it('an older extension’s verdicts are judged again by these rules (the 2026-12-18 cards)', () => {
+    const old = (kind: string, label: string, why: string) => judgeReported({ kind, label, why })?.kind;
+    expect(old('purchase', 'Proceed to checkout', '“Proceed to checkout”')).toBeUndefined();
+    expect(old('purchase', 'Continue to checkout', '“Continue to checkout”')).toBeUndefined();
+    expect(old('purchase', 'Place your order in USD', '“Place your order in USD”')).toBe('purchase');
+    expect(old('account', 'Reset', 'a password field')).toBeUndefined();
+    expect(old('account', 'Reset', 'a form that changes a password')).toBeUndefined();
+    expect(old('account', 'Current password', 'a password field')).toBe('account');
+    expect(old('account', 'Set password', '“Set password”')).toBeUndefined();
+    expect(old('account', 'Continue with Google', 'the agent says so')).toBeUndefined();
+    expect(old('account', 'Send me a confirmation link', 'the agent says so')).toBeUndefined();
+    expect(old('account', 'Authorize APIs', '“Authorize APIs”')).toBe('account');
+    expect(old('send', 'Change password', 'the agent says so')).toBe('account');
+    expect(old('purchase', 'Card number', 'a payment card field')).toBe('purchase');
+    expect(old('send', 'Submit', '“Submit”')).toBe('send');
+    expect(old('post', 'Post', '“Post”')).toBe('post');
+    expect(reportedWhy('Asks the person first: this changes account or security settings (a password field).')).toBe('a password field');
+  });
+});
+
+describe('which actions ask (policy.js actionAsks, shared with the extension)', () => {
+  const ask = (verdict: { kind: string } | undefined, site: string, ordinaryActions?: 'ask' | 'allow', policy: Record<string, unknown> = {}) =>
+    actionAsks(sites as any, { sites: {}, otherSites: 'allow', ...(ordinaryActions ? { ordinaryActions } : {}), ...policy }, verdict, site);
+  it('money and security always; sending, posting, deleting, uploading only on sensitive sites or under Ask first', () => {
+    expect(ask({ kind: 'purchase' }, 'amazon.com', 'allow')).toBe(true);
+    expect(ask({ kind: 'account' }, 'google.com', 'allow')).toBe(true);
+    for (const kind of ['send', 'post', 'delete', 'upload']) {
+      expect(ask({ kind }, 'x.com', 'allow'), kind).toBe(false);
+      expect(ask({ kind }, 'x.com', 'ask'), kind).toBe(true);
+      expect(ask({ kind }, 'mail.google.com', 'allow'), kind).toBe(true);
+      expect(ask({ kind }, 'chase.com', 'allow'), kind).toBe(true);
+    }
+    expect(ask(undefined, 'chase.com', 'ask')).toBe(false);
+  });
+  it('names the row each falls in, for whoever decides (money, security, sensitive, ordinary)', () => {
+    expect(actionRow(sites as any, { kind: 'purchase' }, 'amazon.com')).toBe('money');
+    expect(actionRow(sites as any, { kind: 'account' }, 'x.com')).toBe('security');
+    expect(actionRow(sites as any, { kind: 'send' }, 'mail.google.com')).toBe('sensitive');
+    expect(actionRow(sites as any, { kind: 'post' }, 'x.com')).toBe('ordinary');
+    expect(actionRow(sites as any, undefined, 'x.com')).toBeUndefined();
+    expect(ROWS).toEqual({ purchase: 'money', account: 'security', send: 'ordinary', post: 'ordinary', delete: 'ordinary', upload: 'ordinary' });
+  });
+  it('a policy from an older tavya that does not say asks; an upload allowed for the site does not', () => {
+    expect(ask({ kind: 'post' }, 'x.com')).toBe(true);
+    expect(ask({ kind: 'upload' }, 'mail.google.com', 'allow', { sites: { 'mail.google.com': { access: 'allowed', uploads: true } } })).toBe(false);
   });
 });
 
@@ -196,7 +286,8 @@ afterEach(async () => {
 });
 
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
-/** `fresh`: Ada never chose “Other sites” (Allow, the default); else she chose “Ask me first”, so sites raise cards. */
+/** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
+ *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
 async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
   dirs.push(home);
@@ -224,7 +315,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
     decided: (record, action, by) => service.decided(record, action, by) });
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'],
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
-  if (!options.fresh) await service.setOtherSites('ada', 'ask');
+  if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
   const task = (userId: string | undefined) => store.createTask({ projectId: project.id, title: 'Shop for me', workflow: 'just-do', workflowVersion: '1',
     params: { prompt: '' }, ...(userId ? { createdBy: { kind: 'user' as const, userId } } : {}) });
   const run = (taskId: string, action: string, args: Record<string, unknown> = {}) => {
@@ -729,16 +820,19 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
     expect(f.sent).toEqual([]);
   });
 
-  it('under Allow, a consequential action on an ordinary site still asks first', async () => {
+  it('under Allow, sending on an ordinary site runs without a card; the step that pays still asks', async () => {
     const f = await fixture({ open, fresh: true });
-    f.respondWith((command) => command.approved ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
-      : { ok: false, error: 'asks', code: 'needs_approval', kind: 'send', label: 'Send', site: 'example.com' });
+    f.respondWith((command) => command.approved ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: String(command.approved.label) } }
+      : command.args.uid === '3' ? { ok: false, error: 'Asks the person first: this sends a message (“Send”).', code: 'needs_approval', kind: 'send', label: 'Send', site: 'example.com' }
+      : { ok: false, error: 'Asks the person first: this buys or pays (“Place order”).', code: 'needs_approval', kind: 'purchase', label: 'Place order', site: 'example.com' });
     const own = await f.task('ada');
-    const clicking = f.run(own.id, 'click', { uid: '3' });
+    expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'done' });
+    expect(await f.elicitations.records(own.id)).toEqual([]);
+    const paying = f.run(own.id, 'click', { uid: '4' });
     const card = await f.card(own.id);
-    expect(card.request.message).toBe('Click **“Send”** on **example.com** in your browser? It sends a message.');
+    expect(card.request.message).toBe('Click **“Place order”** on **example.com** in your browser? It buys or pays.');
     await f.elicitations.answer(own.id, card.id, 'ada', 'accept');
-    expect(await clicking).toMatchObject({ status: 'done' });
+    expect(await paying).toMatchObject({ status: 'done' });
   });
 
   it('people who used their browser before stay on “Ask me first”; a stored choice is kept; an account that asked gets Allow; once', async () => {
@@ -765,5 +859,172 @@ describe.each(storeBackends)('other sites: allowed by default ($name)', ({ open 
     await service.setOtherSites('ada', 'allow');
     expect(await pinOtherSitesForExistingPeople(store, { allowFor: ['owner'] })).toBeUndefined();
     expect((await service.settings('ada')).otherSites).toBe('allow');
+  });
+});
+
+describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => {
+  /** The extension's refusal: an older one (no `rules`) or this one (`rules`, and the page's totals for a payment). */
+  const asks = (kind: string, label: string, site: string, why = `“${label}”`, extra: Record<string, unknown> = {}) =>
+    ({ ok: false as const, error: `Asks the person first: this … (${why}).`, code: 'needs_approval', kind, label, site, ...extra });
+  const done = (site: string) => ({ ok: true as const, data: { page_id: 1, site, url: `https://${site}/`, title: 'Done' } });
+
+  it('x.com’s Post: no card under Don’t ask (the default), a card under Ask first — the server decides for an older extension', async () => {
+    const f = await fixture({ open, fresh: true });
+    f.respondWith((command) => command.approved ? done('x.com') : asks('post', 'Post', 'x.com'));
+    const own = await f.task('ada');
+    expect((await f.service.settings('ada')).ordinaryActions).toBe('allow');
+    expect(await f.run(own.id, 'click', { uid: '9' })).toMatchObject({ status: 'done' });
+    expect(await f.elicitations.records(own.id)).toEqual([]);
+    // The extension is sent exactly what it reported, so it lets the click through; the log says what it was.
+    expect(f.sent.map((c) => c.approved)).toEqual([undefined, { kind: 'post', label: 'Post', site: 'x.com' }]);
+    expect((await f.service.log('ada'))[0]).toMatchObject({ action: 'click', site: 'x.com', kind: 'post', target: 'Post', outcome: 'done' });
+    await f.service.setOrdinaryActions('ada', 'ask');
+    expect(f.broadcasts.at(-1)?.message).toMatchObject({ type: 'policy', policy: { ordinaryActions: 'ask' } });
+    expect(await f.run(own.id, 'click', { uid: '9' })).toMatchObject({ status: 'waiting' });
+    expect((await f.card(own.id)).request.message).toBe('Click **“Post”** on **x.com** in your browser? It posts publicly.');
+  });
+
+  it('Gmail’s Send asks on a sensitive site, even under Don’t ask, from either extension', async () => {
+    for (const extra of [{}, { rules: RULES }]) {
+      const f = await fixture({ open, fresh: true });
+      await f.service.setSite('ada', 'mail.google.com', { access: 'allowed' }, 'user:ada');
+      f.respondWith((command) => command.approved ? done('mail.google.com') : asks('send', 'Send', 'mail.google.com', '“Send”', extra));
+      const own = await f.task('ada');
+      expect(await f.run(own.id, 'click', { uid: '2' })).toMatchObject({ status: 'waiting' });
+      expect((await f.card(own.id)).request.message).toBe('Click **“Send”** on **mail.google.com** in your browser? It sends a message.');
+    }
+  });
+
+  it('Amazon on 2026-12-18 from an older extension: the two checkout buttons run, Place your order asks — once', async () => {
+    const f = await fixture({ open, fresh: true });
+    const own = await f.task('ada');
+    const labels: Record<string, string> = { 1: 'Proceed to checkout', 2: 'Continue to checkout', 3: 'Place your order in USD' };
+    f.respondWith((command) => command.approved ? done('amazon.com') : asks('purchase', labels[String(command.args.uid)]!, 'amazon.com'));
+    expect(await f.run(own.id, 'click', { uid: '1' })).toMatchObject({ status: 'done' });
+    expect(await f.run(own.id, 'click', { uid: '2' })).toMatchObject({ status: 'done' });
+    expect(await f.elicitations.records(own.id)).toEqual([]);
+    expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+    expect((await f.card(own.id)).request.message).toBe('Click **“Place your order in USD”** on **amazon.com** in your browser? It buys or pays.');
+  });
+
+  it('a password typed into a sign-up or reset form runs; a change-password form asks', async () => {
+    const f = await fixture({ open, fresh: true });
+    const own = await f.task('ada');
+    f.respondWith((command) => command.approved ? done('rapidformations.co.uk')
+      : asks('account', String(command.args.value === 'x' ? 'Reset' : 'Current password'), 'rapidformations.co.uk', 'a password field'));
+    expect(await f.run(own.id, 'fill', { uid: '1', value: 'x' })).toMatchObject({ status: 'done' });
+    expect(await f.run(own.id, 'fill', { uid: '2', value: 'y' })).toMatchObject({ status: 'waiting' });
+  });
+
+  it('one card per checkout: its card fields approved, the click that pays runs; the next payment asks again', async () => {
+    const f = await fixture({ open, fresh: true });
+    const own = await f.task('ada');
+    f.respondWith((command) => command.approved ? done('shop.example')
+      : command.name === 'fill' ? asks('purchase', 'Card number', 'shop.example', 'a payment card field', { rules: RULES })
+      : asks('purchase', 'Pay now', 'shop.example', '“Pay now”', { rules: RULES, totals: [] }));
+    const filling = f.run(own.id, 'fill', { uid: '1', value: '4242' });
+    await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'accept');
+    expect(await filling).toMatchObject({ status: 'done' });
+    expect(await f.run(own.id, 'click', { uid: '2' })).toMatchObject({ status: 'done' });
+    expect((await f.elicitations.records(own.id)).length).toBe(1);
+    expect(await f.run(own.id, 'click', { uid: '2' })).toMatchObject({ status: 'waiting' });
+  });
+
+  describe('a spend the person approved covers the click that pays', () => {
+    async function withSpend(spend: { merchant?: string; amount?: number; currency?: string; resolvedBy?: string; status?: string } = {}) {
+      const f = await fixture({ open, fresh: true });
+      const own = await f.task('ada');
+      const request = await f.store.createPaymentSpendRequest({ organizationId: f.org, projectId: f.project.id, taskId: own.id,
+        amount: spend.amount ?? 2787, currency: spend.currency ?? 'usd', merchant: spend.merchant ?? 'www.amazon.com', status: 'pending_approval' });
+      await f.store.updatePaymentSpendRequest(request.id, { status: spend.status ?? 'settled', resolvedBy: spend.resolvedBy ?? 'user:ada' });
+      let totals: unknown[] | undefined = [{ currency: '$', value: 27.87 }];
+      f.respondWith((command) => command.approved ? done('amazon.com')
+        : asks('purchase', 'Place your order in USD', 'amazon.com', '“Place your order in USD”', totals ? { rules: RULES, totals } : {}));
+      return { f, own, spendId: request.id as string, setTotals: (next: unknown[] | undefined) => { totals = next; } };
+    }
+    it('once, with the link spend → click in the activity log', async () => {
+      const { f, own, spendId } = await withSpend();
+      expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'done' });
+      expect(await f.elicitations.records(own.id)).toEqual([]);
+      expect((await f.service.log('ada'))[0]).toMatchObject({ kind: 'purchase', target: 'Place your order in USD', outcome: 'approved', spend: spendId });
+      // Used: a second order asks.
+      expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+    });
+    it('not after 2 hours', async () => {
+      const { f, own } = await withSpend();
+      const real = Date.now.bind(Date);
+      const later = vi.spyOn(Date, 'now').mockImplementation(() => real() + 2 * 60 * 60_000 + 60_000);
+      try { expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' }); } finally { later.mockRestore(); }
+    });
+    it('not on another site', async () => {
+      const { f, own } = await withSpend({ merchant: 'www.ebay.com' });
+      expect(await f.run(own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+    });
+    it('not when the page’s total passes it by more than 10%, or is in another currency; within 10% it does', async () => {
+      const over = await withSpend();
+      over.setTotals([{ currency: '$', value: 31 }]);
+      expect(await over.f.run(over.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const euros = await withSpend();
+      euros.setTotals([{ currency: '€', value: 20 }]);
+      expect(await euros.f.run(euros.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const within = await withSpend();
+      within.setTotals([{ currency: 'USD', value: 30.5 }]);
+      expect(await within.f.run(within.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'done' });
+    });
+    it('not when the person did not decide it themselves, nor for an older extension that cannot read the total', async () => {
+      const authorizer = await withSpend({ resolvedBy: 'avatar:avatar_1' });
+      expect(await authorizer.f.run(authorizer.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+      const old = await withSpend();
+      old.setTotals(undefined);
+      expect(await old.f.run(old.own.id, 'click', { uid: '3' })).toMatchObject({ status: 'waiting' });
+    });
+    it('the extension reads the totals a checkout page shows (driver.js PAGE_TOTAL)', async () => {
+      const { PAGE_TOTAL } = await import('../browser-extension/driver.js') as { PAGE_TOTAL: () => Array<{ currency: string; value: number }> };
+      const page = (innerText: string) => { (globalThis as any).document = { body: { innerText } }; try { return PAGE_TOTAL(); } finally { delete (globalThis as any).document; } };
+      expect(page('Items: $25.98\nShipping & handling: $0.00\nTotal before tax: $25.98\nEstimated tax: $1.89\nOrder total: $27.87')).toEqual([{ currency: '$', value: 27.87 }]);
+      expect(page('Subtotal\n€10,00\nTotal\n€12,50')).toEqual([{ currency: '€', value: 12.5 }]);
+      expect(page('Amount due: USD 1,234.50')).toEqual([{ currency: 'USD', value: 1234.5 }]);
+      expect(page('Total 1.234,56 €')).toEqual([{ currency: '€', value: 1234.56 }]);
+      expect(page('Free shipping on orders over $25')).toEqual([]);
+    });
+    it('reads totals in the spend’s currency', () => {
+      expect(totalsFit([], { amount: 2787, currency: 'usd' })).toBe(true);
+      expect(totalsFit([{ currency: '$', value: 30.65 }], { amount: 2787, currency: 'usd' })).toBe(true);
+      expect(totalsFit([{ currency: 'US$', value: 30.67 }], { amount: 2787, currency: 'usd' })).toBe(false);
+      expect(totalsFit([{ currency: '£', value: 1 }], { amount: 2787, currency: 'usd' })).toBe(false);
+      expect(totalsFit([{ currency: '¥', value: 3000 }], { amount: 3000, currency: 'jpy' })).toBe(true);
+    });
+  });
+
+  it('only the person lets agents act without asking', async () => {
+    const f = await fixture({ open });
+    await expect(f.service.setOrdinaryActions('ada', 'allow', { narrowOnly: true })).rejects.toThrow(/Only the person/);
+    await f.service.setOrdinaryActions('ada', 'ask', { narrowOnly: true });
+    await expect(f.service.setOrdinaryActions('ada', 'sometimes')).rejects.toThrow(/ask or allow/);
+  });
+
+  it('migration: people who used their browser stay on Ask first, the owner gets Don’t ask, a stored choice is kept; counted per organization; once', async () => {
+    const store = await open();
+    stores.push(store);
+    const service = new PersonBrowser({ store, hub: { broadcast: () => {}, online: () => [] } as any, elicitations: () => undefined, consoleHosts: () => [] });
+    const firm = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
+    const other = (await store.createOrganization({ name: 'Other', ownerUserId: 'cy' })).id;
+    for (const user of ['ada', 'di']) await store.setOrganizationMembership(firm, user, 'member');
+    await store.kvSet('app-grant:g1', JSON.stringify({ id: 'g1', kind: 'browser', userId: 'ada' }));
+    await store.kvSet('person-browser:grant:cy:task_1', JSON.stringify({ by: 'user:cy', at: 1 }));
+    await service.setOrdinaryActions('di', 'allow');
+    await service.setOtherSites('owner', 'allow');
+    const report = await pinOrdinaryActionsForExistingPeople(store, { allowFor: ['owner'] });
+    expect(report).toMatchObject({ pinned: 2, kept: 1, allowed: 1 });
+    expect(report!.byOrganization[firm]).toEqual({ pinned: 1, kept: 1, allowed: 1 });
+    expect(report!.byOrganization[other]).toEqual({ pinned: 1, kept: 0, allowed: 0 });
+    expect(Object.fromEntries(await Promise.all(['ada', 'cy', 'di', 'owner', 'gus']
+      .map(async (userId) => [userId, (await service.settings(userId)).ordinaryActions])))).toEqual({ ada: 'ask', cy: 'ask', di: 'allow', owner: 'allow', gus: 'allow' });
+    // Other sites untouched; the report kept; never again.
+    expect((await service.settings('owner')).otherSites).toBe('allow');
+    expect(JSON.parse((await store.kvGet(ORDINARY_ACTIONS_MIGRATION_KEY))!)).toMatchObject({ pinned: 2 });
+    await service.setOrdinaryActions('ada', 'allow');
+    expect(await pinOrdinaryActionsForExistingPeople(store, { allowFor: ['owner'] })).toBeUndefined();
+    expect((await service.settings('ada')).ordinaryActions).toBe('allow');
   });
 });
