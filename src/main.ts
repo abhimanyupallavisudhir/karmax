@@ -3,6 +3,7 @@ import { reportError } from './platform/error-reports.js';
 import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
 import { createExecutionServices } from './runtime/execution-services.js';
+import { watchProcessStalls } from './runtime/stall-watch.js';
 import { AsyncInterval } from './util/async-interval.js';
 import * as __asyncCollections from './util/async-collections.js';
 import path from 'node:path';
@@ -270,6 +271,8 @@ async function main() {
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit, histories } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
+  // What freezes this process's event loop, named while it does (tavya-error 67fdc0137fcaceba: 11 s after a boot, unnamed).
+  const stallWatch = watchProcessStalls('gateway');
   // Kimi Code keys ran with no switch before kimi-code-login: keep them running where they exist (once).
   // A failure leaves it unmarked, so the next boot tries again; it never stops this one.
   try {
@@ -617,6 +620,9 @@ async function main() {
   // dogfooding boot's sweep SIGKILLed prod's in-flight agents, including the
   // very agent that booted it).
   const { reapOrphans } = await import('./agent/custody.js');
+  const { probeForeignAnchors } = await import('./util/process-liveness.js');
+  // Another container's records are judged by its anchors: probe them first.
+  await probeForeignAnchors();
   const orphans = reapOrphans();
   if (orphans.reaped) console.log(`  • Reaped ${orphans.reaped} orphaned agent process tree(s) from a prior run`);
   if (orphans.skipped) console.log(`  • Left ${orphans.skipped} agent(s) owned by another live ${BRAND} instance untouched`);
@@ -634,10 +640,10 @@ async function main() {
   // A concurrently running dogfooding instance can die after this app has
   // already booted. Sweep periodically so its detached agent/tool descendants
   // do not wait until the next host restart to be reaped.
-  const orphanSweep = setInterval(() => {
+  const orphanSweep = setInterval(() => void probeForeignAnchors().then(() => {
     const swept = reapOrphans();
     if (swept.reaped) console.log(`  • Reaped ${swept.reaped} newly orphaned agent process tree(s)`);
-  }, 10_000);
+  }), 10_000);
   orphanSweep.unref();
 
   // Retention: expired scoped tokens and aged-out GitHub webhook delivery ids grow
@@ -1199,6 +1205,7 @@ async function main() {
     await step(workerManager.stop());
     await eventRelay?.stop();
     await maintenanceDrain;
+    await stallWatch?.stop();
     await step(closeClient());
     await step(identity.close());
     (await endRuntimeLifecycle(store, runtime, { stoppedAt: Date.now(), reason, restart }));

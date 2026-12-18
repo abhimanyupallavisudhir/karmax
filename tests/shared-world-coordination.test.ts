@@ -9,6 +9,7 @@ import { SharedWorldCoordination, WORLD_OPERATION_WAIT, WorldBusy } from '../src
 import { WorldOperationLock } from '../src/world/operation-lock.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { acquireFileLock } from '../src/util/file-lock.js';
+import { lockProbeStats, resetLockProbeForTests } from '../src/util/lock-probe.js';
 import { lockContended } from './helpers/lock-waiters.js';
 
 const linux = process.platform === 'linux' ? it : it.skip;
@@ -117,7 +118,7 @@ linux('times out contention and closes the failed waiter before another acquisit
 
 // Load test 2026-10: each lock forked a `flock` helper, a third of the
 // activity worker's core at 96 tenants. One process now shares one access pin
-// per world, and the probe reads /proc/locks instead of trying the lock.
+// per world, and a probe asks one long-lived helper (src/util/lock-probe.ts).
 linux('shares one access lock among a process\'s holders and drops it after the last', async () => {
   const coordination = new SharedWorldCoordination(directory());
   const filename = (coordination as any).filename('world', 'access');
@@ -141,27 +142,33 @@ linux('finds another process\'s pin without forking a lock helper', async () => 
   const coordination = new SharedWorldCoordination(dir);
   expect(await coordination.hasAccess('world')).toBe(false); // no lock file yet
   const owner = await childOwner(dir, 'access');
-  // With no `flock` to run, any attempt to fork the helper would fail.
+  const before = lockProbeStats();
+  // With nothing on PATH, any attempt to fork a process would fail.
   const searchPath = process.env.PATH;
   process.env.PATH = '';
   try {
     for (let i = 0; i < 20; i++) expect(await coordination.hasAccess('world')).toBe(true);
     expect(await coordination.hasAccess('other-world')).toBe(false);
   } finally { process.env.PATH = searchPath; }
+  expect(lockProbeStats()).toMatchObject({ helperStarts: before.helperStarts, forkedProbes: before.forkedProbes });
   const closed = once(owner, 'close');
   owner.kill('SIGKILL');
   await closed;
   expect(await coordination.hasAccess('world')).toBe(false);
 });
 
-linux('falls back to trying the lock when /proc/locks cannot be read', async () => {
-  const dir = directory();
-  const coordination = new SharedWorldCoordination(dir, path.join(dir, 'no-such-proc-locks'));
-  const release = await coordination.holdAccess('world');
-  const other = new SharedWorldCoordination(dir, path.join(dir, 'no-such-proc-locks'));
-  expect(await other.hasAccess('world')).toBe(true);
-  release();
-  expect(await other.hasAccess('world')).toBe(false);
+linux('answers by forking `flock` per probe where there is no Python', async () => {
+  resetLockProbeForTests({ python: false });
+  try {
+    const dir = directory();
+    const coordination = new SharedWorldCoordination(dir);
+    const release = await coordination.holdAccess('world');
+    const other = new SharedWorldCoordination(dir);
+    expect(await other.hasAccess('world')).toBe(true);
+    release();
+    expect(await other.hasAccess('world')).toBe(false);
+    expect(lockProbeStats()).toMatchObject({ helperStarts: 0, forkedProbes: 2 });
+  } finally { resetLockProbeForTests(); }
 });
 
 // pramana#155 (2026-11-01): publishing a task's resources waited 30 s for its

@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { paths } from '../config/paths.js';
 import { processStartTick } from '../util/processes.js';
+import { foreignOwner, ownerAlive as processOwnerAlive, pidNamespace, thisProcessOwner } from '../util/process-liveness.js';
 
 /**
  * Process-tree custody for spawned agent subprocesses (the other half of the
@@ -71,6 +72,10 @@ export interface AgentRecord {
   /** The same start tick for `owner`, so a recycled owner pid cannot make a
    *  genuine orphan permanently unreapable. */
   ownerStart?: string;
+  /** The owner's pid namespace (`src/util/process-liveness.ts`): a record of
+   *  another namespace (another container on the same data volume) is judged
+   *  by its owner's anchor lock, and never signalled from here. */
+  ownerNs?: string;
 }
 
 export const CUSTODY_ENV = 'KARMAX_CUSTODY_CHAIN';
@@ -80,8 +85,16 @@ const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 function agentsDir(): string {
   return path.join(paths().state, 'agents');
 }
-function fileFor(pid: number): string {
-  return path.join(agentsDir(), `${pid}.json`);
+/** `<pid>@<namespace>.json`: a pid is unique only within its namespace. A
+ *  record written before namespaces (`<pid>.json`) is still read and removed. */
+function fileFor(pid: number, ns = pidNamespace()): string {
+  return path.join(agentsDir(), ns ? `${pid}@${ns}.json` : `${pid}.json`);
+}
+const legacyFileFor = (pid: number) => path.join(agentsDir(), `${pid}.json`);
+/** The pid and namespace a record file is named for. */
+function parseRecordName(name: string): { pid: number; ns?: string } | undefined {
+  const match = /^(\d+)(?:@(\d+))?\.json$/.exec(name);
+  return match ? { pid: Number(match[1]), ...(match[2] ? { ns: match[2] } : {}) } : undefined;
 }
 
 /**
@@ -113,15 +126,22 @@ export function registerAgent(rec: AgentRecord): void {
   try {
     fs.mkdirSync(agentsDir(), { recursive: true });
     const pidStart = rec.pidStart ?? processStart(rec.pid);
-    const ownerStart = rec.ownerStart ?? processStart(rec.owner);
-    fs.writeFileSync(
-      fileFor(rec.pid),
-      JSON.stringify({
-        ...rec,
-        ...(pidStart ? { pidStart } : {}),
-        ...(ownerStart ? { ownerStart } : {}),
-      }),
-    );
+    // The agent is this process's child, so it shares this process's namespace,
+    // which names the record: only once this process holds its anchor
+    // (thisProcessOwner throws otherwise, and the turn never started).
+    const own = rec.owner === process.pid ? thisProcessOwner() : undefined;
+    const ownerStart = rec.ownerStart ?? own?.ownerStart ?? processStart(rec.owner);
+    const ownerNs = rec.ownerNs ?? own?.ownerNs;
+    const file = fileFor(rec.pid);
+    // Whole or not at all: a reaper in another container never reads half a record.
+    const tmp = path.join(agentsDir(), `.${path.basename(file)}.${crypto.randomUUID()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({
+      ...rec,
+      ...(pidStart ? { pidStart } : {}),
+      ...(ownerStart ? { ownerStart } : {}),
+      ...(ownerNs ? { ownerNs } : {}),
+    }));
+    fs.renameSync(tmp, file);
   } catch {
     /* custody is best-effort; never fail a turn over a pidfile */
   }
@@ -132,6 +152,7 @@ export function unregisterAgent(pid: number | undefined): void {
   if (!pid) return;
   try {
     fs.rmSync(fileFor(pid), { force: true });
+    fs.rmSync(legacyFileFor(pid), { force: true });
   } catch {
     /* ignore */
   }
@@ -139,11 +160,14 @@ export function unregisterAgent(pid: number | undefined): void {
 
 function recordFor(pid: number | undefined): AgentRecord | undefined {
   if (!pid) return undefined;
-  try {
-    return JSON.parse(fs.readFileSync(fileFor(pid), 'utf8')) as AgentRecord;
-  } catch {
-    return undefined;
+  for (const file of [fileFor(pid), legacyFileFor(pid)]) {
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8')) as AgentRecord;
+    } catch {
+      /* the next name, or none */
+    }
   }
+  return undefined;
 }
 
 /** Custody ids of the task's agents that are running now. A record whose pid
@@ -155,8 +179,12 @@ export function taskCustodyIds(taskId: string): string[] {
   } catch {
     return [];
   }
+  const ns = pidNamespace();
   return files
-    .map((file) => recordFor(Number(file.slice(0, -5))))
+    .map(parseRecordName)
+    // Another namespace's pids and processes are not this one's to read.
+    .filter((name) => !!name && (!name.ns || name.ns === ns))
+    .map((name) => recordFor(name!.pid))
     .filter((rec): rec is AgentRecord => !!rec?.custodyId && rec.taskId === taskId && alive(rec.pid) && startMatches(rec.pid, rec.pidStart))
     .map((rec) => rec.custodyId!);
 }
@@ -270,7 +298,8 @@ function signalCustody(custodyId: string | undefined, signal: NodeJS.Signals): n
  *  and, failing that, treat a live pid as a live owner — the conservative
  *  direction HERE is the opposite of the kill path's: leaking a true orphan for
  *  one boot beats SIGKILLing another instance's in-flight agent turn. */
-function ownerAlive(rec: Pick<AgentRecord, 'owner' | 'ownerStart'>): boolean {
+function ownerAlive(rec: Pick<AgentRecord, 'owner' | 'ownerStart' | 'ownerNs'>): boolean {
+  if (foreignOwner(rec)) return processOwnerAlive(rec);
   const owner = rec.owner;
   if (!owner || owner <= 1 || !alive(owner)) return false;
   const recorded = rec.ownerStart;
@@ -372,6 +401,7 @@ export function reapOrphans(): { reaped: number; cleared: number; skipped: numbe
   } catch {
     return { reaped: 0, cleared: 0, skipped: 0 }; // no dir yet → nothing to reap
   }
+  const ns = pidNamespace();
   for (const name of entries) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(agentsDir(), name);
@@ -381,12 +411,33 @@ export function reapOrphans(): { reaped: number; cleared: number; skipped: numbe
     } catch {
       /* corrupt/partial pidfile — just clear it below */
     }
+    // The name says whose it is: `<pid>@<namespace>.json`. Another namespace's
+    // record is judged by that namespace's anchor, whatever its content says,
+    // and never signalled from here: its pids name nothing in this one.
+    const namedNs = parseRecordName(name)?.ns;
+    if (namedNs && namedNs !== ns) {
+      // Unreadable: never ours to judge (records are written whole, so this is
+      // not a write in progress; it is left for its own namespace).
+      if (!rec) { skipped++; continue; }
+      if (processOwnerAlive({ owner: rec.owner, ...(rec.ownerStart ? { ownerStart: rec.ownerStart } : {}), ownerNs: namedNs })) {
+        skipped++;
+        continue;
+      }
+      // Its owner is gone, and its processes with it (its container ended): only the record is left.
+      try { fs.rmSync(file, { force: true }); cleared++; } catch { /* ignore */ }
+      continue;
+    }
     if (rec && ownerAlive(rec)) {
       // Not an orphan: the instance that spawned it is still running its turn.
       skipped++;
       continue;
     }
-    const pid = rec?.pid ?? Number(name.slice(0, -5));
+    if (rec && foreignOwner(rec)) {
+      // A name without the namespace its content names: never signalled from here either.
+      try { fs.rmSync(file, { force: true }); cleared++; } catch { /* ignore */ }
+      continue;
+    }
+    const pid = rec?.pid ?? parseRecordName(name)?.pid ?? NaN;
     let killed = false;
     if (rec?.custodyId && signalCustody(rec.custodyId, 'SIGKILL') > 0) {
       // Descendants may have left the root's group/session or the root may

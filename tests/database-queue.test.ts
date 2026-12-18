@@ -110,3 +110,31 @@ it('serves a burst of quick transactions far beyond 256 instead of refusing it',
   expect(queue.pending).toBe(0);
   await queue.close();
 });
+
+// tavya-error 67fdc0137fcaceba: a process whose event loop stood still past
+// the wait has not been kept waiting by the work ahead of it.
+it('admits a waiting transaction after the event loop stood still past its wait', async () => {
+  const queue = new DatabaseQueue({ waitTimeoutMs: 200 });
+  const active = queue.enqueue(() => new Promise<void>(resolve => setTimeout(resolve, 30)));
+  const next = queue.enqueue(async () => 'committed');
+  const end = Date.now() + 700;
+  while (Date.now() < end) { /* a synchronous step */ }
+  expect(await next).toBe('committed');
+  await active;
+  await queue.close();
+});
+
+it('says what a transaction waited behind when its wait runs out', async () => {
+  vi.useFakeTimers();
+  const queue = new DatabaseQueue({ waitTimeoutMs: 1_000, concurrency: 2 });
+  const blocked = gate();
+  const running = [queue.enqueue(() => blocked.promise), queue.enqueue(() => blocked.promise)];
+  const refused = queue.enqueue(async () => {}).then(() => undefined, (error: unknown) => error as Error);
+  const behind = queue.enqueue(async () => {}).then(() => undefined, (error: unknown) => error as Error);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect((await refused)!.message).toBe('database request expired before execution: waited 1.0 s behind 2 running (longest 1.0 s), 1 more waiting');
+  expect((await behind)!.name).toBe('DatabaseQueueTimeoutError');
+  blocked.release();
+  await Promise.all(running);
+  await queue.close();
+});
