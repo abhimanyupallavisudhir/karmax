@@ -55,6 +55,7 @@ import type { AutoSizeMeta } from '../domain/auto-size.js';
 import { recordWorldUsage } from '../store/world-usage.js';
 import { capacityCause, ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
+import { forgetCeiling, noteCeiling } from '../world/account-room.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
@@ -2340,7 +2341,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const world = await (worlds.withOperation ? worlds.withOperation(handle.id, () => open(woke)) : open(woke));
         // One pull request of a task's world (SPEC §11.1): the task's world,
         // narrowed to that pull request's worktree.
-        if (world) await wokeOrRan(handle, taskId);
+        if (world) await wokeOrRan(handle, taskId, Boolean(woke));
         if (world && isPullRequestView(handle)) return await restorePullRequest(pullRequestView(world, handle), world);
         // The task's own proposal, without checkouts that are pull requests of their own.
         const only = proposalCheckouts(handle);
@@ -2415,8 +2416,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   }
 
   /** A world opened: it no longer waits for room. */
-  async function wokeOrRan(handle: WorldHandle, taskId: string): Promise<void> {
+  async function wokeOrRan(handle: WorldHandle, taskId: string, woke = false): Promise<void> {
     await dequeue(store, taskId).catch(() => undefined);
+    // A machine started: an account ceiling it passes was too low.
+    if (woke && isRemote(handle.kind)) {
+      const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
+      const organizationId = current.meta?.funding === 'managed' ? MANAGED_COMPUTE
+        : (await store.getProject(String(current.meta?.projectId ?? (await store.getTask(taskId))?.projectId ?? '')))?.organizationId;
+      if (organizationId) await forgetCeiling(store, organizationId, current.kind).catch(() => undefined);
+    }
     if (await store.kvGet(wakeFullKey(handle.id))) await store.kvDelete(wakeFullKey(handle.id));
   }
 
@@ -2430,8 +2438,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const organizationId = project?.organizationId;
     if (!organizationId) return;
     const computer = current.meta?.machine as { cpu?: number; diskGb?: number } | undefined;
-    await enqueue(store, { taskId, organizationId, account: accountKey(current.meta?.funding === 'managed' ? MANAGED_COMPUTE : organizationId, current.kind),
+    const scope = current.meta?.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
+    await enqueue(store, { taskId, organizationId, account: accountKey(scope, current.kind),
       ...(computer?.cpu !== undefined ? { cpu: computer.cpu } : {}), ...(computer?.diskGb !== undefined ? { diskGb: computer.diskGb } : {}) });
+    // The provider showed what its account really holds (a staging server shares it):
+    // until a machine passes it, no wake there is tried for nothing (pramana#231).
+    const limit = (capacityCause(error) as ProviderCapacityFull).limit;
+    if (limit) await noteCeiling(store, scope, current.kind, limit, { taskId, worldId: handle.id,
+      ...(computer?.cpu !== undefined ? { cpu: computer.cpu } : {}), ...(computer?.diskGb !== undefined ? { diskGb: computer.diskGb } : {}) }).catch(() => undefined);
     if ((await store.worldState(handle.id)) === 'parked' && !(await store.kvGet(wakeFullKey(handle.id))))
       await store.kvSet(wakeFullKey(handle.id), JSON.stringify({ since: Date.now(), generation: current.generation ?? 1 }));
   }
@@ -2820,8 +2834,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       child = (await store.getTask(draft.id))!;
       (await record(args.parentTaskId, 'subtask.started', { childTaskId: child.id, title: args.title }));
     } else {
-      // Who set its max price: its parent's setter while it is the parent's.
-      const priceBy = childPriceBy(parent?.params, normalizeComputer(args.params?.computer),
+      // Who set its max price: the agent that created it with one (it never takes its parent's).
+      const priceBy = childPriceBy(normalizeComputer(args.params?.computer),
         { by: `task:${args.parentTaskId}`, label: `#${parent?.num ?? args.parentTaskId}'s agent`, at: Date.now() });
       child = (await store.createTask({
         projectId: args.projectId,

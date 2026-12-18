@@ -52,10 +52,12 @@ export interface MaxPriceSetter {
 }
 export const MAX_PRICE_BY_PARAM = '_maxPriceBy';
 
-/** Who a task's own max price is by once it goes from `before` (with who
- * set that) to `after`: unchanged keeps its setter (a copy — a fork, a
- * sub-task, an edit of another field — is not a new choice), a new price is
- * `who`'s, none has none. */
+/** Who a task's own max price is by once someone edits it from `before`
+ * (with who set that) to `after`: unchanged keeps its setter (an edit of
+ * another field is not a new choice), a new price is `who`'s, none has none.
+ * Only for edits of the same task: a copy onto another task (a sub-task, a
+ * new attempt, a continuation) carries no max price at all (owner,
+ * 2026-12-18), unless whoever makes it sets one there. */
 export function maxPriceSetter(before: { price?: number; setter?: MaxPriceSetter } | undefined, after: number | undefined,
   who: MaxPriceSetter): MaxPriceSetter | undefined {
   if (after == null) return undefined;
@@ -63,72 +65,46 @@ export function maxPriceSetter(before: { price?: number; setter?: MaxPriceSetter
   return who;
 }
 
-/** From the computer quote's first commit (db9d5613, 2026-12-02 21:49:37 UTC)
- * until 2026-12-07, a task started from the console's form got the price the
- * form showed as its max price unless one was typed. No earlier task can hold
- * such a value. */
-export const QUOTED_MAX_PRICE_SINCE = Date.UTC(2026, 11, 2, 21, 49, 37);
-
-/** A task as `quotedMaxPrices` reads it. */
-export interface MaxPriceRow {
-  id: string;
-  createdAt: number;
-  params: Record<string, unknown>;
-  parentTaskId?: string;
-  createdBy?: { kind?: string };
-  createdVia?: unknown;
+/** A recorded setter: a person (`user:<id>`) or an agent (`task:<id>`). */
+export function isMaxPriceSetter(value: unknown): value is MaxPriceSetter {
+  const by = (value as MaxPriceSetter | undefined)?.by;
+  return typeof by === 'string' && /^(?:user|task):\S+$/.test(by);
 }
 
 /**
- * The tasks whose max price is the shown price saved by the console (the
- * one-time clean-up of 2026-12-07; wiki features/compute-routing § Max
- * price), with that price. Nothing recorded the quote apart from the price, so
- * the rule is where it could have come from: a task with an own max price and
- * no recorded setter (`_maxPriceBy`, written since), created since the quote
- * shipped by a person in the console (`createdBy` a user, no `createdVia`:
- * not the CLI or an API token, which never sent a quote) — and the copies of
- * such a price its sub-tasks took from it (the same price as the parent's
- * cleared one). Only a price unchanged since creation: one that `seen`
- * (the prices its events name as its max price then: `pricesSeen`) shows was
- * ever another — raised with #1297's Allow or Run on, or edited — was set on
- * purpose and stays. A price typed into the form's Max price at creation looks
- * the same and goes too; anything else (agents', CLI and API tasks, tasks
- * from before) stays.
+ * A task's own max price as a limit (wiki features/compute-routing § Max
+ * price): only one someone set on it — a person in the task form or its
+ * Parameters, an agent through create_task or its params — which its
+ * `_maxPriceBy` records. A price with no setter is no limit: a quote the
+ * console saved (until 2026-12-07), a resize's re-price, a copy taken from
+ * another task before copies stopped carrying one. The owner's rule
+ * (2026-12-18): never enforce a max price nobody entered.
  */
-export function quotedMaxPrices(rows: MaxPriceRow[], since = QUOTED_MAX_PRICE_SINCE,
-  seen: (taskId: string) => number[] = () => []): Map<string, number> {
-  const priceOf = (row: MaxPriceRow): number | undefined => {
-    if (row.params[MAX_PRICE_BY_PARAM]) return undefined;
-    let price: number | undefined;
-    try { price = normalizeComputer(row.params.computer)?.maxPriceMicrosPerHour; } catch { return undefined; }
-    return price != null && seen(row.id).every((then) => then === price) ? price : undefined;
-  };
-  const quoted = new Map<string, number>();
+export function ownMaxPrice(params: Record<string, unknown> | undefined): number | undefined {
+  let price: number | undefined;
+  try { price = normalizeComputer(params?.computer)?.maxPriceMicrosPerHour; } catch { return undefined; }
+  return price != null && isMaxPriceSetter(params?.[MAX_PRICE_BY_PARAM]) ? price : undefined;
+}
+
+/** A task as `unsetMaxPrices` reads it. */
+export interface MaxPriceRow {
+  id: string;
+  params: Record<string, unknown>;
+}
+
+/** The tasks whose own max price nobody is recorded as setting, with that
+ * price: no limit (`ownMaxPrice`), so the one-time clean-up removes them from
+ * their Computer too, where they would read as one. */
+export function unsetMaxPrices(rows: MaxPriceRow[]): Map<string, number> {
+  const unset = new Map<string, number>();
   for (const row of rows) {
-    const price = priceOf(row);
-    if (price != null && row.createdAt >= since && row.createdBy?.kind === 'user' && !row.createdVia) quoted.set(row.id, price);
+    let price: number | undefined;
+    try { price = normalizeComputer(row.params.computer)?.maxPriceMicrosPerHour; } catch { continue; }
+    if (price != null && !isMaxPriceSetter(row.params[MAX_PRICE_BY_PARAM])) unset.set(row.id, price);
   }
-  // Sub-tasks copied their parent's: as many generations as there are.
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const row of rows) {
-      if (quoted.has(row.id) || !row.parentTaskId || row.createdAt < since) continue;
-      const price = priceOf(row);
-      if (price != null && quoted.get(row.parentTaskId) === price) { quoted.set(row.id, price); grew = true; }
-    }
-  }
-  return quoted;
+  return unset;
 }
 
-/** What the text a task recorded says its max price was then: routing's
- * "$0.352/h, above $0.332/h", a wait's "at up to $0.332/h", a stop's
- * "This task's max price, $0.332/h" and "Its max price ($0.332/h)". */
-export function pricesSeen(text: string): number[] {
-  return [...text.matchAll(/(?:above |at up to |max price, |max price \()\$(\d+(?:\.\d+)?)\/h/g)]
-    .map((match) => Math.round(Number(match[1]) * 1e6));
-}
-
-/** A Computer without its max price; undefined when nothing else is left. */
 export function withoutMaxPrice(computer: unknown): ComputerSpec | undefined {
   if (!computer || typeof computer !== 'object') return undefined;
   const { maxPriceMicrosPerHour: _price, ...rest } = computer as ComputerSpec;

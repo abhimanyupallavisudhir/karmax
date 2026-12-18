@@ -7,7 +7,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { CHEAP_MOVE_BYTES, RETURN_AFTER_MS, STUCK_WAKE_NOTICE, WorldLifecycleManager } from '../src/world/runners.js';
 import { accountKey, dequeue, enqueue, ordered, RESERVE_AFTER_MS, WAITER_STALE_MS, WAKE_RELOCATE_AFTER_MS, waiters, wakeFullKey, withStandings, type Waiter } from '../src/world/compute-queue.js';
 import { orderKey, runNowKey, treeKey } from '../src/scheduling/state.js';
-import { accountRoom, accountUse } from '../src/world/account-room.js';
+import { accountRoom, accountUse, CEILING_MEMORY_MS, forgetCeiling, noteCeiling } from '../src/world/account-room.js';
 import { BLIND_SIGNAL_GAP_MS, wakeComputeQueue } from '../src/world/compute-waker.js';
 import { MANAGED_COMPUTE } from '../src/world/connections.js';
 import type { WorldHandle } from '../src/world/types.js';
@@ -122,6 +122,60 @@ describe('admission by the account\'s budget and queue', () => {
     expect(await accountRoom(f.store, own, { organizationId: f.acme, taskId: first })).toBeUndefined();
     // Another organization's own account is its own queue.
     expect(await accountRoom(f.store, own, { organizationId: f.other, taskId: await f.task(f.other) })).toBeUndefined();
+  });
+
+  // pramana#231 (2026-12-18): tavya's Hetzner budget said 20 CPUs, but the
+  // Hetzner account's 20 were shared with a 4-CPU staging server tavya does not
+  // run, so every wake of an 8-CPU world with 9 in use was tried, refused and
+  // left waiting. The provider's refusal lowers the budget to what it showed.
+  it('learns from a provider\'s refusal what its account really holds, until a machine passes it or an hour goes by', async () => {
+    const f = await fixture();
+    await f.store.createRunnerPool({ id: `${f.acme}:tavya-hetzner`, organizationId: f.acme, name: 'Hetzner', provider: 'hetzner', mode: 'managed',
+      capacity: { activeWorlds: 10, cpu: 64, memoryMb: 65536, gpu: 0 }, enabled: true });
+    let leases = 0;
+    const holds = async (taskId: string, cpu: number) => f.store.db.prepare(`INSERT INTO world_leases (id, runnerPoolId, organizationId, projectId, taskId, worldId,
+      cpu, memoryMb, gpu, priority, state, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, 2048, 0, 0, 'active', 1)`)
+      .run(`l${leases++}`, `${f.acme}:tavya-hetzner`, f.acme, f.projects[f.acme]!.id, taskId, taskId, cpu);
+    const [a, b, refused, small] = [await f.task(f.acme), await f.task(f.acme), await f.task(f.acme), await f.task(f.acme)];
+    await holds(a, 4); await holds(b, 5);
+    const account = { provider: 'hetzner', managed: true, pool: { cpu: 20 } };
+    const now = 1_000_000;
+    expect(await accountRoom(f.store, account, { organizationId: f.acme, cpu: 8, peek: true }, now)).toBeUndefined();
+    // The refused task's own lease, taken before its machine, is not counted.
+    await holds(refused, 8);
+
+    await noteCeiling(f.store, MANAGED_COMPUTE, 'hetzner', 'cpu', { taskId: refused, cpu: 8 }, now);
+    await f.store.db.prepare(`UPDATE world_leases SET state='released' WHERE taskId=?`).run(refused);
+    // 9 in use: an 8-CPU machine no longer fits, a smaller one still does.
+    expect(await accountRoom(f.store, account, { organizationId: f.acme, cpu: 8, peek: true }, now + 1))
+      .toMatchObject({ reason: '9 of its 16 CPUs in use', message: expect.stringContaining('Hetzner Cloud\'s own limit, which counts machines tavya does not run') });
+    expect(await accountRoom(f.store, account, { organizationId: f.acme, taskId: small, cpu: 4, peek: true }, now + 1)).toBeUndefined();
+    // A configured budget below it is the budget.
+    expect(await accountRoom(f.store, { ...account, pool: { cpu: 12 } }, { organizationId: f.acme, cpu: 4, peek: true }, now + 1))
+      .toMatchObject({ reason: '9 of its 12 CPUs in use' });
+    // It lasts an hour: machines tavya does not run come and go.
+    expect(await accountRoom(f.store, account, { organizationId: f.acme, cpu: 8, peek: true }, now + CEILING_MEMORY_MS)).toBeUndefined();
+
+    // A machine made past it shows it was too low: forgotten.
+    await holds(small, 8);
+    await forgetCeiling(f.store, MANAGED_COMPUTE, 'hetzner', now + 2);
+    expect(await accountRoom(f.store, account, { organizationId: f.acme, cpu: 2, peek: true }, now + 3)).toBeUndefined();
+    expect(await f.store.kvGet(`account-ceiling:${accountKey(MANAGED_COMPUTE, 'hetzner')}`)).toBeUndefined();
+  });
+
+  it('learns an account with no room at all, and keeps one a machine stayed within', async () => {
+    const f = await fixture();
+    const own = { provider: 'hetzner', managed: false };
+    const refused = await f.task(f.acme);
+    await noteCeiling(f.store, f.acme, 'hetzner', 'cpu', { taskId: refused, cpu: 4 }, 5_000);
+    // Nothing of tavya's there, yet 4 CPUs did not fit: at most 3.
+    expect(await accountRoom(f.store, own, { organizationId: f.acme, cpu: 4, peek: true }, 6_000)).toMatchObject({ reason: '0 of its 3 CPUs in use' });
+    expect(await accountRoom(f.store, own, { organizationId: f.acme, cpu: 2, peek: true }, 6_000)).toBeUndefined();
+    // Nothing passed it: kept.
+    await forgetCeiling(f.store, f.acme, 'hetzner', 7_000);
+    expect(await f.store.kvGet(`account-ceiling:${accountKey(f.acme, 'hetzner')}`)).toBeDefined();
+    // Another organization's own account is not this one.
+    expect(await accountRoom(f.store, own, { organizationId: f.other, cpu: 4, peek: true }, 6_000)).toBeUndefined();
   });
 
   it('puts a higher-priority task of the organization ahead of its own earlier ones', async () => {
@@ -261,10 +315,12 @@ describe('a parked world that cannot wake where its disk is', () => {
     expect((await f.store.eventsSince(stuck.id, 0)).find((event) => event.type === 'world.hibernated')?.payload).toMatchObject({ reason: 'no-room' });
   });
 
-  // pramana#137: a move is worth waiting 15 minutes for only when it would
-  // lose much. One that fetches or rebuilds little goes as soon as another
-  // account has room, and its task tries again at once either way.
-  describe('moves at once when it would lose little and another account has room', () => {
+  // pramana#231 (2026-12-18): a parked world Hetzner had no CPUs to wake
+  // waited 15 minutes because its move would lose 3 GB of ignored files, while
+  // Google Cloud had room all along. A refused wake moves as soon as another
+  // account (within its max price) has room, whatever it loses, and its task
+  // tries again at once; with nowhere else, it waits, then moves anyway.
+  describe('moves at once when another account has room', () => {
     async function stuckWorld(f: Awaited<ReturnType<typeof fixture>>, manifest: Record<string, unknown>) {
       const handle = await f.world(f.acme, 'hetzner', 'parked', 70);
       await f.store.saveWorldCheckpoint({ id: `checkpoint-${handle.id}`, worldId: handle.id, generation: 1, projectId: f.projects[f.acme]!.id,
@@ -275,54 +331,46 @@ describe('a parked world that cannot wake where its disk is', () => {
       for (const handle of handles) await f.store.kvSet(wakeFullKey(handle.id), JSON.stringify({ since, generation: 1 }));
       const worlds = new WorldRegistry();
       worlds.register({ kind: 'hetzner', parkable: true, destroy: vi.fn(async () => {}), probe: async () => undefined } as any);
+      const elsewhere = vi.fn(async () => roomElsewhere);
       const lifecycle = new WorldLifecycleManager(f.store, worlds,
-        { checkpoint: vi.fn(), addNotice: vi.fn(async () => {}), roomElsewhere: vi.fn(async () => roomElsewhere) } as any);
+        { checkpoint: vi.fn(), addNotice: vi.fn(async () => {}), roomElsewhere: elsewhere } as any);
       const retry = vi.fn(async () => true);
       lifecycle.retry = retry;
-      return { moved: await lifecycle.relocateStuckWakes(now), retry };
+      return { moved: await lifecycle.relocateStuckWakes(now), retry, elsewhere };
     }
     const small = { ignored: { entries: [{ path: 'node_modules', bytes: 300 * 1024 ** 2, likelySecret: false }], truncated: false } };
 
-    it('a minute after the refusal, and tells its task to try again now', async () => {
+    it('a minute after the refusal, whatever it loses, and tells its task to try again now', async () => {
       const f = await fixture();
       const cheap = await stuckWorld(f, small);
       const nothingIgnored = await stuckWorld(f, {});
+      // #231's: 3.23 GB of ignored files, more than any "cheap" move.
+      const bigIgnored = await stuckWorld(f, { ignored: { entries: [{ path: 'build', bytes: CHEAP_MOVE_BYTES + 1, likelySecret: false }], truncated: false } });
+      const unknown = await stuckWorld(f, { ignoredUnknown: true });
+      const handles = [cheap, nothingIgnored, bigIgnored, unknown];
       const now = Date.now();
-      const { moved, retry } = await sweep(f, true, now - 60_000, now, cheap, nothingIgnored);
-      expect(moved).toBe(2);
-      for (const handle of [cheap, nothingIgnored]) {
+      const { moved, retry } = await sweep(f, true, now - 60_000, now, ...handles);
+      expect(moved).toBe(handles.length);
+      for (const handle of handles) {
         expect(await f.store.worldState(handle.id)).toBe('hibernated');
         expect(retry).toHaveBeenCalledWith(handle.id);
         expect((await f.store.eventsSince(handle.id, 0)).find((event) => event.type === 'world.hibernated')?.payload)
-          .toMatchObject({ reason: 'no-room-cheap-move' });
+          .toMatchObject({ reason: 'room-elsewhere' });
       }
     });
 
-    it('not when it would lose much, may lose what it does not know, or nothing else has room', async () => {
+    it('not while nothing else has room; after 15 minutes it moves anyway, and its task tries again at once', async () => {
       const f = await fixture();
-      const bigIgnored = await stuckWorld(f, { ignored: { entries: [{ path: 'build', bytes: CHEAP_MOVE_BYTES + 1, likelySecret: false }], truncated: false } });
-      const truncated = await stuckWorld(f, { ignored: { entries: [], truncated: true } });
-      const unknown = await stuckWorld(f, { ignoredUnknown: true });
-      // pramana's project data: 23 GB to restore on a new machine.
-      const attachment = await f.store.createResourceAttachment({ organizationId: f.acme, projectId: f.projects[f.acme]!.id,
-        name: 'Corpus', driver: 'object-tree@1', target: { kind: 'path', path: 'data' }, access: 'write', isolation: 'fork',
-        source: {}, credentialHandles: [], publish: 'review' });
-      const revision = await f.store.saveResourceRevision({ attachmentId: attachment.id, engine: 'restic', sealedRef: 'sealed',
-        rootDigest: 'digest', bytes: 23 * 1024 ** 3 });
-      const bigData = await stuckWorld(f, { resources: [{ attachmentId: attachment.id, revisionId: revision.id }] });
-      const handles = [bigIgnored, truncated, unknown, bigData];
+      const nowhere = await stuckWorld(f, small);
       const now = Date.now();
-      expect((await sweep(f, true, now - 60_000, now, ...handles)).moved).toBe(0);
-      for (const handle of handles) expect(await f.store.worldState(handle.id)).toBe('parked');
-
-      const g = await fixture();
-      const cheapButNowhere = await stuckWorld(g, small);
-      expect((await sweep(g, false, now - 60_000, now, cheapButNowhere)).moved).toBe(0);
-      expect(await g.store.worldState(cheapButNowhere.id)).toBe('parked');
-      // After 15 minutes it moves anyway, as before, and its task tries again at once.
-      const late = await sweep(g, false, now - WAKE_RELOCATE_AFTER_MS - 1, now, cheapButNowhere);
+      expect((await sweep(f, false, now - 60_000, now, nowhere)).moved).toBe(0);
+      expect(await f.store.worldState(nowhere.id)).toBe('parked');
+      const late = await sweep(f, false, now - WAKE_RELOCATE_AFTER_MS - 1, now, nowhere);
       expect(late.moved).toBe(1);
-      expect(late.retry).toHaveBeenCalledWith(cheapButNowhere.id);
+      expect(late.retry).toHaveBeenCalledWith(nowhere.id);
+      // Waited long enough, it does not ask where else there is room.
+      expect(late.elsewhere).not.toHaveBeenCalled();
+      expect((await f.store.eventsSince(nowhere.id, 0)).find((event) => event.type === 'world.hibernated')?.payload).toMatchObject({ reason: 'no-room' });
     });
   });
 });

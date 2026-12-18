@@ -226,16 +226,18 @@ describe('the files a fork at a message starts from', () => {
     (await f.store.close());
   });
 
-  it('a new attempt at a message carries a max price only when someone is recorded as choosing it', async () => {
+  it('a new attempt at a message never carries its task\'s max price, whoever set it', async () => {
     const f = (await withWorld());
     const price = { cpu: 8, memoryMb: 8192, maxPriceMicrosPerHour: 357_000 };
     // Nobody chose it (a quote saved or a resize re-priced it, pramana #231): left behind.
     (await f.store.updateTaskParams(f.source.id, { ...f.source.params, computer: price }));
     expect((await f.fork('a3', { attempt: true })).params.computer).toEqual({ cpu: 8, memoryMb: 8192 });
-    // A person set it: it goes with the attempt, with who set it.
+    // A person set it on the task: a limit on that task, not on a copy (owner, 2026-12-18).
     const by = { by: 'user:owner', label: 'Ann' };
     (await f.store.updateTaskParams(f.source.id, { ...f.source.params, computer: price, _maxPriceBy: by }));
-    expect((await f.fork('a3', { attempt: true })).params).toMatchObject({ computer: price, _maxPriceBy: by });
+    const copy = (await f.fork('a3', { attempt: true })).params;
+    expect(copy.computer).toEqual({ cpu: 8, memoryMb: 8192 });
+    expect(copy._maxPriceBy).toBeUndefined();
     (await f.store.close());
   });
 

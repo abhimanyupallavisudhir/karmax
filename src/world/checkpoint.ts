@@ -26,7 +26,7 @@ import { activateProjectRuntime, selectProjectEnvironment, snapshotProjectRuntim
 import { destroyWorldServices } from './services.js';
 import { RunnerPoolService } from './runners.js';
 import { leaseWaitDeadline } from './machine-wait.js';
-import { capacityCause, computeNeeds, rankComputeOptions, type ComputeRouter } from './compute-router.js';
+import { capacityCause, type ComputeRouter } from './compute-router.js';
 import { sameRepository } from './repository-identity.js';
 import { clearCheckpointStale } from './checkpoint-staleness.js';
 import { ChunkedCheckpointStore, CheckpointRefusedError, formatBytes, type CaptureEntry } from './checkpoint-chunks.js';
@@ -482,17 +482,16 @@ export class WorldCheckpointService {
   }
 
   /** Whether this world's task could run on another account now: its
-   * Computer says "Any" and an account other than the world's fits it and
-   * has room (compute-router.ts). Only looks: it joins no account's queue. */
+   * Computer says "Any" and an account other than the world's fits it, has
+   * room and is within its max price — as its restore would route it
+   * (compute-router.ts). Only looks: it joins no account's queue. */
   async roomElsewhere(handle: WorldHandle): Promise<boolean> {
     if (!this.router || await taskProvider(this.store, handle.id)) return false;
-    const project = await this.store.getProject(String(handle.meta?.projectId ?? (await this.store.taskProjectIdAsync(handle.id)) ?? ''));
-    if (!project?.organizationId) return false;
-    const sized = await sizedTaskConfig(this.store, project, handle.id);
-    const config = sized.config;
-    if (!isAnyProvider(config.worldProvider)) return false;
-    const needs = { ...computeNeeds(config), ...(sized.auto ? { auto: sized.auto.dimensions } : {}) };
-    const route = rankComputeOptions(needs, await this.router.options(project.organizationId, needs));
+    const checkpoint = await this.store.latestWorldCheckpoint(handle.id);
+    const routing = checkpoint ? await this.routingOf(checkpoint, handle.id) : undefined;
+    if (!routing || !isAnyProvider(routing.config.worldProvider)) return false;
+    const route = await this.router.route(routing.organizationId, routing.config, undefined,
+      { taskId: handle.id, worldId: handle.id, peek: true }, routing.autoNeeds);
     return route.candidates.some((candidate) => candidate.provider !== handle.kind && !candidate.doubt);
   }
 

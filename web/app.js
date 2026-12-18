@@ -599,6 +599,11 @@ function isSeries(params) {
   return !!params?.repeatable && !params?.draft;
 }
 
+// The task's own max price (its Computer's), not a Task default's.
+function taskOwnMaxPrice(taskId) {
+  const price = taskRecord(taskId)?.params?.computer?.maxPriceMicrosPerHour;
+  return typeof price === 'number' ? price : null;
+}
 function taskRecord(id) {
   return (S.attemptGroup?.attempts || []).find((t) => t.id === id)
     || (S.tasks || []).find((t) => t.id === id)
@@ -1547,6 +1552,7 @@ function installInfoDotTips() {
 // "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
 // the computer with room costs, and try again now. Delegated: the wait notice re-renders.
 function computerPriceToast(saved, price) {
+  if (price == null) return saved?.retried ? 'No max price: trying now' : saved?.retryAvailable ? 'Max price removed. Press Retry to run it' : 'Max price removed';
   if (saved?.retried) return `Up to ${price}: trying now`;
   if (saved?.retryAvailable) return `Up to ${price} saved. Press Retry to run it`;
   return `Up to ${price} saved`;
@@ -1557,10 +1563,11 @@ function installComputerPriceFix() {
     if (!button) return;
     ev.preventDefault();
     button.disabled = true;
-    const price = hourlyPrice(Number(button.dataset.computerPrice));
+    const none = button.dataset.computerPrice === 'none';
+    const price = none ? null : hourlyPrice(Number(button.dataset.computerPrice));
     try {
       const saved = await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
-        body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
+        body: JSON.stringify({ maxPriceMicrosPerHour: none ? null : Number(button.dataset.computerPrice) }) });
       // Say what happened: trying now, or saved and Retry is the next step (pramana #230).
       toast(computerPriceToast(saved, price));
       if (saved?.retried) {
@@ -6323,6 +6330,10 @@ function setupFixes(text, projectId, taskId) {
   const dearer = /\brun on (.+?) at \$(\d+(?:\.\d+)?)\/h\b/i.exec(raw);
   // Or the cheapest one that fits, which then waits for its room: "allow $0.35/h to wait for Hetzner (tavya's)".
   const cheaper = /\ballow \$(\d+(?:\.\d+)?)\/h to wait for (.+?)\.?$/i.exec(raw);
+  // The task's own max price holds it back: removing it lets Any pick any computer now
+  // (a Task default stays, so then it is not offered).
+  const remove = taskId && /\bup to \$\d/.test(raw) && taskOwnMaxPrice(taskId) != null
+    ? [{ label: 'Remove max price', title: 'No limit on what an hour of its computer may cost; try now', action: { computerPrice: null, taskId } }] : [];
   if ((dearer || cheaper) && taskId) {
     const bare = (name) => name.replace(/ \([^)]*\)$/, '');
     return [
@@ -6330,8 +6341,10 @@ function setupFixes(text, projectId, taskId) {
         action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }] : []),
       ...(cheaper ? [{ label: `Allow $${cheaper[1]}/h`, title: `Let it cost up to $${cheaper[1]} an hour of credits: it waits for ${bare(cheaper[2])} to have room`,
         action: { computerPrice: Math.round(Number(cheaper[1]) * 1e6), taskId } }] : []),
+      ...remove,
     ];
   }
+  if (remove.length) return remove;
   // Never bought a plan, or spent this month's credits: more on the plan, or one's own account
   // (a generation refused for its price: only more credits). The message names the
   // organization's own Plan & billing, which is where to add them.
@@ -6392,6 +6405,14 @@ function setupFixes(text, projectId, taskId) {
  * person where to change something takes them there. */
 const INSTALLATION_PLACES = { 'Sign-in apps': 'sign-in-apps', 'Host capacity': 'capacity', 'Managed compute': 'compute', 'Phone apps': 'phone-apps', Composio: 'composio', Email: 'email', GitHub: 'github', 'Service limits': 'limits', 'Error reports': 'errors', 'Early access': 'early-access' };
 function namedPlaces(text, projectId, taskId) {
+  // A provider's own page, only where the message names the step it is for:
+  // a button saying "Open hetzner.com" told nobody what to do there (pramana#231).
+  const url = String.raw`(https:\/\/[^\s)"'<>]+[^\s)"'<>.,;:])`;
+  const providerSteps = [
+    [new RegExp(String.raw`[Aa]dd a payment method at ${url}`), 'Add a payment method'],
+    [new RegExp(String.raw`[Uu]pgrade \w+ at ${url}`), 'Upgrade plan'],
+    [new RegExp(String.raw`ask Hetzner to raise the limit \(Hetzner Console \u2192 Limits: ${url}\)`), 'Ask Hetzner to raise it'],
+  ];
   const settings = globalRoute('organization');
   const project = projectId ? projectRoute(projectId, 'settings') : '';
   const places = [
@@ -6417,14 +6438,9 @@ function namedPlaces(text, projectId, taskId) {
   const found = [];
   for (const [pattern, label, href] of places)
     if (href && pattern.test(text) && !found.some((place) => place.href === href || place.href.split('#')[0] === href)) found.push({ label, href });
-  // A provider's own page the message gives (its billing, its limits), in a new tab.
-  for (const address of String(text).match(/https:\/\/[^\s)"'<>]+[^\s)"'<>.,;:]/g) || []) {
-    let url;
-    try { url = new URL(address); } catch { continue; }
-    // Not tavya's own places (linked above by name), nor a provider's documentation.
-    if (url.origin === location.origin || /^#(?:settings|project|installation)-/.test(url.hash) || url.hostname.startsWith('docs.')
-      || found.some((place) => place.href === url.href)) continue;
-    found.push({ label: `Open ${url.hostname.replace(/^(?:www|app|console|dashboard)\./, '')}`, href: url.href, external: true });
+  for (const [pattern, label] of providerSteps) {
+    const step = pattern.exec(text);
+    if (step && !found.some((place) => place.href === step[1])) found.push({ label, href: step[1], external: true });
   }
   return found.slice(0, 2);
 }
@@ -6435,6 +6451,8 @@ function setupFixHtml(text, projectId, taskId) {
 function fixesHtml(fixes, ghost = false) {
   return fixes.map((fix, index) => fix.action?.computerPrice != null
     ? ` <button type="button" class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" data-computer-price="${esc(fix.action.computerPrice)}" data-task="${esc(fix.action.taskId)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</button>`
+    : fix.action && 'computerPrice' in fix.action
+    ? ` <button type="button" class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" data-computer-price="none" data-task="${esc(fix.action.taskId)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</button>`
     : ` <a class="btn sm setup-fix${index || ghost ? ' ghost' : ''}" ${fix.external
     ? 'target="_blank" rel="noopener"' : 'data-spa'} href="${esc(fix.href)}"${fix.title ? ` title="${esc(fix.title)}"` : ''}>${esc(fix.label)}</a>`).join('');
 }
@@ -10916,8 +10934,46 @@ function statusHtml(label, tone, options) {
   const t = glyphs[tone] ? tone : 'working';
   return `<span class="status ${t}${className ? ` ${className}` : ''}"${title ? ` title="${esc(title)}"` : ''}><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">${glyphs[t]}</svg><span class="status-label">${esc(label)}</span></span>`;
 }
-// What a wait for a machine leaves out of its one line: what is full, where,
-// and its place. Shown on hover, never as a second line.
+// Why it waits for a machine, in a few words: which limit, which computers
+// refused. The whole message is the line's tooltip (waitTitle).
+function machineWhy(detail) {
+  const text = String(detail || '').replace(/\s+/g, ' ').trim().replace(/^Waiting for a machine:?\s*/i, '');
+  if (!text) return '';
+  const short = (said) => (said.length > 64 ? `${said.slice(0, 63).trimEnd()}…` : said);
+  // The router's: every computer within its max price is full, each named "Name (whose): why".
+  const every = /^Every computer this task can use(?: at up to (\$[\d.]+\/h))? is full \((.*)\)\./.exec(text);
+  if (every) {
+    const names = [...new Set([...`; ${every[2]}`.matchAll(/; ([A-Z][\w.]*(?: [A-Z][\w.]*)*)(?: \([^)]*\))?: /g)].map((match) => match[1]))];
+    return short(`${names.length ? `${names.join(', ')} full` : 'all full'}${every[1] ? ` within max ${every[1]}` : ''}`);
+  }
+  const none = /^No computer this task can use costs up to (\$[\d.]+\/h)/.exec(text);
+  if (none) return `none within max ${none[1]}`;
+  const first = text.split(/(?<=[.!?]) /)[0].replace(/\.$/, '');
+  // An account's budget (account-room.ts): whose, and what of it is in use.
+  const account = /(?:'s|organization's) ([\w.]+(?: Cloud)?) (?:computers|account)\b/.exec(first)?.[1];
+  const own = /own limit, which counts machines/.test(first) ? ' (its own limit)' : '';
+  const using = /using (\d+) of (?:their|its) (\d+) CPUs/.exec(first);
+  if (account && using) return short(`${account}: ${using[1]} of ${using[2]} CPUs in use${own}`);
+  const all = /^All (\d+) of /.exec(first) ?? /runs as many machines as it allows \((\d+)/.exec(first);
+  if (account && all) return short(`${account}: all ${all[1]} machines in use${own}`);
+  const disks = /disks take (\d+) of (?:their|its) (\d+) GB/.exec(first);
+  if (account && disks) return short(`${account}: ${disks[1]} of ${disks[2]} GB disk taken${own}`);
+  const ahead = /^(A task is|\d+ tasks are) waiting ahead/.exec(first);
+  if (account && ahead) return `${ahead[1] === 'A task is' ? '1 task' : ahead[1].replace(/ are$/, '')} ahead for ${account}`;
+  if (account && /uses its share of/.test(first)) return `${account}: its share in use while others wait`;
+  // The organization's or a runner pool's own limit (machine-wait.ts).
+  const org = /^All (\d+) computers this organization may run at once are in use/.exec(first);
+  if (org) return `all ${org[1]} computers in use`;
+  const pool = /^All (\d+) machines of (.+) are in use$/.exec(first);
+  if (pool) return short(`${pool[2]}: all ${pool[1]} in use`);
+  const poolFull = /^(.+) has no CPU or memory free for this machine$/.exec(first);
+  if (poolFull) return short(`${poolFull[1]}: no CPU or memory free`);
+  if (/^Waiting for room in its runner pool$/.test(first)) return 'runner pool full';
+  // A provider's own refusal: "Hetzner refused a …: <why>".
+  const refused = /^([\w.]+(?: Cloud)?) refused [^:]+: (?:\S+'s [\w.]+(?: Cloud)? account has |the [\w.]+ account's )?(.+)$/.exec(first);
+  if (refused) return short(`${refused[1]}: ${refused[2].replace(/, counted across all its projects,/, '').replace(/; .*$/, '')}`);
+  return short(first.replace(/; (?:waiting|\S+ waits)\b.*$/i, ''));
+}
 function waitTitle(v) {
   const w = v?.waitingFor;
   return v?.status === 'waiting' && w?.kind === 'retry' && w.summary === 'Waiting for a machine' && typeof w.detail === 'string' ? w.detail.trim() : '';
@@ -21189,8 +21245,10 @@ function waitingText(w) {
   }
   // A full provider limit: what it waits for, and when it tries again; a
   // queued machine, its place in the queue (what is full is its tooltip, waitTitle).
-  if (w?.kind === 'retry' && typeof w.summary === 'string' && w.summary.trim())
-    return `${w.summary.trim().slice(0, 48)}${w.ahead > 0 ? ` · ${w.ahead} ahead` : ''}${Number.isFinite(w.until) ? `, trying at ${waitDeadline(w.until)}` : ''}`;
+  if (w?.kind === 'retry' && typeof w.summary === 'string' && w.summary.trim()) {
+    const why = w.summary === 'Waiting for a machine' ? machineWhy(w.detail) : '';
+    return `${w.summary.trim().slice(0, 48)}${why ? ` · ${why}` : ''}${w.ahead > 0 ? ` · ${w.ahead} ahead` : ''}${Number.isFinite(w.until) ? `, trying at ${waitDeadline(w.until)}` : ''}`;
+  }
   if (w?.kind === 'retry') return Number.isFinite(w.until) ? `Retrying at ${waitDeadline(w.until)}` : 'Retrying';
   if (w?.kind === 'account') {
     const who = w.provider ? ACCOUNT_PROVIDER_LABELS[w.provider] || w.provider : '';
@@ -21246,7 +21304,9 @@ function conversationWaitNotice(v) {
   if (w?.kind === 'agentSlot' && w.summary === 'Restoring its computer' && liveSetup(v)) return '';
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
-  if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
+  // Only fixes one click makes, that end the wait (a price), never a place to go.
+  if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${
+    fixesHtml(setupFixes(machine, v.projectId, v.taskId).filter((fix) => fix.action))}</div>`;
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) {
     const said = esc(waitingText(w));
     const name = w.repairTask?.num != null ? `#${w.repairTask.num}` : '';

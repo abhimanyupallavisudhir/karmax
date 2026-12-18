@@ -42,6 +42,7 @@ vm.runInContext(
     extractFunction('pendingCancellationView'),
     extractFunction('waitingLabel'),
     extractFunction('accountWaitReason'),
+    extractFunction('machineWhy'),
     extractFunction('waitingText'),
     extractFunction('waitDeadline'),
     extractConst('WORK_STATUS'),
@@ -266,8 +267,11 @@ describe('waiting labels in task summaries', () => {
     const retry = { kind: 'retry', detail: 'Retry 5 of 5', until };
     expect(waitingText(retry)).toBe(`Retrying at ${waitDeadline(until)}`);
     expect(waitingText({ kind: 'retry' })).toBe('Retrying');
-    // A full provider limit says what it waits for.
-    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', detail: 'Hetzner refused…', until }))
+    // A full provider limit says what it waits for, and why in a few words (pramana#231).
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine',
+      detail: "Hetzner refused a 8-CPU, 16 GB server: tavya's Hetzner account has no 8 CPUs free. tavya waits until there is room, or runs the task elsewhere.", until }))
+      .toBe(`Waiting for a machine · Hetzner: no 8 CPUs free, trying at ${waitDeadline(until)}`);
+    expect(waitingText({ kind: 'retry', summary: 'Waiting for a machine', until }))
       .toBe(`Waiting for a machine, trying at ${waitDeadline(until)}`);
     for (const stage of ['setup', 'do', 'review', 'merge'])
       expect(stageLabel({ stage, status: 'waiting', state: {}, waitingFor: retry })).toBe(waitingText(retry));
