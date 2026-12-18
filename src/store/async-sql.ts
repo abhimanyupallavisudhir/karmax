@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, types, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 import { splitStatements, translate } from './postgres-sql.mjs';
@@ -214,7 +215,7 @@ export class AsyncPostgres {
     if (translated.skip) return { rows: [], rowCount: 0 };
     const execute = async () => {
       try {
-        const result = await (scope?.client ?? this.pool).query<T>(translated.sql!, translated.forcedParams ?? params);
+        const result = await phase('db', () => (scope?.client ?? this.pool).query<T>(translated.sql!, translated.forcedParams ?? params));
         return result;
       } catch (error) {
         if (!scope) throw databaseFailure(error);
@@ -247,7 +248,7 @@ export class AsyncPostgres {
       if (!parent.active) throw new Error('transaction is already closed');
       return operation();
     }
-    return this.admitted('(transaction)', async () => {
+    return phase('db.tx', () => this.admitted('(transaction)', async () => {
       const client = await this.pool.connect().catch(error => { throw databaseFailure(error); });
       const scope: TransactionScope = { client, active: true, pending: 0, running: new Set() };
       let broken: Error | undefined;
@@ -270,7 +271,7 @@ export class AsyncPostgres {
         catch (rollback) { broken = rollback instanceof Error ? rollback : new Error(String(rollback)); }
         throw databaseFailure(error);
       } finally { client.release(broken); }
-    });
+    }));
   }
 
   async close(): Promise<void> {

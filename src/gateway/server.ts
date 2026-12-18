@@ -1,3 +1,4 @@
+import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
 import { choosableResource } from '../domain/task-data.js';
 import { historyTime } from '../platform/task-history.js';
@@ -791,6 +792,8 @@ function linkExpiry(value: unknown): number {
 }
 
 /** Files routes someone holding only shares in a project may use (each decides per path). */
+/** A Files save slower than this logs its steps (task #1579). */
+const SLOW_FILES_SAVE_MS = 1_000;
 const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
 
 /** A request body that stops arriving for this long ends (wiki features/project-files § WebDAV, trade-offs). */
@@ -7485,13 +7488,18 @@ export class Gateway {
         }
       }
       const fileChanges = p.match(/^\/api\/projects\/([^/]+)\/files\/changes$/);
-      if (fileChanges && method === 'POST') {
+      // Measured step by step: the answer's Server-Timing header, and a log line for a slow one (task #1579).
+      if (fileChanges && method === 'POST') return withPhases(new Phases(), async () => { try {
         const projectId = fileChanges[1]!;
-        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
-        const shared = (await this.filesAccess(session.apiToken, projectId, req)).roots;
-        const view = shared ? this.sharedFilesView(url) : await this.filesView(session.apiToken, projectId, url);
+        const access = await phase('gw.access', async () => {
+          if (!(await store.getProject(projectId))) return undefined;
+          const shared = (await this.filesAccess(session.apiToken, projectId, req)).roots;
+          return { shared, view: shared ? this.sharedFilesView(url) : await this.filesView(session.apiToken, projectId, url) };
+        });
+        if (!access) return this.json(res, 404, { error: 'project not found' });
+        const { shared, view } = access;
         if ('error' in view) return this.json(res, view.status, { error: view.error });
-        const body = await this.body(req, 16 * 1024 * 1024);
+        const body = await phase('gw.body', () => this.body(req, 16 * 1024 * 1024));
         if (shared) {
           // A change is a write: a project move in progress holds it, as it holds members' (the read check above let it in).
           const record = await this.deps.tokens.verify(session.apiToken);
@@ -7509,7 +7517,7 @@ export class Gateway {
           if (!list.length || list.length > CHANGE_LIMITS.changes) return this.json(res, 400, { error: `changes must list 1 to ${CHANGE_LIMITS.changes} changes` });
           const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
           for (const raw of list) {
-            const change = await this.fileChange(raw, projectId, session, scratch, changes.length, used, principal, resumable);
+            const change = await phase('gw.parse', () => this.fileChange(raw, projectId, session, scratch, changes.length, used, principal, resumable));
             if ('error' in change) return this.json(res, change.status, { error: change.error });
             changes.push(change);
           }
@@ -7539,14 +7547,14 @@ export class Gateway {
           const author = await this.commitAuthor(session);
           // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
           // held (opening nothing) while the change runs, so a failure in between never leaves one at a path its file left.
-          const followed = origin ? [] : await this.sharedPathChanges(projectId, view, changes);
+          const followed = origin ? [] : await phase('gw.shares', () => this.sharedPathChanges(projectId, view, changes));
           const hold = followed.length ? crypto.randomBytes(9).toString('base64url') : undefined;
           if (hold) await holdFileShares(store.db, projectId, followed.map((change) => change.op === 'move' ? change.from : change.path), hold, Date.now());
           let result: Awaited<ReturnType<typeof changer.apply>>;
           try {
-            result = origin
-              ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-              : await changer.apply(projectId, view, changes, author, { ...applyOptions, via });
+            result = await phase('gw.apply', () => origin
+              ? changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
+              : changer.apply(projectId, view, changes, author, { ...applyOptions, via }));
           } catch (error) {
             if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
@@ -7556,13 +7564,13 @@ export class Gateway {
           this.filesActivity().forgetLayout(projectId);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
           // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
-          try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
-          finally { if (hold) await this.followSharedPaths(projectId, hold, followed); }
+          try { await phase('gw.commits-log', () => this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via)); }
+          finally { if (hold) await phase('gw.shares', () => this.followSharedPaths(projectId, hold, followed)); }
           // Resumable uploads written are used up (their blobs are the version's now).
           for (const upload of resumable) await this.deps.resources?.usedUpload(upload).catch(() => undefined);
-          await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
+          await phase('gw.audit', async () => this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
             { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
-              ...('merge' in result ? { merge: result.merge } : {}) });
+              ...('merge' in result ? { merge: result.merge } : {}) }));
           // Through shares, what data resources changed is not named (a resource is the project's, above what was shared).
           return this.json(res, 200, shared ? { commits: result.commits, ...('merge' in result ? { merge: result.merge } : {}) } : result);
         } catch (error) {
@@ -7573,7 +7581,10 @@ export class Gateway {
           fs.rmSync(scratch, { recursive: true, force: true });
           for (const id of used) this.dropFileUpload(id);
         }
-      }
+      } finally {
+        const phases = currentPhases()!;
+        if (phases.elapsed() > SLOW_FILES_SAVE_MS) console.log(`[files save] ${Math.round(phases.elapsed())} ms ${JSON.stringify(phases.summary())}`);
+      } });
       // The project as a file tree (wiki features/project-files).
       // The apps' offline files: many pins checked in one call (wiki features/offline-files).
       if (p === '/api/offline-files/check' && method === 'POST') {
@@ -15252,18 +15263,18 @@ export class Gateway {
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
         const actor = activityActor(principal());
-        const { revisionId, changes } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+        const { revisionId, changes } = await phase('keep.change-files', () => resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
           : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
             : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
-        { ...(actor ? { actor } : {}), via });
-        await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
-          detail: { resourceId: id, revisionId, via: 'files' } });
+        { ...(actor ? { actor } : {}), via }));
+        await phase('keep.audit', () => store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
+          detail: { resourceId: id, revisionId, via: 'files' } }));
         // What each written file is now (its content identity), for the caller to keep as the version it holds.
         const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
         const versions: Record<string, string> = {};
         for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
         // Where the version's rows sit in the log: a sync client knows which rows it reads are older than its change.
-        const seq = await store.fileActivityVersionSeq(attachment.projectId, id, revisionId);
+        const seq = await phase('keep.seq', () => store.fileActivityVersionSeq(attachment.projectId, id, revisionId));
         return { versions, revision: revisionId, ...(seq !== undefined ? { seq } : {}) };
       },
       changedSince: async (id, inside, seq) => {
@@ -17491,8 +17502,10 @@ export class Gateway {
 
   private json(res: http.ServerResponse, status: number, obj: unknown) {
     const body = JSON.stringify(toPublicPayload(status >= 400 ? this.publicError(obj) : obj ?? null));
+    // A measured request (a Files save) says where its time went (task #1579).
+    const phases = currentPhases();
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8',
-      'x-karmax-cell': this.deps.cellId ?? 'local' });
+      'x-karmax-cell': this.deps.cellId ?? 'local', ...(phases ? { 'server-timing': phases.serverTiming() } : {}) });
     res.end(body);
   }
   /** An error answer in plain words: never the command that failed, nor a

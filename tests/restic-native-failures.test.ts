@@ -101,6 +101,61 @@ describe('a native write that fails part way', () => {
   });
 });
 
+/** A backend that stages (task #1579): a staged file is stored out of sight
+ * and put in place only when recorded, as rows make a file seen on tavya. */
+function staging(inner: DirectoryBackend, root: string, log: string[], fail?: (kind: WritableKind) => boolean): RepositoryBackend {
+  const hidden = fs.mkdtempSync(path.join(root, '..', 'staged-'));
+  return {
+    list: (kind) => inner.list(kind), read: (kind, name) => inner.read(kind, name),
+    readRange: (kind, name, offset, length, signal) => inner.readRange(kind, name, offset, length, signal),
+    write: async (kind, name, data) => {
+      if (fail?.(kind)) throw new Error(`the storage lost a ${kind} file`);
+      await inner.write(kind, name, data);
+      if (kind !== 'locks') log.push(`seen ${kind}`);
+    },
+    stage: async (kind, name, data) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      fs.writeFileSync(path.join(hidden, `${kind}-${name}`), data);
+      log.push(`stored ${kind}`);
+      return async () => { await inner.write(kind, name, fs.readFileSync(path.join(hidden, `${kind}-${name}`))); log.push(`seen ${kind}`); };
+    },
+    unlock: (name) => inner.unlock(name),
+    remove: (kind, name) => inner.remove(kind, name),
+  };
+}
+
+describe('a version staged and recorded (task #1579)', () => {
+  it('stores the index and snapshot beside the packs, and makes them seen after the packs, in restic’s order', async () => {
+    const f = fixture();
+    const log: string[] = [];
+    const repository = await NativeRepository.open(staging(new DirectoryBackend(f.repo), f.repo, log), PASSWORD);
+    const written = await writeVersion(repository, { snapshot: f.base }, [[{ op: 'write', path: 'notes.txt', source: () => [Buffer.from('notes\n')] }]], { quota: true });
+    // Every pack was seen before the index, the index before the snapshot.
+    const seen = log.filter((line) => line.startsWith('seen ')).map((line) => line.slice(5));
+    expect(seen.slice(0, -2).every((kind) => kind === 'data')).toBe(true);
+    expect(seen.slice(-2)).toEqual(['index', 'snapshots']);
+    expect(log.filter((line) => line.startsWith('stored '))).toEqual(['stored index', 'stored snapshots']);
+    f.check();
+    expect(f.restic(['dump', written.snapshot!, '/notes.txt'])).toBe('notes\n');
+  }, 120_000);
+
+  it('makes nothing seen when a pack fails: no index, no snapshot, and restic still checks the repository', async () => {
+    const f = fixture();
+    const before = { index: f.files('index'), snapshots: f.files('snapshots'), data: f.files('data') };
+    const log: string[] = [];
+    let prunes = 0;
+    const repository = await NativeRepository.open(staging(new DirectoryBackend(f.repo), f.repo, log, (kind) => kind === 'data'), PASSWORD);
+    await expect(writeVersion(repository, { snapshot: f.base }, [[{ op: 'write', path: 'notes.txt', source: () => [Buffer.from('notes\n')] }]],
+      { quota: true, schedulePrune: async () => { prunes++; } })).rejects.toThrow('the storage lost a data file');
+    expect({ index: f.files('index'), snapshots: f.files('snapshots'), data: f.files('data') }).toEqual(before);
+    expect(log.filter((line) => line.startsWith('seen '))).toEqual([]);
+    expect(f.files('locks')).toEqual([]);
+    expect(prunes).toBe(1);
+    expect(writeBudget.held).toBe(0);
+    f.check();
+  }, 120_000);
+});
+
 describe('a stalled write', () => {
   it('gives up on a pack the storage never stores: its budget is released, the write fails, and a prune is asked for', async () => {
     process.env.KARMAX_RESTIC_NATIVE_STALL_MS = '400';

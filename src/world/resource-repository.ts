@@ -471,6 +471,28 @@ export async function storeRepositoryFile(store: Store, objects: ObjectStore, fi
   if (await admitRepositoryFile(store, file, body.length, options) === 'new') await storeAdmittedFile(store, objects, file, body, options.signal);
 }
 
+/**
+ * {@link storeRepositoryFile} in two steps: admitted and its object stored now
+ * (its write pending, DeferredDeleteObjectStore), its row recorded when the
+ * returned `record` is called. Until then no one sees the file: the repository
+ * server, restic and the native reader list a repository by its rows. So a
+ * writer can store a version's packs, index and snapshot at once and record
+ * them in restic's order (packs, index, snapshot) when all are stored (task
+ * #1579: one round trip to the object store instead of three in a row). One
+ * never recorded is deleted with the pending writes nothing names
+ * (object-reconciliation.ts resolvePendingWrites).
+ */
+export async function stageRepositoryFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer,
+  options: { quota: boolean; signal?: AbortSignal }): Promise<() => Promise<void>> {
+  if (await admitRepositoryFile(store, file, body.length, options) !== 'new') return async () => undefined;
+  if (file.kind === 'locks') throw new Error('a lock is added, never staged');
+  const key = repositoryObjectKey(file.repository, file.kind, file.name);
+  options.signal?.throwIfAborted();
+  await objects.put(key, body, undefined, options.signal ? { signal: options.signal } : undefined);
+  options.signal?.throwIfAborted();
+  return () => recordStoredFile(store, { ...file, bytes: body.length }, key);
+}
+
 function httpError(error: unknown): unknown {
   if (error instanceof RepositoryQuotaExceeded) return new HttpError(507, error.message);
   if (error instanceof RepositoryAppendOnly) return new HttpError(403, error.message);

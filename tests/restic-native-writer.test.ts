@@ -11,6 +11,7 @@ import { BlobWorkers } from '../src/world/restic-native/blob-workers.js';
 import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, RepositoryLockLost, contentIdentity, lockRepository, parseTree,
   treeJson, writeVersion, WriteBudget, writeBudget, type FileEdit } from '../src/world/restic-native/index.js';
 import { ABORT_MS, REFRESH_MS } from '../src/world/restic-native/lock.js';
+import { newRepositoryFiles } from '../src/world/restic-native/init.js';
 
 // The native restic writer (wiki planned/files-drive D1, B1) against real
 // repositories of the restic worlds pin (0.19.1): what it writes, restic
@@ -39,7 +40,8 @@ interface Fixture {
   check(): void;
 }
 
-function fixture(version: 1 | 2 = 2): Fixture {
+/** `made`: the files of a repository tavya made (restic-native/init.ts) instead of `restic init`. */
+function fixture(version: 1 | 2 = 2, made?: { key: { name: string; body: Buffer }; config: Buffer }): Fixture {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-restic-writer-'));
   roots.push(dir);
   const repo = path.join(dir, 'repo'), source = path.join(dir, 'source');
@@ -47,7 +49,14 @@ function fixture(version: 1 | 2 = 2): Fixture {
   const env = { PATH: process.env.PATH ?? '', HOME: dir, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD: PASSWORD, RESTIC_CACHE_DIR: path.join(dir, 'cache') };
   const restic = (args: string[], options: { cwd?: string } = {}) => execFileSync(hostResticBinary(), args,
     { env, cwd: options.cwd ?? source, encoding: 'utf8', stdio: 'pipe', maxBuffer: 256 * 1024 * 1024 });
-  restic(['init', '-q', '--repository-version', String(version)]);
+  if (!made) restic(['init', '-q', '--repository-version', String(version)]);
+  else {
+    // The layout restic's local backend expects (its init makes these folders; tavya's repository server has none).
+    for (const folder of ['keys', 'locks', 'snapshots', 'index']) fs.mkdirSync(path.join(repo, folder), { recursive: true });
+    for (let i = 0; i < 256; i++) fs.mkdirSync(path.join(repo, 'data', i.toString(16).padStart(2, '0')), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'keys', made.key.name), made.key.body);
+    fs.writeFileSync(path.join(repo, 'config'), made.config);
+  }
   let restores = 0;
   return {
     dir, repo, source, env, restic,
@@ -134,6 +143,37 @@ describe('the chunker', () => {
         expect({ name: node.name, ids }).toEqual({ name: node.name, ids: node.content ?? [] });
       }
     }
+  }, 120_000);
+});
+
+describe('a repository tavya makes without restic (task #1579)', () => {
+  it('is one restic opens, checks and restores, with a polynomial restic cuts by, and natively written versions in it are too', async () => {
+    const made = await newRepositoryFiles(PASSWORD);
+    const f = fixture(2, made);
+    const config = JSON.parse(f.restic(['cat', 'config']));
+    expect(config).toEqual(made.configJson);
+    expect(config.version).toBe(2);
+    expect(BigInt(`0x${config.chunker_polynomial}`).toString(2)).toHaveLength(54);
+    // restic chunks with the new polynomial where tavya's chunker does.
+    const data = seeded('made', 9 * 1024 * 1024 + 5);
+    write(f.source, 'big.bin', data);
+    write(f.source, 'docs/a.txt', 'a\n');
+    const base = f.backup();
+    const nodes = JSON.parse(f.restic(['cat', '--no-lock', 'tree', base.id])).nodes as Array<{ name: string; content?: string[] }>;
+    const chunker = new Chunker(config.chunker_polynomial);
+    const ids = [...chunker.push(data), ...chunker.end()].map((chunk) => sha(chunk));
+    expect(nodes.find((node) => node.name === 'big.bin')!.content).toEqual(ids);
+    expect(ids.length).toBeGreaterThan(1);
+    // A version written natively into it: restic checks it and restores it byte for byte.
+    const written = await writeVersion(await f.open(), { snapshot: base.id }, [[
+      { op: 'write', path: 'docs/b.txt', source: fromBytes('b\n') }]], { quota: false });
+    f.check();
+    const restored = f.restore(written.snapshot!);
+    expect(fs.readFileSync(path.join(restored, 'docs/b.txt'), 'utf8')).toBe('b\n');
+    expect(sha(fs.readFileSync(path.join(restored, 'big.bin')))).toBe(sha(data));
+    // Its one key is a fast key; restic opens with it.
+    expect(JSON.parse(made.key.body.toString('utf8')).N).toBe(1024);
+    expect(f.restic(['key', 'list', '--json'])).toContain(made.key.name.slice(0, 8));
   }, 120_000);
 });
 

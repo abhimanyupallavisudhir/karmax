@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -247,9 +248,9 @@ export class S3ObjectStore implements ObjectStore {
     // compresses a text type on the fly and drops its Content-Length, so a size
     // (a whole getStream, a HEAD) would be unknown and the bytes re-encoded.
     const sent = { ...headers, 'accept-encoding': 'identity', ...(options.range ? { range: options.range } : {}) };
-    const response = await this.fetcher(base, { method, headers: sent, ...(method === 'PUT' ? { body: body as any } : {}),
+    const response = await phase(`s3.${method}`, () => this.fetcher(base, { method, headers: sent, ...(method === 'PUT' ? { body: body as any } : {}),
       ...(options.timeoutMs || options.signal ? { signal: AbortSignal.any([...options.timeoutMs ? [AbortSignal.timeout(options.timeoutMs)] : [],
-        ...options.signal ? [options.signal] : []]) } : {}) });
+        ...options.signal ? [options.signal] : []]) } : {}) }));
     if (options.allowMissing && response.status === 404) return response;
     if (!response.ok) throw new Error(`object store ${method} failed (${response.status}): ${(await response.text()).slice(0, 300)}`);
     return response;

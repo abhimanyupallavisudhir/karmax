@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
@@ -1352,18 +1353,18 @@ export class ProjectResourceService {
     let round = await this.oncePerTrashItem(asked);
     if (!round.length) return;
     for (let attempt = 0; ; attempt++) {
-      const attachment = await this.requiredAttachment(attachmentId);
+      const attachment = await phase('data.attachment', () => this.requiredAttachment(attachmentId));
       if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
-      const current = attachment.currentRevisionId ? await this.store.getResourceRevision(attachment.currentRevisionId) : undefined;
+      const current = attachment.currentRevisionId ? await phase('data.attachment', () => this.store.getResourceRevision(attachment.currentRevisionId!)) : undefined;
       // A folder deleted as a sync client last saw it (`seen`): refused if anything at or under it was logged since. The log
       // holds every version up to `current` (their rows commit with them); a version made after it fails this round's
       // promotion, and the round is written again on it and checked again (wiki planned/files-drive P4-2).
-      round = await this.refuseUnseen(attachment, round);
+      round = await phase('data.refuse-unseen', () => this.refuseUnseen(attachment, round));
       if (!round.length) return;
       if (current && current.engine !== RESTIC_ENGINE)
         throw new Error(`${attachment.name} is still being converted to the current storage format; try again in an hour.`);
       const restic = this.restic;
-      const repository = await restic.current(attachment);
+      const repository = await phase('data.repository', () => restic.current(attachment));
       if (current && restic.of(attachment, current).name !== repository.name) throw new NativeWriteUnavailable(attachment.name);
       const ref = current ? storedRef(current) : undefined;
       const parted = Boolean(ref?.parts) || onDemand(attachment);
@@ -1375,8 +1376,8 @@ export class ProjectResourceService {
       }
       const batches = round.map((write) => only === undefined ? write.batch
         : write.batch.map((edit) => (edit.op === 'write' || edit.op === 'graft') && edit.path === '' ? { ...edit, path: only! } : edit));
-      const written = await restic.writeFiles(repository, ref && { ...ref, ...(current!.files != null ? { files: current!.files } : {}), bytes: current!.bytes },
-        batches, { quota: true, ...(parted ? { partOf: partOfNode } : {}) });
+      const written = await phase('data.write', () => restic.writeFiles(repository, ref && { ...ref, ...(current!.files != null ? { files: current!.files } : {}), bytes: current!.bytes },
+        batches, { quota: true, ...(parted ? { partOf: partOfNode } : {}) }));
       // A one-file resource's change is of the resource itself: path ''.
       const changesOf = (changes: FileActivityChange[]) => only === undefined ? changes : changes.map((change) => change.path === only ? { ...change, path: '' } : change);
       const settle = (revisionId?: string) => written.results.forEach((result, at) => {
@@ -1396,8 +1397,8 @@ export class ProjectResourceService {
       const activity = round[0]!.activity;
       let revision: ResourceRevision;
       try {
-        revision = await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: current?.id, ...fields,
-          metadata: { files: true } }, current?.id, activity.actor ? { changes, ...activity, ...(restores.length ? { restores } : {}) } : undefined);
+        revision = await phase('data.revision', () => this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: current?.id, ...fields,
+          metadata: { files: true } }, current?.id, activity.actor ? { changes, ...activity, ...(restores.length ? { restores } : {}) } : undefined));
       } catch (error) {
         await restic.discard(repository, written.fresh);
         // Changed meanwhile (a task's publication, another server's write): written again on the new current version.
@@ -1405,11 +1406,11 @@ export class ProjectResourceService {
         if (now && (now.currentRevisionId ?? undefined) !== current?.id && attempt < 5) continue;
         throw error;
       }
-      await this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
+      await phase('data.usage', async () => this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
         provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: written.added, unit: 'byte', costMicros: 0,
         fundingSource: (await this.store.getStorageLocation(fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
         startedAt: revision.createdAt, endedAt: revision.createdAt,
-        metadata: { attachmentId, revisionId: revision.id, files: capture.files } });
+        metadata: { attachmentId, revisionId: revision.id, files: capture.files } }));
       settle(revision.id);
       return;
     }

@@ -11,6 +11,7 @@ import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js
 import { checkRepositoryUsage } from '../src/store/repository-usage.js';
 import { projectActivity } from '../src/store/file-activity.js';
 import { writeBudget } from '../src/world/restic-native/index.js';
+import { parseServerTiming } from '../src/util/phases.js';
 
 // Files' data edits written natively (wiki planned/files-drive D1, B1): one
 // new version per batch (or per burst of batches), made from the change
@@ -145,6 +146,57 @@ it.each(['1', '0'] as const)('changes data the same way with KARMAX_RESTIC_NATIV
     // The escape hatch's version is logged too (told from its trees, B2).
     expect((await f.rows()).filter((row) => row.version === revision.id).map((row) => row.path)).toContain('photos/2026/new.jpg');
   }
+}, 120_000);
+
+// The latency budget of the common save (task #1579): a person edits one small
+// file in the editor (with the version they opened). On tavya.io every
+// object-store request is a round trip to R2 (a PUT ~750 ms, a GET ~190 ms), so a
+// save may make none it can do without: it reads nothing back from storage
+// (what this process wrote is kept), takes restic's lock without its 200 ms wait,
+// and stores its pack(s), index and snapshot at once, recording them in restic's
+// order (packs, index, snapshot) after all are stored: one round trip, not three
+// in a row. With 150 ms added to every write and 60 ms to every read, the save
+// must answer within one write plus 0.25 s (before task #1579: ~1.5 s).
+it('keeps a small edit within its budget: nothing read back from storage, no lock wait, one storage round trip', async () => {
+  const f = await fixture();
+  const file = 'site/data/raw/pages/a.txt';
+  const version = async () => (await (await f.get(file, f.maintainer)).json()).version as string;
+  // A first edit warms the process (the repository's index, opened once per process).
+  expect((await f.change([{ op: 'write', path: file, text: 'first\n', expect: await version() }])).status).toBe(200);
+  const stores = Object.getPrototypeOf(f.objects) as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const delayed: Array<{ mockRestore(): void }> = [];
+  const counts = { writes: 0, reads: 0 };
+  for (const [method, ms, kind] of [['put', 150, 'writes'], ['get', 60, 'reads'], ['getStream', 60, 'reads'], ['getRange', 60, 'reads']] as const) {
+    if (typeof stores[method] !== 'function') continue;
+    const original = stores[method]!;
+    delayed.push(vi.spyOn(stores, method as never).mockImplementation((async function (this: unknown, ...args: unknown[]) {
+      counts[kind]++;
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return original.apply(this, args);
+    }) as never));
+  }
+  cleanups.push(() => { for (const spy of delayed) spy.mockRestore(); });
+  const opened = await version();
+  const before = { ...counts };
+  const started = performance.now();
+  const response = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/changes`, { method: 'POST',
+    headers: { authorization: `Bearer ${f.maintainer}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ changes: [{ op: 'write', path: file, text: 'second\n', expect: opened }] }) });
+  const elapsed = performance.now() - started;
+  expect(response.status).toBe(200);
+  const steps = parseServerTiming(response.headers.get('server-timing'));
+  expect(Object.keys(steps).filter((name) => /^repo\.(get|range)\./.test(name))).toEqual([]);
+  expect(counts.reads - before.reads).toBe(0);
+  expect(steps['lock.settle']).toBeUndefined();
+  expect(steps['repo.put.index']?.count).toBe(1);
+  expect(steps['repo.put.snapshots']?.count).toBe(1);
+  expect(steps['repo.put.data']?.count ?? 0).toBeLessThanOrEqual(2);
+  expect(counts.writes - before.writes).toBeLessThanOrEqual(4);
+  // One round trip: the index and snapshot were stored beside the packs, and recorded after them.
+  expect(steps['repo.record.index']?.count).toBe(1);
+  expect(steps['repo.record.snapshots']?.count).toBe(1);
+  expect(elapsed).toBeLessThan(150 + 250);
+  expect(await f.read(file)).toBe('second\n');
 }, 120_000);
 
 it('records the file activity in the revision’s transaction: when the log cannot be written, no version is either', async () => {

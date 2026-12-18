@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -265,7 +266,7 @@ export class ProjectFileChanges {
     options: ApplyOptions): Promise<FileChangeResult> {
     if (!changes.length) return { commits: [] };
     if (changes.length > CHANGE_LIMITS.changes) throw new FileAccessError(`At most ${CHANGE_LIMITS.changes} changes at once.`);
-    const places = await this.deps.files.writePlaces(projectId, view);
+    const places = await phase('files.places', () => this.deps.files.writePlaces(projectId, view));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-changes-'));
     try {
       // What a paste brings from elsewhere is read first, onto this host.
@@ -323,7 +324,7 @@ export class ProjectFileChanges {
     try {
       let index = 0;
       for (const [place, ops] of byRepository) {
-        const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
+        const commit = await phase('files.git', () => this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`)));
         if (commit) commits.push({ repository: place.name, branch: place.branch, commit });
       }
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
@@ -550,7 +551,7 @@ export class ProjectFileChanges {
     const paths = changes.flatMap((change) => 'path' in change ? [change.path] : [change.from, change.to]);
     if (this.deps.keeping?.topLevel && topLevelOpen(places) && paths.some((value) => { try { return outsidePlaces(splitPath(value), places); } catch { return false; } })
       && (!options.mayKeep || await options.mayKeep())) {
-      const top = await this.deps.keeping.topLevel(projectId);
+      const top = await phase('files.top-level', () => this.deps.keeping!.topLevel!(projectId));
       places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
     }
     const byRepository = new Map<GitPlace, IndexOp[]>();
@@ -618,7 +619,7 @@ export class ProjectFileChanges {
       if (at.kind === 'data') {
         if (change.op === 'write') {
           // An editor's save checks the version it opened, as in Git.
-          if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
+          if (change.expect !== undefined) await phase('files.check-version', () => this.checkDataVersion(projectId, view, change.path, change.expect!, options));
           addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
         } else if (change.op === 'delete' && (change.expect !== undefined || change.seen !== undefined)) {
           // A sync client deletes only the version it saw, or a folder only as it saw it (`seen`: nothing logged inside
@@ -660,7 +661,7 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name, created: true });
     }
     for (const [mount, ops] of byData) {
-      const written = await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
+      const written = await phase('files.data', () => this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files'));
       (result.data ??= []).push({ name: mount.name });
       for (const [inside, version] of Object.entries(written?.versions ?? {}))
         (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;

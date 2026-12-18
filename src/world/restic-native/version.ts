@@ -1,3 +1,4 @@
+import { phase } from '../../util/phases.js';
 import os from 'node:os';
 import { acquire, type LockOptions } from './lock.js';
 import type { NativeRepository, Snapshot } from './repository.js';
@@ -64,21 +65,22 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
   const now = options.now ?? Date.now;
   if (base?.parts && !options.partOf) throw new Error('a version kept in parts stays in parts');
   // What the version starts from is read while the lock settles (lock.ts), under it.
-  const lock = await acquire(repository, options.lock, async () => {
+  const lock = await phase('native.lock', () => acquire(repository, options.lock, async () => {
     // A prune may have rewritten the index since it was read. Listed now,
     // after our lock was written, the index is current (and stays so while
     // the lock is held); a refresh begun before it may predate a prune.
-    await repository.refreshIndex({ fresh: true });
+    await phase('native.index', () => repository.refreshIndex({ fresh: true }));
     const baseSnapshots = new Map<string, Snapshot>();
     const roots: string[] = [];
     const partNames = base?.parts ? Object.keys(base.parts) : [];
     for (const id of base?.snapshot ? [base.snapshot] : partNames.map((name) => base!.parts![name]!.snapshot)) {
-      const snapshot = await repository.snapshot(id);
+      // The current version's: there while it is current (forget keeps it, and a prune cannot run under this lock).
+      const snapshot = await phase('native.base-snapshot', () => repository.snapshot(id, { cached: true }));
       baseSnapshots.set(id, snapshot);
       roots.push(snapshot.tree);
     }
-    return { baseSnapshots, editor: await TreeEditor.open(repository, roots, now) };
-  });
+    return { baseSnapshots, editor: await phase('native.trees-open', () => TreeEditor.open(repository, roots, now)) };
+  }));
   const writer = new RepositoryWriter(repository, { quota: options.quota, held: () => lock.check() });
   try {
     const { baseSnapshots, editor } = lock.settled;
@@ -93,11 +95,11 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
         const edits: TreeEdit[] = [];
         for (const edit of batch) {
           if (edit.op !== 'write') { edits.push(edit); continue; }
-          const { content, size } = 'stored' in edit ? await storedContent(repository, edit.stored) : await writer.saveFile(edit.source());
+          const { content, size } = await phase('native.content', () => 'stored' in edit ? storedContent(repository, edit.stored) : writer.saveFile(edit.source()));
           edits.push({ op: 'write', path: edit.path, content, size, ...(edit.expect !== undefined ? { expect: edit.expect } : {}),
             ...(edit.mtime !== undefined ? { mtime: edit.mtime } : {}) });
         }
-        results.push({ ok: true, changes: await editor.apply(edits) });
+        results.push({ ok: true, changes: await phase('native.edit', () => editor.apply(edits)) });
       } catch (error) {
         if (!(error instanceof EditRefused)) {
           // Not the batch's own fault (storage, the network): nothing is written.
@@ -135,10 +137,9 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     };
     if (!partOf) {
       const delta = [...editor.deltas.values()].reduce((sum, one) => ({ files: sum.files + one.files, bytes: sum.bytes + one.bytes }), { files: 0, bytes: 0 });
-      const tree = await editor.saveRoot(writer, await editor.save(writer));
+      const tree = await phase('native.trees-save', async () => editor.saveRoot(writer, await editor.save(writer)));
       const files = Math.max(0, (base?.files ?? 0) + delta.files), bytes = Math.max(0, (base?.bytes ?? 0) + delta.bytes);
-      await writer.flush();
-      const snapshot = await writer.saveUnpacked('snapshots', snapshotOf(tree, base?.snapshot, files, bytes));
+      const [snapshot] = (await phase('native.finish', () => writer.finish([snapshotOf(tree, base?.snapshot, files, bytes)]))).snapshots as [string];
       return { snapshot, files, bytes, added: writer.stats.dataAddedPacked, fresh: [snapshot], results, stats: writer.stats };
     }
     // In parts: the parts a change touched (where a touched entry was, or is now) get new snapshots.
@@ -161,22 +162,22 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     const totals = new Map<string, { files: number; bytes: number }>();
     for (const [name, names] of members) {
       const prior = base?.parts?.[name];
-      if (whole || !prior || recount.has(name)) { totals.set(name, await editor.countEntries(names)); continue; }
+      if (whole || !prior || recount.has(name)) { totals.set(name, await phase('native.count', () => editor.countEntries(names))); continue; }
       const total = { files: prior.files, bytes: prior.bytes };
       for (const [entry, delta] of editor.deltas) if ((after.get(entry) ?? before.get(entry)) === name) { total.files += delta.files; total.bytes += delta.bytes; }
       totals.set(name, total);
     }
-    const entries = new Map((await editor.save(writer)).map((node) => [node.name, node]));
+    const entries = new Map((await phase('native.trees-save', () => editor.save(writer))).map((node) => [node.name, node]));
     const fresh: string[] = [];
     const pending: Array<{ name: string; tree: string; files: number; bytes: number; parent?: string }> = [];
     for (const [name, names] of members) {
       const prior = base?.parts?.[name];
-      pending.push({ name, tree: await editor.saveRoot(writer, names.map((entry) => entries.get(entry)!)), ...totals.get(name)!,
+      pending.push({ name, tree: await phase('native.trees-save', () => editor.saveRoot(writer, names.map((entry) => entries.get(entry)!))), ...totals.get(name)!,
         ...(prior ? { parent: prior.snapshot } : whole && base?.snapshot ? { parent: base.snapshot } : {}) });
     }
-    await writer.flush();
-    for (const part of pending) {
-      const snapshot = await writer.saveUnpacked('snapshots', snapshotOf(part.tree, part.parent, part.files, part.bytes));
+    const written = (await phase('native.finish', () => writer.finish(pending.map((part) => snapshotOf(part.tree, part.parent, part.files, part.bytes))))).snapshots;
+    for (const [i, part] of pending.entries()) {
+      const snapshot = written[i]!;
       parts[part.name] = { snapshot, files: part.files, bytes: part.bytes };
       fresh.push(snapshot);
     }
@@ -185,7 +186,7 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
   } catch (error) {
     await abandoned(writer, error, options.schedulePrune);
     throw error;
-  } finally { await lock.release(); }
+  } finally { await phase('native.unlock', () => lock.release()); }
 }
 
 /** A write that failed: what its writer stored and no index lists goes now;

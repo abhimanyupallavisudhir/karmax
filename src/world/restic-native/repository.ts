@@ -82,6 +82,45 @@ class TreeCache {
 }
 export const treeCache = new TreeCache(() => Number(process.env.KARMAX_RESTIC_NATIVE_TREE_MB || 128) * 1024 * 1024);
 
+/** Values kept by key up to a byte budget, least recently used first out;
+ * one heavier than a quarter of the budget is not kept. */
+class ByteLru<T> {
+  private readonly entries = new Map<string, { value: T; weight: number }>();
+  private total = 0;
+  constructor(private budget: () => number) {}
+  get(key: string): T | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit.value;
+  }
+  set(key: string, value: T, weight: number): void {
+    const budget = this.budget();
+    if (this.entries.has(key) || weight > budget / 4) return;
+    this.entries.set(key, { value, weight });
+    this.total += weight;
+    for (const [old, entry] of this.entries) {
+      if (this.total <= budget) break;
+      this.entries.delete(old);
+      this.total -= entry.weight;
+    }
+  }
+  clear(): void { this.entries.clear(); this.total = 0; }
+}
+
+/**
+ * Trees as stored (their plaintext JSON) and snapshots, by id, across
+ * repositories: both are immutable and named by their content, so a copy
+ * kept is always right. What the writer writes goes in as it writes it
+ * (writer.ts), so the next write of a resource reads its base version — the
+ * snapshot and the trees on its path, all written by the last one — from
+ * memory instead of one store round trip each (task #1579: 8 reads of R2 per
+ * small save). Budget `KARMAX_RESTIC_NATIVE_WRITTEN_MB` (default 32).
+ */
+export const treeTexts = new ByteLru<Buffer>(() => Number(process.env.KARMAX_RESTIC_NATIVE_WRITTEN_MB || 32) * 1024 * 1024);
+const snapshotCache = new ByteLru<Snapshot>(() => 4 * 1024 * 1024);
+
 /** Each open repository's master key, for the writer (writer.ts) alone. */
 const keys = new WeakMap<NativeRepository, CipherKey>();
 /** @internal The master key of an open repository: what the writer encrypts with. */
@@ -177,23 +216,42 @@ export class NativeRepository {
     return entry;
   }
 
-  /** A snapshot file. */
-  async snapshot(id: string): Promise<Snapshot> {
+  /** A snapshot file. `cached`: one read or written before may be answered
+   * from memory — only where the snapshot is known to still be there (a
+   * resource's current version under the write lock, a read of a version
+   * listed), never to check that it is (a restore from Versions: forget may
+   * have removed it). */
+  async snapshot(id: string, options: { cached?: boolean } = {}): Promise<Snapshot> {
     if (!/^[0-9a-f]{64}$/.test(id)) throw new RepositoryFileMissing('snapshots');
+    const key = `${this.config.id}:${id}`;
+    const known = options.cached ? snapshotCache.get(key) : undefined;
+    if (known) return structuredClone(known);
     const data = await this.backend.read('snapshots', id);
     this.stats.requests++; this.stats.bytes += data.length;
     const snapshot = openUnpacked<Snapshot>(this.key, data, 'a snapshot');
     if (typeof snapshot.tree !== 'string') throw new RepositoryIntegrityError('a snapshot without a tree');
+    snapshotCache.set(key, structuredClone(snapshot), data.length * 4);
     return snapshot;
   }
+
+  /** A snapshot the writer just stored as `id` (its file's name): read from memory from now on. */
+  wroteSnapshot(id: string, snapshot: Snapshot, bytes: number): void {
+    snapshotCache.set(`${this.config.id}:${id}`, structuredClone(snapshot), bytes * 4);
+  }
+
+  /** A tree the writer just stored (its plaintext; `id` its SHA-256): read from memory from now on. */
+  wroteTree(id: string, plaintext: Buffer): void { treeTexts.set(`${this.config.id}:${id}`, plaintext, plaintext.length); }
 
   /** Every snapshot id. */
   snapshots(): Promise<string[]> { return this.backend.list('snapshots'); }
 
   /** One blob's plaintext, checked against its id. */
   async blob(id: string, type: BlobType): Promise<Buffer> {
+    const key = `${this.config.id}:${id}`;
+    if (type === 'tree') { const known = treeTexts.get(key); if (known) return known; }
     const entry = await this.entry(id, type);
     const [plain] = await this.fetch([{ id, entry }]);
+    if (type === 'tree') treeTexts.set(key, plain!, plain!.length);
     return plain!;
   }
 

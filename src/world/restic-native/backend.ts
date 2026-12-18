@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { phase } from '../../util/phases.js';
 import type { Store } from '../../store/db.js';
 import type { ObjectStore } from '../../store/objects.js';
 import { objectMissing as missing, repositoryObjectKey } from '../resource-repository.js';
@@ -25,8 +26,17 @@ export interface RepositoryBackend {
    * organization's storage quota (RepositoryQuotaExceeded). `signal`
    * aborting gives the write up (the writer's stall deadline). */
   write?(kind: WritableKind, name: string, data: Buffer, options?: { quota?: boolean; signal?: AbortSignal }): Promise<void>;
+  /** {@link write} in two steps: the file stored now, seen by no one until
+   * the returned `record` (resource-repository.ts stageRepositoryFile). */
+  stage?(kind: Exclude<WritableKind, 'locks'>, name: string, data: Buffer, options?: { quota?: boolean; signal?: AbortSignal }): Promise<() => Promise<void>>;
   /** Remove a lock this process wrote. */
   unlock?(name: string): Promise<void>;
+  /** Add a lock file unless `conflicts`, shown every lock file there (its
+   * bytes when known, and when it was added), says one stops it — atomically:
+   * no lock file can be added between the look and this one. Where a backend
+   * can (every lock file of it is added through one database), lock.ts takes
+   * locks this way, without restic's settle wait. */
+  lockIfFree?(name: string, data: Buffer, conflicts: (locks: Array<{ name: string; data?: Buffer; createdAt: number }>) => boolean): Promise<boolean>;
   /** Remove a pack this process stored that no index lists (a failed write's: RepositoryWriter.abandon). */
   remove?(kind: 'data', name: string): Promise<void>;
 }
@@ -55,23 +65,34 @@ export class StoreBackend implements RepositoryBackend {
   constructor(private readonly deps: { store: Pick<Store, 'listRepositoryFiles' | 'repositoryFile'>; objects: () => Promise<ObjectStore>; repository: string;
     /** How a file is added as the repository server adds one (resource-repository.ts storeRepositoryFile). */
     write?: (kind: WritableKind, name: string, data: Buffer, options: { quota: boolean; signal?: AbortSignal }) => Promise<void>;
+    stage?: (kind: Exclude<WritableKind, 'locks'>, name: string, data: Buffer, options: { quota: boolean; signal?: AbortSignal }) => Promise<() => Promise<void>>;
     unlock?: (name: string) => Promise<void>;
+    lockIfFree?: RepositoryBackend['lockIfFree'];
     /** How a file is removed as the repository server removes one (its row, then its object). */
     remove?: (kind: 'data', name: string) => Promise<void> }) {
-    if (deps.write) this.write = (kind, name, data, options) => deps.write!(kind, name, data,
-      { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) });
-    if (deps.unlock) this.unlock = (name) => deps.unlock!(name);
+    if (deps.write) this.write = (kind, name, data, options) => phase(`repo.put.${kind}`, () => deps.write!(kind, name, data,
+      { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) }));
+    if (deps.stage) this.stage = async (kind, name, data, options) => {
+      const record = await phase(`repo.put.${kind}`, () => deps.stage!(kind, name, data, { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) }));
+      return () => phase(`repo.record.${kind}`, record);
+    };
+    if (deps.unlock) this.unlock = (name) => phase('repo.unlock', () => deps.unlock!(name));
+    if (deps.lockIfFree) this.lockIfFree = (name, data, conflicts) => phase('repo.lock-if-free', () => deps.lockIfFree!(name, data, conflicts));
     if (deps.remove) this.remove = (kind, name) => deps.remove!(kind, name);
   }
   readonly write?: RepositoryBackend['write'];
+  readonly stage?: RepositoryBackend['stage'];
   readonly unlock?: RepositoryBackend['unlock'];
+  readonly lockIfFree?: RepositoryBackend['lockIfFree'];
   readonly remove?: RepositoryBackend['remove'];
 
-  async list(kind: Exclude<FileKind, 'config'>): Promise<string[]> {
-    return (await this.deps.store.listRepositoryFiles(this.deps.repository, kind)).map((file) => file.name);
+  list(kind: Exclude<FileKind, 'config'>): Promise<string[]> {
+    return phase(`repo.list.${kind}`, async () => (await this.deps.store.listRepositoryFiles(this.deps.repository, kind)).map((file) => file.name));
   }
 
-  async read(kind: FileKind, name: string): Promise<Buffer> {
+  read(kind: FileKind, name: string): Promise<Buffer> { return phase(`repo.get.${kind}`, () => this.readFile(kind, name)); }
+
+  private async readFile(kind: FileKind, name: string): Promise<Buffer> {
     const file = await this.deps.store.repositoryFile(this.deps.repository, kind, kind === 'config' ? 'config' : name);
     if (!file) throw new RepositoryFileMissing(kind);
     if (file.content !== undefined) return Buffer.from(file.content, 'base64');
@@ -98,7 +119,7 @@ export class StoreBackend implements RepositoryBackend {
         return bytes;
       } catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
     };
-    return abortable(read(), signal);
+    return phase(`repo.range.${kind}`, () => abortable(read(), signal));
   }
 }
 

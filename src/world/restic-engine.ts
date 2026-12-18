@@ -1,3 +1,4 @@
+import { phase } from '../util/phases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,7 +13,7 @@ import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
-  storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
+  stageRepositoryFile, storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
@@ -20,6 +21,7 @@ import { ResourceKeptChangingError } from './resource-conflict.js';
 import { NativeRepository, abandoned, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
   type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
 import { NativeWriteUnavailable } from './native-write.js';
+import { newRepositoryFiles } from './restic-native/init.js';
 import type { Readable } from 'node:stream';
 import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
@@ -687,7 +689,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   /** The id of a snapshot's root tree. */
   snapshotTree(repository: Repository, snapshot: string): Promise<string> {
     return cached(snapshotTrees, `${repository.name}\n${snapshot}`, async () => {
-      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot)).tree);
+      if (nativeReads()) return this.reading(async () => (await (await this.native(repository)).snapshot(snapshot, { cached: true })).tree);
       const run = await this.onHost(repository, 'read', false, ['cat', '--no-lock', 'snapshot', snapshot], { key: 'host' });
       if (run.code !== 0) throw resticFailure(run, 'reading the resource');
       const tree = JSON.parse(run.stdout).tree;
@@ -789,7 +791,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     return this.opened.get(name, async () => NativeRepository.open(
       new StoreBackend({ store: this.deps.store, repository: name, objects,
         write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        stage: async (kind, file, data, options) => stageRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
         unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
+        // Every lock file of a repository tavya serves is a row added under one database lock (Store.addRepositoryLockIf).
+        lockIfFree: (file, data, conflicts) => this.deps.store.addRepositoryLockIf({ ...place, name: file, bytes: data.length, content: data.toString('base64') },
+          (held) => conflicts(held.map((lock) => ({ name: lock.name, createdAt: lock.createdAt, ...(lock.content !== undefined ? { data: Buffer.from(lock.content, 'base64') } : {}) })))),
         // As the repository server removes a file: its row (and with it, its count in the usage totals), then its object.
         remove: async (kind, file) => {
           if (await this.deps.store.deleteRepositoryFile(name, kind, file)) await (await objects()).delete(repositoryObjectKey(name, kind, file));
@@ -811,14 +817,14 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
     // The escape hatch: no caller writes natively with it, whatever path it came by (a change falls back to restic).
     if (!nativeReads()) throw new NativeWriteUnavailable(repository.attachment.name, 'off');
-    await this.ensureRepository(repository);
-    return this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
-      const native = await this.native(repository);
+    await phase('restic.ensure-repository', () => this.ensureRepository(repository));
+    return phase('restic.save-lease+write', () => this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
+      const native = await phase('restic.open', () => this.native(repository));
       return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
         ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
       batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS },
         schedulePrune: () => this.schedulePrune(repository) });
-    });
+    }));
   }
 
   /** The next upkeep prunes `repository`: something a write sent is in no snapshot. */
@@ -1433,16 +1439,35 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
           // restic writes the config last: without one, whatever is there is
           // an init that stopped half-way.
           await this.removeRepository(attachment);
-          const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
-          if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
-          // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
-          await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          if (nativeReads()) await this.initNatively(attachment);
+          else {
+            const run = await this.onHost(attachment, 'admin', false, ['init', '--json'], { key: 'host', create: true });
+            if (run.code !== 0) throw resticFailure(run, 'creating the resource repository');
+            // Without one it works as well, only every restic opening it is slower (upkeep adds one later).
+            await this.addFastKey(attachment).catch((error) => console.warn(`resource repository ${attachment.name}: no fast key: ${error instanceof Error ? error.message : String(error)}`));
+          }
         } finally { await this.deps.store.kvCompareAndSet(claimKey, mine, undefined); }
         continue;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     this.initialized.add(attachment.name);
+  }
+
+  /** Create the repository as `restic init` would, in-process (restic-native/init.ts): its one
+   * (fast) key and its config, stored as the repository server stores a file, at once, and
+   * recorded key first: a repository without a config is an init that stopped half-way. */
+  private async initNatively(repository: Repository): Promise<void> {
+    const { attachment, storageLocationId, name } = repository;
+    const objects = await this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    const { key, config } = await newRepositoryFiles(await repositoryPassword(this.deps.broker, attachment, true));
+    const [keyRow, configRow] = await Promise.all([
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'keys', name: key.name }, key.body, { quota: false }),
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'config', name: 'config' }, config, { quota: false })]);
+    await keyRow();
+    await this.deps.store.kvSet(`${FAST_KEY_PREFIX}${name}`, key.name);
+    await configRow();
   }
 
   /** Run a save holding its repository's save lease. restic deduplicates
@@ -1453,19 +1478,20 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * and saves to other repositories do not wait. */
   private async saving<T>(repository: Repository, owner: string, options: Pick<ResticRunOptions, 'checkContinue'>, run: () => Promise<T>): Promise<T> {
     const key = `restic-save:${repository.name}`;
-    let held: string | undefined;
-    for (;;) {
-      const current = await this.deps.store.kvGet(key);
-      let holder: { owner?: string; at?: number } = {};
-      try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
-      if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
-        const mine = JSON.stringify({ owner, at: Date.now() });
-        if (await this.deps.store.kvCompareAndSet(key, current, mine)) { held = mine; break; }
-        continue;
+    let held = await phase('lease.take', async () => {
+      for (;;) {
+        const current = await this.deps.store.kvGet(key);
+        let holder: { owner?: string; at?: number } = {};
+        try { holder = JSON.parse(current ?? '{}'); } catch { /* unreadable: stale */ }
+        if (current === undefined || holder.owner === owner || !(Date.now() - Number(holder.at ?? 0) < SAVE_STALE_MS)) {
+          const mine = JSON.stringify({ owner, at: Date.now() });
+          if (await this.deps.store.kvCompareAndSet(key, current, mine)) return mine;
+          continue;
+        }
+        await options.checkContinue?.();
+        await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
       }
-      await options.checkContinue?.();
-      await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MS));
-    }
+    });
     // Renewals run one after another, and the release after the last of them.
     let renewing = Promise.resolve();
     const renew = setInterval(() => {
@@ -1477,7 +1503,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     try { return await run(); } finally {
       clearInterval(renew);
       await renewing;
-      await this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false);
+      await phase('lease.release', () => this.deps.store.kvCompareAndSet(key, held, undefined).catch(() => false));
     }
   }
 

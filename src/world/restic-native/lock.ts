@@ -1,3 +1,4 @@
+import { phase } from '../../util/phases.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { decrypt } from './crypto.js';
@@ -106,22 +107,41 @@ export async function acquire<T>(repository: NativeRepository, options: LockOpti
   const deadline = now() + (options.waitMs ?? 0);
   if (!repository.backend.unlock) throw new Error('this repository cannot be locked here');
   let delay = 1_000;
+  const atomic = repository.backend.lockIfFree;
+  // Where every lock file is added through one database (tavya's repository server), the look and the add are one
+  // step: no lock can come between them, so there is nothing to settle (task #1579). A lock restic adds after ours
+  // still finds ours when it looks again after its own wait, as it would with restic's protocol on both sides.
+  while (atomic) {
+    const written = now();
+    const { name, data } = lockFile(repository, exclusive, written);
+    if (!(await phase('lock.atomic', () => atomic.call(repository.backend, name, data,
+      (locks) => locks.some((lock) => lock.name !== name && blocks(repository, lock, exclusive, now)))))) {
+      if (now() + delay > deadline) throw new RepositoryLocked();
+      await sleep(delay); delay = Math.min(delay * 2, 60_000);
+      continue;
+    }
+    if (!settling) return hold(repository, name, written, exclusive, now);
+    let value: T;
+    try { value = await phase('lock.settled-reads', settling); }
+    catch (error) { await repository.backend.unlock(name).catch(() => undefined); throw error; }
+    return Object.assign(hold(repository, name, written, exclusive, now), { settled: value });
+  }
   for (;;) {
-    if (await conflicting(repository, exclusive, undefined, now)) {
+    if (await phase('lock.check', () => conflicting(repository, exclusive, undefined, now))) {
       if (now() + delay > deadline) throw new RepositoryLocked();
       await sleep(delay); delay = Math.min(delay * 2, 60_000);
       continue;
     }
     const written = now();
-    const name = await write(repository, exclusive, () => written);
+    const name = await phase('lock.write', () => write(repository, exclusive, () => written));
     const settled = settling?.().then((value) => ({ value }), (error: unknown) => ({ error }));
-    await sleep(LOCK_SETTLE_MS);
-    const conflict = await conflicting(repository, exclusive, name, now).catch(async (error) => {
+    await phase('lock.settle', () => sleep(LOCK_SETTLE_MS));
+    const conflict = await phase('lock.recheck', () => conflicting(repository, exclusive, name, now)).catch(async (error) => {
       await settled;
       await repository.backend.unlock!(name).catch(() => undefined);
       throw error;
     });
-    const read = await settled;
+    const read = await phase('lock.settled-reads', async () => settled);
     if (conflict) {
       await repository.backend.unlock(name);
       if (now() + delay > deadline) throw new RepositoryLocked();
@@ -171,14 +191,33 @@ function hold(repository: NativeRepository, first: string, written: number, excl
   };
 }
 
-async function write(repository: NativeRepository, exclusive: boolean, now: () => number): Promise<string> {
+/** A lock file's stored bytes and name. */
+function lockFile(repository: NativeRepository, exclusive: boolean, at: number): { name: string; data: Buffer } {
   const info = os.userInfo();
-  const lock: LockFile = { time: new Date(now()).toISOString(), exclusive, hostname: lockHostname(), username: info.username,
+  const lock: LockFile = { time: new Date(at).toISOString(), exclusive, hostname: lockHostname(), username: info.username,
     pid: process.pid, uid: Math.max(0, info.uid), gid: Math.max(0, info.gid) };
   const data = unpackedFile(repository, lock);
-  const name = sha256(data);
+  return { name: sha256(data), data };
+}
+
+async function write(repository: NativeRepository, exclusive: boolean, now: () => number): Promise<string> {
+  const { name, data } = lockFile(repository, exclusive, now());
   await repository.backend.write!('locks', name, data);
   return name;
+}
+
+/** Whether a lock file there stops this lock (as {@link conflicting} judges
+ * one): a live one, exclusive or wanted so; one that cannot be read counts as
+ * live, unless it was added longer than STALE_MS ago. */
+function blocks(repository: NativeRepository, lock: { data?: Buffer; createdAt: number }, exclusive: boolean, now: () => number): boolean {
+  let file: LockFile | undefined;
+  try {
+    const plain = lock.data && decrypt(repositoryKey(repository), lock.data);
+    if (plain) file = JSON.parse(unpacked(plain).toString('utf8')) as LockFile;
+  } catch { file = undefined; }
+  const at = file ? Date.parse(file.time) : lock.createdAt;
+  if (Number.isFinite(at) && now() - at > STALE_MS) return false;
+  return exclusive || !file || file.exclusive;
 }
 
 /** Whether a lock other than `mine` stops this one: any live lock for an
