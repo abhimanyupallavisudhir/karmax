@@ -157,3 +157,37 @@ be durable before R2 has it: option S above, asked of the CEO.
 **Pinned:** `tests/files-native-writes.test.ts` "keeps a small edit within its budget"
 (150 ms on every storage write, 60 ms on every read: no reads, no lock wait, one round
 trip, answered within 0.4 s; it takes ~170 ms now and failed on the code before).
+
+## On tavya.io, before (release 7c8e9026, 2026-12-18 ~14:30 UTC)
+
+`scripts/measure-files-save-live.ts --project proj_mxt27x9jb308c6ae0b --fresh --runs 30`
+→ `files-save-tavya-before.json`: one throwaway project ("files-save-measure (task #1579)",
+left for a person to delete), saves one at a time, 0.3 s apart, from this task's computer.
+
+| Save | p50 | p95 |
+|---|---|---|
+| First write in the new project (n = 1) | 11.56 s | — |
+| Edit of one small file (n = 30, 200 B–64 KiB) | 5.03 s | 6.14 s |
+| A new file (n = 10) | 5.65 s | 8.02 s |
+
+These are client times: they include this computer's way to tavya.io (a reused connection
+~0.16 s, a new one ~0.47 s), and production's host was busy (load ~5–6 on 8 CPUs). The
+release measured has no Server-Timing yet, so no per-step split on production before;
+the steps are the local ones above, with production's own quota check (~1 s a save,
+task #1580) on top. After the deploy the same script reads each answer's Server-Timing.
+
+## Final local run (checkpoint columns filled as a boot fills them)
+
+`files-save-after-r2.json` re-run after `bench-files-save` filled `deltaBytes`/`deltaLocation` as
+the boot migration does (the run above had read the manifests, the fallback path):
+database 320 → 60 ms a save. **Edit p50 0.90 s, p95 1.00 s; new file p50 0.88 s, p95 1.02 s;
+first write p50 2.20 s, p95 2.32 s.**
+
+## At pramana scale (`files-drive-b1-task1579.json`)
+
+`scripts/bench-files-drive-writer.ts --scale 1 --bytes 0.01` (1.6M files, every folder, index
+of 1.7M blobs; local disk store, as B1 measured it): a 10 KB write three folders down
+**17–21 ms warm** (B1: 220 ms); into the 100k-file folder 0.88–0.97 s (its 34 MB tree is
+rewritten, as before: 1.1 s); 300 parallel uploads → 2 versions; 2 GiB at 123 MiB/s;
+`restic check --read-data` ok on all 644 packs. A write's time does not grow with the
+resource: only with the folders on its path.
