@@ -8,6 +8,7 @@ import { isRemoteAgentWorld, preparedRemoteWorkDirectory } from './remote-proces
 import { ensureWorldExcluded } from '../world/secret-exclude.js';
 import type { ConfigHomeManager } from '../autonomy/config-homes.js';
 import { processStartTick } from '../util/processes.js';
+import { ownerAlive, pidNamespace, thisProcessOwner } from '../util/process-liveness.js';
 import { isEnvName } from '../util/shell.js';
 
 /** Application credentials belong to work commands, never to the model client.
@@ -96,7 +97,10 @@ export function codexWorkProfile(input: TurnInput) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   sweepCodexWorkProfiles(home);
   const owner = ownerTag(process.pid);
-  const name = `karmax-work-${process.pid}-${owner ? `${owner}-` : ''}${crypto.randomUUID()}`;
+  // Its namespace too, once this process holds its anchor: a profile on the
+  // shared data volume may be another container's (src/util/process-liveness.ts).
+  const ns = thisProcessOwner().ownerNs;
+  const name = `karmax-work-${process.pid}-${owner ? `${owner}-` : ''}${ns ? `n${ns}-` : ''}${crypto.randomUUID()}`;
   const file = path.join(home, `${name}.config.toml`);
   fs.writeFileSync(file, '[shell_environment_policy.set]\n' + Object.entries(env)
     .map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}\n`).join(''), { mode: 0o600, flag: 'wx' });
@@ -121,9 +125,12 @@ export function sweepCodexWorkProfiles(home: string, now = Date.now()): number {
   try { entries = fs.readdirSync(home); } catch { return 0; }
   for (const entry of entries) {
     const file = path.join(home, entry);
-    const owned = entry.match(/^karmax-work-(\d+)-(?:([a-f0-9]{12})-)?[a-f0-9-]{36}\.config\.toml$/);
+    const owned = entry.match(/^karmax-work-(\d+)-(?:([a-f0-9]{12})-)?(?:n(\d+)-)?[a-f0-9-]{36}\.config\.toml$/);
     let stale: boolean;
-    if (owned) {
+    if (owned && owned[3] && owned[3] !== pidNamespace()) {
+      // Another container's turn: its pid means nothing here; its anchor says.
+      stale = !ownerAlive({ owner: Number(owned[1]), ownerNs: owned[3] });
+    } else if (owned) {
       const pid = Number(owned[1]);
       try { process.kill(pid, 0); stale = Boolean(owned[2]) && ownerTag(pid) !== owned[2]; }
       catch (error) { stale = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
