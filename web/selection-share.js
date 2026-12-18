@@ -452,7 +452,8 @@
     check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
     small: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>', 12),
     download: svg('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>'),
-    share: svg('<path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>'),
+    // The system share sheet: Share's one glyph (web/file-view.js GLYPHS).
+    share: svg(globalThis.KarmaxFileView?.GLYPHS.share ?? ''),
     busy: '<span class="sel-spin" aria-hidden="true"></span>',
   };
   const MIN_CHARS = 2;
@@ -686,5 +687,5 @@
     addEventListener('resize', follow);
   }
 
-  globalThis.TavyaSelection = { install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, highlightCode, loadScreenshot };
+  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, highlightCode, loadScreenshot };
 })();
