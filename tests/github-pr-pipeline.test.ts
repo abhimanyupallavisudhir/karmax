@@ -667,6 +667,62 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     }
   }, 150_000);
 
+  // tavya-error e5a9fbaf44022fa3 (#1342, karmax PR 1368, 2026-12-18 03:26):
+  // the pull request, waiting in Review, took its agent's update and went back
+  // to Do, where its run continued as new before moving its worktree. The next
+  // run carried "open the pull request" but not the commit to open it at: it
+  // pushed and reviewed the branch at the old commit, and GitHub never saw the
+  // update while the Reviewer was told it had.
+  it('v1.30 moves a pull request to its update when its run continues as new before the move', async () => {
+    const repo = await repoWithOrigin('branches-continued');
+    const project = (await h.store.createProject('Branches continued', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-continued-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-continued-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Continued change', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n@ship docs\n@incomplete",
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+        // A run long enough that the pull request's next Do starts a new run.
+        continueAfterEvents: 40,
+      }],
+    });
+    try {
+      const origin = remoteBySlug.get(SLUG)!;
+      await expect.poll(async () => (await view(handle)).subTasks?.length ?? 0, { timeout: 30_000 }).toBe(1);
+      const docsId = (await view(handle)).subTasks[0] as string;
+      const docs = h.client.workflow.getHandle(docsId);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      const firstRun = (await docs.describe()).runId;
+      const first = (await git(origin, ['rev-parse', `refs/heads/tavya/${docsId}`])).stdout.trim();
+      // The agent opens it again with one more commit while it is in Review.
+      await handle.signal('followUp', { id: 'u-more', role: 'user', author: 'user:a', ts: Date.now(),
+        text: "More.\n@run cd ../docs && echo 'more' >> DOCS.md && git commit -qam more\n@ship docs\n@incomplete" });
+      const checkout = worldRepos((await h.store.currentWorld(task.id)) as any).find((candidate) => candidate.name === 'docs')!;
+      await expect.poll(async () => (await git(checkout.root, ['rev-parse', 'HEAD'])).stdout.trim(), { timeout: 30_000 }).not.toBe(first);
+      const updated = (await git(checkout.root, ['rev-parse', 'HEAD'])).stdout.trim();
+      // Its run continued as new on the way back to Review...
+      await expect.poll(async () => (await docs.describe()).runId, { timeout: 30_000 }).not.toBe(firstRun);
+      // ...and the update still reaches GitHub, and is what is reviewed and lands.
+      await expect.poll(async () => (await git(origin, ['rev-parse', `refs/heads/tavya/${docsId}`])).stdout.trim(), { timeout: 30_000 })
+        .toBe(updated);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      await docs.signal('confirm');
+      expect((await docs.result()).stage).toBe('done');
+      expect((await git(origin, ['show', 'main:DOCS.md'])).stdout).toContain('more');
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
   // tavya-error 36c8650d5f6ee058 (#1342, karmax PR 1368): the pull request's
   // Reviewer ran `git checkout -q <sha>` in its worktree, detaching HEAD. Every
   // later open_pr moved only that HEAD: the pull request was reviewed at the new

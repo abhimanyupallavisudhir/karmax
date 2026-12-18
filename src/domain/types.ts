@@ -2624,7 +2624,12 @@ export interface TaskContinuation {
     shipments?: TaskShipment[];
     /** Draft sub-tasks queued but not yet started. */
     queued?: QueuedSubTask[];
+    /** v1.30: per pull request, the heads it was opened at that it took. */
+    shippedHeads?: Record<string, string[]>;
   };
+  /** v1.30, a pull request: the commit its agent opened it at again that its
+   * worktree has not moved to yet (the move happens in the next run). */
+  pullRequest?: { pendingHead?: string };
   collaborations: { pending: string[]; settled: string[] };
   consumed: string[];
   checkoutHeads: Record<string, string>;
