@@ -289,7 +289,7 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-18.1');
+    expect(POLICY_VERSION).toBe('2026-12-18.2');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -321,6 +321,12 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('which task reached which host name');
     expect(desktop).toContain('never the addresses of pages or what they contain');
     expect(desktop).toContain('until you upload or discard it');
+    // tavya in Finder and File Explorer, Windows and the Microsoft Store (2026-12-18.2).
+    expect(desktop).toContain('Mac, Windows and Linux');
+    expect(desktop).toContain('only for a project you add there');
+    expect(desktop).toContain('can open only that project’s files');
+    expect(desktop).toContain('never deletes an edit that has not uploaded yet');
+    expect(desktop).toContain('updated by the Microsoft Store instead');
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
     expect(github).toContain('IP address');

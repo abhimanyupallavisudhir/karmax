@@ -1,11 +1,13 @@
 //! `tavya-files`: tavya in File Explorer (Windows). Each command prints one JSON value; a refusal prints
 //! `{"error": "…"}` and exits 2.
 //!
-//!   tavya-files [run]                          the provider (started at sign-in and by the app; one per user)
+//!   tavya-files run                            the provider (started by the app, and at sign-in; one per user)
+//!   tavya-files                                at sign-in (the Store copy's startup task): the provider, and the app hidden if Open at login is on
 //!   tavya-files add --project P --name N --server URL --device D [--expires MS] [--trash URL]   (token on stdin)
 //!   tavya-files remove --project P             → {removed, revoked, kept?}: its token is revoked at tavya
 //!   tavya-files uninstall                      every project out of File Explorer (the installer's uninstall)
 //!   tavya-files status | signal | reload | quit | folder --project P | state <path> | registered
+//!   tavya-files startup [--enable|--disable]  the Store copy's Open at login (through its startup task tavyaFiles)
 //!   tavya-files bench [--files N] [--rows N] [--big-gib N] [--folder DIR]   the layer at size over an in-memory tavya
 //!   tavya-files selftest [--folder DIR] [--report FILE]  a sync root end to end over an in-memory tavya (CI: unpackaged and in the MSIX)
 
@@ -19,8 +21,10 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 fn command(args: &[String]) -> Result<Value, String> {
     use tavya_cloud_files::win::service;
     let need = |name: &str| flag(args, name).ok_or_else(|| format!("missing {name}"));
-    match args.first().map(String::as_str).unwrap_or("run") {
+    match args.first().map(String::as_str).unwrap_or("login") {
         "run" => std::process::exit(service::run()),
+        // The Store copy's startup task at sign-in: the provider, and the app too when Open at login is on.
+        "login" => { tavya_cloud_files::win::startup::open_app_at_login(); std::process::exit(service::run()) }
         "add" => {
             let mut token = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut token).map_err(|e| e.to_string())?;
@@ -38,6 +42,8 @@ fn command(args: &[String]) -> Result<Value, String> {
         "folder" => service::folder(&need("--project")?),
         "state" => Ok(service::state(args.get(1).map(String::as_str).unwrap_or(""))),
         "registered" => Ok(service::registered()),
+        "startup" => tavya_cloud_files::win::startup::startup(if args.iter().any(|a| a == "--enable") { Some(true) }
+            else if args.iter().any(|a| a == "--disable") { Some(false) } else { None }),
         "fsop" => Ok(tavya_cloud_files::win::selftest::fsop(&args[1..])),
         "bench" => {
             let base = flag(args, "--folder").map(std::path::PathBuf::from).unwrap_or_else(tavya_cloud_files::win::selftest::default_base);
@@ -65,7 +71,7 @@ fn command(args: &[String]) -> Result<Value, String> {
 
 #[cfg(not(windows))]
 fn command(args: &[String]) -> Result<Value, String> {
-    match args.first().map(String::as_str).unwrap_or("run") {
+    match args.first().map(String::as_str).unwrap_or("login") {
         "status" => Ok(json!({ "available": false, "reason": "File Explorer sync is for Windows.", "roots": [] })),
         _ => Err("tavya-files runs on Windows".into()),
     }

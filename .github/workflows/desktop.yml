@@ -41,16 +41,24 @@ on:
         description: Build the Mac app too (always when releasing)
         type: boolean
         default: true
+      mac_signed:
+        description: Sign and notarize the Mac app without releasing (a dry run of a release's Mac files, profiles included)
+        type: boolean
+        default: false
       benchmark:
         description: Measure tavya in File Explorer at size (100,000 files, 10,000 log rows, 5 GiB)
+        type: boolean
+        default: false
+      store_screens:
+        description: Shoot the Microsoft Store's File Explorer picture (1366×768; artifact tavya-desktop-store-screens, and in the log)
         type: boolean
         default: false
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js']
 
 permissions:
   contents: read
@@ -181,7 +189,7 @@ jobs:
     name: mac (universal DMG)
     needs: changes
     # `changes` is skipped on manual runs, so don't let that skip this job.
-    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && (inputs.mac || inputs.release)) || needs.changes.outputs.mac == 'true') }}
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && (inputs.mac || inputs.release || inputs.mac_signed)) || needs.changes.outputs.mac == 'true') }}
     runs-on: macos-15
     # Notarization waits for Apple; a team's first submissions can take hours
     # (the first 1.0.1 run was still "In Progress" at 60 minutes).
@@ -215,11 +223,12 @@ jobs:
       # layer driving the real engine over an in-memory project), the universal extension and the app's native module.
       - name: tavya in Finder (engine, XCTest, extension)
         run: macos/build.sh test
-      # Signing and notarizing only for a release: a pull request's build needs neither.
+      # Signing and notarizing only for a release, or a manual dry run of one (mac_signed: the same signed, notarized
+      # files, profiles and Finder extension included, as an artifact; nothing published): a pull request's build needs neither.
       - name: Signing certificate
         id: sign
         env:
-          RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+          RELEASE: ${{ github.event_name == 'workflow_dispatch' && (inputs.release || inputs.mac_signed) }}
           MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         working-directory: .
@@ -330,10 +339,20 @@ jobs:
           # tavya in Finder, when embedded: a universal extension the system can read, and the app's native module.
           appex="$app/Contents/PlugIns/TavyaFinder.appex"
           if [ -d "$appex" ]; then
+            echo "::notice title=tavya in Finder::embedded ($(codesign -dv "$appex" 2>&1 | grep -m1 '^Authority=' || echo 'ad-hoc'))"
             lipo -archs "$appex/Contents/MacOS/TavyaFinder"
             plutil -extract NSExtension.NSExtensionPointIdentifier raw "$appex/Contents/Info.plist"
             codesign --display --entitlements - "$appex"
             lipo -archs "$app/Contents/Resources/tavya-finder.node"
+            if [ "$SIGNED" = true ]; then
+              # A Developer ID extension carries its own profile, and the app and it claim the same app group.
+              security cms -D -i "$appex/Contents/embedded.provisionprofile" > "$RUNNER_TEMP/finder-profile.plist"
+              /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.security.application-groups' "$RUNNER_TEMP/finder-profile.plist"
+              entitlements="$(codesign -d --entitlements - --xml "$app" 2>/dev/null)"
+              [[ "$entitlements" == *group.io.tavya.sync* ]] || { echo "::error::the app does not claim group.io.tavya.sync"; exit 1; }
+            fi
+          else
+            echo "::notice title=No tavya in Finder::This build has no Finder extension (signed builds need both provisioning profiles: desktop/README.md § tavya in Finder)."
           fi
           if [ "$SIGNED" = true ]; then
             codesign --verify --deep --strict --verbose=2 "$app"
@@ -443,6 +462,26 @@ jobs:
           ls "$LOCALAPPDATA/Programs/tavya"
           "$LOCALAPPDATA/Programs/tavya/resources/tavya-files.exe" status | tee "$RUNNER_TEMP/status.json"
           node -e "const s = require(process.argv[1]); if (!s.available) { console.error(s); process.exit(1) }" "$RUNNER_TEMP/status.json"
+      # What the Store submission declares (desktop/store/microsoft-store.md § Capabilities): the MSIX's manifest, printed, and
+      # checked to hold only runFullTrust and the extensions listed there, so a change can't add one unnoticed.
+      - name: The MSIX declares only what the Store submission says
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $appx = Get-ChildItem dist\*.appx | Select-Object -First 1
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($appx.FullName)
+          $reader = New-Object System.IO.StreamReader(($zip.GetEntry('AppxManifest.xml')).Open())
+          $manifest = $reader.ReadToEnd(); $reader.Close(); $zip.Dispose()
+          Write-Output $manifest
+          $capabilities = ([regex]::Matches($manifest, '<(?:\w+:)?Capability Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) -join ','
+          $extensions = ([regex]::Matches($manifest, 'Category="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ','
+          $tasks = ([regex]::Matches($manifest, 'TaskId="([^"]+)" Enabled="(\w+)"') | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value)" } | Sort-Object) -join ','
+          Write-Output "capabilities: $capabilities`nextensions: $extensions`nstartup tasks: $tasks"
+          if ($capabilities -ne 'runFullTrust') { throw "capabilities are $capabilities, not runFullTrust alone (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($extensions -ne 'windows.protocol,windows.startupTask') { throw "extensions are $extensions (desktop/store/microsoft-store.md § Capabilities)" }
+          if ($tasks -ne 'tavyaFiles=true') { throw "startup tasks are $tasks" }
       # The Store build with the Store's identity (tavya.tavya), installed with a throwaway certificate of its subject (the
       # Store signs the real one), then the same end-to-end run inside it (Invoke-CommandInDesktopPackage), so
       # registration, downloads and pins are checked from the MSIX too.
@@ -485,6 +524,20 @@ jobs:
           $result = Get-Content $report -Raw | ConvertFrom-Json
           if (-not $result.ok) { throw "the self-test in the MSIX failed: $($result.error)" }
           if (-not $result.report.packaged) { throw 'the self-test did not run with package identity' }
+          # Open at login, as the Store copy sets it (src/autostart.cjs): its startup task, through Windows, on and off.
+          foreach ($change in @('--enable', '--disable')) {
+            $answer = "$env:RUNNER_TEMP\startup$change.json"
+            Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId 'tavya' -Command "$env:ComSpec" `
+              -Args "/c `"`"$helper`" startup $change > `"$answer`"`""
+            $deadline = (Get-Date).AddMinutes(2)
+            while (-not ((Test-Path $answer) -and (Get-Item $answer).Length -gt 0) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 1
+            if (-not (Test-Path $answer)) { throw "startup $change answered nothing" }
+            Get-Content $answer
+            $state = Get-Content $answer -Raw | ConvertFrom-Json
+            if ($state.error) { throw "startup ${change}: $($state.error)" }
+            if ($state.enabled -ne ($change -eq '--enable')) { throw "startup ${change} left the task $($state.state)" }
+          }
           Remove-AppxPackage -Package $package.PackageFullName
       # The provider against a real tavya on this Windows: the gateway from this repository's own code (restic's Windows
       # build for the server's own commands), tests/files-explorer.test.ts driving tavya-files.exe and the file system.
@@ -516,6 +569,62 @@ jobs:
           TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
         timeout-minutes: 15
         run: npx vitest run tests/files-explorer.test.ts
+      # On request (a manual run's `store_screens`, or "[store]" in the pull request's title): the Store's File Explorer picture (desktop/store/microsoft-store.md §
+      # Screenshots), a demo project in Explorer at 1366×768 (the Store's smallest, so its words stay legible); the PNG is the artifact and, base64, in the log between
+      # markers. Never fails the run: a runner without a desktop to shoot only loses the picture.
+      - name: Screen at 1366×768 (Store picture)
+        id: screen
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Add-Type -TypeDefinition @'
+          using System; using System.Runtime.InteropServices;
+          public static class TavyaDisplay {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels; public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency, dmICMMethod, dmICMIntent,
+                dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll")] static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE devmode);
+            [DllImport("user32.dll")] static extern int ChangeDisplaySettings(ref DEVMODE devmode, int flags);
+            public static int Set(int width, int height) {
+              var mode = new DEVMODE(); mode.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              EnumDisplaySettings(null, -1, ref mode); mode.dmPelsWidth = width; mode.dmPelsHeight = height; mode.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref mode, 0);
+            }
+          }
+          '@
+          Write-Output "ChangeDisplaySettings: $([TavyaDisplay]::Set(1366, 768)) (0 = changed)"
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      - name: The Store's File Explorer picture
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        continue-on-error: true
+        working-directory: .
+        shell: bash
+        env:
+          KARMAX_RESTIC_NATIVE: '0'
+          TAVYA_FILES_EXE: ${{ github.workspace }}\desktop\sync\target\release\tavya-files.exe
+          TAVYA_STORE_SHOTS: ${{ runner.temp }}\store-screens
+        timeout-minutes: 10
+        run: |
+          npx vitest run tests/store-screens.windows.test.ts
+          for picture in "$RUNNER_TEMP"/store-screens/*.png; do
+            echo "── BEGIN $(basename "$picture") $(wc -c < "$picture") bytes"
+            base64 -w 4000 "$picture"
+            echo "── END $(basename "$picture")"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.store_screens) || contains(github.event.pull_request.title, '[store]')) }}
+        with:
+          name: tavya-desktop-store-screens
+          path: ${{ runner.temp }}/store-screens/*.png
+          if-no-files-found: warn
       # On request (a manual run's `benchmark`, or "[bench]" in the pull request's title): results in the artifact,
       # committed to benchmarks/results/ by hand.
       - name: Measure tavya in File Explorer (tavya-files bench)

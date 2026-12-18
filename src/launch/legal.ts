@@ -9,7 +9,7 @@ import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, H
   PROVIDER_PURCHASE_FEE, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-12-18.1';
+export const POLICY_VERSION = '2026-12-18.2';
 export const POLICY_EFFECTIVE_DATE = 'December 18, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
@@ -128,13 +128,14 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
         'The apps contain no advertising or analytics code, sell nothing, do not read your contacts or location, and read your photos only for Camera backup when you turn it on; other files reach tavya only when you attach them or share them to the app.',
       ] },
       { heading: 'Desktop app', paragraphs: [
-        'The tavya app for Mac and Linux shows the same console as the website and handles the same data. In addition:',
+        'The tavya app for Mac, Windows and Linux shows the same console as the website and handles the same data. In addition:',
       ], bullets: [
         'Sign-in: you sign in in your browser, which hands the app a single-use code through an address on your own computer that only the app listens on; the app never sees your password. It keeps an ordinary session, listed under Profile → Apps and tokens, and, where the computer has a keychain, a sign-in token encrypted by the computer’s keychain. Signing out deletes both.',
         'Notifications: only when you turn on “Push to this device”, the app registers a random name for the computer with your account. tavya sends its notifications over the app’s own connection to tavya while the app runs, through no other company, and your computer shows them.',
         'Dictation: the microphone is used only while you dictate, as described under Dictation.',
         'Keep on this device: files you keep, and a cache of files you open in Files, are stored in the app’s folder on the computer and deleted when you remove them, clear the cache or sign out; the cache gives way first when space is needed. Text you edit while offline is kept there too until it uploads; it stays after you sign out, never uploaded as anyone else, until you upload or discard it. tavya is not told which files you keep or have opened.',
-        'Updates and downloads: the app asks tavya for its newest version when it starts and every few hours, and tavya sends it on to GitHub, where the app’s files are published. GitHub therefore sees the computer’s IP address and which file it fetches; downloading the app from the website works the same way.',
+        'tavya in Finder and File Explorer (Mac and Windows): only for a project you add there, the app shows its files in Finder or File Explorer. The folders and file names are listed on the computer, but a file’s contents are downloaded only when you or another app opens it, or when you choose to always keep it on the device; edits, new files, renames and deletes you make there are sent to tavya (deleted files go to the project’s Trash). Each project you add signs in with its own token that can open only that project’s files, kept in the computer’s keychain or Credential Manager; removing the project or signing out revokes it. The app keeps a record of that project’s files on the computer (names, folders and versions) to know what changed. Removing a project or signing out never deletes an edit that has not uploaded yet: it is moved to a folder on the computer, and the app says where.',
+        'Updates and downloads: the app asks tavya for its newest version when it starts and every few hours, and tavya sends it on to GitHub, where the app’s files are published. GitHub therefore sees the computer’s IP address and which file it fetches; downloading the app from the website works the same way. A copy installed from the Microsoft Store is installed and updated by the Microsoft Store instead, under Microsoft’s terms.',
         'Route agents’ browsing through this computer: only while you turn it on (in the app, or by running tavya relay in the tavya command-line tool), your computer opens the web connections that agents’ browsers ask for, for your own tasks and for other people’s tasks you allow, so the sites they visit see your computer’s IP address. It reaches only the public internet, never your home network unless you name a device on it. Where a site uses HTTPS the connection stays encrypted between the agent’s browser and the site: tavya and your computer pass its bytes on without reading them. tavya keeps, for 30 days, which task reached which host name and how much data it carried, and shows you this on your profile; never the addresses of pages or what they contain. Turning it off, or quitting the app, stops it at once.',
         'Launch at login and the Ask shortcut are settings kept on the computer. The app contains no advertising, analytics or crash-reporting code.',
       ] },

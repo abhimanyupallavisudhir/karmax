@@ -1,6 +1,10 @@
 // Launch at login, off until the person turns it on (tray menu or Profile).
 // A Mac uses the system's login items (SMAppService), Windows the Run key
-// (Electron's login item settings, started with --hidden); Linux has no API for it,
+// (Electron's login item settings, started with --hidden) — except the Store's copy,
+// whose registry writes stay private to its package: it uses its manifest's startup
+// task (`tavyaFiles`: at sign-in tavya-files.exe starts the app with --hidden when
+// Open at login is on; `tavya-files startup` sets it and asks Windows, so the
+// state is read and changed asynchronously). Linux has no API for it,
 // so the app writes an XDG autostart entry (~/.config/autostart), which GNOME,
 // KDE, Xfce and the rest read. Started at login, the app waits in the tray.
 'use strict';
@@ -39,12 +43,36 @@ function linuxExecutable(env = process.env, execPath = process.execPath) {
   return env.APPIMAGE || execPath;
 }
 
-function createLaunchAtLogin(app, { platform = process.platform, env = process.env } = {}) {
+/**
+ * @param {{ platform?: string, env?: object, windowsStore?: boolean, argv?: string[],
+ *   startup?: (args: string[]) => Promise<{enabled?: boolean, error?: string} | null> }} [options]
+ * `startup` runs `tavya-files.exe startup [--enable|--disable]` (the Store's copy only).
+ * Returns {get() (the last known state), set(enabled) (a boolean, or for the Store a promise of one), refresh(), openedAtLogin()}.
+ */
+function createLaunchAtLogin(app, { platform = process.platform, env = process.env, windowsStore = process.windowsStore === true,
+  argv = process.argv, startup = null } = {}) {
+  if (platform === 'win32' && windowsStore) {
+    let enabled = false;
+    const ask = async (args) => {
+      try {
+        const answer = startup ? await startup(args) : null;
+        if (answer && !answer.error) enabled = answer.enabled === true;
+      } catch { /* the helper is missing or Windows refused: the last known state stands */ }
+      return enabled;
+    };
+    return {
+      get: () => enabled,
+      set: (on) => ask([on ? '--enable' : '--disable']),
+      refresh: () => ask([]),
+      openedAtLogin: () => argv.includes(HIDDEN_FLAG),
+    };
+  }
   if (platform === 'darwin') {
     return {
       get: () => app.getLoginItemSettings().openAtLogin === true,
       set: (enabled) => { app.setLoginItemSettings({ openAtLogin: !!enabled }); return app.getLoginItemSettings().openAtLogin === true; },
-      openedAtLogin: () => app.getLoginItemSettings().wasOpenedAtLogin === true || process.argv.includes(HIDDEN_FLAG),
+      refresh: async () => app.getLoginItemSettings().openAtLogin === true,
+      openedAtLogin: () => app.getLoginItemSettings().wasOpenedAtLogin === true || argv.includes(HIDDEN_FLAG),
     };
   }
   if (platform === 'win32') {
@@ -52,7 +80,8 @@ function createLaunchAtLogin(app, { platform = process.platform, env = process.e
     return {
       get: () => app.getLoginItemSettings(options).openAtLogin === true,
       set: (enabled) => { app.setLoginItemSettings({ openAtLogin: !!enabled, ...options }); return app.getLoginItemSettings(options).openAtLogin === true; },
-      openedAtLogin: () => process.argv.includes(HIDDEN_FLAG),
+      refresh: async () => app.getLoginItemSettings(options).openAtLogin === true,
+      openedAtLogin: () => argv.includes(HIDDEN_FLAG),
     };
   }
   const file = autostartFile(env);
@@ -67,7 +96,8 @@ function createLaunchAtLogin(app, { platform = process.platform, env = process.e
       }
       return fs.existsSync(file);
     },
-    openedAtLogin: () => process.argv.includes(HIDDEN_FLAG),
+    refresh: async () => fs.existsSync(file),
+    openedAtLogin: () => argv.includes(HIDDEN_FLAG),
   };
 }
 

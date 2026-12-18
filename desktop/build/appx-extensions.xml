@@ -1,4 +1,6 @@
-        <!-- tavya in File Explorer: the Cloud Files provider starts at sign-in (files there open only while it runs). -->
+        <!-- tavya in File Explorer: the Cloud Files provider starts at sign-in (files there open only while it runs); it exits at
+             once when no project is there. It also opens the app hidden in the tray when Open at login is on: a packaged
+             app's Run key is private to it (src/autostart.cjs; tavya-files startup). -->
         <desktop:Extension Category="windows.startupTask" Executable="app\resources\tavya-files.exe" EntryPoint="Windows.FullTrustApplication">
-          <desktop:StartupTask TaskId="tavyaFiles" Enabled="true" DisplayName="tavya Files" />
+          <desktop:StartupTask TaskId="tavyaFiles" Enabled="true" DisplayName="tavya" />
         </desktop:Extension>
