@@ -13,7 +13,7 @@ import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
-  storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
+  stageRepositoryFile, storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
@@ -791,6 +791,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     return this.opened.get(name, async () => NativeRepository.open(
       new StoreBackend({ store: this.deps.store, repository: name, objects,
         write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        stage: async (kind, file, data, options) => stageRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
         unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); },
         // Every lock file of a repository tavya serves is a row added under one database lock (Store.addRepositoryLockIf).
         lockIfFree: (file, data, conflicts) => this.deps.store.addRepositoryLockIf({ ...place, name: file, bytes: data.length, content: data.toString('base64') },
@@ -1454,16 +1455,19 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   }
 
   /** Create the repository as `restic init` would, in-process (restic-native/init.ts): its one
-   * (fast) key, then its config, each stored as the repository server stores a file. The config
-   * goes last, as restic writes it: a repository without one is an init that stopped half-way. */
+   * (fast) key and its config, stored as the repository server stores a file, at once, and
+   * recorded key first: a repository without a config is an init that stopped half-way. */
   private async initNatively(repository: Repository): Promise<void> {
     const { attachment, storageLocationId, name } = repository;
     const objects = await this.deps.objects(attachment, storageLocationId);
     const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
     const { key, config } = await newRepositoryFiles(await repositoryPassword(this.deps.broker, attachment, true));
-    await storeRepositoryFile(this.deps.store, objects, { ...place, kind: 'keys', name: key.name }, key.body, { quota: false });
+    const [keyRow, configRow] = await Promise.all([
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'keys', name: key.name }, key.body, { quota: false }),
+      stageRepositoryFile(this.deps.store, objects, { ...place, kind: 'config', name: 'config' }, config, { quota: false })]);
+    await keyRow();
     await this.deps.store.kvSet(`${FAST_KEY_PREFIX}${name}`, key.name);
-    await storeRepositoryFile(this.deps.store, objects, { ...place, kind: 'config', name: 'config' }, config, { quota: false });
+    await configRow();
   }
 
   /** Run a save holding its repository's save lease. restic deduplicates

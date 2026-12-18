@@ -26,6 +26,9 @@ export interface RepositoryBackend {
    * organization's storage quota (RepositoryQuotaExceeded). `signal`
    * aborting gives the write up (the writer's stall deadline). */
   write?(kind: WritableKind, name: string, data: Buffer, options?: { quota?: boolean; signal?: AbortSignal }): Promise<void>;
+  /** {@link write} in two steps: the file stored now, seen by no one until
+   * the returned `record` (resource-repository.ts stageRepositoryFile). */
+  stage?(kind: Exclude<WritableKind, 'locks'>, name: string, data: Buffer, options?: { quota?: boolean; signal?: AbortSignal }): Promise<() => Promise<void>>;
   /** Remove a lock this process wrote. */
   unlock?(name: string): Promise<void>;
   /** Add a lock file unless `conflicts`, shown every lock file there (its
@@ -62,17 +65,23 @@ export class StoreBackend implements RepositoryBackend {
   constructor(private readonly deps: { store: Pick<Store, 'listRepositoryFiles' | 'repositoryFile'>; objects: () => Promise<ObjectStore>; repository: string;
     /** How a file is added as the repository server adds one (resource-repository.ts storeRepositoryFile). */
     write?: (kind: WritableKind, name: string, data: Buffer, options: { quota: boolean; signal?: AbortSignal }) => Promise<void>;
+    stage?: (kind: Exclude<WritableKind, 'locks'>, name: string, data: Buffer, options: { quota: boolean; signal?: AbortSignal }) => Promise<() => Promise<void>>;
     unlock?: (name: string) => Promise<void>;
     lockIfFree?: RepositoryBackend['lockIfFree'];
     /** How a file is removed as the repository server removes one (its row, then its object). */
     remove?: (kind: 'data', name: string) => Promise<void> }) {
     if (deps.write) this.write = (kind, name, data, options) => phase(`repo.put.${kind}`, () => deps.write!(kind, name, data,
       { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) }));
+    if (deps.stage) this.stage = async (kind, name, data, options) => {
+      const record = await phase(`repo.put.${kind}`, () => deps.stage!(kind, name, data, { quota: options?.quota ?? false, ...(options?.signal ? { signal: options.signal } : {}) }));
+      return () => phase(`repo.record.${kind}`, record);
+    };
     if (deps.unlock) this.unlock = (name) => phase('repo.unlock', () => deps.unlock!(name));
     if (deps.lockIfFree) this.lockIfFree = (name, data, conflicts) => phase('repo.lock-if-free', () => deps.lockIfFree!(name, data, conflicts));
     if (deps.remove) this.remove = (kind, name) => deps.remove!(kind, name);
   }
   readonly write?: RepositoryBackend['write'];
+  readonly stage?: RepositoryBackend['stage'];
   readonly unlock?: RepositoryBackend['unlock'];
   readonly lockIfFree?: RepositoryBackend['lockIfFree'];
   readonly remove?: RepositoryBackend['remove'];

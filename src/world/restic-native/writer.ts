@@ -71,6 +71,8 @@ export class RepositoryWriter {
   /** Blobs saved by this writer (`type:id`), in a pack not yet listed by an index (or still open). */
   private readonly pending = new Set<string>();
   private readonly finished: IndexFile['packs'] = [];
+  /** Packs closed and uploading: what an index written beside them lists ({@link finish}). */
+  private readonly closing = new Map<string, IndexFile['packs'][number]>();
   private readonly uploads = new Set<Promise<void>>();
   private failed: unknown;
   /** Blobs being sealed in a worker, and their plaintext bytes. */
@@ -226,6 +228,55 @@ export class RepositoryWriter {
     return name;
   }
 
+  /**
+   * Store what is left and the version's snapshots: as {@link flush} then a
+   * {@link saveUnpacked} of each snapshot, seen by others in that order —
+   * every pack, then the index listing them, then the snapshots — but, where
+   * the backend can stage a file (store it unseen, then record it), sent to
+   * the storage at once: the index and snapshots are stored while the last
+   * packs upload, and recorded only after them (task #1579: on R2 each of
+   * restic's three steps is a ~0.75 s round trip). If a pack fails, nothing
+   * staged is recorded (its objects go with the unrecorded writes).
+   */
+  async finish(snapshots: Snapshot[]): Promise<{ index?: string; snapshots: string[] }> {
+    const backend = this.repository.backend;
+    if (!backend.stage) {
+      const index = await phase('native.flush', () => this.flush());
+      const names: string[] = [];
+      for (const snapshot of snapshots) names.push(await phase('native.snapshot', () => this.saveUnpacked('snapshots', snapshot)));
+      return { ...(index ? { index } : {}), snapshots: names };
+    }
+    while (this.sealing.size) await Promise.all(this.sealing);
+    await this.packing;
+    this.check();
+    await this.close('data');
+    await this.close('tree');
+    this.check();
+    const listed = [...this.finished, ...this.closing.values()];
+    const index: IndexFile | undefined = listed.length ? { packs: listed } : undefined;
+    const files = [...(index ? [{ kind: 'index' as const, value: index as unknown }] : []),
+      ...snapshots.map((value) => ({ kind: 'snapshots' as const, value: value as unknown }))]
+      .map(({ kind, value }) => { const data = unpackedFile(this.repository, value); return { kind, value, data, name: sha256(data) }; });
+    const staged = Promise.all(files.map((file) => this.send(file.kind,
+      (signal) => backend.stage!(file.kind, file.name, file.data, { quota: this.options.quota, signal }))));
+    staged.catch(() => undefined);
+    await phase('flush.packs', async () => { while (this.uploads.size) await Promise.race(this.uploads).catch(() => undefined); });
+    const records = await phase('flush.staged', () => staged);
+    this.check();
+    // Seen in restic's order: each pack was recorded as it was stored; now the index, then the snapshots.
+    let next = 0;
+    if (index) {
+      const name = files[next]!.name;
+      await records[next++]!();
+      this.finished.splice(0);
+      this.repository.learn(name, index);
+      for (const pack of index.packs) for (const blob of pack.blobs) this.pending.delete(`${blob.type}:${blob.id}`);
+    }
+    await Promise.all(records.slice(next).map((record) => record()));
+    for (const file of files.slice(next)) this.repository.wroteSnapshot(file.name, file.value as Snapshot, file.data.length);
+    return { ...(index ? { index: files[0]!.name } : {}), snapshots: files.slice(next).map((file) => file.name) };
+  }
+
   /** An encrypted JSON file (index, snapshot, lock), named by its stored bytes' SHA-256. */
   async saveUnpacked(kind: Exclude<WritableKind, 'data'>, value: unknown): Promise<string> {
     if (kind !== 'locks') this.check();
@@ -264,15 +315,20 @@ export class RepositoryWriter {
   /** Store one file, given up once the storage has not stored it STALL_MS
    * after it was sent (its request aborted, so its bytes are let go). */
   private store(kind: WritableKind, name: string, data: Buffer, quota: boolean): Promise<void> {
+    return this.send(kind, (signal) => this.repository.backend.write!(kind, name, data, { quota, signal }));
+  }
+
+  /** Send a file to be stored (`work`), given up as {@link store} says. */
+  private send<T>(kind: WritableKind, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (kind !== 'locks') this.sent = true;
     const abort = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const stalled = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => { const error = new RepositoryWriteStalled('storage'); abort.abort(error); reject(error); }, stallMs());
     });
-    const work = this.repository.backend.write!(kind, name, data, { quota, signal: abort.signal });
-    work.catch(() => undefined);
-    return Promise.race([work, stalled]).finally(() => clearTimeout(timer));
+    const sent = work(abort.signal);
+    sent.catch(() => undefined);
+    return Promise.race([sent, stalled]).finally(() => clearTimeout(timer));
   }
 
   /** Finish a pack: header (type, length, uncompressed length, id per blob)
@@ -302,13 +358,15 @@ export class RepositoryWriter {
     const data = Buffer.concat([...pack.parts, sealed, length]);
     pack.parts = [];
     const name = sha256(data);
+    const entry = { id: name, blobs: pack.blobs.map((blob) => ({ id: blob.id, type: blob.type, offset: blob.offset, length: blob.length,
+      ...(blob.uncompressedLength !== undefined ? { uncompressed_length: blob.uncompressedLength } : {}) })) };
+    this.closing.set(name, entry);
     const upload = this.store('data', name, data, this.options.quota)
       .then(() => {
         this.stats.packs++;
-        this.finished.push({ id: name, blobs: pack.blobs.map((blob) => ({ id: blob.id, type: blob.type, offset: blob.offset, length: blob.length,
-          ...(blob.uncompressedLength !== undefined ? { uncompressed_length: blob.uncompressedLength } : {}) })) });
+        this.finished.push(entry);
       }, (error) => { this.failed ??= error; })
-      .finally(() => { release(); this.uploads.delete(upload); });
+      .finally(() => { this.closing.delete(name); release(); this.uploads.delete(upload); });
     this.uploads.add(upload);
   }
 

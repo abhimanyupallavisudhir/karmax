@@ -139,8 +139,7 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
       const delta = [...editor.deltas.values()].reduce((sum, one) => ({ files: sum.files + one.files, bytes: sum.bytes + one.bytes }), { files: 0, bytes: 0 });
       const tree = await phase('native.trees-save', async () => editor.saveRoot(writer, await editor.save(writer)));
       const files = Math.max(0, (base?.files ?? 0) + delta.files), bytes = Math.max(0, (base?.bytes ?? 0) + delta.bytes);
-      await phase('native.flush', () => writer.flush());
-      const snapshot = await phase('native.snapshot', () => writer.saveUnpacked('snapshots', snapshotOf(tree, base?.snapshot, files, bytes)));
+      const [snapshot] = (await phase('native.finish', () => writer.finish([snapshotOf(tree, base?.snapshot, files, bytes)]))).snapshots as [string];
       return { snapshot, files, bytes, added: writer.stats.dataAddedPacked, fresh: [snapshot], results, stats: writer.stats };
     }
     // In parts: the parts a change touched (where a touched entry was, or is now) get new snapshots.
@@ -176,9 +175,9 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
       pending.push({ name, tree: await phase('native.trees-save', () => editor.saveRoot(writer, names.map((entry) => entries.get(entry)!))), ...totals.get(name)!,
         ...(prior ? { parent: prior.snapshot } : whole && base?.snapshot ? { parent: base.snapshot } : {}) });
     }
-    await phase('native.flush', () => writer.flush());
-    for (const part of pending) {
-      const snapshot = await phase('native.snapshot', () => writer.saveUnpacked('snapshots', snapshotOf(part.tree, part.parent, part.files, part.bytes)));
+    const written = (await phase('native.finish', () => writer.finish(pending.map((part) => snapshotOf(part.tree, part.parent, part.files, part.bytes))))).snapshots;
+    for (const [i, part] of pending.entries()) {
+      const snapshot = written[i]!;
       parts[part.name] = { snapshot, files: part.files, bytes: part.bytes };
       fresh.push(snapshot);
     }
