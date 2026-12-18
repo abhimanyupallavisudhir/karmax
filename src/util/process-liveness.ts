@@ -196,6 +196,16 @@ export function ownerAlive(record: ProcessOwner, home?: string): boolean {
   return now === undefined || now === record.ownerStart;
 }
 
+/** Does a process of another pid namespace use this data home (an app
+ * draining beside this one)? From the last probes, refreshed in the
+ * background; an anchor never probed counts as live. */
+export function foreignProcessesLive(home?: string): boolean {
+  const ns = pidNamespace();
+  let names: string[];
+  try { names = fs.readdirSync(liveDir(home)); } catch { return false; }
+  return names.some((name) => ANCHOR.test(name) && !name.startsWith(`${ns}-`) && anchorLive(name, home));
+}
+
 /** Probe every other namespace's anchor now, so the next `ownerAlive` answers
  * from fresh probes; and remove temporary anchors left by a process that died
  * before renaming its own (older than a minute and unlocked). */

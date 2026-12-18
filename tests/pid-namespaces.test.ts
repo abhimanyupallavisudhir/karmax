@@ -128,9 +128,11 @@ withNamespaces('processes of two pid namespaces on one data volume', () => {
     await liveness.probeForeignAnchors();
     // The pid means nothing here: by pid alone, the live owner would look dead or be a stranger.
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(true);
+    expect(liveness.foreignProcessesLive()).toBe(true);
     await stop(other.child);
     await liveness.probeForeignAnchors();
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(false);
+    expect(liveness.foreignProcessesLive()).toBe(false);
     // Its anchor was removed by the probe that found it free; it stays dead.
     expect(fs.readdirSync(LIVE).filter((name) => name.startsWith(`${other.ns}-`))).toEqual([]);
     expect(liveness.ownerAlive({ owner: other.pid, ownerNs: other.ns })).toBe(false);
