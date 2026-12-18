@@ -21,7 +21,7 @@ import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizati
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
-import { BudgetService, PaymentRegistry, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
+import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
 import { timingEnabled, installationTiming, timingReport } from '../timing/index.js';
@@ -5678,7 +5678,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'afterActions'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -5758,6 +5758,24 @@ export class KarmaxApi {
         // Its answers are the task page's (src/agent/runtime.ts requestSpend): Approve (Retry once funded), on a person's
         // card also Always, and Deny — each through the spend's own route, which keeps every rule (budgets, the card's owner).
         const route = `/api/payments/requests/${encodeURIComponent(raw.request.id)}`;
+        // A payment that went out but, its agent or its decider says, never went through: whoever decides
+        // payments on the card voids it here (wiki features/payments § Failed fills) — never the task itself or one
+        // above it, never a charge its card's issuer recorded (a refund comes back through the issuer).
+        if (['authorized', 'consumed', 'settled'].includes(raw.request.status)) {
+          const report = await fillReportOf(this.deps.store, raw.request.id);
+          const readerTask = reader.taskId && reader.taskId !== '*' ? reader.taskId : undefined;
+          const own = !!readerTask && (readerTask === (raw.request.taskId ?? task.id)
+            || (await this.deps.store.paymentBudgetFamily(raw.request.taskId ?? task.id)).ancestorIds.includes(readerTask));
+          const issuerCharged = card?.provider === 'stripe' && ['consumed', 'settled'].includes(raw.request.status);
+          const voidAction = { label: 'Void', route: { method: 'POST' as const, path: `${route}/void`, body: {} },
+            tip: 'It didn’t go through: release it from the task’s budget and the card’s limit',
+            reason: report ? `Why (e.g. no charge on the statement). The agent said: ${report.reason}` : 'What happened? (e.g. 3-D Secure failed; no charge on the statement)' };
+          const may = decide.allow && !own && !issuerCharged;
+          return report
+            ? { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(may ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions: [{ ...voidAction, primary: true },
+              { label: 'It went through', route: { method: 'POST' as const, path: `${route}/void`, body: { charged: true } }, tip: 'It was charged: close the report, release nothing' }] } : {}) }
+            : { mayDecide: false, ...(may ? { afterActions: [voidAction] } : {}) };
+        }
         const funding = raw.request.status === 'needs_funding';
         // A card the task may not use yet (wiki features/payments § Asking for a card): how far to let it.
         const cardAsk = !funding && raw.request.cardId && await this.deps.store.kvGet(`spend-card-ask:${raw.request.id}`);
@@ -8828,11 +8846,45 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     await this.callAvatar(avatar, 'decide', avatarTitle(ask),
       `${await personalSpendAsk(store, request, card, { merchant: false })}
 You decide for ${ownerName}: “${card.label}” is their own payment card. Task #${task.num ?? task.id} asks to pay with it${opts.cardAsk ? `, though it isn’t one of its cards yet (${opts.cardAsk})` : ''}.
-${(() => { const rules = cardRulesBlock(card, ownerName); return rules ? `${rules}\n` : ''; })()}${quoted ? `${quoted}\n` : ''}
+${(await (async () => { const rules = cardRulesBlock(card, await this.cardNoteAuthor(card)); return rules ? `${rules}\n` : ''; })())}${quoted ? `${quoted}\n` : ''}
 Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this payment${card.note ? ' and whether it keeps to their note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${opts.cardAsk ? '{"grant": "once"} (this payment only), {"grant": "task"} (this task may use the card), or {"grant": "always"} (this person\'s tasks may pay with it within their budgets from now on)' : '{} (this payment only) or {"always": true} (this person\'s tasks may pay with it within their budgets from now on)'}, or POST ${route}/deny with body {}. Prefer the narrowest that does the job; if only ${ownerName} should decide, do nothing and say so. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner, subject: { kind: 'spend', id: request.id } });
     return { audience, avatarId: avatar.id };
+  }
+
+  /**
+   * An agent reported that a payment didn't go through (wiki features/payments
+   * § Failed fills): whoever decides payments on its card is asked to void it
+   * once they have checked — a person's card its owner, an organization's or
+   * project's card whoever holds payment:write there. Nothing is released yet.
+   */
+  async announceFillReport(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string; merchant?: string | null },
+    card: { id: string; scope: string; scopeId?: string; label: string }, reason: string): Promise<string[]> {
+    const store = this.deps.store;
+    const task = await store.getTask(request.taskId);
+    if (!task) return [];
+    const audience = card.scope === 'user' && card.scopeId ? [`user:${card.scopeId}`]
+      : (await this.authz.holders(request.organizationId, [{ capabilities: ['payment:write'], projectId: card.scope === 'project' ? card.scopeId : task.projectId }]))
+        .filter((principal) => principal.startsWith('user:'));
+    const amount = `${money(request.amount, request.currency)}${request.merchant ? ` at ${request.merchant}` : ''}`;
+    const ask = `Task #${task.num ?? task.id} reports that ${amount} with “${card.label}” didn’t go through. Void it?`;
+    const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
+      payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask, fillReport: reason,
+        ...(card.scope === 'user' && card.scopeId ? { ownerUserId: card.scopeId } : {}) } };
+    const seq = await store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+    return audience;
+  }
+
+  /** Who wrote a card's note, as tavya recorded it (wiki features/payments § Card notes): undefined when nobody was recorded. */
+  private async cardNoteAuthor(card: { scope?: string; scopeId?: string; note?: string }): Promise<import('../domain/card-rules.js').CardNoteAuthor | undefined> {
+    // The card row as stored (callers' types name only what they use).
+    const { noteBy, noteAt } = card as { noteBy?: string; noteAt?: number };
+    if (!card.note || !noteBy?.startsWith('user:')) return undefined;
+    const userId = noteBy.slice('user:'.length);
+    return { name: (await this.deps.store.userDisplayName(userId)) ?? 'a member', role: card.scope === 'user' && card.scopeId === userId ? 'owner' : 'manager',
+      ...(noteAt ? { at: noteAt } : {}) };
   }
 
   /**
@@ -8906,13 +8958,12 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       this.deps.bus?.emit({ ...event, seq });
     }
     const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
-    const owner = card.scope === 'project' ? 'its project' : 'the organization';
     for (const avatar of avatars) {
       const state = await this.budgets().poolState(organizationId, `task:${avatar.id}`);
       const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
       const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('merchant named by the requesting agent', request.merchant ?? undefined),
         untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
-      const rules = cardRulesBlock(card, owner);
+      const rules = cardRulesBlock(card, await this.cardNoteAuthor(card));
       await this.callAvatar(avatar, 'decide', avatarTitle(ask),
         `${ask}
 ${cardAsk ? `“${card.label}” isn’t one of this task’s cards yet (${cardAsk}). Approving also lets the task use it: for this payment only (body {"grant": "once"}), for this task ({"grant": "task"}), or for this project’s tasks from now on ({"grant": "always"}). Prefer the narrowest that does the job.

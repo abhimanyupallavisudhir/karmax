@@ -1486,7 +1486,7 @@ export class Store {
         scopeId TEXT, label TEXT NOT NULL, cap INTEGER NOT NULL,
         available INTEGER NOT NULL, merchantLock TEXT, createdAt INTEGER NOT NULL,
         externalId TEXT, currency TEXT NOT NULL DEFAULT 'usd',
-        status TEXT NOT NULL DEFAULT 'active', cardholderId TEXT, last4 TEXT, sharing TEXT, note TEXT
+        status TEXT NOT NULL DEFAULT 'active', cardholderId TEXT, last4 TEXT, sharing TEXT, note TEXT, noteBy TEXT, noteAt INTEGER
       );
       CREATE TABLE IF NOT EXISTS payment_connections (
         organizationId TEXT NOT NULL, provider TEXT NOT NULL, accountId TEXT NOT NULL,
@@ -2067,6 +2067,9 @@ export class Store {
     if (!cardCols.some((c) => c.name === 'sharing')) (await this.db.exec('ALTER TABLE cards ADD COLUMN sharing TEXT'));
     // Its owner's note to agents and approvers (wiki features/payments § Card notes).
     if (!cardCols.some((c) => c.name === 'note')) (await this.db.exec('ALTER TABLE cards ADD COLUMN note TEXT'));
+    // Who wrote a card's note, and when: whoever decides reads it as that person's words (wiki features/payments § Card notes).
+    if (!cardCols.some((c) => c.name === 'noteBy')) (await this.db.exec('ALTER TABLE cards ADD COLUMN noteBy TEXT'));
+    if (!cardCols.some((c) => c.name === 'noteAt')) (await this.db.exec('ALTER TABLE cards ADD COLUMN noteAt INTEGER'));
     // Which of the task's agents asked: an agent's own budget counts only its spend.
     const spendCols = (await this.db.prepare('PRAGMA table_info(payment_spend_requests)').all()) as { name: string }[];
     if (!spendCols.some((c) => c.name === 'participant')) (await this.db.exec('ALTER TABLE payment_spend_requests ADD COLUMN participant TEXT'));
@@ -12927,7 +12930,8 @@ export class Store {
 
   async createCard(c: { id: string; provider: string; scope: 'project' | 'organization' | 'global' | 'user'; scopeId?: string;
     label: string; cap: number; available: number; merchantLock?: string[]; createdAt: number;
-    externalId?: string; currency?: string; status?: string; cardholderId?: string; last4?: string; sharing?: unknown; note?: string }) {
+    externalId?: string; currency?: string; status?: string; cardholderId?: string; last4?: string; sharing?: unknown; note?: string;
+    /** The person who wrote `note` (`user:<id>`). */ noteBy?: string }) {
     return this.db.transaction(async () => {
 
     (await this.paymentTransaction(async () => {
@@ -12940,11 +12944,12 @@ export class Store {
         throw new Error(c.scope === 'user' ? 'Card name must be unique among your cards' : 'Card name must be unique in the organization');
       (await this.db
         .prepare(`INSERT INTO cards (id, provider, scope, scopeId, label, cap, available, merchantLock, createdAt,
-          externalId, currency, status, cardholderId, last4, sharing, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          externalId, currency, status, cardholderId, last4, sharing, note, noteBy, noteAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(c.id, c.provider, c.scope, c.scopeId ?? null, c.label, c.cap, c.available,
           c.merchantLock ? JSON.stringify(c.merchantLock) : null, c.createdAt, c.externalId ?? null,
           c.currency ?? 'usd', c.status ?? 'active', c.cardholderId ?? null, c.last4 ?? null,
-          c.sharing === undefined ? null : JSON.stringify(c.sharing), c.note || null));
+          c.sharing === undefined ? null : JSON.stringify(c.sharing), c.note || null,
+          c.note && c.noteBy ? c.noteBy : null, c.note && c.noteBy ? c.createdAt : null));
     }));
   
     });
@@ -13000,6 +13005,8 @@ export class Store {
   async updateCard(id: string, patch: { available?: number; cap?: number; status?: string; last4?: string; label?: string; sharing?: unknown;
     /** `null` (or '') clears it. */
     note?: string | null;
+    /** With `note`: the person who wrote it (`user:<id>`), recorded with the time. */
+    noteBy?: string;
     /** `null` (or []) clears it: any merchant. */
     merchantLock?: string[] | null }) {
     return this.db.transaction(async () => {
@@ -13008,10 +13015,13 @@ export class Store {
     // a value read earlier. Balance changes run in paymentTransaction.
     (await this.db.prepare(`UPDATE cards SET available=COALESCE(?, available), cap=COALESCE(?, cap),
       status=COALESCE(?, status), last4=COALESCE(?, last4), label=COALESCE(?, label), sharing=COALESCE(?, sharing),
-      note=CASE WHEN ?=1 THEN ? ELSE note END, merchantLock=CASE WHEN ?=1 THEN ? ELSE merchantLock END WHERE id=?`)
+      note=CASE WHEN ?=1 THEN ? ELSE note END, noteBy=CASE WHEN ?=1 THEN ? ELSE noteBy END, noteAt=CASE WHEN ?=1 THEN ? ELSE noteAt END,
+      merchantLock=CASE WHEN ?=1 THEN ? ELSE merchantLock END WHERE id=?`)
       .run(patch.available ?? null, patch.cap ?? null, patch.status ?? null, patch.last4 ?? null, patch.label ?? null,
         patch.sharing === undefined ? null : JSON.stringify(patch.sharing),
         patch.note === undefined ? 0 : 1, patch.note || null,
+        patch.note === undefined ? 0 : 1, patch.note && patch.noteBy ? patch.noteBy : null,
+        patch.note === undefined ? 0 : 1, patch.note && patch.noteBy ? Date.now() : null,
         patch.merchantLock === undefined ? 0 : 1, patch.merchantLock?.length ? JSON.stringify(patch.merchantLock) : null, id));
   
     });
@@ -14588,6 +14598,7 @@ function cardRow(r: any) {
     last4: r.last4 ?? undefined,
     ...(r.sharing ? { sharing: JSON.parse(r.sharing) } : {}),
     ...(r.note ? { note: String(r.note) } : {}),
+    ...(r.note && r.noteBy ? { noteBy: String(r.noteBy), ...(r.noteAt != null ? { noteAt: Number(r.noteAt) } : {}) } : {}),
     createdAt: r.createdAt,
   };
 }

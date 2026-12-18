@@ -10568,7 +10568,9 @@ export class Gateway {
         const request = (await store.getPaymentSpendRequest(paymentResolve[2]!));
         const caller = authRecord!;
         // Without an organization in the path, who may decide is all decideSpend asks.
-        if (!request || (paymentResolve[1] && request.organizationId !== paymentResolve[1]))
+        if (!request || (paymentResolve[1] && request.organizationId !== paymentResolve[1])
+          // A task's own routes (route, failed) never reach another organization's request.
+          || (['route', 'failed'].includes(paymentResolve[3]!) && caller.organizationId && request.organizationId !== caller.organizationId))
           return this.json(res, 404, { error: 'spend request not found in this organization' });
         if (paymentResolve[3] === 'route') {
           const routed = await this.routeSpend(caller, request);
@@ -10576,7 +10578,7 @@ export class Gateway {
         }
         const b = await this.body(req);
         if (paymentResolve[3] === 'failed' || paymentResolve[3] === 'void') {
-          const released = await this.releasePayment(token, caller, callerIdentity, request, paymentResolve[3], b.reason);
+          const released = await this.releasePayment(token, caller, callerIdentity, request, paymentResolve[3], b.reason, b.charged === true);
           return this.json(res, released.status, released.body);
         }
         const { isCardGrantScope } = await import('../autonomy/payments.js');
@@ -12061,13 +12063,16 @@ export class Gateway {
           const { normalizeCardNote, normalizeMerchantLock } = await import('../domain/card-rules.js');
           const merchantLock = normalizeMerchantLock(b.merchantLock);
           const note = normalizeCardNote(b.note);
+          // A note is read as its writer's own words: only a person writes one (wiki features/payments § Card notes).
+          const writer = callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId : undefined;
+          if (note && !writer) return this.json(res, 403, { error: 'Only a person can write a card’s note, from their own session or the CLI; an agent acting for them cannot.' });
           const card = await provider.provisionCard({
             scope: b.scope === 'project' ? 'project' : 'organization',
             scopeId: b.scope === 'project' ? b.projectId : cardOrg,
             label: b.label ?? 'Card',
             cap: Number(b.cap ?? 0),
             merchantLock: merchantLock.length ? merchantLock : undefined,
-            ...(note ? { note } : {}),
+            ...(note ? { note, noteBy: `user:${writer}` } : {}),
             organizationId: cardOrg,
             currency: b.currency ? String(b.currency) : 'usd',
             cardholderId: b.cardholderId ? String(b.cardholderId) : undefined,
@@ -12124,10 +12129,11 @@ export class Gateway {
           return this.json(res, 404, { error: 'card not found in this organization' });
         const b = await this.body(req);
         try {
-          const saved = await this.editCardRules(card, b, callerIdentity, (patch) => store.updateCard(card.id, patch),
+          const saved = await this.editCardRules(card, b, callerIdentity,
             async (label) => (await store.listOrganizationCards(cardOrg)).some((other) => other.id !== card.id && other.status !== 'canceled'
               && other.label.trim().toLowerCase() === label.toLowerCase()) ? 'Card name must be unique in the organization' : undefined);
           if ('refused' in saved) return this.json(res, 403, { error: saved.refused });
+          if (saved.changed.length) await store.updateCard(card.id, saved.patch);
           await store.appendAudit({ principalId: actorPrincipal(callerIdentity.actor), action: 'payment.card.updated', scopeKey: `organization:${cardOrg}`,
             detail: { cardId: card.id, changed: saved.changed } });
           return this.json(res, 200, await store.getCard(card.id));
@@ -14385,6 +14391,14 @@ export class Gateway {
     const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
       organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
     if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+    // A task never widens its own reach: neither it nor a task above it lets its request use a card it
+    // asked for, or answers "always"; the asking task never approves its own payment at all.
+    if (decision === 'approve') {
+      const own = await this.ownSpendCaller(caller, request);
+      if (own === 'self' || (own && (opts.always || opts.grant || await budget.cardAskOf(request.id))))
+        return { status: 403, body: { error: own === 'self' ? 'A task can’t approve its own payment request: whoever decides payments on the card does.'
+          : 'A task can’t let a task below it use a card, or answer “always”, for its own request: whoever decides payments on the card does.' } };
+    }
     if (owner) principal = decidingPrincipal(caller);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);
     let result;
@@ -14497,34 +14511,60 @@ export class Gateway {
 
   /**
    * A payment that didn't go through (wiki features/payments § Failed fills):
-   * `failed` — the asking task's own agent reports it (`report_payment_failed`);
-   * `void` — whoever decides payments on its card voids it (Approval budgets).
-   * Either releases it from the task's budget, the card's limit and its
-   * approver's approval budget, and says who and why.
+   * `failed` — the asking task's own agent reports it (`report_payment_failed`):
+   * recorded and shown to whoever decides payments on the card, released by
+   * nothing; `void` — whoever decides payments on the card (the engine's
+   * `decide-request` spend approve, from Approval budgets or the spend's
+   * Status item) releases it. Never the asking task itself nor one above it.
    */
   private async releasePayment(token: string, caller: ScopedToken, identity: CallerIdentity, request: any, how: 'failed' | 'void',
-    reason: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+    reason: unknown, charged = false): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
     const budget = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
     const text = typeof reason === 'string' ? reason : '';
-    let result;
+    const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
     if (how === 'failed') {
       if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the task that asked for a payment reports it failed' } };
-      result = await budget.voidPayment(request.id, actorPrincipal(identity.actor), text, { taskId: caller.taskId!, participant: caller.participant });
-    } else {
-      const card = request.cardId ? await store.getCard(request.cardId) : undefined;
-      const decider = await this.authz.principalOf(caller, token);
-      const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: 'approve',
-        organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-      if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
-      result = await budget.voidPayment(request.id, card?.scope === 'user' ? decidingPrincipal(caller) : actorPrincipal(identity.actor), text);
+      const result = await budget.reportFailedPayment(request.id, { taskId: caller.taskId!, participant: caller.participant, by: actorPrincipal(identity.actor) }, text);
+      if (!result.reported) return { status: 409, body: { ...result, error: result.reason } };
+      // Whoever decides payments on the card is asked to void it: a person's card its owner, else the Status item's deciders.
+      if (card) await this.deps.api?.announceFillReport(request, card, text).catch(() => undefined);
+      return { status: 200, body: { ...result } };
     }
+    if (await this.ownSpendCaller(caller, request))
+      return { status: 403, body: { error: 'A task can’t void its own payment (nor one of a task below it): whoever decides payments on the card does.' } };
+    const decider = await this.authz.principalOf(caller, token);
+    const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: 'approve',
+      organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
+    if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
+    const by = card?.scope === 'user' ? decidingPrincipal(caller) : actorPrincipal(identity.actor);
+    // "It went through": the agent's report closes, nothing is released.
+    if (charged) {
+      const kept = await budget.keepReportedPayment(request.id, by);
+      if (kept.status === 'denied') return { status: 409, body: { ...kept, error: kept.reason } };
+      await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId: request.id, status: 'kept' } });
+      return { status: 200, body: { ...kept } };
+    }
+    const result = await budget.voidPayment(request.id, by, text);
     const now = await store.getPaymentSpendRequest(request.id);
     if (now?.status !== 'voided') return { status: 409, body: { ...result, error: result.reason } };
+    await this.emitTaskEvent({ taskId: request.taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId: request.id, status: 'voided' } });
     await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: request.id } });
     return { status: 200, body: { ...result, status: 'voided' } };
+  }
+
+  /**
+   * Whether `caller` is the task a spend belongs to (`self`) or one above it
+   * (`ancestor`: its parent or creator task, whose agents act for the same
+   * work): neither voids it, answers its card ask or lets it pay "always".
+   */
+  private async ownSpendCaller(caller: ScopedToken, request: { taskId: string }): Promise<'self' | 'ancestor' | undefined> {
+    const taskId = caller.taskId && caller.taskId !== '*' ? caller.taskId : undefined;
+    if (!taskId) return undefined;
+    if (taskId === request.taskId) return 'self';
+    return (await this.deps.store.paymentBudgetFamily(request.taskId)).ancestorIds.includes(taskId) ? 'ancestor' : undefined;
   }
 
   /**
@@ -14761,15 +14801,19 @@ export class Gateway {
   }
 
   /**
-   * A card's name, note and merchants as `body` changes them (wiki features/payments §
-   * Card notes): validated, refused when an agent acting for a person would loosen
-   * the note or the merchants (`refused`), else written with `write`.
+   * A card's name, note and "Only these merchants", validated but not yet
+   * written (wiki features/payments § Card notes): the caller writes it with
+   * the rest of its change, so a refused or invalid edit saves nothing. Only a
+   * person (their session or CLI) writes or changes a note — whoever decides a
+   * payment reads it as their words, recorded with who and when — or widens the
+   * merchants; an agent acting for them, or a token no person stands behind,
+   * may only narrow the merchants.
    */
   private async editCardRules(card: { label: string; note?: string; merchantLock?: string[] }, body: Record<string, any>, identity: CallerIdentity,
-    write: (patch: { label?: string; note?: string | null; merchantLock?: string[] | null }) => Promise<unknown>,
-    nameTaken: (label: string) => Promise<string | undefined>, yours = false): Promise<{ changed: string[] } | { refused: string }> {
-    const { normalizeCardNote, normalizeMerchantLock, loosensCardRules } = await import('../domain/card-rules.js');
-    const patch: { label?: string; note?: string | null; merchantLock?: string[] | null } = {};
+    nameTaken: (label: string) => Promise<string | undefined>, yours = false):
+    Promise<{ patch: { label?: string; note?: string | null; noteBy?: string; merchantLock?: string[] | null }; changed: string[] } | { refused: string }> {
+    const { normalizeCardNote, normalizeMerchantLock, agentCardRulesRefusal } = await import('../domain/card-rules.js');
+    const patch: { label?: string; note?: string | null; noteBy?: string; merchantLock?: string[] | null } = {};
     if (body.label !== undefined) {
       const label = String(body.label).trim();
       if (!label) throw new ValidationError('a card needs a name');
@@ -14777,15 +14821,19 @@ export class Gateway {
       if (taken) throw new ValidationError(taken);
       patch.label = label;
     }
-    if (body.note !== undefined) patch.note = normalizeCardNote(body.note);
-    if (body.merchantLock !== undefined) patch.merchantLock = normalizeMerchantLock(body.merchantLock);
-    if (identity.actor.kind !== 'interactive-human') {
-      const loosens = loosensCardRules(card, patch);
-      if (loosens) return { refused: yours ? `Only you can ${loosens}, from your own session or the CLI; an agent acting for you cannot.`
-        : `Only a person can ${loosens}, from their own session or the CLI; an agent acting for them cannot.` };
+    if (body.note !== undefined) {
+      const note = normalizeCardNote(body.note);
+      if ((note ?? '') !== (card.note ?? '').trim()) patch.note = note;
     }
-    if (Object.keys(patch).length) await write(patch);
-    return { changed: Object.keys(patch) };
+    if (body.merchantLock !== undefined) patch.merchantLock = normalizeMerchantLock(body.merchantLock);
+    const person = identity.actor.kind === 'interactive-human' ? identity.actor.userId : undefined;
+    if (!person) {
+      const refused = agentCardRulesRefusal(card, patch);
+      if (refused) return { refused: yours ? `Only you can ${refused}, from your own session or the CLI; an agent acting for you cannot.`
+        : `Only a person can ${refused}, from their own session or the CLI; an agent acting for them cannot.` };
+    }
+    if (patch.note !== undefined && person) patch.noteBy = `user:${person}`;
+    return { patch, changed: Object.keys(patch).filter((key) => key !== 'noteBy') };
   }
 
   /**
@@ -14835,10 +14883,10 @@ export class Gateway {
             ?? (b.cap !== undefined && Number(b.cap) > card.cap ? 'raise its limit' : undefined);
           if (widens) return onlyYou(widens);
         }
-        const rules = await this.editCardRules(card, { note: b.note, merchantLock: b.merchantLock }, identity,
-          (patch) => store.updateCard(id, patch), async () => undefined, true);
+        const rules = await this.editCardRules(card, { note: b.note, merchantLock: b.merchantLock }, identity, async () => undefined, true);
         if ('refused' in rules) return this.json(res, 403, { error: rules.refused });
-        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing });
+        // One write: a limit or sharing refused below saves no note either.
+        const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch });
         await audit('payment.personal-card.updated', { cardId: id, label: saved.label, ...(rules.changed.length ? { changed: rules.changed } : {}) });
         return this.json(res, 200, saved);
       } catch (error) { return failed(error); }

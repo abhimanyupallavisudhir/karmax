@@ -10720,11 +10720,13 @@ function wireRowAsks(root = $('#main')) {
       const row = button.closest('[data-ask]');
       const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
       if (!action?.route?.path) return failed(row);
+      const reason = action.reason ? await promptText(action.reason) : undefined;
+      if (action.reason && !reason?.trim()) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
         ok = true;
         toast(answeredText(action));
         await done(undefined, row);
@@ -22699,15 +22701,19 @@ async function dismissTodo(v, item) {
 function answeredText(action) {
   const label = String(action?.label || '');
   return /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
-    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : 'Allowed';
+    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^Void\b/.test(label) ? 'Voided'
+    : /^It went through\b/.test(label) ? 'Kept' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
 // A request answered on its item (its `actions`): the request's own route.
 async function answerTodo(v, item, index, button) {
   const action = item?.actions?.[index];
   if (!action?.route?.path) return;
+  // An answer that needs a reason asks for it first (a payment's Void: what happened).
+  const reason = action.reason ? await promptText(action.reason) : undefined;
+  if (action.reason && !reason?.trim()) return;
   if (button) button.disabled = true;
   try {
-    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify(action.route.body ?? {}) });
+    await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
     todoPatchLocal(v, item.id, { done: true, doneByLabel: 'You', doneAt: Date.now() });
     toast(answeredText(action));
   } catch (e) { toast(e.message, true); if (button) button.disabled = false; }
@@ -22953,7 +22959,8 @@ function statusTabItemHtml(v, item, state) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     // A question's answer is its Reply (below), like any item's.
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+    // A decided item may still offer its decider something (a settled payment's Void, wiki features/payments § Failed fills).
+    const act = derived && (!todoClosed(item) || (item.done && item.actions?.length)) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
